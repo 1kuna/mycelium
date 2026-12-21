@@ -59,9 +59,10 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   prepared from the committed uv.lock. This avoids installing twice.
   Myce checks the lock against pyproject.toml with local `uv lock --check`
   offline, including for `uv run --locked`. Keep `uv` and a compatible Python
-  on PATH outside the project. An external virtual environment can supply
-  the matching Python through its versioned link. Myce checks only the
-  frozen pair and disables builds and downloads. To use the committed lock as-is,
+  on PATH outside the project. Myce gives uv a temporary PATH of external
+  interpreters, following virtual environment links to their base Python
+  and skipping links into the checkout. It checks only the frozen pair
+  and disables builds and downloads. To use the committed lock as-is,
   request `uv run --frozen`. Use `uv run --no-dev` if a dev group exists
   and the job can run without it. Move standalone `uv.toml` settings
   into `[tool.uv]` in the committed `pyproject.toml` or use an adapter.

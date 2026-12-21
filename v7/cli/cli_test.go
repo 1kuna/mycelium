@@ -1795,10 +1795,14 @@ test "$*" = "lock --check --offline --no-build --no-cache --no-python-downloads 
 test -f uv.lock && test -f pyproject.toml && test ! -e report.py
 test -z "${MYCE_TOKEN:-}"
 test -z "${UV_PYTHON:-}"
-test "$(readlink "${PATH##*:}/python3.12")" = "$(readlink "$(dirname "$0")/python3.12")"
+first=${PATH%%:*}
+case ":$PATH:" in *:"${0%/*}":*) exit 1 ;; esac
+PATH=/usr/bin:/bin
+test "$(readlink "$first/python3.12")" = "$(readlink "${0%/*}/python3.12")"
+for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 ! grep -q 'stale' pyproject.toml
 `
-	// Simulate a venv link and check that uv can find its base last on PATH.
+	// Simulate a venv link and check that uv can find its base on PATH.
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1818,6 +1822,13 @@ test "$(readlink "${PATH##*:}/python3.12")" = "$(readlink "$(dirname "$0")/pytho
 	// A project-local environment can precede both external tools.
 	for _, name := range []string{"python3.12", "uv"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// uv does its own interpreter discovery. Its directory also contains
+	// a good versioned Python above and aliases into this checkout.
+	for _, name := range []string{"python", "python3", "python3.13"} {
+		if err := os.Symlink(filepath.Join(dir, "python3.12"), filepath.Join(bin, name)); err != nil {
 			t.Fatal(err)
 		}
 	}

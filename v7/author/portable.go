@@ -536,52 +536,99 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	return mode, errors.New("uv run would need to install this project or workspace, use an adapter with an explicit build")
 }
 
+var pythonExecutable = regexp.MustCompile(`(?i)^(python|pypy|graalpy)[0-9.]*[dt]?(\.exe)?$`)
+
+// uv searches PATH itself. Even a directory containing a trusted uv can
+// link Python back into the checkout. Offer only external interpreters, in
+// PATH order, resolving virtual environment links to their base Python.
+func uvTools(project, dir string) (string, []string, error) {
+	root, err := os.Stat(project)
+	if err != nil {
+		return "", nil, err
+	}
+	external := func(name string) string {
+		if !filepath.IsAbs(name) {
+			return ""
+		}
+		real, err := filepath.EvalSymlinks(name)
+		if err != nil {
+			return ""
+		}
+		// A link can use a different spelling on a case-insensitive disk.
+		for p := real; ; p = filepath.Dir(p) {
+			info, err := os.Stat(p)
+			if err != nil || os.SameFile(root, info) {
+				return ""
+			}
+			if filepath.Dir(p) == p {
+				return real
+			}
+		}
+	}
+	if external(dir) == "" || strings.ContainsRune(dir, os.PathListSeparator) {
+		return "", nil, errors.New("checking uv.lock needs a temporary directory outside the project usable on PATH")
+	}
+	executable := func(bin, name string) string {
+		file, err := exec.LookPath(filepath.Join(bin, name))
+		if err != nil {
+			return ""
+		}
+		return external(file)
+	}
+	var uv string
+	var bins []string
+	for _, name := range filepath.SplitList(os.Getenv("PATH")) {
+		bin := external(name)
+		if bin == "" {
+			continue
+		}
+		if uv == "" {
+			uv = executable(bin, "uv")
+		}
+		var links string
+		entries, _ := os.ReadDir(bin)
+		for _, entry := range entries {
+			if !pythonExecutable.MatchString(entry.Name()) {
+				continue
+			}
+			base := executable(bin, entry.Name())
+			if base == "" {
+				continue
+			}
+			if links == "" {
+				links, err = os.MkdirTemp(dir, "bin-")
+				if err != nil {
+					return "", nil, err
+				}
+				bins = append(bins, links)
+			}
+			if err := os.Symlink(base, filepath.Join(links, entry.Name())); err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	if uv == "" {
+		return "", nil, errors.New("checking uv.lock needs uv on PATH outside the project, or use uv run --frozen to request the committed lock as-is")
+	}
+	return uv, bins, nil
+}
+
 // Only uv knows whether its lock still describes the project. Give it
 // the verified pair in an empty directory, without caller credentials,
 // project code, downloads, builds or a shared package cache.
 func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
-	root, err := filepath.EvalSymlinks(pl.root)
-	if err != nil {
-		return err
-	}
-	outside := func(name string) bool {
-		real, err := filepath.EvalSymlinks(name)
-		if err != nil || !filepath.IsAbs(real) {
-			return false
-		}
-		rel, err := filepath.Rel(root, real)
-		return err == nil && !filepath.IsLocal(rel)
-	}
-	bins := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return !outside(p) })
-	tool := func(name string) string {
-		for _, bin := range bins {
-			if file, err := exec.LookPath(filepath.Join(bin, name)); err == nil && outside(file) {
-				return file
-			}
-		}
-		return ""
-	}
-	uv := tool("uv")
-	if uv == "" {
-		return errors.New("checking uv.lock needs uv on PATH outside the project, or use uv run --frozen to request the committed lock as-is")
-	}
 	dir, err := os.MkdirTemp("", "myce-uv-check-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	uv, bins, err := uvTools(pl.root, dir)
+	if err != nil {
+		return err
+	}
 	for _, name := range []string{"pyproject.toml", "uv.lock"} {
 		if err := os.WriteFile(filepath.Join(dir, name), e.Files[name], 0600); err != nil {
 			return err
-		}
-	}
-	// uv skips virtual environments on PATH. Offer the caller's external
-	// base Python as a last candidate, without exposing its other tools or
-	// overriding uv's choice when another compatible Python is available.
-	if python := tool("python" + e.Python); python != "" {
-		base, err := filepath.EvalSymlinks(python)
-		if err == nil && base != python && outside(base) && os.Symlink(base, filepath.Join(dir, filepath.Base(python))) == nil {
-			bins = append(bins, dir)
 		}
 	}
 	check := exec.CommandContext(ctx, uv, "lock", "--check", "--offline", "--no-build", "--no-cache", "--no-python-downloads", "--no-config")
