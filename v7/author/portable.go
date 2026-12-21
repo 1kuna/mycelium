@@ -162,17 +162,31 @@ func scriptTool(data []byte) string {
 	return fields[0]
 }
 
-func commandLock(root, tool string) string {
+var python3Minor = regexp.MustCompile(`^python3\.(0|[1-9][0-9]*)$`)
+
+// Use the same interpreter identity for locks, script discovery and uv.
+// A versioned command chooses the interpreter, without rewriting argv.
+func commandRuntime(tool string) (family, python string) {
+	if tool == "python3" {
+		return "python", ""
+	}
+	if python3Minor.MatchString(tool) {
+		return "python", strings.TrimPrefix(tool, "python")
+	}
+	return tool, ""
+}
+
+func commandLock(root, family string) string {
 	has := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
 	}
-	switch tool {
+	switch family {
 	case "node", "npm", "npx":
 		if has("package-lock.json") {
 			return "package-lock.json"
 		}
-	case "python", "python3":
+	case "python":
 		if !has("uv.lock") && !has("pixi.lock") {
 			for _, lock := range []string{"pylock.toml", "requirements.txt"} {
 				if has(lock) {
@@ -527,10 +541,15 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 		if !noDev && len(p.Groups.Dev) != 0 {
 			return mode, errors.New("uv run would include development dependencies, use uv run --no-dev or add required packages to project.dependencies")
 		}
-		switch {
-		case len(args) == 0:
+		if len(args) == 0 {
 			return mode, errors.New("uv run needs a Python command")
-		case args[0] == "python" || args[0] == "python3":
+		}
+		family, version := commandRuntime(args[0])
+		switch {
+		case family == "python":
+			if version != "" && version != s.Environment.Python {
+				return mode, fmt.Errorf("uv run prepares Python %s, use uv run python or invoke %s directly", s.Environment.Python, args[0])
+			}
 			s.Run.Command = args
 		case (args[0] == "-m" || args[0] == "--module") && len(args) > 1 && pythonModule.MatchString(args[1]):
 			s.Run.Command = append([]string{"python", "-m"}, args[1:]...)
@@ -663,13 +682,18 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	cmd := s.Run.Command
 	direct := strings.ContainsAny(cmd[0], "/\\")
-	node := path.Base(d.tool) == "node"
-	python := cmd[0] == "python" || cmd[0] == "python3"
+	tool := cmd[0]
+	if direct {
+		tool = path.Base(d.tool)
+	}
+	family, _ := commandRuntime(tool)
+	node := family == "node"
+	python := family == "python"
 	var name string
 	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
 		name = cmd[0]
-		python = path.Base(d.tool) == "python" || path.Base(d.tool) == "python3" || strings.HasSuffix(name, ".py")
+		python = python || strings.HasSuffix(name, ".py")
 		tree.pythonRoot = path.Dir(name)
 	} else if python {
 		name, err = pl.pythonSource(ctx, cmd[1:], &tree)
@@ -781,13 +805,12 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				if d.tool == "" {
 					return errors.New("invoke the script with an explicit interpreter")
 				}
-				base := path.Base(d.tool)
-				if path.IsAbs(d.tool) && (base == "python" || base == "python3" || base == "node") &&
-					(s.Environment.LockFile != "" || commandLock(pl.root, base) != "") {
-					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", base, name, base)
+				if path.IsAbs(d.tool) && (family == "python" || node) &&
+					(s.Environment.LockFile != "" || commandLock(pl.root, family) != "") {
+					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", tool, name, tool)
 				}
 				if s.Environment.LockFile == "" {
-					requireTool(s, base)
+					requireTool(s, tool)
 				}
 			}
 		}

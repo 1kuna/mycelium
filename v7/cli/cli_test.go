@@ -958,10 +958,12 @@ fs.readFile('a' + name, cb)
 			t.Fatalf("conflicting destination %q: %d %q", dest, code, diagnostic)
 		}
 	}
-	for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}, {"-m", "dual"}, {"-m", "hidden"}} {
-		cmd := append([]string{"run", "--portable", "--", "python3"}, args...)
-		if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
-			t.Fatalf("excluded script %v: %d %q", args, code, diagnostic)
+	for _, python := range []string{"python3", "python3.12"} {
+		for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}, {"-m", "dual"}, {"-m", "hidden"}} {
+			cmd := append([]string{"run", "--portable", "--", python}, args...)
+			if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+				t.Fatalf("excluded script %s %v: %d %q", python, args, code, diagnostic)
+			}
 		}
 	}
 	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--gpu", "cuda", "--", "./worker"); code != 1 || !strings.Contains(out, `"eligible": false`) {
@@ -1742,6 +1744,8 @@ await import('https://example.org/private')`,
 	}
 	for name, header := range map[string]string{
 		"count":      "#!/usr/bin/env python3\nimport csv\n",
+		"versioned":  "#!/usr/bin/env python3.12\nimport csv\n",
+		"absolute":   "#!/usr/bin/python3.12\n",
 		"unbuffered": "#!/usr/bin/env -S python3 -u\nimport csv\n",
 		"report":     "#!/usr/bin/env node\nconst fs = require('node:fs')\n",
 		"system":     "#!/usr/bin/python3\n",
@@ -1820,15 +1824,19 @@ await import('https://example.org/private')`,
 	if !slices.Equal(discovery.Observed.Files, []string{"lib/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
 		t.Fatalf("Node package index fallback: %+v", discovery)
 	}
-	for _, name := range []string{"./count", "./unbuffered"} {
-		spec := resolve(name)
-		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(spec.Run.Command, []string{name}) ||
+	for _, args := range [][]string{{"./count"}, {"./unbuffered"}, {"./versioned"}, {"python3.12", "-u", "count"}} {
+		spec := resolve(args...)
+		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(spec.Run.Command, args) ||
 			len(spec.Needs.Tools) != 0 || !slices.Equal(discovery.Inferred.Imports, []string{"csv"}) {
-			t.Fatalf("script %s: %+v %+v", name, spec.Environment, discovery)
+			t.Fatalf("script %v: %+v %+v", args, spec.Environment, discovery)
 		}
 	}
+	if spec := resolve("python3.11", "count"); spec.Environment.Python != "3.11" {
+		t.Fatalf("lost explicit interpreter: %+v", spec.Environment)
+	}
 	for name, want := range map[string]string{
-		"./system": "python3 system", "./omitted": "missing from frozen source", "./unsplit": "explicit interpreter",
+		"./absolute": "python3.12 absolute",
+		"./system":   "python3 system", "./omitted": "missing from frozen source", "./unsplit": "explicit interpreter",
 	} {
 		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", name); code != 64 || !strings.Contains(diagnostic, want) {
 			t.Fatalf("script %s: %d %s", name, code, diagnostic)
@@ -1941,10 +1949,11 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 		}
 	}
 	check([]string{"python3", "-u", "report.py", "--with", "a b"}, []string{"python3", "-u", "report.py", "--with", "a b"})
+	check([]string{"python3.12", "report.py"}, []string{"python3.12", "report.py"})
 	check([]string{"--frozen", "report.py", "a b"}, []string{"python", "report.py", "a b"})
 	check([]string{"-m", "report"}, []string{"python", "-m", "report"})
 	for _, args := range [][]string{
-		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"},
+		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"}, {"python3.11", "report.py"},
 		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "--frozen", "report.py"},
 	} {
 		if _, diag, code := resolve(args...); code != 64 || !(strings.Contains(diag, "uv run") || strings.Contains(diag, "missing from frozen source")) {

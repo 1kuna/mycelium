@@ -126,8 +126,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	tool := commandTool(ctx, root, command[0])
+	family, python := commandRuntime(tool)
 	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
-		Lock: commandLock(root, tool), Resumable: cmd.Resumable})
+		Lock: commandLock(root, family), Python: python, Resumable: cmd.Resumable})
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
 	}
