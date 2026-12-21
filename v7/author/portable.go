@@ -60,9 +60,6 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	}
 	*cmd.Discovery = Discovery{platformDeclared: !n.Platform.zero(), preview: cmd.Resolve}
 	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
-	if tool := cmd.Command[0]; e.Environment.LockFile == "" && !strings.ContainsAny(tool, "/\\") {
-		requireTool(&e.spec, tool)
-	}
 	return nil
 }
 
@@ -73,11 +70,13 @@ type Discovery struct {
 	preview          bool
 	localReferences  []string
 	tool             string
+	detectedLock     string
 	Observed         struct {
 		SourceFiles int      `json:"source_files"`
 		Files       []string `json:"command_files,omitempty"`
 		Inputs      []string `json:"inputs,omitempty"`
 		Locks       []string `json:"environment_files,omitempty"`
+		UnusedLocks []string `json:"unused_environment_files,omitempty"`
 		Tools       []string `json:"declared_tools,omitempty"`
 	} `json:"observed"`
 	Inferred struct {
@@ -176,26 +175,159 @@ func commandRuntime(tool string) (family, python string) {
 	return tool, ""
 }
 
-func commandLock(root, family string) string {
-	has := func(file string) bool {
+// lockedBy names tools that belong to one language's lock. It never says
+// the lock installs them, see provided.
+var lockedBy = map[string]string{
+	"pytest": "python", "py.test": "python", "torchrun": "python",
+	"npm": "node", "npx": "node", "tsx": "node", "ts-node": "node",
+}
+
+// These run project code in any language.
+var launchers = []string{"sh", "bash", "dash", "zsh", "ksh", "env", "make", "just"}
+
+// commandLock picks the project lock for a command. A tool with no known
+// language keeps to uv.lock or pixi.lock, and unused lists the rest.
+func commandLock(ctx context.Context, root, tool string) (lock string, unused []string, err error) {
+	exists := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
 	}
-	switch family {
-	case "node", "npm", "npx":
-		if has("package-lock.json") {
-			return "package-lock.json"
-		}
-	case "python":
-		if !has("uv.lock") && !has("pixi.lock") {
-			for _, lock := range []string{"pylock.toml", "requirements.txt"} {
-				if has(lock) {
-					return lock
-				}
-			}
+	// Only committed files can reach the job. An ignored lock must not
+	// block a command that ran without it. Interpreters still refuse one.
+	names, err := git(offline(ctx), root, "ls-tree", "--name-only", "HEAD", "--",
+		"package-lock.json", "pylock.toml", "requirements.txt").Output()
+	if err != nil {
+		return "", nil, errors.New("cannot read the committed files, commit the project first")
+	}
+	committed := strings.Fields(string(names))
+	has := func(file string) bool { return slices.Contains(committed, file) }
+	family, _ := commandRuntime(path.Base(tool))
+	if family == "python" || family == "node" || tool == "npm" || tool == "npx" {
+		has = exists
+	}
+	if name := lockedBy[tool]; name != "" {
+		family = name
+	}
+	npm, uv, pixi := has("package-lock.json"), exists("uv.lock"), exists("pixi.lock")
+	var python string
+	for _, file := range []string{"requirements.txt", "pylock.toml"} {
+		if has(file) {
+			python = file
 		}
 	}
-	return ""
+	choose := func(a, b string) error {
+		return fmt.Errorf("cannot tell whether %s needs %s or %s, add --lock %s, --lock %s or --lock none before --",
+			path.Base(tool), a, b, a, b)
+	}
+	launcher := slices.Contains(launchers, path.Base(tool))
+	switch {
+	case npm && family == "node":
+		return "package-lock.json", nil, nil
+	case uv && tool == "uv":
+		return "uv.lock", nil, nil
+	case pixi && tool == "pixi":
+		return "pixi.lock", nil, nil
+	case uv && pixi:
+		return "", nil, choose("uv.lock", "pixi.lock")
+	case uv:
+		lock = "uv.lock"
+	case pixi:
+		lock = "pixi.lock"
+	case family == "python":
+		lock = python
+	case launcher && npm && python != "":
+		return "", nil, choose(python, "package-lock.json")
+	case launcher && npm:
+		lock = "package-lock.json"
+	case launcher:
+		lock = python
+	}
+	if tool != "" && family != "python" && family != "node" {
+		if python != "" && lock == "" {
+			unused = append(unused, python)
+		}
+		if npm && lock != "package-lock.json" {
+			unused = append(unused, "package-lock.json")
+		}
+	}
+	return lock, unused, nil
+}
+
+// Distributions that install a command in every version matched here.
+var pythonCommands = map[string]*regexp.Regexp{
+	"pytest":   regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
+	"py.test":  regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
+	"torchrun": regexp.MustCompile(`^torch==([2-9]|[1-9][0-9])(\.|$)`),
+}
+
+// A pin without an environment marker, so every worker installs it.
+var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?==([0-9][^\s;,*]*)(?:[ \t]+--hash=\S+)*[ \t]*(?:[ \t]#.*)?\r?$`)
+
+// provided reports whether the frozen lock is known to install the tool.
+// Without that evidence the worker must supply it. uv.lock and pixi.lock
+// commands never required one, and changing that would change their keys.
+func provided(e environment, tool string) bool {
+	family, _ := commandRuntime(tool)
+	switch e.LockFile {
+	case "uv.lock", "pixi.lock":
+		return true
+	case "package-lock.json":
+		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[e.LockFile], tool)
+	case "pylock.toml", "requirements.txt":
+		if family == "python" {
+			return true
+		}
+	default:
+		return false
+	}
+	pin := pythonCommands[tool]
+	if pin == nil {
+		return false
+	}
+	if e.LockFile == "requirements.txt" {
+		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[e.LockFile], []byte(" "))
+		return slices.ContainsFunc(requirementPin.FindAllSubmatch(text, -1), func(m [][]byte) bool {
+			return pin.MatchString(strings.ToLower(string(m[1])) + "==" + string(m[2]))
+		})
+	}
+	var lock struct {
+		Packages []struct{ Name, Version, Marker string }
+	}
+	if toml.Unmarshal(e.Files[e.LockFile], &lock) != nil {
+		return false
+	}
+	for _, pkg := range lock.Packages {
+		if pkg.Marker == "" && pin.MatchString(pkg.Name+"=="+pkg.Version) {
+			return true
+		}
+	}
+	return false
+}
+
+// npm links the bin entries of top-level packages. Packages it may skip on
+// some workers prove nothing.
+func npmBin(data []byte, tool string) bool {
+	var lock struct {
+		Packages map[string]json.RawMessage `json:"packages"`
+	}
+	if json.Unmarshal(data, &lock) != nil {
+		return false
+	}
+	for name, raw := range lock.Packages {
+		if !strings.HasPrefix(name, "node_modules/") || strings.LastIndex(name, "node_modules/") != 0 {
+			continue
+		}
+		var pkg struct {
+			Bin                   map[string]string
+			OS, CPU, Libc         []string
+			Optional, DevOptional bool
+		}
+		if json.Unmarshal(raw, &pkg) == nil && pkg.Bin[tool] != "" && !pkg.Optional && !pkg.DevOptional &&
+			len(pkg.OS)+len(pkg.CPU)+len(pkg.Libc) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func credentialFile(name string) bool {
@@ -671,6 +803,13 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 	return nil
 }
 
+func (d *Discovery) lockError(err error) error {
+	if d == nil || d.detectedLock == "" {
+		return err
+	}
+	return fmt.Errorf("detected %s: %w. Fix the lock. If the command needs only worker tools, use --lock none before --", d.detectedLock, err)
+}
+
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
@@ -805,11 +944,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				if d.tool == "" {
 					return errors.New("invoke the script with an explicit interpreter")
 				}
-				if path.IsAbs(d.tool) && (family == "python" || node) &&
-					(s.Environment.LockFile != "" || commandLock(pl.root, family) != "") {
+				if path.IsAbs(d.tool) && (family == "python" || node) && s.Environment.LockFile != "" {
 					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", tool, name, tool)
 				}
-				if s.Environment.LockFile == "" {
+				if !provided(s.Environment, d.tool) {
 					requireTool(s, tool)
 				}
 			}
@@ -855,7 +993,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
 	// Reject local dependency paths before invoking the lock checker.
 	if _, err := env.Variants(s.contract(), nil); err != nil {
-		return err
+		return d.lockError(err)
 	}
 	if uv.check {
 		return pl.checkUVLock(ctx, s.Environment)

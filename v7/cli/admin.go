@@ -423,7 +423,7 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 	o := author.InitOptions{}
 	f.StringVar(&o.Entry, "entry", "test", "entry name")
 	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
-	f.StringVar(&o.Lock, "lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
+	f.StringVar(&o.Lock, "lock", "", "lock file to use, such as requirements.txt or package-lock.json, or none (default: pixi.lock or uv.lock)")
 	f.StringVar(&o.Python, "python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(v string) error {
 		if !cleanName(strings.ReplaceAll(v, "*", "x")) {

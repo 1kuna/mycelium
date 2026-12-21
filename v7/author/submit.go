@@ -151,7 +151,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		lockErr = errors.Join(lockErr, validationErr)
 	}
 	if lockErr != nil {
-		return nil, refusal(64, "entry_input_invalid: "+lockErr.Error())
+		return nil, refusal(64, "entry_input_invalid: "+p.discovery.lockError(lockErr).Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {

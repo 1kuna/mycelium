@@ -58,6 +58,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
+	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -155,6 +156,12 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		*portable = true
 	}
+	if isSet(f, "lock") {
+		if *lock == "" {
+			return fail(exitUsage, "--lock needs a lock file in the project root, or none")
+		}
+		*portable = true
+	}
 	if len(references) != 0 || *verified {
 		*portable = true
 	}
@@ -217,7 +224,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		// With --verified or --out, freeze the final job once. Its trials use
 		// the same bytes and never own the final submission receipt.
 		verifiedRun := *verified || *qualify && *outDir != ""
-		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references,
+		cmd := author.PortableOptions{Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
 		var checked contract.WorkKey
@@ -235,6 +242,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
 			return err
+		}
+		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
+			fmt.Fprintln(a.err, "note: "+note)
 		}
 		if *resolve {
 			applyPriority(&sub.Spec, o)

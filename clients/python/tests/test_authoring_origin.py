@@ -84,7 +84,7 @@ class AuthoringOriginTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 1, stdout=json.dumps(report, indent=2),
                                                            stderr="no eligible target\n")
             with self.assertRaises(EntryPreparationError) as refused:
-                client.run_command(args, mode="resolve", needs=needs, resumable=True, inputs={"example": "a b"},
+                client.run_command(args, mode="resolve", needs=needs, resumable=True, lock="none", inputs={"example": "a b"},
                                    outputs=["answer"], myce="myce")
             self.assertEqual(refused.exception.receipt, report)
             self.assertEqual(refused.exception.reason, "no eligible target")
@@ -93,6 +93,7 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertEqual(command[len(flags) + 1:], args)
             self.assertIn("--resolve", flags)
             self.assertIn("--resumable", flags)
+            self.assertEqual(flags[flags.index("--lock") + 1], "none")
             self.assertNotIn("--qualify", flags)
             self.assertNotIn("fixture", command)
             self.assertEqual(json.loads(flags[flags.index("--needs") + 1]), needs)

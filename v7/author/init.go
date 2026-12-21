@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -123,6 +124,8 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	return e, project, nil
 }
 
+var errPythonVersion = errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
+
 // detectLock finds the project's default lock (or the one named), or nil.
 func detectLock(root, lock, python string) (*environment, error) {
 	has := func(name string) bool {
@@ -142,6 +145,8 @@ func detectLock(root, lock, python string) (*environment, error) {
 		}
 	}
 	switch lock {
+	case "none":
+		return nil, nil
 	case "package-lock.json":
 		if !has(lock) || !has("package.json") {
 			return nil, errors.New("init: npm needs package-lock.json and package.json in the project root")
@@ -157,31 +162,54 @@ func detectLock(root, lock, python string) (*environment, error) {
 			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
 		}
 		if python == "" {
-			python = projectPython(root)
+			var err error
+			if python, err = projectPython(root); err != nil {
+				return nil, err
+			}
 		}
 		if python == "" {
-			return nil, errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
+			return nil, errPythonVersion
 		}
 		return &environment{LockFile: lock, Python: python}, nil
 	}
-	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, requirements.txt or package-lock.json")
+	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, requirements.txt, package-lock.json or none")
 }
 
 var pythonMinor = regexp.MustCompile(`(\d+\.\d+)`)
 
 // projectPython reads .python-version, then requires-python's lower bound.
-func projectPython(root string) string {
-	if b, err := os.ReadFile(filepath.Join(root, ".python-version")); err == nil {
-		if m := pythonMinor.FindString(strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])); m != "" {
-			return m
+func projectPython(root string) (string, error) {
+	read := func(name string) ([]byte, error) {
+		f, err := openRegular(filepath.Join(root, name))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
 		}
+		if err != nil {
+			return nil, fmt.Errorf("init: cannot read %s: %w", name, err)
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
+		if err == nil && len(b) > maxDocument {
+			err = errors.New("file exceeds 1 MiB")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("init: cannot read %s: %w", name, err)
+		}
+		return b, nil
 	}
-	b, err := os.ReadFile(filepath.Join(root, "pyproject.toml"))
+	b, err := read(".python-version")
 	if err != nil {
-		return ""
+		return "", err
+	}
+	if m := pythonMinor.FindString(strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])); m != "" {
+		return m, nil
+	}
+	b, err = read("pyproject.toml")
+	if err != nil {
+		return "", err
 	}
 	if m := regexp.MustCompile(`(?m)^\s*requires-python\s*=\s*["'][^"']*>=\s*(\d+\.\d+)`).FindSubmatch(b); m != nil {
-		return string(m[1])
+		return string(m[1]), nil
 	}
-	return ""
+	return "", nil
 }

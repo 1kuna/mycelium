@@ -1864,6 +1864,265 @@ await import('https://example.org/private')`,
 	}
 }
 
+func TestPortableLockSelection(t *testing.T) {
+	files := map[string]string{
+		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
+		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
+		"uv.lock":          "version = 1\n[[package]]\nname = \"demo\"\nsource = { virtual = \".\" }\n",
+		"pyproject.toml":   "[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.12'\n",
+		"package-lock.json": `{"lockfileVersion":3,"packages":{
+"":{"bin":{"own":"own.js"}},
+"node_modules/odd":{"bin":"odd.js"},
+"node_modules/typescript":{"bin":{"tsc":"bin/tsc"},"dev":true},
+"node_modules/mac":{"bin":{"mac":"mac.js"},"os":["darwin"],"optional":true},
+"node_modules/a/node_modules/b":{"bin":{"nested":"b.js"}}}}`,
+		"package.json":    "{}",
+		"pixi.lock":       "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64: []\n      osx-arm64: []\npackages: []\n",
+		"pixi.toml":       "[workspace]\nname = 'demo'\nchannels = []\nplatforms = ['linux-64', 'osx-arm64']\n",
+		".python-version": "3.12\n",
+	}
+	py := []string{"requirements.txt", ".python-version"}
+	npm := []string{"package-lock.json", "package.json"}
+	uv := []string{"uv.lock", "pyproject.toml"}
+	pixi := []string{"pixi.lock", "pixi.toml"}
+	join := func(sets ...[]string) []string { return slices.Concat(sets...) }
+	setup := func(t *testing.T, names []string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Chdir(dir)
+		for _, name := range names {
+			if err := os.WriteFile(name, []byte(files[name]), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
+			if err := os.WriteFile(name, []byte(data), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, dir)
+	}
+	const npmLock, reqs = "package-lock.json", "requirements.txt"
+	for _, tc := range []struct {
+		name    string
+		files   []string
+		command string // may start with --lock
+		lock    string // "" for installed tools
+		tools   string // required from the worker
+		unused  string
+		refuse  string
+	}{
+		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
+		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
+		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
+		{name: "pinned pytest", files: py, command: "pytest -q", lock: reqs},
+		{name: "pinned pylock pytest", files: []string{"pylock.toml", ".python-version"}, command: "pytest", lock: "pylock.toml"},
+		{name: "conditional torch", files: py, command: "torchrun run.py", lock: reqs, tools: "torchrun"},
+		{name: "tsx outside the lock", files: npm, command: "tsx run.ts", lock: npmLock, tools: "tsx"},
+		{name: "tsx script outside the lock", files: npm, command: "./tsx.sh", lock: npmLock, tools: "tsx"},
+		{name: "package named like a tool", files: py, command: "docker build .", tools: "docker", unused: reqs},
+		{name: "npm command", files: npm, command: "tsc", tools: "tsc", unused: npmLock},
+		{name: "invalid UTF-8 command", files: py, command: "a\xff", tools: "a\ufffd", unused: reqs},
+
+		{name: "mixed pytest", files: join(py, npm), command: "pytest", lock: reqs},
+		{name: "mixed tsx", files: join(uv, npm), command: "tsx run.ts", lock: npmLock, tools: "tsx"},
+		{name: "mixed python", files: join(uv, npm), command: "python3 run.py", lock: "uv.lock"},
+		{name: "mixed shell", files: join(py, npm), command: "bash run.sh", refuse: "--lock requirements.txt, --lock package-lock.json or --lock none"},
+		{name: "uv shell beside npm", files: join(uv, npm), command: "bash run.sh", lock: "uv.lock", unused: npmLock},
+		{name: "uv script beside npm", files: join(uv, npm), command: "./run.sh", lock: "uv.lock", unused: npmLock},
+		{name: "Pixi shell beside npm", files: join(pixi, npm), command: "make", lock: "pixi.lock", unused: npmLock},
+		{name: "uv before requirements", files: join(uv, py), command: "bash run.sh", lock: "uv.lock"},
+		{name: "uv picks its lock", files: join(uv, pixi), command: "uv run --frozen run.py", lock: "uv.lock"},
+		{name: "pixi picks its lock", files: join(uv, pixi), command: "pixi run test", lock: "pixi.lock"},
+		{name: "uv or Pixi", files: join(uv, pixi), command: "python3 run.py", refuse: "--lock uv.lock, --lock pixi.lock"},
+
+		{name: "choose npm", files: join(py, npm), command: "--lock package-lock.json bash run.sh", lock: npmLock, tools: "bash"},
+		{name: "choose npm command", files: join(py, npm), command: "--lock package-lock.json tsc", lock: npmLock},
+		{name: "choose nested npm command", files: npm, command: "--lock package-lock.json nested", lock: npmLock, tools: "nested"},
+		{name: "choose optional npm command", files: npm, command: "--lock package-lock.json mac", lock: npmLock, tools: "mac"},
+		{name: "choose a Python tool", files: py, command: "--lock requirements.txt ruff", lock: reqs, tools: "ruff"},
+		{name: "choose another language", files: join(py, npm), command: "--lock package-lock.json python3 run.py", lock: npmLock, tools: "python3"},
+		{name: "choose Pixi", files: join(uv, pixi), command: "--lock pixi.lock python3 run.py", lock: "pixi.lock"},
+		{name: "choose none", files: join(uv, npm), command: "--lock none bash run.sh", tools: "bash"},
+		{name: "choose none for a system interpreter", files: py, command: "--lock none ./system.py", tools: "python3"},
+		{name: "choose a missing lock", files: py, command: "--lock uv.lock python3 run.py", refuse: "restore uv.lock"},
+		{name: "choose an unknown lock", files: py, command: "--lock other.lock python3 run.py", refuse: "or none"},
+
+		{name: "no Python version", files: py[:1], command: "bash run.sh", refuse: "--lock none"},
+		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, url := newFake(t)
+			f.resolveEligible = true
+			setup(t, tc.files)
+			command := strings.Fields(tc.command)
+			var flags []string
+			if command[0] == "--lock" {
+				flags, command = command[:2], command[2:]
+			}
+			args := slices.Concat(flags, []string{"--"}, command)
+			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
+			if tc.refuse != "" {
+				if code == 0 || !strings.Contains(diagnostic, tc.refuse) || strings.Contains(diagnostic, "--python") || strings.Contains(diagnostic, "myce init") {
+					t.Fatalf("refusal: %d %s", code, diagnostic)
+				}
+				return
+			}
+			f.mu.Lock()
+			body := f.bodies["POST /api/resolve"]
+			f.mu.Unlock()
+			var req adviceRequest
+			var report struct{ Discovery author.Discovery }
+			if code != 0 || json.Unmarshal([]byte(out), &report) != nil || json.Unmarshal([]byte(body), &req) != nil || req.Spec == nil {
+				t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+			}
+			if got := req.Spec; got.Environment.LockFile != tc.lock || strings.Join(got.Needs.Tools, " ") != tc.tools ||
+				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
+				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
+			}
+			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--portable", "--detach"}, args...)...)
+			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
+				t.Fatalf("submission: %d %s", code, diagnostic)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, job := range f.jobs {
+				if job.Spec.ComparisonWork() != req.Spec.ComparisonWork() {
+					t.Fatal("submission differs from the preview")
+				}
+			}
+		})
+	}
+	t.Run("invalid detected lock", func(t *testing.T) {
+		_, url := newFake(t)
+		original := files[reqs]
+		files[reqs] = "-e .\n"
+		setup(t, py)
+		files[reqs] = original
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh")
+		if code != 64 || !strings.Contains(diagnostic, reqs) || !strings.Contains(diagnostic, "local filesystem") || !strings.Contains(diagnostic, "--lock none") {
+			t.Fatalf("lock diagnosis: %d %s", code, diagnostic)
+		}
+	})
+	t.Run("unsafe metadata", func(t *testing.T) {
+		f, url := newFake(t)
+		f.resolveEligible = true
+		setup(t, py)
+		// An ignored lock never reaches the job, so it must not block a shell.
+		if err := os.WriteFile(".git/info/exclude", []byte("package-lock.json\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(npmLock, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh"); code != 0 {
+			t.Fatalf("ignored lock: %d %s", code, diagnostic)
+		}
+		for _, tc := range []struct {
+			name, want string
+			write      func(string) error
+		}{
+			{".python-version", "regular", func(name string) error { return os.Symlink("run.py", name) }},
+			{".python-version", "1 MiB", func(name string) error { return os.WriteFile(name, make([]byte, 1<<20+1), 0600) }},
+			{reqs, "regular", func(name string) error { return os.Symlink("run.py", name) }},
+			{reqs, "1 MiB", func(name string) error { return os.WriteFile(name, make([]byte, 1<<20+1), 0600) }},
+		} {
+			setup(t, py)
+			if err := os.Remove(tc.name); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(tc.name); err != nil {
+				t.Skip(err)
+			}
+			commitProject(t, ".")
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh"); code != 64 || !strings.Contains(diagnostic, tc.want) {
+				t.Fatalf("%s %s: %d %s", tc.name, tc.want, code, diagnostic)
+			}
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--lock", "none", "--", "bash", "run.sh"); code != 0 {
+				t.Fatalf("%s without a lock: %d %s", tc.name, code, diagnostic)
+			}
+		}
+	})
+	t.Run("retry", func(t *testing.T) {
+		f, url := newFake(t)
+		setup(t, join(py, npm))
+		run := func(lock, key string) (string, int) {
+			args := []string{"run", "--id-only", "--lock", lock}
+			if key != "" {
+				args = append(args, "--key", key)
+			}
+			out, diagnostic, code := runCLI(t, url, "", append(args, "--", "bash", "run.sh")...)
+			return out + diagnostic, code
+		}
+		f.interruptUpload = true
+		if out, code := run(reqs, "retry"); code == 0 {
+			t.Fatalf("upload was not interrupted: %s", out)
+		}
+		f.interruptUpload = false
+		// The saved submission keeps its choice, even after HEAD moves.
+		if err := os.WriteFile("later.txt", []byte("later"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		commitProject(t, ".")
+		if out, code := run("none", "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") {
+			t.Fatalf("retried with another lock: %d %s", code, out)
+		}
+		first, code := run(reqs, "retry")
+		if code != 0 || len(f.jobs) != 1 || f.jobs[f.keys["retry"]].Spec.Environment.LockFile != reqs {
+			t.Fatalf("retry: %d %s", code, first)
+		}
+		if again, code := run(reqs, "retry"); code != 0 || again != first || len(f.jobs) != 1 {
+			t.Fatalf("repeated retry: %d %s", code, again)
+		}
+		// Naming the detected lock is the same submission.
+		for range 2 {
+			for _, args := range [][]string{{"--portable"}, {"--lock", reqs}} {
+				args = append(append([]string{"run", "--id-only"}, args...), "--", "python3", "run.py")
+				if out, diagnostic, code := runCLI(t, url, "", args...); code != 0 || len(f.jobs) != 2 {
+					t.Fatalf("explicit default: %d jobs, %d %s %s", len(f.jobs), code, diagnostic, out)
+				}
+			}
+		}
+	})
+	t.Run("qualification", func(t *testing.T) {
+		f, _ := newFake(t)
+		setup(t, join(py, npm))
+		want := filepath.Join(t.TempDir(), "answer")
+		if err := os.WriteFile(want, []byte("42"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var matched atomic.Bool
+		f.finish = func(j *contract.Job) {
+			succeed(f, map[string]string{"out": "42"})(j)
+			matched.Store(true)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/resolve" {
+				f.ServeHTTP(w, r)
+				return
+			}
+			comparison := "unverified"
+			if matched.Load() {
+				comparison = "matched"
+			}
+			send(w, env.ResolveReport{ReferenceChecked: true, TrialKeys: true, Targets: []env.ResolveTarget{{
+				Machine: "one", Target: contract.ExecutionTarget{Platform: "cpu"}, Scope: strings.Repeat("b", 64),
+				Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: comparison}}})
+		}))
+		defer server.Close()
+		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--lock", npmLock, "--reference", "out="+want,
+			"--out", t.TempDir(), "--", "bash", "run.sh")
+		if code != 0 || len(f.jobs) != 2 {
+			t.Fatalf("qualification: %d jobs, %d %s %s", len(f.jobs), code, diagnostic, out)
+		}
+		for _, job := range f.jobs {
+			if job.Spec.Environment.LockFile != npmLock || !slices.Contains(job.Spec.Needs.Tools, "bash") {
+				t.Fatalf("lost the chosen lock: %+v", job.Spec)
+			}
+		}
+	})
+}
+
 func TestPortableUVRun(t *testing.T) {
 	f, url := newFake(t)
 	f.resolveEligible = true

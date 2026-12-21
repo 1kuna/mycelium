@@ -137,6 +137,15 @@ func targetLabel(t contract.ExecutionTarget) string {
 	return cmpOr(t.OS, "*") + "/" + cmpOr(t.Arch, "*") + "/" + t.Platform
 }
 
+// Say so when a command runs without a lock the project has.
+func unusedLocks(d *author.Discovery) string {
+	if d == nil || len(d.Observed.UnusedLocks) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("this command does not install %s. If it needs one, run it with --lock FILE before --",
+		strings.Join(d.Observed.UnusedLocks, " or "))
+}
+
 // Only group identical decisions. A different card, wait, cost or comparison
 // matters even when the machines offer the same platform.
 func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discovery) error {
@@ -190,6 +199,9 @@ func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discov
 	}
 	if discovery != nil && len(discovery.Inferred.UnstagedReads) != 0 {
 		result.Notes = append(result.Notes, "possible unstaged reads at "+strings.Join(discovery.Inferred.UnstagedReads, ", ")+". Check before adding --input DEST=PATH")
+	}
+	if note := unusedLocks(discovery); note != "" {
+		result.Notes = append(result.Notes, note)
 	}
 	if discovery != nil && discovery.Inferred.Partial {
 		result.Notes = append(result.Notes, "partial dependency scan, check for other required files and imports")

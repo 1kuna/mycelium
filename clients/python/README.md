@@ -212,6 +212,10 @@ Each group lists `machines`, a target string like `linux/arm64/cuda`,
 `eligible` and any `reason` or `resource_wait`. If no route is eligible,
 read the report in `EntryPreparationError.receipt`.
 
+The CLI detects the project's lock. If it cannot tell which one the command
+needs, pass `lock="requirements.txt"`, or `lock="none"` for installed tools.
+Use the same value for preview, qualification and retries.
+
 Use the same scheduling options for preview and submission with either
 `run_command` or `run_entry`. For spare capacity, pass `priority="low"`
 and `preemptible=True` when restarting from scratch is safe. A job with

@@ -1,12 +1,14 @@
 package author
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -94,6 +96,7 @@ type PortableOptions struct {
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
 	Command, Outputs    []string
+	Lock                string // a root lock file, "none", or empty to detect
 	Project, GPU, Needs string
 	CPU                 int
 	Resolve             bool
@@ -126,11 +129,25 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	tool := commandTool(ctx, root, command[0])
-	family, python := commandRuntime(tool)
+	_, python := commandRuntime(path.Base(tool))
+	lock, unused := cmd.Lock, []string(nil)
+	if lock == "" {
+		if lock, unused, err = commandLock(ctx, root, tool); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+		}
+	}
+	const without = ", or add --lock none before -- to use the worker's own tools"
 	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
-		Lock: commandLock(root, family), Python: python, Resumable: cmd.Resumable})
+		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
+	if errors.Is(err, errPythonVersion) {
+		return contract.Submission{}, nil, refusal(64, fmt.Sprintf("portable command: cannot tell the Python version for %s, commit a .python-version file such as 3.12, set requires-python in pyproject.toml, start the command with python3.X", lock)+without)
+	}
 	if err != nil {
-		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
+		reason := strings.TrimPrefix(err.Error(), "init: ")
+		if cmd.Lock == "" && lock != "" {
+			reason += without
+		}
+		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
@@ -145,6 +162,11 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	cmd.Discovery.tool = tool
+	cmd.Discovery.detectedLock = ""
+	if cmd.Lock == "" {
+		cmd.Discovery.detectedLock = e.Environment.LockFile
+	}
+	cmd.Discovery.Observed.UnusedLocks = unused
 	if cmd.VerifiedOnly && len(cmd.References) == 0 {
 		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
 	}
@@ -183,11 +205,20 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		for _, name := range files {
 			info, err := os.Lstat(name)
 			if err != nil || !info.Mode().IsRegular() {
-				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name)
+				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name+without)
 			}
 		}
 		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
-			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", "))
+			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", ")+without)
+		}
+	}
+	if !strings.ContainsAny(command[0], "/\\") {
+		locked := e.Environment
+		if err := attachLock(&locked, root); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
+		}
+		if !provided(locked, command[0]) {
+			requireTool(&e.spec, command[0])
 		}
 	}
 	if err := e.validate(); err != nil {

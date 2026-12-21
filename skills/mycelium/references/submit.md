@@ -56,8 +56,26 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   workers. Top-level `.myce-` names are reserved. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
   private files. Myce refuses common credential files and arguments.
-  It detects uv and Pixi locks, npm locks for Node commands, and Python
-  pylock.toml or requirements.txt with a project Python version.
+  It detects committed locks in the project root. Python commands,
+  including `pytest` and `torchrun`, use `uv.lock` or `pixi.lock`, then
+  `pylock.toml`, then `requirements.txt`. Node commands, including `npm` and
+  `tsx`, use `package-lock.json` first. Shells, `make`, `just` and `env` use
+  `uv.lock` or `pixi.lock`, or else the only other lock. Any other tool uses
+  only `uv.lock` or `pixi.lock`. A project lock left out of a shell or other
+  tool appears in `discovery.observed.unused_environment_files` and in a note
+  on submission (`--id-only` and `--summary` submissions omit the note).
+  To choose for one command, add `--lock requirements.txt` or `--lock none`
+  before `--`, for example `myce run --lock none --wait -- bash run.sh`.
+  Myce asks for this when a shell command could use either a Python or an
+  npm lock. Repeat it with `--resolve`, `--qualify` and any retry.
+  With `requirements.txt`, `pylock.toml` or `package-lock.json`, the worker
+  must also have the command's own tool unless the lock is known to install
+  it: a Python or Node interpreter, an npm package's `bin` entry, or a pinned
+  `pytest` or `torch` for `pytest` and `torchrun`. For another locked Python
+  tool use `python3 -m TOOL`. With `uv.lock` or `pixi.lock` Myce doesn't
+  check for the tool, so list it with `--needs '{tools: [make]}'`.
+  A Python lock other than Pixi needs a version from `.python-version`,
+  `requires-python` or a command such as `python3.12`.
   A command such as `python3.12 measure.py` or a `#!/usr/bin/env python3.12`
   script selects that minor for a Python lock. Without a lock the worker
   needs that exact executable. Inside `uv run`, use `python` or a version
@@ -246,7 +264,8 @@ raise for it.
 
 Without an environment the command uses the worker's installed tools; list
 them in `needs.tools` so placement skips machines without them. For exact
-versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`.
+versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
+other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 
 Entries resolve `lock_file` from the project root (the folder holding
 `.mycelium/`). For `myce submit` or Python `client.submit(Path("job.yaml"))`,

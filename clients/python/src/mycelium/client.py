@@ -941,7 +941,7 @@ class Client:
 
     def run_command(self, args: Sequence[str], *,
                     mode: Literal["run", "resolve", "verified", "qualify"] = "run",
-                    summary: bool = False, resumable: bool = False,
+                    summary: bool = False, resumable: bool = False, lock: str | None = None,
                     needs: Mapping[str, Any] | None = None,
                     inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
                     references: Mapping[str, str | Path] | None = None,
@@ -966,6 +966,9 @@ class Client:
         priority, allow restart with preemptible=True or use checkpoints.
         deadline is an RFC3339 job deadline, distinct from the wait timeout.
 
+        The CLI detects the project's lock. Set lock to a lock file in the
+        project root to choose one, or to "none" for the worker's own tools.
+
         After preparation (including any trials), wait=False returns the job
         receipt. Otherwise wait for the final job with the given timeout and
         verify its outputs in out. Recovery and errors match run_entry.
@@ -981,6 +984,8 @@ class Client:
         flags = ["--portable"]
         if resumable:
             flags += ["--resumable"]
+        if lock is not None:
+            flags += ["--lock", lock]
         if mode == "qualify":
             flags += ["--qualify"]
         if mode in ("qualify", "verified"):
