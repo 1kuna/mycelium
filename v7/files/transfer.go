@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -162,6 +163,15 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if headers["Expect"] == "100-continue" {
+		// Go falls back to sending the body when ExpectContinueTimeout
+		// expires. Only the store can grant this sender the offset.
+		ready := make(chan struct{})
+		trace := &httptrace.ClientTrace{Got100Continue: sync.OnceFunc(func() { close(ready) })}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+		wait, cancel := context.WithCancel(ctx)
+		req.Body = &joiningBody{req.Body, ready, wait, cancel}
+	}
 	started := time.Now()
 	res, err := src.hc.Do(req)
 	if err != nil {
@@ -182,6 +192,30 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		stop()
 	}
 	return res, done, nil
+}
+
+type joiningBody struct {
+	io.ReadCloser
+	ready  <-chan struct{}
+	wait   context.Context
+	cancel context.CancelFunc
+}
+
+func (b *joiningBody) Read(p []byte) (int, error) {
+	if b.ready != nil {
+		select {
+		case <-b.ready:
+			b.ready = nil
+		case <-b.wait.Done():
+			return 0, b.wait.Err()
+		}
+	}
+	return b.ReadCloser.Read(p)
+}
+
+func (b *joiningBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
 }
 
 type ticker struct {

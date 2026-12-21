@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -197,7 +198,8 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 	ref := refOf(data)
 	base := q.srv.Client().Transport.(*http.Transport).Clone()
 	base.MaxConnsPerHost = 1
-	base.ExpectContinueTimeout = maxRetransmit
+	// Force the HTTP transport's fallback before the final reply arrives.
+	base.ExpectContinueTimeout = time.Nanosecond
 	t.Cleanup(base.CloseIdleConnections)
 	var resent atomic.Bool
 	var heads int
@@ -239,7 +241,9 @@ type takeoverBody struct {
 
 func (b takeoverBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.takeover()
+	if n > 0 {
+		b.takeover()
+	}
 	return n, err
 }
 
@@ -303,6 +307,8 @@ func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
 		next := rivalTransport(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodPatch {
 				offsets = append(offsets, req.Header.Get("Upload-Offset"))
+				// This in-process transport stands in for net/http.
+				httptrace.ContextClientTrace(req.Context()).Got100Continue()
 			}
 			rec := httptest.NewRecorder()
 			route.ServeHTTP(rec, req)
