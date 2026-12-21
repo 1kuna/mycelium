@@ -393,7 +393,7 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 		switch {
 		case s.MemoryStale || !hasRAM:
 			reason = "missing_confirmation"
-		case !proven || room < p.admittedRAM:
+		case !proven || room == 0:
 			reason = "reduced_headroom"
 			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
 				reason = "renewed_pressure"
@@ -443,5 +443,8 @@ func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
 		return false
 	}
 	room, proven := w.buildHeadroom(s, true)
-	return proven && room >= p.admittedRAM
+	// The memory limit was all spare RAM at admission. MemAvailable
+	// already accounts for the running build. Requiring the whole limit
+	// again would stop a build as soon as it used any of its own budget.
+	return proven && room > 0
 }
