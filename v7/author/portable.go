@@ -951,6 +951,7 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 	// Read only the Mach-O headers, never symbol tables or code. Limit a
 	// universal image's index to the inspected prefix, but read each header
 	// at its actual offset inside this archive member.
+	specialized := errors.New("executable requires CPU features the worker inventory cannot verify, include a generic x86_64 or arm64 Mac build")
 	addMac := func(data []byte, slice *macho.FatArchHeader) error {
 		var mac macho.FileHeader
 		if _, err := binary.Decode(data, binary.LittleEndian, &mac); err != nil || mac.Magic != macho.Magic64 || mac.Type != macho.TypeExec {
@@ -960,11 +961,15 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 			return unsupported
 		}
 		t := target{OS: "darwin"}
-		switch mac.Cpu {
-		case macho.CpuAmd64:
+		// mach/machine.h defines the ALL subtypes. A plain GOARCH
+		// cannot promise a specialized subtype such as x86_64h.
+		switch {
+		case mac.Cpu == macho.CpuAmd64 && mac.SubCpu == 3: // CPU_SUBTYPE_X86_64_ALL
 			t.Arch = "amd64"
-		case macho.CpuArm64:
+		case mac.Cpu == macho.CpuArm64 && mac.SubCpu == 0: // CPU_SUBTYPE_ARM64_ALL
 			t.Arch = "arm64"
+		case mac.Cpu == macho.CpuAmd64 || mac.Cpu == macho.CpuArm64:
+			return specialized
 		default:
 			return unsupported
 		}
@@ -993,9 +998,15 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		if offset < tableEnd || slice.Size < uint32(len(data)) || offset+int64(slice.Size) > file.Size() {
 			return unsupported
 		}
-		if _, err := file.ReadAt(data[:], offset); err != nil || addMac(data[:], &slice) != nil {
+		if _, err := file.ReadAt(data[:], offset); err != nil {
 			return unsupported
 		}
+		if err := addMac(data[:], &slice); err != nil && err != specialized {
+			return err
+		}
+	}
+	if len(s.Targets) == 0 {
+		return specialized
 	}
 	return nil
 }

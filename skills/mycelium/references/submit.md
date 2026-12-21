@@ -18,8 +18,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Omit `--summary` for file and tool discovery or individual trial details.
   Direct project executables are checked in the frozen archive. Linux ELF
   and macOS binaries narrow placement by OS and CPU architecture. For a
-  universal Mac executable, Mycelium checks the x86-64 and arm64 slices
-  against the file's architecture table. A matching target still needs
+  universal Mac executable, Mycelium checks each slice against the
+  architecture table. Include generic x86-64 or arm64 slices. A specialized
+  slice such as x86_64h cannot qualify a generic worker. A matching target still needs
   compatible libraries and drivers. If a worker has no matching build,
   blocked rows name the worker OS, architecture and requested backend.
   Review `discovery.observed` for files, inputs and locks. The CLI infers

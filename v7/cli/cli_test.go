@@ -1504,19 +1504,30 @@ func TestPortableUniversalExecutable(t *testing.T) {
 	if err := os.WriteFile("mismatched", image, 0755); err != nil {
 		t.Fatal(err)
 	}
+	// A Haswell-only slice cannot satisfy a generic amd64 target. Its
+	// presence must not prevent using the portable arm64 slice.
+	binary.LittleEndian.PutUint32(image[arm+4:], uint32(macho.CpuArm64))
+	binary.BigEndian.PutUint32(image[12:], 8)
+	binary.LittleEndian.PutUint32(image[4096+8:], 8)
+	if err := os.WriteFile("hybrid", image, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("specialized", image[4096:8192], 0755); err != nil {
+		t.Fatal(err)
+	}
 	commitProject(t, dir)
 	arches := []contract.ExecutionTarget{{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
-	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:]} {
+	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:], "hybrid": arches[1:]} {
 		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name)
 		f.mu.Lock()
 		body := f.bodies["POST /api/resolve"]
 		f.mu.Unlock()
 		var request adviceRequest
 		if code != 0 || json.Unmarshal([]byte(body), &request) != nil || request.Spec == nil || !slices.Equal(request.Spec.Targets, want) {
-			t.Fatalf("%s native targets: %d %s %s", name, code, diagnostic, body)
+			t.Fatalf("%s native targets: %d %s %.500s", name, code, diagnostic, body)
 		}
 	}
-	for _, name := range []string{"truncated", "mismatched"} {
+	for _, name := range []string{"truncated", "mismatched", "specialized"} {
 		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name); code != 64 || !strings.Contains(diagnostic, "executable") {
 			t.Fatalf("accepted invalid universal image %s: %d %s", name, code, diagnostic)
 		}
