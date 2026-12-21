@@ -271,6 +271,15 @@ func (w *worker) run(ctx context.Context) error {
 	// Send recovered custody even if the first device memory reading blocks.
 	// The queue withholds new placements until it sees the RAM pool.
 	go w.sampleLoop(sampling)
+	if watcher, ok := w.cfg.API.(interface {
+		WatchCheckins(context.Context, contract.WorkerSession, func())
+	}); ok {
+		go func() {
+			if w.awaitBound(sampling) {
+				watcher.WatchCheckins(sampling, contract.WorkerSession{Machine: w.cfg.Node.Host, Session: w.session}, w.poke)
+			}
+		}()
+	}
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)

@@ -57,6 +57,7 @@ const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
 type Queue struct {
+	checkinHints
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	buildTiers      map[string]int // current competing recipes on a private check-in image
 	cfg             Config
@@ -531,6 +532,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	granted         []contract.WorkerSession // notify only after publication
 	frontier        *[]jobTask
 	family          *familyFold
 	q               *Queue
@@ -599,6 +601,7 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.install()
+	q.wake(w.granted)
 	return nil
 }
 

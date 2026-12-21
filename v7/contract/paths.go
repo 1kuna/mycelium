@@ -55,6 +55,7 @@ const (
 	RouteDemand         = "POST /api/workers/demand"
 	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
 	RouteCheckin        = "POST /api/workers/checkin"
+	RouteCheckinHint    = "POST /api/workers/checkin-hint" // WorkerSession -> bool
 	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
 	RoutePipelineSettle = "POST /api/workers/pipeline/settle"
 	RouteComplete       = "POST /api/workers/complete"

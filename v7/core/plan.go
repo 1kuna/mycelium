@@ -64,14 +64,15 @@ func (q *Queue) planPass() error {
 	if err := q.syncPipelineResidents(); err != nil {
 		return err
 	}
-	publish, err := q.local().stagePlan()
+	publish, hints, err := q.local().stagePlan()
 	if err == nil {
 		publish()
+		q.wake(hints)
 	}
 	return err
 }
 
-func (q decision) stagePlan() (func(), error) {
+func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
@@ -80,12 +81,22 @@ func (q decision) stagePlan() (func(), error) {
 
 	publish, err := q.apply(p)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	// A grant can depend on finishing a build first. Wake only for a new
+	// selection, never for a repeated plan while the worker is preparing.
+	var hints []contract.WorkerSession
+	for _, m := range snap.Machines {
+		before, after := q.plan.Prewarm[m.ID], p.Prewarm[m.ID]
+		if after != nil && (before == nil || before.Key != after.Key) ||
+			p.Prefetch[m.ID] != "" && p.Prefetch[m.ID] != q.plan.Prefetch[m.ID] {
+			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
+		}
 	}
 	return func() {
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
-	}, nil
+	}, hints, nil
 }
 
 // Views can see a completed trial before the next planning pass. Share
@@ -565,6 +576,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
+	w.granted = append(w.granted, contract.WorkerSession{Machine: st.Machine, Session: m.rec.Session})
 	wj.ReplacementRelease = nil
 	wj.YieldTo = ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1

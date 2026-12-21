@@ -44,7 +44,7 @@ func TestCommandProducers(t *testing.T) {
 		// Read-only routes and submux mounts.
 		contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
-		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
+		contract.RouteWait, contract.RouteCheckinHint, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
 		contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,

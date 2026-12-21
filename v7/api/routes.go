@@ -63,6 +63,7 @@ func (s *server) routes() {
 	}
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
+	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
 	m.HandleFunc(contract.RouteComplete, s.complete)
 	m.HandleFunc(contract.RoutePipelinePull, s.pipelinePull)
 	m.HandleFunc(contract.RoutePipelineSettle, s.pipelineSettle)
@@ -399,16 +400,20 @@ func (s *server) advice(route string, f contract.AdviceFunc) {
 				reply(w, out)
 				return
 			}
+			s.probes.Store(changed, v.ToolChecks)
 			if deadline == nil {
 				allowance := contract.SilentPeriods * contract.IdlePeriod
 				for _, m := range v.Machines {
 					if _, waiting := v.ToolChecks[m.ID]; waiting {
 						allowance = max(allowance, m.Allowance)
+						// Ask once. The worker reports the result when its probe finishes.
+						if h := s.o.CheckinHints; h != nil {
+							h.WakeCheckin(contract.WorkerSession{Machine: m.ID, Session: m.Session})
+						}
 					}
 				}
 				deadline = time.After(allowance)
 			}
-			s.probes.Store(changed, v.ToolChecks)
 			select {
 			case <-r.Context().Done():
 				return
@@ -472,6 +477,31 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- workers ------------------------------------------------------------
+
+func (s *server) checkinHint(w http.ResponseWriter, r *http.Request) {
+	var id contract.WorkerSession
+	r.Body = http.MaxBytesReader(w, r.Body, contract.ControlBytes)
+	if !decodeWorker(w, r, &id) {
+		return
+	}
+	if id.Machine == "" || id.Session == "" {
+		fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+		return
+	}
+	if s.o.CheckinHints == nil {
+		fail(w, refusal(http.StatusNotFound, "route_unknown"))
+		return
+	}
+	wake, stop := s.o.CheckinHints.WatchCheckin(id)
+	defer stop()
+	select {
+	case <-r.Context().Done():
+	case <-wake:
+		reply(w, true)
+	case <-time.After(contract.CheckinHintWait):
+		reply(w, false)
+	}
+}
 
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin

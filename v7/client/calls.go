@@ -145,6 +145,28 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: true}, &reply)
 }
 
+// WatchCheckins runs independently of the worker's control exchanges.
+// A queue without hints, or a lost connection, leaves the timer in charge.
+func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, wake func()) {
+	body, _ := json.Marshal(id)
+	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait, singleAttempt: true}
+	for ctx.Err() == nil {
+		var early bool
+		if err := c.do(ctx, r, &early); err != nil {
+			if !r.queueUnavailable(err) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+		} else if early {
+			wake()
+		}
+	}
+}
+
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {
 	return c.worker(ctx, "/api/workers/complete", r, nil)
 }

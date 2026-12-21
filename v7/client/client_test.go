@@ -313,6 +313,47 @@ type recoveryTransport func(*http.Request) (*http.Response, error)
 
 func (f recoveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestCheckinHintsAfterReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := contract.WorkerSession{Machine: "m", Session: "worker"}
+		start := time.Now()
+		var calls, wakes int
+		send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			var got contract.WorkerSession
+			if r.Method+" "+r.URL.Path != contract.RouteCheckinHint || r.Header.Get(contract.WorkerProtocolHeader) != contract.WorkerProtocol ||
+				json.NewDecoder(r.Body).Decode(&got) != nil || got != id {
+				t.Fatal("expected one worker session and no control data")
+			}
+			calls++
+			status, body := http.StatusOK, "false"
+			switch calls {
+			case 1:
+				return nil, io.ErrUnexpectedEOF
+			case 2:
+				if time.Since(start) < contract.IdlePeriod {
+					t.Fatal("retried a lost hint without backoff")
+				}
+				<-time.After(contract.CheckinHintWait)
+			case 3:
+				body = "true"
+			case 4:
+				status, body = http.StatusNotFound, "{}" // older queue
+			default:
+				t.Fatal("kept trying after a downgrade")
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: send}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WatchCheckins(t.Context(), id, func() { wakes++ })
+		if calls != 4 || wakes != 1 {
+			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
+		}
+	})
+}
+
 func TestInterruptedDownloadRecoversAfterLongQueueRestart(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {

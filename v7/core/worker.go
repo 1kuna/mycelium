@@ -6,12 +6,38 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
+
+// Only an outstanding wait holds memory. Missing a hint costs at most
+// the usual check-in interval. A late disconnect cannot remove a new wait.
+type checkinHints struct{ waits sync.Map }
+
+func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
+	c := make(chan struct{}, 1)
+	h.waits.Store(id, c)
+	return c, func() { h.waits.CompareAndDelete(id, c) }
+}
+
+func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
+	if waiter, ok := h.waits.Load(id); ok {
+		select {
+		case waiter.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *checkinHints) wake(ids []contract.WorkerSession) {
+	for _, id := range ids {
+		h.WakeCheckin(id)
+	}
+}
 
 // Check-in periods: about a second while anything changes for the machine,
 // longer when nothing does. Placement and controls use the measured allowance.

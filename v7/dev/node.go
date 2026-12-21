@@ -242,6 +242,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 		o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	}
 	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
+	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)

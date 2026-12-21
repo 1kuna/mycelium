@@ -575,6 +575,29 @@ func TestCommandReferencePlacement(t *testing.T) {
 	resolve("unverified")
 }
 
+// Arm both queue implementations before the same decision. A disconnected
+// wait might finish after the replacement is already listening.
+func watchPlanHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
+	t.Helper()
+	id := contract.WorkerSession{Machine: c.Machine, Session: c.Session}
+	_, disconnected := hints.WatchCheckin(id)
+	ready, stop := hints.WatchCheckin(id)
+	disconnected()
+	t.Cleanup(stop)
+	id.Session += "-retired"
+	stale, retire := hints.WatchCheckin(id)
+	t.Cleanup(retire)
+	return func(want int) {
+		t.Helper()
+		if len(ready) != want || len(stale) != 0 {
+			t.Fatalf("%T check-in hints current=%d (want %d) retired=%d", hints, len(ready), want, len(stale))
+		}
+		if want == 1 {
+			<-ready
+		}
+	}
+}
+
 func TestCommandPlanning(t *testing.T) {
 	for _, count := range []int{1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -601,8 +624,12 @@ func TestCommandPlanning(t *testing.T) {
 			checkinCommand(t, r, c, 2)
 			f = workerChoices(r, 2)
 			e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
+			standalone := watchPlanHints(t, e.q, c)
+			member := watchPlanHints(t, &Member{exec: r}, c)
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
+			standalone(1)
+			member(1)
 			want := e.q.plan
 			comparePlans(t, got, want)
 			if len(got.Starts) != 1 {
@@ -688,6 +715,8 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	must(t, e.q.prepareSubmission(e.ctx, a))
 	// The planner breaks ties by ID. Freeze the same IDs in both inputs.
 	a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return derivedID(choices.Seed, "job", uint64(i)) })
+	standalone := watchPlanHints(t, e.q, workerRound(1))
+	member := watchPlanHints(t, &Member{exec: r}, workerRound(1))
 	e.q.lockForPlan()
 	_, err := e.q.local().admit(a, nil)
 	e.q.mu.Unlock()
@@ -695,6 +724,8 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	other := planCopy(t, r)
 	req := command.Request{Op: command.Replicas}
 	receipt, facts := jobCommandAt(t, r, req, s, choices)
+	standalone(1)
+	member(1)
 	in, raw := captureAdmin(t, req, s)
 	x, _, err := other.begin(t.Context(), in, bytes.NewReader(raw), facts, true)
 	must(t, err)
@@ -1279,9 +1310,23 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				}
 				return nil
 			}))
+			standalone, member := watchPlanHints(t, e.q, c), watchPlanHints(t, r, c)
+			if class == "experiment" {
+				// Offer the higher priority build without a grant. Repeating
+				// its selection on the next pass must not wake the worker again.
+				must(t, e.q.planPass())
+				comparePlans(t, replayPlan(t, r, 2), e.q.plan)
+				standalone(1)
+				member(1)
+				e.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(e.clock.Now()))
+			}
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
 			comparePlans(t, got, e.q.plan)
+			if class == "experiment" {
+				standalone(0)
+				member(0)
+			}
 			if class == "" {
 				if len(got.Starts) != 1 || got.Starts[0].Expected["ram"] == 0 {
 					t.Fatalf("missing competing grant: %+v", got.Reasons)

@@ -76,6 +76,7 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
+	hints                              []contract.WorkerSession
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -151,11 +152,12 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
 			return err
 		}}
-		publish, err := d.stagePlan()
+		publish, hints, err := d.stagePlan()
 		if err != nil {
 			return err
 		}
 		publish()
+		p.hints = hints
 		p.mergeResidents(residents)
 		h.remember(q.plan)
 		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {

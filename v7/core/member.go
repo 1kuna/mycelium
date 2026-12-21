@@ -262,6 +262,12 @@ func (m *Member) SetSetting(ctx context.Context, key string, value []byte) error
 	return m.request(ctx, req, nil, 0, false, nil)
 }
 
+func (m *Member) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
+	return m.exec.WatchCheckin(id)
+}
+
+func (m *Member) WakeCheckin(id contract.WorkerSession) { m.exec.WakeCheckin(id) }
+
 func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	if m.seal != nil && c.TerminalGeneration != m.seal.Generation {
 		return contract.CheckinReply{Seal: m.seal}, nil

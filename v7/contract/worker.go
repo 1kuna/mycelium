@@ -409,6 +409,21 @@ type CheckinBinding struct {
 	Replayed   bool   `json:"replayed,omitempty"`
 }
 
+// WorkerSession addresses an optional early check-in. A hint carries no
+// work, does not renew custody and never replaces a scheduled check-in.
+type WorkerSession struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+}
+
+const CheckinHintWait = 25 * time.Second
+
+// CheckinHints is transient, outside both the ledger and frozen replies.
+type CheckinHints interface {
+	WatchCheckin(WorkerSession) (<-chan struct{}, func())
+	WakeCheckin(WorkerSession)
+}
+
 // PrefetchRequest binds a speculative read to the worker selected by the queue.
 type PrefetchRequest struct {
 	Machine string `json:"machine"`
