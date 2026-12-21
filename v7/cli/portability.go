@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -112,7 +111,8 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 			}
 			return finish(fmt.Errorf("%s: %w", label, err))
 		}
-		if extension != "" {
+		// Only older replies need a separate evidence lookup.
+		if extension != "" && !report.ParityChecked {
 			rows, loaded := approvals[project]
 			if project != "" && !loaded {
 				if err := c.Call(ctx, http.MethodGet, "/api/parity?project="+url.QueryEscape(project), nil, &rows); err != nil {
@@ -121,7 +121,8 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 				approvals[project] = rows
 			}
 			extensionName, _, _ := strings.Cut(extension, "@")
-			showParity(&report, project, "extension:"+extensionName, rows)
+			work := "extension:" + extensionName
+			report.ShowParity(project, work, contract.ApprovedKinds(rows, project, work))
 		}
 		if summary {
 			add(label, portabilitySummary(report), nil)
@@ -130,41 +131,6 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 		}
 	}
 	return finish(nil)
-}
-
-var plainProjectArg = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-// One wildcard variant can run on several concrete kinds. Approval follows
-// the granted kind, independently of current availability and native checks.
-func showParity(report *env.PortabilityReport, project, work string, rows []contract.ParityApproval) {
-	kinds := contract.ApprovedKinds(rows, project, work)
-	projectArg := project
-	if !plainProjectArg.MatchString(project) {
-		projectArg = "PROJECT"
-	}
-	action := "after comparing outputs: myce parity add --project " + projectArg + " --work " + work + " --evidence JOB_ID"
-	for i := range report.Targets {
-		t := &report.Targets[i]
-		if project == "" {
-			t.Parity = "check parity with --project PROJECT"
-			continue
-		}
-		t.Parity = ""
-		for j := range t.Hosts {
-			h := &t.Hosts[j]
-			target := cmp.Or(h.Target, &t.Target)
-			if target.OS == "" || target.Arch == "" || target.Platform == "" {
-				h.Parity = "unknown"
-				continue
-			}
-			if target.ApprovedBy(kinds) {
-				h.Parity = "recorded"
-				continue
-			}
-			h.Parity = "missing"
-			t.Parity = action
-		}
-	}
 }
 
 func targetLabel(t contract.ExecutionTarget) string {

@@ -284,7 +284,7 @@ func TestMemberFailover(t *testing.T) {
 				Stages: []contract.PipelineStage{{Name: "stage", Job: spec("app"), Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
 				Tasks:  []contract.PipelineTask{{Key: "one"}},
 			}}
-			if r := previewMemberPipeline(t, view, pipeline); len(r.Targets) != 0 || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Problem, "single-writer") {
+			if r := previewSpec(t, view, pipeline); len(r.Targets) != 0 || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Problem, "single-writer") {
 				t.Errorf("multi-member pipeline preview: %+v", r)
 			}
 		}

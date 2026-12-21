@@ -72,7 +72,7 @@ func TestReturnedMemberPipelineMeasuredStaging(t *testing.T) {
 	must(t, err)
 }
 
-func previewMemberPipeline(t *testing.T, view contract.View, s contract.Spec) environment.ResolveReport {
+func previewSpec(t *testing.T, view contract.View, s contract.Spec) environment.ResolveReport {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{"spec": s})
 	must(t, err)
@@ -103,7 +103,7 @@ func TestReturnedMemberPipelineProductionRank(t *testing.T) {
 		}}
 	before, err := m.View(ctx)
 	must(t, err)
-	if r := previewMemberPipeline(t, before, pipeline); len(r.Resolved) != 1 || len(r.Findings) != 0 {
+	if r := previewSpec(t, before, pipeline); len(r.Resolved) != 1 || len(r.Findings) != 0 {
 		t.Fatalf("resident on single-writer queue: %+v", r)
 	}
 	parent, err := m.Submit(ctx, contract.SubmitRequest{Spec: pipeline})

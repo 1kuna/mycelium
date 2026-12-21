@@ -2003,7 +2003,7 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 			return nil
 		}
 		l := desc.Header.Launch
-		checkParity := enforceParity && !l.CheckOnly && needsProductionParity(l.Class, l.Extension)
+		checkParity := enforceParity && !l.CheckOnly && l.Extension.NeedsProductionParity(l.Class)
 		var q Queue
 		if state, _ := v.Projection().(*plannerState); state != nil && state.index == root.Index {
 			q.policy, q.approvals = state.policy, state.approvals

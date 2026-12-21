@@ -97,6 +97,11 @@ protects future starts while running attempts finish. Single-variant
 extensions, plain commands and legacy replicated placement still rely on
 authored target restrictions (#3123).
 
+In v8, `myce spec check --resolve` checks this approval before offering a
+production target. When approval is the missing step, the report names the
+execution kind and returns a `parity_required` hold. Approval can change
+after preview. The queue checks it again before delivery.
+
 ```sh
 myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as
 myce parity add --project transcribe --work extension:asr --kind cuda --evidence JOB_ID  # a broader kind

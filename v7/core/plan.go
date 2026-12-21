@@ -360,12 +360,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	return v
 }
 
-func needsProductionParity(class string, x *contract.Extension) bool {
-	return class == "production" && x != nil && x.ProductionParityRequired
-}
-
 func productionKinds(rows []contract.ParityApproval, project, class string, x *contract.Extension) []string {
-	if !needsProductionParity(class, x) {
+	if !x.NeedsProductionParity(class) {
 		return nil
 	}
 	return contract.ApprovedKinds(rows, project, "extension:"+x.Name)

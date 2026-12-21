@@ -2238,11 +2238,17 @@ entries:
 
 func TestExtensionPortabilityParity(t *testing.T) {
 	var reads atomic.Int32
+	var snapshot atomic.Bool
 	linux := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
 	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/portability":
+			if snapshot.Load() {
+				send(w, env.PortabilityReport{ParityChecked: true, FleetTargets: []contract.ExecutionTarget{linux},
+					Targets: []env.PortabilityTarget{{Hosts: []env.PortabilityHost{{Target: &linux, Admission: "eligible", Parity: "recorded"}}}}})
+				return
+			}
 			send(w, env.PortabilityReport{FleetTargets: []contract.ExecutionTarget{linux, mac},
 				Targets: []env.PortabilityTarget{{Parity: "generic reminder", Hosts: []env.PortabilityHost{
 					{Target: &linux, Admission: "eligible", Qualification: "qualified", Freshness: "fresh"},
@@ -2293,6 +2299,12 @@ func TestExtensionPortabilityParity(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || reads.Load() != 1 ||
 		reports["test"].Targets[0].Hosts[1].Parity != "recorded" || reports["second"].Targets[0].Hosts[1].Parity != "missing" {
 		t.Fatalf("exit %d, %d parity reads: %s %s", code, reads.Load(), out, diagnostic)
+	}
+	snapshot.Store(true)
+	reads.Store(0)
+	out, diagnostic, code = runCLI(t, server.URL, "", "portability", "--extension", "test@1", "--project", "demo", "--summary")
+	if code != 0 || reads.Load() != 0 || !strings.Contains(out, "parity recorded") || strings.Contains(out, "parity missing") {
+		t.Fatalf("replaced queue snapshot: %d reads, %s %s", reads.Load(), out, diagnostic)
 	}
 }
 

@@ -317,6 +317,9 @@ func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.
 		}
 	}
 	if !slices.ContainsFunc(report.Targets, func(t env.ResolveTarget) bool { return t.Eligible }) {
+		if h := report.Hold; h != nil && h.Kind == contract.ReasonParityRequired {
+			return fmt.Errorf("%s: %s. %s", path, h.Detail, h.Next)
+		}
 		return fmt.Errorf("%s: no eligible target; check targets[].reason and findings", path)
 	}
 	return nil

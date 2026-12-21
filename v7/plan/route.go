@@ -331,8 +331,7 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		}
 	}
 	if target, missing := missingApproval(j.v, v, m); missing {
-		detail := fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform)
-		b := p.reason(contract.ReasonParityRequired, m.v.ID, nil, detail)
+		b := ParityRequired(m.v.ID, target)
 		r.block = &b
 		return r
 	}
@@ -850,6 +849,12 @@ func (r *route) startOr(t time.Time) time.Time {
 }
 
 func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
+
+// ParityRequired explains the same missing comparison in preview and placement.
+func ParityRequired(machine string, target contract.ExecutionTarget) contract.Reason {
+	detail := fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform)
+	return baseReason(contract.ReasonParityRequired, machine, detail)
+}
 
 // Approval follows the concrete execution lane, including guest OS and architecture.
 func missingApproval(j *contract.JobView, v *contract.Variant, m *machine) (contract.ExecutionTarget, bool) {

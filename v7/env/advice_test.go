@@ -692,6 +692,44 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 	}
 }
 
+func TestResolveProductionApprovalByKind(t *testing.T) {
+	view := fleet()
+	x := fixtureExtension(t, "true")
+	x.Files = nil // preview carries the frozen recipe, without its source files
+	x.Variants = append(x.Variants, x.Variants[0])
+	for i := range x.Variants {
+		m := &view.Machines[i]
+		m.Inventory.Sandbox = []string{"bwrap", "seatbelt"}
+		x.Variants[i].Target = contract.ExecutionTarget{OS: m.Inventory.Kind.OS, Arch: m.Inventory.Kind.Arch, Platform: "cpu"}
+	}
+	body, err := json.Marshal(resolveRequest{Recipe: x, Spec: contract.Spec{
+		Project: "p", Extension: "fixture@1", Class: "production",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		out, err := Resolve(t.Context(), body, view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := out.(ResolveReport)
+		if r.Hold != nil || len(r.Resolved) != want || len(r.Targets) != 2 || !r.Targets[1].Eligible ||
+			want == 1 && (r.Targets[0].Eligible || !strings.Contains(r.Targets[0].Reason, "linux/amd64/cpu")) {
+			t.Fatalf("expected %d approved routes, got %+v", want, r)
+		}
+	}
+	check(2) // legacy placement
+	view.ApprovedKinds = func(project, work string) []string {
+		if project != "p" || work != "extension:fixture" {
+			t.Fatal("incorrect approval scope", project, work)
+		}
+		return []string{"mac,arm"}
+	}
+	check(1)
+}
+
 func TestPortabilityByMachineKind(t *testing.T) {
 	x := fixtureExtension(t, "true")
 	v := fleet()

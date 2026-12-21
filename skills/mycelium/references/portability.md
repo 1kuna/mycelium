@@ -46,6 +46,11 @@ project approved that kind for the extension name, across versions. Check
 `myce parity list --project PROJECT` for the evidence. `missing` calls for
 comparison and `unknown` means the execution target is incomplete.
 
+On v8 single-writer queues, preview a production entry with
+`myce run --entry NAME --resolve` and its intended inputs. If the result is
+`parity_required`, check the named execution kind. A working native check
+alone cannot approve production. A queued job can wait under its existing ID.
+
 For production, compare outputs on the new kind of machine. Verify
 `execution_target` on the successful physical job and record the evidence
 with `myce parity add --project PROJECT --work extension:NAME --evidence JOB_ID`.

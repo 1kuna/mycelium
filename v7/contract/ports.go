@@ -104,6 +104,9 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// Approval for the execution kind at this snapshot. Legacy replicated
+	// placement relies on authored targets and leaves the lookup nil.
+	ApprovedKinds func(project, work string) []string `json:"-"`
 	// A queue-level refusal precedes worker placement for resident stages.
 	PipelineRestriction string `json:"-"`
 	// Qualification waits for these workers' next inventory. A nonempty
