@@ -1120,6 +1120,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
+	q.legacyResume = q.legacyPlacement && s.f.Placement == 0
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
 	q.plan, q.planPolicyRevision = s.req.custodyBase.plan, s.req.custodyBase.planPolicyRevision
 	q.buildTiers = s.req.custodyBase.buildTiers

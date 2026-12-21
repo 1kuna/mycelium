@@ -45,10 +45,14 @@ func installPlanSnapshot(t *testing.T, dir string) *executor {
 
 func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	t.Helper()
+	return replayPlanAt(t, r, workerChoices(r, term))
+}
+
+func replayPlanAt(t *testing.T, r *executor, f command.Facts) contract.Plan {
+	t.Helper()
 	other := planCopy(t, r)
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
-	f := workerChoices(r, term)
 	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
@@ -75,10 +79,46 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	var h planHistory
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 		var err error
-		h, err = readPlan(v, term)
+		h, err = readPlan(v, f.Term)
 		return err
 	}))
 	return h.Plan
+}
+
+// The old command offered Linux even though only the reader was tested.
+// Replay must still produce that grant. A new decision
+// must leave this save on the Mac that wrote it.
+func TestMemberCheckpointCutover(t *testing.T) {
+	source := newEnv(t)
+	s := spec("orders")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	s.ResumeCompatibility = &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders",
+		Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, Environment: "none", ResultCheck: "restore"}}}
+	id := source.submit(s).ID
+	source.q.mu.Lock()
+	err := source.q.tx(func(w *txn) error {
+		w.job(id).Checkpoint = &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"generation-1/state": ref(2)},
+			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
+		return nil
+	})
+	source.q.mu.Unlock()
+	must(t, err)
+	r, journal, _ := migrateCommands(t, source)
+	must(t, journal.Close())
+	c := workerRound(1)
+	c.ControlBytes = contract.ControlBytes
+	c.Sample.Sequence = c.Round
+	c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+	checkinCommand(t, r, c, 2)
+	current := planCopy(t, r)
+	if p := replayPlan(t, r, 2); len(p.Starts) != 1 || p.Starts[0].Job != id {
+		t.Fatalf("historical plan changed: %+v", p.Reasons)
+	}
+	f := workerChoices(current, 2)
+	f.Placement = command.TestedRestores
+	if p := replayPlanAt(t, current, f); len(p.Starts) != 0 {
+		t.Error("new plan moved a save from an untested writer")
+	}
 }
 
 func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {

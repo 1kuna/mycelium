@@ -59,6 +59,7 @@ const DefaultFileRetention = 72 * time.Hour
 type Queue struct {
 	checkinHints
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
+	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
 	cfg             Config
 	db              *store.DB

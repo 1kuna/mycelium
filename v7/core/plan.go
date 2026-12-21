@@ -384,25 +384,43 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
-	// A nonportable save may cross targets only if both ends were tested.
-	// Recheck stored declarations accepted before validation at admission.
-	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
-		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
-		if rc := s.ResumeCompatibility; rc != nil && (v.LegacyPlan || s.ValidateResumeCompatibility(v.Variants, false) == nil &&
-			slices.ContainsFunc(rc.Targets, func(t contract.ResumeTarget) bool { return t.Target == c.Target })) {
-			for _, t := range rc.Targets {
-				if v.LegacyPlan || t.Target != c.Target {
-					v.ResumeTargets = append(v.ResumeTargets, t.Target)
-				}
-			}
-		}
-	}
+	v.ResumeTargets = q.resumeTargets(j, v.Variants)
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
 	}
 	return v
+}
+
+// Older submissions can predate restore validation. A nonportable save
+// stays on its writer unless both ends were tested with the frozen recipe.
+func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contract.ExecutionTarget {
+	c := j.Checkpoint
+	if c == nil || contract.PortableCheckpoint(c.Generation, c.Files) {
+		return nil
+	}
+	writer := c.Target
+	if !q.legacyResume && (writer.OS == "" || writer.Arch == "" || writer.Platform == "") {
+		return []contract.ExecutionTarget{} // never fill an unknown writer from the destination
+	}
+	targets := []contract.ExecutionTarget{writer}
+	rc := j.Spec.ResumeCompatibility
+	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants, false) != nil {
+		return targets
+	}
+	tested := q.legacyResume
+	for _, proof := range rc.Targets {
+		if !q.legacyResume && proof.Target == writer {
+			tested = true
+		} else {
+			targets = append(targets, proof.Target)
+		}
+	}
+	if !tested {
+		return targets[:1]
+	}
+	return targets
 }
 
 // jobView is one job as the planner sees it.

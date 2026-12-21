@@ -122,6 +122,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		return err
 	}
 	q, p, h := e.controlPlanImage(state, f)
+	q.legacyResume = q.legacyPlacement && f.Placement == 0
 	a.planning = p
 	if a.op == command.Tick {
 		return a.prepareTick(q, f)

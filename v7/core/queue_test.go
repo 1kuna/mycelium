@@ -4318,7 +4318,7 @@ func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
 	e.q.variants[j.ID] = []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}}}
 	check := func(want ...contract.ExecutionTarget) {
 		t.Helper()
-		if got := e.q.jobView(j, nil).ResumeTargets; !slices.Equal(got, want) {
+		if got := e.q.jobView(j, nil).ResumeTargets; got == nil || !slices.Equal(got, want) {
 			t.Errorf("resume targets %v, want %v", got, want)
 		}
 	}
@@ -4326,14 +4326,17 @@ func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
 	check(writer)
 	rc.Targets = append(rc.Targets, proof(writer))
 	check(writer, reader)
+	j.Checkpoint.Target.Arch = "" // A missing writer fact must not match every architecture.
+	check()
+	j.Checkpoint.Target = writer
 	rc.Targets[0].Target.Arch = ""
 	check(writer)
 	rc.Targets[0] = proof(reader)
 	rc.Targets[0].Environment = "old-lock"
 	check(writer)
-	e.q.legacyPlacement = true
+	e.q.legacyResume = true
 	check(writer, reader, writer)
-	e.q.legacyPlacement = false
+	e.q.legacyResume = false
 	rc.Targets[0].Environment = "current-lock"
 	j.Spec.Environment.LockFile = "requirements.txt"
 	e.q.variants[j.ID][0].Environment = &contract.EnvironmentRecipe{Key: "current-lock"}
