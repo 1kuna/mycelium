@@ -388,7 +388,7 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
 
 
 def _schedule(grid, slots, replicas):
-    fixed = {k: v for k, v in grid.items() if "min_output_tokens" not in v}
+    fixed = {k: v for k, v in grid.items() if "min_output_tokens" not in v and "image_format" not in v}
     short = min((k for k in fixed if grid[k]["output_tokens"] <= 128), key=lambda k: grid[k]["prompt_tokens"])
     window = max(sum(v.values()) for v in fixed.values())
     full = max((k for k in fixed if 8 * grid[k]["prompt_tokens"] >= 7 * window),
@@ -495,10 +495,10 @@ def _unified_peak(receipt, sampled, limit):
         return max(charged, sampled, min(_COMPUTE_BYTES, limit))
     _positive(receipt, "launch_rss_bytes")
     # Unified worker counters can include nonresident GPU allocations and
-    # omit clean file pages. Cover every verified target and draft mapping
+    # omit clean file pages. Cover every verified GGUF mapping
     # alongside the worker charge, even if no sample caught them together.
     files = receipt["launch"]["sidecar"]["files"]
-    mapped = sum(ref["size_bytes"] for name, ref in files.items() if name.startswith(("target/", "draft/")))
+    mapped = sum(ref["size_bytes"] for name, ref in files.items() if name.lower().endswith(".gguf"))
     return max(charged + mapped, sampled, receipt["launch_rss_bytes"])
 
 

@@ -164,7 +164,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         return await http.post(f"/replica/{child}/{attempt}/launch", headers=self.worker_headers(gateway, child))
 
     @asynccontextmanager
-    async def worker(self, gateway, http, child, *, engine=None, render=None, tokenize=None):
+    async def worker(self, gateway, http, child, *, engine=None, render=None, tokenize=None, count=None):
         async def echo(request):
             turn = await request.json()
             return web.json_response({"model": turn["model"], "messages": turn["messages"]})
@@ -179,6 +179,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/v1/chat/completions", engine or echo)
         app.router.add_post("/apply-template", render or template)
         app.router.add_post("/tokenize", tokenize or tokens)
+        if count:
+            app.router.add_post("/v1/chat/completions/input_tokens", count)
         attempt = self.jobs[child]["attempt"]
         headers = self.worker_headers(gateway, child)
         protocols = (QUALIFIED_TURN_PROTOCOL,)
@@ -191,6 +193,63 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await ws.close()
                 await asyncio.wait_for(task, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "install the vision extra")
+    async def test_ocr_requires_a_measured_route_and_native_rendered_count(self):
+        fixture = self.fixture.fixture
+        fixture.reader()
+        fixture.job_id = "reader-eval"
+        with patch.object(self.client, "get"), patch.object(self.client, "status"):
+            recipe = fixture.grid_recipe("reader")
+        fixture.store.approve("team", recipe, fixture.store.generation)
+        projector = self.artifacts.parent / "projector"
+        projector.write_text(json.dumps("projector"))
+        blobs = json.loads(self.artifacts.read_text())
+        blobs[digest("projector")] = projector.name
+        self.artifacts.write_text(json.dumps(blobs))
+        messages = fixture.photo("82360")
+        requests, completions = [], []
+
+        async def count(request):
+            requests.append(await request.json())
+            return web.json_response(dict(object="response.input_tokens", input_tokens=reported))
+
+        async def engine(request):
+            completions.append(await request.json())
+            return web.json_response(dict(model="Reader"))
+
+        async with self.server() as (gateway, http):
+            catalog = await (await http.get("/v1/models", headers=AUTH)).json()
+            reader = next(m for m in catalog["data"] if m["id"] == "Reader")
+            coverage, = [p for p in reader["coverage"] if "image-png" in p["features"]]
+            self.assertEqual(coverage["max_image_pixels"], 64 * 24)
+            image = dict(model="Reader", context=1106, messages=messages)
+            self.assertEqual((await self.chat(http, messages=messages)).status, 422)
+            for refused in (fixture.photo("12345", "jpeg"), fixture.photo("12345", size=(65, 24)),
+                            messages * 2, [dict(messages[0], role="assistant")]):
+                self.assertEqual((await self.chat(http, **dict(image, messages=refused))).status, 422)
+            for url in ("file:///private/image.png", "https://invalid.test/private",
+                        "data:image/png;base64,private", "data:image/png;base64,YWJj"):
+                with patch.dict(messages[0]["content"][0]["image_url"], url=url):
+                    rejected = await self.chat(http, **image)
+                    self.assertEqual(rejected.status, 422)
+                    self.assertNotIn("private", await rejected.text())
+            self.assertFalse(self.submissions)
+            self.assertEqual((await self.chat(http, **image)).status, 503)
+            self.assertIn("processor/vision.gguf", self.submissions[0]["files"])
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine, count=count):
+                for reported in (None, True, 0, "1100", 1106):
+                    self.assertEqual((await self.chat(http, **image)).status, 422)
+                reported = 1100
+                self.assertEqual((await self.chat(http, **image, max_tokens=7)).status, 422)
+                self.assertFalse(completions)
+                reply = await self.chat(http, **image)
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(completions, [dict(requests[-1], max_tokens=6)])
+                self.assertEqual(requests[-1]["messages"], messages)
+            for path in gateway.directory.glob("*.json"):
+                self.assertNotIn("data:image/", path.read_text())
 
     async def test_agent_features_require_one_measured_combination_before_staging_and_reuse(self):
         tool = dict(type="function", function=dict(name="lookup", parameters={"type": "object"}))

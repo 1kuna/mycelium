@@ -28,6 +28,7 @@ class TurnProfile:
     input_bytes: int
     output_limit: int | None
     expected_tokens: float | None = None
+    image_pixels: int = 0
 
     def with_history(self, model, lengths):
         bucket = model, self.features, self.input_bytes.bit_length()
@@ -36,8 +37,11 @@ class TurnProfile:
             return bucket, replace(self, expected_tokens=total / count)
         return bucket, self
 
+    def matches(self, point):
+        return self.features.issubset(point["features"]) and self.image_pixels <= point.get("image_pixels", 0)
+
     def fits(self, cost):
-        return any(self.features.issubset(p["features"]) for p in cost["warm"])
+        return any(self.matches(p) for p in cost["warm"])
 
     def timing(self, cost, occupancy):
         # Older records only have token counts. Use the byte estimate for
@@ -48,7 +52,7 @@ class TurnProfile:
             if point["occupancy"] != occupancy:
                 continue
             size = point.get("input_bytes", 4 * point["prompt_tokens"])
-            if self.features.issubset(point["features"]):
+            if self.matches(point):
                 curves[frozenset(point["features"])].append((size, point))
             if "prefill_us" in point:
                 prefill[size] = max(prefill.get(size, 0), point["prefill_us"])
@@ -165,6 +169,8 @@ def _rates(turns, elapsed):
 
 def _turn_stats(turns):
     point = dict(features=sorted({f for t in turns for f in t["features"]}))
+    if all("image_pixels" in t for t in turns):
+        point["image_pixels"] = min(t["image_pixels"] for t in turns)
     if all("input_bytes" in t for t in turns):
         point["input_bytes"] = _distribution([t["input_bytes"] for t in turns])
     for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
@@ -178,6 +184,8 @@ def warm_point(point):
               ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "input_bytes") if key in point}
     sample.update(occupancy=point["occupancy"], features=point["features"],
                   low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
+    if "image_pixels" in point:
+        sample["image_pixels"] = point["image_pixels"]
     return sample
 
 
@@ -326,7 +334,8 @@ def replay(training, holdout, *, output_lengths=None):
             raise ValueError("holdout overlaps training or repeats a turn")
         seen.add(arrival["id"])
         target, features = _target_features(arrival["bucket"])
-        profile = TurnProfile(frozenset(features), arrival.get("input_bytes", 4 * arrival["prompt_tokens"]), budget)
+        profile = TurnProfile(frozenset(features), arrival.get("input_bytes", 4 * arrival["prompt_tokens"]), budget,
+                              image_pixels=arrival.get("image_pixels", 0))
         _, profile = profile.with_history(arrival.get("model", target), lengths)
         estimates = {}
         for route, setup in arrival["routes"].items():

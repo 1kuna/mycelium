@@ -28,6 +28,7 @@ from .performance import warm_point
 
 # Earlier grids could silently run on the CPU after device initialization failed.
 GRID_SCHEMA = 5
+PROJECTOR = "processor/vision.gguf"
 
 # A relay heartbeat covers prompt counting and transport per phase.
 TRANSPORT_SECONDS = 15
@@ -189,7 +190,12 @@ def parse_manifest(data):
             fields = "prompt_tokens output_tokens"
             if isinstance(bucket, dict) and "min_output_tokens" in bucket:
                 fields += " min_output_tokens"
-            _fields(bucket, fields)
+            image = isinstance(bucket, dict) and "image_format" in bucket
+            if image:
+                if bucket["image_format"] not in ("png", "jpeg") or len(target["processors"]) != 1:
+                    raise ValueError("expected a pinned vision projector and a supported image format")
+                fields += " image_pixels"
+            _fields(bucket, fields + (" image_format" if image else ""))
             _positive(bucket, fields)
             if bucket.get("min_output_tokens", 0) >= bucket["output_tokens"]:
                 raise ValueError("minimum generation must be below the output limit")
@@ -266,7 +272,7 @@ def _design_cells(grid: dict, window: int) -> None:
         prompt, output = bucket["prompt_tokens"], bucket["output_tokens"]
         if prompt + output > window:
             raise ValueError("workload exceeds context")
-        if "min_output_tokens" in bucket:
+        if "min_output_tokens" in bucket or "image_format" in bucket:
             continue
         full |= prompt + output == window
         if prompt <= min(512, window // 8):
@@ -339,6 +345,8 @@ def _sources(manifest: dict, candidate: dict) -> dict:
 def _artifact_pins(manifest, candidate):
     engine = candidate["engine"]
     pins = {".myce-source.tar": engine["environment"], "engine/archive": engine["archive"]}
+    if processors := manifest["target"]["processors"]:
+        pins[PROJECTOR], = processors
     for role, source in _sources(manifest, candidate).items():
         for part in source["files"]:
             pins[f"{role}/{part['name']}"] = part["sha256"]
@@ -353,7 +361,7 @@ def _slot_context(candidate):
 def _arguments(manifest: dict, candidate: dict, port: str, backend: str | None = None) -> dict[str, list[str]]:
     """The direct GGUF adapter owns every option spelling and its position."""
     target = manifest["target"]
-    if target["adapters"] or target["processors"]:
+    if target["adapters"] or len(target["processors"]) > 1:
         raise ValueError("unverified adapters or processors")
     flags = candidate["flags"]
     capacity = _slot_context(candidate)
@@ -378,6 +386,15 @@ def _arguments(manifest: dict, candidate: dict, port: str, backend: str | None =
         "offload": ["-ngl", candidate["offload"]],
         "context-shift": ["--no-context-shift"],
     }
+    if target["processors"]:
+        args["target.processor"] = ["--mmproj", PROJECTOR]
+        for key in ("image-min-tokens", "image-max-tokens"):
+            if key in flags:
+                _positive(flags, key)
+                if flags[key] >= candidate["window"]:
+                    raise ValueError("image token limit exceeds the tested context")
+        if flags.get("image-min-tokens", 1) > flags.get("image-max-tokens", capacity):
+            raise ValueError("image token limits are reversed")
     draft = candidate["draft"]
     if draft:
         args.update({
@@ -396,10 +413,14 @@ def _arguments(manifest: dict, candidate: dict, port: str, backend: str | None =
             args["draft.device"] = ["--spec-draft-device", device]
             args["draft.offload"] = ["--spec-draft-ngl", candidate["offload"]]
     # No free-form aliases that could override a typed option later in argv.
-    switches = {"kv-unified", "cont-batching", "jinja", "metrics", "webui", "slots", "mmproj"}
+    switches = {"kv-unified", "cont-batching", "jinja", "metrics", "webui", "slots"}
     values = {"fit", "flash-attn", "load-mode", "lazy-mode", "threads-http", "threads-batch",
               "spec-draft-threads", "spec-draft-threads-batch", "cache-ram", "ctx-checkpoints",
               "reasoning-format", "kv-unified-per-slot"}
+    if target["processors"]:
+        values.update(("image-min-tokens", "image-max-tokens"))
+    elif flags.get("mmproj") is False:
+        switches.add("mmproj")  # Explicit --no-mmproj on existing text recipes.
     if flags.get("fit") != "off":
         raise ValueError("expected fit off")
     for name, value in sorted(flags.items()):
@@ -495,10 +516,16 @@ def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: di
         raise ValueError("missing staged relay.key")
     # Nothing may overlay a library from the frozen runtime bundle.
     for name in files:
-        if (name not in ("engine/archive", "relay.key")
+        if (name not in ("engine/archive", "relay.key", PROJECTOR)
                 and not re.fullmatch(r"(target|draft)/[\w.-]+\.gguf", name, re.ASCII | re.I)):
             raise ValueError(f"unexpected staged artifact: {name}")
     selected = {"engine/archive", "relay.key"}
+    if processors := manifest["target"]["processors"]:
+        selected.add(PROJECTOR)
+        _match("processor", files.get(PROJECTOR, {}).get("sha256"), processors[0])
+        _positive(files[PROJECTOR], "size_bytes")
+    elif PROJECTOR in files:
+        raise ValueError("unexpected staged processor")
     for role, source in _sources(manifest, candidate).items():
         for part in source["files"]:
             path = role + "/" + part["name"]
@@ -1019,12 +1046,14 @@ class QualificationStore:
                                       + 2 * budget["grace_us"])
                     for point in record["report"]["curves"]:
                         if point["mode"] == "warm" and point["replicas"] == 1 and not point["competitor"]:
-                            features = tuple(point["features"])
-                            windows[features] = max(windows.get(features, 0), candidate["window"])
+                            key = tuple(point["features"]), point.get("image_pixels", 0)
+                            windows[key] = max(windows.get(key, 0), candidate["window"])
             if windows:
                 models[model] = dict(target=index["targets"][model], context=max(windows.values()),
                                      max_turn_seconds=math.ceil(max_turn_us / 1e6),
-                                     coverage=[dict(features=list(f), context=w) for f, w in sorted(windows.items())])
+                                     coverage=[dict(features=list(f), context=w,
+                                                    **({"max_image_pixels": pixels} if pixels else {}))
+                                               for (f, pixels), w in sorted(windows.items())])
         if self.generation != index["generation"]:
             raise Refusal(409, "stale_qualification", "qualification changed during discovery")
         return models

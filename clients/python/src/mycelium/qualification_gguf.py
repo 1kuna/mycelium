@@ -1,5 +1,8 @@
 """Operator-side GGUF probes. Only timings and counts leave the runner."""
+import base64
+from hashlib import sha256
 from http.client import HTTPConnection
+from io import BytesIO
 import json
 from time import monotonic_ns
 
@@ -16,8 +19,54 @@ def micros():
     return monotonic_ns() // 1000
 
 
-def _features(case):
+def image_input(messages, *, references=None):
+    """Inspect one inline still image. Never open a caller-supplied path or URL."""
+    image = None
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("expected a chat message")
+        parts = message.get("content")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ValueError("expected a chat content part")
+            if part.get("type") == "text" and isinstance(part.get("text"), str):
+                continue
+            value = part.get("image_url")
+            if (image or message.get("role") != "user" or part.get("type") != "image_url"
+                    or part.keys() != {"type", "image_url"} or not isinstance(value, dict)
+                    or value.keys() != {"url"} or not isinstance(value["url"], str)):
+                raise ValueError("supply one inline PNG or JPEG in a user message")
+            prefix, _, data = value["url"].partition(",")
+            fmt = {"data:image/png;base64": "png", "data:image/jpeg;base64": "jpeg"}.get(prefix)
+            if not fmt or not data:
+                raise ValueError("supply PNG or JPEG as a base64 data URL")
+            try:
+                from PIL import Image
+            except ImportError:
+                raise ValueError("install the vision extra on the gateway and qualification runner") from None
+            try:
+                with Image.open(BytesIO(base64.b64decode(data, validate=True)), formats=(fmt.upper(),)) as im:
+                    if (getattr(im, "is_animated", False)
+                            or (Image.MAX_IMAGE_PIXELS and im.width * im.height > Image.MAX_IMAGE_PIXELS)):
+                        raise ValueError
+                    pixels = im.width * im.height
+                    if references is None:
+                        im.verify()
+                    else:
+                        # Re-encoding a fixture does not make it independent.
+                        references.add(sha256(im.convert("RGB").tobytes()).digest())
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                raise ValueError("invalid inline PNG or JPEG") from None
+            image = fmt, pixels
+    return image
+
+
+def _features(case, image_format=None):
     features = ["chat", "stream"]
+    if image_format:
+        features.append("image-" + image_format)
     if case.get("temperature"):
         features.append("sampling")
     if effort := case.get("reasoning_effort"):
@@ -41,6 +90,8 @@ def check_suite(manifest, candidate, suite, policy, hardware):
     grid = manifest["workloads"]
     if suite.keys() != grid.keys():
         raise ValueError("reference suite differs from grid")
+    if bool(manifest["target"]["processors"]) != any("image_format" in b for b in grid.values()):
+        raise ValueError("a vision projector requires measured OCR coverage")
     positions = set()
     for name, cases in suite.items():
         bucket = grid[name]
@@ -52,7 +103,18 @@ def check_suite(manifest, candidate, suite, policy, hardware):
             raise ValueError("use one feature set per workload")
         if len({digest(c["messages"]) for c in cases}) != len(cases) or len(cases) < width:
             raise ValueError("independent reference prompts required for simultaneous requests")
+        labels = set()
+        images = set()
         for case in cases:
+            image = image_input(case["messages"], references=images)
+            if image or "image_format" in bucket:
+                if image != (bucket.get("image_format"), bucket.get("image_pixels")):
+                    raise ValueError("image differs from the declared workload")
+                label = case["expected"]
+                if (case["finish"] != "stop" or not isinstance(label, str) or not label.strip()
+                        or case.get("retrieval") or case.get("response_format")):
+                    raise ValueError("OCR requires exact reference text and a natural stop")
+                labels.add(label)
             if case["finish"] not in ("stop", "length", "tool_calls"):
                 raise ValueError("unknown stop condition")
             if case["finish"] == "tool_calls":
@@ -78,6 +140,8 @@ def check_suite(manifest, candidate, suite, policy, hardware):
                 if abs(fraction - {"start": 0, "middle": .5, "end": 1}[position]) > .15:
                     raise ValueError("misplaced retrieval needle")
                 positions.add(position)
+        if "image_format" in bucket and min(len(labels), len(images)) < max(2, len(cases)):
+            raise ValueError("OCR requires distinct images and reference text")
     if positions != {"start", "middle", "end"}:
         raise ValueError("missing boundary retrieval coverage")
 
@@ -88,6 +152,14 @@ def check_counts(bucket, row):
             or type(row["output_tokens"]) is not int
             or not bucket.get("min_output_tokens", limit) <= row["output_tokens"] <= limit):
         raise ValueError("context count differs from declared workload")
+    images = [f for f in row.get("features", []) if f.startswith("image-")]
+    if "image_format" in bucket:
+        if (images != ["image-" + bucket["image_format"]]
+                or type(row.get("image_pixels")) is not int or row["image_pixels"] != bucket["image_pixels"]
+                or type(row.get("rendered_tokens")) is not int or row["rendered_tokens"] != row["prompt_tokens"]):
+            raise ValueError("missing or mismatched image count evidence")
+    elif images or "image_pixels" in row:
+        raise ValueError("unexpected image evidence")
 
 
 def check_phases(row):
@@ -102,8 +174,8 @@ class Engine:
     def __init__(self, port, key, model, candidate, timeout):
         self.port, self.model, self.timeout = port, model, timeout
         self.headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-        models = self._get("/v1/models")["data"]
-        props = self._get("/props")
+        models = self._probe("/v1/models")["data"]
+        props = self._probe("/props")
         capacity = _slot_context(candidate)
         if (len(models) != 1 or models[0]["id"] != model
                 or models[0]["meta"]["n_ctx"] != capacity
@@ -112,10 +184,10 @@ class Engine:
             raise ValueError("wrong model, window or parallelism")
         self.draft = candidate["draft"] is not None
 
-    def _get(self, path):
+    def _probe(self, path, body=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
         try:
-            conn.request("GET", path, headers=self.headers)
+            conn.request("GET" if body is None else "POST", path, body, self.headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("engine probe failed")
@@ -136,6 +208,13 @@ class Engine:
         first = finish = usage = timings = None
         reasoning = False
         start = micros()
+        image_format = bucket.get("image_format")
+        if image_format:
+            count = self._probe("/v1/chat/completions/input_tokens", body)
+            rendered = count.get("input_tokens")
+            if (count.get("object") != "response.input_tokens" or type(rendered) is not int
+                    or rendered != bucket["prompt_tokens"]):
+                raise ValueError("native image count differs from the declared workload")
         try:
             conn.request("POST", "/v1/chat/completions", body, self.headers)
             response = conn.getresponse()
@@ -198,7 +277,10 @@ class Engine:
             answer = _parse(answer)
         if digest(answer) != digest(case["expected"]):
             raise ValueError("reference answer or tool arguments differ")
-        row = dict(prompt_tokens=usage["prompt_tokens"], output_tokens=usage["completion_tokens"])
+        row = dict(prompt_tokens=usage["prompt_tokens"], output_tokens=usage["completion_tokens"],
+                   features=_features(case, image_format))
+        if image_format:
+            row.update(image_pixels=bucket["image_pixels"], rendered_tokens=rendered)
         check_counts(bucket, row)
         if (type(timings["prompt_n"]) is not int or timings["prompt_n"] != row["prompt_tokens"]
                 or type(timings["predicted_n"]) is not int or timings["predicted_n"] != row["output_tokens"]
@@ -207,7 +289,7 @@ class Engine:
         draft, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
         if bool(draft) != self.draft or not 0 <= accepted <= draft:
             raise ValueError("draft accounting mismatch")
-        row.update(features=_features(case), input_bytes=prompt_bytes(case),
+        row.update(input_bytes=prompt_bytes(case),
                    start_us=start, first_us=first-start, elapsed_us=end-start,
                    prefill_us=round(timings["prompt_ms"] * 1000),
                    decode_us=round(timings["predicted_ms"] * 1000),

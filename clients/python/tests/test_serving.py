@@ -781,6 +781,28 @@ class QualificationTests(unittest.TestCase):
         finally:
             await server.close()
 
+    @staticmethod
+    def photo(text, fmt="png", size=(64, 24)):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", size, "white")
+        ImageDraw.Draw(image).text((1, 1), text, fill="black")
+        file = BytesIO()
+        image.save(file, format=fmt.upper())
+        url = f"data:image/{fmt};base64," + base64.b64encode(file.getvalue()).decode()
+        return [dict(role="user", content=[dict(type="image_url", image_url=dict(url=url)),
+                                          dict(type="text", text="Copy the digits.")])]
+
+    def reader(self):
+        from mycelium.qualification import digest
+        target = self.manifest["target"]
+        target.update(model="Reader", processors=[digest("projector")])
+        self.candidate["target"] = digest(target)
+        self.candidate["flags"]["image-min-tokens"] = 1024
+        self.files["processor/vision.gguf"] = digest("projector")
+        self.manifest["workloads"]["ocr"] = dict(image_format="png", image_pixels=64 * 24,
+                                                   prompt_tokens=1100, output_tokens=6)
+
     def plan(self):
         from mycelium.qualification import digest
         suite = {}
@@ -791,6 +813,9 @@ class QualificationTests(unittest.TestCase):
                 question = " " * (i * 50) + answer + " " * (150 - i * 50)
                 case = dict(messages=[dict(role="system", content=str(bucket["prompt_tokens"])),
                                       dict(role="user", content=question)], expected=answer, finish="stop")
+                if fmt := bucket.get("image_format"):
+                    label = str(18562 + i)
+                    case.update(messages=self.photo(label, fmt), expected=label)
                 if "min_output_tokens" in bucket:
                     case["reasoning_effort"] = "high"
                 if name == "long" and i < 3:
@@ -835,6 +860,7 @@ class QualificationTests(unittest.TestCase):
         self.bind_report()
         # This archival observation supplies only the launcher witness.
         self.report["disposition"] = "measured"
+        self.report["cells"].pop("ocr", None)
         self.observe()
         self.accept()
         observed = json.loads(self.store._launch_path(self.client.get.return_value).read_bytes())["launch"]
@@ -875,6 +901,9 @@ class QualificationTests(unittest.TestCase):
                 for turn in turns:
                     if "min_output_tokens" in turn:
                         turn["output_tokens"] = turn.pop("min_output_tokens") + repeat
+                    if "image_format" in turn:
+                        turn["features"].append("image-" + turn.pop("image_format"))
+                        turn["rendered_tokens"] = turn["prompt_tokens"]
                 batches.append(dict(mode=mode, occupancy=width, turns=turns, elapsed_us=turns[-1]["start_us"]+30,
                                     cpu_us=10*n, process_cpu_us=[10]*(n+int(compute)),
                                     process_rss_bytes=[100]*(n+int(compute)),
@@ -886,6 +915,37 @@ class QualificationTests(unittest.TestCase):
                 "mycelium.qualification_run._round", run):
             recipe, = qualify(self.store, self.manifest, plan)
         return recipe
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "install the vision extra")
+    def test_projector_and_image_counts_are_part_of_the_measured_grid(self):
+        from mycelium.qualification import digest, sidecar_command
+        from mycelium.qualification_gguf import check_suite
+        from mycelium.qualification_run import validate_grid
+
+        self.reader()
+        for option in ({"mmproj": False}, {"mmproj": True}, {"image-min-tokens": -1}, {"image-max-tokens": 2}):
+            with patch.dict(self.candidate["flags"], option), self.assertRaises(ValueError):
+                sidecar_command(self.manifest, self.candidate)
+        plan = self.plan()
+        cases = plan["suite"]["ocr"]
+        for case in cases:
+            case["expected"] = "same"
+        self.manifest["suite"] = digest(plan["suite"])
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware)
+        record = self.reopen().read(self.grid_recipe())
+        group = record["receipt"]["rounds"][0]
+        launch = group["engines"][0]["launch"]["sidecar"]
+        self.assertEqual(launch["argv"][launch["argv"].index("--mmproj") + 1], "processor/vision.gguf")
+        self.assertEqual(record["report"]["limits"]["combined_bytes"], 1 << 30)
+        self.assertNotIn("data:image/", json.dumps(record))
+        with patch.dict(launch["files"]["processor/vision.gguf"], sha256=digest("other")):
+            with self.assertRaisesRegex(ValueError, "processor"):
+                validate_grid(record)
+        turn = next(t for b in group["batches"] for t in b["turns"] if t["workload"] == "ocr")
+        for change in (dict(rendered_tokens=1), dict(features=["chat"]), dict(image_pixels=2000)):
+            with patch.dict(turn, change), self.assertRaisesRegex(ValueError, "image count"):
+                validate_grid(record)
 
     def test_reasoning_lengths_are_supplemental_and_measured_on_replay(self):
         from mycelium.qualification import _design_cells, digest
@@ -1262,7 +1322,7 @@ class QualificationTests(unittest.TestCase):
             if path == "/props":
                 return dict(total_slots=1)
             return dict(data=[dict(id="Chat", meta=dict(n_ctx=272000, n_ctx_train=272000))])
-        with patch.object(Engine, "_get", side_effect=model):
+        with patch.object(Engine, "_probe", side_effect=model):
             with patch.dict(self.candidate, slots=2), self.assertRaisesRegex(ValueError, "parallelism"):
                 Engine(1, "key", "Chat", self.candidate, 1)
             engine = Engine(1, "key", "Chat", self.candidate, 1)
@@ -1295,6 +1355,12 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "phase"):
                 check(dict(content="needle"), times)
         self.assertEqual(check(dict(content="needle"), (1, 11001, 12001))["elapsed_us"], 12000)
+        with patch.dict(bucket, image_format="png", image_pixels=1024), patch.object(engine, "_probe") as probe:
+            probe.return_value = dict(object="response.input_tokens", input_tokens=bucket["prompt_tokens"] - 1)
+            with self.assertRaisesRegex(ValueError, "image count"):
+                check(dict(content="needle"))
+            probe.return_value["input_tokens"] += 1
+            self.assertEqual(check(dict(content="needle"))["rendered_tokens"], bucket["prompt_tokens"])
         case.update(expected=dict(name="find", arguments=dict(id=42)), finish="tool_calls")
         tool = dict(index=0, function=dict(name="find", arguments='{"id":41}'))
         with self.assertRaisesRegex(ValueError, "tool arguments"):

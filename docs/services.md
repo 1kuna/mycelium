@@ -183,6 +183,32 @@ returns HTTP 409 `no_qualified_recipe`. Both give the largest approved
 returns HTTP 422 `context_overflow`. Unavailable proof or placement returns an error without
 substituting another model.
 
+### Qualified image input
+
+In a v8 chat request, send one inline PNG or JPEG as a user content part.
+Check that one model `coverage` entry lists `image-png` or `image-jpeg`
+together with the other requested features, and that the width times height
+fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
+Use the same endpoint, model ID and total context as for text.
+
+```python
+import base64
+
+data = base64.b64encode(png_bytes).decode("ascii")
+messages = [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
+    {"type": "text", "text": "Transcribe the printed label."},
+]}]
+async with scope.chat(messages, context=4096) as response:
+    result = await response.json()
+```
+
+The relay uses the engine's native image token count before generation.
+It refuses the turn if the count is unavailable. Remote URLs, local paths,
+multiple images and unmeasured formats are unsupported.
+
+### Waiting for admission
+
 Send `Prefer: wait=5` to let the gateway wait up to five seconds for
 admission. The agent requests its remaining time budget so it keeps its
 place behind long generations. The gateway caps

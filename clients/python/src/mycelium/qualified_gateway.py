@@ -15,7 +15,7 @@ from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
-from .qualification_gguf import MEASURED_OPTIONS
+from .qualification_gguf import MEASURED_OPTIONS, image_input
 from .relay import TURN_REFUSALS, output_limit, timeout
 from .serving import (
     ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
@@ -175,9 +175,9 @@ def covers(route, original):
     """A queued load may already have callers relying on another feature set."""
     if route["window"] < original["window"]:
         return False
-    tested = {frozenset(p["features"]) for p in route["cost"]["warm"]}
-    required = {frozenset(p["features"]) for p in original["cost"]["warm"]}
-    return all(any(features <= available for available in tested) for features in required)
+    required = {(frozenset(p["features"]), p.get("image_pixels", 0)) for p in original["cost"]["warm"]}
+    return all(TurnProfile(features, 0, None, image_pixels=pixels).fits(route["cost"])
+               for features, pixels in required)
 
 
 def turn_profile(body):
@@ -186,6 +186,12 @@ def turn_profile(body):
         code, message = TURN_REFUSALS[refusal]
         raise Refusal(422, code, message)
     features = {"chat"}
+    try:
+        image = image_input(body["messages"])
+    except ValueError as exc:
+        raise Refusal(422, "unsupported_feature", str(exc)) from None
+    if image:
+        features.add("image-" + image[0])
     if body.get("stream"):
         features.add("stream")
     features.update(body.keys() & MEASURED_OPTIONS)
@@ -202,7 +208,7 @@ def turn_profile(body):
         size = prompt_bytes(body)
     except (RecursionError, UnicodeError):
         raise Refusal(400, "invalid_prompt", "supply a UTF-8 chat request") from None
-    return TurnProfile(frozenset(features), size, limit)
+    return TurnProfile(frozenset(features), size, limit, image_pixels=image[1] if image else 0)
 
 
 def resident_choice(available, turn, bound):
@@ -833,7 +839,14 @@ class QualifiedGateway:
         if "context" in body and (type(context) is not int or context < 1):
             raise Refusal(400, "invalid_context", "supply a positive context length")
         body.pop("context", None)
-        turn = turn_profile(body)
+        # A multipart request can include up to the body limit in encoded
+        # image bytes. Keep decoding and format checks off the gateway loop.
+        messages = body.get("messages")
+        if isinstance(messages, list) and any(isinstance(m, dict) and isinstance(m.get("content"), list)
+                                              for m in messages):
+            turn = await asyncio.to_thread(turn_profile, body)
+        else:
+            turn = turn_profile(body)
         # The model ID is permanently bound to its target in this scope.
         # Keep only aggregate counts for similar requests in this process.
         bucket, turn = turn.with_history(body["model"], self.output_lengths)

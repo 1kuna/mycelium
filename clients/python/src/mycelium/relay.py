@@ -41,6 +41,7 @@ CHAT_FIELDS = frozenset("""
 """.split())
 TURN_REFUSALS = {
     "options": ("unsupported_feature", "use supported chat options and a single text completion"),
+    "image": ("unsupported_feature", "send one inline PNG or JPEG data URL in a user message"),
     "limit": ("unsupported_feature", "supply one positive integer output limit"),
     "count": ("unsupported_feature", "the qualified engine could not count the rendered prompt"),
     "prompt": ("context_overflow", "the rendered prompt leaves no output room"),
@@ -154,6 +155,19 @@ async def count(session, engine, headers, body):
 
 
 async def qualified_count(session, engine, headers, body):
+    if any(part.get("type") == "image_url" for m in body.get("messages", [])
+           if isinstance(m.get("content"), list) for part in m["content"]):
+        # Rendering placeholders as ordinary text undercounts the projected
+        # image. Require the engine's multimodal counter, with the same body.
+        async with session.post(engine + "/v1/chat/completions/input_tokens", headers=headers,
+                                json=body, allow_redirects=False) as response:
+            if response.status == 200:
+                reply = await response.json()
+                if isinstance(reply, dict) and reply.get("object") == "response.input_tokens":
+                    n = reply.get("input_tokens")
+                    if type(n) is int and n > 0:
+                        return n
+            return None
     async with session.post(engine + "/apply-template", headers=headers, json=body,
                             allow_redirects=False) as response:
         if response.status != 200:
@@ -180,14 +194,24 @@ def output_limit(body):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         return "options", None
+    image = False
     for message in messages:
         if not isinstance(message, dict):
             return "options", None
         content = message.get("content")
         if isinstance(content, list):
-            if any(not isinstance(part, dict) or part.get("type") != "text"
-                   or not isinstance(part.get("text"), str) for part in content):
-                return "options", None
+            for part in content:
+                if not isinstance(part, dict):
+                    return "options", None
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    continue
+                value = part.get("image_url")
+                if (image or message.get("role") != "user" or part.get("type") != "image_url"
+                        or part.keys() != {"type", "image_url"} or not isinstance(value, dict)
+                        or value.keys() != {"url"} or not isinstance(value["url"], str)
+                        or not value["url"].startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))):
+                    return "image", None
+                image = True
         elif content is not None and not isinstance(content, str):
             return "options", None
     limits = [body[name] for name in ("max_tokens", "max_completion_tokens") if name in body]

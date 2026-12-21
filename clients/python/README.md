@@ -1,6 +1,6 @@
 # Mycelium Python client
 
-Python 3.10+, no required dependencies. Extras include `yaml`, `serving` and `qualification`.
+Python 3.10+, no required dependencies. Extras include `yaml`, `serving`, `qualification` and `vision`.
 
 ```sh
 python -m pip install './clients/python[yaml]'
@@ -53,6 +53,19 @@ Qualify each layout separately. The grid checks retrieval at the promised
 window and measures the entire allocation. Only the tested window is
 offered to clients.
 
+For image input, install the `vision` extra on the operator and gateway.
+Put the SHA-256 of one compatible GGUF projector in `target.processors`
+and its file in the artifact map. The adapter supplies `--mmproj`.
+Pin any `image-min-tokens` and `image-max-tokens` in the candidate flags.
+Alongside the six text workloads, add an OCR workload for each supported
+format and option combination. For example, a 448 × 160 PNG case has
+`"image_format": "png"` and `"image_pixels": 71680` in its token bucket.
+Use at least two distinct images and exact transcripts, one per concurrent
+sequence, with `finish` set to `stop`. The native chat input counter, prefill
+and reported usage must match the declared prompt length. The gateway
+accepts one [inline image](../../docs/services.md#qualified-image-input)
+within the measured pixel count.
+
 The plan supplies the following inputs.
 
 - `project`, `trial` (unique run name), `timeout` in seconds per bounded
@@ -85,7 +98,7 @@ The plan supplies the following inputs.
   `budget`. Both memory maps give `combined_bytes` on unified hardware,
   or `host_bytes` and `device_bytes` on discrete hardware. Each engine
   reserves its limits during the trial. On unified hardware, the runner
-  reserves the worker peak plus the pinned target and draft file sizes.
+  reserves the worker peak plus the pinned target, draft and projector file sizes.
   Clean mappings may coexist with GPU allocations missing from RSS.
   Raise this floor to cover both sampled residency and the sum of the
   lifetime peaks of the launcher, single-process engine and control
