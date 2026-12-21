@@ -17,10 +17,12 @@ from threading import Event
 from .client import Client
 from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _design_cells,
-                            _execution, _fields, _match, _memory_fields, _parse, _positive, _queue_peaks,
+                            _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive, _queue_peaks,
                             _verify_launch, digest, parse_manifest, sidecar_command)
 from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros
 
+
+_COMPUTE_BYTES = 1 << 30
 
 # Main holds the job open. Only the operator dials the attested engine.
 _HOLD = """import hashlib, select, socket, sys
@@ -77,19 +79,17 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
     run = dict(command=command)
     reasons = {"host": "architecture: measured execution class"}
     if compute:
-        needs = dict(platform=["cpu"], cpu_cores=1, memory_gb=1, network=True)
+        memory = min(_COMPUTE_BYTES, limits[_memory_fields(hardware)[0]]) / 2**30
+        needs = dict(platform=["cpu"], cpu_cores=1, memory_gb=memory, min_host_memory_gb=memory, network=True)
     else:
         command.append(f"--myce-eval-barrier={port}")
-        host = limits.get("host_bytes", 0)
-        device = limits.get("combined_bytes", limits.get("device_bytes"))
         needs = dict(platform=[hardware["backend"]], cpu_cores=candidate["cores"],
-                     memory_gb=device / 2**30, host_memory_gb=host / 2**30, network=True,
-                     gpu=dict(devices=[plan["device_id"]]))
+                     network=True, gpu=dict(devices=[plan["device_id"]]), **_memory_needs(hardware, limits))
         reasons["device"] = "architecture: measure every launch on the same card"
         sidecar = sidecar_command(manifest, candidate, backend=hardware["backend"])
         run["sidecars"] = [dict(name="engine", port=0, command=sidecar,
                                 readiness=dict(path="/health", timeout=f"{plan['timeout']}s"))]
-    cap = needs["host_memory_gb"] if needs.get("host_memory_gb") else needs["memory_gb"]
+    cap = needs.get("host_memory_gb", needs["memory_gb"])
     return {"name": "qualification", "class": "eval", "project": plan["project"],
             "isolation": "sandboxed", "submission_key": key, "preemptible": True,
             "wall_time": f"{plan['timeout']}s", "logs": "none", "memory_limit_gb": cap,
@@ -329,8 +329,11 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                     cpu_before = sum(p.cpu_times().user for p in peers)
                 released_us = time.time_ns() // 1000
                 start = micros()
+                unified = plan["hardware"]["layout"] == "unified"
                 for gate in gates:
-                    gate.sendall(b"1")
+                    gate.sendall(b"M" if unified else b"1")
+                if unified and any(gate.recv(1) != b"M" for gate in gates):
+                    raise ValueError("unified trial requires a worker with the RSS measurement barrier")
                 for listener in listeners[:replicas]:
                     connections.append(_connection(stack, listener, b"R", plan["timeout"], changed=changed))
                 group = dict(repeat=repeat, engines=engines, competitor=competitor, preparation_us=start - prepared,
@@ -357,6 +360,13 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                 group["batches"] = _measure(clients, custody, plan, candidate, manifest["workloads"], repeat)
             for conn in connections:
                 conn.sendall(b"1")
+            if unified:
+                for gate, engine in zip(gates, engines, strict=True):
+                    with gate.makefile("rb") as channel:
+                        peak = channel.read(8)
+                    if len(peak) != 8:
+                        raise ValueError("missing launcher RSS peak for unified engine")
+                    engine["launch_rss_bytes"] = int.from_bytes(peak, "big")
         finished = client.wait([j["id"] for j in jobs], timeout=plan["timeout"])
         for receipt, job in zip(engines + ([competitor] if compute else []), finished, strict=True):
             allocation = receipt.get("launch", receipt)["allocation"]
@@ -443,6 +453,7 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
         elapsed = max(t["start_us"] + t["elapsed_us"] for t in turns)
         batch = dict(mode=mode, occupancy=width, turns=turns, elapsed_us=elapsed,
                      cpu_us=sum(cpu[:replicas]), process_cpu_us=cpu,
+                     process_rss_bytes=list(map(max, before["rss"], after["rss"])),
                      simultaneous_rss_bytes=max(sum(before["rss"]), sum(after["rss"])),
                      disk_bytes=max(before["disk_bytes"], after["disk_bytes"]),
                      scratch_bytes=max(before["scratch_bytes"], after["scratch_bytes"]))
@@ -484,17 +495,38 @@ def _peaks(group, hardware, policy):
     total = dict.fromkeys(memory, 0)
     individual = dict.fromkeys(memory, 0)
     competitor = group["competitor"]
-    for receipt in group["engines"] + ([competitor] if competitor else []):
+    receipts = group["engines"] + ([competitor] if competitor else [])
+    resident = [0] * len(receipts)
+    for batch in group["batches"]:
+        rss = batch.get("process_rss_bytes")
+        _positive(batch, "simultaneous_rss_bytes")
+        if (not isinstance(rss, list) or len(rss) != len(receipts)
+                or any(type(v) is not int or v <= 0 for v in rss)
+                or not max(rss) <= batch["simultaneous_rss_bytes"] <= sum(rss)):
+            raise ValueError("incomplete process RSS measurement")
+        resident = list(map(max, resident, rss))
+    for receipt, rss in zip(receipts, resident, strict=True):
         allocation = receipt.get("launch", receipt)["allocation"]
         pools = receipt["peak_bytes"]
+        if hardware["layout"] == "unified":
+            if receipt is competitor:
+                # The competing CPU job has no witnessed launcher. Budget
+                # its whole reservation even if it peaks between samples.
+                rss = max(rss, min(_COMPUTE_BYTES, policy["limits"]["combined_bytes"]))
+            else:
+                _positive(receipt, "launch_rss_bytes")
+                rss = max(rss, receipt["launch_rss_bytes"])
         for pool in ["ram", *allocation["devices"]] if len(memory) > 1 else ["ram"]:
             field = memory[0] if pool == "ram" else "device_bytes"
             _positive(pools, pool)
-            if pools[pool] > policy["limits"][field]:
+            # A unified worker's physical footprint can omit clean mapped
+            # weights. RSS overlaps that charge and belongs to this job only.
+            peak = max(pools[pool], rss) if field == "combined_bytes" else pools[pool]
+            if peak > policy["limits"][field]:
                 raise ValueError("peak exceeds per-job envelope")
-            total[field] += pools[pool]
+            total[field] += peak
             if receipt is not competitor:
-                individual[field] = max(individual[field], pools[pool])
+                individual[field] = max(individual[field], peak)
     # Even non-coincident high waters must fit.
     if any(value > policy["budget"][field] for field, value in total.items()):
         raise ValueError("combined peak exceeds sharing budget")
@@ -550,7 +582,7 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                 check_counts(grid[name], turn)
                 check_phases(turn)
             _check_overlap(batch)
-            _positive(batch, "elapsed_us simultaneous_rss_bytes disk_bytes")
+            _positive(batch, "elapsed_us disk_bytes")
             cpu = batch["process_cpu_us"]
             if (len(cpu) != n + int(bool(competitor)) or any(v < 0 for v in cpu)
                     or sum(cpu[:n]) != batch["cpu_us"] or (competitor and not cpu[-1])):

@@ -80,8 +80,14 @@ The plan supplies the following inputs.
 - `policy` gives `replicas` (maximum simultaneous engines), `compute`
   (include a competing CPU hash workload), per-job `limits` and shared
   `budget`. Both memory maps give `combined_bytes` on unified hardware,
-  or `host_bytes` and `device_bytes` on discrete hardware. Pin the suite
-  and policy in the manifest with `mycelium.qualification.digest`.
+  or `host_bytes` and `device_bytes` on discrete hardware. Each engine
+  reserves its limits during the trial. On unified hardware, the runner
+  takes the largest of each job's queue peak, sampled resident memory
+  and the sum of the lifetime peaks of the launcher, engine and control
+  command. This covers mapped weights and transient allocations in the
+  single-process engine. Budget the competing CPU job's whole reservation
+  (up to 1 GiB). Only engine jobs set the serving minimum. Pin the suite and
+  policy in the manifest with `mycelium.qualification.digest`.
 
 The runner submits preemptible eval jobs and publishes after every required
 launch has passed and released. Rerun the same trial to reopen sealed
@@ -93,13 +99,14 @@ coverage with `QualificationStore.eligible` and fresh execution classes.
 replica count and competing load. A CPU competitor qualifies only that
 workload. Native serving and shared placement remain separate release gates.
 
-Use a matching worker with the eval launch barrier. The operator records
+Use a matching worker with the eval launch barrier. Unified trials require
+the launcher to return the resident memory bound at exit. The operator records
 queueing, staging and verification in `preparation_us`, then releases the
 verified launchers together. `load_us` spans release through the last ready
 signal. The launcher receipts must show overlapping loads. Any change to
 worker custody from release through the last observation rejects the round.
-Cold totals include preparation, load and service once each. Earlier grids
-without synchronized launch evidence are historical measurements.
+Cold totals include preparation, load and service once each. Grids before
+version 5 lack per-job residency evidence and remain historical measurements.
 
 Use `mycelium.performance.replay(training_samples(recipes), holdout)`
 for the offline forecast gate. Supply each turn as an arrival and result

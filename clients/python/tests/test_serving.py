@@ -420,6 +420,9 @@ class QualificationTests(unittest.TestCase):
             self.reopen().approve("scope", old, self.store.generation)
 
     def test_discrete_peaks_cover_both_pools(self):
+        from mycelium.qualification import _memory_needs
+        from mycelium.qualification_run import _peaks
+
         self.job_id = "discrete"
         self.hardware.update(layout="discrete", device_bytes=32 << 30)
         self.bind_report()
@@ -438,7 +441,15 @@ class QualificationTests(unittest.TestCase):
                 self.store.record(self.manifest, self.hardware, self.job_id)
         peak["pools_gb"]["cuda:0"] = 24
         recipe = self.store.record(self.manifest, self.hardware, self.job_id)
-        self.assertEqual(self.store.read(recipe)["receipt"]["peak_bytes"], {"ram": 3 << 30, "cuda:0": 24 << 30})
+        receipt = self.store.read(recipe)["receipt"]
+        self.assertEqual(receipt["peak_bytes"], {"ram": 3 << 30, "cuda:0": 24 << 30})
+        limits = self.report["limits"]
+        self.assertEqual(_memory_needs(self.hardware, limits),
+                         dict(memory_gb=24, min_device_memory_gb=24, host_memory_gb=3, min_host_memory_gb=3))
+        group = dict(engines=[receipt], competitor=None,
+                     batches=[dict(process_rss_bytes=[4 << 30], simultaneous_rss_bytes=4 << 30)])
+        total, _ = _peaks(group, self.hardware, dict(limits=limits, budget=limits))
+        self.assertEqual(total, dict(host_bytes=3 << 30, device_bytes=24 << 30))
 
     def test_observation_requires_matching_inventory_and_current_custody(self):
         self.job_id = "changed"
@@ -801,7 +812,7 @@ class QualificationTests(unittest.TestCase):
                 launch["allocation"]["machine"] = machine
                 launch["allocation"]["devices"] = launch["sidecar"]["devices"] = [device]
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
-                engines.append(dict(launch=launch, staging_us=50,
+                engines.append(dict(launch=launch, staging_us=50, launch_rss_bytes=1 << 20,
                                     peak_bytes=dict(ram=peak_bytes), finished_at="finished"))
             competitor = None
             if compute:
@@ -821,7 +832,8 @@ class QualificationTests(unittest.TestCase):
                         turn["output_tokens"] = turn.pop("min_output_tokens") + repeat
                 batches.append(dict(mode=mode, occupancy=width, turns=turns, elapsed_us=turns[-1]["start_us"]+30,
                                     cpu_us=10*n, process_cpu_us=[10]*(n+int(compute)),
-                                    simultaneous_rss_bytes=100, disk_bytes=1000, scratch_bytes=5))
+                                    process_rss_bytes=[100]*(n+int(compute)),
+                                    simultaneous_rss_bytes=100*(n+int(compute)), disk_bytes=1000, scratch_bytes=5))
             return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches,
                         preparation_us=95, released_us=90, observed_ready_us=240, load_us=150)
 
@@ -878,6 +890,8 @@ class QualificationTests(unittest.TestCase):
         args = (plan, self.manifest, self.candidate, {}, 4321, "control")
         engine = _normalize(_spec(*args, compute=False))
         self.assertEqual(engine["needs"]["gpu"]["devices"], ["cuda:1"])
+        self.assertEqual(engine["needs"]["min_host_memory_gb"], 1)
+        self.assertFalse(engine["needs"].get("memory_gb"))
         # The launcher exposes only the awarded card at process ordinal zero.
         # -ngl all alone silently runs on CPU when CUDA initialization fails.
         for backend, device in (("cuda", "CUDA0"), ("metal", "MTL0"), ("xpu", "SYCL0")):
@@ -1015,6 +1029,40 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             check()
 
+    def test_unified_grid_covers_mapped_weights_without_billing_the_competitor_to_the_engine(self):
+        from mycelium.qualification import _serving_job
+        from mycelium.qualification_run import _aggregate, _peaks, validate_grid
+        record = self.store.read(self.grid_recipe(peak_bytes=1 << 27))
+        policy, rounds = (record["receipt"][key] for key in ("policy", "rounds"))
+        group = rounds[-1]
+        batch = group["batches"][-1]
+        # On unified hardware clean mapped pages can be resident without
+        # appearing in the worker's physical footprint.
+        batch.update(process_rss_bytes=[1 << 29, 1 << 30], simultaneous_rss_bytes=1 << 30)
+        total, engine = _peaks(group, self.hardware, policy)
+        self.assertEqual(total["combined_bytes"], 3 << 29)
+        self.assertEqual(engine["combined_bytes"], 1 << 29)
+        with self.assertRaisesRegex(ValueError, "curves|envelope"):
+            validate_grid(record)
+        _, limits = _aggregate(self.manifest, self.candidate, self.hardware, policy, rounds)
+        record["report"]["limits"] = limits
+        job = _serving_job("fixture", self.manifest, self.candidate, record, group["engines"][0]["launch"])
+        self.assertEqual(job["needs"]["min_host_memory_gb"], .5)
+        with (patch.dict(group["engines"][0], launch_rss_bytes=3 << 28),
+              patch.dict(batch, process_rss_bytes=[100, 100], simultaneous_rss_bytes=200)):
+            total, peak = _peaks(group, self.hardware, policy)
+            self.assertEqual(peak["combined_bytes"], 3 << 28)
+            self.assertEqual(total["combined_bytes"], (3 << 28) + (1 << 30))
+        with patch.dict(group["engines"][0], launch_rss_bytes=0), self.assertRaisesRegex(ValueError, "launch_rss"):
+            _peaks(group, self.hardware, policy)
+        with patch.dict(policy["budget"], combined_bytes=(3 << 29) - 1), self.assertRaisesRegex(ValueError, "combined peak"):
+            _peaks(group, self.hardware, policy)
+        with patch.dict(policy["limits"], combined_bytes=(1 << 30) - 1), self.assertRaisesRegex(ValueError, "per-job"):
+            _peaks(group, self.hardware, policy)
+        for rss in (None, [1], [True, 1 << 30], [0, 1 << 30], [1, 2], [1 << 31, 1]):
+            with self.subTest(rss=rss), patch.dict(batch, process_rss_bytes=rss), self.assertRaisesRegex(ValueError, "RSS"):
+                _peaks(group, self.hardware, policy)
+
     def test_timed_turns_cover_independent_references_before_extra_requests(self):
         from mycelium.qualification_run import _measure
 
@@ -1030,8 +1078,10 @@ class QualificationTests(unittest.TestCase):
             plan = dict(suite={"long": cases[:count]})
             with (patch.dict(sys.modules, psutil=Mock()),
                   patch("mycelium.qualification_run._schedule", return_value=schedule),
-                  patch("mycelium.qualification_run._probe", return_value=sample)):
-                _measure(engines, custody, plan, dict(slots=2), grid, 1)
+                  patch("mycelium.qualification_run._probe", side_effect=[
+                      dict(sample, rss=[2] * replicas), sample, dict(sample, rss=[3] * replicas)])):
+                batches = _measure(engines, custody, plan, dict(slots=2), grid, 1)
+                self.assertEqual([b["process_rss_bytes"] for b in batches], [[2] * replicas, [3] * replicas])
             paired = []
             for engine in engines:
                 seen = [call.args[0]["expected"] for call in engine.generate.call_args_list]
@@ -1104,11 +1154,17 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "revoked"):
                 qualify(self.store, self.manifest, dict(plan, trial=f"pass-{i}"))
 
-    def test_prior_unbound_grid_stays_readable_but_cannot_serve(self):
+    def test_prior_grid_without_residency_stays_readable_but_cannot_serve(self):
         from mycelium.qualification import digest
+        from mycelium.qualification_run import qualify
         recipe = self.grid_recipe()
         record = self.store.read(recipe)
-        record["report"].update(schema=3, harness="gguf-grid-v3", trial="older")
+        record["report"].update(schema=4, harness="gguf-grid-v4", trial="older")
+        for group in record["receipt"]["rounds"]:
+            for engine in group["engines"]:
+                del engine["launch_rss_bytes"]
+            for batch in group["batches"]:
+                del batch["process_rss_bytes"]
         record["receipt"]["sha256"] = digest(record["report"])
         old = self.store._commit(record)
         index = self.store._load()
@@ -1120,6 +1176,8 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(reopened.active("scope", "Chat")[1], {})
         with self.assertRaisesRegex(ValueError, "passing recipe"):
             reopened.approve("scope", old, reopened.generation)
+        with self.assertRaisesRegex(ValueError, "conflicting qualification trial"):
+            qualify(reopened, self.manifest, dict(self.plan(), trial="older"))
 
     def test_backend_drift_and_second_model(self):
         from mycelium.qualification import digest

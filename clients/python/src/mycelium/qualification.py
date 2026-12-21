@@ -27,7 +27,7 @@ from .performance import warm_point
 
 
 # Earlier grids could silently run on the CPU after device initialization failed.
-GRID_SCHEMA = 4
+GRID_SCHEMA = 5
 
 # A relay heartbeat covers prompt counting and transport per phase.
 TRANSPORT_SECONDS = 15
@@ -502,11 +502,17 @@ def _bounded_slots(candidate):
                                       and "kv-unified-per-slot" in flags)
 
 
+def _memory_needs(hardware, limits):
+    # Both the initial trial and later service must keep their reservation
+    # even if the worker learns a smaller physical footprint on a prior run.
+    host = limits[_memory_fields(hardware)[0]] / 2**30
+    card = limits["device_bytes"] / 2**30 if hardware["layout"] == "discrete" else 0
+    return dict(memory_gb=card, min_device_memory_gb=card, host_memory_gb=host, min_host_memory_gb=host)
+
+
 def _serving_job(project, manifest, candidate, record, launch):
     hardware, limits = record["execution"], record["report"]["limits"]
     machine, device = launch["allocation"]["machine"], launch["allocation"]["devices"][0]
-    host = limits.get("combined_bytes", limits.get("host_bytes")) / 2**30
-    card = limits.get("device_bytes", 0) / 2**30
     cap = record["receipt"]["policy"]["limits"]
     load_us = max(p["load_us"]["high"] + p["preparation_us"]["high"] for p in record["report"]["curves"])
     timeout = max(60, math.ceil(load_us / 10**6))
@@ -521,8 +527,7 @@ def _serving_job(project, manifest, candidate, record, launch):
         "targets": [dict(os=hardware["os"], arch=hardware["arch"], platform=hardware["backend"])],
         "needs": dict(platform=[hardware["backend"]], network=True, cpu_cores=limits["cores"],
                       min_cpu_cores=limits["cores"], gpu=dict(devices=[device]),
-                      memory_gb=card, min_device_memory_gb=card,
-                      host_memory_gb=host, min_host_memory_gb=host),
+                      **_memory_needs(hardware, limits)),
         "memory_limit_gb": cap.get("combined_bytes", cap.get("host_bytes")) / 2**30,
         "disk": dict(min_scratch_bytes=limits["scratch_bytes"]),
         "run": {"command": ["python3"], "sidecars": [

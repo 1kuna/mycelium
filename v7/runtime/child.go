@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -661,6 +662,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 	}
 	var started []*launchMember
+	var meter net.Conn
 	var controlErr error
 	report := func(st launchStatus) (int, error) {
 		for _, r := range started {
@@ -674,6 +676,9 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			default:
 			}
 			r.release()
+		}
+		if meter != nil {
+			reportEvalRSS(meter, started)
 		}
 		if controlErr != nil {
 			st = launchStatus{Code: 125, Fault: faultLauncher, Cause: controlErr.Error()}
@@ -695,7 +700,8 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		if p.Eval != nil && len(started) == 0 {
 			proof = p.verifyEval(cmd)
 			if proof != nil {
-				if err := p.evalBarrier(eof, terms); err != nil {
+				meter, err = p.evalBarrier(eof, terms)
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -826,6 +832,12 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			select {
 			case <-r.done:
 			case <-deadline.C:
+				// A forced shutdown is never a clean measurement, even
+				// when the kill races the final wait observation.
+				if meter != nil {
+					meter.Close()
+					meter = nil
+				}
 				break drain
 			}
 		}

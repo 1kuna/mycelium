@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,19 @@ func TestMain(m *testing.M) {
 	}
 	switch os.Getenv("RUNTIME_TEST_ROLE") {
 	case "serve":
+		if os.Getenv("RUNTIME_TEST_TRANSIENT") != "" {
+			// This allocation disappears before the first readiness probe.
+			b, err := unix.Mmap(-1, 0, 32<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+			if err != nil {
+				panic(err)
+			}
+			for i := 0; i < len(b); i += 4096 {
+				b[i] = 1
+			}
+			if err := unix.Munmap(b); err != nil {
+				panic(err)
+			}
+		}
 		if d, err := time.ParseDuration(os.Getenv("RUNTIME_TEST_DELAY")); err == nil {
 			time.Sleep(d) // not ready until then
 		}
@@ -1233,12 +1247,12 @@ func TestSidecarEvalReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary, err := os.ReadFile(exe)
+	server, err := os.ReadFile(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
 	shard := []byte("verified input")
-	for _, mode := range []string{"ready", "changed input", "main failed to start"} {
+	for _, mode := range []string{"ready", "measure", "changed input", "main failed to start"} {
 		t.Run(mode, func(t *testing.T) {
 			s := spec(t, "exit 0")
 			s.Isolation, s.Network = "sandboxed", true
@@ -1252,7 +1266,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(s.Dirs.Work, "bin"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "bin/server"), binary, 0700); err != nil {
+			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "bin/server"), server, 0700); err != nil {
 				t.Fatal(err)
 			}
 			input := shard
@@ -1266,7 +1280,10 @@ func TestSidecarEvalReceipt(t *testing.T) {
 				s.Command = []string{"./absent"}
 			}
 			var barrier *net.TCPListener
-			if mode == "ready" {
+			if mode == "measure" {
+				s.Sidecars[0].Env["RUNTIME_TEST_TRANSIENT"] = "1"
+			}
+			if mode == "ready" || mode == "measure" {
 				barrier, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if err != nil {
 					t.Fatal(err)
@@ -1289,8 +1306,22 @@ func TestSidecarEvalReceipt(t *testing.T) {
 					t.Fatalf("gate: %v %v", b, err)
 				}
 				release = time.Now().UnixMicro()
-				if _, err = conn.Write([]byte("1")); err != nil {
+				if mode == "measure" {
+					_, err = conn.Write([]byte("M"))
+				} else {
+					_, err = conn.Write([]byte("1"))
+				}
+				if err != nil {
 					t.Fatal(err)
+				}
+				if mode == "measure" {
+					if _, err := io.ReadFull(conn, b[:]); err != nil || b[0] != 'M' {
+						t.Fatalf("missing measurement acknowledgement: %v, %v", b, err)
+					}
+					var resident uint64
+					if err := binary.Read(conn, binary.BigEndian, &resident); err != nil || resident < 32<<20 || resident > 1<<40 {
+						t.Fatalf("missing transient sidecar RSS in bytes: %d, %v", resident, err)
+					}
 				}
 			}
 			exit := waitExitOf(t, proc, 20*time.Second)
@@ -1298,7 +1329,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 				t.Fatalf("unexpected exit %+v", exit)
 			}
 			data, err := os.ReadFile(evalPath(s.Dirs.Root))
-			if mode != "ready" {
+			if barrier == nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("unexpected receipt %s (%v)", data, err)
 				}
@@ -1308,7 +1339,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 			if err != nil || json.Unmarshal(data, &got) != nil || !proc.Custody().Eval ||
 				got.ExecUS < release || got.ReadyUS <= got.ExecUS ||
 				got.Ref != s.Ref || got.Leader != proc.Custody().Leader || got.Files["part"] != s.Eval.Files["part"] ||
-				got.Binary != fmt.Sprintf("%x", sha256.Sum256(binary)) || got.Port <= 0 ||
+				got.Binary != fmt.Sprintf("%x", sha256.Sum256(server)) || got.Port <= 0 ||
 				!slices.Equal(got.Argv, []string{"bin/server", "--port", strconv.Itoa(got.Port)}) {
 				t.Fatalf("wrong receipt %s (%v)", data, err)
 			}
