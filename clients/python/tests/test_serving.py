@@ -1860,6 +1860,24 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_during_initial_maintenance_wake(self):
+        from mycelium.serving import maintain
+
+        async def restart():
+            async with maintain(asyncio.Lock(), lambda: [], asyncio.Event(), interval=30):
+                # Let maintenance start and its initial wake become ready, then
+                # close before the next maintenance pass.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+        task = asyncio.create_task(restart())
+        _, pending = await asyncio.wait([task], timeout=2)
+        if pending:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.fail("gateway shutdown lost cancellation during a maintenance wake")
+        await task
+
     def test_agent_upgrade_and_gateway_cutover(self):
         from mycelium.agent_clients import check_clients
         from mycelium.serving import main

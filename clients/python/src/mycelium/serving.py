@@ -581,8 +581,8 @@ class Replica:
             chunks = bytearray()
             events = QualifiedEvents(alias) if qualified else None
             while True:
-                remaining = deadline.remaining() if qualified else REQUEST_SECONDS
-                frame = await asyncio.wait_for(queue.get(), timeout=remaining)
+                async with timeout(deadline.remaining() if qualified else REQUEST_SECONDS):
+                    frame = await queue.get()
                 if isinstance(frame, bytes):
                     if qualified and streaming:
                         for event in events.feed(frame):
@@ -944,7 +944,8 @@ class Gateway:
             for replica in replicas:
                 replica.drain_started.set()
             try:
-                await asyncio.wait_for(wait_idle(replicas), timeout=REQUEST_SECONDS)
+                async with timeout(REQUEST_SECONDS):
+                    await wait_idle(replicas)
             except asyncio.TimeoutError:
                 # A blocked HTTP write can outlive generation even after the
                 # relay sent its final frame. Drop only the remaining turns.
@@ -1080,10 +1081,10 @@ class Gateway:
         try:
             key = await self.submit_set(self.job, 1, queue=True)
             children = set(self.sets[key])
-            deadline = asyncio.get_running_loop().time() + self.startup
-            while not children <= self.live().keys():
-                self.changed.clear()
-                await asyncio.wait_for(self.changed.wait(), deadline - asyncio.get_running_loop().time())
+            async with timeout(self.startup):
+                while not children <= self.live().keys():
+                    self.changed.clear()
+                    await self.changed.wait()
             # Until this atomic save, crash recovery cancels only the
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
@@ -1291,7 +1292,10 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
         next_check = loop.time() + period
         while True:
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(wake.wait(), max(0, next_check - loop.time()))
+                # On Python 3.10/3.11 wait_for can swallow shutdown when the
+                # inner wait finishes concurrently. Keep the wait in this task.
+                async with timeout(max(0, next_check - loop.time())):
+                    await wake.wait()
             wake.clear()
             async with lock:
                 periodic = loop.time() >= next_check
