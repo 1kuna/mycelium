@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
-	"os/exec"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/procenv"
 	"mycelium/v7/runtime"
 )
 
@@ -29,8 +30,8 @@ type probeResult struct {
 	Failure         string
 }
 
-// Pass through a caller deadline when present. Once started, let the child
-// finish and detach even if the harness exits during the mount operation.
+// The child owns cleanup. Closing its input cancels the view check without
+// killing the process that must still remove the overlay work directory.
 func probeVolume(ctx context.Context, probe volumeProbe) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -40,22 +41,31 @@ func probeVolume(ctx context.Context, probe volumeProbe) error {
 		return err
 	}
 	probe.Deadline, _ = ctx.Deadline()
-	data, err := json.Marshal(probe)
+	cmd := procenv.CommandContext(context.WithoutCancel(ctx), exe, probeArg)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, os.Stderr
+	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, probeArg)
-	cmd.Stdin = bytes.NewReader(data)
-	cmd.Stderr = os.Stderr
-	output, err := cmd.Output()
-	if err != nil {
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+	stop := context.AfterFunc(ctx, func() { input.Close() })
+	defer stop()
+	sendErr := json.NewEncoder(input).Encode(probe)
+	if sendErr != nil {
+		input.Close()
+	}
+	waitErr := cmd.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := errors.Join(sendErr, waitErr); err != nil {
+		return err
+	}
 	var result probeResult
-	if err := json.Unmarshal(output, &result); err != nil {
+	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 		return err
 	}
 	var viewErr error
@@ -90,13 +100,19 @@ func RunProbeChild() {
 	if p.View != nil {
 		// Own the mode-000 overlay workdir through cleanup even if the
 		// harness disappears during inventory or a cold build.
-		if err := p.View.Run(ctx, runner); err != nil {
+		viewCtx, stop := context.WithCancel(ctx)
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			stop() // caller canceled or the harness exited
+		}()
+		if err := p.View.Run(viewCtx, runner); err != nil {
 			result.ViewUnavailable = errors.Is(err, contract.ErrPublicViewUnavailable)
 			result.Cause = (contract.Cause{Operation: "environment"}).Headroom(err)
 			if !result.ViewUnavailable && result.Cause == nil {
 				result.Failure = err.Error()
 			}
 		}
+		stop()
 	} else {
 		result.Cause = env.ProbeDevVolume(ctx, root, p.UV, runner)
 	}
