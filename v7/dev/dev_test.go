@@ -356,6 +356,7 @@ func crashDevHarness(t *testing.T, ctx context.Context, exe, script, cause strin
 	// the command runs. Check the actual mount path before and after.
 	cache := filepath.Join(filepath.Dir(states[0]), "cache", "environments")
 	probeDirs := filepath.Join(env.ProjectWheelCache(cache), "builds", "*", "work")
+	viewProbes := filepath.Join(states[0], "attempts", ".view-probe-*")
 	for _, path := range mustGlob(t, probeDirs) {
 		volume, volumeErr := localfs.Device(path)
 		parent, parentErr := localfs.Device(filepath.Dir(path))
@@ -390,7 +391,7 @@ func crashDevHarness(t *testing.T, ctx context.Context, exe, script, cause strin
 	for time.Now().Before(deadline) {
 		if gone, err := worker.AttemptTreesExited(states[0], runner); err != nil {
 			t.Fatal(err)
-		} else if gone && len(mustGlob(t, probeDirs)) == 0 {
+		} else if gone && len(mustGlob(t, probeDirs)) == 0 && len(mustGlob(t, viewProbes)) == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

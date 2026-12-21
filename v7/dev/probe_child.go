@@ -18,12 +18,13 @@ const probeArg = "__myce_dev_volume_probe"
 type volumeProbe struct {
 	Runner   runtime.Config
 	UV       string
+	ViewRoot string
 	Deadline time.Time
 }
 
 // Pass through a caller deadline when present. Once started, let the child
 // finish and detach even if the harness exits during the mount operation.
-func probeVolume(ctx context.Context, cfg runtime.Config, uv string) error {
+func probeVolume(ctx context.Context, probe volumeProbe) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -31,8 +32,8 @@ func probeVolume(ctx context.Context, cfg runtime.Config, uv string) error {
 	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
-	data, err := json.Marshal(volumeProbe{cfg, uv, deadline})
+	probe.Deadline, _ = ctx.Deadline()
+	data, err := json.Marshal(probe)
 	if err != nil {
 		return err
 	}
@@ -67,7 +68,18 @@ func RunProbeChild() {
 	if !p.Deadline.IsZero() {
 		ctx, cancel = context.WithDeadline(ctx, p.Deadline)
 	}
-	cause := env.ProbeDevVolume(ctx, p.Runner.EnvironmentCache, p.UV, runtime.New(p.Runner))
+	root, runner := p.Runner.EnvironmentCache, runtime.New(p.Runner)
+	var cause *contract.Cause
+	if p.ViewRoot != "" {
+		// Overlayfs creates mode-000 work directories. Own both probes
+		// through their normal cleanup even if the harness disappears.
+		cache := env.NewWithProjectWheels(root, nil, runner, nil, nil).(*env.Cache)
+		if err := cache.ProbeWheelViews(ctx, p.ViewRoot, func() {}); err != nil {
+			cause = &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: err.Error()}
+		}
+	} else {
+		cause = env.ProbeDevVolume(ctx, root, p.UV, runner)
+	}
 	if cancel != nil {
 		cancel()
 	}

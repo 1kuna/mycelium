@@ -48,9 +48,10 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
-	// DevVolumeProbe runs the mounted part of a disposable inventory
-	// probe in a process that owns the volume through detach.
+	// A disposable worker has no successor to clean up an interrupted
+	// mount. Its probe process owns the volume through detach and removal.
 	DevVolumeProbe func(context.Context, string) error
+	DevViewProbe   func(context.Context, string) error
 
 	root            string
 	run             contract.Runner

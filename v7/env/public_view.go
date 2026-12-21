@@ -97,11 +97,12 @@ func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string, invalidate
 			return err
 		}
 	}
-	req := contract.EnvRequest{ViewRoot: viewRoot, Isolation: "sandboxed"}
-	for _, cache := range []*Cache{c.public, c.project} {
-		if err := cache.probeView(ctx, req); err != nil {
-			return err
-		}
+	probe := c.DevViewProbe
+	if probe == nil {
+		probe = c.testWheelViews
+	}
+	if err := probe(ctx, viewRoot); err != nil {
+		return err
 	}
 	current, err := wheelViewStorage(roots)
 	if err != nil {
@@ -111,6 +112,16 @@ func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string, invalidate
 		return errors.New("storage changed while proving wheel image support")
 	}
 	c.viewStorage = current
+	return nil
+}
+
+func (c *Cache) testWheelViews(ctx context.Context, viewRoot string) error {
+	req := contract.EnvRequest{ViewRoot: viewRoot, Isolation: "sandboxed"}
+	for _, cache := range []*Cache{c.public, c.project} {
+		if err := cache.probeView(ctx, req); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"sync"
 	"time"
@@ -601,7 +602,12 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
-			return probeVolume(ctx, native, uv)
+			return probeVolume(ctx, volumeProbe{Runner: native, UV: uv})
+		}
+		if goruntime.GOOS == "linux" {
+			cache.(*env.Cache).DevViewProbe = func(ctx context.Context, viewRoot string) error {
+				return probeVolume(ctx, volumeProbe{Runner: native, ViewRoot: viewRoot})
+			}
 		}
 	}
 	wc := worker.Config{
