@@ -466,7 +466,7 @@ func (q *Queue) load(tx *store.Tx) error {
 func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
-		v = residentVariants(v)
+		v = contract.ResidentVariants(v)
 	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)

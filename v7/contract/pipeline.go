@@ -1,7 +1,10 @@
 package contract
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"slices"
 	"time"
 )
 
@@ -13,6 +16,49 @@ type PipelineSpec struct {
 	Tasks  []PipelineTask  `json:"tasks" yaml:"tasks"`
 }
 
+func (p *PipelineSpec) ValidSize() bool {
+	return len(p.Stages) > 0 && len(p.Tasks) > 0 && len(p.Stages) <= WaitBatchSize/len(p.Tasks)
+}
+
+// ValidatePipelineParent keeps placement and execution on the jobs that run.
+func (s *Spec) ValidatePipelineParent() error {
+	var findings []error
+	if s.SubmissionKey == "" {
+		findings = append(findings, foldErr("pipeline_invalid", "submission_key", "a pipeline needs a stable submission key"))
+	}
+	if s.AllowedMachines != nil {
+		findings = append(findings, foldErr("pipeline_invalid", "allowed_machines", "declare host placement on each stage job"))
+	}
+	if len(s.ExcludedMachines) > 0 {
+		findings = append(findings, foldErr("pipeline_invalid", "excluded_machines", "declare host exclusions on each stage job"))
+	}
+	findings = append(findings, s.PipelineStartLimits("pipeline"))
+	if s.Deadline != nil {
+		findings = append(findings, foldErr("pipeline_invalid", "deadline", "declare deadlines on individual pipeline tasks"))
+	}
+	if s.FanOut != nil || s.After != nil || len(s.Run.Command) > 0 || s.Execution != nil ||
+		s.Extension != "" || s.ExtensionDigest != "" || len(s.Files) > 0 || len(s.Inputs) > 0 ||
+		len(s.Outputs) > 0 || len(s.SharedInputs) > 0 || len(s.ModelSnapshots) > 0 || s.Resumable {
+		findings = append(findings, foldErr("pipeline_invalid", "pipeline", "declare execution, custody and file bindings on stages and tasks"))
+	}
+	return ValidationErrors(findings...)
+}
+
+func (s *Spec) PipelineStartLimits(field string) error {
+	if s.StartBy != nil || s.StartWindow != "" || s.GiveUpAt != nil {
+		return foldErr("pipeline_invalid", field, "use individual task deadlines; resident replicas do not have start or give-up windows")
+	}
+	return nil
+}
+
+func (s *Spec) ValidateStageBindings(field string) error {
+	if s.Pipeline != nil || s.FanOut != nil || s.After != nil || s.Resumable || s.CheckpointPolicy != "" ||
+		len(s.Inputs) != 0 || s.SubmissionKey != "" || s.Supersedes != "" || len(s.ExtensionCheck) != 0 || s.Deadline != nil {
+		return foldErr("pipeline_invalid", field, "use a frozen native job recipe with immutable files; stage edges and task inputs belong to the pipeline")
+	}
+	return nil
+}
+
 type PipelineStage struct {
 	Name        string            `json:"name" yaml:"name"`
 	Job         Spec              `json:"job" yaml:"job"`
@@ -20,6 +66,39 @@ type PipelineStage struct {
 	From        map[string]string `json:"from,omitempty" yaml:"from,omitempty"`
 	QueueLimit  int               `json:"queue_limit,omitempty" yaml:"queue_limit,omitempty"`
 	IdleTimeout string            `json:"idle_timeout,omitempty" yaml:"idle_timeout,omitempty"`
+}
+
+// ResidentSpec derives the process that will actually run for a stage.
+// Both advice and admission use the parent schedule and the same mailbox.
+func (stage *PipelineStage) ResidentSpec(parent *Spec, field string) (Spec, error) {
+	s := stage.Job
+	s.Project, s.Priority, s.Class, s.JobPriority = parent.Project, parent.Priority, parent.Class, parent.JobPriority
+	err := s.FoldAdvanced(nil)
+	s.Name = parent.Name + "/" + stage.Name
+	s.AuthoringOrigin = "pipeline_replica"
+	s.Preemptible = true
+	s.WorkerData = WorkerDataEphemeral
+	// The stage mailbox is written by both the payload and worker.
+	// Use the same-account Seatbelt path on native macOS.
+	s.Isolation = cmp.Or(s.Isolation, "sandboxed")
+	if s.Isolation != "sandboxed" {
+		err = ValidationErrors(foldErr("pipeline_invalid", field+".isolation", "resident stages require the sandboxed mailbox runtime"), err)
+	}
+	s.Needs.Memory = cmp.Or(s.Needs.Memory, "auto")
+	s.Workload = &Workload{InputShape: fmt.Sprintf("pipeline-v%d-items-%d-units-%d", stage.Batch.Protocol, stage.Batch.MaxItems, stage.Batch.MaxUnits), Units: 1}
+	return s, err
+}
+
+// ResidentVariants reserves an accelerator set for the whole stage process.
+// CPU-only residents retain ordinary packing and any explicit constraints.
+func ResidentVariants(variants []Variant) []Variant {
+	variants = slices.Clone(variants)
+	for i := range variants {
+		if variants[i].Cards > 0 {
+			variants[i].Exclusive = true
+		}
+	}
+	return variants
 }
 
 type PipelineBatch struct {

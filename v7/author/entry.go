@@ -641,6 +641,8 @@ func decodeBatch(data []byte, path string) (contract.Submission, error) {
 		if err := attachLock(&s.Environment, filepath.Dir(path)); err != nil {
 			return contract.Submission{}, refusal(64, "job_environment_invalid: "+err.Error())
 		}
+	} else if len(s.Inputs) != 0 {
+		return contract.Submission{}, refusal(64, pipelineInputs)
 	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}

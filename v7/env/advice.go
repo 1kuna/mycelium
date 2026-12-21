@@ -42,6 +42,7 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
+	Stage          string                   `json:"stage,omitempty"`
 	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
 	Devices        []string                 `json:"devices,omitempty"`
@@ -77,11 +78,15 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	if err := decode(body, &req); err != nil {
 		return nil, err
 	}
+	return resolve(req, v), nil
+}
+
+func resolve(req resolveRequest, v contract.View) ResolveReport {
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
-		return report, nil
+		return report
 	}
 	if req.SourceUnverified {
 		report.Notes = append(report.Notes, "source not verified locally; the frozen source is checked at submission")
@@ -95,19 +100,26 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	// Never offer a target or issue trial keys for choices admission refuses.
 	start := len(report.Findings)
-	for _, err := range []error{s.NormalizeClass(), s.ValidatePriority(cmp.Or(s.JobPriority, "normal")), s.ValidateReferences(), s.ValidateRecovery()} {
+	for _, err := range []error{s.NormalizeClass(), s.ValidateSubmissionPriority(), s.ValidateReferences(), s.ValidateRecovery()} {
 		if err != nil {
 			report.Findings = append(report.Findings, finding(err))
 		}
 	}
 	if len(report.Findings) > start {
-		return report, nil
+		return report
+	}
+	if s.Pipeline != nil {
+		report.stages(&s, v)
+		return report
 	}
 	variants, err := Variants(s, extensionFor(s, req.Recipe, v))
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 	}
 	job := previewJob(s)
+	if job.ResidentStage {
+		variants = contract.ResidentVariants(variants)
+	}
 	// Plain variants share one lock. Explain an unavoidable private install
 	// once, without echoing the submitter's package sources or credentials.
 	if job.Ephemeral && len(variants) != 0 && variants[0].Extension == "" {
@@ -198,7 +210,53 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
 	}
-	return report, nil
+	return report
+}
+
+// No worker runs the pipeline parent. A different worker may be needed for
+// each stage, and one missing stage blocks the whole pipeline.
+func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
+	if err := parent.ValidatePipelineParent(); err != nil {
+		report.Findings = append(report.Findings, finding(err))
+		return
+	}
+	if !parent.Pipeline.ValidSize() {
+		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "submitter",
+			Problem: "invalid pipeline size", Fix: "declare 1 to 256 total task-stage executions"})
+		return
+	}
+	for i, stage := range parent.Pipeline.Stages {
+		field := fmt.Sprintf("pipeline.stages[%d].job", i)
+		job, err := stage.ResidentSpec(parent, field)
+		if err := contract.ValidationErrors(err, job.PipelineStartLimits(field), job.ValidateStageBindings(field)); err != nil {
+			f := finding(err)
+			if !strings.HasPrefix(f.Field, field) {
+				f.Field = field + "." + f.Field
+			}
+			report.Findings = append(report.Findings, f)
+			continue
+		}
+		r := resolve(resolveRequest{Spec: job}, view)
+		for _, t := range r.Targets {
+			t.Stage = stage.Name
+			report.Targets = append(report.Targets, t)
+		}
+		for _, f := range r.Findings {
+			f.Field = field + "." + f.Field
+			report.Findings = append(report.Findings, f)
+		}
+		for _, note := range r.Notes {
+			report.Notes = append(report.Notes, stage.Name+": "+note)
+		}
+		if len(r.Resolved) == 0 && len(r.Findings) == 0 {
+			report.Findings = append(report.Findings, ResolveFinding{Field: field, Side: "worker",
+				Problem: "no eligible worker for stage " + stage.Name, Fix: "check the stage's targets and worker requirements"})
+		}
+		report.Resolved = append(report.Resolved, r.Resolved...)
+	}
+	if len(report.Findings) != 0 {
+		report.Resolved = []string{}
+	}
 }
 
 func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, estimate contract.Estimate) {
@@ -379,6 +437,7 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 func previewJob(s contract.Spec) contract.JobView {
 	j := adviceJob(s)
 	j.Project, j.Class = s.Project, s.EffectiveClass()
+	j.ResidentStage = s.AuthoringOrigin == "pipeline_replica"
 	j.Extension, j.PlacementCost = s.Extension, s.PlacementCost
 	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral

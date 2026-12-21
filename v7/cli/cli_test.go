@@ -2455,6 +2455,18 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 	reject("environment: {backend: npm, lock_file: package-lock.json}", "missing package.json")
 	write("requirements.txt", strings.Repeat("a", (1<<20)+1))
 	reject(locked, "exceeds 1 MiB")
+	for _, body := range []string{
+		"inputs: {data: private-source}\npipeline: {}",
+		"pipeline:\n  stages:\n  - name: infer\n    job:\n      inputs: {data: private-source}",
+	} {
+		write("job.yaml", "name: batch\nproject: test\n"+body)
+		for _, args := range [][]string{resolve, submit} {
+			out, diagnostic, code := runCLI(t, url, "", args...)
+			if code == 0 || !strings.Contains(diagnostic, "inputs") || strings.Contains(out+diagnostic, "private-source") {
+				t.Errorf("%s did not refuse pipeline-local inputs safely", args[0])
+			}
+		}
+	}
 	if len(f.requests) != 0 {
 		t.Fatalf("invalid batch reached the queue: %v", f.requests)
 	}

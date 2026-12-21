@@ -681,11 +681,7 @@ func undeclaredOutput(source string) error {
 func prepare(s contract.Spec) (contract.Spec, error) {
 	s.FoldDiagnostics()
 	classErr := normalizeClass(&s)
-	var priorityErr error
-	if s.JobPriority != "" {
-		priorityErr = s.ValidatePriority(s.JobPriority)
-	}
-	return s, contract.ValidationErrors(classErr, priorityErr, validate(s))
+	return s, contract.ValidationErrors(classErr, s.ValidateSubmissionPriority(), validate(s))
 }
 
 func normalizeClass(s *contract.Spec) error {

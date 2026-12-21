@@ -122,8 +122,18 @@ func (s *Spec) NormalizeClass() error {
 	return nil
 }
 
+// ValidateSubmissionPriority handles the optional initial priority. A
+// pipeline's task commits let its residents yield between attempts.
+func (s Spec) ValidateSubmissionPriority() error {
+	if s.JobPriority == "" {
+		return nil
+	}
+	s.Preemptible = s.Preemptible || s.Pipeline != nil
+	return s.ValidatePriority(s.JobPriority)
+}
+
 // ValidatePriority checks a requested level against the folded job's ability to yield.
-func (s Spec) ValidatePriority(level string) error {
+func (s *Spec) ValidatePriority(level string) error {
 	if !ValidPriority(level) {
 		return foldErr("job_priority_invalid", "job_priority", "use urgent, normal or low")
 	}

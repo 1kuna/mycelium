@@ -425,9 +425,17 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     _lower_pin(result)
     pipeline = result.get("pipeline")
     if isinstance(pipeline, dict):
+        if result.get("inputs"):
+            raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
         for stage in pipeline.get("stages", []):
-            if isinstance(stage, dict) and isinstance(stage.get("job"), Mapping) and "pipeline" not in stage["job"]:
-                stage["job"] = _normalize(stage["job"])
+            if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
+                if job.get("inputs"):
+                    raise ValueError("stage inputs need uploaded file references on tasks or stage files")
+                if job.get("pipeline") is not None:
+                    raise ValueError("a pipeline stage cannot contain a pipeline")
+                if job.get("job_priority"):
+                    raise ValueError("set job_priority on the pipeline")
+                stage["job"] = _normalize(job)
     return result
 
 

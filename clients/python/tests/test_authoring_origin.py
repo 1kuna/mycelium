@@ -139,6 +139,22 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("installed-secret", command)
 
+    def test_pipeline_inputs_are_file_references(self):
+        client = Client(token="fixture")
+        with patch.object(client, "_call", return_value={"id": "job"}) as call:
+            local = {"inputs": {"data": "private-source"}}
+            for spec in ({**local, "pipeline": {}}, {"pipeline": {"stages": [{"job": local}]}}):
+                with self.assertRaisesRegex(ValueError, "inputs") as error:
+                    client.submit(spec)
+                self.assertNotIn("private-source", str(error.exception))
+            for field, value in (("pipeline", {}), ("job_priority", "urgent")):
+                with self.assertRaisesRegex(ValueError, field):
+                    client.submit({"pipeline": {"stages": [{"job": {field: value}}]}})
+            call.assert_not_called()
+            tasks = [{"key": "one", "inputs": [{"stage": "infer", "name": "data", "file": {"digest": "uploaded"}}]}]
+            client.submit({"job_priority": "low", "pipeline": {"stages": [{"job": {}}], "tasks": tasks}})
+            self.assertEqual(call.call_args.args[2]["pipeline"]["tasks"], tasks)
+
     def test_python_mappings_are_labelled_python(self):
         client = Client(token="fixture")
         with patch.object(client, "_call", return_value={"id": "job"}) as call:

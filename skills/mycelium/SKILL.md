@@ -79,6 +79,8 @@ For production, list explicit OS, architecture and platform targets whose output
 
 Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery. [Placement advice](references/portability.md)
 
+For a resident pipeline in v8, run `myce spec check --resolve pipeline.yaml`. Every stage needs a route. Read `targets[].stage` and `findings`. Use uploaded file references on stages and tasks.
+
 ## Declare GPU and memory needs
 
 Size inference from the nearest measured job with comparable model, precision, context and batch size. Read `memory_attempts[].memory_peak` in `myce status OLD_JOB_ID --json` and use the real peak without padding. On a discrete GPU without a comparable measurement, omit `memory_gb` for the first run so it can use one card's reachable capacity.
