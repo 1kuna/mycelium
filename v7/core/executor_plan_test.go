@@ -86,8 +86,8 @@ func replayPlanAt(t *testing.T, r *executor, f command.Facts) contract.Plan {
 }
 
 // The old command offered Linux even though only the reader was tested.
-// Replay must still produce that grant. A new decision
-// must leave this save on the Mac that wrote it.
+// Replay must still produce that grant. A fresh plan or first delivery
+// after upgrade must leave this save on the Mac that wrote it.
 func TestMemberCheckpointCutover(t *testing.T) {
 	source := newEnv(t)
 	s := spec("orders")
@@ -118,6 +118,16 @@ func TestMemberCheckpointCutover(t *testing.T) {
 	f.Placement = command.TestedRestores
 	if p := replayPlanAt(t, current, f); len(p.Starts) != 0 {
 		t.Error("new plan moved a save from an untested writer")
+	}
+	source.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(source.clock.Now()))
+	m := readMember(t, source, planCopy(t, r))
+	m.cluster = "test"
+	c.Round++
+	c.Sample.Sequence, c.Sample.At = c.Round, source.clock.Now()
+	reply, err := m.Checkin(t.Context(), c)
+	must(t, err)
+	if len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+		t.Error("offered a pre-upgrade grant from an untested writer")
 	}
 }
 

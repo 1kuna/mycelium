@@ -4343,6 +4343,18 @@ func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
 	check(writer)
 	rc.Targets[1].Environment = "current-lock"
 	check(writer, reader)
+	// A registered platform-only extension may have exact restore tests
+	// without making each execution a separate extension.
+	j.Spec.ExtensionDigest = "portable-orders"
+	j.Spec.Environment = contract.Environment{}
+	rc.Targets[0].Environment, rc.Targets[1].Environment = "qualified", "qualified"
+	x := contract.Extension{Digest: j.Spec.ExtensionDigest, Platforms: []string{"cpu"}}
+	variants, err := buildenv.Variants(j.Spec, &x)
+	must(t, err)
+	must(t, j.Spec.ValidateResumeCompatibility(variants))
+	e.q.variants[j.ID] = variants
+	e.q.legacyPlacement = true
+	check(writer, reader)
 }
 
 // Round-8 B1, round-9 B5 and round-10: the worker starts a production job

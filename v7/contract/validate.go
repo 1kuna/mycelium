@@ -40,7 +40,7 @@ func (s Spec) PrepareJob() (Spec, error) {
 // ValidateResumeCompatibility checks the author's restore evidence against
 // the frozen recipe, before a worker chooses a cache or an isolated image.
 // Plain variants share a lock. Extensions qualify each native environment.
-func (s *Spec) ValidateResumeCompatibility(variants []Variant, legacyPlan bool) error {
+func (s *Spec) ValidateResumeCompatibility(variants []Variant) error {
 	r := s.ResumeCompatibility
 	if r == nil {
 		return nil
@@ -74,15 +74,6 @@ func (s *Spec) ValidateResumeCompatibility(variants []Variant, legacyPlan bool) 
 			return invalid("retest restores with the current environment before declaring environment " + environment)
 		}
 		seen[t] = true
-	}
-	// Replicated decisions still replay destination-only matching. Every
-	// possible writer must be covered before admitting new work there.
-	if legacyPlan && s.Resumable {
-		for _, v := range variants {
-			if !seen[v.Target] {
-				return invalid("on a replicated queue, set exact job targets covered by the restore tests or omit resume_compatibility")
-			}
-		}
 	}
 	return nil
 }

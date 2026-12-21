@@ -401,7 +401,11 @@ Running attempts keep running. The command performs these steps in order.
 5. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
-   upgrade path is available. The restarted queue enables worker downloads.
+   upgrade path is available. In particular, every voter must read placement
+   revision 1 before a leader can write it. This revision checks both ends
+   of a checkpoint move on plans, replica admissions and worker check-ins.
+   Earlier decisions still replay with the original rules. The restarted
+   queue enables worker downloads.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
    already received.

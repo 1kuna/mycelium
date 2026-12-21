@@ -127,7 +127,7 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	variants, err := Variants(s, x)
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
-	} else if err := s.ValidateResumeCompatibility(variants, v.LegacyPlan); err != nil {
+	} else if err := s.ValidateResumeCompatibility(variants); err != nil {
 		report.Findings = append(report.Findings, finding(err))
 		return
 	}

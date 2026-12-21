@@ -46,7 +46,7 @@ the writer and reader with exact `target` fields (`os`, `arch`, `platform`),
 a named `result_check` and `environment` (`none` for installed tools, the
 frozen recipe key for a lock, or `qualified` for an extension). Compare
 the restored result with an uninterrupted run before listing the pair.
-On a replicated queue, set the job's `targets` to exact tested targets too.
+If an unlisted target writes the save, only that target can resume it.
 A non-resumable experiment may
 declare `preemptible: true` so higher tiers can move it to restart elsewhere.
 A sudden stop resumes from the last accepted generation.

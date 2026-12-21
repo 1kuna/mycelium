@@ -104,7 +104,6 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
-	LegacyPlan bool `json:"-"` // replicated queues must preserve historical placement decisions
 	// Approval for the execution kind at this snapshot. Legacy replicated
 	// placement relies on authored targets and leaves the lookup nil.
 	ApprovedKinds func(project, work string) []string `json:"-"`

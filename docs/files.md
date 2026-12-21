@@ -399,8 +399,8 @@ Use `none` for installed tools, the frozen recipe key for a project lock,
 or `qualified` for an extension. A changed key requires a new restore test.
 Use short lowercase identifiers for the format, result contract and checks.
 These are the project's assertions. Mycelium still checks eligibility and
-qualification on the destination. A replicated queue also needs exact job
-`targets` covering only tested writers, since it replays earlier placement rules.
+qualification on the destination. You can leave a job's initial placement
+open. If an unlisted target writes the save, only that target can resume it.
 
 If no usable save at or above the last accepted generation is found, the job pauses with
 `checkpoint_floor_missing`: restore a complete save in its checkpoint folder

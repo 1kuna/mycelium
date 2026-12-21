@@ -406,7 +406,7 @@ func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contr
 	}
 	targets := []contract.ExecutionTarget{writer}
 	rc := j.Spec.ResumeCompatibility
-	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants, false) != nil {
+	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants) != nil {
 		return targets
 	}
 	tested := q.legacyResume

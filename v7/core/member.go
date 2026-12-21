@@ -124,6 +124,9 @@ type pruneReplyKey struct{}
 
 // Decide prepares read-heavy retention work before admission to either writer.
 func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, facts command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if !m.exec.returned {
+		facts.Placement = in.Op.PlacementRevision()
+	}
 	if in.Op != command.Prune || in.Event.Phase != pruneDetached && in.Event.Phase != pruneObservations {
 		if background && (in.Op == command.Prune || in.Op == command.ImportJobHistory) {
 			if err := m.retentionPace.wait(ctx); err != nil {
