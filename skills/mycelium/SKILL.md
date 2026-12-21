@@ -15,7 +15,7 @@ On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/d
 
 In v8, send `context` with the total token window including tools and replies. On an on-demand gateway, `--batch 'TASK'` runs Codex and its local subagents under one workflow, waits for admission and closes the workflow on exit. Interactive chat stays warm for the gateway's idle window. Direct clients can send `Prefer: wait=60` to hold their place while the gateway checks for free slots and newly available cards. Retry a 503 only when `X-Mycelium-Admission: waiting` confirms the gateway has yet to dispatch the turn.
 
-On HTTP 409 `context_capacity` (above native) or `no_qualified_recipe` (missing coverage), check `max_context` before changing the window. HTTP 422 `context_overflow` means the rendered request needs more room for the reply. For `vision_unavailable`, check the gateway's Python `vision` extra before retrying an image.
+The v8 gateway advertises coverage on allowed machines. If you omit `context`, it picks the largest ready window qualified for the turn's features, then considers cold matches if none is ready. On HTTP 409 `context_capacity` (above native) or `no_qualified_recipe` (missing coverage), check `max_context` before changing the window. HTTP 422 `context_overflow` means the rendered request needs more room for the reply. For `vision_unavailable`, check the gateway's Python `vision` extra before retrying an image.
 
 For OCR, use a model advertising `image-png` or `image-jpeg`. Send one base64 data URL as a user `image_url` part within `max_image_pixels`. The gateway counts the image against the same context. [Image example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#qualified-image-input)
 

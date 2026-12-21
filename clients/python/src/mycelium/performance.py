@@ -38,7 +38,8 @@ class TurnProfile:
         return bucket, self
 
     def matches(self, point):
-        return self.features.issubset(point["features"]) and self.image_pixels <= point.get("image_pixels", 0)
+        pixels = point.get("image_pixels", point.get("max_image_pixels", 0))
+        return self.features.issubset(point["features"]) and self.image_pixels <= pixels
 
     def fits(self, cost):
         return any(self.matches(p) for p in cost["warm"])

@@ -68,13 +68,14 @@ Example private configuration, with paths relative to this file unless absolute.
   and `hardware` fields used by the qualification plan. The gateway rereads
   the probes and checks their fingerprints against fresh queue inventory.
   Update probes after execution class changes and qualify changed cards
-  before using them. An optional `allowed_machines` array further restricts
-  placement.
+  before using them. An optional `allowed_machines` array restricts both
+  placement and advertised coverage to recipes proved on those machines.
 - Keep `artifacts.json` private. It maps each pinned SHA-256 to a local
   path, relative to that map unless absolute. Include the frozen source
   bundle, engine archive, and every target and draft shard referenced by
   the approved recipes. The gateway checks each local file against its
-  pin before claiming or sending it. It also checks the queue's receipt.
+  pin before claiming or sending it. It checks the queue's receipt and
+  rechecks approval after each file before starting another upload.
 
 ```sh
 python -m mycelium.serving --qualified-config gateway.json \
@@ -196,8 +197,9 @@ for a larger window. Active turns and other workflow leases protect a load.
 When production reclaims a card, the current turn can finish there while
 new unpinned turns use another qualified device under the same model name.
 Repeat resident preflight if the previous allocation returns HTTP 409.
-Clients that omit `context` use the largest ready window, or the largest
-approved window on a cold start.
+Clients that omit `context` use the largest ready window qualified for
+the turn's features, or the largest approved matching window if none
+is ready. An explicit context always sets the required window.
 
 An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
 `unsupported_feature` can mean the requested combination lacks a tested

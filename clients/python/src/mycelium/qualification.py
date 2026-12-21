@@ -733,9 +733,12 @@ def _serving_availability(worker, device, limits):
                 room_bytes=room, free_cores=sample.get("free_cpus", 0))
 
 
+def _grid_launch(record):
+    return record["receipt"]["rounds"][0]["engines"][0]["launch"]
+
+
 def _grid_device(record):
-    allocation = record["receipt"]["rounds"][0]["engines"][0]["launch"]["allocation"]
-    device, = allocation["devices"]
+    device, = _grid_launch(record)["allocation"]["devices"]
     return device
 
 
@@ -1065,7 +1068,7 @@ class QualificationStore:
                                      if (only is None or only == recipe)
                                      and (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
-    def serving_catalog(self, scope):
+    def serving_catalog(self, scope, *, allowed_machines=None):
         """Advertise only combinations covered by a single approved recipe."""
         index = self._load()
         models = {}
@@ -1075,6 +1078,8 @@ class QualificationStore:
             for recipe in recipes:
                 record = self.read(recipe)
                 if record["report"]["schema"] != GRID_SCHEMA:
+                    continue
+                if allowed_machines is not None and _grid_launch(record)["allocation"]["machine"] not in allowed_machines:
                     continue
                 candidate = next(c for c in record["manifest"]["candidates"]
                                  if digest(c) == record["report"]["candidate"])
@@ -1121,7 +1126,7 @@ class QualificationStore:
         generation, recipes = self.active(scope, model)
         eligible = {}
         for recipe, record in recipes.items():
-            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            launch = _grid_launch(record)
             if self._current_placement(launch, classes, machines):
                 eligible[recipe] = record
         return generation, eligible
@@ -1161,16 +1166,16 @@ class QualificationStore:
             candidate = next(c for c in manifest["candidates"] if digest(c) == report["candidate"])
             if candidate["cards"] != 1 or not _bounded_slots(candidate):
                 continue
+            launch = _grid_launch(record)
+            allocation = launch["allocation"]
+            machine, (device,) = allocation["machine"], allocation["devices"]
+            if allowed is not None and machine not in allowed:
+                continue
             max_context = max(max_context, candidate["window"])
             if candidate["window"] < context:
                 continue
             max_slots = max(max_slots, candidate["slots"])
             if candidate["slots"] < concurrency:
-                continue
-            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
-            allocation = launch["allocation"]
-            machine, (device,) = allocation["machine"], allocation["devices"]
-            if allowed is not None and machine not in allowed:
                 continue
             # A new leader starts with the committed grants and no fresh
             # samples. This window ends at the first report or loss deadline.
@@ -1212,7 +1217,10 @@ class QualificationStore:
         if context > native:
             raise Refusal(409, "context_capacity", "requested context exceeds the native limit",
                           native_context=native, max_context=max_context)
-        if not max_context or max_context < context or max_slots < concurrency:
+        if max_context == 0 and allowed is not None:
+            raise Refusal(409, "model_not_loaded", "qualify an allowed card for this model",
+                          max_context=0, available=0)
+        if max_context < context or max_slots < concurrency:
             raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",
                           max_context=max_context, available=max_slots)
         if turn and choices:
@@ -1236,7 +1244,7 @@ class QualificationStore:
                 # resident if every measured service interval starts later.
                 if finish_by is not None and all(r["low_us"] > finish_by for r in route["placement_cost"]["rows"]):
                     continue
-                sidecar = record["receipt"]["rounds"][0]["engines"][0]["launch"]["sidecar"]
+                sidecar = _grid_launch(record)["sidecar"]
                 route["preview_files"] = {name: sidecar["source"] if name == ".myce-source.tar" else sidecar["files"][name]
                                           for name in route["artifacts"]}
                 enabled.append(route)
@@ -1265,8 +1273,9 @@ class QualificationStore:
                                           expected_sha256=sha)
             _match(f"{name}.sha256", ref["sha256"], sha)
             job["files"][name] = ref
-        if self.generation != route["generation"]:
-            raise Refusal(409, "stale_qualification", "qualification changed during staging")
+            # A single shard can take minutes. Recheck before touching the next one.
+            if self.generation != route["generation"]:
+                raise Refusal(409, "stale_qualification", "qualification changed during staging")
         return job
 
     def slot_plan(self, scope, model, classes, window, draft_method):
@@ -1277,7 +1286,7 @@ class QualificationStore:
         available = {m["id"]: m for m in machines if m.get("lending") and not m.get("disabled")}
         choices = {}
         for recipe, record in sorted(recipes.items()):
-            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            launch = _grid_launch(record)
             machine = launch["allocation"]["machine"]
             device, = launch["allocation"]["devices"]
             worker = available.get(machine)

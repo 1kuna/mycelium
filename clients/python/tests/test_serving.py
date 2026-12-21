@@ -3126,7 +3126,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         args.qualified_config.write_text(json.dumps(dict(project="fixture", scope="test", store="proofs",
                                                         probes=["fake"], artifacts="fake")))
         gateway = QualifiedGateway(self.client, args, "caller")
-        gateway.store.serving_models = lambda scope: {"demo": 4096}
+        gateway.store.serving_catalog = lambda scope, *, allowed_machines: {
+            "demo": dict(coverage=[dict(features=["chat", "stream"], context=4096)])}
         machines = await asyncio.to_thread(self.client.status, sections="machines")
         inventory = next(m["inventory"] for m in machines["machines"] if m["id"] == "fake-1")
         card = next(d for d in inventory["devices"] if d["id"] == "fake:0")

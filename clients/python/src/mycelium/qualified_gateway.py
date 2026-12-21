@@ -522,9 +522,18 @@ class QualifiedGateway:
             raise Refusal(400, "invalid_model", "supply the exact model name")
         return body
 
+    async def catalog(self):
+        return await asyncio.to_thread(self.store.serving_catalog, self.scope, allowed_machines=self.allowed)
+
+    async def model_info(self, model):
+        info = (await self.catalog()).get(model)
+        if info is None:
+            raise Refusal(404, "model_not_found", "no approved recipe for this model on an allowed machine")
+        return info
+
     async def models(self, request):
         authorize(request, self.token)
-        models = await asyncio.to_thread(self.store.serving_catalog, self.scope)
+        models = await self.catalog()
         # The qualification runner and the serving gateway can be separate installations.
         if any("max_image_pixels" in p for m in models.values() for p in m["coverage"]):
             try:
@@ -539,7 +548,7 @@ class QualifiedGateway:
         authorize(request, self.token)
         resident_only = request.query.get("resident_only") == "1"
         async with self.lock:
-            models = await asyncio.to_thread(self.store.serving_catalog, self.scope)
+            models = await self.catalog()
             rows = []
             for model, info in sorted(models.items()):
                 pools = self.pools(model)
@@ -568,9 +577,7 @@ class QualifiedGateway:
         body = await self.read(request)
         model = body["model"]
         if request.method == "POST":
-            models = await asyncio.to_thread(self.store.serving_models, self.scope)
-            if model not in models:
-                raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
+            await self.model_info(model)
         demand = self.demand(model, existing=request.method != "POST")
         if demand is None:
             return web.Response(status=204) if request.method == "DELETE" else expired_workflow()
@@ -938,7 +945,7 @@ class QualifiedGateway:
                 or any(pool.reload_held() or pool.published - pool.live().keys() for pool in pools)):
             return []
         live = targets(pools)
-        window = context or max((p.route["window"] for p, _, _ in live), default=0)
+        window = context or max((p.route["window"] for p, _, _ in live if turn.fits(p.route["cost"])), default=0)
         free = [(p, r) for p, _, r in live if r.active < p.slots and p.route["window"] >= window
                 and turn.fits(p.route["cost"]) and self.next_for(p)]
         if not free or not self.store.has_alternative(self.scope, model, {p.route["recipe"] for p, _ in free}):
@@ -1050,13 +1057,14 @@ class QualifiedGateway:
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if context is None:
-                if ready:
-                    context = max(pool.route["window"] for pool, _, _ in ready)
-                else:
-                    models = await asyncio.to_thread(self.store.serving_models, self.scope)
-                    if model not in models:
-                        raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
-                    context = models[model]
+                context = max((p.route["window"] for p, _, _ in ready if turn.fits(p.route["cost"])), default=0)
+                if not context and pins:
+                    return error(409, "repeat resident preflight", code="resident_unavailable")
+                if not context:
+                    info = await self.model_info(model)
+                    context = max((p["context"] for p in info["coverage"] if turn.matches(p)), default=0)
+                    if not context:
+                        raise Refusal(422, "unsupported_feature", "qualify this combination of chat features")
             if turn.output_limit is not None and turn.output_limit >= context:
                 code, message = TURN_REFUSALS["output"]
                 raise Refusal(422, code, message, max_context=context)

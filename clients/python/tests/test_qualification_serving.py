@@ -41,6 +41,8 @@ class ApprovedServingTests(unittest.TestCase):
             self.fixture.manifest["suite"] = digest(plan["suite"])
             return plan
 
+        self.agent_plan = agent_plan
+
         def wide_plan():
             plan = agent_plan()
             plan["policy"]["limits"]["combined_bytes"] = 2 << 30
@@ -177,6 +179,20 @@ class ApprovedServingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sha256"):
             self.store.stage_serving_artifacts(wide, paths)
         self.client.submit.assert_not_called()
+
+    def test_revocation_during_first_upload_stops_remaining_artifacts(self):
+        wide, _ = self.select()
+        paths = {sha: sha for sha in wide["artifacts"].values()}
+
+        def withdraw(sha, **_):
+            self.store.revoke(wide["recipe"])
+            return dict(sha256=sha, size_bytes=100)
+
+        self.client.upload_file.side_effect = withdraw
+        with self.assertRaises(Refusal) as caught:
+            self.store.stage_serving_artifacts(wide, paths)
+        self.assertEqual(caught.exception.details["code"], "stale_qualification")
+        self.client.upload_file.assert_called_once()
 
     def test_resident_cost_uses_turn_size_and_post_admission_occupancy(self):
         wide_route, peer_route = self.select()

@@ -1459,6 +1459,58 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http, model="Other")).status, 404)
                 self.assertEqual([row["model"] for row in await self.status(http)], ["Chat"])
 
+    async def test_discovery_and_implicit_window_follow_allowed_placements(self):
+        store = self.fixture.store
+        small = self.additional_recipe("Chat", "worker", window=64000)
+        store.approve("team", small, store.generation)
+        store.revoke(self.fixture.narrow)
+        store.revoke(self.fixture.wide)
+        self.args.qualified_config.write_text(json.dumps(dict(self.config, allowed_machines=["worker"])))
+        async with self.server() as (gateway, http):
+            model, = (await (await http.get("/v1/models", headers=AUTH)).json())["data"]
+            self.assertEqual(model["context"], 64000)
+            self.assertEqual({point["context"] for point in model["coverage"]}, {64000})
+            self.assertEqual((await self.status(http))[0]["context"], 64000)
+            refused = await self.chat(http)
+            self.assertEqual((await refused.json())["error"]["max_context"], 64000)
+            self.client.upload_file.assert_not_called()
+            implicit = {k: v for k, v in BODY.items() if k != "context"}
+            self.assertEqual((await http.post("/v1/chat/completions", headers=AUTH, json=implicit)).status, 503)
+            self.assertEqual([job["allowed_machines"] for job in self.submissions], [["worker"]])
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await http.post("/v1/chat/completions", headers=AUTH, json=implicit)).status, 200)
+            store.revoke(small)
+            self.assertEqual((await (await http.get("/v1/models", headers=AUTH)).json())["data"], [])
+            self.assertEqual(await self.status(http), [])
+            self.assertEqual((await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).status, 404)
+
+    async def test_implicit_context_uses_the_window_proven_for_the_turn(self):
+        store = self.fixture.store
+        with patch.object(self.fixture.fixture, "plan", self.fixture.agent_plan):
+            tools = self.additional_recipe("Chat", window=64000)
+        store.approve("team", tools, store.generation)
+        store.revoke(self.fixture.wide)
+        store.revoke(self.fixture.peer)
+        implicit = dict(model="Chat", messages=BODY["messages"],
+                        tools=[dict(type="function", function=dict(name="lookup"))])
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http, tools=implicit["tools"])).status, 422)
+            self.client.upload_file.assert_not_called()
+            reply = await http.post("/v1/chat/completions", headers=AUTH, json=implicit)
+            self.assertEqual(reply.status, 503, await reply.text())
+            self.assertEqual([job["allowed_machines"] for job in self.submissions], [["peer"]])
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await http.post("/v1/chat/completions", headers=AUTH, json=implicit)).status, 200)
+                # A larger text-only resident must not displace the compatible tool slot.
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                async with self.worker(gateway, http, "child-2"):
+                    reply = await http.post("/v1/chat/completions", headers=AUTH, json=implicit)
+                    self.assertEqual(reply.status, 200, await reply.text())
+                    self.assertEqual(len(self.submissions), 2)
+
     async def test_upgrade_idle_workflow_for_a_larger_turn_preserves_resident_pins(self):
         store = self.fixture.store
         small = self.additional_recipe("Chat", "worker", window=64000)
