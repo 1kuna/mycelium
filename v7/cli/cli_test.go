@@ -1479,10 +1479,11 @@ func TestPortableUniversalExecutable(t *testing.T) {
 	const arm = 2 << 20
 	image := make([]byte, arm+4096)
 	binary.BigEndian.PutUint32(image, macho.MagicFat)
-	binary.BigEndian.PutUint32(image[4:], 2)
+	binary.BigEndian.PutUint32(image[4:], 3)
 	table := image[8:]
 	for _, slice := range []macho.FatArchHeader{
 		{Cpu: macho.CpuAmd64, SubCpu: 3, Offset: 4096, Size: 4096, Align: 12},
+		{Cpu: macho.Cpu386, SubCpu: 3, Offset: 8192, Size: 4096, Align: 12}, // legacy slice alongside usable builds
 		{Cpu: macho.CpuArm64, Offset: arm, Size: 4096, Align: 12},
 	} {
 		n, err := binary.Encode(table, binary.BigEndian, slice)
@@ -1491,6 +1492,9 @@ func TestPortableUniversalExecutable(t *testing.T) {
 		}
 		table = table[n:]
 		header := macho.FileHeader{Magic: macho.Magic64, Cpu: slice.Cpu, SubCpu: slice.SubCpu, Type: macho.TypeExec}
+		if slice.Cpu == macho.Cpu386 {
+			header.Magic = macho.Magic32
+		}
 		if _, err := binary.Encode(image[slice.Offset:], binary.LittleEndian, header); err != nil {
 			t.Fatal(err)
 		}
