@@ -2316,6 +2316,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                                          json=dict(model="demo", engine="two", only_if_idle=True))
                 self.assertEqual(racing.status, 409)
                 self.assertEqual((await racing.json())["error"]["code"], "capacity_changing")
+                # A maintenance pass must not wait for this turn either.
+                async with pool.admission:
+                    await asyncio.wait_for(pool.expire(), 2)
                 report = await http.get("/status", headers=headers)
                 self.assertEqual((await report.json())["data"][0]["engines"], [dict(engine, state="draining")])
                 refused = await http.post(path, headers=headers, json=body)

@@ -23,7 +23,7 @@ from mycelium.gguf import pool_room
 from mycelium.performance import prompt_bytes
 from mycelium.qualification import _serving_cost, digest, sidecar_command
 from mycelium.qualified_gateway import QualifiedGateway
-from mycelium.relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, relay
+from mycelium.relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, relay, timeout
 from mycelium.serving import WORKFLOW_HEADER
 
 
@@ -1739,6 +1739,105 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     finish.set()
                     self.assertEqual((await (await turn).json())["answer"], "original")
+
+    @asynccontextmanager
+    async def draining(self):
+        """Start one held turn on child-1, then drain it."""
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            started.set()
+            await finish.wait()
+            return web.json_response({"model": "Chat", "answer": "original"})
+
+        self.fixture.store.revoke(self.fixture.peer)
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                turn = asyncio.create_task(self.chat(http))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    pool = next(p for p in gateway.pools() if "child-1" in p.published)
+                    drain = asyncio.create_task(self.drain(http))
+                    await asyncio.wait_for(pool.connected["child-1"].drain_started.wait(), 2)
+                    yield gateway, http, pool, drain, finish
+                finally:
+                    finish.set()
+                    self.assertEqual((await (await turn).json())["answer"], "original")
+
+    async def drain(self, http, **kwargs):
+        return await http.post("/v1/drain", headers=AUTH, json=dict(model="Chat", engine="child-1", **kwargs))
+
+    async def test_drain_serves_other_models_and_releases_once_after_the_turn(self):
+        other = self.additional_recipe("Other")
+        self.fixture.store.approve("team", other, self.fixture.store.generation)
+        async with self.draining() as (gateway, http, pool, drain, finish):
+            async with timeout(5):
+                self.assertEqual((await self.chat(http, model="Other")).status, 503)
+                self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                async with self.worker(gateway, http, "child-2"):
+                    self.assertEqual((await self.chat(http, model="Other")).status, 200)
+                    rows = {row["model"]: row for row in await self.status(http)}
+                    self.assertEqual(rows["Other"]["state"], "loaded")
+                    self.assertEqual(rows["Chat"]["engines"],
+                                     [dict(id="child-1", state="draining", in_flight=1, streams=0)])
+                    racing = await self.drain(http, only_if_idle=True)
+                    self.assertEqual((await racing.json())["error"]["code"], "capacity_changing")
+
+                    fenced = asyncio.Event()
+                    with patch.object(pool, "fence", side_effect=lambda c, f=pool.fence: (fenced.set(), f(c))[1]):
+                        second = asyncio.create_task(self.drain(http))
+                        await fenced.wait()
+                    waiting = asyncio.create_task(self.chat(http, headers={**AUTH, "Prefer": "wait=5"}))
+                    while not any(w.selected for w in gateway.waiting.values()):
+                        await asyncio.sleep(0)
+                    async with gateway.lock:
+                        await pool.expire()
+                    self.client.cancel.assert_not_called()
+                    self.assertFalse(drain.done() or second.done() or waiting.done())
+                    self.assertEqual(len(self.submissions), 2)
+
+                    finish.set()
+                    for reply in await asyncio.gather(drain, second):
+                        self.assertEqual((reply.status, (await reply.json())["state"]), (200, "drained"))
+                    self.client.cancel.assert_called_once_with("child-1")
+                    # The turn that waited out the drain gets the only reload.
+                    while not any("child-3" in p.published for p in gateway.pools()):
+                        await asyncio.sleep(0)
+                    self.assertEqual((await self.launch(gateway, http, "child-3")).status, 204)
+                    async with self.worker(gateway, http, "child-3"):
+                        self.assertEqual((await waiting).status, 200)
+                    self.assertEqual(len(self.submissions), 3)
+
+    async def test_cancelled_drain_stays_fenced_and_releases_after_the_turn(self):
+        async with self.draining() as (gateway, http, pool, drain, finish):
+            drain.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await drain
+            async with timeout(5):
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual(pool.state.retiring, {"child-1"})
+                self.client.cancel.assert_not_called()
+                finish.set()
+                while pool.state.retiring:
+                    await asyncio.sleep(0)
+            self.client.cancel.assert_called_once_with("child-1")
+            self.assertEqual(len(self.submissions), 1)
+
+    async def test_shutdown_during_drain_keeps_the_turn_and_releases_once(self):
+        async with self.draining() as (gateway, http, pool, drain, finish):
+            async with timeout(5):
+                stop = asyncio.create_task(gateway.shutdown(None))
+                while not pool.closing:
+                    await asyncio.sleep(0)
+                self.client.cancel.assert_not_called()
+                self.assertFalse(drain.done() or stop.done())
+                finish.set()
+                await stop
+                self.assertEqual((await drain).status, 200)
+            self.client.cancel.assert_called_once_with("child-1")
+            self.assertEqual(pool.state.keys, {})
 
     async def test_different_model_can_use_warm_card_only_after_active_turn(self):
         other = self.additional_recipe("Other")

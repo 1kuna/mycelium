@@ -779,10 +779,7 @@ class Gateway:
 
     async def drain(self, request):
         body = await self.read(request)
-        if body.get("only_if_idle") and self.admission.locked():
-            return error(409, "capacity change in progress", code="capacity_changing")
-        async with self.admission:
-            return await drain_engines([self], body, resume=request.path == "/v1/resume")
+        return await drain_engines(self.admission, lambda: [self], body, resume=request.path == "/v1/resume")
 
     async def maintenance(self, app):
         async with maintain(self.admission, lambda: [self], self.wake):
@@ -1213,7 +1210,10 @@ class Gateway:
         for key in list(self.releasing):
             await self.stop(key)
         for child in list(self.state.retiring):
-            await self.retire(child)
+            replica = self.connected.get(child)
+            # Leave a draining turn for a later pass. This holds the lock.
+            if not replica or not replica.active:
+                await self.retire(child)
         checking = self.state.pending_releases
         if checking:
             settled = checking - await asyncio.to_thread(outstanding, self.client, checking)
@@ -1349,7 +1349,31 @@ async def wait_idle(replicas):
             await replica.idle.wait()
 
 
-async def drain_engines(pools, body, *, resume=False):
+async def drain_engines(lock, pools, body, *, resume=False):
+    if body.get("only_if_idle") and lock.locked():
+        return error(409, "capacity change in progress", code="capacity_changing")
+    async with lock:
+        started = begin_drain(pools(), body, resume=resume)
+    if isinstance(started, web.Response):
+        return started
+    pool, engine, replicas = started
+    # Admission is closed and journaled. Turns can take minutes, so other
+    # models, status and shutdown must be able to take the lock meanwhile.
+    await wait_idle(replicas)
+    async with lock:
+        # Maintenance, shutdown or another drain can release it first.
+        if engine in pool.state.retiring:
+            try:
+                await pool.retire(engine)
+            except REQUEST_ERRORS:
+                return unavailable("release_pending")
+        elif engine in pool.draining_children():
+            return unavailable("release_pending")
+    return web.json_response(dict(model=pool.model, engine=engine, state="drained", in_flight=0, streams=0))
+
+
+def begin_drain(pools, body, *, resume):
+    """Check and fence one engine without yielding, or answer the request."""
     hold = body.get("hold_id")
     if resume:
         if set(body) != {"model", "hold_id"} or not isinstance(hold, str) or not hold:
@@ -1370,6 +1394,8 @@ async def drain_engines(pools, body, *, resume=False):
         return error(404, "unknown engine", code="unknown_engine")
     if any(p.replacement == "starting" for p in pools):
         return unavailable()
+    if conditional and engine in pool.state.retiring:
+        return error(409, "another load or drain is in progress", code="capacity_changing")
     replica = pool.live().get(engine)
     if conditional and (not replica or replica.active or replica.pending or pool.workflows.keeps(pool, engine)):
         return error(409, "engine is busy or unavailable", code="engine_not_idle")
@@ -1380,11 +1406,7 @@ async def drain_engines(pools, body, *, resume=False):
             return error(409, "another load or drain is in progress", code="capacity_changing")
         # The fence saves the hold and retirement together before queue I/O.
         pool.state.holds[hold] = until
-    try:
-        await pool.retire(engine)
-    except REQUEST_ERRORS:
-        return unavailable("release_pending")
-    return web.json_response(dict(model=pool.model, engine=engine, state="drained", in_flight=0, streams=0))
+    return pool, engine, pool.fence([engine])
 
 
 def targets(pools):

@@ -14,7 +14,7 @@ from aiohttp import web
 from .client import ModelNotLoadedError, environment_files
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
 from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize,
-                      drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
+                      drain_engines, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
                       targets, workflow_control, workflow_routes)
 
 
@@ -318,10 +318,8 @@ class Deployments:
 
     async def drain(self, request):
         body = await self.read(request)
-        if body.get("only_if_idle") and self.lock.locked():
-            return error(409, "capacity change in progress", code="capacity_changing")
-        async with self.lock:
-            return await drain_engines(self.lookup(body["model"]).pools, body, resume=request.path == "/v1/resume")
+        return await drain_engines(self.lock, lambda: self.lookup(body["model"]).pools, body,
+                                   resume=request.path == "/v1/resume")
 
     async def maintenance(self, app):
         def pools():

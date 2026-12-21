@@ -577,10 +577,11 @@ class QualifiedGateway:
 
     async def drain(self, request):
         body = await self.read(request)
-        if body.get("only_if_idle") and self.lock.locked():
-            return error(409, "capacity change in progress", code="capacity_changing")
-        async with self.lock:
-            return await drain_engines(self.pools(body["model"]), body, resume=request.path == "/v1/resume")
+        response = await drain_engines(self.lock, lambda: self.pools(body["model"]), body,
+                                       resume=request.path == "/v1/resume")
+        # Turns that arrived during the drain can now load on the freed card.
+        self.replan_waiters()
+        return response
 
     async def workflow(self, request):
         body = await self.read(request)
