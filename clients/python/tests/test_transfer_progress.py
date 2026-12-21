@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
 import select
+import shutil
 import ssl
 import tempfile
 import threading
@@ -97,8 +98,20 @@ class PartialUploadTests(unittest.TestCase):
 
     def test_installed_tls_pin_preserves_authority(self):
         fixtures = Path(__file__).with_name("fixtures")
+        self._pinned_download(fixtures / "transfer-cert.pem", fixtures / "transfer-key.pem",
+                              fixtures / "transfer-cert.pem")
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL to sign a temporary chain")
+    def test_installed_pin_trusts_only_the_named_leaf_in_a_chain(self):
+        from test_serving import certificates
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._pinned_download(certificates(root), root / "localhost.key", root / "localhost.pem",
+                                  wrong_cert=root / "intermediate.pem")
+
+    def _pinned_download(self, chain, key, leaf, wrong_cert=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(fixtures / "transfer-cert.pem", fixtures / "transfer-key.pem")
+        context.load_cert_chain(chain, key)
         requests = []
         body = b"artifact" * 4096
         ref = {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)}
@@ -137,13 +150,17 @@ class PartialUploadTests(unittest.TestCase):
             config = Path(directory) / "config.json"
             output = Path(directory) / "output"
             config.write_text(json.dumps({"joining_file": str(authority)}))
-            cert = ssl.PEM_cert_to_DER_cert((fixtures / "transfer-cert.pem").read_text())
-            for pin in (hashlib.sha256(cert).hexdigest(), "0" * 64):
+
+            def fingerprint(path):
+                return hashlib.sha256(ssl.PEM_cert_to_DER_cert(path.read_text())).hexdigest()
+
+            wrong = fingerprint(wrong_cert) if wrong_cert else "0" * 64
+            for pin in (fingerprint(leaf), wrong):
                 authority.write_text(json.dumps({"version": 1, "address": f"https://127.0.0.1:{server.server_port}", "token": "fixture", "fingerprint": pin}))
                 authority.chmod(0o600)
                 client = Client.from_installed(config, transfer_timeout=15)
                 client._jitter = lambda: 0
-                if pin == "0" * 64:
+                if pin == wrong:
                     with self.assertRaises(URLError):
                         client.get("job")
                     with self.assertRaises(URLError):

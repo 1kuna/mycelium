@@ -250,6 +250,9 @@ class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
             self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             self._context.check_hostname = False
             self._context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(cert))
+            # The exact leaf is the trust anchor even when it was issued
+            # by an intermediate. Still check validity and pin both handshakes.
+            self._context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
         super()._connect()
         if self._pin is not None:
             self._verified_pin()
