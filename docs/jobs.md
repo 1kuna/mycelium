@@ -53,7 +53,7 @@ myce spec check --resolve --entry NAME
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` is the total device-memory floor |
+| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums. A positive `min_device_memory_gb` requires that much total device memory and excludes CPU even on a mixed platform list. |
 | `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
 | `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
@@ -111,7 +111,7 @@ advanced:
 | `resumable` | `false` | The command implements the [checkpoint contract](files.md#resumable-jobs) |
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
 | `wall_time` | Unlimited | Per-attempt limit (Go duration) |
-| `allow_cpu_fallback` | `false` | GPU work may run on CPU when no GPU fits; it gets `MYCE_DEVICE=cpu` |
+| `allow_cpu_fallback` | `false` | GPU work may run on CPU with `MYCE_DEVICE=cpu` when no GPU fits. Incompatible with a device pin or device memory minimum. |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |

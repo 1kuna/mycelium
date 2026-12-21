@@ -49,11 +49,11 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			}
 		}
 	}
-	if cpuOnly && (n.GPU != nil || n.MinDeviceMemoryGB > 0) {
+	if cpuOnly && n.RequiresDevice(false) {
 		findings = append(findings, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory"))
 	}
 	fallback := s.AllowCPUFallback && !cpuOnly && !slices.Contains(platforms, "cpu")
-	if fallback && (n.MinDeviceMemoryGB > 0 || n.GPU != nil && n.GPU.Devices != nil) {
+	if fallback && n.RequiresDevice(true) {
 		findings = append(findings, invalid("job_placement_invalid", "advanced.allow_cpu_fallback cannot accompany a hard device memory minimum or a device pin"))
 	}
 	if fallback {
@@ -105,6 +105,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			// CPU work's memory_gb is RAM; fallback work brings its device size to RAM.
 			v.FirstRunHost = max(v.FirstRunHost, gb(max(n.MemoryGB, s.SizeHint.MemoryGB)))
 			v.CPUFallback = !cpuOnly
+			v.DeviceRequired = n.RequiresDevice(s.AllowCPUFallback)
 		} else {
 			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
 		}
@@ -189,7 +190,7 @@ func platformsOf(n contract.ResourceNeeds) ([]string, bool) {
 	switch {
 	case len(p.Required) > 0:
 		return slices.Clone(p.Required), slices.Equal(p.Required, []string{"cpu"})
-	case p.Any || len(p.Preferred) > 0 || n.GPU != nil || n.MinDeviceMemoryGB > 0 || n.CPUCores == 0 && n.MinCPUCores == 0 && n.MemoryGB > 0:
+	case p.Any || len(p.Preferred) > 0 || n.RequiresDevice(false) || n.CPUCores == 0 && n.MinCPUCores == 0 && n.MemoryGB > 0:
 		out := slices.Clone(p.Preferred)
 		for _, a := range accelerators {
 			if !slices.Contains(out, a) {
@@ -270,6 +271,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
 		if t.Platform == "cpu" {
 			v.FirstRunHost = max(v.FirstRunHost, gb(n.MemoryGB))
+			v.DeviceRequired = n.RequiresDevice(false) || s.Needs.RequiresDevice(false)
 		} else {
 			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(n.MemoryGB)
 		}

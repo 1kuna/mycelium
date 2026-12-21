@@ -89,7 +89,7 @@ func (s *Spec) ValidateJob() error {
 	if field, message := s.Needs.GPU.Invalid(); field != "" {
 		findings = append(findings, foldErr("gpu_selector_invalid", "needs.gpu."+field, message))
 	}
-	if s.AllowCPUFallback && (extension || s.Needs.MinDeviceMemoryGB > 0 || s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0) {
+	if s.AllowCPUFallback && (extension || s.Needs.RequiresDevice(true)) {
 		findings = append(findings, foldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin"))
 	}
 	for _, v := range []struct{ field, text string }{{"wall_time", s.WallTime}, {"checkpoint_grace", s.CheckpointGrace}, {"start_window", s.StartWindow}} {

@@ -94,7 +94,10 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
   Replace `--resolve` with `--portable --wait` to run. List only backends
   the command supports. The same map accepts resource requirements including
-  tools and sharding, plus `disk` for storage. Ordinary commands default to
+  tools and sharding, plus `disk` for storage. A device memory minimum or
+  a GPU selector rules out CPU even if the command supports both.
+  Use `memory_gb` for a size estimate that also applies on CPU.
+  Ordinary commands default to
   CPU. Multiple matching native implementations offer the backends supplied
   by source and allowed by your requirements. Use `--gpu cuda` to require CUDA,
   or `--needs '{platform: [cuda, xpu]}'` to allow either accelerator.

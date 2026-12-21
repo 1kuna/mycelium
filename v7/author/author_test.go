@@ -191,6 +191,18 @@ func TestNarrowEntryToDeclaredCPU(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(p.Needs.Platform, platform{Required: []string{"cpu"}}) {
 			t.Fatalf("narrow %s to CPU: %+v, %v", platforms, p.Needs.Platform, err)
 		}
+		e := a.Entries["demo"]
+		e.Needs.GPU = &gpuSelection{Shardable: true}
+		a.Entries["demo"] = e
+		if _, err := a.selectEntry("demo", "cpu"); !errors.As(err, new(*PlatformError)) {
+			t.Fatalf("narrow %s with a GPU selector to CPU: %v", platforms, err)
+		}
+		e.AllowCPUFallback = true
+		a.Entries["demo"] = e
+		p, err = a.selectEntry("demo", "cpu")
+		if err != nil || p.Needs.GPU != nil {
+			t.Fatalf("explicit CPU fallback was lost: %v", err)
+		}
 	}
 }
 

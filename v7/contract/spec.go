@@ -265,6 +265,12 @@ type ResourceNeeds struct {
 	Network           bool          `json:"network,omitempty" yaml:"network,omitempty"`
 }
 
+// RequiresDevice distinguishes a hard requirement from a list of supported
+// platforms. Explicit CPU fallback can relax a selector, never a pin or minimum.
+func (n ResourceNeeds) RequiresDevice(allowCPUFallback bool) bool {
+	return n.MinDeviceMemoryGB > 0 || n.GPU != nil && (!allowCPUFallback || len(n.GPU.Devices) > 0)
+}
+
 // Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in
 // package author; on the wire it is always this object.
 type Platform struct {

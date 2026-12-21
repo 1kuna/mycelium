@@ -2402,6 +2402,30 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 	}
 }
 
+func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	// The old compiler offered the CPU at index zero despite the minimum.
+	e.checkin("worker", "session")
+	s := spec("compute")
+	s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu", "cuda"}}, MinDeviceMemoryGB: 8}
+	j := e.submit(s)
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 1 {
+		t.Fatalf("missing unsent CPU grant: %+v", got)
+	}
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+	if start := find(e.checkin("worker", "session"), contract.ActStart); start != nil {
+		t.Fatalf("restored CPU grant bypassed the device minimum: %+v", start.Launch.Variant)
+	}
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 1 || got.Starts != 0 || got.Losses != 0 || !got.ReleaseConfirmed {
+		t.Fatalf("unsafe grant not retired cleanly: %+v", got)
+	}
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {

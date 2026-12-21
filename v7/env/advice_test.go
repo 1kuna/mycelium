@@ -34,6 +34,14 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 			t.Fatalf("gpu-box: %+v", target)
 		}
 	}
+	// Raw specs, including those sent by an older client, must not qualify
+	// a CPU because the requested card is too small.
+	needs := contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu", "cuda", "metal"}}, MinDeviceMemoryGB: 32}
+	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Needs: needs}})
+	out, err = Resolve(t.Context(), body, fleet())
+	if err != nil || len(out.(ResolveReport).Resolved) != 1 || out.(ResolveReport).Resolved[0] != r.Resolved[0] {
+		t.Fatalf("device minimum bypassed: %+v, %v", out, err)
+	}
 	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}}}})
 	out, err = Resolve(t.Context(), body, fleet())
 	if err != nil {

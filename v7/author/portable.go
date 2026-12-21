@@ -878,7 +878,7 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 	d.Inferred.Builds = make(map[string][]string, len(byPlatform))
 	s.Run.PlatformTools = make(map[string][]string, len(byPlatform))
 	n := &s.Needs
-	hardGPU := n.GPU != nil || n.MinDeviceMemoryGB > 0
+	hardGPU := n.contract().RequiresDevice(false)
 	for _, platform := range slices.Sorted(maps.Keys(byPlatform)) {
 		suffix := byPlatform[platform]
 		compiler := compilers[suffix].command

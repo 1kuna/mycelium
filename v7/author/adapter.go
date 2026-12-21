@@ -254,7 +254,18 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		if err := p.native(name, e); err != nil {
 			return p, err
 		}
-	} else if n := &p.Needs; n.Platform.zero() && n.GPU == nil && n.MinDeviceMemoryGB == 0 {
+	} else if n := &p.Needs; n.contract().RequiresDevice(p.AllowCPUFallback) {
+		// Exclude CPU before sending mixed-platform entries to older queues.
+		// Preserve an explicit CPU-only request so validation explains the conflict.
+		cpu := func(name string) bool { return name == "cpu" }
+		if len(n.Platform.Required) > 0 {
+			n.Platform.Required = slices.DeleteFunc(slices.Clone(n.Platform.Required), cpu)
+			if len(n.Platform.Required) == 0 {
+				n.Platform.Required = []string{"cpu"}
+			}
+		}
+		n.Platform.Preferred = slices.DeleteFunc(slices.Clone(n.Platform.Preferred), cpu)
+	} else if n.Platform.zero() && n.GPU == nil {
 		n.Platform = platform{Required: []string{"cpu"}}
 	}
 	if err := p.pieces(e.Pieces); err != nil {
@@ -391,6 +402,12 @@ func (p *selected) narrow(want string) error {
 		p.Native = &x
 	} else {
 		p.Needs.Platform = platform{Required: []string{want}}
+		if want == "cpu" && p.AllowCPUFallback {
+			n := p.Needs.contract()
+			if field, _ := n.GPU.Invalid(); field == "" && !n.RequiresDevice(true) {
+				p.Needs.GPU = nil
+			}
+		}
 		p.AllowCPUFallback = false // a GPU-narrowed run stays on that GPU
 	}
 	return nil

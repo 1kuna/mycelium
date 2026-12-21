@@ -989,7 +989,8 @@ fs.readFile('a' + name, cb)
 			t.Fatalf("invalid requirements %q: %d %s", invalid, code, diagnostic)
 		}
 	}
-	const resources = "{platform: [cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
+	// Even if a script supports CPU, this run requires an accelerator.
+	const resources = "{platform: [cpu, cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
 	f.resolveEligible = true
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", "analysis/data=measure.py", "--", "python3", "analysis"); code != 0 {
 		t.Fatalf("disjoint input: %d %s", code, diagnostic)
