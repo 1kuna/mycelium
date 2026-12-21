@@ -187,6 +187,11 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 		if p := planChecked(t, snapshot([]contract.MachineView{host}, peer, next, cpu)); startOf(p, cpu.ID) != nil {
 			t.Fatal("granted CPU work before the shared launch")
 		}
+		a.Stopping = true
+		if why, _ := NewDelivery(t0, s.Policy, host, []contract.JobView{peer, next, cpu}).Check(room.Starts[1]); !strings.Contains(why, "immediately free") {
+			t.Fatal("treated a stop request as proof the pending launch had ended")
+		}
+		a.Stopping = false
 		a.Launching, a.StartedAt = false, t0
 		if p := planChecked(t, snapshot([]contract.MachineView{host}, peer, next, cpu)); startOf(p, cpu.ID) == nil {
 			t.Fatalf("held CPU work after startup: %+v", p.Reasons)

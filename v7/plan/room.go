@@ -796,8 +796,8 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 			continue
 		}
 		for _, h := range m.holders {
-			if (h.a == nil || h.a.Launching && !h.stopping && !h.a.Exited) &&
-				slices.Contains(h.devices, d.ID) && (g == nil || !g(h)) {
+			// A stop order alone doesn't establish that staging ended.
+			if (h.a == nil || h.a.Launching) && h.usesDevice(d.ID) && (g == nil || !g(h)) {
 				return true
 			}
 		}
