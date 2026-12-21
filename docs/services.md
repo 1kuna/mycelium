@@ -198,8 +198,10 @@ When production reclaims a card, the current turn can finish there while
 new unpinned turns use another qualified device under the same model name.
 Repeat resident preflight if the previous allocation returns HTTP 409.
 Clients that omit `context` use the largest ready window qualified for
-the turn's features, or the largest approved matching window if none
-is ready. An explicit context always sets the required window.
+the turn's features. If none is ready or the reply limit alone would fill
+that window, an unpinned turn can request the largest approved match.
+Only the selected engine knows the exact prompt length. Set `context`
+up front when a long prompt needs a larger engine.
 
 An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
 `unsupported_feature` can mean the requested combination lacks a tested
@@ -372,13 +374,15 @@ async def run_workflow(model, prompts):
     async with Workflow.from_installed(model) as scope:
         async def ask(text):
             messages = [{"role": "user", "content": text}]
-            async with scope.chat(messages, context=262144) as reply:
+            async with scope.chat(messages) as reply:
                 return await reply.json()
 
         return await asyncio.gather(*(ask(text) for text in prompts), return_exceptions=True)
 ```
 
 The example returns one reply or exception per prompt, in input order.
+Use `scope.chat(messages, context=262144)` to require a specific total
+window for a turn. Read `X-Mycelium-Context` for the granted window.
 `scope.chat` waits for admission and retries a 503 only when the gateway
 confirms the turn is still waiting. It uses the gateway's measured turn
 budget. For streaming, pass `stream=True` and read `reply.content` through

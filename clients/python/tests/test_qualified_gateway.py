@@ -1486,6 +1486,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).status, 404)
 
     async def test_implicit_context_uses_the_window_proven_for_the_turn(self):
+        from mycelium.workflow import Workflow
+
         store = self.fixture.store
         with patch.object(self.fixture.fixture, "plan", self.fixture.agent_plan):
             tools = self.additional_recipe("Chat", window=64000)
@@ -1509,6 +1511,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 async with self.worker(gateway, http, "child-2"):
                     reply = await http.post("/v1/chat/completions", headers=AUTH, json=implicit)
                     self.assertEqual(reply.status, 200, await reply.text())
+                    async with Workflow.open(str(http.make_url("/v1")), "caller", "Chat") as scope:
+                        async with scope.chat(implicit["messages"], tools=implicit["tools"], max_tokens=20) as reply:
+                            self.assertEqual(reply.headers["X-Mycelium-Context"], "64000")
                     self.assertEqual(len(self.submissions), 2)
 
     async def test_upgrade_idle_workflow_for_a_larger_turn_preserves_resident_pins(self):
@@ -1532,6 +1537,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 ram["free_bytes"] = 4 << 30
                 self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
                 self.assertEqual((await self.chat(http)).status, 503)
+                # With no explicit window, the output budget alone can rule
+                # out the small resident. The pin must never start a new one.
+                long_reply = dict(model="Chat", messages=BODY["messages"], max_tokens=64000)
+                pinned_reply = await http.post("/v1/chat/completions", headers=pinned, json=long_reply)
+                self.assertEqual(pinned_reply.status, 422)
+                ordinary = await http.post("/v1/chat/completions", headers=AUTH, json=long_reply)
+                self.assertEqual(ordinary.status, 503)
                 self.assertEqual(len(self.submissions), 1)
                 self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
                 self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
@@ -1539,6 +1551,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
             async with self.worker(gateway, http, "child-2"):
                 self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
+                reply = await http.post("/v1/chat/completions", headers=scoped, json=long_reply)
+                self.assertEqual((reply.status, reply.headers.get("X-Mycelium-Context")), (200, "272000"))
                 self.assertEqual(len(self.submissions), 2)
 
     async def test_idle_handback_protects_the_lender_without_blocking_a_peer(self):

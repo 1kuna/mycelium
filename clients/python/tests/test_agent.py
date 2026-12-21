@@ -399,10 +399,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "together"):
                 caller_access("https://other.invalid")
             async with Workflow.from_installed(model) as scope:
-                async with scope.chat([dict(role="user", content="public")], context=1024) as response:
+                messages = [dict(role="user", content="public")]
+                with self.assertRaisesRegex(ValueError, "positive context"):
+                    scope.chat(messages, context=False)
+                async with scope.chat(messages, max_tokens=81) as response:
                     self.assertEqual(response.status, 200)
             self.assertEqual(self.leases, ["POST", "DELETE"])
-            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.calls, [(None, dict(model=model, messages=messages, max_tokens=81))])
             settings = json.loads(path.read_text())
             path.write_text(json.dumps(dict(settings, key="../external")))
             with self.assertRaisesRegex(ValueError, "caller.json"):

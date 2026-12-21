@@ -253,6 +253,10 @@ def turn_profile(body):
     return TurnProfile(frozenset(features), size, limit, image_pixels=image[1] if image else 0)
 
 
+def resident_window(ready, turn):
+    return max((p.route["window"] for p, _, _ in ready if turn.fits(p.route["cost"])), default=0)
+
+
 def resident_choice(available, turn, bound):
     """Compare measured warm turns at the occupancy after this admission."""
     if len(available) == 1:
@@ -299,14 +303,14 @@ class Load:
 @dataclass
 class WaitingTurn:
     model: str
-    context: int | None
+    context: int
     turn: TurnProfile
     size: int
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     replan: bool = False
 
     def fits(self, pool):
-        return (self.model == pool.model and (self.context or 1) <= pool.route["window"]
+        return (self.model == pool.model and self.context <= pool.route["window"]
                 and self.turn.fits(pool.route["cost"]))
 
 
@@ -945,7 +949,9 @@ class QualifiedGateway:
                 or any(pool.reload_held() or pool.published - pool.live().keys() for pool in pools)):
             return []
         live = targets(pools)
-        window = context or max((p.route["window"] for p, _, _ in live if turn.fits(p.route["cost"])), default=0)
+        window = context or resident_window(live, turn)
+        if window <= (turn.output_limit or 0):
+            return []
         free = [(p, r) for p, _, r in live if r.active < p.slots and p.route["window"] >= window
                 and turn.fits(p.route["cost"]) and self.next_for(p)]
         if not free or not self.store.has_alternative(self.scope, model, {p.route["recipe"] for p, _ in free}):
@@ -995,7 +1001,10 @@ class QualifiedGateway:
             # Keep at most one request envelope across all waiting bodies.
             size = len(await request.read())
             if sum(w.size for w in self.waiting.values()) + size <= request.client_max_size:
-                waiter = self.waiting[task] = WaitingTurn(body["model"], context, turn, size)
+                # Leave room for at least one prompt token. Only the selected
+                # renderer can enforce the exact remaining budget.
+                minimum = context or (turn.output_limit or 0) + 1
+                waiter = self.waiting[task] = WaitingTurn(body["model"], minimum, turn, size)
         admission = None
         try:
             # The budget covers the lock, custody checks and pending load.
@@ -1057,10 +1066,10 @@ class QualifiedGateway:
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if context is None:
-                context = max((p.route["window"] for p, _, _ in ready if turn.fits(p.route["cost"])), default=0)
+                context = resident_window(ready, turn)
                 if not context and pins:
                     return error(409, "repeat resident preflight", code="resident_unavailable")
-                if not context:
+                if not pins and context <= (turn.output_limit or 0):
                     info = await self.model_info(model)
                     context = max((p["context"] for p in info["coverage"] if turn.matches(p)), default=0)
                     if not context:

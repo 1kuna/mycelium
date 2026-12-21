@@ -285,7 +285,8 @@ Mappings and YAML strings must carry their own environment files.
 
 - For [shared chat](../../docs/services.md#shared-inference-for-a-workflow),
   use `async with Workflow.open(base_url, api_key, model) as scope` and
-  `async with scope.chat(messages, context=262144) as reply` for each turn.
+  `async with scope.chat(messages) as reply` for each turn. The v8 gateway
+  chooses a qualified window. Add `context=262144` to require that window.
   The client renews the lease and waits for admission. On direct v8 HTTP
   requests, retry a 503 after `Retry-After` only when the gateway returns
   `X-Mycelium-Admission: waiting`.

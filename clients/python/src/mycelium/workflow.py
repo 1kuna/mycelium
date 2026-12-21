@@ -100,13 +100,15 @@ class Workflow:
             raise RuntimeError("workflow scope closed or expired")
         return {WORKFLOW_HEADER: self.key}
 
-    def chat(self, messages, *, context, **options):
-        """Open a buffered or streaming Chat Completions response with async with."""
-        if type(context) is not int or context <= 0:
-            raise ValueError("Expected a positive context length.")
+    def chat(self, messages, *, context=None, **options):
+        """Let the gateway choose a qualified window unless the turn needs a specific size."""
+        if context is not None:
+            if type(context) is not int or context <= 0:
+                raise ValueError("Expected a positive context length.")
+            options["context"] = context
         if self.turns is None:
             raise ValueError("Use Workflow.open or supply a separate turns session.")
-        payload = dict(model=self.body["model"], context=context, messages=messages, **options)
+        payload = dict(model=self.body["model"], messages=messages, **options)
         return complete(self.turns, payload, self, lease=self.headers[WORKFLOW_HEADER])
 
     async def __aenter__(self):
@@ -184,7 +186,7 @@ def _select(rows, model, context):
     matches = [row for row in rows if row["model"] == model]
     if not matches:
         raise ValueError(f"Model alias {model!r} is absent from the gateway.")
-    row = next((row for row in matches if row["context"] >= context), None)
+    row = next((row for row in matches if context is None or row["context"] >= context), None)
     if row is None:
         largest = max(row["context"] for row in matches)
         raise ValueError(f"Model alias {model!r} has a maximum context of {largest} tokens. "
@@ -200,7 +202,7 @@ def _select(rows, model, context):
 async def complete(client, payload, workflow=None, *, lease=None):
     if workflow is not None and lease is None:
         lease = workflow.key
-    context = payload["context"]
+    context = payload.get("context")
     base_url = workflow.base_url if workflow else "/v1"
     auth = workflow.authorization if workflow else {}
     if workflow is not None:
@@ -220,7 +222,8 @@ async def complete(client, payload, workflow=None, *, lease=None):
     if limit is not None:
         if type(limit) is not int or limit <= 0:
             raise ValueError("Expected a positive integer output token limit.")
-        payload["max_tokens"] = min(context, limit)
+        if context is not None:
+            payload["max_tokens"] = min(context, limit)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + REQUEST_SECONDS
     options = {}
