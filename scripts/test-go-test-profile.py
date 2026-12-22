@@ -426,7 +426,15 @@ class GateTestCostTests(unittest.TestCase):
             summary = proof.stdout.split('\n== test cost ==\n')[1].splitlines()
             self.assertEqual(step.read_text(), '```\n' + '\n'.join(summary) + '\n```\n')
             self.assertEqual(summary[0], 'slowest 3 of 3 top-level tests (wall seconds; parallel tests overlap):')
-            self.assertRegex(summary[1], r'^ +0\.[3-9]\d?s  mycelium/slow TestSlow$')
+            # Under contention file.Sync can take longer than the deliberate sleep.
+            times = {}
+            for row in summary[1:4]:
+                self.assertRegex(row, r'^ *\d+\.\d{2}s  \S+ \S+$')
+                seconds, name = row.strip().split('s  ', 1)
+                times[name] = float(seconds)
+            self.assertEqual(set(times), {'mycelium/slow TestSlow', 'mycelium/disk TestWrites', 'mycelium/disk TestFails'})
+            self.assertGreaterEqual(times['mycelium/slow TestSlow'], 0.3)
+            self.assertEqual(list(times.values()), sorted(times.values(), reverse=True))
             if not linux:
                 self.assertEqual(len(summary), 4, proof.stdout)
                 return
