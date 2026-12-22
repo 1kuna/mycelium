@@ -60,3 +60,18 @@ func (c *extensionRows) read(v *paged.View, q *Queue) error {
 	}
 	return err
 }
+
+// digest finds one registered version. The writer calls it for every
+// submission, so it must not read each registration's recipe files.
+func (c *extensionRows) digest(v *paged.View, name, version string) (string, error) {
+	q := queueImage(Config{})
+	if err := c.read(v, q); err != nil {
+		return "", err
+	}
+	for _, x := range q.exts {
+		if x.Name == name && x.Version == version {
+			return x.Digest, nil
+		}
+	}
+	return "", nil
+}

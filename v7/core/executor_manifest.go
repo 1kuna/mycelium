@@ -38,28 +38,12 @@ type submissionInput struct {
 
 // Bind once to the exact base. A replayed submission key takes precedence
 // over registration and compilation failures, just as in Queue.Submit.
-func (s *submissionInput) bindRegistration(v *paged.View) error {
+func (s *submissionInput) bindRegistration(v *paged.View, registered *extensionRows) error {
 	ext, err := resolveExtension(&s.spec, func(name, version string) (string, error) {
 		if version == "" {
 			return store.LatestRegistration(v, name)
 		}
-		var c paged.Cursor
-		var digest bytes.Buffer
-		for {
-			var more bool
-			err := v.ReadStep(func(step *paged.View) error {
-				var mask uint8
-				var err error
-				mask, more, err = store.MatchNext(step, store.Extensions, &c, [2]string{"name", name}, [2]string{"version", version})
-				if err != nil || mask != 3 {
-					return err
-				}
-				return store.CopyColumn(step, store.Extensions, store.RowNumber(c.After), "id", &digest)
-			})
-			if err != nil || !more || digest.Len() != 0 {
-				return digest.String(), err
-			}
-		}
+		return registered.digest(v, name, version)
 	}, func(digest string) (*contract.Extension, error) { return demandExtension(v, digest) })
 	if errors.Is(err, paged.ErrMissing) {
 		err = unknownExtension(s.spec)
