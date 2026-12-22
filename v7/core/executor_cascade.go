@@ -203,6 +203,28 @@ func (s *jobStep) indexLive() (handled, more bool, err error) {
 	return true, true, s.indexRow(next)
 }
 
+// These controls use the walk only to resolve an ID. A complete ID wins over
+// any longer match, so look it up instead of reading every job in the writer.
+func (s *jobStep) indexExact() (bool, error) {
+	switch s.req.op {
+	case command.Pause, command.Resume, command.Reprioritize:
+	default:
+		return false, nil
+	}
+	if s.After != (paged.Key{}) {
+		return false, nil
+	}
+	key, err := store.PagedData(s.v, store.Jobs, s.req.key)
+	if errors.Is(err, paged.ErrMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	s.Selected, s.SelectedRow = s.req.key, store.RowNumber(key)
+	return true, nil
+}
+
 func (s *jobStep) index() error {
 	row, more := int64(0), false
 	if handled, rest, err := s.indexLive(); err != nil {
@@ -211,8 +233,12 @@ func (s *jobStep) index() error {
 		if rest {
 			return nil
 		}
-	} else if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+	} else if exact, err := s.indexExact(); err != nil {
 		return err
+	} else if !exact {
+		if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+			return err
+		}
 	}
 	if !more {
 		s.After = paged.Key{}

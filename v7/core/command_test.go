@@ -1497,8 +1497,12 @@ func TestCommandJobHistory(t *testing.T) {
 			}
 			short := id[:8]
 			priority := contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
-			_, err := source.q.Reprioritize(ctx, short, priority)
-			apply(command.Request{Op: command.Reprioritize, First: short}, priority, err)
+			var err error
+			for _, name := range []string{short, id} {
+				_, err = source.q.Reprioritize(ctx, name, priority)
+				apply(command.Request{Op: command.Reprioritize, First: name}, priority, err)
+				priority.Priority = "normal"
+			}
 			pause := contract.PauseJobRequest{Reason: "maintenance"}
 			_, err = source.q.Pause(ctx, short, pause)
 			apply(command.Request{Op: command.Pause, First: short}, pause, err)
