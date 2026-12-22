@@ -156,6 +156,7 @@ type fakeWorkerAPI struct {
 	current  contract.AttemptRef
 	mu       sync.Mutex
 	accepted contract.FileCheckpoint
+	sent     int // publications received, accepted or not
 	stale    bool
 }
 
@@ -168,6 +169,7 @@ func (a *fakeWorkerAPI) Sleep(context.Context, contract.SleepNotice) error      
 func (a *fakeWorkerAPI) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.sent++
 	if a.stale || p.Ref != a.current {
 		return contract.CheckpointAck{}, contract.ErrStale
 	}

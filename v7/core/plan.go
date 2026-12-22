@@ -1,9 +1,11 @@
 package core
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -57,20 +59,20 @@ func (q *Queue) kickLocked() {
 func (q *Queue) planPass() error {
 	q.planMu.Lock()
 	defer q.planMu.Unlock()
-	q.refreshEstimator()
-	q.mu.Lock()
+	q.lockForPlan()
 	defer q.mu.Unlock()
 	if err := q.syncPipelineResidents(); err != nil {
 		return err
 	}
-	publish, err := q.local().stagePlan()
+	publish, hints, err := q.local().stagePlan()
 	if err == nil {
 		publish()
+		q.wake(hints)
 	}
 	return err
 }
 
-func (q decision) stagePlan() (func(), error) {
+func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
@@ -79,26 +81,61 @@ func (q decision) stagePlan() (func(), error) {
 
 	publish, err := q.apply(p)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	// A grant can depend on finishing a build first. Wake only for a new
+	// selection, never for a repeated plan while the worker is preparing.
+	var hints []contract.WorkerSession
+	for _, m := range snap.Machines {
+		before, after := q.plan.Prewarm[m.ID], p.Prewarm[m.ID]
+		if after != nil && (before == nil || before.Key != after.Key) ||
+			p.Prefetch[m.ID] != "" && p.Prefetch[m.ID] != q.plan.Prefetch[m.ID] {
+			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
+		}
 	}
 	return func() {
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
-	}, nil
+	}, hints, nil
 }
 
-// refreshEstimator learns without holding q.mu. The caller holds planMu.
-func (q *Queue) refreshEstimator() {
+// Views can see a completed trial before the next planning pass. Share
+// one build for that committed prefix, evaluated outside the queue lock.
+type pendingEstimator struct {
+	build func() contract.Estimator
+}
+
+func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) contract.Estimate {
+	return p.build().Estimate(input, variant, machine)
+}
+
+// The caller holds q.mu. Retention replaces both the prefix and its slice.
+// Member projections already supply the estimator at their committed root.
+func (q *Queue) estimatesAt(now time.Time) contract.Estimator {
+	if q.db != nil && q.cfg.Learn != nil && (q.estimator == nil || q.estAt != len(q.obs)) {
+		build, prior, obs := q.cfg.Learn, q.learned, slices.Clip(q.obs)
+		q.estimator = &pendingEstimator{sync.OnceValue(func() contract.Estimator { return build(prior, obs, now) })}
+		q.estAt = len(obs)
+	}
+	return q.estimator
+}
+
+// Return holding q.mu with current evidence. A later comparison can
+// revoke an earlier match while we learn, even during immediate admission.
+func (q *Queue) lockForPlan() {
 	q.mu.Lock()
-	est, n, now, prior := q.estimator, len(q.obs), q.clock.Now(), q.learned
-	obs := q.obs[:n:n]
-	learned := est == nil || q.estAt != n
-	q.mu.Unlock()
-	if learned && q.cfg.Learn != nil {
-		est = q.cfg.Learn(prior, obs, now)
-		q.mu.Lock()
-		q.estimator, q.estAt = est, n
+	for {
+		pending, ok := q.estimatesAt(q.clock.Now()).(*pendingEstimator)
+		if !ok {
+			return
+		}
 		q.mu.Unlock()
+		est := pending.build()
+		q.mu.Lock()
+		if q.estimator == pending && q.estAt == len(q.obs) {
+			q.estimator = est
+			return
+		}
 	}
 }
 
@@ -206,7 +243,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	inactive := !a.Executable()
 	v := contract.RunningAttempt{
-		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		LaunchProofSHA256: a.LaunchProofSHA256,
+		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
@@ -223,6 +261,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if a.Stop != nil {
 		v.StopAt = a.Stop.At
+		v.StopFor = a.Stop.For
 	} else {
 		v.StopAt = a.WorkerStopAt
 	}
@@ -321,12 +360,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	return v
 }
 
-func needsProductionParity(class string, x *contract.Extension) bool {
-	return class == "production" && x != nil && x.ProductionParityRequired
-}
-
 func productionKinds(rows []contract.ParityApproval, project, class string, x *contract.Extension) []string {
-	if !needsProductionParity(class, x) {
+	if !x.NeedsProductionParity(class) {
 		return nil
 	}
 	return contract.ApprovedKinds(rows, project, "extension:"+x.Name)
@@ -339,7 +374,9 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	s := j.Spec
 	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
+	v.PlacementCost = s.PlacementCost
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.VerifiedOnly = s.VerifiedOnly
 	v.CheckIdentity = s.CheckIdentity()
 	v.LegacyPlan = q.legacyPlacement
 	if !v.LegacyPlan && !v.Recheck {
@@ -347,16 +384,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
-	// A save resumes on the target that wrote it and those its
-	// resume_compatibility lists; a portable helper save, anywhere.
-	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
-		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
-		if rc := s.ResumeCompatibility; rc != nil {
-			for _, t := range rc.Targets {
-				v.ResumeTargets = append(v.ResumeTargets, t.Target)
-			}
-		}
-	}
+	v.ResumeTargets = q.resumeTargets(j, v.Variants)
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
@@ -365,12 +393,42 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	return v
 }
 
+// Older submissions can predate restore validation. A nonportable save
+// stays on its writer unless both ends were tested with the frozen recipe.
+func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contract.ExecutionTarget {
+	c := j.Checkpoint
+	if c == nil || contract.PortableCheckpoint(c.Generation, c.Files) {
+		return nil
+	}
+	writer := c.Target
+	if !q.legacyResume && (writer.OS == "" || writer.Arch == "" || writer.Platform == "") {
+		return []contract.ExecutionTarget{} // never fill an unknown writer from the destination
+	}
+	targets := []contract.ExecutionTarget{writer}
+	rc := j.Spec.ResumeCompatibility
+	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants) != nil {
+		return targets
+	}
+	tested := q.legacyResume
+	for _, proof := range rc.Targets {
+		if !q.legacyResume && proof.Target == writer {
+			tested = true
+		} else {
+			targets = append(targets, proof.Target)
+		}
+	}
+	if !tested {
+		return targets[:1]
+	}
+	return targets
+}
+
 // jobView is one job as the planner sees it.
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	if limit := s.MemoryLimitGB; !q.legacyPlacement && limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
-		v.RAMLimit = uint64(*limit * (1 << 30))
+	if !q.legacyPlacement {
+		v.RAMLimit = s.ColdRAMLimit()
 	}
 	if input := q.planInputs[j.ID]; input != nil {
 		v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
@@ -380,7 +438,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		setDisk(&v, j)
 		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	}
-	v.PriceInputs = !q.legacyPlacement && (len(v.Inputs) > 0 || j.Checkpoint != nil)
+	v.PriceInputs = !q.legacyPlacement && (len(s.ModelSnapshots) != 0 || j.PagedFileBytes != 0 ||
+		v.SetupDisk != nil && (len(v.Inputs) > 0 || j.Checkpoint != nil))
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		v.PortField = "target-specific variant"
@@ -456,70 +515,11 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 // Price both the download and each writable copy. Only a known content
 // identity can share a download. Never page in a manifest for admission.
 func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
-	var d contract.DiskNeeds
-	if j.Spec.Disk != nil {
-		d = *j.Spec.Disk
-	}
-	inputs := contract.AddBytes(j.PagedFileBytes, j.PagedFileBytes)
-	if setup != nil {
-		setup.Copies, setup.UnkeyedCache = j.PagedFileBytes, j.PagedFileBytes
-	}
-	cache := func(key string, size uint64) {
-		inputs = contract.AddBytes(inputs, size)
-		if setup != nil {
-			if setup.Cache == nil {
-				setup.Cache = map[string]uint64{}
-			}
-			setup.Cache[key] = max(setup.Cache[key], size)
-		}
-	}
-	copies := func(files contract.FileManifest) {
-		for _, f := range files {
-			size := uint64(max(0, f.SizeBytes))
-			inputs = contract.AddBytes(inputs, size)
-			if setup != nil {
-				setup.Copies = contract.AddBytes(setup.Copies, size)
-			}
-			cache(contract.FileKey(f), size)
-		}
-	}
-	copies(j.Spec.Files)
+	var deps contract.FileManifest
 	if j.Dependency != nil {
-		copies(j.Dependency.Files)
+		deps = j.Dependency.Files
 	}
-	for _, in := range j.Spec.SharedInputs {
-		var size uint64
-		if len(in.Manifest) > 0 {
-			for _, f := range in.Manifest {
-				size = contract.AddBytes(size, uint64(max(0, f.SizeBytes)))
-			}
-		} else {
-			size = contract.AddBytes(uint64(max(0, in.SizeBytes)), uint64(max(0, in.UnpackedBytes)))
-		}
-		key := contract.SharedInputKey(in)
-		cache(key, size)
-		if setup != nil && in.Archive != "" {
-			if setup.ArchiveBytes == nil {
-				setup.ArchiveBytes = map[string]uint64{}
-			}
-			setup.ArchiveBytes[key] = uint64(max(0, in.SizeBytes))
-		}
-	}
-	if setup != nil && d.InputBytes > inputs {
-		extra := d.InputBytes - inputs
-		switch len(j.Spec.ModelSnapshots) {
-		case 0:
-			setup.Copies = contract.AddBytes(setup.Copies, extra)
-		case 1:
-			for _, model := range j.Spec.ModelSnapshots {
-				cache(contract.ModelKey(model), extra)
-			}
-		default:
-			// An aggregate declaration gives no per-model sizes.
-			setup.UnkeyedCache = contract.AddBytes(setup.UnkeyedCache, extra)
-		}
-	}
-	d.InputBytes = max(inputs, d.InputBytes)
+	d := j.Spec.StagingDisk(j.PagedFileBytes, deps, setup)
 	if j.Checkpoint != nil {
 		restore := j.PagedCheckpointBytes
 		for _, f := range j.Checkpoint.Files {
@@ -569,34 +569,6 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// Use the known part of the manifest even if a model has no declared size.
-// Private staging downloads every key, regardless of shared cache contents.
-func estimateInput(j *contract.JobView, cached map[string]bool) contract.EstimateInput {
-	input := contract.EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork}
-	d := j.SetupDisk
-	if !j.PriceInputs || d == nil {
-		return input
-	}
-	input.CompleteSizes = d.UnkeyedCache == 0
-	input.MissingBytes = d.RestoreBytes
-	for _, key := range j.Inputs {
-		size, known := d.Cache[key]
-		if !known {
-			input.CompleteSizes = false
-			continue
-		}
-		if archive, ok := d.ArchiveBytes[key]; ok {
-			size = archive
-		}
-		if !j.Ephemeral && cached[key] {
-			input.CachedBytes = contract.AddBytes(input.CachedBytes, size)
-		} else {
-			input.MissingBytes = contract.AddBytes(input.MissingBytes, size)
-		}
-	}
-	return input
-}
-
 // fillEstimates asks the estimator about every route.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
@@ -606,15 +578,14 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		var cached map[string]bool
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
-			if cached == nil && j.PriceInputs && !j.Ephemeral && (len(m.Cached) > 0 || len(m.RecentInputs) > 0) {
-				cached = make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
-				maps.Copy(cached, m.RecentInputs)
-				for _, key := range m.Cached {
-					cached[key] = true
-				}
+			if cached == nil && j.PriceInputs && !j.Ephemeral {
+				cached = m.TransferHints()
 			}
-			input := estimateInput(j, cached)
+			input := j.EstimateInput(cached)
 			for vi, v := range j.Variants {
+				if !j.LegacyPlan && v.HasEnvironment() {
+					v = v.ForInventory(m.Inventory)
+				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
 			}
 		}
@@ -623,6 +594,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
+	w.granted = append(w.granted, contract.WorkerSession{Machine: st.Machine, Session: m.rec.Session})
 	wj.ReplacementRelease = nil
 	wj.YieldTo = ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
@@ -634,6 +606,10 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
+	if len(wj.Spec.Reference) > 0 {
+		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
+	}
+	a.ReadyEnvironment = !w.q.legacyPlacement && !st.Prepare && v.HasEnvironment()
 	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
 		a.ForecastStart = st.ForecastStart
 	}
@@ -689,7 +665,19 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 		}
 		wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 		w.job(j.ID).State = contract.StateStopping
-		w.note(j.ID, "stop: "+string(sp.Cause))
+		reason := "stop: " + string(sp.Cause)
+		// Keep the requesting job's live tier at the decision, without
+		// copying its identity or command into another project's history.
+		if head := w.jobOr(sp.For); head != nil && priorityStop(sp.Cause) && !q.legacyPlacement {
+			recovery := "restart from scratch"
+			if wa.StartedAt == nil {
+				recovery = "start unconfirmed"
+			} else if wa.Stop.Save {
+				recovery = "checkpoint requested"
+			}
+			reason += " (" + cmp.Or(head.Priority, "normal") + " priority " + head.Spec.EffectiveClass() + ", " + recovery + ")"
+		}
+		w.note(j.ID, reason)
 	}
 }
 

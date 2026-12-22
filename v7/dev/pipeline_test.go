@@ -23,6 +23,7 @@ import (
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -115,7 +116,7 @@ func TestNativeResidentPipeline(t *testing.T) {
 	infer, format := stage("infer", "fake"), stage("format", "cpu")
 	infer.Job.Files = contract.FileManifest{"weights": upload("model-v1")}
 	format.From = map[string]string{"upstream": "out"}
-	p := contract.Spec{Name: "synthetic inference", Project: "fixture", SubmissionKey: "v1",
+	p := contract.Spec{Name: "synthetic inference", Project: "fixture", SubmissionKey: "v1", JobPriority: "low",
 		Pipeline: &contract.PipelineSpec{Stages: []contract.PipelineStage{infer, format}}}
 	for i := range 30 {
 		key, input := fmt.Sprintf("item-%02d", i), fmt.Sprintf("audio-frame-%02d", i)
@@ -128,6 +129,43 @@ func TestNativeResidentPipeline(t *testing.T) {
 		p.Pipeline.Tasks = append(p.Pipeline.Tasks, contract.PipelineTask{Key: key, Inputs: []contract.PipelineInput{
 			{Stage: "infer", Name: "audio", File: upload(input)},
 		}})
+	}
+	// The task commit lets a low-priority resident yield. Its parent never
+	// runs a command and cannot tell us whether the accelerator stage fits.
+	var preview env.ResolveReport
+	if err := c.Call(ctx, http.MethodPost, "/api/resolve", map[string]any{"spec": p}, &preview); err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Findings) != 0 || len(preview.Targets) != 2 ||
+		preview.Targets[0].Stage != "infer" || preview.Targets[0].Target.Platform != "fake" || !preview.Targets[0].Eligible ||
+		preview.Targets[1].Stage != "format" || preview.Targets[1].Target.Platform != "cpu" || !preview.Targets[1].Eligible {
+		t.Errorf("resident preview: %+v", preview)
+	}
+	// A supported downstream stage must not hide an impossible first one.
+	path := filepath.Join(root, "batch.yaml")
+	const batch = `name: mixed
+project: fixture
+submission_key: no-gpu
+job_priority: low
+pipeline:
+  stages:
+    - name: infer
+      job: {run: {command: [app]}, needs: {platform: [cuda]}, outputs: {out: file}}
+      batch: {protocol: 1, max_items: 1}
+    - name: format
+      job: {run: {command: [app]}, needs: {platform: [cpu]}}
+      from: {upstream: out}
+      batch: {protocol: 1, max_items: 1}
+  tasks: [{key: item}]
+`
+	if err := os.WriteFile(path, []byte(batch), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics, body strings.Builder
+	check := []string{"spec", "check", "--resolve", "--queue", srv.URL, "--token", token, path}
+	if code := cli.Main(check, strings.NewReader(""), &body, &diagnostics); code == 0 ||
+		!strings.Contains(diagnostics.String(), "infer") || !strings.Contains(body.String(), `"stage": "format"`) {
+		t.Fatalf("missing stage: %s %s", diagnostics.String(), body.String())
 	}
 	job, err := c.Submit(ctx, p, "")
 	if err != nil {

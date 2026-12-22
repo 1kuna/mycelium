@@ -9,14 +9,32 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 
 ## Ask a shared local model
 
-On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On HTTP 503 `not_ready`, retry the same turn after `Retry-After` seconds.
+With [caller access](https://github.com/1kuna/mycelium/blob/main/docs/services.md#configure-a-caller-once) configured, run `python -m mycelium.agent` for the default model and 262144 tokens. Use `--model NAME` for another alias and its qualified streaming tool window. Add `--context TOKENS` for a specific size. In Python use `async with Workflow.from_installed(model) as scope`. Keep `~/.config/myce/caller.json` and `caller.token` outside the project and job inputs.
+
+On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On a v7 gateway, retry HTTP 503 `not_ready` after `Retry-After` seconds.
+
+On a v8 gateway, `--batch 'TASK'` keeps Codex and its local subagents in one workflow until exit. The `--idle-seconds` window starts after the last interactive chat turn. Workflow turns leave that deadline unchanged.
+
+In Python, import `Workflow` from `mycelium.workflow`. Use `async with Workflow.from_installed(model) as scope` across dispatches and `async with scope.chat(messages) as reply` per conversation. For explicit access use `Workflow.open(base_url, api_key, model)` with the verified HTTPS origin plus `/v1`. The client waits for admission and renews the lease. Close the scope after the last turn. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
+
+The gateway chooses the largest ready window qualified for the turn's features and considers cold matches when needed. For long prompts, set `context` to the total window including tools and replies. Check that one `coverage` entry in `GET /v1/models` covers the window and all features together. On 409 `context_capacity` (above native) or `no_qualified_recipe` (missing coverage), check `max_context`. A 422 `context_overflow` means the rendered turn needs more room.
+
+For OCR, choose `image-png` or `image-jpeg` and send one base64 data URL as a user `image_url` within `max_image_pixels`. For `vision_unavailable`, check the gateway's Python `vision` extra. [Image example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#qualified-image-input)
+
+During a drain keep the scope and model name. An unpinned turn can move to another qualified device. On 409 `workflow_conflict`, retry after the competing workflow releases capacity. Direct clients can send `scope.headers` and `Prefer: wait=60` to hold their place. Allow the admission wait plus `max_turn_seconds` from `GET /v1/deployments` and network time. Retry a 503 only with `X-Mycelium-Admission: waiting`, which confirms the turn is still awaiting dispatch.
+
+While a scope is open, use `await asyncio.to_thread(client.run_command, command, **options)` for blocking project work so lease renewal continues. Keep gateway and queue credentials on the coordinator.
+
+If a job waits on a `qualified host sharing limit`, the model has reached the number of neighboring jobs tested on that host. Leave placement open to other eligible hosts. Independent requests to the same model can still share its slots.
 
 ## Submit and get the result
 
 | Work | Command |
 | --- | --- |
 | One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
+| v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects project locks and native builds. Preview requirements, Python or Node imports and live targets with `myce run --resolve -- COMMAND ARGS` |
 | Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
+| Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |
 | Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
 
 A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
@@ -51,13 +69,21 @@ saved on this client. A later report also attempts delivery, or run
 
 ## Make the job portable
 
+Use `myce run --resolve -- ./program` to check a committed Linux or Mac binary. A universal Mac build can run on either matching Mac architecture. Incompatible workers show which build they need.
+
+For a command such as `./measure`, commit an executable script with `#!/usr/bin/env python3` or `#!/usr/bin/env node` to use its project lock. For native builds, commit one matching source per supported backend. For example, `measure.c` supplies CPU, `measure.cu` supplies CUDA, `measure.sycl.cpp` supplies XPU and `measure.metal.mm` supplies Metal. Use `myce run --resolve -- ./measure` to see the build and missing tools for each route. Use `--gpu` or `--needs` for hard accelerator requirements. [Native builds and references](references/submit.md#ways-to-submit)
+
+When repeating the command is safe, `myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./measure` tests unverified routes and runs once more on a verified route for the result. Omit `--out` for trials alone. In Python use `Client.from_installed().run_command(["./measure"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`. Use `mode="resolve"` to preview or omit the mode to run once.
+
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
 For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
 
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 
-Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
+Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery. [Placement advice](references/portability.md)
+
+For a resident pipeline in v8, run `myce spec check --resolve pipeline.yaml`. Every stage needs a route. Read `targets[].stage` and `findings`. Use uploaded file references on stages and tasks.
 
 ## Declare GPU and memory needs
 
@@ -69,13 +95,15 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
+In v8 Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
+
 ## Save progress
 
-For an existing adapter, follow the [checkpoint recipe](references/execution.md#checkpoints). In a fresh project without an adapter, use `myce init --resumable --entry train -- python train.py`.
+For a command that already saves and restores local file checkpoints, use `myce run --portable --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](references/execution.md#checkpoints) for an existing adapter.
 
 A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 
-Test a restore before declaring `resumable`. A resume stays on the target that wrote the save unless you declare tested `resume_compatibility`, so test restores across targets to keep every machine open. The Python helper's single-file PyTorch save can resume on any eligible target. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.
+Test a restore before declaring `resumable`. The Python helper's single-file PyTorch save can resume on any eligible target. Other saves stay on the writer's target by default. In v8, [declare both tested targets](references/execution.md#checkpoints) and their environment in a saved entry to allow a move. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.
 
 ## Handle a wait or failure
 

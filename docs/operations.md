@@ -401,7 +401,11 @@ Running attempts keep running. The command performs these steps in order.
 5. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
-   upgrade path is available. The restarted queue enables worker downloads.
+   upgrade path is available. In particular, every voter must read placement
+   revision 1 before a leader can write it. This revision checks both ends
+   of a checkpoint move on plans, replica admissions and worker check-ins.
+   Earlier decisions still replay with the original rules. The restarted
+   queue enables worker downloads.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
    already received.
@@ -594,6 +598,13 @@ volumes it uses. Setup already admitted can finish, and canceled installers
 hold their permits until the stop returns and process-tree exit is confirmed.
 Outstanding grants, staging, foreground installs and prewarm share the
 window. A command frees its setup permit when it starts.
+
+If a grant returns with `reservation_superseded`, check the refusal reason
+in the attempt or worker log. It distinguishes a missing or late memory
+reading, operating system pressure, the RAM reserve, and reservations that
+no longer fit. Shared CUDA launches also need enough immediately free RAM.
+An installer that is still stopping keeps its RAM reservation through
+cleanup. A fresh reading lets the queue reconsider the job.
 
 Set `--setup-permits N` on worker install to use a fixed positive limit
 (`setup_permits` in the worker configuration). Reinstalls preserve the

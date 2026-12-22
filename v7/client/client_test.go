@@ -313,6 +313,59 @@ type recoveryTransport func(*http.Request) (*http.Response, error)
 
 func (f recoveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestCheckinHintsAfterReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := contract.WorkerSession{Machine: "m", Session: "worker"}
+		start := time.Now()
+		var calls, wakes int
+		send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/ping" {
+				return nil, io.EOF // unanswered progress check while waiting for a hint
+			}
+			var got contract.WorkerSession
+			if r.Method+" "+r.URL.Path != contract.RouteCheckinHint || r.Header.Get(contract.WorkerProtocolHeader) != contract.WorkerProtocol ||
+				json.NewDecoder(r.Body).Decode(&got) != nil || got != id {
+				t.Fatal("expected one worker session and no control data")
+			}
+			calls++
+			status, body := http.StatusOK, "false"
+			switch calls {
+			case 1:
+				return nil, io.ErrUnexpectedEOF
+			case 2:
+				if time.Since(start) < contract.IdlePeriod {
+					t.Fatal("retried a lost hint without backoff")
+				}
+				<-time.After(contract.CheckinHintWait)
+			case 3:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case 4:
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"20"}},
+					Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			case 5:
+				if time.Since(start) < 2*contract.CheckinHintWait+contract.IdlePeriod+20*time.Second {
+					t.Fatal("ignored request backoff")
+				}
+				body = "true"
+			case 6:
+				status, body = http.StatusNotFound, "{}" // older queue
+			default:
+				t.Fatal("kept trying after a downgrade")
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: send}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WatchCheckins(t.Context(), id, func() { wakes++ })
+		if calls != 6 || wakes != 1 {
+			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
+		}
+	})
+}
+
 func TestInterruptedDownloadRecoversAfterLongQueueRestart(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -538,6 +591,17 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		err = c.Call(context.Background(), http.MethodGet, "/api/status", nil, nil)
 		if (err == nil) != ok || !ok && !errors.Is(err, contract.ErrIdentity) {
 			t.Errorf("pin %s: err %v", pin, err)
+		}
+		// The Python client can read an installation that keeps the
+		// address only in its joining file. Its CLI must use the same pin.
+		config := filepath.Join(t.TempDir(), "config.json")
+		data, _ := json.Marshal(contract.NodeConfig{JoiningFile: path})
+		if err := os.WriteFile(config, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err = FromInstalled(config)
+		if err != nil || c.base.String() != srv.URL || c.pin != pin || c.token != "fleet-token" {
+			t.Fatalf("installed joining authority: %v", err)
 		}
 	}
 }

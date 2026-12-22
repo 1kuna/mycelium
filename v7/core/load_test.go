@@ -83,7 +83,7 @@ func TestLoadMemberReads(t *testing.T) {
 	var full paged.ReadMeter
 	must(t, e.data.Read(full.Context(t.Context()), func(v *paged.View) error {
 		r := contract.WaitRequest{IDs: []string{liveID, pendingID, liveID}}
-		q, err := m.projection(v)
+		q, _, err := m.projection(v, false)
 		if err != nil {
 			return err
 		}

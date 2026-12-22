@@ -123,7 +123,7 @@ esac
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for tool in ('git', 'uv'):
+            for tool in ('git', 'uv', 'python3.11'):
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
@@ -155,6 +155,12 @@ esac
             self.assertEqual(run.returncode, 7, run.stderr)
             self.assertFalse((root / 'gate-result.txt').exists())
             self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full execution: exit 7\n')
+            (root / 'python3.11').write_text('#!/bin/sh\nexit 9\n')
+            run = subprocess.run(['bash', str(script)], cwd=root,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 9, run.stderr)
+            self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full setup: exit 9\n')
 
     def test_missing_tools_are_reported_before_go_runs(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
@@ -420,7 +426,15 @@ class GateTestCostTests(unittest.TestCase):
             summary = proof.stdout.split('\n== test cost ==\n')[1].splitlines()
             self.assertEqual(step.read_text(), '```\n' + '\n'.join(summary) + '\n```\n')
             self.assertEqual(summary[0], 'slowest 3 of 3 top-level tests (wall seconds; parallel tests overlap):')
-            self.assertRegex(summary[1], r'^ +0\.[3-9]\d?s  mycelium/slow TestSlow$')
+            # Under contention file.Sync can take longer than the deliberate sleep.
+            times = {}
+            for row in summary[1:4]:
+                self.assertRegex(row, r'^ *\d+\.\d{2}s  \S+ \S+$')
+                seconds, name = row.strip().split('s  ', 1)
+                times[name] = float(seconds)
+            self.assertEqual(set(times), {'mycelium/slow TestSlow', 'mycelium/disk TestWrites', 'mycelium/disk TestFails'})
+            self.assertGreaterEqual(times['mycelium/slow TestSlow'], 0.3)
+            self.assertEqual(list(times.values()), sorted(times.values(), reverse=True))
             if not linux:
                 self.assertEqual(len(summary), 4, proof.stdout)
                 return

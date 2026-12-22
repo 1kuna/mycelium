@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
-	"os/exec"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/procenv"
 	"mycelium/v7/runtime"
 )
 
@@ -18,12 +20,19 @@ const probeArg = "__myce_dev_volume_probe"
 type volumeProbe struct {
 	Runner   runtime.Config
 	UV       string
+	View     *env.ViewProbe
 	Deadline time.Time
 }
 
-// Pass through a caller deadline when present. Once started, let the child
-// finish and detach even if the harness exits during the mount operation.
-func probeVolume(ctx context.Context, cfg runtime.Config, uv string) error {
+type probeResult struct {
+	Cause           *contract.Cause
+	ViewUnavailable bool
+	Failure         string
+}
+
+// The child owns cleanup. Closing its input cancels the view check without
+// killing the process that must still remove the overlay work directory.
+func probeVolume(ctx context.Context, probe volumeProbe) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -31,26 +40,45 @@ func probeVolume(ctx context.Context, cfg runtime.Config, uv string) error {
 	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
-	data, err := json.Marshal(volumeProbe{cfg, uv, deadline})
+	probe.Deadline, _ = ctx.Deadline()
+	cmd := procenv.CommandContext(context.WithoutCancel(ctx), exe, probeArg)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, os.Stderr
+	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, probeArg)
-	cmd.Stdin = bytes.NewReader(data)
-	cmd.Stderr = os.Stderr
-	output, err := cmd.Output()
-	if err != nil {
+	if err := cmd.Start(); err != nil {
 		return err
 	}
-	var failure *contract.Cause
-	if err := json.Unmarshal(output, &failure); err != nil {
+	stop := context.AfterFunc(ctx, func() { input.Close() })
+	defer stop()
+	sendErr := json.NewEncoder(input).Encode(probe)
+	if sendErr != nil {
+		input.Close()
+	}
+	waitErr := cmd.Wait()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if failure != nil {
-		return &contract.CauseError{Cause: *failure}
+	if err := errors.Join(sendErr, waitErr); err != nil {
+		return err
 	}
-	return nil
+	var result probeResult
+	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
+		return err
+	}
+	var viewErr error
+	if result.ViewUnavailable {
+		viewErr = contract.ErrPublicViewUnavailable
+	}
+	if result.Cause != nil {
+		return &contract.CauseError{Cause: *result.Cause, Err: viewErr}
+	}
+	if result.Failure != "" {
+		return errors.New(result.Failure)
+	}
+	return viewErr
 }
 
 // RunProbeChild handles the dev-only storage probe in binaries that run Session.
@@ -67,10 +95,30 @@ func RunProbeChild() {
 	if !p.Deadline.IsZero() {
 		ctx, cancel = context.WithDeadline(ctx, p.Deadline)
 	}
-	cause := env.ProbeDevVolume(ctx, p.Runner.EnvironmentCache, p.UV, runtime.New(p.Runner))
+	root, runner := p.Runner.EnvironmentCache, runtime.New(p.Runner)
+	var result probeResult
+	if p.View != nil {
+		// Own the mode-000 overlay workdir through cleanup even if the
+		// harness disappears during inventory or a cold build.
+		viewCtx, stop := context.WithCancel(ctx)
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			stop() // caller canceled or the harness exited
+		}()
+		if err := p.View.Run(viewCtx, runner); err != nil {
+			result.ViewUnavailable = errors.Is(err, contract.ErrPublicViewUnavailable)
+			result.Cause = (contract.Cause{Operation: "environment"}).Headroom(err)
+			if !result.ViewUnavailable && result.Cause == nil {
+				result.Failure = err.Error()
+			}
+		}
+		stop()
+	} else {
+		result.Cause = env.ProbeDevVolume(ctx, root, p.UV, runner)
+	}
 	if cancel != nil {
 		cancel()
 	}
-	json.NewEncoder(os.Stdout).Encode(cause)
+	json.NewEncoder(os.Stdout).Encode(result)
 	os.Exit(0)
 }

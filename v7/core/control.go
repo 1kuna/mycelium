@@ -103,7 +103,7 @@ func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Ca
 }
 
 func (q decision) cancelKey(project, key string) (contract.Cancellation, error) {
-	if !keyPattern.MatchString(key) {
+	if !contract.ValidSubmissionKey(key) {
 		return contract.Cancellation{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
 	if project == "" {
@@ -228,16 +228,6 @@ func (q *Queue) ran(j *store.Job) bool {
 	return false
 }
 
-func validatePriority(s contract.Spec, level string) error {
-	if !contract.ValidPriority(level) {
-		return fieldErr("job_priority_invalid", "job_priority", "use urgent, normal or low")
-	}
-	if level == "low" && !s.Resumable && !s.Preemptible {
-		return fieldErr("job_priority_invalid", "job_priority", "low work must yield immediately: declare tested resumable saves or allow restart from scratch with --preemptible at submission")
-	}
-	return nil
-}
-
 func (q *Queue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
 	q.mu.Lock()
 	return q.local().readJob(q.local().reprioritize(id, r))
@@ -254,7 +244,7 @@ func (q decision) reprioritize(id string, r contract.PriorityRequest) (*store.Jo
 	if j.State.Terminal() || j.CancelledAt != nil || j.Parent != "" {
 		return nil, apiErr(409, "job_priority_conflict", "change priority on a live job or its live fan-out parent")
 	}
-	if err := validatePriority(j.Spec, r.Priority); err != nil {
+	if err := j.Spec.ValidatePriority(r.Priority); err != nil {
 		return nil, err
 	}
 	if j.Priority == r.Priority {

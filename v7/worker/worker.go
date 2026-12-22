@@ -22,7 +22,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -156,6 +155,11 @@ type worker struct {
 	attempts          map[contract.AttemptRef]*attempt
 	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
 	inventory         contract.Inventory
+	tools             env.ToolProbe
+	toolMu            sync.Mutex
+	toolCheck         chan struct{}
+	toolNames         []string
+	nextTools         time.Time
 	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
@@ -164,6 +168,7 @@ type worker struct {
 	wheelViewsChecked bool
 	sample            contract.Sample
 	diskReady         []string
+	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchEvictions uint64
@@ -199,7 +204,7 @@ type worker struct {
 	preparation  *preparation
 	buildCleanup []preparationCleanup
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
-	prepFailures map[string]contract.EnvironmentPreparation
+	prepReports  map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -222,6 +227,7 @@ func newWorker(cfg Config) (*worker, error) {
 		clock:       cfg.Clock,
 		session:     hex.EncodeToString(id[:]),
 		environ:     os.Environ(),
+		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
 		diskWake:    make(chan struct{}, 1),
@@ -265,6 +271,15 @@ func (w *worker) run(ctx context.Context) error {
 	// Send recovered custody even if the first device memory reading blocks.
 	// The queue withholds new placements until it sees the RAM pool.
 	go w.sampleLoop(sampling)
+	if watcher, ok := w.cfg.API.(interface {
+		WatchCheckins(context.Context, contract.WorkerSession, func())
+	}); ok {
+		go func() {
+			if w.awaitBound(sampling) {
+				watcher.WatchCheckins(sampling, contract.WorkerSession{Machine: w.cfg.Node.Host, Session: w.session}, w.poke)
+			}
+		}()
+	}
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
@@ -566,7 +581,7 @@ func (w *worker) start(ctx context.Context) error {
 	})
 	inv.TargetedIsolatedStaging = probesBuilds
 	if probesBuilds {
-		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
+		inv.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
@@ -615,7 +630,7 @@ func (w *worker) start(ctx context.Context) error {
 				if failure != nil && failure.Headroom(nil) != nil {
 					retry = w.clock.After(w.currentPeriod())
 				}
-				reason := "waiting for protected copy-on-write views"
+				reason := contract.IsolatedViewsPending
 				if failure != nil {
 					reason = failure.Reason
 				}
@@ -847,10 +862,16 @@ func (w *worker) cycle(ctx context.Context) {
 	if w.prepLog == c.PreparationLog {
 		w.prepLog = nil
 	}
+	for key, r := range c.Environments {
+		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
+			delete(w.prepReports, key)
+		}
+	}
+	w.diskBuilds = nil
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
 		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
-		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
+		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure && sameTools(*c.Inventory, w.inventory) {
 		w.sentInv = true
 	}
 	if !w.saved {
@@ -1178,7 +1199,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
 	inv, retain := w.inventory, !w.noRetainedData
+	recoverBuilds := !w.saved && w.prevSession != ""
 	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	setupRead := w.setupRead
 	began := w.clock.Now()
@@ -1219,6 +1242,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
+			w.diskBuilds = builds
 		}
 		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
 			w.setupPSIUntil = time.Time{}
@@ -1267,7 +1291,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		// Only credit content published before this free-space reading.
 		// Inventory and receipts advance together on a full sample.
 		if retain {
-			ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+			ready, builds = w.readyInventory(inv, recoverBuilds)
+			cached = w.cfg.Stager.Cached()
 		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
@@ -1475,10 +1500,13 @@ func (w *worker) wheelImagesReadyLocked() bool {
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
+	recoverBuilds := !w.saved && w.prevSession != ""
 	w.mu.Unlock()
 	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	if retain && !pairedDisk {
-		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+		ready, builds = w.readyInventory(inv, recoverBuilds)
+		cached = w.cfg.Stager.Cached()
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
@@ -1502,7 +1530,7 @@ func (w *worker) checkin() contract.Checkin {
 	if !retain {
 		ready = w.cfg.Envs.AttemptFailures(w.inventory)
 	} else if w.sample.HasVolumeLedger() {
-		ready, cached = w.diskReady, w.diskCached
+		ready, cached, builds = w.diskReady, w.diskCached, w.diskBuilds
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
@@ -1517,7 +1545,7 @@ func (w *worker) checkin() contract.Checkin {
 		w.inventory.WheelImages, w.inventory.WheelImageProbePending, w.sentInv = viewsReady, proofPending, false
 	}
 	if w.isolatesBuilds {
-		state := "waiting for protected copy-on-write views"
+		state := contract.IsolatedViewsPending
 		if w.inventory.WheelImageViewFailure != "" {
 			state = w.inventory.WheelImageViewFailure
 		} else if w.inventory.WheelImages {
@@ -1544,19 +1572,29 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
-	// An installer still exiting holds its permit through cleanup.
-	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, func(cleanup preparationCleanup) bool {
-		return cleanup.pending.Settled()
-	})
+	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0
-	c.Environments = maps.Clone(w.prepFailures)
+	c.Environments = maps.Clone(w.prepReports)
+	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
+		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
+	})
+	if retain && recoverBuilds && len(builds) != 0 {
+		if c.Environments == nil {
+			c.Environments = make(map[string]contract.EnvironmentPreparation)
+		}
+		maps.Copy(c.Environments, builds)
+	}
 	for _, cleanup := range w.buildCleanup {
-		c.BuildRAM += cleanup.ram
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
 	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
+		// An installer publishes the cache marker before returning to
+		// this lock. Keep its final receipt and readiness in one round.
+		if i := slices.Index(ready, prep.key); i >= 0 {
+			c.Ready = slices.Delete(slices.Clone(ready), i, i+1)
+		}
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
@@ -1628,69 +1666,78 @@ func (w *worker) memoryStaleLocked() bool {
 	return w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
 }
 
-// answerTools reports which requested tools were checked and which were found.
-// Missing tools are checked again while jobs request them, so a later install
-// becomes visible. Answers stay in inventory for the worker session.
+// Probe only tools named by jobs. Keep watching those names after a trial
+// ends so a subsequent resolution sees installations and replacements. The
+// initial executable reads and any guest RPC run outside the heartbeat.
 func (w *worker) answerTools(names []string) {
-	if probe, ok := w.cfg.Prober.(interface {
-		LaneTools(context.Context, []string) map[string][]string
-	}); ok {
-		w.answerLaneTools(probe, names)
-		return
-	}
-	w.mu.Lock()
-	var missing []string
-	for _, n := range names {
-		if !slices.Contains(w.inventory.Tools, n) {
-			missing = append(missing, n)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	found := onPath(missing) // file lookups, outside the lock
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, missing, found) {
+	for _, name := range names {
+		if !slices.Contains(w.toolNames, name) {
+			w.toolNames = append(w.toolNames, name)
+		}
+	}
+	if len(w.toolNames) == 0 || w.toolCheck != nil {
+		return
+	}
+	now := w.clock.Now()
+	if len(names) == 0 && now.Before(w.nextTools) {
+		return
+	}
+	w.nextTools = now.Add(w.period)
+	req := env.ToolCheck{Names: slices.Clone(w.toolNames)}
+	w.toolCheck = make(chan struct{})
+	w.wg.Go(func() {
+		w.probeTools(w.ctx, req)
+		w.mu.Lock()
+		close(w.toolCheck)
+		w.toolCheck = nil
+		w.mu.Unlock()
+	})
+}
+
+type laneToolProbe interface {
+	// A lane may be absent if the guest did not answer.
+	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
+}
+
+// Serialize answers with the last check immediately before a process start.
+// Only the inventory swap needs the worker lock.
+func (w *worker) probeTools(ctx context.Context, req env.ToolCheck) contract.Inventory {
+	w.toolMu.Lock()
+	defer w.toolMu.Unlock()
+	if probe, ok := w.cfg.Prober.(laneToolProbe); ok {
+		return w.answerLaneTools(ctx, probe, req)
+	}
+	found := w.tools.Versions(ctx, req)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() == nil && recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, &w.inventory.ToolVersions, req.Names, found) {
 		w.sentInv = false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func (w *worker) answerLaneTools(probe interface {
-	// Only lanes that completed the check appear, even if no tool was found.
-	LaneTools(context.Context, []string) map[string][]string
-}, names []string) {
-	w.mu.Lock()
-	var missing []string
-	for _, name := range names {
-		if slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
-			return !slices.Contains(l.Tools, name)
-		}) {
-			missing = append(missing, name)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(w.ctx, time.Second)
+func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req env.ToolCheck) contract.Inventory {
+	limited, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	found := probe.LaneTools(ctx, missing)
+	found := probe.LaneTools(limited, req)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ctx.Err() != nil {
+		return w.inventory
+	}
 	lanes := slices.Clone(w.inventory.Lanes)
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
 		tools, checked := found[l.Kind.OS]
-		failed := !checked
-		if l.ToolProbeFailed != failed {
-			l.ToolProbeFailed = failed
+		if l.ToolProbeFailed == checked {
+			l.ToolProbeFailed = !checked
 			changed = true
 		}
-		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
+		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, &l.ToolVersions, req.Names, tools) {
 			changed = true
 		}
 	}
@@ -1698,42 +1745,33 @@ func (w *worker) answerLaneTools(probe interface {
 		w.inventory.Lanes, w.sentInv = lanes, false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func recordToolChecks(asked, found *[]string, checked, present []string) bool {
-	// Replace the slices so a previously prepared check-in keeps its snapshot.
-	merge := func(dst *[]string, names []string) bool {
-		var added []string
-		for _, name := range names {
-			if !slices.Contains(*dst, name) {
-				added = append(added, name)
-			}
-		}
-		if len(added) == 0 {
-			return false
-		}
-		all := append(added, *dst...)
-		slices.Sort(all)
-		*dst = slices.Compact(all)
-		return true
+// Published slices and maps belong to earlier, possibly frozen check-ins.
+// A partial launch check can replace just the tools that launch uses.
+func recordToolChecks(asked, found *[]string, versions *map[string]string, checked []string, present map[string]string) bool {
+	next := slices.Clone(*asked)
+	revisions := make(map[string]string, len(*versions))
+	maps.Copy(revisions, *versions)
+	for _, name := range checked {
+		next = append(next, name)
+		delete(revisions, name)
 	}
-	askedChanged, foundChanged := merge(asked, checked), merge(found, present)
-	return askedChanged || foundChanged
+	maps.Copy(revisions, present)
+	slices.Sort(next)
+	next = slices.Compact(next)
+	if slices.Equal(*asked, next) && maps.Equal(*versions, revisions) {
+		return false
+	}
+	*asked, *found, *versions = next, slices.Sorted(maps.Keys(revisions)), revisions
+	return true
 }
 
-// onPath is the names found as executables on this worker's PATH.
-func onPath(names []string) []string {
-	var out []string
-	for _, n := range names {
-		if strings.ContainsRune(n, filepath.Separator) {
-			continue // a tool is a name on PATH, never a path
-		}
-		if _, err := exec.LookPath(n); err == nil {
-			out = append(out, n)
-		}
-	}
-	slices.Sort(out)
-	return out
+func sameTools(sent, current contract.Inventory) bool {
+	return slices.EqualFunc(sent.ExecutionLanes(), current.ExecutionLanes(), func(a, b contract.ExecutionLane) bool {
+		return a.ToolProbeFailed == b.ToolProbeFailed && slices.Equal(a.ToolsAsked, b.ToolsAsked) && maps.Equal(a.ToolVersions, b.ToolVersions)
+	})
 }
 
 // apply carries out a reply. Every directive is idempotent by Ref.
@@ -1773,7 +1811,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned
-				if d.ResultAccepted && a.rec.PrivateData && a.dirs.Root != "" && (a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused) {
+				// Check-in can confirm the exact transfer before Complete's
+				// response reaches the worker, including after a restart.
+				terminal := a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused
+				if d.ResultAccepted && terminal && a.dirs.Root != "" && (a.rec.PrivateData || a.rec.Result != nil) {
 					a.settled = true
 				}
 				w.releaseLocked(a)
@@ -1815,7 +1856,8 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		return
 	}
 	w.mu.Lock()
-	// This is a probe refresh; discovered tool names remain valid.
+	// PATH checks refresh independently of hardware.
+	inv.ToolVersions = w.inventory.ToolVersions
 	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
@@ -1830,7 +1872,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
-				inv.Lanes[i].ToolProbeFailed = old.ToolProbeFailed
+				inv.Lanes[i].ToolVersions, inv.Lanes[i].ToolProbeFailed = old.ToolVersions, old.ToolProbeFailed
 			}
 		}
 	}

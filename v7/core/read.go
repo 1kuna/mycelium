@@ -147,7 +147,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		}
 		if missing && out.State == contract.StateQueued && !planned {
 			q.mu.Lock()
-			snap, est := q.snapshot(), q.estimator
+			snap, est := q.snapshot(), q.estimatesAt(q.clock.Now())
 			q.mu.Unlock()
 			if est != nil {
 				fillEstimates(&snap, est)
@@ -588,7 +588,7 @@ func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) 
 
 func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
-	s, est := q.snapshot(), q.estimator
+	s, est := q.snapshot(), q.estimatesAt(q.clock.Now())
 	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
@@ -611,7 +611,15 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 // liveView projects a stable queue image. The caller holds the lock or
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
-	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
+	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	if !q.legacyPlacement {
+		// Look up kinds after unlock without exposing the evidence IDs or
+		// reading a newer policy. Writers replace the whole slice.
+		rows := q.approvals
+		v.ApprovedKinds = func(project, work string) []string {
+			return contract.ApprovedKinds(rows, project, work)
+		}
+	}
 	for slot, since := range q.capacitySpells {
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
 	}
@@ -637,6 +645,26 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	v, live := q.liveView(now, seq)
 	ports := q.portAdvice
+	if len(q.attempts) > 0 {
+		// Snapshot the same immutable rows as the readings. Only resolve
+		// needs the staging manifests, and only after releasing q.mu.
+		rows := make(map[string]*store.Job)
+		held := make(map[string][]contract.JobView)
+		for _, a := range q.attempts {
+			if j := q.jobs[a.Ref.Job]; j != nil {
+				rows[j.ID] = j
+				held[a.Machine] = append(held[a.Machine], q.capacityJob(j, q.jobs[j.Parent]))
+			}
+		}
+		v.Commitments = sync.OnceValue(func() map[string][]contract.JobView {
+			for _, jobs := range held {
+				for i := range jobs {
+					setDisk(&jobs[i], rows[jobs[i].ID])
+				}
+			}
+			return held
+		})
+	}
 	q.mu.Unlock()
 	if ports != nil {
 		for i := range v.Jobs {

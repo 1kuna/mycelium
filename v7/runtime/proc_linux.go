@@ -295,6 +295,7 @@ func (r *launchMember) observe() error { return pollExit(r.pidfd) }
 func (r *launchMember) release()       { unix.Close(r.pidfd) }
 
 func launchGroupGone(_ int, err error) bool { return err == syscall.ESRCH }
+func exitingLeader(int) bool                { return false }
 
 func pollExit(fd int) error {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}

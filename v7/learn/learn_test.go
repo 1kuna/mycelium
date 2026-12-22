@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	noisy := append(append([]contract.Observation{}, base...),
 		obs(1, "a", contract.OutcomePlanned, time.Minute), obs(2, "a", contract.OutcomeCancelled, time.Minute))
 	m := machine("a", "fp1")
-	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m); a != b {
+	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m); !reflect.DeepEqual(a, b) {
 		t.Fatalf("planned or cancelled ends changed the estimate:\n%+v\n%+v", a, b)
 	}
 	failed := Build(nil, []contract.Observation{obs(0, "a", contract.OutcomeHostFault, 0)}, t0.Add(time.Hour))
@@ -91,6 +92,47 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	est := Build(nil, mixed, t0.Add(time.Hour))
 	if own, kind := est.Estimate(workInput("j1"), cpuVariant, m), est.Estimate(workInput("j2"), cpuVariant, m); own.Success >= kind.Success || own.Success > 0.4 {
 		t.Fatalf("own %v, kind %v", own.Success, kind.Success)
+	}
+}
+
+func TestPrewarmCostAfterEviction(t *testing.T) {
+	m := machine("a", "fp1")
+	m.Prewarm = true
+	v := cpuVariant
+	v.Environment = &contract.EnvironmentRecipe{Key: "image", ImageKey: "image"}
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment, {Key: "other", ImageKey: "other"}}
+	in := workInput("")
+	in.CompleteSizes, in.Ephemeral = true, true
+	build := contract.Observation{At: t0, Machine: m.ID, Fingerprint: m.Inventory.Fingerprint,
+		BuildRecipe: "image", Setup: 20 * time.Second}
+	prior := &State{}
+	prior.Fold([]contract.Observation{build}, nil)
+	other := build
+	other.BuildRecipe, other.Setup = "other", 7*time.Second
+	est := BuildCommitted(prior, []contract.Observation{other})
+	cold := est.Estimate(in, v, m)
+	if cold.Setup != 27*time.Second || cold.Duration != contract.Unknown || cold.Samples != 0 || len(cold.Comparisons) != 0 {
+		t.Fatalf("build must price each absent image once without inventing execution: %+v", cold)
+	}
+	if got := BuildCommitted(prior, nil).Estimate(in, v, m).Setup; got != contract.Unknown {
+		t.Fatalf("missing price, or mutated folded history: %s", got)
+	}
+	warm := obs(1, "a", contract.OutcomeAccepted, time.Minute)
+	warm.Variant = contract.VariantKey(v)
+	warm.ReadyEnvironment, warm.Prepared, warm.Setup = true, true, 4*time.Second
+	est = BuildCommitted(prior, []contract.Observation{other, warm})
+	m.Ready = []string{"other"}
+	if got := est.Estimate(in, v, m).Setup; got != 24*time.Second {
+		t.Fatalf("one missing image plus warm launch: %s", got)
+	}
+	m.Ready = append(m.Ready, "image")
+	if got := est.Estimate(in, v, m).Setup; got != 4*time.Second {
+		t.Fatalf("billed a cached image: %s", got)
+	}
+	m.Ready = nil
+	m.Inventory.Fingerprint = "new"
+	if got := est.Estimate(in, v, m).Setup; got != contract.Unknown {
+		t.Fatalf("reused build across worker change: %s", got)
 	}
 }
 
@@ -119,8 +161,46 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	}
 	warm := built
 	warm.Prepared, warm.Staging, warm.Setup, warm.StagedBytes = true, 5*time.Second, 35*time.Second, 50
-	est = Build(nil, []contract.Observation{built, warm}, t0.Add(time.Hour))
+	// A previous queue could call an 820s private install prepared when
+	// another job had this lock cached. The folded record has no policy.
+	ambiguous := warm
+	ambiguous.Setup = 825 * time.Second
+	prior := &State{}
+	prior.Fold([]contract.Observation{ambiguous}, nil)
+	old := Build(prior, nil, t0.Add(time.Hour))
 	in := workInput("")
+	in.CompleteSizes = true
+	if cost := old.Estimate(in, v, m); cost.Setup != 0 || cost.Duration != time.Hour {
+		t.Errorf("ambiguous setup became a warm launch or lost run time: %v %v", cost.Setup, cost.Duration)
+	}
+	in.Ephemeral = true
+	if cost := old.Estimate(in, v, m); cost.Setup != contract.Unknown {
+		t.Errorf("ambiguous setup became a private build: %v", cost.Setup)
+	}
+	// A public lock is only shareable on a worker able to expose it
+	// read-only. Gaining that capability cannot validate past timings.
+	public, capable := v, m
+	public.Environment = &contract.EnvironmentRecipe{Key: "env", PublicPackages: true}
+	capable.PublicEnvironments, capable.Inventory.Sandbox = true, []string{"bwrap"}
+	if got := old.Estimate(in, public, capable).Setup; got != 0 {
+		t.Errorf("public environment inherited an ambiguous install: %v", got)
+	}
+	in.Ephemeral = false
+	in.LegacyPlan = true
+	if got := old.Estimate(in, v, m).Setup; got != 820*time.Second {
+		t.Errorf("changed an old plan on replay: %v", got)
+	}
+	in.LegacyPlan = false
+	warm.ReadyEnvironment = true
+	est = Build(prior, []contract.Observation{built, warm}, t0.Add(time.Hour))
+	in.Ephemeral = true
+	if got := est.Estimate(in, public, capable).Setup; got != 30*time.Second {
+		t.Errorf("confirmed wheel reuse: got %v", got)
+	}
+	if got := est.Estimate(in, public, m).Setup; got != built.Setup {
+		t.Errorf("worker without wheel views used the warm price: got %v", got)
+	}
+	in.Ephemeral = false
 	in.CompleteSizes, in.MissingBytes = true, 20
 	if got := est.Estimate(in, v, m).Setup; got != 32*time.Second {
 		t.Fatalf("expected 30s launch plus 2s transfer, got %v", got)
@@ -270,7 +350,7 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 	full, folded := Build(nil, series, now), Build(&restored, series[60:], now)
 	for _, m := range []contract.MachineView{machine("a", "fp1"), machine("b", "fp1"), machine("c", "fp2")} {
 		for _, job := range []string{"", "live"} {
-			if a, b := full.Estimate(workInput(job), cpuVariant, m), folded.Estimate(workInput(job), cpuVariant, m); a != b {
+			if a, b := full.Estimate(workInput(job), cpuVariant, m), folded.Estimate(workInput(job), cpuVariant, m); !reflect.DeepEqual(a, b) {
 				t.Fatalf("job %q on %s: raw %+v, folded %+v", job, m.ID, a, b)
 			}
 		}
@@ -282,6 +362,91 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 		if job, scoped := jobOf(k); scoped && job != "live" {
 			t.Fatalf("finished job's own route kept: %q", k)
 		}
+	}
+}
+
+func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
+	m := machine("a", "fp1")
+	m.Inventory.ToolVersions = map[string]string{"cc": "first"}
+	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, Tools: []string{"cc"}}
+	ids := []string{"cuda:0"}
+	var state State
+	record := func(k int, run time.Duration) contract.Observation {
+		o := obs(k, "a", contract.OutcomeAccepted, run)
+		o.Variant = contract.VariantKey(v)
+		o.Comparison = contract.Comparison{Devices: ids, Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)}
+		return o
+	}
+	price := func(extra ...contract.Observation) contract.Estimate {
+		return BuildCommitted(&state, extra).Estimate(workInput(""), v, m).OnDevices(ids)
+	}
+	for k := range 12 {
+		o := record(k, 10*time.Second)
+		overlap := time.Duration(0)
+		if k%2 == 1 {
+			o.Run, overlap = time.Minute, time.Minute
+		}
+		o.DeviceOverlap = &overlap
+		state.Fold([]contract.Observation{o}, nil)
+	}
+	if e := price(); e.DeviceTiming.Shared == 0 || !e.Comparisons.For(ids).Matched {
+		t.Fatalf("missing original shared evidence: %+v", e)
+	}
+	rolledBack := record(12, 5*time.Second)
+	rolledBack.Comparison.Invalidated = true
+	if e := price(rolledBack); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+		t.Fatalf("rollback reused a proof displaced during execution: %+v", e)
+	}
+	if e := price(rolledBack, record(13, 3*time.Second)); e.Duration != 3*time.Second || e.DeviceTiming.Shared != 0 {
+		t.Fatalf("rollback kept superseded timing: %+v", e)
+	}
+	m.Inventory.ToolVersions["cc"] = "second"
+	if e := price(); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+		t.Fatalf("new compiler inherited old evidence: %+v", e)
+	}
+	fresh := record(12, time.Second)
+	if e := price(fresh); e.Duration != time.Second || e.Spread != time.Second {
+		t.Fatalf("original times leaked into new proof: %+v", e)
+	}
+	bad := fresh
+	bad.Outcome, bad.Comparison.Matched = contract.OutcomeJobFault, false
+	exit := bad
+	exit.Comparison = contract.Comparison{Devices: ids, Failed: &contract.FailedTrial{Fingerprint: bad.Comparison.Fingerprint, Job: exit.Job, Revision: "original"}}
+	for _, verdict := range []contract.Observation{fresh, bad} {
+		c := price(verdict, exit).Comparisons.For(ids)
+		if c.Fingerprint == "" || c.Matched != verdict.Comparison.Matched || c.Failed != nil {
+			t.Fatalf("command exit changed or disclosed comparison history: %+v", c)
+		}
+	}
+	// A shard trial has no card pin. Changing groups while trying a
+	// replacement must not rotate its key a second time after it exits.
+	first, second := exit, exit
+	first.Comparison = contract.Comparison{Devices: []string{"cuda:0", "cuda:1"}, Failed: &contract.FailedTrial{Fingerprint: "old", Job: "first", Revision: "before"}}
+	second.Comparison.Devices = []string{"cuda:1", "cuda:2"}
+	first.Job, second.Job = "first", "second"
+	token := price(first).Superseded.For(first.Comparison.Devices).TrialRevision(exit.Comparison.Failed.Fingerprint)
+	second.Comparison.Failed = &contract.FailedTrial{Fingerprint: exit.Comparison.Failed.Fingerprint, Job: second.Job, Revision: token}
+	tried := price(first, second).Superseded.For(second.Comparison.Devices)
+	if tried.TrialRevision(exit.Comparison.Failed.Fingerprint) != token || tried.TrialRevision("old") == first.Comparison.Failed.Revision {
+		t.Fatalf("retry lost the last shard group: %+v", tried)
+	}
+	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Timing != nil {
+		t.Fatalf("overlapping success priced a mismatch: %+v", c)
+	}
+	state.Fold([]contract.Observation{fresh}, nil)
+	m.Inventory.BinarySHA256 = "changed"
+	invalid := record(13, time.Minute)
+	invalid.Comparison.Invalidated = true
+	invalid.Job = "overlap"
+	repriced := BuildCommitted(&state, []contract.Observation{invalid, record(14, 2*time.Second)})
+	if got := repriced.Estimate(workInput("overlap"), v, m).OnDevices(ids); got.Duration != 2*time.Second {
+		t.Fatalf("job estimate reused invalidated evidence: %+v", got)
+	}
+	if e := price(invalid); len(e.Comparisons) != 0 || !e.Superseded.For(ids).Invalidated {
+		t.Fatalf("in-flight change left a usable proof: %+v", e)
+	}
+	if e := price(invalid, record(14, 2*time.Second)); e.Duration != 2*time.Second {
+		t.Fatalf("requalification inherited invalidated run: %+v", e)
 	}
 }
 

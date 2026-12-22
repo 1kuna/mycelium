@@ -92,18 +92,32 @@ type holder struct {
 	releaseBy    time.Time // forecast for a recorded stop or one ordered this pass
 }
 
-// ReservationFits checks RAM for grants already held, including the one
-// about to launch. An exited peer has no commitment. Its bytes still count
+// ReservationBlocker returns an empty string if the held grants, including
+// the one about to launch, still fit. An exited peer's bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(mv *contract.MachineView, guestRAM string, devices []string) bool {
+func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
 	m := accountMemory(mv)
 	ram := m.pools["ram"]
-	if ram == nil || m.startHeld || ram.slack < 0 || !m.heldCUDAFits(devices) {
-		return false
+	switch {
+	case ram == nil:
+		return "the worker has no host RAM reading"
+	case m.startHeld:
+		for _, p := range mv.Sample.Pools {
+			if p.BlocksStart() && p.FreeBytes <= p.AdmissionReserve() {
+				return "available RAM is at or below the launch reserve"
+			}
+		}
+		return "the operating system reports RAM pressure"
+	case ram.slack < 0:
+		return "host RAM reservations no longer fit above the launch reserve"
+	case !m.heldCUDAFits(devices):
+		return "shared CUDA reservations exceed immediately available RAM"
 	}
-	guest := m.pools[guestRAM]
-	return guestRAM == "" || guest != nil && guest.slack >= 0
+	if guest := m.pools[guestRAM]; guestRAM != "" && (guest == nil || guest.slack < 0) {
+		return "the guest RAM reading cannot confirm its reservations"
+	}
+	return ""
 }
 
 // accountMemory charges a single paired reading for placement and release.
@@ -273,7 +287,7 @@ func (p *pass) describe(m *machine, h *holder) {
 	if h.a.UnconfirmedCustody || h.stopOverdue {
 		return
 	}
-	e := p.estimate(h.job, vi, m)
+	e := p.estimate(h.job, vi, m).OnDevices(h.devices)
 	start := h.a.StartedAt
 	if !h.a.Launching && !h.job.v.LegacyPlan {
 		start = start.Add(-h.a.RunBeforeReport)
@@ -359,7 +373,7 @@ func (p *pass) forecastSharing(m *machine, id string) {
 			} else if i+1 < len(commands) {
 				peer = commands[i+1].commandStart(p.now)
 			}
-			e := p.estimate(h.job, h.variantIndex(), m)
+			e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
 			h.forecastEnd(h.deviceProgress(e, m.sampleThrough(p.now), p.now, peer), p.now)
 		}
 		unknown = unknown || h.end.IsZero()
@@ -608,7 +622,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 }
 
 func (r *route) hasCardSet(cards []*device) bool {
-	if len(r.failedSets) == 0 {
+	if !r.restrictedSets() {
 		return len(cards) >= r.width
 	}
 	return r.selectCards(cards) != nil
@@ -618,7 +632,7 @@ func (r *route) selectCards(cards []*device) []string {
 	if len(cards) < r.width {
 		return nil
 	}
-	if len(r.failedSets) == 0 {
+	if !r.restrictedSets() {
 		return cardIDs(cards[:r.width])
 	}
 	for set := range r.cardSets(cards) {
@@ -641,6 +655,13 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
 		return false
 	}
+	return m.fitsSharing(r, g) && !m.crowdsCUDALaunch(r, g)
+}
+
+// A later grant must respect each resident's measured limit as well as its
+// own. Use the same holders for current fit, protected openings and delivery.
+func (m *machine) fitsSharing(r *route, g gone) bool {
+	limit, count := r.j.v.PlacementCost.HostLimit(), 1
 	for _, h := range m.holders {
 		if g != nil && g(h) {
 			continue
@@ -648,13 +669,19 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 		if h.wholeHost || r.wholeHost {
 			return false
 		}
+		count++
+		if h.job != nil {
+			if n := h.job.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
+				limit = n
+			}
+		}
 	}
-	return true
+	return limit == 0 || count <= limit
 }
 
 // A fence only needs to know whether enough cards fit, not their pack order.
 func (m *machine) hasCards(r *route, g gone) bool {
-	if len(r.failedSets) != 0 {
+	if r.restrictedSets() {
 		return r.selectCards(m.freeCards(r, g)) != nil
 	}
 	needed := r.width
@@ -707,6 +734,25 @@ func (r *route) cardSets(cards []*device) iter.Seq[[]*device] {
 	width := r.width
 	return func(yield func([]*device) bool) {
 		set := make([]*device, width)
+		if r.verifiedSets != nil {
+			// Walk just the witnessed sets, never the power set of a host.
+			available := make(map[string]*device, len(cards))
+			for _, d := range cards {
+				available[d.d.ID] = d
+			}
+		next:
+			for _, ids := range r.verifiedSets {
+				for i, id := range ids {
+					if set[i] = available[id]; set[i] == nil {
+						continue next
+					}
+				}
+				if !yield(set) {
+					break
+				}
+			}
+			return
+		}
 		var walk func(int, int) bool
 		walk = func(from, chosen int) bool {
 			if chosen == width {
@@ -737,6 +783,28 @@ func (m *machine) cudaSlack(g gone) int64 {
 	return m.slack("ram", g) - ram.reclaimable
 }
 
+// The worker checks immediate RAM across all grants before a shared CUDA
+// launch. A later grant (even CPU-only) must leave that check satisfiable.
+// Once both commands have started they can use ordinary host accounting.
+func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
+	ram := m.pools["ram"]
+	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || r.j.v.LegacyPlan || m.cudaSlack(g) >= r.host {
+		return false
+	}
+	for _, d := range m.v.Inventory.Devices {
+		if !d.UnifiedCUDA() || m.devicePeers(d.ID, g) < 2 {
+			continue
+		}
+		for _, h := range m.holders {
+			// A stop order alone doesn't establish that staging ended.
+			if (h.a == nil || h.a.Launching) && h.usesDevice(d.ID) && (g == nil || !g(h)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // A resend or local launch is already in holders and charged to slack.
 func (m *machine) heldCUDAFits(devices []string) bool {
 	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
@@ -746,13 +814,7 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 		if !d.UnifiedCUDA() || !slices.Contains(devices, d.ID) {
 			continue
 		}
-		count := 0
-		for _, h := range m.holders {
-			if slices.Contains(h.devices, d.ID) {
-				count++
-			}
-		}
-		if count > 1 {
+		if m.devicePeers(d.ID, nil) > 1 {
 			return false
 		}
 	}
@@ -894,7 +956,7 @@ func (p *pass) legacySharing(m *machine, id string, added *holder) {
 		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
 			continue
 		}
-		e := p.estimate(h.job, h.variantIndex(), m)
+		e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
 		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
 			h.forecastEnd(h.progress(e, added.start, true), p.now)
 		}
@@ -1089,7 +1151,7 @@ type fence struct {
 // fenceFor builds the fence for a head on route r: g marks what will have
 // released by its start.
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
-	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
+	f := &fence{head: r.j, r: r, until: until, known: known && r.missing == nil, dur: r.est.Duration, gone: map[*holder]bool{},
 		seq: m.started, need: r.need(r.devices), cores: r.cores}
 	pending := func(h *holder) bool { return h.releasing() || h.backfill && !h.stopOverdue }
 	for _, h := range m.holders {
@@ -1116,6 +1178,12 @@ func (f *fence) released(h *holder) bool {
 		return h.backfill || f.known && h.bounded && !h.bound.After(f.until)
 	}
 	return f.gone[h]
+}
+
+// Routine work can still use spare capacity during an environment build.
+// A resident has no scheduled end and would owe a drain as soon as it loads.
+func (f *fence) protects(j *job) bool {
+	return f.head.rank.compare(j.rank) < 0 && (f.r.missing == nil || j.v.Replica)
 }
 
 func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {

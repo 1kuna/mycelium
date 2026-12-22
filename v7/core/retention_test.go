@@ -1384,7 +1384,7 @@ func TestStatusRecipe(t *testing.T) {
 		if err := parent.streamFiles(v, func(name string, ref contract.FileRef) error { parent.Spec.Files[name] = ref; return nil }); err != nil {
 			return err
 		}
-		want := siblingRecipe(parent.Spec)
+		want := parent.Spec.SiblingRecipe()
 		cache := map[string]contract.WorkKey{}
 		for _, child := range parent.Children {
 			got, err := statusRecipe(v, cache, child)

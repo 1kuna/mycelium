@@ -114,6 +114,12 @@ func Resolve(configPath string, c Config) (*Client, error) {
 			return nil, err
 		}
 		if err == nil {
+			// Keep the installed address and its pin together. An
+			// invitation may be the only copy of the queue address.
+			if c.Queue == "" && c.JoiningFile == "" && cfg.JoiningFile != "" {
+				c.Queue, c.JoiningFile = cfg.Queue, cfg.JoiningFile
+				return New(c)
+			}
 			token, installedPin, err := Authority(cfg)
 			if c.Token == "" {
 				if err != nil {
@@ -249,7 +255,10 @@ type request struct {
 	hold          time.Duration
 }
 
-func (r request) isWait() bool { return r.method+" "+r.path == contract.RouteWait }
+func (r request) isWait() bool {
+	route := r.method + " " + r.path
+	return route == contract.RouteWait || route == contract.RouteCheckinHint
+}
 
 // Call sends one JSON request and decodes the reply into out: an io.Writer
 // receives the raw body, *[]byte gets it, anything else is JSON-decoded.

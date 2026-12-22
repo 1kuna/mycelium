@@ -7,6 +7,8 @@ import (
 	"mycelium/v7/contract"
 )
 
+const pipelineInputs = "pipeline inputs need uploaded file references on tasks or stage files. Remove local inputs from the pipeline and its stage jobs"
+
 type pipelineSpec struct {
 	Stages []pipelineStage         `json:"stages" yaml:"stages"`
 	Tasks  []contract.PipelineTask `json:"tasks" yaml:"tasks"`
@@ -24,6 +26,9 @@ type pipelineStage struct {
 func (p *pipelineSpec) lower(path string) (*contract.PipelineSpec, error) {
 	out := &contract.PipelineSpec{Tasks: p.Tasks}
 	for _, stage := range p.Stages {
+		if len(stage.Job.Inputs) != 0 {
+			return nil, refusal(64, pipelineInputs)
+		}
 		if stage.Job.JobPriority != "" {
 			return nil, fmt.Errorf("pipeline stage %q: set job_priority on the pipeline", stage.Name)
 		}

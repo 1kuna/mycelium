@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,12 +31,69 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
+
+func TestMemberForwardsUploadAdmission(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 512<<10)
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	store := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("stored") {
+			w.WriteHeader(http.StatusNotFound) // another sender already finished
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(body, data) {
+			t.Errorf("forwarded %d bytes: %v", len(body), err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer store.Close()
+	target, err := url.Parse(store.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := memberRoutes{local: 2, storage: 1, peers: map[uint64]*memberPeer{
+		1: {target: target, transport: store.Client().Transport.(*http.Transport)},
+	}}
+	member := httptest.NewServer(routes.handler(nil, http.NotFoundHandler()))
+	defer member.Close()
+	// A proxy must withhold permission even for a small body that an
+	// early Close would otherwise try to drain.
+	for _, tc := range []struct {
+		query  string
+		body   []byte
+		status int
+		grants int32
+	}{
+		{"?stored", data[:4096], http.StatusNotFound, 0},
+		{"?stored", data, http.StatusNotFound, 0},
+		{"", data, http.StatusNoContent, 1},
+	} {
+		var grants atomic.Int32
+		ctx := httptrace.WithClientTrace(deadline, &httptrace.ClientTrace{Got100Continue: func() { grants.Add(1) }})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, member.URL+contract.RouteUploads+"same"+tc.query, bytes.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Expect", "100-continue")
+		req.Header.Set("X-Myce-Join-Upload", "1")
+		res, err := http.DefaultClient.Do(files.AwaitUpload(req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.status || grants.Load() != tc.grants {
+			t.Errorf("%d bytes, want %d: %s, %d upload grants", len(tc.body), tc.status, res.Status, grants.Load())
+		}
+	}
+}
 
 func TestInstalledQueueMembers(t *testing.T) {
 	const release = "v7.2.0"

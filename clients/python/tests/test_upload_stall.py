@@ -21,11 +21,12 @@ class UploadStallTests(unittest.TestCase):
     def test_paused_patch_tolerates_or_resumes_accepted_prefix(self):
         # One pause exceeds the old 523ms detector but fits the protocol floor;
         # the other forces a real stall and accepted-offset reconciliation.
-        cases = ((.7, False, False, False), (1.5, False, False, False),
-                 (0, True, False, False), (0, True, True, False), (0, False, True, True))
-        for pause, lost_ack, delayed_publication, slow_finalize in cases:
+        cases = ((.7, False, False, False, False), (1.5, False, False, False, False),
+                 (0, True, False, False, False), (0, True, True, False, False), (0, False, True, True, False),
+                 (1.5, False, False, False, True), (0, True, True, False, True))
+        for pause, lost_ack, delayed_publication, slow_finalize, join in cases:
             with self.subTest(pause=pause, lost_ack=lost_ack, delayed_publication=delayed_publication,
-                              slow_finalize=slow_finalize):
+                              slow_finalize=slow_finalize, join=join):
                 body = b"source" * (2 << 20)
                 digest = hashlib.sha256(body).hexdigest()
                 accepted = bytearray()
@@ -49,9 +50,19 @@ class UploadStallTests(unittest.TestCase):
                         self.end_headers()
                     def do_POST(self):
                         self.send_response(201)
+                        if join and self.headers.get("X-Myce-Join-Upload") == "1":
+                            self.send_header("X-Myce-Join-Upload", "1")
                         self.end_headers()
                     def do_PATCH(self):
                         length = int(self.headers["Content-Length"])
+                        if join and length:
+                            if self.headers.get("Expect") != "100-continue":
+                                self.send_error(400)
+                                return
+                            self.send_response_only(102)
+                            self.end_headers()
+                            self.send_response_only(100)
+                            self.end_headers()
                         offset = int(self.headers["Upload-Offset"])
                         with lock:
                             if offset != len(accepted):
@@ -121,7 +132,8 @@ class UploadStallTests(unittest.TestCase):
                         source = Path(directory, "source")
                         source.write_bytes(body)
                         with patch.object(http.client.HTTPConnection, "connect", small_buffer):
-                            self.assertEqual(client.upload_file(source), {"sha256": digest, "size_bytes": len(body)})
+                            ref = client.upload_file(source, expected_sha256=digest if join else None)
+                            self.assertEqual(ref, {"sha256": digest, "size_bytes": len(body)})
                     self.assertEqual(accepted, body)
                     expected = [0]
                     if pause > 1:

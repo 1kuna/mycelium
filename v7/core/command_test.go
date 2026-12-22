@@ -63,7 +63,8 @@ func (x *execution) publish(ctx context.Context, in command.Input, committed com
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
-		"AttachNotify": command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
+		"WithdrawReplica": command.WithdrawReplica,
+		"AttachNotify":    command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
 		"Checkin": command.Checkin, "Complete": command.Complete, "PublishCheckpoint": command.PublishCheckpoint,
@@ -80,7 +81,7 @@ func TestCommandAuthority(t *testing.T) {
 	for i := range authority.NumMethod() {
 		name := authority.Method(i).Name
 		switch name {
-		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
+		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "PreviewReplicas", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
 			continue
@@ -1067,7 +1068,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				collector.Wait()
 			}()
 			id := derivedID(f.Seed, "job", 0)
-			normalized, err := prepare(s)
+			normalized, err := s.PrepareJob()
 			if err != nil {
 				t.Fatal(err)
 			}

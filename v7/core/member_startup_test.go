@@ -231,6 +231,11 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			finished := e.clock.Now()
 			must(t, m.Complete(ctx, contract.AttemptResult{Ref: second, Machine: candidate.Machine, Session: candidate.Session,
 				Success: true, Outcome: contract.OutcomeAccepted, Released: true, StartedAt: &finished}))
+			// The next heartbeat can overtake the HTTP response to Complete.
+			ack = next(candidate, contract.AttemptReport{Ref: second, Phase: contract.PhaseExited})
+			if d := find(ack, contract.ActRelease); d == nil || d.Ref != second || !d.ResultAccepted || len(ack.Stale) != 0 {
+				t.Fatalf("lost result acknowledgement for the retry: %+v", ack)
+			}
 			job, err = m.Job(ctx, jobID)
 			must(t, err)
 			if job.State != contract.StateSucceeded || job.Starts != 1 || job.InfrastructureRetries != 0 {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/paged"
@@ -44,10 +45,14 @@ func installPlanSnapshot(t *testing.T, dir string) *executor {
 
 func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	t.Helper()
+	return replayPlanAt(t, r, workerChoices(r, term))
+}
+
+func replayPlanAt(t *testing.T, r *executor, f command.Facts) contract.Plan {
+	t.Helper()
 	other := planCopy(t, r)
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
-	f := workerChoices(r, term)
 	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
@@ -74,10 +79,56 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	var h planHistory
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 		var err error
-		h, err = readPlan(v, term)
+		h, err = readPlan(v, f.Term)
 		return err
 	}))
 	return h.Plan
+}
+
+// The old command offered Linux even though only the reader was tested.
+// Replay must still produce that grant. A fresh plan or first delivery
+// after upgrade must leave this save on the Mac that wrote it.
+func TestMemberCheckpointCutover(t *testing.T) {
+	source := newEnv(t)
+	s := spec("orders")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	s.ResumeCompatibility = &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders",
+		Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, Environment: "none", ResultCheck: "restore"}}}
+	id := source.submit(s).ID
+	source.q.mu.Lock()
+	err := source.q.tx(func(w *txn) error {
+		w.job(id).Checkpoint = &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"generation-1/state": ref(2)},
+			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
+		return nil
+	})
+	source.q.mu.Unlock()
+	must(t, err)
+	r, journal, _ := migrateCommands(t, source)
+	must(t, journal.Close())
+	c := workerRound(1)
+	c.ControlBytes = contract.ControlBytes
+	c.Sample.Sequence = c.Round
+	c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+	checkinCommand(t, r, c, 2)
+	current := planCopy(t, r)
+	if p := replayPlan(t, r, 2); len(p.Starts) != 1 || p.Starts[0].Job != id {
+		t.Fatalf("historical plan changed: %+v", p.Reasons)
+	}
+	f := workerChoices(current, 2)
+	f.Placement = command.TestedRestores
+	if p := replayPlanAt(t, current, f); len(p.Starts) != 0 {
+		t.Error("new plan moved a save from an untested writer")
+	}
+	source.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(source.clock.Now()))
+	m := readMember(t, source, planCopy(t, r))
+	m.cluster = "test"
+	c.Round++
+	c.Sample.Sequence, c.Sample.At = c.Round, source.clock.Now()
+	reply, err := m.Checkin(t.Context(), c)
+	must(t, err)
+	if len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+		t.Error("offered a pre-upgrade grant from an untested writer")
+	}
 }
 
 func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
@@ -483,6 +534,120 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	}))
 }
 
+func TestCommandReferencePlacement(t *testing.T) {
+	r := testExecutor(t, t.TempDir())
+	commandBase(t, r)
+	c := workerRound(0)
+	c.Inventory.Tools = []string{"cc", "nvcc"}
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "other"}
+	c.ControlBytes = contract.ControlBytes
+	report := func() contract.CheckinReply {
+		c.Round++
+		c.Sample.Sequence = c.Round
+		c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+		return checkinCommand(t, r, c, 2)
+	}
+	report()
+	s := spec("measure")
+	s.Needs.Tools = []string{"cc"}
+	s.Files = contract.FileManifest{".myce-source.tar": ref(2)}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(3)}
+	submit := func() contract.Plan {
+		_, _, err := workerCommand(t, r, command.Submit, s, 2)
+		must(t, err)
+		report()
+		return replayPlan(t, r, 2)
+	}
+	if p := submit(); len(p.Starts) != 1 {
+		t.Fatalf("missing initial grant: %+v", p.Reasons)
+	}
+	c.Staged = report().Offers
+	start := find(report(), contract.ActStart)
+	if start == nil {
+		t.Fatal("missing launch permit")
+	}
+	c.Staged = nil
+	result := contract.AttemptResult{Ref: start.Ref, Machine: c.Machine, Session: c.Session,
+		Success: true, Released: true, Outputs: s.Reference}
+	_, _, err := workerCommand(t, r, command.Complete, result, 2)
+	must(t, err)
+	// The client resolves again immediately after the terminal reply,
+	// including on a new leader with no warm planner projection.
+	resolve := func(want string) {
+		t.Helper()
+		clock := contract.NewFakeClock(time.Unix(0, workerChoices(r, 2).Clock))
+		view, err := readMember(t, &env{clock: clock}, r).View(t.Context())
+		must(t, err)
+		data, err := json.Marshal(map[string]contract.Spec{"spec": s})
+		must(t, err)
+		out, err := environment.Resolve(t.Context(), data, view)
+		must(t, err)
+		targets := out.(environment.ResolveReport).Targets
+		if len(targets) != 1 || targets[0].Comparison != want {
+			t.Fatalf("resolve after a committed comparison: want %s, got %+v", want, targets)
+		}
+	}
+	resolve("matched")
+	r = planCopy(t, r)
+	resolve("matched")
+	s.VerifiedOnly = true
+	c.Inventory.ToolVersions = map[string]string{"cc": "changed", "nvcc": "other"}
+	if p := submit(); len(p.Starts) != 0 {
+		t.Fatal("replacement compiler inherited a comparison")
+	}
+	resolve("unverified")
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "changed"}
+	report()
+	if p := replayPlan(t, r, 2); len(p.Starts) != 1 {
+		t.Fatalf("unrelated tool change lost reference evidence on restored member: %+v", p.Reasons)
+	}
+	resolve("matched")
+	c.Staged = report().Offers
+	next := find(report(), contract.ActStart)
+	if next == nil {
+		t.Fatal("missing verified launch permit")
+	}
+	c.Staged = nil
+	c.Attempts = []contract.AttemptReport{running(next.Ref)}
+	c.Inventory.ToolVersions = map[string]string{"cc": "temporary", "nvcc": "changed"}
+	report()
+	r = planCopy(t, r)
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "changed"}
+	report()
+	result.Ref = next.Ref
+	_, _, err = workerCommand(t, r, command.Complete, result, 2)
+	must(t, err)
+	c.Attempts = nil
+	if p := submit(); len(p.Starts) != 0 {
+		t.Fatalf("member forgot the tool change across a restart: %+v", p.Starts)
+	}
+	resolve("unverified")
+}
+
+// Arm both queue implementations before the same decision. A disconnected
+// wait might finish after the replacement is already listening.
+func watchPlanHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
+	t.Helper()
+	id := contract.WorkerSession{Machine: c.Machine, Session: c.Session}
+	_, disconnected := hints.WatchCheckin(id)
+	ready, stop := hints.WatchCheckin(id)
+	disconnected()
+	t.Cleanup(stop)
+	id.Session += "-retired"
+	stale, retire := hints.WatchCheckin(id)
+	t.Cleanup(retire)
+	return func(want int) {
+		t.Helper()
+		if len(ready) != want || len(stale) != 0 {
+			t.Fatalf("%T check-in hints current=%d (want %d) retired=%d", hints, len(ready), want, len(stale))
+		}
+		if want == 1 {
+			<-ready
+		}
+	}
+}
+
 func TestCommandPlanning(t *testing.T) {
 	for _, count := range []int{1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -509,8 +674,12 @@ func TestCommandPlanning(t *testing.T) {
 			checkinCommand(t, r, c, 2)
 			f = workerChoices(r, 2)
 			e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
+			standalone := watchPlanHints(t, e.q, c)
+			member := watchPlanHints(t, &Member{exec: r}, c)
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
+			standalone(1)
+			member(1)
 			want := e.q.plan
 			comparePlans(t, got, want)
 			if len(got.Starts) != 1 {
@@ -596,14 +765,17 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	must(t, e.q.prepareSubmission(e.ctx, a))
 	// The planner breaks ties by ID. Freeze the same IDs in both inputs.
 	a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return derivedID(choices.Seed, "job", uint64(i)) })
-	e.q.refreshEstimator()
-	e.q.mu.Lock()
+	standalone := watchPlanHints(t, e.q, workerRound(1))
+	member := watchPlanHints(t, &Member{exec: r}, workerRound(1))
+	e.q.lockForPlan()
 	_, err := e.q.local().admit(a, nil)
 	e.q.mu.Unlock()
 	must(t, err)
 	other := planCopy(t, r)
 	req := command.Request{Op: command.Replicas}
 	receipt, facts := jobCommandAt(t, r, req, s, choices)
+	standalone(1)
+	member(1)
 	in, raw := captureAdmin(t, req, s)
 	x, _, err := other.begin(t.Context(), in, bytes.NewReader(raw), facts, true)
 	must(t, err)
@@ -803,9 +975,43 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	report()
 	c.PreviousSession = ""
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
-	if measured := report(); measured.Recipe == nil || measured.Recipe.Key != recipe.Key {
+	measured := report()
+	if measured.Recipe == nil || measured.Recipe.Key != recipe.Key || measured.PrepareID == "" {
 		t.Fatalf("delivery lost the measured 6 GiB reservation: %+v", measured.Recipe)
 	}
+	// Restart after publication but before delivery. The contact-only
+	// round while uploading the inventory must not lose the timing.
+	c.PreviousSession, c.Session = c.Session, "after-publication"
+	c.Incomplete, c.LedgerComplete, c.Evidence = true, false, nil
+	report()
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	c.Incomplete, c.LedgerComplete, c.Evidence = false, true, &version
+	// Both successful check-ins refer to the same installer, even when
+	// its detached report survives a lost reply and a second plan.
+	elapsed := 17 * time.Second
+	bulk.Session = c.Session
+	bulk.Ready = []string{recipe.Key}
+	bulk.Environments = map[string]contract.EnvironmentPreparation{recipe.Key: {
+		State: contract.EnvironmentReady, PrepareID: measured.PrepareID, BuildElapsed: &elapsed,
+	}}
+	raw, err = json.Marshal(bulk)
+	must(t, err)
+	version, err = upload(raw)
+	must(t, err)
+	for range 2 {
+		report()
+		applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	}
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		q := new(Queue)
+		_, err := e.readObservations(v, q, true)
+		must(t, err)
+		if len(q.obs) != 1 || q.obs[0].BuildRecipe != recipe.Key || q.obs[0].Machine != c.Machine ||
+			q.obs[0].Fingerprint != inv.Fingerprint || q.obs[0].Setup != elapsed || q.obs[0].Job != "" {
+			t.Fatalf("expected one completed build and no payload timing, got %+v", q.obs)
+		}
+		return nil
+	}))
 }
 
 func TestCommandPlanActiveHistory(t *testing.T) {
@@ -1154,9 +1360,23 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				}
 				return nil
 			}))
+			standalone, member := watchPlanHints(t, e.q, c), watchPlanHints(t, r, c)
+			if class == "experiment" {
+				// Offer the higher priority build without a grant. Repeating
+				// its selection on the next pass must not wake the worker again.
+				must(t, e.q.planPass())
+				comparePlans(t, replayPlan(t, r, 2), e.q.plan)
+				standalone(1)
+				member(1)
+				e.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(e.clock.Now()))
+			}
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
 			comparePlans(t, got, e.q.plan)
+			if class == "experiment" {
+				standalone(0)
+				member(0)
+			}
 			if class == "" {
 				if len(got.Starts) != 1 || got.Starts[0].Expected["ram"] == 0 {
 					t.Fatalf("missing competing grant: %+v", got.Reasons)
@@ -1693,7 +1913,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			t.Fatal("missing fan-out")
 		}
 		baseInputs := projected.byID[family.Children[0]].inputs
-		sharedWork := siblingRecipe(s)
+		sharedWork := s.SiblingRecipe()
 		for i, id := range family.Children {
 			piece := s.FanOut.Pieces[i]
 			entry := projected.byID[id]
@@ -1716,7 +1936,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			}
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)
-			expected := memoryRecipe(want)
+			expected := want.MemoryRecipe()
 			if got := q.jobs[id].MemoryRecipe; got != expected {
 				t.Errorf("replay recipe for %s = %s, want %s", piece.Key, got, expected)
 			}

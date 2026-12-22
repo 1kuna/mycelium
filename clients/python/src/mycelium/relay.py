@@ -8,7 +8,12 @@ import signal
 import ssl
 import sys
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSServerHandshakeError, WSMsgType
+
+try:
+    from asyncio import timeout
+except ImportError:  # aiohttp on Python 3.10
+    from async_timeout import timeout
 
 
 def gateway_tls(chain):
@@ -23,6 +28,48 @@ def gateway_tls(chain):
 
 # Draft and batch tokens beyond the counted ones.
 MARGIN = 4096
+QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v4"
+MODEL_MISMATCH_CLOSE = 4001
+
+# The qualified GGUF engine owns its renderer, context and slot settings.
+# Extra llama.cpp parameters can override these or the generation limit.
+CHAT_FIELDS = frozenset("""
+    model messages stream stream_options max_tokens max_completion_tokens
+    tools tool_choice parallel_tool_calls response_format reasoning_effort
+    temperature top_p seed stop frequency_penalty presence_penalty logit_bias
+    n user
+""".split())
+TURN_REFUSALS = {
+    "options": ("unsupported_feature", "use supported chat options and a single text completion"),
+    "image": ("unsupported_feature", "send one inline PNG or JPEG data URL in a user message"),
+    "limit": ("unsupported_feature", "supply one positive integer output limit"),
+    "count": ("unsupported_feature", "the qualified engine could not count the rendered prompt"),
+    "prompt": ("context_overflow", "the rendered prompt leaves no output room"),
+    "output": ("context_overflow", "the output limit exceeds the remaining context"),
+    "generation": ("unsupported_feature", "the qualified engine rejected the chat request"),
+}
+
+
+class TurnDeadline:
+    """Use relative budgets across hosts and a monotonic clock on each."""
+
+    def __init__(self, budget):
+        self.clock = asyncio.get_running_loop().time
+        self.grace = budget["grace_us"] / 1e6
+        self.until = self.clock() + self.grace + budget["first_us"] / 1e6
+        self.token_us = budget["token_us"]
+
+    def allow_output(self, tokens, *, streaming=False):
+        # A buffered response includes prefill. A stream has already delivered
+        # its first event, so unused prefill time cannot extend generation.
+        start = self.clock() if streaming else self.until
+        self.until = start + self.grace + tokens * self.token_us / 1e6
+
+    def remaining(self):
+        remaining = self.until - self.clock()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return remaining
 
 
 class Turn:
@@ -76,6 +123,9 @@ class Pool:
     def wake(self):
         while self.waiting:
             turn, ready = self.waiting[0]
+            if ready.cancelled():
+                self.waiting.popleft()
+                continue
             if self.turns and (len(self.turns) >= self.parallel or self.reserved() + turn.allowed > self.tokens):
                 break
             self.waiting.popleft()
@@ -104,12 +154,124 @@ async def count(session, engine, headers, body):
         return 200, len((await response.json())["tokens"])
 
 
-async def complete(session, ws, engine, headers, request, pool=None):
+async def qualified_count(session, engine, headers, body):
+    if any(part.get("type") == "image_url" for m in body.get("messages", [])
+           if isinstance(m.get("content"), list) for part in m["content"]):
+        # Rendering placeholders as ordinary text undercounts the projected
+        # image. Require the engine's multimodal counter, with the same body.
+        async with session.post(engine + "/v1/chat/completions/input_tokens", headers=headers,
+                                json=body, allow_redirects=False) as response:
+            if response.status == 200:
+                reply = await response.json()
+                if isinstance(reply, dict) and reply.get("object") == "response.input_tokens":
+                    n = reply.get("input_tokens")
+                    if type(n) is int and n > 0:
+                        return n
+            return None
+    async with session.post(engine + "/apply-template", headers=headers, json=body,
+                            allow_redirects=False) as response:
+        if response.status != 200:
+            return None
+        prompt = (await response.json())["prompt"]
+        if not isinstance(prompt, str) or not prompt:
+            return None
+    async with session.post(engine + "/tokenize", headers=headers, allow_redirects=False,
+                            json={"content": prompt, "add_special": True, "parse_special": True}) as response:
+        if response.status != 200:
+            return None
+        tokens = (await response.json())["tokens"]
+        if isinstance(tokens, list) and tokens and all(type(token) is int and token >= 0 for token in tokens):
+            return len(tokens)
+
+
+def output_limit(body):
+    if (body.keys() - CHAT_FIELDS or ("n" in body and (type(body["n"]) is not int or body["n"] != 1))
+            or ("stream" in body and type(body["stream"]) is not bool)
+            or ("tools" in body and not isinstance(body["tools"], list))
+            or ("reasoning_effort" in body and (not isinstance(body["reasoning_effort"], str)
+                                                or not body["reasoning_effort"]))):
+        return "options", None
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return "options", None
+    image = False
+    for message in messages:
+        if not isinstance(message, dict):
+            return "options", None
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    return "options", None
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    continue
+                value = part.get("image_url")
+                if (image or message.get("role") != "user" or part.get("type") != "image_url"
+                        or part.keys() != {"type", "image_url"} or not isinstance(value, dict)
+                        or value.keys() != {"url"} or not isinstance(value["url"], str)
+                        or not value["url"].startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))):
+                    return "image", None
+                image = True
+        elif content is not None and not isinstance(content, str):
+            return "options", None
+    limits = [body[name] for name in ("max_tokens", "max_completion_tokens") if name in body]
+    if not limits:
+        return None, None
+    if len(limits) != 1 or type(limits[0]) is not int or limits[0] <= 0:
+        return "limit", None
+    return None, limits[0]
+
+
+async def qualified_body(session, engine, headers, body, context):
+    refusal, limit = output_limit(body)
+    if refusal:
+        return refusal, None
+    if limit is not None and limit >= context:
+        return "output", None
+    body = body.copy()
+    body["cache_prompt"] = False
+    body.pop("max_completion_tokens", None)
+    if limit is not None:
+        body["max_tokens"] = limit
+    try:
+        tokens = await qualified_count(session, engine, headers, body)
+    except (ClientError, ValueError, KeyError, TypeError, RecursionError):
+        return "count", None
+    if tokens is None:
+        return "count", None
+    remaining = context - tokens
+    if remaining <= 0:
+        return "prompt", None
+    if limit is not None and limit > remaining:
+        return "output", None
+    body["max_tokens"] = remaining if limit is None else limit
+    return None, body
+
+
+async def complete(session, ws, engine, headers, request, pool, *, qualified, stopping):
     request_id = request["id"]
     body = request["body"]
     turn = None
     try:
-        if pool is not None:
+        deadline = None
+        if qualified:
+            context = request.get("context")
+            if type(context) is not int or context < 1:
+                await ws.send_json({"id": request_id, "error": True})
+                return
+            deadline = TurnDeadline(request["budget"])
+            async with timeout(deadline.remaining()):
+                refusal, body = await qualified_body(session, engine, headers, body, context)
+                if request.get("cancel") or ws.closed:
+                    return
+                if refusal:
+                    await ws.send_json({"id": request_id, "refusal": refusal})
+                    return
+                await ws.send_json({"id": request_id, "limit": body["max_tokens"]})
+            if request.get("cancel") or ws.closed:
+                return
+            deadline.allow_output(body["max_tokens"])
+        elif pool is not None:
             status, prompt = await count(session, engine, headers, body)
             if status != 200:
                 # The completion would refuse the same body.
@@ -120,28 +282,47 @@ async def complete(session, ws, engine, headers, request, pool=None):
             limit = body.get("max_completion_tokens") or body.get("max_tokens")
             turn = Turn(prompt, limit if isinstance(limit, int) and limit > 0 else None, pool.window)
             await pool.admit(turn)
-        async with session.post(engine + "/v1/chat/completions", headers=headers,
-                                json=body, allow_redirects=False) as response:
-            if response.status >= 500 or 300 <= response.status < 400:
-                await ws.send_json({"id": request_id, "error": True})
-                return
-            await ws.send_json({"id": request_id, "status": response.status,
-                                "stream": response.content_type == "text/event-stream"})
+        request["dispatched"] = True
+        # The gateway checks the first event and decode separately. Bound
+        # the entire exchange here, including blocked writes to the gateway.
+        async with (
+            timeout(deadline.remaining() if qualified else None),
+            session.post(engine + "/v1/chat/completions", headers=headers, json=body,
+                         allow_redirects=False) as response,
+        ):
+            # The GGUF endpoint has no per-turn cancellation receipt. A
+            # closed client socket alone cannot prove the engine is idle.
+            if not request.get("cancel") and not ws.closed:
+                if response.status >= 500 or 300 <= response.status < 400:
+                    await ws.send_json({"id": request_id, "error": True})
+                    return
+                if qualified and response.status != 200:
+                    await ws.send_json({"id": request_id, "refusal": "generation"})
+                    return
+                await ws.send_json({"id": request_id, "status": response.status,
+                                    "stream": response.content_type == "text/event-stream"})
             prefix = request_id.to_bytes(8, "big")
             async for chunk in response.content.iter_chunked(65536):
-                await ws.send_bytes(prefix + chunk)
-            await ws.send_json({"id": request_id, "done": True})
+                if not request.get("cancel") and not ws.closed:
+                    await ws.send_bytes(prefix + chunk)
+            if not request.get("cancel") and not ws.closed:
+                await ws.send_json({"id": request_id, "done": True})
     except (ClientError, OSError, asyncio.TimeoutError, ValueError, KeyError):
+        if qualified and request.get("dispatched"):
+            # A broken engine response leaves its occupancy unknowable.
+            # Finish siblings, then let the worker retire this engine.
+            stopping.set()
         if not ws.closed:
-            await ws.send_json({"id": request_id, "error": True})
+            async with timeout(deadline.grace if deadline else None):
+                await ws.send_json({"id": request_id, "error": True})
     finally:
         if turn is not None:
             pool.release(turn)
 
 
-async def relay(session, ws, engine, headers, stopping):
+async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
-    pool = Pool.load("engine.json", lambda: report())
+    pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
 
     def report():
@@ -155,8 +336,13 @@ async def relay(session, ws, engine, headers, stopping):
         await stopping.wait()
         # Keep reading cancellations while committed streams use their grace.
         await ws.send_json({"drain": True})
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        await asyncio.gather(*(task for _, task in active.values()), return_exceptions=True)
         await ws.close()
+
+    async def forward(request):
+        await complete(session, ws, engine, headers, request, pool, qualified=qualified, stopping=stopping)
+        if request.get("cancel") and not ws.closed and not stopping.is_set():
+            await ws.send_json({"id": request["id"], "cancelled": True})
 
     shutdown = asyncio.create_task(drain())
     try:
@@ -166,25 +352,72 @@ async def relay(session, ws, engine, headers, stopping):
             request = message.json()
             request_id = request["id"]
             if request.get("cancel"):
-                if request_id in active:
-                    active[request_id].cancel()
+                if request_id in active and not active[request_id][1].done():
+                    original, task = active[request_id]
+                    if qualified:
+                        original["cancel"] = True
+                        if request.get("expired"):
+                            if original.get("dispatched"):
+                                stopping.set()
+                            task.cancel()
+                    else:
+                        task.cancel()
+                elif qualified and not stopping.is_set():
+                    await ws.send_json({"id": request_id, "cancelled": True})
                 continue
             if stopping.is_set():
                 await ws.send_json({"id": request_id, "error": True})
                 continue
-            task = asyncio.create_task(complete(session, ws, engine, headers, request, pool))
-            active[request_id] = task
+            task = asyncio.create_task(forward(request))
+            active[request_id] = request, task
             task.add_done_callback(lambda _, key=request_id: active.pop(key, None))
     finally:
-        remaining = [shutdown, *active.values()]
-        for task in remaining:
-            task.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
+        shutdown.cancel()
+        remaining = []
+        for request, task in active.values():
+            remaining.append(task)
+            if qualified:
+                request["cancel"] = True
+            else:
+                task.cancel()
+        # A reconnect must not advertise capacity from the previous socket.
+        await asyncio.gather(shutdown, *remaining, return_exceptions=True)
 
 
-async def main(origin):
+def gateway_identity():
     tls = gateway_tls(Path("relay.crt").read_text())
     headers = {"Authorization": "Bearer " + Path("relay.key").read_text().strip()}
+    return tls, headers
+
+
+def attempt_headers(headers):
+    # Only the worker can supply this value. Do not pass it to the engine.
+    proof = os.environ.pop("MYCE_ATTEMPT_PROOF", "")
+    if not proof or proof == "required":
+        raise RuntimeError("qualified serving requires a worker with launch proofs")
+    return {**headers, "X-Mycelium-Attempt-Proof": proof}
+
+
+async def authorize_launch(origin):
+    tls, headers = gateway_identity()
+    headers = attempt_headers(headers)
+    job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
+    async with ClientSession(trust_env=False) as session:
+        # The first worker report may follow the sidecar process start.
+        while True:
+            async with session.post(f"{origin}/replica/{job}/{attempt}/launch", ssl=tls, headers=headers,
+                                    allow_redirects=False) as response:
+                if response.status == 204:
+                    return
+                if response.status != 503 or (await response.json())["error"]["code"] != "attempt_proof_pending":
+                    raise RuntimeError("qualified engine launch refused")
+            await asyncio.sleep(0.5)
+
+
+async def main(origin, *, qualified=False):
+    tls, headers = gateway_identity()
+    gateway_headers = attempt_headers(headers) if qualified else headers
+    protocols = (QUALIFIED_TURN_PROTOCOL,) if qualified else ()
     engine = os.environ["MYCE_SIDECAR_ENGINE_URL"]
     job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
     url = f"{origin}/replica/{job}/{attempt}"
@@ -200,17 +433,25 @@ async def main(origin):
 
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
     delay = 0.25
-    async with ClientSession(timeout=ClientTimeout(total=1800), trust_env=False) as session:
+    timeout = ClientTimeout(total=None if qualified else 1800, connect=1800)
+    async with ClientSession(timeout=timeout, trust_env=False) as session:
         # A socket loss is not a command failure. Keep the same engine and
         # attempt until the worker requests a stop, even across gateway restarts.
         while not stopping.is_set():
             try:
                 connecting = True
-                async with session.ws_connect(url, ssl=tls, headers=headers, heartbeat=15,
-                                              max_msg_size=16 << 20) as ws:
+                async with session.ws_connect(url, ssl=tls, headers=gateway_headers, heartbeat=15,
+                                              max_msg_size=16 << 20, protocols=protocols) as ws:
                     connecting = False
+                    if qualified and ws.protocol != QUALIFIED_TURN_PROTOCOL:
+                        raise RuntimeError("gateway does not support the qualified turn contract")
                     delay = 0.25
-                    await relay(session, ws, engine, headers, stopping)
+                    await relay(session, ws, engine, headers, stopping, qualified=qualified)
+                    if qualified and ws.close_code == MODEL_MISMATCH_CLOSE:
+                        raise RuntimeError("qualified engine response contract failed")
+            except WSServerHandshakeError as exc:
+                if qualified and exc.status == 410:
+                    raise RuntimeError("the qualified engine's launch session ended") from None
             except (ClientError, OSError, asyncio.TimeoutError):
                 pass
             except asyncio.CancelledError:
@@ -225,4 +466,9 @@ async def main(origin):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    if sys.argv[2:3] == ["launch"]:
+        asyncio.run(asyncio.wait_for(authorize_launch(sys.argv[1]), timeout=60))
+        command = sys.argv[3:]
+        os.execv(command[0], command)
+    else:
+        asyncio.run(main(sys.argv[1], qualified=sys.argv[2:] == ["qualified"]))

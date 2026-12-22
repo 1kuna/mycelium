@@ -131,9 +131,13 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
-	CacheOutputs         bool              `json:"cache_outputs,omitempty"`
-	DeviceIdentities     map[string]string `json:"device_identities,omitempty"`
-	PipelineFingerprints map[string]string `json:"pipeline_fingerprints,omitempty"`
+	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
+	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
+	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
+	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`
+	CacheOutputs          bool              `json:"cache_outputs,omitempty"`
+	DeviceIdentities      map[string]string `json:"device_identities,omitempty"`
+	PipelineFingerprints  map[string]string `json:"pipeline_fingerprints,omitempty"`
 
 	PipelineParent     string     `json:"pipeline_parent,omitempty"`
 	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
@@ -257,12 +261,15 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	DiskBytes     uint64      `json:"disk_bytes,omitempty"`
-	ID            string      `json:"id"`
-	Key           string      `json:"key"`
-	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
-	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool        `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint   string        `json:"fingerprint,omitempty"`
+	BuildElapsed  time.Duration `json:"build_elapsed,omitempty"`
+	DiskBytes     uint64        `json:"disk_bytes,omitempty"`
+	ID            string        `json:"id"`
+	Key           string        `json:"key"`
+	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
+	Recovering    bool          `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
+	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
 
 // End stops the build's progress now. The receipt stays until the next plan
@@ -272,6 +279,7 @@ func (p Preparation) End(now time.Time) *Preparation {
 		p.ProgressUntil = now
 	}
 	p.Ended = true
+	p.Recovering = false
 	return &p
 }
 

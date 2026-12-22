@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -176,6 +177,147 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 }
 
 const lent = 1 << 30
+
+type stalledKeep struct {
+	contract.Transfer
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (g stalledKeep) Get(ctx context.Context, ref contract.FileRef, dest string) error {
+	close(g.started) // a duplicate download also fails the test
+	// Even a successful transfer can return just as Drop cancels it.
+	select {
+	case <-g.finish:
+	case <-ctx.Done():
+	}
+	return os.WriteFile(dest, []byte("a"), 0o600)
+}
+
+func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	g := stalledKeep{started: make(chan struct{}), finish: make(chan struct{})}
+	s := NewStager(t.TempDir(), "", g, NewSweeper(0))
+	k := s.Keep(lent)
+	defer func() {
+		stop()
+		eventually(t, "keep cancellation", func() bool {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			return len(k.fetching) == 0
+		})
+	}()
+	a, b := refOf([]byte("a")), refOf([]byte("b"))
+	writeFile(t, filepath.Join(s.root, contract.FileKey(b)), []byte("b"))
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{a}})
+	select {
+	case <-g.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing download")
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{a, b, b}})
+	// A cancelled reader can leave without cancelling the shared fetch.
+	reader, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	work := t.TempDir()
+	go func() {
+		_, err := s.Stage(reader, contract.Launch{Inputs: contract.FileManifest{"in": a}}, work)
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("stage: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("cancelled reader waiting on stalled download")
+	}
+	eventually(t, "independent local keep during blocked transfer", func() bool {
+		got, err := hashFile(keptPath(s.root, b.SHA256))
+		return err == nil && got == b
+	})
+	// Withdrawal must win both an in-flight transfer and a delayed
+	// local link, without waiting for either to finish.
+	lock := s.keyLock(contract.FileKey(b))
+	if err := lock.Acquire(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{b}})
+	k.apply(ctx, contract.HoldingsReply{Drop: []string{a.SHA256, b.SHA256}})
+	lock.Release(1)
+	close(g.finish)
+	eventually(t, "withdrawn keeps", func() bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return len(k.fetching) == 0
+	})
+	for _, ref := range []contract.FileRef{a, b} {
+		if _, err := os.Stat(keptPath(s.root, ref.SHA256)); !os.IsNotExist(err) {
+			t.Errorf("withdrawn copy reappeared: %s, %v", ref.SHA256, err)
+		}
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{b}})
+	eventually(t, "replacement keep", func() bool {
+		got, err := hashFile(keptPath(s.root, b.SHA256))
+		return err == nil && got == b
+	})
+}
+
+func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
+	f := newFleet(t)
+	f.join("producer", lent, false)
+	w := f.join("reader", lent, false)
+	ref := f.publish("producer", pattern(1<<20))
+	served := f.q.store.index.served.Load()
+	ctx := t.Context()
+	// The holdings reporter must stay responsive while the job owns the miss.
+	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(tmp string) error {
+		reported := make(chan struct{})
+		go func() {
+			w.keeper.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{ref}})
+			close(reported)
+		}()
+		select {
+		case <-reported:
+		case <-time.After(2 * time.Second):
+			t.Fatal("holdings reply blocked on an input transfer")
+		}
+		return w.stager.t.Get(ctx, ref, tmp)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "kept copy", func() bool {
+		w.keeper.mu.Lock()
+		defer w.keeper.mu.Unlock()
+		return len(w.keeper.fetching) == 0
+	})
+	if sent := f.q.store.index.served.Load() - served; sent != ref.SizeBytes {
+		t.Fatalf("origin served %d bytes for a %d byte file", sent, ref.SizeBytes)
+	}
+	cached, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := os.Stat(keptPath(w.cache, ref.SHA256))
+	if err != nil || !os.SameFile(cached, kept) {
+		t.Fatalf("kept copy does not share the staged file: %v", err)
+	}
+	// A later request to retain the cache must not certify a damaged
+	// shard as an independent durable copy, even if its length matches.
+	w.keeper.drop(ref.SHA256)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, make([]byte, ref.SizeBytes))
+	if err := w.keeper.fetch(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := hashFile(keptPath(w.cache, ref.SHA256)); err != nil || got != ref {
+		t.Fatalf("kept unverified bytes: %v, %v", got, err)
+	}
+}
 
 // A result is safe as soon as its producer is asked to keep the bytes it
 // already has: the queue's store sends nothing for the second copy.

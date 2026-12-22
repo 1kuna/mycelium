@@ -548,7 +548,7 @@ func TestPublicBuildCanRetryUVFailuresWithCleanPinInterpreter(t *testing.T) {
 func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	req := uvRecipe(t)
 	runner := &stepRunner{}
-	cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	cache := NewWithProjectWheels(t.TempDir(), nil, runner, nil, nil).(*Cache)
 	req.ViewRoot = filepath.Join(t.TempDir(), "view")
 	called := false
 	req.RecordPublicEnvironment = func(string) error {
@@ -576,6 +576,25 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(req.ViewRoot))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("clone probe left attempt files: %v, %v", entries, err)
+	}
+
+	// Cold builds must use the disposable helper too, on the actual
+	// attempt storage and lease, before recording or installing anything.
+	req.ViewLeaseRoot, req.Isolation = filepath.Dir(req.ViewRoot), "ci"
+	var probes []ViewProbe
+	cache.DevViewProbe = func(_ context.Context, p ViewProbe) error {
+		probes = append(probes, p)
+		return contract.ErrPublicViewUnavailable
+	}
+	for _, scope := range []*Cache{cache.public, cache.project, cache.attemptCache(t.TempDir()).public} {
+		probes = nil
+		if _, err := scope.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+			t.Fatalf("disposable probe lost fallback: %v", err)
+		}
+		want := ViewProbe{scope.root, req.ViewRoot, req.ViewLeaseRoot, req.Isolation}
+		if len(probes) != 1 || probes[0] != want || called || len(runner.record()) != 0 {
+			t.Fatalf("want only probe %+v, got %+v, journal=%t runs=%v", want, probes, called, runner.record())
+		}
 	}
 }
 

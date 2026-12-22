@@ -25,15 +25,16 @@ func IdleRelease(s contract.Snapshot, engines []contract.IdleEngine, current fun
 	if !current() {
 		return contract.IdleRelease{} // no proven minimum
 	}
-	return contract.IdleRelease{Head: d.head, Engines: d.best}
+	return contract.IdleRelease{Head: d.head, Engines: d.best, DeviceOnly: d.deviceOnly && len(d.best) > 0}
 }
 
 type drainSearch struct {
-	head    string
-	cost    map[contract.AttemptRef]int64
-	best    []contract.AttemptRef
-	price   big.Int
-	current func() bool
+	head       string
+	cost       map[contract.AttemptRef]int64
+	best       []contract.AttemptRef
+	deviceOnly bool
+	price      big.Int
+	current    func() bool
 }
 
 func (p *pass) considerDrain(j *job, routes []*route) {
@@ -69,7 +70,7 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 		slices.SortFunc(idle, func(a, b *holder) int {
 			return cmp.Or(cmp.Compare(d.cost[a.a.Ref], d.cost[b.a.Ref]), cmp.Compare(a.a.Ref.Job, b.a.Ref.Job))
 		})
-		d.search(r, leaving, idle, new(big.Int), nil)
+		d.search(r, leaving, idle, new(big.Int), nil, deviceOnly)
 	}
 }
 
@@ -149,7 +150,7 @@ func (d *drainSearch) possible(r *route, leaving gone, idle []*holder, cost *big
 	return ok
 }
 
-func (d *drainSearch) search(r *route, leaving gone, idle []*holder, cost *big.Int, set []contract.AttemptRef) {
+func (d *drainSearch) search(r *route, leaving gone, idle []*holder, cost *big.Int, set []contract.AttemptRef, deviceOnly bool) {
 	// Valid individual int64 measurements can overflow when summed.
 	var price big.Int
 	for i, h := range idle {
@@ -162,9 +163,10 @@ func (d *drainSearch) search(r *route, leaving gone, idle []*holder, cost *big.I
 		next := append(set, h.a.Ref)
 		if _, ok := r.m.fit(r, leaving); ok {
 			d.best = slices.Clone(next)
+			d.deviceOnly = deviceOnly
 			d.price.Set(&price)
 		} else {
-			d.search(r, leaving, idle[i+1:], &price, next)
+			d.search(r, leaving, idle[i+1:], &price, next, deviceOnly)
 		}
 		r.m.creditMemory(h.commit, -1)
 	}

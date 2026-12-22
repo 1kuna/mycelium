@@ -303,6 +303,9 @@ func TestPreparationWithMeasuredDiskGrowthHasNoRetryDelay(t *testing.T) {
 		report.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || report.RetryAt != nil {
 		t.Fatalf("the next build must wait for its larger disk reservation, without a retry delay: %+v", report)
 	}
+	if !strings.Contains(report.Detail, "larger staging reservation") || !strings.Contains(report.Detail, "retry") || report.Cause.Reason != report.Detail {
+		t.Fatalf("a staging correction should explain the retry without diagnosing a full disk: %q", report.Detail)
+	}
 }
 
 func TestPreparationInstallerEvidence(t *testing.T) {
@@ -440,7 +443,7 @@ func TestPreparationDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 		<-active.done
 	}
 	w.mu.Lock()
-	reading := w.prepFailures[recipe.Key].RetryDisk
+	reading := w.prepReports[recipe.Key].RetryDisk
 	w.mu.Unlock()
 	if reading == nil || reading.At != initial || reading.Room != 1 {
 		t.Fatalf("disk refusal was paired with a later reading: %+v", reading)
@@ -483,7 +486,7 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	w.mu.Unlock()
 	if prep == nil {
 		w.mu.Lock()
-		report := w.prepFailures[recipe.Key]
+		report := w.prepReports[recipe.Key]
 		w.mu.Unlock()
 		if report.PrepareID != reply.PrepareID {
 			t.Fatalf("first preparation did not start: %+v", report)
@@ -755,6 +758,80 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			w.mu.Unlock()
 			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
 				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
+			}
+		})
+	}
+}
+
+type completedBuild struct {
+	fakeEnvs
+	mode, published string
+}
+
+func (b *completedBuild) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if b.mode != "cached" {
+		req.BuildRunning(true)
+		if b.mode == "registry recovery" {
+			req.BuildRegistryWait(true)
+			req.BuildRegistryWait(false)
+		}
+		req.BuildRunning(false)
+		b.published = req.BuildReceipt()
+	}
+	return contract.Activation{Key: req.Recipe.Key, Build: 17 * time.Second}, nil
+}
+
+func (b *completedBuild) ReadyWithBuilds(inv contract.Inventory, builds map[string]contract.EnvironmentPreparation) []string {
+	if b.published != "" {
+		elapsed := 17 * time.Second
+		builds["env"] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: b.published, BuildElapsed: &elapsed}
+	}
+	return b.Ready(inv)
+}
+
+func TestSuccessfulPreparationReceipt(t *testing.T) {
+	for _, mode := range []string{"build", "cached", "registry recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			h := makeHarness(t)
+			h.envs = &completedBuild{mode: mode}
+			h.boot()
+			h.cycle()
+			w := h.w
+			ctx, cancel := context.WithCancelCause(t.Context())
+			p := &preparation{key: "env", id: "receipt", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			w.preparation = p
+			// The cache marker can appear just before Prepare returns.
+			// Don't settle the receipt as an untimed cache hit in that gap.
+			if c := w.checkin(); slices.Contains(c.Ready, p.key) || c.Environments[p.key].State != contract.EnvironmentBuilding {
+				t.Fatal("published the cache key ahead of the installer's final report")
+			}
+			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key}, 1<<30)
+			check := w.checkin()
+			bulk := check.DetachEvidence()
+			if len(check.BuildTimes) != 0 {
+				t.Fatal("completed build consumed live heartbeat budget")
+			}
+			if err := check.AttachEvidence(bulk); err != nil {
+				t.Fatal(err)
+			}
+			h.restart()
+			resumed := h.w.checkin().Environments[p.key]
+			r, ok := check.Environments[p.key]
+			if mode != "build" {
+				if ok || resumed.BuildElapsed != nil {
+					t.Fatalf("unexpected timing for %s: %+v", mode, r)
+				}
+				return
+			}
+			if !ok || r.State != contract.EnvironmentReady || r.PrepareID != p.id || r.BuildElapsed == nil || *r.BuildElapsed != 17*time.Second {
+				t.Fatalf("missing completed build: %+v", r)
+			}
+			if resumed.PrepareID != r.PrepareID || resumed.State != r.State || resumed.BuildElapsed == nil || *resumed.BuildElapsed != *r.BuildElapsed {
+				t.Fatalf("successor did not recover the install: %+v", resumed)
+			}
+			h.cycle()
+			if len(h.w.checkin().Environments) != 0 {
+				t.Fatal("retained acknowledged receipt")
 			}
 		})
 	}

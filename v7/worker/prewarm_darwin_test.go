@@ -56,7 +56,7 @@ printf 'rebuilt\n' > bin/payload
 		reply.PrepareID = id
 		w.applyPreparation(reply)
 		w.mu.Lock()
-		started := w.preparation != nil || w.prepFailures[recipe.Key].PrepareID != p.id
+		started := w.preparation != nil || w.prepReports[recipe.Key].PrepareID != p.id
 		w.mu.Unlock()
 		if started {
 			w.stopPreparation()

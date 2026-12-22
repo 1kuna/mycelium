@@ -463,7 +463,7 @@ type custodyEffects struct {
 	slots        []peerSlot
 	authorize    func(*contract.Directive, *contract.CheckinReply) (bool, error)
 	seed         [32]byte
-	Deletions    []contract.AttemptReport
+	retained     []contract.AttemptReport
 	Misses       []capacityRow
 	Logs         []store.LogRow
 }
@@ -870,9 +870,9 @@ func (s *custodyStep) scanFleet() error {
 		return err
 	}
 	inv := &m.rec.Inventory
-	inv.Tools, inv.ToolsAsked = nil, nil
+	inv.Tools, inv.ToolsAsked, inv.ToolVersions = nil, nil, nil
 	for i := range inv.Lanes {
-		inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = nil, nil
+		inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked, inv.Lanes[i].ToolVersions = nil, nil, nil
 	}
 	return s.addInput(custodyInputRow{Peer: &custodyPeer{Record: m.rec, Sample: m.sample, LastSeen: m.lastSeen, Period: m.period, Lost: m.lost}})
 }
@@ -929,7 +929,7 @@ func (s *custodyStep) scanDeletions() error {
 	for s.Deletion < uint64(len(reports)) {
 		r := reports[s.Deletion]
 		s.Deletion++
-		if !r.PrivateData {
+		if !retainedReport(r, s.req.returned) {
 			continue
 		}
 		a, ok, err := readCustodyAttempt(s.v, r.Ref)
@@ -1109,10 +1109,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 			if entry == nil {
 				return paged.ErrCorrupt
 			}
-			q.variants[id] = entry.variants
-			if entry.refusal != nil {
-				q.specRefusals[id] = entry.refusal
-			}
+			q.useCompiled(entry)
 		} else {
 			q.compile(id, j.Spec)
 		}
@@ -1123,6 +1120,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
+	q.legacyResume = q.legacyPlacement && s.f.Placement == 0
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
 	q.plan, q.planPolicyRevision = s.req.custodyBase.plan, s.req.custodyBase.planPolicyRevision
 	q.buildTiers = s.req.custodyBase.buildTiers
@@ -1212,9 +1210,9 @@ func (s *custodyStep) decide() error {
 		if err != nil {
 			return err
 		}
-		for _, r := range effects.Deletions {
+		for _, r := range effects.retained {
 			row, found := s.retained[r.Ref]
-			if err := acknowledgeDeletion(&row.Attempt, found, s.machine, r, &reply, func(*store.Attempt) error {
+			if err := acknowledgeRetained(&row.Attempt, found, report, r, &reply, func(*store.Attempt) error {
 				if err := s.enqueueEdit(custodyEdit{Grant: &row}); err != nil {
 					return err
 				}
@@ -2003,7 +2001,7 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 			return nil
 		}
 		l := desc.Header.Launch
-		checkParity := enforceParity && !l.CheckOnly && needsProductionParity(l.Class, l.Extension)
+		checkParity := enforceParity && !l.CheckOnly && l.Extension.NeedsProductionParity(l.Class)
 		var q Queue
 		if state, _ := v.Projection().(*plannerState); state != nil && state.index == root.Index {
 			q.policy, q.approvals = state.policy, state.approvals

@@ -34,6 +34,12 @@ func (t ExecutionTarget) MatchesKind(kind string) bool {
 	return true
 }
 
+// NeedsProductionParity excludes qualification jobs by class. An explicit
+// extension check is also exempt at placement and delivery.
+func (x *Extension) NeedsProductionParity(class string) bool {
+	return class == "production" && x != nil && x.ProductionParityRequired
+}
+
 // ApprovedKinds returns the accepted targets for one project's work.
 // An empty result is a restriction, distinct from a job without a parity requirement.
 func ApprovedKinds(rows []ParityApproval, project, work string) []string {

@@ -3360,6 +3360,12 @@
           "type": "boolean",
           "x-contract": "stable"
         },
+        "replica_host_limit": {
+          "description": "Maximum simultaneous host holders including this qualified replica. Omitted without a measured sharing limit.",
+          "minimum": 1,
+          "type": "integer",
+          "x-contract": "stable"
+        },
         "requeued_by_operator": {
           "type": "boolean",
           "x-contract": "diagnostic"

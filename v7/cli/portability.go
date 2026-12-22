@@ -3,12 +3,12 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -111,7 +111,8 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 			}
 			return finish(fmt.Errorf("%s: %w", label, err))
 		}
-		if extension != "" {
+		// Only older replies need a separate evidence lookup.
+		if extension != "" && !report.ParityChecked {
 			rows, loaded := approvals[project]
 			if project != "" && !loaded {
 				if err := c.Call(ctx, http.MethodGet, "/api/parity?project="+url.QueryEscape(project), nil, &rows); err != nil {
@@ -120,7 +121,8 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 				approvals[project] = rows
 			}
 			extensionName, _, _ := strings.Cut(extension, "@")
-			showParity(&report, project, "extension:"+extensionName, rows)
+			work := "extension:" + extensionName
+			report.ShowParity(project, work, contract.ApprovedKinds(rows, project, work))
 		}
 		if summary {
 			add(label, portabilitySummary(report), nil)
@@ -131,43 +133,80 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 	return finish(nil)
 }
 
-var plainProjectArg = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-// One wildcard variant can run on several concrete kinds. Approval follows
-// the granted kind, independently of current availability and native checks.
-func showParity(report *env.PortabilityReport, project, work string, rows []contract.ParityApproval) {
-	kinds := contract.ApprovedKinds(rows, project, work)
-	projectArg := project
-	if !plainProjectArg.MatchString(project) {
-		projectArg = "PROJECT"
-	}
-	action := "after comparing outputs: myce parity add --project " + projectArg + " --work " + work + " --evidence JOB_ID"
-	for i := range report.Targets {
-		t := &report.Targets[i]
-		if project == "" {
-			t.Parity = "check parity with --project PROJECT"
-			continue
-		}
-		t.Parity = ""
-		for j := range t.Hosts {
-			h := &t.Hosts[j]
-			target := cmp.Or(h.Target, &t.Target)
-			if target.OS == "" || target.Arch == "" || target.Platform == "" {
-				h.Parity = "unknown"
-				continue
-			}
-			if target.ApprovedBy(kinds) {
-				h.Parity = "recorded"
-				continue
-			}
-			h.Parity = "missing"
-			t.Parity = action
-		}
-	}
-}
-
 func targetLabel(t contract.ExecutionTarget) string {
 	return cmpOr(t.OS, "*") + "/" + cmpOr(t.Arch, "*") + "/" + t.Platform
+}
+
+// Say so when a command runs without a lock the project has.
+func unusedLocks(d *author.Discovery) string {
+	if d == nil || len(d.Observed.UnusedLocks) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("this command does not install %s. If it needs one, run it with --lock FILE before --",
+		strings.Join(d.Observed.UnusedLocks, " or "))
+}
+
+// Only group identical decisions. A different card, wait, cost or comparison
+// matters even when the machines offer the same platform.
+func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discovery) error {
+	type group struct {
+		Target     string   `json:"target"`
+		Machines   []string `json:"machines,omitempty"`
+		Devices    []string `json:"devices,omitempty"`
+		Eligible   bool     `json:"eligible"`
+		Freshness  string   `json:"freshness,omitempty"`
+		Comparison string   `json:"comparison,omitempty"`
+		Wait       string   `json:"resource_wait,omitempty"`
+		Reason     string   `json:"reason,omitempty"`
+		Cost       *float64 `json:"ready_cost_seconds,omitempty"`
+	}
+	groups := make(map[string]*group)
+	for _, t := range r.Targets {
+		g := group{Target: targetLabel(t.Target), Devices: t.Devices, Eligible: t.Eligible, Comparison: t.Comparison,
+			Wait: t.ResourceWait, Cost: t.ReadyCost}
+		if !t.Eligible || t.Reason != "eligible" {
+			g.Reason = t.Reason
+		}
+		if t.Freshness != "fresh" {
+			g.Freshness = t.Freshness
+		}
+		key, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		row := groups[string(key)]
+		if row == nil {
+			row = &g
+			groups[string(key)] = row
+		}
+		row.Machines = append(row.Machines, t.Machine)
+	}
+	result := struct {
+		Targets  []*group             `json:"targets"`
+		Findings []env.ResolveFinding `json:"findings,omitempty"`
+		Notes    []string             `json:"notes,omitempty"`
+	}{Targets: make([]*group, 0, len(groups)), Findings: r.Findings, Notes: r.Notes}
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		row := groups[key]
+		slices.Sort(row.Machines)
+		result.Targets = append(result.Targets, row)
+	}
+	if len(groups) == 0 && len(r.Findings) == 0 {
+		result.Notes = append(result.Notes, "no targets reported, check available workers with myce status")
+	}
+	if discovery != nil && discovery.Inferred.Network {
+		result.Notes = append(result.Notes, "network use inferred, check --needs")
+	}
+	if discovery != nil && len(discovery.Inferred.UnstagedReads) != 0 {
+		result.Notes = append(result.Notes, "possible unstaged reads at "+strings.Join(discovery.Inferred.UnstagedReads, ", ")+". Check before adding --input DEST=PATH")
+	}
+	if note := unusedLocks(discovery); note != "" {
+		result.Notes = append(result.Notes, note)
+	}
+	if discovery != nil && discovery.Inferred.Partial {
+		result.Notes = append(result.Notes, "partial dependency scan, check for other required files and imports")
+	}
+	return printJSON(s.out, result)
 }
 
 // Keep qualification and preparation on the same host as the admission
@@ -208,8 +247,11 @@ func portabilitySummary(r env.PortabilityReport) string {
 				if len(h.DeviceChecks) == 0 && h.Qualification != "not needed" {
 					state += ", " + h.Qualification
 				}
-				if h.Prepared == "builds on first use" {
+				switch h.Prepared {
+				case "builds on first use":
 					state += ", build pending"
+				case "prepares each attempt":
+					state += ", " + h.Prepared
 				}
 			}
 			for _, id := range slices.Sorted(maps.Keys(h.DeviceChecks)) {

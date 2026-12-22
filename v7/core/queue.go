@@ -57,7 +57,9 @@ const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
 type Queue struct {
+	checkinHints
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
+	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
 	cfg             Config
 	db              *store.DB
@@ -330,7 +332,7 @@ func claimStateRoot(dir, dbName string) error {
 
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
-		j.MemoryRecipe = memoryRecipe(j.Spec)
+		j.MemoryRecipe = j.Spec.MemoryRecipe()
 		q.jobs[j.ID] = j
 		return nil
 	}); err != nil {
@@ -463,9 +465,9 @@ func (q *Queue) load(tx *store.Tx) error {
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
-	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	v, err := q.compileVariants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
-		v = residentVariants(v)
+		v = contract.ResidentVariants(v)
 	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
@@ -477,6 +479,16 @@ func (q *Queue) compile(id string, s contract.Spec) {
 		}
 		q.specRefusals[id] = e
 	}
+}
+
+// Committed quorum decisions used only the extension's own minimums.
+// Current placement also enforces the minimums on the submitted job.
+func (q *Queue) compileVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+	if q.legacyPlacement && x != nil {
+		s.Needs.MinCPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB = 0, 0, 0
+		s.Disk = nil
+	}
+	return q.cfg.Variants(s, x)
 }
 
 func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
@@ -531,6 +543,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	granted         []contract.WorkerSession // notify only after publication
 	frontier        *[]jobTask
 	family          *familyFold
 	q               *Queue
@@ -599,6 +612,7 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.install()
+	q.wake(w.granted)
 	return nil
 }
 

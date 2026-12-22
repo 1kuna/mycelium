@@ -61,6 +61,12 @@ pipeline:
           file: {sha256: AUDIO_SHA256, size_bytes: 9123}
 ```
 
+In v8, preview placement with `myce spec check --resolve pipeline.yaml`.
+Check `targets[].stage` for each stage's workers and `findings` for a missing
+route. The preview fails if even one stage has no eligible worker. Different
+stages can run on different machines. Use uploaded file references for stage
+files and task inputs. Local `inputs` paths on the parent or stage job are refused.
+
 Run `myce submit pipeline.yaml`, then `myce wait --out DIR PIPELINE_ID` to
 fetch a successful batch under `DIR/TASK_KEY/STAGE_NAME/`. For individual
 items, run `myce status PIPELINE_ID --json` and look up

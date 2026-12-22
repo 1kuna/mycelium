@@ -600,7 +600,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	}
 	// Validate the bounded request once per opening of the verified spool.
 	// A bound key still wins over preflight errors in start.
-	s.spec, err = prepare(s.submitted)
+	s.spec, err = s.submitted.PrepareJob()
 	s.preflight = contract.ValidationErrors(s.preflight, err)
 	s.declared = slices.Sorted(maps.Keys(s.submitted.Outputs))
 	s.shared = slices.Sorted(maps.Keys(s.submitted.SharedInputs))
@@ -1365,7 +1365,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 		}
 	}
 	if j.Parent == "" {
-		return observationRecipes{siblingRecipe(j.Spec), memoryWork(&j.Job)}, nil
+		return observationRecipes{j.Spec.SiblingRecipe(), memoryWork(&j.Job)}, nil
 	}
 	memory := memoryWork(&j.Job)
 	parent, err := loadJob(v, j.Parent)
@@ -1378,7 +1378,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 			return observationRecipes{}, err
 		}
 	}
-	return observationRecipes{siblingRecipe(parent.Spec), memory}, nil
+	return observationRecipes{parent.Spec.SiblingRecipe(), memory}, nil
 }
 
 func (e *executor) primeImportedRecipes(v *paged.View) error {

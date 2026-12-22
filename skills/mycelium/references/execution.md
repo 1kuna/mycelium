@@ -39,7 +39,15 @@ environment or its source):
 Claim `resumable: true` only with a real restore. A checkpoint is kept 72
 hours after the job ends; it is not a result. A resume stays on the target
 (OS, architecture, platform) that wrote the newest save unless you declare
-tested `resume_compatibility` across targets. A non-resumable experiment may
+tested `resume_compatibility` across targets. The helper's single-file PyTorch
+save is portable. In v8, put `resume_compatibility` under `advanced` with
+`checkpoint_format`, `result_contract` and a `targets` list. Include both
+the writer and reader with exact `target` fields (`os`, `arch`, `platform`),
+a named `result_check` and `environment` (`none` for installed tools, the
+frozen recipe key for a lock, or `qualified` for an extension). Compare
+the restored result with an uninterrupted run before listing the pair.
+If an unlisted target writes the save, only that target can resume it.
+A non-resumable experiment may
 declare `preemptible: true` so higher tiers can move it to restart elsewhere.
 A sudden stop resumes from the last accepted generation.
 

@@ -414,7 +414,8 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
-	m.Build, m.Bytes = time.Since(start), treeBytes(image)
+	m.measure(req, start)
+	m.Bytes = treeBytes(image)
 	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}

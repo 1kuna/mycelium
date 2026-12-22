@@ -195,6 +195,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	key := RecipeKey(req.Recipe)
 	warm := req
 	warm.BackgroundRAM = 2 << 30
+	warm.BuildReceipt = func() string { return "prewarm" }
 	launch := req
 	launch.CacheOnly = true
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != 0 {
@@ -276,6 +277,11 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	c.Release(foreground.act.Key)
 
 	restarted := newCacheWithClock(c.root, nil, r, contract.SystemClock{})
+	receipts := map[string]contract.EnvironmentPreparation{}
+	restarted.ReadyWithBuilds(contract.Inventory{}, receipts)
+	if got := receipts[act.Key]; len(receipts) != 1 || got.PrepareID != "prewarm" || got.BuildElapsed == nil || *got.BuildElapsed != act.Build {
+		t.Fatalf("lost the original install duration after restart: %+v", got)
+	}
 	again, err := restarted.Prepare(t.Context(), launch)
 	if err != nil || again.Dir != act.Dir || len(r.started()) != builds {
 		t.Fatalf("published environment rebuilt after restart: %v", err)
@@ -304,7 +310,8 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(legacy, markerFile)); err != nil {
 		t.Fatalf("legacy environment was touched: %v", err)
 	}
-	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
+	clear(receipts)
+	if slices.Contains(c.ReadyWithBuilds(contract.Inventory{}, receipts), act.Key) || len(receipts) != 0 {
 		t.Fatal("evicted environment still ready")
 	}
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != builds {
@@ -804,6 +811,112 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	}
 	if checks != 2 {
 		t.Fatalf("%d checks, want 2", checks)
+	}
+}
+
+func TestNativeToolsWithoutInstallation(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	v := x.Variants[0]
+	req := contract.EnvRequest{Target: v.Target, Extension: x, JobEnv: attemptEnv(t, x)}
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("missing named environment treated as native tools")
+	}
+	// An installed tool or a bundled script needs no package manager.
+	x.Variants[0].Execution.Main.Environment = ""
+	x.Variants[0].Environments = nil
+	var first string
+	for i := range 3 {
+		if i == 2 {
+			x.Digest = "changed"
+		}
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Release(act.Key)
+		if i == 0 {
+			first = act.Key
+		}
+		if act.Key == "" || (act.Key == first) != (i < 2) || act.Env[contract.EnvExtensionCache] == "" {
+			t.Fatalf("extension cache lost its identity: %+v", act)
+		}
+	}
+	if cmd := runner.started(); len(cmd) != 2 || len(cmd[0].Command) != 2 || !strings.HasSuffix(cmd[0].Command[1], "check.sh") {
+		t.Fatalf("expected one check per digest and no install: %v", cmd)
+	}
+}
+
+func TestNumericBaseline(t *testing.T) {
+	for _, c := range []struct {
+		actual, expected string
+		abs, rel         float64
+		pass             bool
+	}{
+		{"[null]", "[0]", 0, 0, false},
+		{"[0]", "[null]", 0, 0, false},
+		{`["0"]`, "[0]", 1, 1, false},
+		{"[1,2]", "[1]", 0, 0, false},
+		{"[]", "[]", 0, 0, false},
+		{"[0] []", "[0]", 0, 0, false},
+		{"[1e-999999999]", "[0]", 0, 0, false},
+		{"[9007199254740993]", "[9007199254740992]", 0, 0, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 1.5, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 2, true},
+		{"[1,-0,3e-1]", "[1.0,0,0.3]", 0, 0, true},
+		{"[-100.11]", "[-100]", 0.01, 0.001, true},
+		{"[-100.110000000000001]", "[-100]", 0.01, 0.001, false},
+	} {
+		b := contract.ExtensionBaseline{Measure: "numeric", Absolute: c.abs, Relative: c.rel}
+		if err := compareOutput([]byte(c.actual), []byte(c.expected), b); (err == nil) != c.pass {
+			t.Errorf("compare %+v: %v", c, err)
+		}
+	}
+}
+
+func TestQualificationRechecksOldPass(t *testing.T) {
+	x := fixtureExtension(t, `echo "$NUMBERS" > "$MYCE_CHECK_OUTPUT"`)
+	yaml := bytes.Replace(x.Files["extension.yaml"], []byte("platform: fake"), []byte("platform: cpu"), 1)
+	x.Files["extension.yaml"] = bytes.Replace(yaml, []byte("measure: exact"), []byte("measure: numeric"), 1)
+	x.Files["out.txt"] = []byte("[0]")
+	ext, err := Register(*x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := ext.Variants[0]
+	c, _, _ := newCache(t)
+	env := attemptEnv(t, &ext)
+	numbers := "[0.0]"
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: &ext, Check: true,
+		JobEnv: func(a contract.Activation) map[string]string {
+			e := env(a)
+			e["NUMBERS"] = numbers
+			return e
+		}}
+	pass, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(pass.Key)
+	ready := func() bool { return QualifiedExtensions(c.root, "cpu", "", contract.Inventory{})[ext.Digest] }
+	numbers, req.Check = "[null]", false // a warm launch must verify its own receipt
+	if _, err = c.Prepare(t.Context(), req); err != nil || !ready() {
+		t.Fatalf("current pass not reused: %v", err)
+	}
+	c.Release(pass.Key)
+	// Old receipts did not record the comparison revision.
+	key := contract.VariantKey(contract.Variant{Target: v.Target})
+	devices := map[string]string{}
+	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
+	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	if err = os.WriteFile(file, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ready() {
+		t.Error("old pass advertised as qualified")
+	}
+	if _, err = c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) || ready() {
+		t.Fatalf("accepted null as zero after upgrade: %v", err)
 	}
 }
 

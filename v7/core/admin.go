@@ -193,7 +193,8 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 	if err != nil {
 		return err
 	}
-	q.approvals = slices.DeleteFunc(q.approvals, func(old contract.ParityApproval) bool {
+	// Readers keep the previous slice with their inventory snapshot.
+	q.approvals = slices.DeleteFunc(slices.Clone(q.approvals), func(old contract.ParityApproval) bool {
 		return old.Project == p.Project && old.Work == p.Work && old.Kind == p.Kind
 	})
 	if remove {

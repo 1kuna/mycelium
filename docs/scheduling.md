@@ -13,8 +13,11 @@ then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
-Placement remembers each comparable job's last accepted duration and peak per
-target and can prefer a faster ready machine. A job no single card holds gets
+Placement learns duration and peak memory from comparable jobs per target.
+First trials have wide timing uncertainty. When verified routes can start
+now and tie on rank, contention and machine scarcity, Mycelium prefers the
+lower estimated time to a result, including setup. Equal estimates favor
+fewer cards. A job no single card holds gets
 several cards on one host from its `memory_gb`. A hard requirement that only
 one host meets can move portable work off that host
 ([scarce-host yield](design-proposal.md#scarce-host-yield)).
@@ -94,6 +97,11 @@ protects future starts while running attempts finish. Single-variant
 extensions, plain commands and legacy replicated placement still rely on
 authored target restrictions (#3123).
 
+In v8, `myce spec check --resolve` checks this approval before offering a
+production target. When approval is the missing step, the report names the
+execution kind and returns a `parity_required` hold. Approval can change
+after preview. The queue checks it again before delivery.
+
 ```sh
 myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as
 myce parity add --project transcribe --work extension:asr --kind cuda --evidence JOB_ID  # a broader kind
@@ -117,6 +125,17 @@ need immediately from saving or restartable lower work. Running production
 keeps its room regardless of the priority of a waiting job. A planned move
 spends no retry.
 
+When several hosts can make room, the planner protects higher-priority
+holders first, just as it does between cards on one host. It compares
+save and setup costs next. If those tie, it prefers to discard less
+observed command time on jobs that must restart. Time spent waiting
+for a command to start does not count.
+
+If the selected worker is refreshing memory or disk readings while
+giving up room, a temporary gap in those readings can delay a second
+stop for the same request. The original release deadline still applies.
+Fresh idle capacity remains available immediately.
+
 For shareable single-card work, the planner compares solo and shared
 run times on the same machine. When the slowdown exceeds the measured
 variation, it prefers fewer neighbors if the same ranked jobs can start.
@@ -127,6 +146,11 @@ placement. See [GPU work](../skills/mycelium/references/gpu.md).
 New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
+
+When two jobs share a unified CUDA device, the worker needs enough RAM
+immediately free at launch. The planner keeps that room available while a
+shared launch is pending. Even a CPU job can briefly wait for this reason.
+Once the commands start, CPU jobs can again use reclaimable file cache.
 
 ## Usage and idle time
 

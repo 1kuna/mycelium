@@ -118,6 +118,12 @@ next one, resuming at the same byte offset. Bytes are verified by SHA-256
 before the file appears; a holder whose bytes fail is not used again for
 that file.
 
+On v8 workers, staging an individual cached file or retaining it for
+the queue checks its full SHA-256 again, including after restart. Jobs
+on one worker share a download on a miss. If a file is damaged, the
+worker tries a verified local copy before downloading it again. A read
+error or interrupted check leaves the file in place.
+
 Peers authenticate as the queue's file routes do: the caller sends the fleet
 token, and trusts only the certificate pin the queue handed it. Each worker
 makes that certificate when it starts. A machine that reports to the queue over
@@ -366,11 +372,37 @@ publication is accepted. The next release drops this conversion.
 
 ### Where a resume runs
 
-A resume stays on the target (OS, architecture, platform) that wrote the
-newest save while such a host remains in the fleet; status shows hold
-`checkpoint_target`. Declare tested `resume_compatibility` to allow moving
-between targets; PyTorch-format helper saves may move anyway. If no usable
-save at or above the last accepted generation is found, the job pauses with
+A resume normally stays on the target (OS, architecture, platform) that
+wrote the newest save. The Python helper's single-file PyTorch save can
+move to any eligible target. For other formats, test restores on both ends
+before declaring `advanced.resume_compatibility` in the job or saved entry.
+For example, a command using installed tools and a portable JSON state could use
+
+```yaml
+advanced:
+  resumable: true
+  checkpoint: local_files
+  resume_compatibility:
+    checkpoint_format: orders-json
+    result_contract: complete-batch
+    targets:
+      - target: {os: linux, arch: arm64, platform: cpu}
+        environment: none
+        result_check: restore-orders
+      - target: {os: darwin, arch: arm64, platform: cpu}
+        environment: none
+        result_check: restore-orders
+```
+
+In v8, list each tested target once. Include both the writer and reader.
+Use `none` for installed tools, the frozen recipe key for a project lock,
+or `qualified` for an extension. A changed key requires a new restore test.
+Use short lowercase identifiers for the format, result contract and checks.
+These are the project's assertions. Mycelium still checks eligibility and
+qualification on the destination. You can leave a job's initial placement
+open. If an unlisted target writes the save, only that target can resume it.
+
+If no usable save at or above the last accepted generation is found, the job pauses with
 `checkpoint_floor_missing`: restore a complete save in its checkpoint folder
 and `myce resume JOB_ID`, or start over with a new key.
 
@@ -395,3 +427,10 @@ files on a busy queue just take longer. Keep source files unchanged during an
 upload. An idle upload session can expire; upload the original again.
 Integrity, authority and storage-policy refusals are final and name their
 owner.
+
+For a known shard, pass its SHA-256 as `expected_sha256` to the Python
+client's `upload_file`. Each caller checks its own file and obtains its
+own project claim. On a queue that supports joining, overlapping uploads
+of the same digest wait for one sender. If it stops, the next sender
+resumes from the saved offset. A caller that finds the blob already
+published checks its length and digest without sending a body.

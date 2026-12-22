@@ -76,6 +76,12 @@ func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, 
 	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
 }
 
+// WithdrawReplica releases an ungranted replica, leaving a racing grant intact.
+func (c *Client) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	var ack contract.Cancellation
+	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/withdraw-replica"), replay: true}, &ack)
+}
+
 func (c *Client) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	var ack contract.Cancellation
 	body, _ := json.Marshal(map[string]string{"project": project, "submission_key": key})
@@ -137,6 +143,28 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 		header.Set(contract.CheckinDeliveryHeader, in.DeliverySession+"/"+strconv.FormatUint(in.DeliveryNumber, 10))
 	}
 	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: true}, &reply)
+}
+
+// WatchCheckins runs independently of the worker's control exchanges.
+// A queue without hints, or a lost connection, leaves the timer in charge.
+func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, wake func()) {
+	body, _ := json.Marshal(id)
+	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait}
+	for ctx.Err() == nil {
+		var early bool
+		if err := c.do(ctx, r, &early); err != nil {
+			if !r.queueUnavailable(err) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+		} else if early {
+			wake()
+		}
+	}
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {

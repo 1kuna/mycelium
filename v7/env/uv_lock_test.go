@@ -76,6 +76,86 @@ func TestBackgroundUVGitLockWaitsForOtherBuild(t *testing.T) {
 	})
 }
 
+func TestBackgroundUVLimitsConcurrentWriters(t *testing.T) {
+	limits := map[string]string{"UV_CONCURRENT_INSTALLS": "1", "UV_CONCURRENT_DOWNLOADS": "8"}
+	leaked := func(env map[string]string) bool {
+		for setting := range limits {
+			if _, ok := env[setting]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	paths := map[string]func(*testing.T, *Cache, contract.EnvRequest){
+		"ordinary": func(t *testing.T, c *Cache, req contract.EnvRequest) {
+			// The recipe's own build step must not inherit the uv limit.
+			req.Recipe.Build = []string{"/fixture/custom-build"}
+			act, err := c.Prepare(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Release(act.Key)
+			if leaked(act.Env) {
+				t.Error("the job environment inherited the uv limit")
+			}
+		},
+		"isolated": func(t *testing.T, c *Cache, req contract.EnvRequest) {
+			environ := buildEnv(c.root, c.root)
+			if _, err := c.runIsolatedBuildStep(t.Context(), c.root, c.root, "uv", []string{"uv", "sync"}, environ, req, installerLock{}); err != nil {
+				t.Fatal(err)
+			}
+			if leaked(environ) {
+				t.Error("the uv limit changed the caller's environment")
+			}
+		},
+		"verified wheels": func(t *testing.T, c *Cache, req contract.EnvRequest) {
+			environ := buildEnv(c.root, c.root)
+			environ["PATH"] = os.Getenv("PATH")
+			run, err := c.wheelCommand(t.Context(), req, c.root, environ, &marker{})
+			if err == nil {
+				err = run(true, "pip", "sync")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, prepare := range paths {
+		for _, tc := range []struct {
+			name string
+			ram  uint64
+		}{{"background", 1 << 30}, {"foreground", 0}} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				req := uvRecipe(t)
+				req.BackgroundRAM = tc.ram
+				var installs int
+				runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+					limited := false
+					if slices.Contains(spec.Command, "sync") {
+						installs++
+						limited = tc.ram > 0
+					} else if filepath.Base(spec.Command[0]) == "uv" {
+						return nil // creating the venv installs no wheels
+					}
+					for setting, want := range limits {
+						if !limited {
+							want = ""
+						}
+						if got := spec.Env[setting]; got != want {
+							t.Errorf("%v ran with %s=%q, want %q", spec.Command, setting, got, want)
+						}
+					}
+					return nil
+				}}
+				prepare(t, newCacheAt(t.TempDir(), nil, runner, nil), req)
+				if installs != 1 {
+					t.Fatalf("expected one install, got %d", installs)
+				}
+			})
+		}
+	}
+}
+
 const uvUnavailableFixture = "  × Failed to download `fixture==1.0`\n" +
 	"  ╰─▶ HTTP status server error (503 Service Unavailable) for url\n" +
 	"      (https://files.pythonhosted.org/fixture.whl)\n"
@@ -94,6 +174,59 @@ func TestUVRegistryWaitsForRecovery(t *testing.T) {
 		t.Run(fixture.name, func(t *testing.T) {
 			t.Run("foreground", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, fixture.output, 0) })
 			t.Run("background", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, fixture.output, 1<<30) })
+		})
+	}
+}
+
+// Captured from uv 0.9.27, which wraps long wheel names and adds a help line
+// for project installs.
+const uvWheelStalled = "  × Failed to download `fixture==1.0`\n" +
+	"  ├─▶ Failed to extract archive: fixture-1.0-py3-none-any.whl\n" +
+	"  ├─▶ I/O operation failed during extraction\n"
+const uvWheelTimeoutFixture = uvWheelStalled +
+	"  ╰─▶ Failed to download distribution due to network timeout. Try increasing\n" +
+	"      UV_HTTP_TIMEOUT (current value: 30s).\n"
+
+func TestUVWheelReadTimeoutRepeatsInstall(t *testing.T) {
+	const help = "  help: `fixture` (v1.0) was included because `app` (v1) depends on `fixture`\n"
+	wrapped := strings.Replace(uvWheelTimeoutFixture, "archive: ", "archive:\n  │   ", 1)
+	for _, tc := range []struct {
+		name, output string
+		retry        bool
+	}{
+		{"timeout", uvWheelTimeoutFixture, true},
+		{"wrapped URL", strings.Replace(uvWheelTimeoutFixture, "fixture==1.0", "fixture @\n  │ https://example.invalid/fixture-1.0-py3-none-any.whl", 1), true},
+		{"wrapped name and help", "Downloading fixture (7.6MiB)\n" + wrapped + help, true},
+		{"corrupt archive", uvWheelStalled + "  ╰─▶ deflate decompression error: invalid stored block lengths\n" + help, false},
+		{"full disk", uvWheelStalled + "  ╰─▶ No space left on device (os error 28)\n", false},
+		{"text inside a failed build", "  × Failed to build `other==1.0`\n" + uvWheelTimeoutFixture + "      error: subprocess exited\n", false},
+		{"unrelated timeout text", "error: Try increasing UV_HTTP_TIMEOUT (current value: 30s).\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start, starts := time.Now(), 0
+				_, _, err := runInstaller(t.Context(), contract.EnvRequest{}, true, "", map[string]string{},
+					func(output *installerOutput, env map[string]string) (contract.AttemptReading, error) {
+						if starts++; starts > 1 {
+							if env["UV_HTTP_TIMEOUT"] != "61" {
+								t.Errorf("retry read window %q, want 61", env["UV_HTTP_TIMEOUT"])
+							}
+							return contract.AttemptReading{}, nil
+						}
+						time.Sleep(204 * time.Second) // other wheels downloaded first
+						fmt.Fprint(output, tc.output)
+						return contract.AttemptReading{}, &buildStepExit{exit: contract.Exit{Code: 1}, tail: tc.output}
+					})
+				if !tc.retry {
+					if !IsInstallerExit(err) || starts != 1 {
+						t.Fatalf("terminal failure was retried: %v, starts %d", err, starts)
+					}
+					return
+				}
+				if err != nil || starts != 2 || time.Since(start) != 234*time.Second {
+					t.Fatalf("stalled download: %v, starts %d after %s", err, starts, time.Since(start))
+				}
+			})
 		})
 	}
 }

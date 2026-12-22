@@ -890,6 +890,8 @@ func (s *jobStep) transition(task jobTask) error {
 			_, err = d.resumeJob(j.ID, resume.ResumeJobRequest)
 		case command.Cancel, command.CancelKey:
 			_, err = d.cancelJob(j)
+		case command.WithdrawReplica:
+			_, err = d.withdrawReplica(j, s.req.key)
 		default:
 			return command.ErrFormat
 		}

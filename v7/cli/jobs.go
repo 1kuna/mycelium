@@ -307,13 +307,16 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	return nil
 }
 
+func failureNext(w contract.WaitState) string {
+	return cmpOr(oneLine(w.Next), "check myce status "+w.ID)
+}
+
 func waitFailure(w contract.WaitState) string {
 	reason := oneLine(w.Reason)
 	if w.Hold != nil {
 		reason = clauses(". ", reason, "Last wait: "+oneLine(w.Hold.Summary()))
 	}
-	next := cmpOr(oneLine(w.Next), "check myce status "+w.ID)
-	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), next)
+	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), failureNext(w))
 }
 
 type waitIntervention struct{ details []string }

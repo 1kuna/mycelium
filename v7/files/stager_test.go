@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -251,8 +252,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("reserved manifest needs an actionable name: %v", err)
 	}
 	work := t.TempDir()
-	if _, err := s.Stage(ctx, launch, work); err != nil {
-		t.Fatal(err)
+	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
+		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
@@ -278,7 +279,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 
 	t.Run("pinned overrides and dependencies", func(t *testing.T) {
-		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}}
+		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1},
+			Class: "eval", Sidecars: []contract.Sidecar{{Name: "engine"}}}}
 		var records bytes.Buffer
 		add := func(group int, name string, ref contract.FileRef) {
 			if err := desc.Files[group].Add(int64(len(name)), sha256.Sum256([]byte(name)), ref); err != nil {
@@ -304,8 +306,11 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		l := desc.Launch
 		l.Pin, l.InputFile = &version, file
 		dir := t.TempDir()
-		if _, err := s.Stage(ctx, l, dir); err != nil {
-			t.Fatal(err)
+		staged, err := s.Stage(ctx, l, dir)
+		eval := staged.Eval
+		if err != nil || eval == nil || eval.Source != *launch.Source || eval.LaunchSHA256 != version.Digest ||
+			len(eval.Files) != 2 || eval.Files["cfg.json"] != refOf([]byte("piece")) || eval.Files["data/in.csv"] != refOf([]byte("dependency")) {
+			t.Fatalf("witness did not use the final override and dependency: %+v, err %v", eval, err)
 		}
 		for name, want := range map[string]string{"cfg.json": "piece", "train.py": "print", "data/in.csv": "dependency"} {
 			if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != want {
@@ -626,6 +631,109 @@ func TestCrashDuringExtraction(t *testing.T) {
 	if readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/a.txt") != "a" || readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "b" || len(sw.reserved) != 0 {
 		t.Fatal("retry failed to publish exactly the clean tree and release its holds")
 	}
+}
+
+func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(128 << 10)
+	ref := q.storeBytes(t, data)
+	job := contract.Launch{Inputs: contract.FileManifest{"target/weights.gguf": ref}}
+	cache := t.TempDir()
+	s := NewStager(cache, "", q.t, NewSweeper(0))
+	stage := func(want int64) {
+		t.Helper()
+		before := q.store.index.served.Load()
+		var group sync.WaitGroup
+		for range 3 {
+			dir := t.TempDir()
+			group.Go(func() {
+				if _, err := s.Stage(t.Context(), job, dir); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := hashFile(filepath.Join(dir, "target/weights.gguf")); err != nil || got != ref {
+					t.Errorf("wrong staged shard %v, %v", got, err)
+				}
+			})
+		}
+		group.Wait()
+		if got := q.store.index.served.Load() - before; got != want {
+			t.Fatalf("served %d bytes, want %d", got, want)
+		}
+	}
+	stage(ref.SizeBytes)
+	stage(0)
+	path := filepath.Join(cache, contract.FileKey(ref))
+	kept := keptPath(cache, ref.SHA256)
+	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	writeFile(t, path, data)
+	// The queue sees the same paths and lengths even after a restart.
+	s = NewStager(cache, "", q.t, NewSweeper(0))
+	stage(ref.SizeBytes)
+	if got, err := hashFile(kept); !os.IsNotExist(err) && (err != nil || got != ref) {
+		t.Fatalf("corrupt kept link remains %v, %v", got, err)
+	}
+	// A good kept copy can outlive cache eviction. Never discard it
+	// because a launch got the size wrong or a hash was cancelled.
+	if err := os.Link(path, kept); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	wrong := ref
+	wrong.SizeBytes++
+	if _, err := s.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"bad": wrong}}, t.TempDir()); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("inconsistent length: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Stage(cancelled, job, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled stage: %v", err)
+	}
+	if got, err := hashFile(kept); err != nil || got != ref {
+		t.Fatalf("lost good kept copy %v, %v", got, err)
+	}
+	stage(0)
+
+	// On a volume without hard links, keeping the shard moves the
+	// only local copy. It must still stage when the source is offline.
+	cache = t.TempDir()
+	sw := NewSweeper(0).(*sweeper)
+	s = NewStager(cache, "", offlineTransfer{}, sw)
+	s.link = func(string, string) error { return errors.ErrUnsupported }
+	k := s.Keep(lent)
+	data[0] ^= 1
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+	if err := k.fetch(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	disk := sw.disk
+	sw.disk = func(string) (uint64, uint64, error) { return 0, 1000 * gib, nil }
+	_, err := s.Stage(t.Context(), job, t.TempDir())
+	if cause, ok := CauseOf(err); !ok || cause.Class != "storage_full" || len(s.Entries()) != 0 || len(sw.reserved) != 0 {
+		t.Fatalf("unbudgeted local copy or wrong refusal: %v, %v", cause, err)
+	}
+	sw.disk = disk
+	stage(0)
+	if len(k.Entries()) != 1 || len(s.Entries()) != 1 {
+		t.Fatal("separate kept and cache copies must both be charged")
+	}
+}
+
+type offlineTransfer struct{ contract.Transfer }
+
+func (offlineTransfer) Get(context.Context, contract.FileRef, string) error {
+	return errors.New("source is offline")
 }
 
 // The acceptance for #3378: a waiting job's inputs fetched ahead of its

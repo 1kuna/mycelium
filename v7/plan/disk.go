@@ -122,7 +122,7 @@ func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineVie
 			return
 		}
 		size := r.BuildDisk(m.BuildStaging)
-		if !m.Inventory.RetainsData(0) || j.Ephemeral && !r.IsolatedImage() && !r.LockedWheels() && !v.RetainsPublicEnvironment(m) {
+		if !v.ReusesRecipe(r, j.Ephemeral, m) {
 			demand.state = contract.AddBytes(demand.state, size)
 		} else if !slices.Contains(m.Ready, r.Key) {
 			demand.share("env/"+r.Key, size)

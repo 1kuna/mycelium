@@ -47,7 +47,15 @@ def engine(origin):
     async def health(request):
         return web.Response(text="ready")
 
+    async def template(request):
+        return web.json_response({"prompt": json.dumps((await request.json())["messages"])})
+
+    async def tokenize(request):
+        return web.json_response({"tokens": [1, 2, 3]})
+
     async def chat(request):
+        if "MYCE_ATTEMPT_PROOF" in os.environ or "X-Mycelium-Attempt-Proof" in request.headers:
+            raise web.HTTPForbidden()
         data = await request.json()
         job = os.environ["MYCE_JOB_ID"]
         text = data["messages"][0]["content"]
@@ -70,13 +78,32 @@ def engine(origin):
             return response
         if data.get("stream"):
             return web.Response(body=b'data: {"choices":[]}\n\ndata: [DONE]\n\n', content_type="text/event-stream")
-        return web.json_response({"id": job, "choices": [{"message": {"role": "assistant", "content": text}}]})
+        return web.json_response({"id": job, "model": data["model"],
+                                  "choices": [{"message": {"role": "assistant", "content": text}}]})
 
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_post("/apply-template", template)
+    app.router.add_post("/tokenize", tokenize)
     app.router.add_post("/v1/chat/completions", chat)
     web.run_app(app, host=socket.gethostbyname("localhost"), port=int(os.environ["MYCE_SIDECAR_PORT"]),
                 access_log=None, shutdown_timeout=0.1)
+
+
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
+class QualifiedEventsTests(unittest.TestCase):
+    def test_valid_identity_precedes_output_across_all_chunk_boundaries(self):
+        from mycelium.serving import InvalidEngineResponse, QualifiedEvents
+
+        good = 'data: {"model":\r\ndata: "exact", "text": "é"}\r\n\r\n'.encode()
+        wrong = b'data: {"model": "exact", "model": "other"}\n\n'
+        for split in range(1, len(good)):
+            with self.subTest(split=split):
+                events = QualifiedEvents("exact")
+                self.assertEqual(list(events.feed(good[:split])), [])
+                self.assertEqual(list(events.feed(good[split:])), [good.replace(b"\r", b"")])
+                with self.assertRaises(InvalidEngineResponse):
+                    list(events.feed(wrong))
 
 
 @unittest.skipUnless(os.name == "posix", "gateway requires POSIX locks")
@@ -158,7 +185,7 @@ class QualificationTests(unittest.TestCase):
                        custody={"leader": 1, "ref": ref, "dirs": {"Root": str(attempt)}, "eval": True}, launch=launch)
         (self.root / f"{self.job_id}-1.json").write_text(json.dumps(custody))
         if argv is None:
-            argv = sidecar_command(self.manifest, self.candidate)
+            argv = sidecar_command(self.manifest, self.candidate, backend=device["platform"])
         sidecar = dict(ref=ref, leader=1, machine="worker", inventory="host",
                        session_sha256=hashlib.sha256(b"session").hexdigest(),
                        devices=["cuda:0"], device_fingerprints=["card"], cores=1, files=inputs,
@@ -212,6 +239,39 @@ class QualificationTests(unittest.TestCase):
         self.candidate["draft"]["source"] = digest(draft)
         with self.assertRaisesRegex(ValueError, "draft/.*sha256"):
             self.record()
+
+    def encoding(self):
+        from mycelium.qualification import digest
+        target = self.manifest["target"]
+        ref = target["reference"]
+        ref["repo"] = "ggml-org/Target-GGUF"
+        self.candidate.update(target=digest(target), weights=digest(ref))
+        other = dict(ref, quantization="Q8_0", files=[
+            dict(name="Target-Q8_0.gguf", size_bytes=201, sha256=digest("q8"))])
+        variant = dict(self.candidate, weights=digest(other), provenance="publisher-gguf")
+        self.manifest.update(weight_sources=[other], candidates=[variant, self.candidate])
+        return other, variant
+
+    def test_one_model_may_use_only_paired_encodings_of_its_pinned_revision(self):
+        from mycelium.qualification import _artifact_pins, digest, parse_manifest, sidecar_command
+        source, variant = self.encoding()
+        frozen = parse_manifest(json.dumps(self.manifest))
+        argv = sidecar_command(frozen, variant)
+        self.assertEqual(argv[argv.index("-m") + 1], "target/Target-Q8_0.gguf")
+        self.assertEqual(argv[argv.index("--alias") + 1], "Chat")
+        pins = _artifact_pins(frozen, variant)
+        self.assertEqual({p for p in pins if p.startswith("target/")}, {"target/Target-Q8_0.gguf"})
+        self.assertEqual(pins["target/Target-Q8_0.gguf"], digest("q8"))
+        self.assertNotIn("target/Target-Q8_0.gguf", _artifact_pins(frozen, self.candidate))
+        for changed in (dict(repo="ggml-org/Other"), dict(revision="d"*40),
+                        dict(files=[dict(source["files"][0], name="Other-Q8_0.gguf")])):
+            with patch.dict(source, changed), patch.dict(variant, weights=digest(source)), self.assertRaises(ValueError):
+                parse_manifest(json.dumps(self.manifest))
+        for changed in (dict(candidates=[variant]), dict(weight_sources=[]), dict(weight_sources=[source, source])):
+            with patch.dict(self.manifest, changed), self.assertRaises(ValueError):
+                parse_manifest(json.dumps(self.manifest))
+        with patch.dict(variant, provenance="unverified"), self.assertRaises(ValueError):
+            sidecar_command(self.manifest, variant)
 
     def test_verified_receipts_and_measurement_only_import(self):
         data = self.accept()
@@ -375,6 +435,13 @@ class QualificationTests(unittest.TestCase):
                 self.observe()
         self.assertEqual(self.store.generation, 0)
 
+    def test_grid_refuses_a_spare_shard_outside_the_selected_recipe(self):
+        for i, name in enumerate(("target/Extra.gguf", "draft/Other.gguf", "TARGET/Extra.GGUF")):
+            self.job_id = f"extra-{i}"
+            with self.subTest(name=name), patch.dict(self.files, {name: "e" * 64}), self.assertRaisesRegex(
+                    ValueError, "staged artifact"):
+                self.grid_recipe(self.job_id)
+
     def test_staging_only_receipts_cannot_survive_upgrade_as_passes(self):
         from mycelium.qualification import digest
 
@@ -393,6 +460,9 @@ class QualificationTests(unittest.TestCase):
             self.reopen().approve("scope", old, self.store.generation)
 
     def test_discrete_peaks_cover_both_pools(self):
+        from mycelium.qualification import _memory_needs
+        from mycelium.qualification_run import _peaks
+
         self.job_id = "discrete"
         self.hardware.update(layout="discrete", device_bytes=32 << 30)
         self.bind_report()
@@ -411,7 +481,15 @@ class QualificationTests(unittest.TestCase):
                 self.store.record(self.manifest, self.hardware, self.job_id)
         peak["pools_gb"]["cuda:0"] = 24
         recipe = self.store.record(self.manifest, self.hardware, self.job_id)
-        self.assertEqual(self.store.read(recipe)["receipt"]["peak_bytes"], {"ram": 3 << 30, "cuda:0": 24 << 30})
+        receipt = self.store.read(recipe)["receipt"]
+        self.assertEqual(receipt["peak_bytes"], {"ram": 3 << 30, "cuda:0": 24 << 30})
+        limits = self.report["limits"]
+        self.assertEqual(_memory_needs(self.hardware, limits),
+                         dict(memory_gb=24, min_device_memory_gb=24, host_memory_gb=3, min_host_memory_gb=3))
+        group = dict(engines=[receipt], competitor=None,
+                     batches=[dict(process_rss_bytes=[4 << 30], simultaneous_rss_bytes=4 << 30)])
+        total, _ = _peaks(group, self.hardware, dict(limits=limits, budget=limits))
+        self.assertEqual(total, dict(host_bytes=3 << 30, device_bytes=24 << 30))
 
     def test_observation_requires_matching_inventory_and_current_custody(self):
         self.job_id = "changed"
@@ -430,6 +508,40 @@ class QualificationTests(unittest.TestCase):
         self.accept()
         with self.assertRaisesRegex(ValueError, "independent launch"):
             self.store.record(self.manifest, self.hardware, self.job_id)
+
+    def test_pinned_witness_binds_the_header_and_launcher_to_one_attempt(self):
+        import hashlib
+
+        self.root = self.root / "custody"
+        self.root.mkdir()
+        with patch.object(self, "capture"):
+            self.observe()
+        path = self.root / f"{self.job_id}-1.json"
+        receipt = self.root / self.job_id / ".myce-eval.json"
+        record = json.loads(path.read_bytes())
+        launch = record.pop("launch")
+        launch.pop("inputs")
+        launch.pop("source")
+        raw = json.dumps(dict(Machine="worker", Session="session", Launch=launch)).encode()
+        header = len(raw).to_bytes(4, "big") + raw
+        sha = hashlib.sha256(header).hexdigest()
+        pins = self.root.parent / "launches"
+        pins.mkdir()
+        pin = pins / sha
+        pin.write_bytes(header)
+        record.update(pin=dict(ref=record["ref"], digest=sha, bytes=len(header)), launch=dict(ref=record["ref"]))
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "launcher pin"):
+            self.capture()
+        sidecar = json.loads(receipt.read_bytes())
+        receipt.write_text(json.dumps(dict(sidecar, launch_sha256=sha)))
+        self.capture()
+        pin.write_bytes(header.replace(b"worker", b"other!"))
+        with self.assertRaisesRegex(ValueError, "pin.digest"):
+            self.capture()
+        pin.write_bytes(header[:-1])
+        with self.assertRaisesRegex(ValueError, "pin.bytes"):
+            self.capture()
 
     def test_gguf_refuses_fake_backend(self):
         from mycelium.qualification_gguf import check_suite
@@ -477,6 +589,7 @@ class QualificationTests(unittest.TestCase):
         from copy import deepcopy
         import hashlib
         import tarfile
+        import time
         import urllib.request
         from mycelium import Client
         from mycelium.qualification import QualificationStore, digest, sidecar_command
@@ -505,7 +618,34 @@ class QualificationTests(unittest.TestCase):
         bundle = self.root / "runtime.tar"
         with tarfile.open(bundle, "w") as archive:
             archive.add(binary, arcname="engine/binary")
-        source = client.upload_file(bundle, project="fixture", class_="eval")
+        # Independent gateways and the operator can all discover a cold
+        # shard before anyone starts sending it. Count actual body reads.
+        ready = threading.Barrier(3, timeout=10)
+        class Uploader(Client):
+            sent = 0
+            joined = False
+
+            def _file_request_once(self, method, path, data, *args, **kwargs):
+                if method == "PATCH":
+                    if not self.joined:
+                        self.joined = True
+                        ready.wait()
+                    before = data.remaining
+                    try:
+                        return super()._file_request_once(method, path, data, *args, **kwargs)
+                    finally:
+                        self.sent += before - data.remaining
+                return super()._file_request_once(method, path, data, *args, **kwargs)
+
+        sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        clients = [Uploader(transfer_timeout=30) for _ in range(3)]
+        with ThreadPoolExecutor(3) as senders:
+            uploads = [senders.submit(c.upload_file, bundle, project="fixture", class_=kind, expected_sha256=sha)
+                       for c, kind in zip(clients, ("interactive", "interactive", "eval"))]
+            source = uploads[0].result()
+            self.assertTrue(all(upload.result() == source for upload in uploads))
+        self.assertEqual(sum(c.sent for c in clients), bundle.stat().st_size)
+        self.assertEqual(client.upload_file(bundle, project="fixture", class_="eval", expected_sha256=sha), source)
         files = {".myce-source.tar": source}
         for name in (*self.files, "draft/Other-BF16.gguf"):
             path = self.root / "input"
@@ -521,6 +661,7 @@ class QualificationTests(unittest.TestCase):
         self.manifest["draft_sources"].append(other)
         self.candidate.update(target=digest(target), weights=digest(target["reference"]),
                               slots=2, batch=128, microbatch=64)
+        self.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": self.candidate["window"]})
         self.candidate["draft"]["source"] = digest(draft)
         self.candidate["engine"].update(binary=hashlib.sha256(binary.read_bytes()).hexdigest(),
                                         environment=source["sha256"], archive=files["engine/archive"]["sha256"])
@@ -579,7 +720,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "passing"):
             store.approve("scope", recipe, store.generation)
 
-        from mycelium.qualification_run import qualify
+        from mycelium.qualification_run import _round, qualify
         from mycelium.performance import measured
         artifacts = {source["sha256"]: str(bundle)}
         for name, ref in files.items():
@@ -591,6 +732,33 @@ class QualificationTests(unittest.TestCase):
         plan = self.plan()
         plan.update(machine=live["machine"], custody=str(custody), inventory=inventory["fingerprint"],
                     devices=[device["fingerprint"]], artifacts=artifacts, key=artifacts[files["relay.key"]["sha256"]])
+        # A valid tar with no engine fails before the launcher can reach
+        # its gate. The other attempts must not wait for the trial timeout.
+        empty = self.root / "empty.tar"
+        with tarfile.open(empty, "w"):
+            pass
+        missing = dict(files)
+        missing[".myce-source.tar"] = client.upload_file(empty, project="fixture", class_="eval")
+        with self.assertRaisesRegex(ValueError, "before eval launch"):
+            _round(store, dict(plan, device_id=device["id"], timeout=12), self.manifest, self.candidate,
+                   missing, "unused", 0, 1, True)
+        # The launcher verifies the staged bytes, then the engine rejects
+        # the wrong draft at startup. No main process can signal readiness.
+        broken = dict(files)
+        broken["draft/Draft-BF16.gguf"] = files["draft/Other-BF16.gguf"]
+        with self.assertRaisesRegex(ValueError, "custody changed before engine readiness"):
+            _round(store, dict(plan, device_id=device["id"], timeout=12), self.manifest, self.candidate,
+                   broken, "unused", 0, 1, False)
+        # A scored miss must settle before the next candidate can start.
+        from mycelium.qualification_gguf import AnswerMismatch
+        from mycelium.qualification_run import _stage
+        staged = _stage(client, plan, self.manifest, self.candidate)
+        with (patch("mycelium.qualification_run.Engine.generate", side_effect=AnswerMismatch("wrong answer")),
+              patch.object(client, "wait", wraps=client.wait) as settle,
+              self.assertRaisesRegex(AnswerMismatch, "trial 1.*wrong answer")):
+            _round(store, dict(plan, device_id=device["id"]), self.manifest, self.candidate, *staged, 0, 1, False)
+        settled, = settle.call_args.args[0]
+        self.assertTrue(client.get(settled)["release_confirmed"])
         manifest_path = self.root / "manifest"
         plan_path = self.root / "plan"
         manifest_path.write_text(json.dumps(self.manifest))
@@ -612,8 +780,106 @@ class QualificationTests(unittest.TestCase):
             point = measured(points, mode=mode, replicas=replicas, competitor=competitor,
                              occupancy=width, workload="mixed" if mode == "burst" else "short")
             self.assertEqual(point["repeats"], 3)
+            self.assertGreater(point["input_bytes"]["low"], 0)
         self.assertNotIn("needle", json.dumps(recipes))
         self.assertEqual(len(recipes[recipe]["receipt"]["rounds"]), 9)
+        asyncio.run(self.serve_approved(reopened, recipe, plan))
+        # Final release can precede filesystem cleanup. A delayed heartbeat
+        # must not strand the transferred result as an unconfirmed exit.
+        from mycelium.qualification_run import _directory_changes
+        attempts = custody.parent / "attempts"
+        deadline = time.monotonic() + 15
+        with _directory_changes(attempts) as changed:
+            while any(attempts.iterdir()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not changed(remaining):
+                    self.fail(f"unreleased attempt trees: {list(attempts.iterdir())}")
+        self.assertEqual(list((custody.parent / "preserved").glob("*.json")), [])
+
+    async def serve_approved(self, store, recipe, plan):
+        """Use the sealed grid through discovery, staging, relay and handback."""
+        from aiohttp import ClientSession, TCPConnector
+        from aiohttp.test_utils import TestServer
+        from mycelium.qualified_gateway import QualifiedGateway
+        from mycelium.workflow import Workflow
+
+        config = self.root / "gateway.json"
+        config.write_text(json.dumps(dict(project="fixture", scope="scope", store=str(store.root),
+                                          probes=["plan"], artifacts="artifacts.json")))
+        (self.root / "artifacts.json").write_text(json.dumps(plan["artifacts"]))
+        cert = certificates(self.root)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, self.root / "localhost.key")
+        trust = ssl.create_default_context(cafile=self.root / "root.pem")
+        args = SimpleNamespace(qualified_config=config, state_file=self.root / "gateway.state",
+                               cert=cert, startup_timeout=90, idle_seconds=7200)
+        gateway = QualifiedGateway(store.client, args, "caller")
+        server = TestServer(gateway.app(), handler_cancellation=True)
+        await server.start_server(ssl=tls)
+        try:
+            args.origin = f"https://localhost:{server.port}"
+            url = args.origin + "/v1"
+            async with ClientSession(connector=TCPConnector(ssl=trust)) as http:
+                async with Workflow.open(url, "caller", "Chat", ssl=trust) as scope:
+                    def messages(word):
+                        return [dict(role="system", content="4"), dict(role="user", content=word)]
+
+                    # A raw request that opts out of waiting initiates the load.
+                    body = dict(model="Chat", context=262144, max_tokens=8, stream=True, messages=messages("first"))
+                    headers = {"Authorization": "Bearer caller", **scope.headers}
+                    async with http.post(url + "/chat/completions", headers=headers, json=body) as reply:
+                        self.assertEqual(reply.status, 503)
+                        self.assertEqual(reply.headers["X-Mycelium-Admission"], "waiting")
+
+                    async def ask(word):
+                        async with scope.chat(messages(word), context=262144, max_tokens=8, stream=True) as reply:
+                            data = await reply.text()
+                            self.assertEqual(reply.headers["X-Mycelium-Recipe"], recipe)
+                            self.assertIn(f'"content":"{word}"', data)
+                            self.assertTrue(data.endswith("data: [DONE]\n\n"))
+                            return reply.status
+
+                    pool, = gateway.pools()
+                    child, = pool.published
+                    self.assertEqual(await asyncio.wait_for(asyncio.gather(ask("alpha"), ask("bravo")), 90), [200, 200])
+                    # Reconnect the original relay and its open workflow using
+                    # the queue's public parent projection and the local journal.
+                    port = server.port
+                    await server.close()
+                    gateway = QualifiedGateway(store.client, args, "caller")
+                    server = TestServer(gateway.app(), port=port, handler_cancellation=True)
+                    await server.start_server(ssl=tls)
+                    self.assertEqual(await ask("next"), 200)
+                    pool, = gateway.pools()
+                    self.assertEqual(pool.published, {child})
+                job = await asyncio.to_thread(store.client.wait, child, timeout=30)
+                self.assertEqual((job["state"], job["starts"], job["release_confirmed"]), ("cancelled", 1, True))
+                for path in gateway.directory.glob("*.json"):
+                    self.assertNotIn("bravo", path.read_text())
+        finally:
+            await server.close()
+
+    @staticmethod
+    def photo(text, fmt="png", size=(64, 24)):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", size, "white")
+        ImageDraw.Draw(image).text((1, 1), text, fill="black")
+        file = BytesIO()
+        image.save(file, format=fmt.upper())
+        url = f"data:image/{fmt};base64," + base64.b64encode(file.getvalue()).decode()
+        return [dict(role="user", content=[dict(type="image_url", image_url=dict(url=url)),
+                                          dict(type="text", text="Copy the digits.")])]
+
+    def reader(self):
+        from mycelium.qualification import digest
+        target = self.manifest["target"]
+        target.update(model="Reader", processors=[digest("projector")])
+        self.candidate["target"] = digest(target)
+        self.candidate["flags"]["image-min-tokens"] = 1024
+        self.files["processor/vision.gguf"] = digest("projector")
+        self.manifest["workloads"]["ocr"] = dict(image_format="png", image_pixels=64 * 24,
+                                                   prompt_tokens=1100, output_tokens=6)
 
     def plan(self):
         from mycelium.qualification import digest
@@ -625,15 +891,24 @@ class QualificationTests(unittest.TestCase):
                 question = " " * (i * 50) + answer + " " * (150 - i * 50)
                 case = dict(messages=[dict(role="system", content=str(bucket["prompt_tokens"])),
                                       dict(role="user", content=question)], expected=answer, finish="stop")
+                if fmt := bucket.get("image_format"):
+                    label = str(18562 + i)
+                    case.update(messages=self.photo(label, fmt), expected=label)
+                if "min_output_tokens" in bucket:
+                    case["reasoning_effort"] = "high"
                 if name == "long" and i < 3:
                     case["retrieval"] = ["start", "middle", "end"][i]
                     case["messages"][1]["content"] = " " * (i * 75) + answer + " " * (150 - i * 75)
                 suite[name].append(case)
         policy = dict(limits=dict(combined_bytes=1 << 30), budget=dict(combined_bytes=4 << 30),
                       replicas=2, compute=True)
+        screening = []
+        if self.manifest["target"]["processors"]:
+            screening.append(dict(messages=self.photo("45632"), expected="45632"))
+            policy["screening"] = digest(screening)
         self.manifest.update(suite=digest(suite), policy=digest(policy))
         return dict(trial="grid", timeout=60, project="fixture", hardware=self.hardware, suite=suite, policy=policy,
-                    inventory="host", machine="worker", devices=["card"])
+                    inventory="host", machine="worker", devices=["card"], **({"screening": screening} if screening else {}))
 
     def test_permanent_binding_and_trial_identity(self):
         from mycelium.qualification import digest
@@ -656,28 +931,51 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.record()
 
-    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30):
+    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30, device="cuda:0", on_round=None):
         from copy import deepcopy
-        from mycelium.qualification import digest
+        from mycelium.qualification import _sources, digest, sidecar_command
+        from mycelium.qualification_gguf import _features
         from mycelium.qualification_run import _schedule, qualify
 
         plan = self.plan()
-        plan.update(trial=trial, machine=machine)
+        plan.update(trial=trial, machine=machine, artifacts={})
         self.bind_report()
+        # This archival observation supplies only the launcher witness.
+        self.report["disposition"] = "measured"
+        self.report["cells"].pop("ocr", None)
         self.observe()
         self.accept()
         observed = json.loads(self.store._launch_path(self.client.get.return_value).read_bytes())["launch"]
+        worker, = self.client.status.return_value["machines"]
+        if device != "cuda:0":
+            plan["device_id"] = device
+            cards = worker["inventory"]["devices"]
+            cards.append(dict(cards[0], id=device))
 
         def run(store, plan, manifest, candidate, files, token, repeat, n, compute):
+            if on_round:
+                on_round(candidate)
             engines = []
             for i in range(n):
                 launch = deepcopy(observed)
-                job = f"eval-{repeat}-{n}-{compute}-{i}"
+                job = f"eval-{candidate['weights'][:8]}-{repeat}-{n}-{compute}-{i}"
                 launch["allocation"]["job"] = launch["sidecar"]["ref"]["id"] = job
                 launch["allocation"]["machine"] = machine
+                launch["allocation"]["devices"] = launch["sidecar"]["devices"] = [device]
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
-                engines.append(dict(launch=launch, staging_us=50,
-                                    peak_bytes=dict(ram=peak_bytes), finished_at="finished"))
+                if candidate != self.candidate:
+                    witness = launch["sidecar"]
+                    witness["files"] = {p: ref for p, ref in witness["files"].items() if not p.startswith("target/")}
+                    for part in _sources(manifest, candidate)["target"]["files"]:
+                        witness["files"]["target/" + part["name"]] = dict(size_bytes=part["size_bytes"], sha256=part["sha256"])
+                    witness["argv"] = [a.replace("{port}", str(witness["port"])) for a in
+                                       sidecar_command(manifest, candidate, backend=self.hardware["backend"])]
+                # Split the requested total between the worker charge and
+                # the shards in this launch. A one-byte breach must fail.
+                charged = peak_bytes - sum(ref["size_bytes"] for name, ref in launch["sidecar"]["files"].items()
+                                           if name.endswith(".gguf"))
+                engines.append(dict(launch=launch, staging_us=50, launch_rss_bytes=1 << 20,
+                                    peak_bytes=dict(ram=charged), finished_at="finished"))
             competitor = None
             if compute:
                 competitor = dict(allocation=dict(job=f"compete-{repeat}", machine=machine, devices=[]),
@@ -686,20 +984,249 @@ class QualificationTests(unittest.TestCase):
             batches = []
             grid = manifest["workloads"]
             for mode, width, names in _schedule(grid, candidate["slots"], n):
-                turns = [dict(grid[name], workload=name, features=["chat", "stream"], engine=i, prefill_us=10, decode_us=20,
+                turns = [dict(grid[name], workload=name, features=_features(plan["suite"][name][0]),
+                              engine=i, prefill_us=10, decode_us=20,
                               first_us=10, elapsed_us=30, draft_tokens=10, accepted_tokens=6,
                               start_us=12 if i and mode == "stagger" else 0)
                          for i in range(n) for name in names]
+                for turn in turns:
+                    if "min_output_tokens" in turn:
+                        turn["output_tokens"] = turn.pop("min_output_tokens") + repeat
+                    if "image_format" in turn:
+                        turn["features"].append("image-" + turn.pop("image_format"))
+                        turn["rendered_tokens"] = turn["prompt_tokens"]
                 batches.append(dict(mode=mode, occupancy=width, turns=turns, elapsed_us=turns[-1]["start_us"]+30,
                                     cpu_us=10*n, process_cpu_us=[10]*(n+int(compute)),
-                                    simultaneous_rss_bytes=100, disk_bytes=1000, scratch_bytes=5))
+                                    process_rss_bytes=[100]*(n+int(compute)),
+                                    simultaneous_rss_bytes=100*(n+int(compute)), disk_bytes=1000, scratch_bytes=5))
             return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches,
                         preparation_us=95, released_us=90, observed_ready_us=240, load_us=150)
 
-        with patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
+        with patch.dict(worker, id=machine), patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
                 "mycelium.qualification_run._round", run):
-            recipe, = qualify(self.store, self.manifest, plan)
-        return recipe
+            recipes = qualify(self.store, self.manifest, plan)
+        return recipes[0] if len(recipes) == 1 else recipes
+
+    def test_wrong_alternate_does_not_discard_reference_or_retry_on_reopen(self):
+        from mycelium.qualification import digest
+        from mycelium.qualification_gguf import AnswerMismatch
+        from mycelium.qualification_run import qualify
+
+        _, alternate = self.encoding()
+        measured = Counter()
+
+        def score(candidate):
+            measured[digest(candidate)] += 1
+            if candidate == alternate:
+                raise AnswerMismatch("wrong answer")
+
+        with patch("mycelium.qualification_run.verify_encodings", return_value="publisher/base"):
+            previous, wrong = self.grid_recipe("old")
+            self.store.approve_all("scope", [previous, wrong], self.store.generation)
+            with patch("sys.stderr") as notice:
+                passed = self.grid_recipe(on_round=score)
+                self.assertIn(digest(alternate), str(notice.write.call_args_list))
+            self.assertEqual(measured, {digest(self.candidate): 9, digest(alternate): 1})
+            self.assertEqual(self.store.read(passed)["report"]["candidate"], digest(self.candidate))
+            self.store = self.reopen()
+            self.assertEqual(list(self.store.active("scope", "Chat")[1]), [previous])
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                self.store.approve("scope", wrong, self.store.generation)
+            with patch("sys.stderr"), patch("mycelium.qualification_run._stage") as stage:
+                self.assertEqual(qualify(self.store, self.manifest, self.plan()), [passed])
+                stage.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "another device"):
+                    qualify(self.store, self.manifest, dict(self.plan(), device_id="cuda:2"))
+            self.assertEqual(len(self.grid_recipe("fresh")), 2)
+
+            def interrupted(candidate):
+                if candidate == alternate:
+                    raise ValueError("unreleased")
+            with self.assertRaisesRegex(ValueError, "unreleased"):
+                self.grid_recipe("interrupted", on_round=interrupted)
+            with self.assertRaisesRegex(AnswerMismatch, "reference"):
+                self.grid_recipe("bad-reference", on_round=Mock(side_effect=AnswerMismatch("reference")))
+            with self.assertRaisesRegex(AnswerMismatch, "fresh trial"):
+                qualify(self.store, self.manifest, dict(self.plan(), trial="bad-reference"))
+
+    def test_alternate_publication_requires_verified_origin_and_matching_reference(self):
+        from mycelium.performance import TurnProfile
+        from mycelium.qualification import digest
+        from mycelium.qualification_run import validate_grid
+        source, variant = self.encoding()
+        with (patch("mycelium.qualification_run.verify_encodings", side_effect=ValueError("unverified")),
+              self.assertRaisesRegex(ValueError, "unverified")):
+            self.grid_recipe()
+        self.assertEqual(self.store.generation, 0)
+        with patch("mycelium.qualification_run.verify_encodings", return_value="publisher/base") as check:
+            reference, encoded = self.grid_recipe()
+            self.assertEqual(self.grid_recipe(), [reference, encoded])
+            check.assert_called_once()
+        record = self.reopen().read(encoded)
+        self.assertEqual(record["report"]["candidate"], digest(variant))
+        self.assertEqual(record["receipt"]["reference_recipe"], reference)
+        self.assertEqual(record["receipt"]["published_base"], "publisher/base")
+        self.store.approve_all("team", [reference, encoded], self.store.generation)
+        self.assertEqual(set(self.store.active("team", "Chat")[1]), {reference, encoded})
+        worker, = self.client.status.return_value["machines"]
+        worker.update(lending=True, sample=dict(free_cpus=2, pools=[dict(pool="ram", free_bytes=4 << 30)]))
+
+        def preview(choices):
+            self.assertEqual(len(choices), 2)
+            for route in choices:
+                route["forecast"] = dict(wait_us=0, setup_us=0 if route["recipe"] == cached else 5000,
+                                         service=route["placement_cost"]["rows"][0])
+
+        for cached in (encoded, reference):
+            route, = self.store.serving_routes("team", "Chat", 8192, {("host", ("card",)): self.hardware},
+                project="fixture", preview=preview, turn=TurnProfile(frozenset({"chat"}), 52, 12))
+            self.assertEqual(route["recipe"], cached)
+            self.assertEqual(route["target"], self.candidate["target"])
+            selected = source if cached == encoded else self.manifest["target"]["reference"]
+            self.assertEqual(route["sources"]["target"], selected)
+            self.assertEqual({k for k in route["preview_files"] if k.startswith("target/")},
+                             {"target/" + f["name"] for f in selected["files"]})
+        with patch.dict(record["receipt"], reference_recipe=encoded), self.assertRaisesRegex(ValueError, "reference"):
+            validate_grid(record, reference=self.store.read(reference))
+        with patch.dict(record["receipt"], published_base="another"), self.assertRaisesRegex(ValueError, "publisher"):
+            validate_grid(record, reference=self.store.read(reference))
+        (self.root / (reference + ".record")).write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.reopen().read(encoded)
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "install the vision extra")
+    def test_projector_and_image_counts_are_part_of_the_measured_grid(self):
+        from mycelium.qualification import digest, sidecar_command
+        from mycelium.qualification_gguf import check_suite
+        from mycelium.qualification_run import validate_grid
+
+        self.reader()
+        for option in ({"mmproj": False}, {"mmproj": True}, {"image-min-tokens": -1}, {"image-max-tokens": 2}):
+            with patch.dict(self.candidate["flags"], option), self.assertRaises(ValueError):
+                sidecar_command(self.manifest, self.candidate)
+        plan = self.plan()
+        cases = plan["suite"]["ocr"]
+        for case in cases:
+            case["expected"] = "same"
+        self.manifest["suite"] = digest(plan["suite"])
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        plan = self.plan()
+        case = plan["suite"]["ocr"][0]
+        with self.assertRaisesRegex(ValueError, "screening"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware)
+        reworded = self.photo("45632")
+        reworded[0]["content"][-1]["text"] = "Read the number."
+        for change in (dict(expected="45632"), dict(messages=self.photo("45632")), dict(messages=reworded)):
+            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "held out"):
+                self.manifest["suite"] = digest(plan["suite"])
+                check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        disclosed = [dict(role="system", content="Reply with " + case["expected"]), *case["messages"]]
+        split = self.photo(case["expected"])
+        split[0]["content"][1:] = [dict(type="text", text=piece) for piece in ("Join these", "185", "62")]
+        disguised = self.photo(case["expected"])
+        disguised[0]["content"][1]["text"] = "Report one eight five six two."
+        for change in (dict(messages=disclosed), dict(messages=split), dict(messages=disguised)):
+            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "OCR"):
+                self.manifest["suite"] = digest(plan["suite"])
+                check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        for item in plan["suite"]["ocr"]:
+            item["logit_bias"] = {"22": 100}
+        self.manifest["suite"] = digest(plan["suite"])
+        with self.assertRaisesRegex(ValueError, "OCR"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        plan = self.plan()
+        with self.assertRaisesRegex(ValueError, "screening"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, [])
+        record = self.reopen().read(self.grid_recipe())
+        group = record["receipt"]["rounds"][0]
+        launch = group["engines"][0]["launch"]["sidecar"]
+        self.assertEqual(launch["argv"][launch["argv"].index("--mmproj") + 1], "processor/vision.gguf")
+        self.assertEqual(record["report"]["limits"]["combined_bytes"], 1 << 30)
+        self.assertNotIn("data:image/", json.dumps(record))
+        self.assertNotIn('"45632"', json.dumps(record))
+        with patch.dict(launch["files"]["processor/vision.gguf"], sha256=digest("other")):
+            with self.assertRaisesRegex(ValueError, "processor"):
+                validate_grid(record)
+        turn = next(t for b in group["batches"] for t in b["turns"] if t["workload"] == "ocr")
+        for change in (dict(rendered_tokens=1), dict(features=["chat"]), dict(image_pixels=2000)):
+            with patch.dict(turn, change), self.assertRaisesRegex(ValueError, "image count"):
+                validate_grid(record)
+
+    def test_reasoning_lengths_are_supplemental_and_measured_on_replay(self):
+        from mycelium.qualification import _design_cells, digest
+        from mycelium.qualification_gguf import check_suite
+        from mycelium.qualification_run import validate_grid
+
+        grid = self.manifest["workloads"]
+        grid["reason"] = dict(prompt_tokens=48, min_output_tokens=32, output_tokens=96)
+        with patch.dict(grid), self.assertRaisesRegex(ValueError, "short prompt × short"):
+            del grid["short"]
+            _design_cells(grid, self.candidate["window"])
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "fixed"):
+            self.record()
+        plan = self.plan()
+        for change in (dict(reasoning_effort="none"), dict(finish="length"), dict(retrieval="start")):
+            with self.subTest(change=change):
+                for case in plan["suite"]["reason"]:
+                    case.update(change)
+                self.manifest["suite"] = digest(plan["suite"])
+                with self.assertRaisesRegex(ValueError, "reasoning"):
+                    check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware)
+                plan = self.plan()
+        recipe = self.grid_recipe()
+        record = self.reopen().read(recipe)
+        point, = [p for p in record["report"]["curves"]
+                  if p["workload"] == "reason" and p["replicas"] == 1 and not p["competitor"]]
+        self.assertEqual(point["output_tokens"], dict(low=32, median=33, high=34, count=3))
+        batches = record["receipt"]["rounds"][0]["batches"]
+        turn, = [t for b in batches for t in b["turns"] if t["workload"] == "reason"]
+        for count in (31, 97, 32.0):
+            with patch.dict(turn, output_tokens=count), self.assertRaisesRegex(ValueError, "context count"):
+                validate_grid(record)
+
+    def test_matching_cards_keep_separate_trials_and_withdrawals(self):
+        from mycelium.client import _normalize
+        from mycelium.qualification_run import _spec, qualify
+
+        first = self.grid_recipe("first")
+        self.job_id = "twin-eval"
+        twin = self.grid_recipe("twin", device="cuda:1")
+        self.store.approve_all("scope", [first, twin], self.store.generation)
+        plan = dict(self.plan(), trial="first", device_id="cuda:1")
+        with self.assertRaisesRegex(ValueError, "another device"):
+            qualify(self.store, self.manifest, plan)
+        self.assertEqual(qualify(self.store, self.manifest, dict(plan, trial="twin")), [twin])
+        args = (plan, self.manifest, self.candidate, {}, 4321, "control")
+        engine = _normalize(_spec(*args, compute=False))
+        self.assertEqual(engine["needs"]["gpu"]["devices"], ["cuda:1"])
+        self.assertEqual(engine["needs"]["min_host_memory_gb"], 1)
+        self.assertFalse(engine["needs"].get("memory_gb"))
+        # The launcher exposes only the awarded card at process ordinal zero.
+        # -ngl all alone silently runs on CPU when CUDA initialization fails.
+        for backend, device in (("cuda", "CUDA0"), ("metal", "MTL0"), ("xpu", "SYCL0")):
+            with self.subTest(backend=backend), patch.dict(plan["hardware"], backend=backend):
+                command = _spec(*args, compute=False)["run"]["sidecars"][0]["command"]
+                self.assertEqual(command[command.index("--device") + 1], device)
+                self.assertEqual(command[command.index("--spec-draft-device") + 1], device)
+                self.assertEqual(command[command.index("--spec-draft-ngl") + 1], "all")
+        self.assertNotIn("gpu", _normalize(_spec(*args, compute=True))["needs"])
+        generation = self.store.generation
+        coverage, = self.store._load()["coverage"]
+        with patch("mycelium.qualification_run._stage") as stage:
+            with self.assertRaisesRegex(ValueError, "device"):
+                qualify(self.store, self.manifest, dict(plan, trial="other", device_id="cuda:2"))
+            stage.assert_not_called()
+            stage.return_value = ({}, "key")
+            with patch("mycelium.qualification_run._round", side_effect=ValueError("wrong answer")):
+                with self.assertRaisesRegex(ValueError, "wrong answer"):
+                    qualify(self.store, self.manifest, dict(plan, trial="recheck"))
+        self.assertEqual(list(self.reopen().active("scope", "Chat")[1]), [first])
+        # A concurrent measurement on the unaffected card may still seal.
+        self.assertEqual(self.store._commit(self.store.read(first), coverage=coverage, started=generation), first)
+        with self.assertRaisesRegex(ValueError, "withdrawn during"):
+            self.store._commit(self.store.read(twin), coverage=coverage, started=generation)
 
     def test_slot_plan_fits_one_measured_engine_per_machine(self):
         from mycelium.qualification import sidecar_command
@@ -783,6 +1310,13 @@ class QualificationTests(unittest.TestCase):
         policy, rounds = receipt["policy"], receipt["rounds"]
         def check():
             _aggregate(self.manifest, self.candidate, self.hardware, policy, rounds)
+        sidecar = rounds[0]["engines"][0]["launch"]["sidecar"]
+        args = sidecar["argv"]
+        for flag in ("--device", "--spec-draft-device", "--spec-draft-ngl"):
+            start = args.index(flag)
+            with self.subTest(flag=flag), patch.dict(sidecar, argv=args[:start] + args[start + 2:]):
+                with self.assertRaisesRegex(ValueError, "device|draft.offload"):
+                    check()
         with patch.dict(policy["budget"], combined_bytes=(2 << 30) - 1), self.assertRaisesRegex(ValueError, "combined peak"):
             check()
         with patch.dict(rounds[3]["engines"][1]["launch"]["allocation"], devices=["cuda:1"]), self.assertRaises(ValueError):
@@ -805,6 +1339,89 @@ class QualificationTests(unittest.TestCase):
         rounds.pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             check()
+
+    def test_unified_grid_covers_mapped_weights_without_billing_the_competitor_to_the_engine(self):
+        from mycelium.qualification import _serving_job
+        from mycelium.qualification_run import _aggregate, _peaks, validate_grid
+        record = self.store.read(self.grid_recipe(peak_bytes=1 << 27))
+        policy, rounds = (record["receipt"][key] for key in ("policy", "rounds"))
+        group = rounds[-1]
+        batch = group["batches"][-1]
+        # On unified hardware clean mapped pages can be resident without
+        # appearing in the worker's physical footprint.
+        batch.update(process_rss_bytes=[1 << 29, 1 << 30], simultaneous_rss_bytes=1 << 30)
+        total, engine = _peaks(group, self.hardware, policy)
+        self.assertEqual(total["combined_bytes"], 3 << 29)
+        self.assertEqual(engine["combined_bytes"], 1 << 29)
+        with self.assertRaisesRegex(ValueError, "curves|envelope"):
+            validate_grid(record)
+        _, limits = _aggregate(self.manifest, self.candidate, self.hardware, policy, rounds)
+        record["report"]["limits"] = limits
+        job = _serving_job("fixture", self.manifest, self.candidate, record, group["engines"][0]["launch"])
+        self.assertEqual(job["needs"]["min_host_memory_gb"], .5)
+        # Three target shards and a draft can be resident alongside
+        # accelerator pages which appear only in the worker counter.
+        with patch.dict(group["engines"][0]["peak_bytes"], ram=1 << 29):
+            _, peak = _peaks(group, self.hardware, policy)
+            self.assertEqual(peak["combined_bytes"], (1 << 29) + 400)
+        with (patch.dict(group["engines"][0]["peak_bytes"], ram=(1 << 30) - 399),
+              self.assertRaisesRegex(ValueError, "per-job")):
+            _peaks(group, self.hardware, policy)
+        with (patch.dict(group["engines"][0], launch_rss_bytes=3 << 28),
+              patch.dict(batch, process_rss_bytes=[100, 100], simultaneous_rss_bytes=200)):
+            total, peak = _peaks(group, self.hardware, policy)
+            self.assertEqual(peak["combined_bytes"], 3 << 28)
+            self.assertEqual(total["combined_bytes"], (3 << 28) + (1 << 30))
+        with patch.dict(group["engines"][0], launch_rss_bytes=0), self.assertRaisesRegex(ValueError, "launch_rss"):
+            _peaks(group, self.hardware, policy)
+        with patch.dict(policy["budget"], combined_bytes=(3 << 29) - 1), self.assertRaisesRegex(ValueError, "combined peak"):
+            _peaks(group, self.hardware, policy)
+        with patch.dict(policy["limits"], combined_bytes=(1 << 30) - 1), self.assertRaisesRegex(ValueError, "per-job"):
+            _peaks(group, self.hardware, policy)
+        for rss in (None, [1], [True, 1 << 30], [0, 1 << 30], [1, 2], [1 << 31, 1]):
+            with self.subTest(rss=rss), patch.dict(batch, process_rss_bytes=rss), self.assertRaisesRegex(ValueError, "RSS"):
+                _peaks(group, self.hardware, policy)
+
+    def test_timed_turns_cover_independent_references_before_extra_requests(self):
+        from mycelium.qualification_run import _measure
+
+        cases = self.plan()["suite"]["long"]
+        grid = {"long": self.manifest["workloads"]["long"]}
+        schedule = [("warm", 1, ["long"]), ("warm", 2, ["long", "long"])]
+        for replicas, count in ((1, 3), (2, 4)):
+            engines = [Mock() for _ in range(replicas)]
+            for engine in engines:
+                engine.generate.side_effect = lambda *_: dict(start_us=0, first_us=10, elapsed_us=20)
+            custody = [dict(custody=dict(leader=1))] * replicas
+            sample = dict(cpu=[5] * replicas, rss=[1] * replicas, disk_bytes=1, scratch_bytes=0)
+            plan = dict(suite={"long": cases[:count]})
+            with (patch.dict(sys.modules, psutil=Mock()),
+                  patch("mycelium.qualification_run._schedule", return_value=schedule),
+                  patch("mycelium.qualification_run._probe", side_effect=[
+                      dict(sample, rss=[2] * replicas), sample, dict(sample, rss=[3] * replicas)])):
+                batches = _measure(engines, custody, plan, dict(slots=2), grid, 1)
+                self.assertEqual([b["process_rss_bytes"] for b in batches], [[2] * replicas, [3] * replicas])
+            paired = []
+            for engine in engines:
+                seen = [call.args[0]["expected"] for call in engine.generate.call_args_list]
+                self.assertCountEqual(seen, [case["expected"] for case in cases[:count]])
+                paired.extend(seen[1:3])
+            self.assertEqual(len(set(paired)), 2 * replicas)
+
+    def test_serialized_pair_stops_before_the_next_measurement(self):
+        from mycelium.qualification_run import _measure
+
+        engine = Mock()
+        engine.generate.side_effect = [dict(start_us=0, first_us=t, elapsed_us=t + 10) for t in (10, 25)]
+        custody = [dict(custody=dict(leader=1))]
+        sample = dict(cpu=[5], rss=[1], disk_bytes=1, scratch_bytes=0)
+        schedule = [("warm", 2, ["long", "long"]), ("warm", 1, ["short"])]
+        with (patch.dict(sys.modules, psutil=Mock()),
+              patch("mycelium.qualification_run._schedule", return_value=schedule),
+              patch("mycelium.qualification_run._probe", return_value=sample)):
+            with self.assertRaisesRegex(ValueError, "occupancy 2, long.*lost parallelism"):
+                _measure([engine], custody, self.plan(), dict(slots=2), self.manifest["workloads"], 0)
+        self.assertEqual(engine.generate.call_count, 2)
 
     def test_short_lived_neighbor_invalidates_measurement(self):
         from mycelium.qualification_run import _unchanged_custody
@@ -856,6 +1473,31 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "revoked"):
                 qualify(self.store, self.manifest, dict(plan, trial=f"pass-{i}"))
 
+    def test_prior_grid_without_residency_stays_readable_but_cannot_serve(self):
+        from mycelium.qualification import digest
+        from mycelium.qualification_run import qualify
+        recipe = self.grid_recipe()
+        record = self.store.read(recipe)
+        record["report"].update(schema=4, harness="gguf-grid-v4", trial="older")
+        for group in record["receipt"]["rounds"]:
+            for engine in group["engines"]:
+                del engine["launch_rss_bytes"]
+            for batch in group["batches"]:
+                del batch["process_rss_bytes"]
+        record["receipt"]["sha256"] = digest(record["report"])
+        old = self.store._commit(record)
+        index = self.store._load()
+        index["active"] = {"scope": {"Chat": [old]}}
+        self.store._save(index)
+        reopened = self.reopen()
+        self.assertEqual(reopened.read(old), record)
+        self.assertEqual(reopened.serving_models("scope"), {})
+        self.assertEqual(reopened.active("scope", "Chat")[1], {})
+        with self.assertRaisesRegex(ValueError, "passing recipe"):
+            reopened.approve("scope", old, reopened.generation)
+        with self.assertRaisesRegex(ValueError, "conflicting qualification trial"):
+            qualify(reopened, self.manifest, dict(self.plan(), trial="older"))
+
     def test_backend_drift_and_second_model(self):
         from mycelium.qualification import digest
         first = self.grid_recipe()
@@ -886,35 +1528,101 @@ class QualificationTests(unittest.TestCase):
             if path == "/props":
                 return dict(total_slots=1)
             return dict(data=[dict(id="Chat", meta=dict(n_ctx=272000, n_ctx_train=272000))])
-        with patch.object(Engine, "_get", side_effect=model):
+        with patch.object(Engine, "_probe", side_effect=model):
             with patch.dict(self.candidate, slots=2), self.assertRaisesRegex(ValueError, "parallelism"):
                 Engine(1, "key", "Chat", self.candidate, 1)
             engine = Engine(1, "key", "Chat", self.candidate, 1)
+            with patch.dict(self.candidate, window=262144), patch.dict(
+                    self.candidate["flags"], {"kv-unified-per-slot": 272000}):
+                Engine(1, "key", "Chat", self.candidate, 1)
+                self.candidate["flags"]["kv-unified-per-slot"] += 1
+                with self.assertRaisesRegex(ValueError, "window"):
+                    Engine(1, "key", "Chat", self.candidate, 1)
         bucket = self.manifest["workloads"]["long"]
         case = dict(messages=[], expected="needle", finish="stop")
-        def check(delta, times=(1, 10001, 12001)):
+        def check(delta, times=(1, 10001, 12001), prefix=(), **timings):
             event = dict(model="Chat", choices=[dict(delta=delta, finish_reason=case["finish"], index=0)],
                          usage=dict(prompt_tokens=bucket["prompt_tokens"], completion_tokens=32),
                          timings=dict(prompt_n=bucket["prompt_tokens"], predicted_n=32, prompt_ms=10,
                                       predicted_ms=2, draft_n=3, draft_n_accepted=1))
+            event["timings"].update(timings)
             with patch("mycelium.qualification_gguf.HTTPConnection") as conn, patch(
                     "mycelium.qualification_gguf.micros", side_effect=times):
                 response = conn.return_value.getresponse.return_value
                 response.status = 200
-                response.__iter__.return_value = [b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
+                response.__iter__.return_value = [*prefix, b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
                 return engine.generate(case, bucket, Event())
-        with self.assertRaisesRegex(ValueError, "answer"):
+        self.assertEqual(check(dict(content="needle"), prefix=[b":\n", b"\n", b": ping\r\n"])["first_us"], 10000)
+        with self.assertRaisesRegex(ValueError, "malformed stream"):
+            check(dict(content="needle"), prefix=[b"error: failed\n"])
+        from mycelium.qualification_gguf import AnswerMismatch
+        with self.assertRaisesRegex(AnswerMismatch, "answer"):
             check(dict(content="wrong retrieval"))
         for times in ((1, 5, 10), (1, 9000, 13001), (1, 10001, 11001)):
             with self.assertRaisesRegex(ValueError, "phase"):
                 check(dict(content="needle"), times)
         self.assertEqual(check(dict(content="needle"), (1, 11001, 12001))["elapsed_us"], 12000)
+        with patch.dict(bucket, image_format="png", image_pixels=1024), patch.object(engine, "_probe") as probe:
+            probe.return_value = dict(object="response.input_tokens", input_tokens=bucket["prompt_tokens"] - 1)
+            with self.assertRaisesRegex(ValueError, "image count"):
+                check(dict(content="needle"))
+            probe.return_value["input_tokens"] += 1
+            self.assertEqual(check(dict(content="needle"))["rendered_tokens"], bucket["prompt_tokens"])
         case.update(expected=dict(name="find", arguments=dict(id=42)), finish="tool_calls")
         tool = dict(index=0, function=dict(name="find", arguments='{"id":41}'))
         with self.assertRaisesRegex(ValueError, "tool arguments"):
             check(dict(tool_calls=[tool]))
         tool["function"]["arguments"] = '{"id":42}'
         self.assertEqual(check(dict(tool_calls=[tool]))["accepted_tokens"], 1)
+        case["reasoning_effort"] = "high"
+        delta = dict(tool_calls=[tool], reasoning_content="computed 42")
+        bucket = dict(prompt_tokens=224, output_tokens=64)
+        with self.assertRaisesRegex(ValueError, "context count"):
+            check(delta)
+        bucket.update(min_output_tokens=31)
+        row = check(delta)
+        self.assertEqual(row["output_tokens"], 32)
+        self.assertNotIn("min_output_tokens", row)
+        with self.assertRaisesRegex(ValueError, "missing reasoning"):
+            check(dict(tool_calls=[tool]))
+        for bad in (dict(predicted_n=33), dict(predicted_n=32.0), dict(cache_n=1)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "context count"):
+                check(delta, **bad)
+
+    def test_slot_headroom_is_measured_but_never_offered_to_the_caller(self):
+        from mycelium.gguf import Refusal
+        from mycelium.qualification import sidecar_command
+
+        self.candidate.update(slots=2)
+        flags = self.candidate["flags"]
+        flags.update({"cont-batching": True, "kv-unified-per-slot": 272256})
+        recipe = self.grid_recipe("padded")
+        self.store.approve_all("team", [recipe], self.store.generation)
+        classes = {("host", ("card",)): self.hardware}
+        route, = self.store.serving_routes("team", "Chat", 272000, classes, project="fixture")
+        self.assertEqual(route["window"], 272000)
+        with self.assertRaises(Refusal) as raised:
+            self.store.serving_routes("team", "Chat", 272001, classes, project="fixture")
+        self.assertEqual(raised.exception.details["max_context"], 272000)
+        command = route["job"]["run"]["sidecars"][0]["command"]
+        self.assertEqual(command[command.index("--ctx-size") + 1], "544512")
+        self.assertEqual(command[command.index("--kv-unified-per-slot") + 1], "272256")
+        for limit in (271999, 1048577, "272256", True):
+            with patch.dict(flags, {"kv-unified-per-slot": limit}), self.assertRaisesRegex(ValueError, "slot"):
+                sidecar_command(self.manifest, self.candidate)
+        # A fixed partition still needs the measured headroom for drafts.
+        flags["kv-unified"] = False
+        self.job_id = "split-eval"
+        split = self.grid_recipe("split")
+        self.store.approve_all("split", [split], self.store.generation)
+        route, = self.store.serving_routes("split", "Chat", 272000, classes, project="fixture")
+        command = route["job"]["run"]["sidecars"][0]["command"]
+        self.assertIn("--no-kv-unified", command)
+        self.assertEqual(command[command.index("--ctx-size") + 1], "544512")
+        self.assertEqual(route["window"], 272000)
+        del flags["kv-unified"]
+        with self.assertRaisesRegex(ValueError, "slot"):
+            sidecar_command(self.manifest, self.candidate)
 
     def test_saved_tuning_sweep(self):
         from mycelium.performance import screen
@@ -957,6 +1665,17 @@ class QualificationTests(unittest.TestCase):
         for group in score["groups"].values():
             self.assertEqual((group["completed"], group["wins"], group["known_length_wins"]), (20, 10, 20))
             self.assertEqual(group["known_length_errors"]["p90"], 0)
+        for invalid in (float("nan"), float("inf")):
+            # A valid chosen route cannot turn a missing comparison into a win.
+            bad = [(a, dict(r, elapsed_us=dict(r["elapsed_us"], b=invalid))) for a, r in turns]
+            with self.subTest(elapsed=invalid), self.assertRaisesRegex(ValueError, "elapsed"):
+                replay(training, bad)
+            with patch.dict(turns[0][0]["routes"]["b"], wait_us=invalid), self.assertRaisesRegex(ValueError, "arrival"):
+                replay(training, turns)
+            with patch.dict(training[1], decode_us=invalid), self.assertRaisesRegex(ValueError, "training"):
+                replay(training, turns)
+            with patch.dict(turns[0][1], output_tokens=invalid), self.assertRaisesRegex(ValueError, "output"):
+                replay(training, turns)
         # The predicted completion for A remains accurate while B finishes much earlier.
         for factor, expected in ((None, False), (1 / 3, False), (.99, True)):
             paired = []
@@ -987,6 +1706,70 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(score["groups"]["short_solo"]["errors"]["p90"], float("inf"))
         self.assertTrue(score["groups"]["long_shared"]["passed"])
         self.assertFalse(replay(training[:-1], turns)["groups"]["long_shared"]["passed"])
+
+    def test_replay_interpolates_between_measured_lengths(self):
+        from mycelium.performance import replay
+        training = [dict(id=prompt, bucket="case", route="worker", prompt_tokens=prompt, output_tokens=10,
+                         prefill_us=prefill, decode_us=decode)
+                    for prompt, prefill, decode in [(100, 100, 20), (300, 900, 60)]]
+        arrivals = []
+        for length in (50, 200, 400):
+            arrival = dict(id=length, bucket="case", size="short", shared=False, cold=False,
+                           burst=False, budget=5, prompt_tokens=length, routes=dict(worker=dict(wait_us=1, setup_us=2)))
+            arrivals.append((arrival, dict(output_tokens=5, elapsed_us={"worker": 100})))
+        report = replay(training, arrivals)["groups"]["short_solo"]
+        self.assertEqual([t["predicted_us"] for t in report["turns"]], [113, 523, 933])
+
+    def test_replay_preserves_an_omitted_output_limit(self):
+        from mycelium.performance import replay
+
+        # The two lengths have equal total service time on A. An explicit
+        # budget scales the longer measurement to a 55-token estimate.
+        training = [dict(id=i, bucket="chat", route=route, prompt_tokens=100, output_tokens=n,
+                         prefill_us=10, decode_us=decode)
+                    for i, (route, n, decode) in enumerate([("a", 10, 100), ("a", 100, 100), ("b", 55, 80)])]
+        arrival = dict(id="plain", bucket="chat", size="short", shared=False, cold=False,
+                       burst=False, prompt_tokens=100, routes={r: dict(wait_us=0, setup_us=0) for r in "ab"})
+        result = dict(output_tokens=55, elapsed_us=dict(a=65, b=90))
+        turns = [(arrival, result), (dict(arrival, id="null", budget=None), result),
+                 (dict(arrival, id="capped", budget=200), result)]
+        group = replay(training, turns)["groups"]["short_solo"]
+        self.assertEqual([(t["choice"], t["predicted_us"]) for t in group["turns"]],
+                         [("b", 90), ("b", 90), ("a", 65)])
+        with self.assertRaisesRegex(ValueError, "arrival"):
+            replay(training, [(dict(arrival, budget=0), result)])
+
+    def test_replay_prices_the_same_turn_as_the_gateway(self):
+        from mycelium.performance import replay
+
+        # Arrival bytes differ from the token approximation. The engine
+        # that reports the fastest prefill also has the longest relay delay.
+        training = []
+        for route, first, elapsed in (("near", 20, 120), ("far", 150, 250)):
+            for n, jitter in enumerate((0, 0, 20)):
+                training.append(dict(id=(route, n), bucket="chat", route=route, prompt_tokens=100,
+                                     input_bytes=900, output_tokens=100, prefill_us=10 if route == "far" else 20,
+                                     decode_us=100, first_us=first, elapsed_us=elapsed + jitter))
+        training.append(dict(id="tiny", bucket="chat", route="near", prompt_tokens=90,
+                             input_bytes=400, output_tokens=100, prefill_us=5, first_us=5,
+                             decode_us=5, elapsed_us=10))
+        arrival = dict(id="query", bucket="chat", size="short", shared=False, cold=False,
+                       burst=False, budget=80, prompt_tokens=90, input_bytes=900,
+                       routes={route: dict(wait_us=0, setup_us=0) for route in ("far", "near")})
+        result = dict(output_tokens=80, elapsed_us=dict(near=100, far=230))
+        turn, = replay(training, [(arrival, result)])["groups"]["short_solo"]["turns"]
+        self.assertEqual((turn["choice"], turn["predicted_us"]), ("near", 100))
+        # An already learned mean applies only in the observed byte band.
+        lengths = {("chat", frozenset(), (900).bit_length()): (60, 3)}
+        turns = [(arrival, result), (dict(arrival, id="repeat"), result)]
+        group = replay(training, turns, output_lengths=lengths)["groups"]["short_solo"]
+        self.assertEqual([t["predicted_us"] for t in group["turns"]], [40, 40])
+        self.assertEqual(group["known_length_errors"]["median"], 0)
+
+        # Overlapping completion ranges prefer the earlier first token.
+        training[1]["elapsed_us"] = training[2]["elapsed_us"] = 500
+        turn, = replay(training, [(arrival, result)])["groups"]["short_solo"]["turns"]
+        self.assertEqual((turn["choice"], turn["predicted_us"]), ("near", 480))
 
 
     def test_scope_and_concurrent_revocation(self):
@@ -1077,6 +1860,55 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
+        from mycelium.serving import Gateway, PoolState, maintain
+
+        clock = asyncio.get_running_loop().time
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as root:
+            state = PoolState(Path(root, "state"), client, "fixture")
+            state.keys = {"set": ["chat", "worker"]}
+            state.workflow_only = {"worker"}
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1, idle=8, clock=clock)
+            now = clock()
+            state.activity["chat"] = now - 7.9
+            pool.workflows.update("open", dict(model="demo", used=True, until=now + 0.2, child="worker"))
+            released = {}
+            done = asyncio.Event()
+            retire = pool.retire
+
+            async def observed(child):
+                released[child] = clock()
+                await retire(child)
+                if not pool.published:
+                    done.set()
+
+            pool.retire = observed
+            async with maintain(pool.admission, lambda: [pool], pool.wake, interval=30):
+                await asyncio.wait_for(done.wait(), 2)
+            self.assertGreaterEqual(released["chat"], now + 0.1)
+            self.assertGreaterEqual(released["worker"], now + 0.2)
+            client.get.assert_not_called()
+            client.status.assert_not_called()
+
+    async def test_shutdown_during_initial_maintenance_wake(self):
+        from mycelium.serving import maintain
+
+        async def restart():
+            async with maintain(asyncio.Lock(), lambda: [], asyncio.Event(), interval=30):
+                # Let maintenance start and its initial wake become ready, then
+                # close before the next maintenance pass.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+        task = asyncio.create_task(restart())
+        _, pending = await asyncio.wait([task], timeout=2)
+        if pending:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.fail("gateway shutdown lost cancellation during a maintenance wake")
+        await task
+
     def test_agent_upgrade_and_gateway_cutover(self):
         from mycelium.agent_clients import check_clients
         from mycelium.serving import main
@@ -1112,6 +1944,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         machine = dict(inventory=dict(kind=kind, devices=[device]), sample=dict(pools=[ram]),
                        fresh=True, lending=True)
         client = Mock(url="test")
+        client.cancel.return_value = dict(will_not_run=True, release="confirmed")
+        client.cancel_submission.return_value = dict(will_not_run=True, release="confirmed")
         client.status.return_value = {"machines": [machine]}
         attempt = dict(attempt=1, memory_envelope={"pools": {"ram": {}}}, memory_peak={"pools_gb": {"ram": 4}})
         client.get.side_effect = lambda job: dict(id=job, state="running", attempt=1, memory_attempts=[attempt])
@@ -1282,6 +2116,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         def cancel(project, key):
             loop.call_soon_threadsafe(cancelling.set)
             self.assertTrue(ack.wait(5))
+            return client.cancel_submission.return_value
 
         client.cancel_submission.side_effect = cancel
         headers = {"Authorization": "Bearer caller"}
@@ -1304,6 +2139,75 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(row["resident_allocation"])
                 reply = await http.get("/status", headers=headers)
                 self.assertEqual((await reply.json())["data"][0]["state"], "not_loaded")
+
+    async def test_release_acknowledgement_survives_journal_failure(self):
+        from aiohttp import web
+        from mycelium.client import APIError
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            state.save(keys={"set": ["one", "two"]}, workflow_only={"one", "two"})
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            write = state.save
+
+            def save_fence(**changes):
+                if "keys" in changes:
+                    raise OSError("full")
+                write(**changes)
+
+            with patch.object(state, "save", side_effect=save_fence):
+                with self.assertRaises(OSError):
+                    await pool.retire("one")
+            self.assertEqual(state.retiring, {"one"})
+            self.assertEqual(PoolState(state.path, client, "fixture").retiring, {"one"})
+            self.assertEqual(state.keys["set"], ["one", "two"])
+            self.assertEqual(pool.published, {"two"})
+            await pool.expire(restoring=True)
+            self.assertEqual(state.keys, {"set": ["two"]})
+            self.assertEqual(state.workflow_only, {"two"})
+            state.save(keys={"set": None})
+            with patch.object(state, "save", side_effect=OSError("full")):
+                with self.assertRaises(web.HTTPServiceUnavailable):
+                    await pool.stop("set")
+            self.assertEqual(pool.releasing, {"set"})
+            self.assertEqual(state.keys, {"set": None})
+            await pool.expire(restoring=True)
+            self.assertFalse(pool.releasing or pool.sets or state.keys)
+            self.assertFalse(PoolState(state.path, client, "fixture").keys)
+
+            # A refusal can also arrive just as the disk fills. The intent
+            # must clear without restarting the gateway.
+            def record_intent(**changes):
+                if not changes["keys"]:
+                    raise OSError("full")
+                write(**changes)
+
+            client.submit.side_effect = APIError(409, "busy")
+            with patch.object(state, "save", side_effect=record_intent):
+                with self.assertRaises(OSError):
+                    await pool.submit_set(pool.job, 1, queue=True)
+            self.assertTrue(pool.releasing)
+            self.assertEqual(pool.releasing, set(PoolState(state.path, client, "fixture").keys))
+            await pool.expire(restoring=True)
+            self.assertFalse(pool.releasing or state.keys)
+            self.assertFalse(PoolState(state.path, client, "fixture").keys)
+
+            def fail_publication(**changes):
+                if any(changes.get("keys", {}).values()):
+                    raise OSError("full")
+                write(**changes)
+
+            client.cancel_submission.reset_mock()
+            client.submit.side_effect = [{"fan_out": {"children": [name]}} for name in ("lost", "retry")]
+            with patch.object(state, "save", side_effect=fail_publication):
+                with self.assertRaises(OSError):
+                    await pool.reserve(1, pool.job)
+            client.cancel_submission.assert_called_once_with("fixture", client.submit.call_args.args[0]["submission_key"])
+            self.assertFalse(pool.requested or pool.releasing or state.keys or pool.loading)
+            await pool.reserve(1, pool.job)
+            self.assertEqual(pool.published, {"retry"})
 
     async def test_demand_idle_stream_and_reload(self):
         from aiohttp.test_utils import TestClient, TestServer
@@ -1412,6 +2316,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                                          json=dict(model="demo", engine="two", only_if_idle=True))
                 self.assertEqual(racing.status, 409)
                 self.assertEqual((await racing.json())["error"]["code"], "capacity_changing")
+                # A maintenance pass must not wait for this turn either.
+                async with pool.admission:
+                    await asyncio.wait_for(pool.expire(), 2)
                 report = await http.get("/status", headers=headers)
                 self.assertEqual((await report.json())["data"][0]["engines"], [dict(engine, state="draining")])
                 refused = await http.post(path, headers=headers, json=body)
@@ -1431,6 +2338,230 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 client.cancel.assert_called_with("two")
                 self.assertEqual((await status())["state"], "not_loaded")
                 await second.close()
+                await relay.close()
+
+    async def test_workflow_batches_dispatches_and_drains_after_disconnect(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["engine"]}}
+        cancelled = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        def confirm(_):
+            loop.call_soon_threadsafe(cancelled.set)
+            return client.cancel.return_value
+
+        client.cancel.side_effect = confirm
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        path = "/v1/chat/completions"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 2)
+            async with TestClient(TestServer(pool.app())) as http:
+                async def open_scope():
+                    response = await http.post("/v1/workflows", headers=auth, json=body)
+                    self.assertEqual(response.status, 200)
+                    return "/v1/workflows/" + (await response.json())["id"]
+
+                self.assertEqual((await http.post("/v1/workflows", json=body)).status, 401)
+                first, second = await asyncio.gather(open_scope(), open_scope())
+                client.submit.assert_not_called()
+                headers = {**auth, WORKFLOW_HEADER: first.rsplit("/", 1)[1]}
+                other = {**auth, WORKFLOW_HEADER: second.rsplit("/", 1)[1]}
+                replies = await asyncio.gather(*(http.post(path, headers=headers, json=body) for _ in range(12)))
+                self.assertTrue(all((r.status, r.headers["Retry-After"]) == (503, "5") for r in replies))
+                client.submit.assert_called_once()
+                relay = await http.ws_connect("/replica/engine/1", headers={"Authorization": "Bearer " + state.relay_key})
+
+                # Independent contexts all enter the same relay while it is busy.
+                prompts = [f"request-{i}" for i in range(12)]
+                turns = [asyncio.create_task(http.post(path, headers=headers,
+                                                      json=dict(body, messages=[dict(role="user", content=prompt)])))
+                         for prompt in prompts]
+                frames = [await asyncio.wait_for(relay.receive_json(), 2) for _ in turns]
+                self.assertEqual({frame["body"]["messages"][0]["content"] for frame in frames}, set(prompts))
+                self.assertEqual(len({frame["id"] for frame in frames}), len(prompts))
+                for frame in reversed(frames):
+                    key = frame["id"]
+                    await relay.send_json(dict(id=key, status=200, stream=False))
+                    content = json.dumps(frame["body"]["messages"][0]["content"]).encode()
+                    await relay.send_bytes(key.to_bytes(8, "big") + content)
+                    await relay.send_json(dict(id=key, done=True))
+                self.assertEqual([await response.json() for response in await asyncio.gather(*turns)], prompts)
+
+                # A later dispatch and overlapping workflow keep the same engine.
+                turn = asyncio.create_task(http.post(path, headers=other, json=dict(body, stream=True)))
+                key = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                await relay.send_json(dict(id=key, status=200, stream=True))
+                await relay.send_bytes(key.to_bytes(8, "big") + b"data: first\n\n")
+                stream = await turn
+                self.assertEqual(await stream.content.readline(), b"data: first\n")
+                buffered = asyncio.create_task(http.post(path, headers=other, json=body))
+                pending_id = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                self.assertEqual((await http.delete(first, headers=auth, json=body)).status, 204)
+                client.cancel.assert_not_called()
+                self.assertEqual((await http.delete(second, headers=auth, json=body)).status, 204)
+                self.assertEqual((await http.delete(second, headers=auth, json=body)).status, 204)
+                late = await http.put(second, headers=auth, json=body)
+                self.assertEqual((late.status, (await late.json())["error"]["code"]), (409, "workflow_expired"))
+                stale = await http.post(path, headers=other, json=body)
+                self.assertEqual(stale.status, 409)
+                client.cancel.assert_not_called()
+                self.assertEqual(pool.connected["engine"].streams, 1)
+                stream.close()
+                self.assertEqual(await asyncio.wait_for(relay.receive_json(), 2), {"id": key, "cancel": True})
+                client.cancel.assert_not_called()
+                await relay.send_json(dict(id=pending_id, status=200, stream=False))
+                await relay.send_json(dict(id=pending_id, done=True))
+                self.assertEqual((await buffered).status, 200)
+                await asyncio.wait_for(cancelled.wait(), 2)
+                client.cancel.assert_called_once_with("engine")
+                client.submit.assert_called_once()
+                await relay.close()
+
+    async def test_workflow_cold_load_outlives_the_first_turn_connection(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        ready = asyncio.Event()
+        allow_submit = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def submit(*args, **kwargs):
+            loop.call_soon_threadsafe(ready.set)
+            self.assertTrue(allow_submit.wait(2))
+            return {"fan_out": {"children": ["engine"]}}
+
+        client.submit.side_effect = submit
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            app = pool.app()
+            disconnected = asyncio.Event()
+
+            async def observe_disconnect(request, handler):
+                try:
+                    return await handler(request)
+                except asyncio.CancelledError:
+                    disconnected.set()
+                    raise
+
+            app.middlewares.append(web.middleware(observe_disconnect))
+            async with TestClient(TestServer(app)) as http:
+                scope = await (await http.post("/v1/workflows", headers=auth, json=body)).json()
+                headers = {**auth, WORKFLOW_HEADER: scope["id"]}
+                turn = asyncio.create_task(http.post("/v1/chat/completions", headers=headers, json=body))
+                try:
+                    await asyncio.wait_for(ready.wait(), 2)
+                    turn.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await turn
+                    await asyncio.wait_for(disconnected.wait(), 2)
+                    client.cancel_submission.assert_not_called()
+                finally:
+                    allow_submit.set()
+                await asyncio.wait_for(pool.workflows.loading, 2)
+                response = await http.post("/v1/chat/completions", headers=headers, json=body)
+                self.assertEqual(response.status, 503)
+                self.assertEqual(pool.published, {"engine"})
+                client.submit.assert_called_once()
+                client.cancel_submission.assert_not_called()
+
+    async def test_workflow_lease_survives_restart_and_releases_pending_load_on_expiry(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["queued"]}}
+        client.get.side_effect = lambda child: dict(id=child, state="queued")
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        now = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "state")
+
+            def restore():
+                return Gateway(client, {"project": "fixture"}, "demo", "caller", PoolState(path, client, "fixture"),
+                               1, clock=lambda: now)
+
+            pool = restore()
+            async with TestClient(TestServer(pool.app())) as http:
+                scope = await (await http.post("/v1/workflows", headers=auth, json=body)).json()
+                headers = {**auth, WORKFLOW_HEADER: scope["id"]}
+                lease_path = "/v1/workflows/" + scope["id"]
+                self.assertEqual((await http.post("/v1/chat/completions", headers=headers, json=body)).status, 503)
+            client.cancel.assert_not_called()
+            now = scope["expires_in"] // 2
+            pool = restore()
+            async with TestClient(TestServer(pool.app())) as http:
+                self.assertEqual((await http.put(lease_path, headers=auth, json=body)).status, 200)
+                self.assertEqual((await http.post("/v1/chat/completions", headers=headers, json=body)).status, 503)
+                client.cancel.assert_not_called()
+                client.submit.assert_called_once()
+                now += scope["expires_in"]
+                # A lost queue cancellation reply fences the exact child on disk.
+                client.cancel.side_effect = TimeoutError
+                with self.assertRaises(TimeoutError):
+                    await pool.expire()
+                self.assertEqual(PoolState(path, client, "fixture").retiring, {"queued"})
+                self.assertEqual((await http.put(lease_path, headers=auth, json=body)).status, 409)
+            client.cancel.side_effect = None
+            state = PoolState(path, client, "fixture")
+            state.recover(client)
+            self.assertEqual(state.keys, {})
+            self.assertEqual([call.args for call in client.cancel.call_args_list], [("queued",), ("queued",)])
+
+    async def test_workflow_borrows_chat_replica_and_preserves_its_chat_deadline(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.deployments import Deployments
+        from mycelium.serving import Gateway, PoolState
+        from mycelium.workflow import Workflow
+
+        client = self.one_worker()
+        now = 0
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(state_file=Path(tmp, "first"), model="demo", deploy_context=4096)
+            job = dict(project="fixture", targets=[dict(platform="metal")],
+                       model_snapshots={"chat": dict(repo="test/model", revision="r")})
+            first = Gateway(client, job, "demo", "caller", PoolState(args.state_file, client, "fixture"), 1)
+            second_state = PoolState(Path(tmp, "second"), client, "fixture")
+            second_state.keys = {"old": ["warm"]}
+            second = Gateway(client, job, "demo", "caller", second_state, 1, idle=90, clock=lambda: now)
+            server = Deployments(client, args, "caller", [first, second])
+            async with TestClient(TestServer(server.app())) as http:
+                relay = await http.ws_connect("/replica/warm/1",
+                                              headers={"Authorization": "Bearer " + second_state.relay_key})
+
+                async def chat(headers):
+                    turn = asyncio.create_task(http.post("/v1/chat/completions", headers=headers, json=body))
+                    key = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                    await relay.send_json(dict(id=key, status=200, stream=False))
+                    await relay.send_json(dict(id=key, done=True))
+                    self.assertEqual((await turn).status, 200)
+
+                await chat(auth)
+                now = 40
+                async with Workflow(http.session, str(http.make_url("/v1")), "caller", "demo") as scope:
+                    await chat({**auth, **scope.headers})
+                    reply = await http.post("/v1/drain", headers=auth, json=dict(body, engine="warm", only_if_idle=True))
+                    self.assertEqual((reply.status, (await reply.json())["error"]["code"]), (409, "engine_not_idle"))
+                    now = 80
+                    await chat({**auth, **scope.headers})
+                now = 89
+                await second.expire()
+                client.cancel.assert_not_called()
+                now = 90
+                await second.expire()
+                client.cancel.assert_called_once_with("warm")
+                client.submit.assert_not_called()
                 await relay.close()
 
     async def test_queue_handoff_rechecks_the_entire_idle_set(self):
@@ -1476,6 +2607,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(pool.published)
                 self.assertTrue(pool.reload_held())
                 self.assertIn(job, state.retiring)
+                return client.cancel.return_value
 
             client.cancel.side_effect = cancel
             await handoff([pool])
@@ -1576,13 +2708,19 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fast.published, {"engine"})
 
     async def test_retry_moves_only_an_unstarted_load(self):
+        from mycelium.client import APIError
         from mycelium.deployments import Deployment
         from mycelium.serving import Gateway, PoolState, request_capacity
         from mycelium.gguf import TARGETS
 
         for recheck in ("queued", "running"):
             client = self.one_worker()
-            client.get.side_effect = [dict(id="old", state=state) for state in ("queued", "queued", recheck)]
+            client.get.side_effect = [dict(id="old", state="queued") for _ in range(2)]
+            if recheck == "queued":
+                client.withdraw_replica.return_value = dict(job_id="old", state="cancelled",
+                                                            will_not_run=True, release="not_applicable")
+            else:
+                client.withdraw_replica.side_effect = APIError(409, '{"code":"replica_not_queued"}')
             client.submit.return_value = {"fan_out": {"children": ["new"]}}
             with tempfile.TemporaryDirectory() as tmp:
                 def backend(name, target):
@@ -1596,12 +2734,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 new = backend("alternative", TARGETS[0])
                 group = Deployment(272000, [old, new])
                 await request_capacity(group.pools, group.reserve)
+                client.withdraw_replica.assert_called_once_with("old")
+                client.cancel.assert_not_called()
                 if recheck == "queued":
-                    client.cancel.assert_called_once_with("old")
                     self.assertEqual(new.published, {"new"})
                     self.assertFalse(old.published)
                 else:
-                    client.cancel.assert_not_called()
                     client.cancel_submission.assert_called_once()
                     self.assertEqual(old.published, {"old"})
                     self.assertFalse(new.published)
@@ -1854,7 +2992,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 replica = pool.connected[child] = self.replica()
                 replica.answer = AsyncMock(return_value=web.json_response({"id": child}))
             headers = {"Authorization": "Bearer caller"}
-            client.cancel.side_effect = [TimeoutError(), {"will_not_run": True}]
+            client.cancel.side_effect = [TimeoutError(), client.cancel.return_value]
             async with TestClient(TestServer(pool.app())) as http:
                 shrink = {"model": "demo", "engine": "first"}
                 response = await http.post("/v1/drain", headers=headers, json=shrink)
@@ -1902,7 +3040,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_fences_submit_with_no_reply(self):
         from mycelium.serving import Gateway, PoolState
 
-        client = Mock(url="test")
+        client = self.one_worker()
         client.submit.side_effect = SystemExit("lost process")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "pool.json")
@@ -1979,8 +3117,9 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             await self.finish_turn.wait()
             return web.Response()
 
-        async def launch(crash=False):
-            gateway = await restore(client, args, "caller")
+        async def launch(crash=False, gateway=None):
+            if gateway is None:
+                gateway = await restore(client, args, "caller")
             app = gateway.app()
             if crash:
                 app.on_shutdown.remove(gateway.shutdown)
@@ -2009,6 +3148,54 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.client, self.args, self.spec = client, args, spec
         self.launch, self.send, self.chat = launch, send, chat
         self.session, self.trust, self.started = session, trust, started
+
+    async def test_worker_witnesses_qualified_sidecar_before_it_can_serve(self):
+        from mycelium.qualified_gateway import QualifiedGateway
+
+        # The dev queue simulates cards. Substitute only the approved recipe
+        # and engine, keeping real worker reports, HTTPS and both launch gates.
+        args = self.args
+        args.idle_seconds = 60
+        args.qualified_config = args.job.with_name("gateway.json")
+        args.qualified_config.write_text(json.dumps(dict(project="fixture", scope="test", store="proofs",
+                                                        probes=["fake"], artifacts="fake")))
+        gateway = QualifiedGateway(self.client, args, "caller")
+        gateway.store.serving_catalog = lambda scope, *, allowed_machines: {
+            "demo": dict(coverage=[dict(features=["chat", "stream"], context=4096)])}
+        machines = await asyncio.to_thread(self.client.status, sections="machines")
+        inventory = next(m["inventory"] for m in machines["machines"] if m["id"] == "fake-1")
+        card = next(d for d in inventory["devices"] if d["id"] == "fake:0")
+        quote = dict(version=2, rows=[dict(machine="fake-1", inventory=inventory["fingerprint"],
+                                          device=card["id"], fingerprint=card["fingerprint"], variant=0,
+                                          host_peers=0, device_peers=0, low_us=1000, high_us=2000)])
+        cost = dict(warm=[dict(features=["chat", "stream"])],
+                    turn_budget=dict(first_us=1_000_000, token_us=50_000, grace_us=15_000_000))
+        route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
+                     slots=2, window=4096, request=dict(model="demo", context=4096),
+                     target="a" * 64, recipe="b" * 64, cost=cost,
+                     placement_cost=quote, host_costs=[cost], availability=dict(enabled=True, ready=True))
+        gateway.routes = lambda *a, **kw: [route]
+        gateway.store.approved = lambda candidate: candidate["recipe"] == route["recipe"]
+        reason = "architecture: simulated device fixture"
+        self.spec["needs"]["gpu"] = dict(devices=[card["id"]])
+        self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
+                         requirement_reasons={"host": reason, "device": reason})
+        gateway.artifact_map.write_text("{}")
+        gateway.store.stage_serving_artifacts = lambda route, paths: self.spec
+        await self.launch(gateway=gateway)
+        status, reply = await self.chat("load")
+        self.assertEqual((status, reply["error"]["code"]), (503, "not_ready"))
+        pool, = gateway.pools()
+        self.assertEqual(pool.requested, 1)
+        await asyncio.wait_for(pool.ready(), timeout=30)
+        turns = await asyncio.gather(self.chat("left"), self.chat("right"))
+        self.assertEqual([status for status, _ in turns], [200, 200])
+        self.assertEqual([body["choices"][0]["message"]["content"] for _, body in turns], ["left", "right"])
+        self.assertEqual({body["id"] for _, body in turns}, pool.published)
+        running = await asyncio.to_thread(self.client.get, turns[0][1]["id"])
+        self.assertEqual(running["replica_host_limit"], 1)
+        self.assertNotIn("placement_cost", running["spec"])
+        await pool.release()
 
     async def test_reclaim(self):
         from aiohttp import ClientPayloadError

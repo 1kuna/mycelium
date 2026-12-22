@@ -280,6 +280,29 @@ func TestMemberFailover(t *testing.T) {
 			if !slices.ContainsFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == report.Machine && m.Fresh }) {
 				t.Fatalf("checked-in machine not fresh in view: %+v", view.Machines)
 			}
+			pipeline := contract.Spec{Project: "p", SubmissionKey: "preview", Pipeline: &contract.PipelineSpec{
+				Stages: []contract.PipelineStage{{Name: "stage", Job: spec("app"), Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
+				Tasks:  []contract.PipelineTask{{Key: "one"}},
+			}}
+			if r := previewSpec(t, view, pipeline); len(r.Targets) != 0 || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Problem, "single-writer") {
+				t.Errorf("multi-member pipeline preview: %+v", r)
+			}
+			// Reject stale restore evidence without narrowing the original
+			// command's placement to the machines tested for migration.
+			restore := spec("restore")
+			restore.Resumable, restore.CheckpointPolicy = true, "local_files"
+			restore.ResumeCompatibility = &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders",
+				Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, Environment: "stale", ResultCheck: "restore"}}}
+			if r := previewSpec(t, view, restore); len(r.Targets) != 0 || len(r.Findings) != 1 || r.Findings[0].Field != "resume_compatibility" {
+				t.Errorf("multi-member restore preview: %+v", r)
+			}
+			if _, err := leader.Submit(ctx, contract.SubmitRequest{Spec: restore}); code(err) != contract.CodeCheckpointPolicy {
+				t.Fatalf("stale checkpoint environment: %v", err)
+			}
+			restore.ResumeCompatibility.Targets[0].Environment = "none"
+			if r := previewSpec(t, view, restore); len(r.Findings) != 0 || len(r.Targets) == 0 {
+				t.Errorf("unrestricted initial placement: %+v", r)
+			}
 		}
 		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
 		if round == 1 {

@@ -23,7 +23,7 @@ func recordLoss(j *store.Job) {
 
 const usageHalfLife = 24 * time.Hour
 
-// priorityStop reports stops that count toward the two-stop guard.
+// priorityStop identifies planned stops that make room for another job.
 func priorityStop(c contract.StopCause) bool {
 	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
 }
@@ -93,6 +93,22 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
+		badOutput := outcome == contract.OutcomeJobFault && cause != nil && cause.Operation == "outputs" &&
+			(cause.Code == "reference_mismatch" || cause.Code == "output_contract")
+		if a.ComparisonFingerprint != "" && (outcome == contract.OutcomeAccepted || badOutput) {
+			// A change during execution consumes the submission key even
+			// though it proves nothing about either implementation.
+			o.Comparison = contract.Comparison{
+				Fingerprint: a.ComparisonFingerprint, Devices: a.Devices,
+				Invalidated: a.ComparisonInvalidated || q.comparisonChanged(a, m.rec.Inventory),
+				Matched:     outcome == contract.OutcomeAccepted,
+			}
+		} else if a.ComparisonFingerprint != "" && j.Spec.Trial != nil && outcome == contract.OutcomeJobFault && cause != nil && cause.Class == "command_exit" &&
+			!a.ComparisonInvalidated && !q.comparisonChanged(a, m.rec.Inventory) {
+			o.Comparison = contract.Comparison{Devices: a.Devices, Failed: &contract.FailedTrial{
+				Fingerprint: a.ComparisonFingerprint, Revision: j.Spec.Trial.Revision, Job: j.ID,
+			}}
+		}
 		var stoppedAt time.Time
 		if res != nil {
 			stoppedAt = res.MemoryStopAt
@@ -102,6 +118,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
+		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
 		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
 			a.WorkerSetup = &contract.WorkerSetup{

@@ -84,8 +84,8 @@ func (c *ColdTier) restoreUploads(ctx context.Context) error {
 		}
 		// A request may have started before the first census. Wait for
 		// its writer to settle before comparing or replacing local state.
-		ctx, release, ok := c.hot.tryWriter(ctx, sha)
-		if !ok {
+		ctx, release, busy := c.hot.tryWriter(ctx, sha, false)
+		if busy != nil {
 			errs = append(errs, fmt.Errorf("restore upload %s: %w", sha, unavailable()))
 			continue
 		}

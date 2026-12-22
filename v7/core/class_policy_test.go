@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 )
 
 const classMachinePolicy = `version: 1
@@ -380,6 +382,65 @@ func addAlternateArchitecture(bundle contract.Extension) {
 	bundle.Files["extension.yaml"] = append(doc, bytes.ReplaceAll(variant, []byte("amd64"), []byte("arm64"))...)
 }
 
+func checkParityPreview(t *testing.T, view contract.View, class string, approved bool) {
+	t.Helper()
+	s := spec()
+	s.Class, s.Extension = class, "shared@1"
+	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+	r := previewSpec(t, view, s)
+	if approved {
+		if len(r.Resolved) == 0 || r.Hold != nil {
+			t.Errorf("missing %s target: %+v", class, r)
+		}
+	} else if len(r.Resolved) != 0 || r.Hold == nil || r.Hold.Kind != contract.ReasonParityRequired ||
+		!strings.Contains(r.Hold.Next, "myce parity add") || !strings.Contains(r.Hold.Reason, "linux/amd64/cpu") {
+		t.Errorf("missing production approval: resolved %v, hold %+v", r.Resolved, r.Hold)
+	}
+}
+
+func TestStandaloneProductionParitySnapshot(t *testing.T) {
+	e := newEnv(t)
+	e.q.cfg.Register = environment.Register
+	e.checkin("worker", "session")
+	bundle := demandBundle(1)
+	addAlternateArchitecture(bundle)
+	_, err := e.q.AddExtension(e.ctx, bundle)
+	must(t, err)
+	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "linux/*/cpu", Evidence: "hidden-comparison-id"}
+	must(t, e.q.SetParity(e.ctx, approval, false))
+	approved, err := e.q.View(e.ctx)
+	must(t, err)
+	must(t, e.q.SetParity(e.ctx, approval, true))
+	approval.Project = "private-unrelated-project"
+	must(t, e.q.SetParity(e.ctx, approval, false))
+	removed, err := e.q.View(e.ctx)
+	must(t, err)
+	checkParityPreview(t, approved, "production", true)
+	checkParityPreview(t, removed, "production", false)
+	checkParityPreview(t, removed, "experiment", true)
+	for _, tc := range []struct {
+		view contract.View
+		want string
+	}{{approved, "recorded"}, {removed, "missing"}} {
+		body := []byte(`{"spec":{"project":"p","extension":"shared@1","class":"production"},"coverage":true}`)
+		out, err := environment.Portability(e.ctx, body, tc.view)
+		must(t, err)
+		report := out.(environment.PortabilityReport)
+		if !report.ParityChecked || len(report.Targets) == 0 || len(report.Targets[0].Hosts) != 1 {
+			t.Fatalf("missing coverage: %+v", report)
+		}
+		h := report.Targets[0].Hosts[0]
+		if h.Parity != tc.want || strings.Contains(h.Admission, "missing production approval") != (tc.want == "missing") {
+			t.Errorf("want %s, got %+v", tc.want, h)
+		}
+		raw, err := json.Marshal(report)
+		must(t, err)
+		if bytes.Contains(raw, []byte(approval.Evidence)) || bytes.Contains(raw, []byte(approval.Project)) {
+			t.Fatal("portability disclosed approval records")
+		}
+	}
+}
+
 func TestReturnedProductionParity(t *testing.T) {
 	ctx := t.Context()
 	e := newEnv(t)
@@ -418,6 +479,7 @@ func TestReturnedProductionParity(t *testing.T) {
 		must(t, m.Tick(ctx))
 		view, err := m.View(ctx)
 		must(t, err)
+		checkParityPreview(t, view, "production", view.Plan.Reasons[id].Code != contract.ReasonParityRequired)
 		return view.Plan
 	}
 	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "arm", Evidence: "comparison"}
@@ -469,6 +531,10 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	consumer.Files = contract.FileManifest{contract.SourceBundle: ref(1), "data": ref(2)}
 	consumer.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "fixture", Manifest: contract.FileManifest{"record": ref(1)}}}
 	consumer.ModelSnapshots = map[string]contract.ModelSnapshot{"model": {Repo: "fixture/tiny", Revision: strings.Repeat("a", 40), Files: []string{"model.bin"}}}
+	// This test supplies the prefetch decision. A background pass would
+	// grant the consumer to the idle producer or replace the supplied hint.
+	e.q.planMu.Lock()
+	defer e.q.planMu.Unlock()
 	job := e.submit(consumer)
 	report := workerRound(1)
 	report.Sample.At = e.clock.Now()

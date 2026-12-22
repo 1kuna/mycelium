@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -31,7 +32,7 @@ const usage = `Usage: myce COMMAND [options]
   leave    Stop lending this machine
   init     Create a project entry
   portability --all --summary   Check every entry against the fleet
-  spec check --resolve --entry NAME   Explain target eligibility
+  run --resolve --entry NAME    Explain target eligibility
   run      Run a job
   priority Change a live job’s priority
   status   See jobs and machines
@@ -164,12 +165,16 @@ var tokenInUse atomic.Value
 type authority struct {
 	config, queue, token, joining string
 	err                           io.Writer
+	client                        func() (*client.Client, error)
 }
 
 func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	f.SetOutput(s.err)
 	a := &authority{err: s.err}
+	// Credential checks and every request in one invocation must agree,
+	// even if the caller's joining file changes while freezing inputs.
+	a.client = sync.OnceValues(a.resolve)
 	f.StringVar(&a.config, "config", "", "installed config (default: installed worker, then queue)")
 	f.StringVar(&a.queue, "queue", os.Getenv(contract.EnvQueue), "queue address (default: installed config)")
 	f.StringVar(&a.token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
@@ -177,8 +182,11 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	return f, a
 }
 
-func (a *authority) client() (*client.Client, error) {
+func (a *authority) resolve() (*client.Client, error) {
 	token := cmpOr(a.token, os.Getenv(contract.EnvToken))
+	if os.Getenv(contract.EnvDevSessionRoot) != "" && a.config == "" && a.joining == "" && (a.queue == "" || token == "") {
+		return nil, errors.New("incomplete dev session, run the command inside myce dev")
+	}
 	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err})
 	if err == nil {
 		if token != "" {

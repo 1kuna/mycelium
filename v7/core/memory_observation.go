@@ -1,67 +1,14 @@
 package core
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
-
-// siblingRecipe identifies the execution recipe shared across siblings
-// (command, environment, extension, sidecars, models, memory limit and
-// isolation) while leaving out per-piece inputs, upstream files and piece
-// arguments. Changing the command or environment produces a new sibling key.
-func siblingRecipe(s contract.Spec) contract.WorkKey {
-	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
-		// A check measures the check, not the extension's work.
-		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
-	}
-	run, execution := s.Run, s.Execution
-	if execution != nil {
-		run = contract.RunSpec{}
-		exec := *execution
-		exec.Main.MemoryGB = 0
-		exec.Sidecars = memorySidecars(exec.Sidecars)
-		execution = &exec
-	}
-	run.MemoryGB = 0
-	run.Sidecars = memorySidecars(run.Sidecars)
-	environment := s.Environment
-	environment.Platforms = nil
-	source := contract.FileManifest{}
-	if snapshot, ok := s.Files[".myce-source.tar"]; ok {
-		source[".myce-source.tar"] = snapshot
-	}
-	command := run.Command
-	if execution != nil {
-		command = execution.Main.Command
-	}
-	for _, arg := range command {
-		if file, ok := s.Files[strings.TrimPrefix(arg, "./")]; ok {
-			source[arg] = file
-		}
-	}
-	data, _ := json.Marshal(struct {
-		Project     string
-		Run         contract.RunSpec
-		Execution   *contract.ExecutionSpec
-		Environment contract.Environment
-		Extension   string
-		Args        []string
-		Models      map[string]contract.ModelSnapshot
-		MemoryLimit *float64
-		Isolation   string
-		Source      contract.FileManifest
-	}{s.Project, run, execution, environment, s.ExtensionDigest, s.Args, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation, source})
-	sum := sha256.Sum256(data)
-	return contract.WorkKey("sibling:" + hex.EncodeToString(sum[:]))
-}
 
 func workRecipe(j, parent *store.Job) contract.WorkKey {
 	if j.WorkRecipe != "" {
@@ -71,9 +18,9 @@ func workRecipe(j, parent *store.Job) contract.WorkKey {
 		if parent.WorkRecipe != "" {
 			return parent.WorkRecipe
 		}
-		return siblingRecipe(parent.Spec)
+		return parent.Spec.SiblingRecipe()
 	}
-	return siblingRecipe(j.Spec)
+	return j.Spec.SiblingRecipe()
 }
 
 func isWorkRecipe(k contract.WorkKey) bool {
@@ -81,59 +28,13 @@ func isWorkRecipe(k contract.WorkKey) bool {
 	return strings.HasPrefix(s, "sibling:") || strings.HasPrefix(s, "extension-check:")
 }
 
-// memoryRecipe identifies the actual execution and frozen inputs of a job
-// or piece. Scheduling metadata and first-run size hints leave it unchanged.
-func memoryRecipe(s contract.Spec) contract.WorkKey {
-	run, execution := s.Run, s.Execution
-	if execution != nil {
-		run = contract.RunSpec{}
-		exec := *execution
-		exec.Main.MemoryGB = 0
-		exec.Sidecars = memorySidecars(exec.Sidecars)
-		execution = &exec
-	}
-	run.MemoryGB = 0
-	run.Sidecars = memorySidecars(run.Sidecars)
-	environment := s.Environment
-	environment.Platforms = nil // the target already scopes memory evidence
-	return recipeKey(struct {
-		Project      string
-		Run          contract.RunSpec
-		Execution    *contract.ExecutionSpec
-		Environment  contract.Environment
-		Extension    string
-		Checking     bool
-		Args         []string
-		Files        contract.FileManifest
-		SharedInputs map[string]contract.SharedInput
-		Models       map[string]contract.ModelSnapshot
-		MemoryLimit  *float64
-		Isolation    string
-	}{s.Project, run, execution, environment, s.ExtensionDigest, len(s.ExtensionCheck) > 0,
-		s.Args, s.Files, s.SharedInputs, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
-}
-
-func memorySidecars(sidecars []contract.Sidecar) []contract.Sidecar {
-	sidecars = slices.Clone(sidecars)
-	for i := range sidecars {
-		sidecars[i].MemoryGB = 0
-	}
-	return sidecars
-}
-
-func recipeKey(recipe any) contract.WorkKey {
-	data, _ := json.Marshal(recipe)
-	sum := sha256.Sum256(data)
-	return contract.WorkKey("recipe:" + hex.EncodeToString(sum[:]))
-}
-
 func memoryWork(j *store.Job) contract.WorkKey {
 	key := j.MemoryRecipe
 	if key == "" {
-		key = memoryRecipe(j.Spec)
+		key = j.Spec.MemoryRecipe()
 	}
-	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
-		return recipeKey([]string{string(key), contract.ManifestID(j.Dependency.Files)})
+	if j.Dependency != nil {
+		return key.WithDependencies(j.Dependency.Files)
 	}
 	return key
 }

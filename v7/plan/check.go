@@ -22,7 +22,8 @@ import (
 //     unless it waits for a clearly faster route, its project's limit or a
 //     preparable route with fewer host refusals, so
 //     no lower-ranked start takes room a higher-ranked job can use (MY-70);
-//   - a job with no history starts on the tie order's first route;
+//   - a job with no history starts on the tie order's first route unless
+//     a measured service range favors a different placement;
 //   - production is never stopped to make room for another job;
 //   - the fences are the heads' rooms and the idle slots are listed and
 //     classified.
@@ -143,7 +144,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 					first = x
 				}
 			}
-			if first != r {
+			if j.v.Replica && j.v.PlacementCost != nil {
+				now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
+				if best, _ := p.best(now); best != r {
+					fail("replica %s starts on %s %v, want %s %v after service costs", id, r.m.v.ID, r.devices, best.m.v.ID, best.devices)
+				}
+			} else if first != r {
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
@@ -176,16 +182,21 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]
 		offer := pl.Prewarm[prep.Machine]
-		cold := slices.ContainsFunc(routes, func(r *route) bool {
+		var preparing []*route
+		for _, r := range routes {
 			if r.m.v.ID != prep.Machine || r.missing == nil || !p.canPrepare(r) {
-				return false
+				continue
 			}
 			key := r.missing.Key
-			return r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
-				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id)
-		})
+			if r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
+				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id) {
+				preparing = append(preparing, r)
+			}
+		}
 		for _, r := range open {
-			if r.startable() && (!cold || j.v.Refused[r.m.v.ID] <= j.v.Refused[prep.Machine]) {
+			if r.startable() && !slices.ContainsFunc(preparing, func(candidate *route) bool {
+				return j.v.Refused[r.m.v.ID] > j.v.Refused[prep.Machine] || p.fasterPreparation(candidate, r)
+			}) {
 				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
 				break
 			}

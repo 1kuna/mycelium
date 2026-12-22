@@ -68,13 +68,17 @@ var reasonText = map[string][2]string{
 	contract.ReasonProjectLimit:        {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
 }
 
+func baseReason(code, machine, detail string) contract.Reason {
+	owner, _ := contract.ReasonOwner(code)
+	t := reasonText[code]
+	return contract.Reason{Code: code, Owner: owner, Clears: t[0], Next: t[1], Machine: machine, Detail: detail}
+}
+
 // reason builds a contract reason. by is required for Mycelium codes; a
 // non-Mycelium code ignores it.
 func (p *pass) reason(code, machine string, by *time.Time, detail string) contract.Reason {
-	owner, _ := contract.ReasonOwner(code)
-	t := reasonText[code]
-	r := contract.Reason{Code: code, Owner: owner, Clears: t[0], Next: t[1], Machine: machine, Detail: detail}
-	if owner == contract.OwnerMycelium {
+	r := baseReason(code, machine, detail)
+	if r.Owner == contract.OwnerMycelium {
 		b := *by
 		if b.Before(p.now) {
 			b = p.now

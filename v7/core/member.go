@@ -124,6 +124,9 @@ type pruneReplyKey struct{}
 
 // Decide prepares read-heavy retention work before admission to either writer.
 func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, facts command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if !m.exec.returned {
+		facts.Placement = in.Op.PlacementRevision()
+	}
 	if in.Op != command.Prune || in.Event.Phase != pruneDetached && in.Event.Phase != pruneObservations {
 		if background && (in.Op == command.Prune || in.Op == command.ImportJobHistory) {
 			if err := m.retentionPace.wait(ctx); err != nil {
@@ -261,6 +264,12 @@ func (m *Member) SetSetting(ctx context.Context, key string, value []byte) error
 	req := command.Request{Op: command.SetSetting, First: key, Body: bytes.NewReader(value), Length: int64(len(value))}
 	return m.request(ctx, req, nil, 0, false, nil)
 }
+
+func (m *Member) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
+	return m.exec.WatchCheckin(id)
+}
+
+func (m *Member) WakeCheckin(id contract.WorkerSession) { m.exec.WakeCheckin(id) }
 
 func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	if m.seal != nil && c.TerminalGeneration != m.seal.Generation {
