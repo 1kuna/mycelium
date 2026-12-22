@@ -87,14 +87,13 @@ attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
 
-A memory-limited background installer on a dedicated Linux worker can outlast
-a pressure event while it waits for a reading paired with every launch. It
-needs room above the reserve after each attempt's full commitment. A process
-tree that ended during the reading earns no credit for its footprint. RAM at
-the reserve, recent stalls in other work, unreadable stall totals or an
-unanswered deadline stops it. When the previous stall totals are old or were
-unreadable, the event sets the baseline that judges the next one. New starts
-stay held throughout.
+A memory-limited background build on a dedicated Linux worker keeps running
+through pressure events while RAM remains above the reserve after every
+attempt's full commitment. The kernel raises those events for any process
+that waits on memory, including one at its own limit, and the build is capped
+at the room it was admitted with. It stops when that room is gone. During a
+launch, only the physical reserve can show that. New starts stay held until a
+paired reading clears the event.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,

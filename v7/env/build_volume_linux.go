@@ -33,8 +33,14 @@ func buildVolumeDependencyProblem() string {
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation, run func(*exec.Cmd) error) error {
 	image := filepath.Join(stage, buildVolumeBacking)
+	// Linux charges a file's writeback to the cgroup that first dirtied it.
+	// Created here, the image would carry the build's writes at the worker's
+	// own disk weight, ahead of every running job.
+	if err := run(procenv.CommandContext(ctx, "touch", image)); err != nil {
+		return buildVolumeError("create backing file", err)
+	}
 	if err := allocateBuildBacking(hold, image, bytes, func() (bool, error) {
-		file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		file, err := os.OpenFile(image, os.O_RDWR, 0)
 		if err != nil {
 			return false, err
 		}

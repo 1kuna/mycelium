@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,28 @@ func TestIsolatedBuildRejectsLinksOutsideWheelCache(t *testing.T) {
 	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticIntegrity ||
 		!strings.Contains(failure.Err.Error(), "hard link") {
 		t.Fatalf("expected rejection of surviving hard link, got %v", err)
+	}
+}
+
+// The kernel charges the image's writeback to whichever cgroup dirtied it
+// first, so a helper in the build's disk group must create it.
+func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	image := filepath.Join(stage, buildVolumeBacking)
+	stop := errors.New("stop after the first helper")
+	err := createBuildVolume(t.Context(), stage, "", 1<<20, nil, func(cmd *exec.Cmd) error {
+		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the worker created the image before %v: %v", cmd.Args, err)
+		}
+		if err := cmd.Run(); err != nil {
+			return err
+		}
+		_, err := os.Stat(image)
+		return errors.Join(err, stop)
+	})
+	if !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("first helper did not create the image: %v", err)
 	}
 }
 

@@ -24,16 +24,6 @@ type preparation struct {
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
-	confirmPSI   <-chan time.Time
-	unpairedPSI  bool                     // a quiet event arrived unpaired and still needs its own confirmation
-	installer    string                   // custody group of the latest installer step
-	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
-	stallsAt     time.Time
-	noBaseline   bool // no recent totals preceded the latest event
-	stallDetail  string
-	othersQuiet  bool                  // their stalls alone would not have raised the latest event
-	lastRAM      contract.Pool         // latest raw reading, including ones too unpaired to publish
-	endedTrees   []contract.AttemptRef // attempts whose tree in the latest reading ended or changed before it applied
 	phase        string
 	stopEvidence string
 	disk         contract.BuildDiskWait
@@ -62,11 +52,8 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	if p.registryWait {
 		phase = "registry_wait"
 	}
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d others_quiet=%t",
-		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts), p.othersQuiet)
-	if ram.Pressure || reason == "confirmation_timeout" {
-		p.stopEvidence += p.stallDetail
-	}
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d",
+		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts))
 	p.cancel(cause)
 }
 
@@ -207,14 +194,6 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	}
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight, BuildReceipt: receipt,
-		PrepareStep: func(spec *contract.ProcessSpec) func() {
-			spec.Observe = func(step contract.Process) {
-				w.mu.Lock()
-				defer w.mu.Unlock()
-				p.installer = step.Custody().Group
-			}
-			return func() {}
-		},
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
 			p.phase = phase
@@ -402,25 +381,10 @@ func (w *worker) stopPreparation() {
 // its expected growth allowance. The builder's tree is limited to this room.
 // The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
-	room, _ := w.buildHeadroom(s, false)
-	return room
-}
-
-// Only a running memory-limited build can wait for confirmation. Ignore
-// the PSI pulse for that calculation alone, never the reserve or
-// remaining growth of other attempts.
-func (w *worker) buildHeadroom(s contract.Sample, ignorePulse bool) (uint64, bool) {
 	for _, pool := range s.Pools {
-		if ignorePulse {
-			if !pool.Pressure {
-				continue
-			}
-			pool.Pressure = false
-		}
 		if pool.Name != "ram" || pool.BlocksStart() {
 			continue
 		}
-		proven := !s.MemoryStale
 		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
 		for ref, a := range w.attempts {
 			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
@@ -433,200 +397,43 @@ func (w *worker) buildHeadroom(s contract.Sample, ignorePulse bool) (uint64, boo
 					break
 				}
 			}
-			expected := a.launch.Expected["ram"]
-			if reading.Incomplete || a.launch.InteractiveReserveGB > 0 || expected == 0 && reading.Footprint["ram"] == 0 {
-				proven = false
-			}
-			commit, pending := reading.MemoryCharge("ram", max(expected, a.reading.HighWater["ram"]))
+			commit, pending := reading.MemoryCharge("ram", max(a.launch.Expected["ram"], a.reading.HighWater["ram"]))
 			free -= min(free, pending)
 			ceiling -= min(ceiling, commit)
 		}
-		return min(free, ceiling), proven
+		return min(free, ceiling)
 	}
-	return 0, false
+	return 0
 }
 
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
-func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
+func (w *worker) checkPreparation(s contract.Sample) {
 	p := w.preparation
-	if p == nil {
+	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
+	if p == nil || i < 0 {
 		return
 	}
-	if i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" }); i >= 0 {
-		p.lastRAM = s.Pools[i]
-	}
-	// A setup tree can exit before its supervisor releases custody, even
-	// without a concurrent launch. Its memory may already be counted as free.
-	if len(p.endedTrees) != 0 {
-		s.Attempts = slices.Clone(s.Attempts)
-		for i, r := range s.Attempts {
-			if slices.Contains(p.endedTrees, r.Ref) {
-				s.Attempts[i].Footprint = nil
-			}
-		}
+	room := s
+	if w.buildOutlastsPressure(p) {
+		room.Pools = slices.Clone(s.Pools)
+		room.Pools[i].Pressure = false
 	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep
-	// responding to actual host pressure, and wait for paired evidence
+	// responding to the physical reserve, and wait for paired evidence
 	// before using the attempt commitments to stop a build.
-	var reason string
-	if p.confirmPSI != nil {
-		// Lost room or a renewed alert that reached anyone but the
-		// installer ends the grace period. Only a paired probe after the
-		// kernel window clears it.
-		room, proven := w.buildHeadroom(s, false)
-		switch {
-		case !hasRAM:
-			reason = "missing_confirmation"
-		case s.MemoryStale:
-			// A launch in progress hides only the attempts' commitments.
-			// Act on what the host still shows. Otherwise the deadline
-			// already running bounds the wait for a paired reading.
-			for _, pool := range s.Pools {
-				if pool.Name != "ram" {
-					continue
-				}
-				if pool.FreeBytes <= pool.AdmissionReserve() {
-					reason = "reduced_headroom"
-				} else if pool.Pressure && !p.othersQuiet {
-					reason = "renewed_pressure"
-				}
-				p.unpairedPSI = p.unpairedPSI || pool.Pressure
-			}
-		case !proven || room == 0:
-			reason = "reduced_headroom"
-			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
-				reason = "renewed_pressure"
-				if p.othersQuiet && w.canConfirmPressure(s, p) {
-					w.confirmPressure(p)
-					return
-				}
-			}
-		case p.unpairedPSI && !w.setupPSIUntil.IsZero():
-			// Paired evidence shows room for the event a launch hid.
-			w.confirmPressure(p)
-			return
-		}
-		if w.setupPSIUntil.IsZero() {
-			p.confirmPSI = nil
-		}
-	} else if s.MemoryStale {
-		if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool {
-			return pool.Name == "ram" && pool.BlocksStart()
-		}) {
-			reason = "ram"
-			if w.canAwaitPairing(s, p) {
-				w.confirmPressure(p)
-				return
-			}
-		}
-	} else if hasRAM && w.preparationRAM(s) == 0 {
-		reason = "ram"
-		if w.canConfirmPressure(s, p) {
-			w.confirmPressure(p)
-			return
-		}
-	}
-	if reason != "" {
-		w.interruptPreparation(p, s, reason, errPreparationPressure)
+	if s.MemoryStale && room.Pools[i].BlocksStart() || !s.MemoryStale && w.preparationRAM(room) == 0 {
+		w.interruptPreparation(p, s, "ram", errPreparationPressure)
 	}
 }
 
-// Each pulse needs its own paired confirmation before the deadline, one
-// period after its window. The caller holds w.mu.
-func (w *worker) confirmPressure(p *preparation) {
-	timeout := w.clock.After(w.setupPSIUntil.Sub(w.clock.Now()) + w.period)
-	p.confirmPSI, p.unpairedPSI = timeout, false
-	go func() {
-		select {
-		case <-p.ctx.Done():
-		case <-timeout:
-			w.mu.Lock()
-			if p.confirmPSI == timeout && w.preparation == p {
-				s := contract.Sample{Pools: []contract.Pool{p.lastRAM}, MemoryStale: w.memoryStaleLocked()}
-				w.interruptPreparation(p, s, "confirmation_timeout", errPreparationPressure)
-			}
-			w.mu.Unlock()
-		}
-	}()
-}
-
-// The host's pressure event also counts the kernel's own page reclaim and
-// the installer's stalls. Neither means that running work lacks memory, and
-// restarting the installer repeats the writes behind both. Compare what
-// every other cgroup lost since the previous event with the stall that
-// raises one. An unreadable total proves nothing. Reads cgroup files, so
-// call it without w.mu, after the probe that consumed the event.
-func (w *worker) attributePressure(s contract.Sample) {
-	if !slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
-		return
-	}
-	w.mu.Lock()
-	p, installer := w.preparation, ""
-	if p != nil {
-		installer = p.installer
-	}
-	w.mu.Unlock()
-	reader, ok := w.cfg.Runner.(interface {
-		OtherMemoryStalls(group string) (map[string]time.Duration, error)
-	})
-	if !ok || installer == "" {
-		return
-	}
-	stalls, err := reader.OtherMemoryStalls(installer)
-	if err != nil {
-		log.Printf("worker: environment %.12q: attribute memory pressure: %v", p.key, err)
-		stalls = nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	now := w.clock.Now()
-	var stalled, largest time.Duration
-	for group, total := range stalls {
-		delta := max(0, total-p.stalls[group])
-		stalled += delta
-		largest = max(largest, delta)
-	}
-	// A missing baseline cannot distinguish cumulative counters from new
-	// stalls. Keep cgroup names (which can identify workloads) out of logs.
-	switch {
-	case stalls == nil:
-		p.stallDetail = " stall_interval=unreadable"
-	case p.stalls == nil:
-		p.stallDetail = " stall_interval=no_baseline"
-	default:
-		p.stallDetail = fmt.Sprintf(" stall_interval=%s other_stalls=%s largest_stall=%s", now.Sub(p.stallsAt), stalled, largest)
-	}
-	// Totals older than one whole confirmation, or unreadable last time,
-	// cannot tell a neighbor's recent stall from old ones.
-	p.noBaseline = p.stalls == nil || now.Sub(p.stallsAt) > contract.LinuxPressureWindow+w.period
-	p.othersQuiet = stalls != nil && p.stalls != nil && stalled < contract.LinuxPressureStall
-	p.stalls, p.stallsAt = stalls, now
-}
-
-// Both ordinary and isolated background installers run with the admitted
-// memory limit. Missing evidence or lost room stops either.
-func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
-	if p.admittedRAM == 0 || w.inventory.Kind.OS != "linux" || w.cfg.Node.Role == "interactive" || !w.inventory.RetainsData(0) {
-		return false
-	}
-	room, proven := w.buildHeadroom(s, true)
-	// The memory limit was all spare RAM at admission. MemAvailable
-	// already accounts for the running build. Requiring the whole limit
-	// again would stop a build as soon as it used any of its own budget.
-	return proven && room > 0
-}
-
-// A launch in progress hides how much of its commitment already sits in the
-// free reading. Charging it in full can only understate the room, so room left
-// after that is enough to wait for a paired reading. A tree that ended during
-// the reading may have returned its memory to the free total already, so its
-// footprint earns no credit. The wait has one deadline, and only a paired
-// reading can clear or renew it. An event without recent totals cannot blame a
-// neighbor, but it sets the baseline that judges the next one. Recent neighbor
-// stalls or unreadable totals still stop the build. The caller holds w.mu.
-func (w *worker) canAwaitPairing(s contract.Sample, p *preparation) bool {
-	s.MemoryStale = false
-	return p.stalls != nil && (p.noBaseline || p.othersQuiet) && w.canConfirmPressure(s, p)
+// Linux reports a pressure event for any process that waits on memory,
+// including one at its own cgroup limit or refaulting files from a slow
+// disk. The builder is capped at the RAM left after every other commitment,
+// so stopping it cannot relieve those stalls while that room remains, and
+// restarting it repeats its disk writes. A personal machine still yields to
+// its owner, and other systems report pressure as a sustained level.
+func (w *worker) buildOutlastsPressure(p *preparation) bool {
+	return p.admittedRAM > 0 && w.inventory.Kind.OS == "linux" && w.cfg.Node.Role != "interactive" && w.inventory.RetainsData(0)
 }
