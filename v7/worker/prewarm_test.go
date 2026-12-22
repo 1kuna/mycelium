@@ -2,11 +2,11 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -596,808 +596,77 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	}
 }
 
-func TestIsolatedPreparationPressure(t *testing.T) {
+// A pressure event says that something on the host waited for memory, not
+// that the builder took it. #3792 and its successor restarted one build
+// dozens of times, mostly before its installer began, with 50 GiB free.
+func TestPreparationPressure(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
-		name                                 string
-		stale, ordinary, interactive, other  bool
-		charge, peak                         uint64
-		diskLow, incomplete, loseRoom, drift bool
-		free                                 uint64
-		confirm                              bool
-		timeout, clear                       bool
+		name                          string
+		os                            string
+		stale, interactive, forgetful bool
+		charge, peak, free            uint64
+		phase                         string
+		yield                         bool
 	}{
-		{name: "room restored", free: 54 * gib, confirm: true},
-		{name: "confirmation timeout", free: 54 * gib, confirm: true, timeout: true},
-		{name: "fresh confirmation", free: 54 * gib, confirm: true, clear: true},
-		{name: "installer footprint and drift", free: 52 * gib, ordinary: true, drift: true, confirm: true, clear: true},
-		{name: "at reserve", free: gib},
-		{name: "unpaired", stale: true, free: 54 * gib},
-		{name: "ordinary", ordinary: true, free: 54 * gib, confirm: true, clear: true},
-		{name: "interactive", interactive: true, free: 54 * gib},
-		{name: "disk floor", ordinary: true, diskLow: true, free: 54 * gib},
-		{name: "other attempt", other: true, free: 54 * gib},
-		{name: "charged neighbor", ordinary: true, charge: 4 * gib, free: 57 * gib, confirm: true, clear: true},
-		{name: "renewed with neighbor", charge: 4 * gib, free: 57 * gib, confirm: true},
-		{name: "missing counters", charge: 4 * gib, free: 57 * gib, incomplete: true},
-		{name: "prior peak", charge: 4 * gib, peak: 6 * gib, free: 6 * gib},
-		{name: "neighbor growth", charge: 4 * gib, free: 7 * gib, confirm: true, loseRoom: true},
+		{name: "setup", phase: "setup", free: 50 * gib},
+		{name: "install", phase: "install", free: 50 * gib},
+		{name: "charged neighbor", charge: 4 * gib, free: 50 * gib},
+		{name: "launch in progress", stale: true, charge: 4 * gib, free: 50 * gib},
+		{name: "at reserve", free: gib, yield: true},
+		{name: "at reserve during a launch", stale: true, free: gib, yield: true},
+		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib, yield: true},
+		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib, yield: true},
+		{name: "personal machine", interactive: true, free: 50 * gib, yield: true},
+		{name: "no retained data", forgetful: true, free: 50 * gib, yield: true},
+		{name: "sustained level", os: "darwin", free: 50 * gib, yield: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			w := h.w
-			w.inventory.Kind.OS = "linux"
+			w := newHarness(t).w
+			w.cfg.Cluster = "fixture"
+			w.inventory.Kind.OS = cmp.Or(tc.os, "linux")
 			if tc.interactive {
 				w.cfg.Node.Role = "interactive"
 			}
-			if tc.other {
-				w.attempts[ref1] = &attempt{phase: contract.PhaseRunning}
+			if tc.forgetful {
+				w.inventory.StorageRole = contract.NoRetainedData
 			}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			w.preparation = &preparation{ctx: ctx, cancel: cancel, boundedDisk: !tc.ordinary, admittedRAM: 52 * gib}
+			p := &preparation{ctx: ctx, cancel: cancel, phase: tc.phase, admittedRAM: 52 * gib}
+			w.preparation = p
 			defer func() { w.preparation = nil }()
-			ram := contract.Pool{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: gib, FreeBytes: tc.free, Pressure: true}
-			sample := contract.Sample{MemoryStale: tc.stale, Pools: []contract.Pool{ram}}
-			if tc.diskLow {
-				sample.Disk = []contract.DiskVolume{{CacheRoot: true, TotalBytes: 256 * gib, FreeBytes: 1}}
-			}
+			sample := contract.Sample{MemoryStale: tc.stale, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: gib, FreeBytes: tc.free, Pressure: true}}}
 			if tc.charge > 0 {
 				a := &attempt{phase: contract.PhaseRunning}
 				a.launch.Expected = map[string]uint64{"ram": tc.charge}
 				a.reading.HighWater = map[string]uint64{"ram": tc.peak}
 				w.attempts[ref1] = a
-				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Incomplete: tc.incomplete, Footprint: map[string]uint64{"ram": gib}}}
+				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": gib}}}
 			}
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.applyLocked(sample, false)
-			w.applyHostLocked(sample, true)
-			if (ctx.Err() == nil) != tc.confirm {
-				t.Fatalf("confirm=%v, cause=%v", tc.confirm, context.Cause(ctx))
-			}
-			if !tc.confirm {
-				return
-			}
-			if w.preparationRAM(sample) != 0 || !w.sample.Pools[0].Pressure {
-				t.Fatal("pressure must still block admission")
-			}
-			// An empty poll within the kernel window cannot clear the alert.
-			sample.Pools[0].Pressure = false
-			if tc.drift {
-				// 52 GiB admitted above reserve, 1 GiB now resident,
-				// followed by 200 MiB of drift and another charged job.
-				sample.Pools[0].FreeBytes -= 200 << 20
-				a := &attempt{phase: contract.PhaseStaging}
-				a.launch.Expected = map[string]uint64{"ram": 4 * gib}
-				w.attempts[ref1] = a
-			}
-			w.applyLocked(sample, false)
-			if w.preparationRAM(w.sample) != 0 || !w.sample.Pools[0].Pressure {
-				t.Fatal("early empty poll advertised room before confirmation")
-			}
-			if tc.loseRoom {
-				sample.Attempts[0].HighWater = map[string]uint64{"ram": 7 * gib}
+			for range 36 {
 				w.applyLocked(sample, false)
-				if context.Cause(ctx) != errPreparationPressure {
-					t.Fatal("lost growth headroom did not stop build")
+				if w.preparationRAM(sample) != 0 {
+					t.Fatal("pressure admitted new work")
+				}
+			}
+			if tc.yield {
+				if context.Cause(ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
+					t.Fatalf("kept the build: %v, %s", context.Cause(ctx), p.stopEvidence)
 				}
 				return
 			}
-			if tc.timeout {
-				h.clock.Advance(contract.LinuxPressureWindow + w.period)
-				w.mu.Unlock()
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-					t.Error("stalled probe left the builder running")
-				}
-				w.mu.Lock()
-				return
+			if ctx.Err() != nil {
+				t.Fatalf("restarted the build: %s", p.stopEvidence)
 			}
-			if tc.clear {
-				h.clock.Advance(contract.LinuxPressureWindow)
-				w.setupPSIUntil = time.Time{} // paired probe started after the window
-				w.applyLocked(sample, false)
-				if w.preparation.confirmPSI != nil || ctx.Err() != nil || w.sample.Pools[0].Pressure {
-					t.Fatal("fresh confirmation did not preserve the builder")
-				}
-				return
-			}
-			sample.Pools[0].Pressure = true
+			sample.Pools[0].FreeBytes = gib
 			w.applyLocked(sample, false)
-			if !strings.Contains(w.preparation.stopEvidence, "reason=renewed_pressure") {
-				t.Fatalf("lost pressure evidence: %s", w.preparation.stopEvidence)
-			}
 			if context.Cause(ctx) != errPreparationPressure {
-				t.Fatal("renewed pressure did not stop preparation")
+				t.Fatal("kept the build after its room was gone")
 			}
-		})
-	}
-}
-
-// installingEnvs holds one observed installer step until it is canceled.
-type installingEnvs struct{ fakeEnvs }
-
-func (installingEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
-	var spec contract.ProcessSpec
-	defer req.PrepareStep(&spec)()
-	spec.Observe(newProc(contract.AttemptRef{Job: "env-step"}, contract.AttemptDirs{}, &events{}))
-	req.BuildRunning(true)
-	defer req.BuildRunning(false)
-	<-ctx.Done()
-	return contract.Activation{}, context.Cause(ctx)
-}
-
-type stallRunner struct {
-	*fakeRunner
-	stalls map[string]time.Duration // nil: unreadable
-}
-
-func (r *stallRunner) OtherMemoryStalls(group string) (map[string]time.Duration, error) {
-	if group != "4242" || r.stalls == nil {
-		return nil, errors.New("cgroup totals unavailable")
-	}
-	return maps.Clone(r.stalls), nil
-}
-
-// Replays an installer that restarted 36 times with 54 GiB available while
-// every host window reported a full stall (#3792). Host pressure alone must
-// not stop it. Any sign that running work is short of memory must.
-func TestInstallerPressureAttribution(t *testing.T) {
-	const gib = 1 << 30
-	stall := contract.LinuxPressureStall
-	for _, tc := range []struct {
-		name     string
-		change   func(*harness, *stallRunner, *contract.Sample)
-		launch   uint64 // expected RAM of a launch that waits behind the pulses
-		evidence string
-		reason   string // empty: the installer keeps running
-	}{
-		{name: "kernel and installer stalls only"},
-		{name: "stalled neighbor", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
-			r.stalls["attempt"] += stall
-		}},
-		{name: "stall shared by neighbors", evidence: "stall_interval=2s other_stalls=50ms largest_stall=25ms", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
-			r.stalls["attempt"] += stall / 2
-			r.stalls["queue"] += stall / 2
-		}},
-		{name: "new neighbor stalled", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
-			r.stalls["started"] = stall
-		}},
-		{name: "neighbor exited", change: func(_ *harness, r *stallRunner, _ *contract.Sample) { delete(r.stalls, "attempt") }},
-		{name: "unreadable stalls", evidence: "stall_interval=unreadable", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) { r.stalls = nil }},
-		{name: "at reserve", reason: "renewed_pressure", change: func(_ *harness, _ *stallRunner, s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib }},
-		{name: "neighbors may still grow", reason: "renewed_pressure", change: func(_ *harness, _ *stallRunner, s *contract.Sample) {
-			s.Pools[0].FreeBytes = 6 * gib
-		}},
-		{name: "room lost between pulses", reason: "reduced_headroom", change: func(_ *harness, _ *stallRunner, s *contract.Sample) {
-			s.Pools[0].Pressure, s.Pools[0].FreeBytes = false, 4*gib
-		}},
-		{name: "missing counters", reason: "renewed_pressure", change: func(_ *harness, _ *stallRunner, s *contract.Sample) { s.Attempts[0].Incomplete = true }},
-		{name: "unpaired", reason: "confirmation_timeout", change: func(_ *harness, _ *stallRunner, s *contract.Sample) { s.MemoryStale = true }},
-		{name: "interactive job", reason: "renewed_pressure", change: func(h *harness, _ *stallRunner, _ *contract.Sample) {
-			h.w.attempts[ref1].launch.InteractiveReserveGB = 1
-		}},
-		{name: "interactive host", reason: "renewed_pressure", change: func(h *harness, _ *stallRunner, _ *contract.Sample) { h.w.cfg.Node.Role = "interactive" }},
-		{name: "disk floor", reason: "disk", change: func(_ *harness, _ *stallRunner, s *contract.Sample) {
-			s.Disk = []contract.DiskVolume{{CacheRoot: true, TotalBytes: 256 * gib, FreeBytes: 1}}
-		}},
-		{name: "launch that fits", launch: 8 * gib},
-		{name: "launch that needs the room", launch: 52 * gib, reason: "renewed_pressure"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h := newHarness(t)
-				w := h.w
-				runner := &stallRunner{fakeRunner: h.runner, stalls: map[string]time.Duration{"attempt": time.Hour, "queue": time.Hour}}
-				w.cfg.Runner, w.cfg.Envs, w.cfg.Cluster = runner, installingEnvs{}, "fixture"
-				sample := contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: 4 * gib, FreeBytes: 57583075328}}}
-				for _, ref := range []contract.AttemptRef{ref1, {Job: "job-b", Attempt: 1}, {Job: "job-c", Attempt: 1}} {
-					a := &attempt{ref: ref, phase: contract.PhaseRunning}
-					a.launch.Expected = map[string]uint64{"ram": 2 * gib}
-					w.attempts[ref] = a
-					sample.Attempts = append(sample.Attempts, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": gib}})
-				}
-				defer func() { w.stopPreparation(); clear(w.attempts) }()
-				probe := func() {
-					h.prober.set(func(s *contract.Sample) { *s = sample })
-					w.observe(h.ctx, len(sample.Disk) > 0)
-					synctest.Wait()
-				}
-				w.sample = sample
-				w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "locked"}, PrepareKey: "locked", PrepareID: "request"})
-				synctest.Wait()
-				p := w.preparation
-				if p == nil || p.installer == "" {
-					t.Fatal("fixture did not start an installer")
-				}
-				sample.Pools[0].Pressure = true
-				pulse := func() {
-					probe()
-					h.clock.Advance(contract.LinuxPressureWindow)
-					synctest.Wait()
-				}
-				for i := range 36 {
-					runner.stalls["attempt"] += time.Millisecond
-					pulse()
-					if p.ctx.Err() != nil {
-						t.Fatalf("pulse %d restarted the installer: %s", i+1, p.stopEvidence)
-					}
-					if w.preparationRAM(w.sample) != 0 {
-						t.Fatal("pressure admitted new work")
-					}
-				}
-				if tc.launch > 0 {
-					a := &attempt{ref: contract.AttemptRef{Job: "waiting", Attempt: 1}, phase: contract.PhasePreparing, launchCtx: h.ctx}
-					a.launch.Expected = map[string]uint64{"ram": tc.launch}
-					w.attempts[a.ref] = a
-					probe() // the launch meets a pulse, then waits for its confirmation
-					refused := make(chan error, 1)
-					go func() { refused <- w.admitSetup(h.ctx, a) }()
-					synctest.Wait()
-					h.clock.Advance(contract.LinuxPressureWindow)
-					synctest.Wait()
-					probe()
-					if err := <-refused; !errors.Is(err, contract.ErrLaunchRAM) {
-						t.Fatalf("launch under pressure: %v", err)
-					}
-				} else {
-					if tc.change != nil {
-						tc.change(h, runner, &sample)
-					}
-					pulse()
-				}
-				if tc.reason != "" {
-					if !strings.Contains(p.stopEvidence, tc.evidence) {
-						t.Fatalf("missing %q in %s", tc.evidence, p.stopEvidence)
-					}
-					if context.Cause(p.ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason="+tc.reason+" ") {
-						t.Fatalf("kept or misreported the installer: %v, %s", context.Cause(p.ctx), p.stopEvidence)
-					}
-					return
-				}
-				if p.ctx.Err() != nil {
-					t.Fatalf("stopped the installer: %s", p.stopEvidence)
-				}
-				h.clock.Advance(contract.LinuxPressureWindow)
-				sample.Pools[0].Pressure = false
-				probe()
-				h.clock.Advance(contract.LinuxPressureWindow + w.period)
-				synctest.Wait()
-				if p.ctx.Err() != nil || p.confirmPSI != nil || w.preparationRAM(w.sample) == 0 {
-					t.Fatalf("quiet reading did not clear the alert: %s", p.stopEvidence)
-				}
-				// A renewed pulse sets a new deadline for the next reading.
-				sample.Pools[0].Pressure = true
-				pulse()
-				pulse()
-				h.clock.Advance(w.period)
-				synctest.Wait()
-				if !strings.HasPrefix(p.stopEvidence, "reason=confirmation_timeout ") {
-					t.Fatalf("stalled probe left the installer running: %s", p.stopEvidence)
-				}
-			})
-		})
-	}
-}
-
-// Runs the real sampler beside an installer whose heavy writes block the
-// disk half of a full sample. Memory evidence must keep arriving in time to
-// settle a pressure event, and still stop the installer for a real shortage.
-func TestInstallerPressureDuringBlockedSample(t *testing.T) {
-	const gib = 1 << 30
-	type fixture struct {
-		*harness
-		runner *stallRunner
-		p      *preparation
-		start  time.Time
-		// step advances one memory period; pulse raises a pressure event
-		// and steps until a reading takes it.
-		step  func()
-		pulse func()
-		// launch enters a supervisor's start and returns the call that
-		// makes it measurable.
-		launch func() func()
-		ready  func() // pairs a launch that preceded the first event
-	}
-	alive := func(t *testing.T, f *fixture) {
-		t.Helper()
-		if f.p.ctx.Err() != nil {
-			t.Fatalf("stopped the installer after %s: %s", f.clock.Now().Sub(f.start), f.p.stopEvidence)
-		}
-	}
-	settles := func(t *testing.T, f *fixture) {
-		t.Helper()
-		for range 25 {
-			f.step()
-			alive(t, f)
-		}
-		f.w.mu.Lock()
-		defer f.w.mu.Unlock()
-		if f.p.confirmPSI != nil || !f.w.setupPSIUntil.IsZero() || f.w.memoryStaleLocked() {
-			t.Fatal("the pressure event was never confirmed")
-		}
-	}
-	stopped := func(t *testing.T, f *fixture, evidence ...string) {
-		t.Helper()
-		if context.Cause(f.p.ctx) != errPreparationPressure {
-			t.Fatal("left the installer running")
-		}
-		for _, want := range evidence {
-			if !strings.Contains(f.p.stopEvidence, want) {
-				t.Fatalf("missing %q in %s", want, f.p.stopEvidence)
-			}
-		}
-	}
-	waits := func(t *testing.T, f *fixture) {
-		t.Helper()
-		alive(t, f)
-		f.w.mu.Lock()
-		defer f.w.mu.Unlock()
-		if f.p.confirmPSI == nil {
-			t.Fatal("kept the installer without a deadline")
-		}
-		if !f.w.memoryStaleLocked() || f.w.admitStartLocked(f.w.attempts[ref1]) == nil {
-			t.Fatal("the wait admitted new work")
-		}
-	}
-	type scenario struct {
-		// before runs inside a launch that precedes the first event.
-		before func(*fixture)
-		check  func(*testing.T, *fixture)
-	}
-	scenarios := map[string]scenario{}
-	for name, check := range map[string]func(*testing.T, *fixture){
-		"event settles": func(t *testing.T, f *fixture) {
-			f.pulse()
-			settles(t, f)
-		},
-		"installer keeps stalling": func(t *testing.T, f *fixture) {
-			for range 10 {
-				f.pulse()
-				for range 9 {
-					f.step()
-				}
-				alive(t, f)
-			}
-			settles(t, f)
-		},
-		"neighbor stalls": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.pulse()
-			stopped(t, f, "reason=renewed_pressure")
-		},
-		"RAM runs out": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
-			f.step()
-			stopped(t, f, "reason=reduced_headroom")
-		},
-		"launch in progress": func(t *testing.T, f *fixture) {
-			f.pulse()
-			ready := f.launch()
-			for range 3 {
-				f.step()
-				alive(t, f)
-			}
-			ready()
-			settles(t, f)
-		},
-		"event during a launch": func(t *testing.T, f *fixture) {
-			f.pulse()
-			for range 9 {
-				f.step()
-			}
-			ready := f.launch()
-			f.pulse() // the event's own window outlasts the first deadline
-			alive(t, f)
-			ready()
-			settles(t, f)
-		},
-		"launch never pairs": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.launch()
-			// Never published, because no reading pairs with the launch.
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 40 * gib })
-			deadline := f.clock.Now().Add(contract.LinuxPressureWindow + f.w.period)
-			for f.clock.Now().Add(contract.MemoryPeriod).Before(deadline) {
-				f.pulse() // unpaired events must not extend the wait
-				alive(t, f)
-			}
-			f.step()
-			stopped(t, f, "reason=confirmation_timeout", "stale=true", fmt.Sprintf("free_bytes=%d reserve_bytes=%d ", 40*gib, 4*gib))
-		},
-		"neighbor stalls during a launch": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.launch()
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.pulse()
-			stopped(t, f, "reason=renewed_pressure", "stale=true")
-		},
-		"RAM runs out during a launch": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.launch()
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
-			f.step()
-			stopped(t, f, "reason=reduced_headroom", "stale=true")
-		},
-		"no RAM reading": func(t *testing.T, f *fixture) {
-			f.pulse()
-			f.prober.set(func(s *contract.Sample) { s.Pools = nil })
-			f.step()
-			stopped(t, f, "reason=missing_confirmation")
-		},
-		"memory reading blocked": func(t *testing.T, f *fixture) {
-			f.pulse()
-			gate := make(chan struct{})
-			f.prober.mu.Lock()
-			f.prober.gate = gate
-			f.prober.mu.Unlock()
-			for range 16 {
-				f.step()
-			}
-			stopped(t, f, "reason=confirmation_timeout", "stale=true")
-			close(gate)
-		},
-		"later event during a launch": func(t *testing.T, f *fixture) {
-			settles(t, f)
-			ready := f.launch()
-			f.pulse()
-			alive(t, f)
-			ready()
-			settles(t, f)
-		},
-		"neighbor stalls before a later event during a launch": func(t *testing.T, f *fixture) {
-			f.pulse()
-			for range 12 { // long enough to confirm, with its totals still recent
-				f.step()
-			}
-			f.w.mu.Lock()
-			confirming := f.p.confirmPSI != nil
-			f.w.mu.Unlock()
-			if confirming {
-				t.Fatal("the earlier event is still being confirmed")
-			}
-			f.launch()
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.pulse()
-			stopped(t, f, "reason=ram", "stale=true", "other_stalls=50ms")
-		},
-		"old baseline before an event during a launch": func(t *testing.T, f *fixture) {
-			settles(t, f)
-			for range 50 {
-				f.step()
-			}
-			// Spread over the whole interval, this is no recent stall.
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.launch()
-			f.pulse()
-			waits(t, f)
-			// The event replaced the baseline, so a new stall is recent.
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.pulse()
-			stopped(t, f, "reason=renewed_pressure", "stale=true", "other_stalls=50ms")
-		},
-		"old baseline and unreadable stalls during a launch": func(t *testing.T, f *fixture) {
-			settles(t, f)
-			for range 50 {
-				f.step()
-			}
-			f.launch()
-			f.runner.stalls = nil
-			f.pulse()
-			stopped(t, f, "reason=ram", "stale=true", "stall_interval=unreadable")
-		},
-		"stalls readable again before an event during a launch": func(t *testing.T, f *fixture) {
-			readable := f.runner.stalls
-			f.runner.stalls = nil
-			f.pulse()
-			settles(t, f)
-			f.runner.stalls = readable
-			ready := f.launch()
-			f.pulse()
-			waits(t, f)
-			ready()
-			settles(t, f)
-		},
-		"stalls unreadable before a later event during a launch": func(t *testing.T, f *fixture) {
-			settles(t, f)
-			f.launch()
-			f.runner.stalls = nil
-			f.pulse()
-			stopped(t, f, "reason=ram", "stale=true", "stall_interval=unreadable")
-		},
-	} {
-		scenarios[name] = scenario{check: check}
-	}
-	stops := func(evidence ...string) func(*testing.T, *fixture) {
-		return func(t *testing.T, f *fixture) {
-			t.Helper()
-			stopped(t, f, append(evidence, "reason=ram", "pressure=true stale=true")...)
-		}
-	}
-	during := func(*fixture) {}
-	for name, tc := range map[string]scenario{
-		"settles": {during, func(t *testing.T, f *fixture) {
-			waits(t, f)
-			for range 3 {
-				f.step()
-				waits(t, f)
-			}
-			f.ready()
-			settles(t, f)
-		}},
-		"renewed by the installer": {during, func(t *testing.T, f *fixture) {
-			f.pulse()
-			waits(t, f)
-			f.ready()
-			settles(t, f)
-		}},
-		"renewed by a neighbor": {during, func(t *testing.T, f *fixture) {
-			f.runner.stalls["attempt"] += contract.LinuxPressureStall
-			f.pulse()
-			stopped(t, f, "reason=renewed_pressure", "stale=true")
-		}},
-		"launch stays blocked": {during, func(t *testing.T, f *fixture) {
-			deadline := f.start.Add(contract.LinuxPressureWindow + f.w.period)
-			for f.clock.Now().Add(contract.MemoryPeriod).Before(deadline) {
-				f.pulse()
-				waits(t, f)
-			}
-			f.step()
-			stopped(t, f, "reason=confirmation_timeout", "stale=true")
-		}},
-		"RAM runs out while waiting": {during, func(t *testing.T, f *fixture) {
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
-			// The sampler was already waiting one idle period.
-			for waited := time.Duration(0); waited < f.w.period; waited += contract.MemoryPeriod {
-				f.step()
-			}
-			stopped(t, f, "reason=reduced_headroom", "stale=true")
-		}},
-		"paired reading lacks proof": {during, func(t *testing.T, f *fixture) {
-			f.prober.set(func(s *contract.Sample) {
-				s.Attempts = []contract.AttemptReading{{Ref: ref1, Incomplete: true}}
-			})
-			f.ready()
-			f.step()
-			stopped(t, f, "reason=reduced_headroom", "stale=false")
-		}},
-		"paired reading lacks room": {during, func(t *testing.T, f *fixture) {
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 6 * gib })
-			f.step()
-			waits(t, f) // above the reserve, and only a paired reading settles commitments
-			f.ready()
-			f.step()
-			stopped(t, f, "reason=reduced_headroom", "stale=false")
-		}},
-		"RAM at the reserve": {func(f *fixture) {
-			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
-		}, stops()},
-		"launch needs the room": {func(f *fixture) {
-			f.w.attempts[ref1].launch.Expected["ram"] = 44 * gib
-		}, stops()},
-		"launch of unknown size": {func(f *fixture) {
-			f.w.attempts[ref1].launch.Expected = nil
-		}, stops()},
-		"interactive launch": {func(f *fixture) {
-			f.w.attempts[ref1].launch.InteractiveReserveGB = 1
-		}, stops()},
-		"interactive host": {func(f *fixture) { f.w.cfg.Node.Role = "interactive" }, stops()},
-		"not Linux":        {func(f *fixture) { f.w.inventory.Kind.OS = "windows" }, stops()},
-		"no memory limit":  {func(f *fixture) { f.p.admittedRAM = 0 }, stops()},
-		"no installer yet": {func(f *fixture) { f.p.installer = "" }, stops()},
-		"stalls unreadable": {func(f *fixture) { f.runner.stalls = nil },
-			stops("stall_interval=unreadable")},
-	} {
-		scenarios["first event during a launch/"+name] = tc
-	}
-	for name, tc := range scenarios {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h := newHarness(t)
-				w := h.w
-				f := &fixture{harness: h, runner: &stallRunner{fakeRunner: h.runner, stalls: map[string]time.Duration{"attempt": time.Hour}}}
-				w.cfg.Runner, w.cfg.Envs, w.cfg.Cluster = f.runner, installingEnvs{}, "fixture"
-				h.prober.set(func(s *contract.Sample) {
-					s.FreeCPUs = 8
-					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: 4 * gib, FreeBytes: 48 * gib}}
-				})
-				w.observe(h.ctx, true)
-				w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "locked"}, PrepareKey: "locked", PrepareID: "request"})
-				synctest.Wait()
-				f.p, f.start = w.preparation, h.clock.Now()
-				if f.p == nil || f.p.installer == "" {
-					t.Fatal("fixture did not start an installer")
-				}
-				h.prober.hostGate = make(chan struct{})
-				f.step = func() {
-					h.clock.Advance(contract.MemoryPeriod)
-					synctest.Wait()
-				}
-				f.pulse = func() {
-					h.prober.mu.Lock()
-					h.prober.pulse = true
-					h.prober.mu.Unlock()
-					for range 5 { // an idle host reads memory once per period
-						f.step()
-						h.prober.mu.Lock()
-						waiting := h.prober.pulse
-						h.prober.mu.Unlock()
-						if !waiting {
-							return
-						}
-					}
-					t.Fatal("no reading took the pressure event")
-				}
-				f.launch = func() func() {
-					a := &attempt{ref: ref1, phase: contract.PhasePreparing, launchCtx: h.ctx}
-					a.launch.Expected = map[string]uint64{"ram": 2 * gib}
-					w.mu.Lock()
-					w.attempts[ref1] = a
-					w.mu.Unlock()
-					var spec contract.ProcessSpec
-					w.trackSupervisor(a, &spec)
-					return func() { spec.Observe(newProc(ref1, contract.AttemptDirs{}, h.ev)) }
-				}
-				defer func() {
-					h.stop() // the sampler too
-					synctest.Wait()
-					clear(w.attempts)
-				}()
-				// The full sample itself reads the first event, then blocks.
-				if tc.before != nil {
-					f.ready = f.launch()
-					tc.before(f)
-				}
-				h.prober.pulse = true
-				go w.sampleLoop(h.ctx)
-				synctest.Wait()
-				if tc.before == nil {
-					if w.hostProbes != 1 || f.p.confirmPSI == nil {
-						t.Fatal("the blocked sample withheld the pressure event it consumed")
-					}
-					settles(t, f)
-				}
-				tc.check(t, f)
-				if w.hostProbes != 1 {
-					t.Fatal("the full sample did not stay blocked")
-				}
-			})
-		})
-	}
-}
-
-// straddledProbe runs a hook after a memory reading, before it applies.
-type straddledProbe struct {
-	*fakeProber
-	hook func()
-}
-
-func (p *straddledProbe) Memory(ctx context.Context, procs []contract.Process) (contract.Sample, error) {
-	s, err := p.fakeProber.Memory(ctx, procs)
-	if hook := p.hook; hook != nil {
-		p.hook = nil
-		hook()
-	}
-	return s, err
-}
-
-// Footprints are read before free memory. A tree that exits between them is
-// counted as resident in one and as free in the other, so only an attempt that
-// still holds the measured tree may offset its commitment with the footprint.
-func TestInstallerPressureStraddlesTreeExit(t *testing.T) {
-	const gib = 1 << 30
-	for _, tc := range []struct {
-		name     string
-		expected uint64
-		// change runs between the reading and its use.
-		change func(h *harness, a *attempt, step *fakeProc, release func())
-		stop   bool
-		paired bool
-	}{
-		{name: "step released", expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, _ *fakeProc, release func()) { release() }},
-		{name: "step exited before its release", expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, step *fakeProc, _ func()) {
-			step.mu.Lock()
-			step.treeExit = time.Now()
-			step.mu.Unlock()
-		}},
-		{name: "step exited before its release without another launch", paired: true, expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, step *fakeProc, _ func()) {
-			step.mu.Lock()
-			step.treeExit = time.Now()
-			step.mu.Unlock()
-		}},
-		{name: "step replaced", expected: 24 * gib, stop: true, change: func(h *harness, a *attempt, _ *fakeProc, release func()) {
-			release()
-			var next contract.ProcessSpec
-			h.w.trackSupervisor(a, &next)
-			next.Observe(newProc(contract.AttemptRef{Job: "env-next"}, contract.AttemptDirs{}, h.ev))
-		}},
-		{name: "step released with room for the whole commitment", expected: 8 * gib, change: func(_ *harness, _ *attempt, _ *fakeProc, release func()) { release() }},
-		{name: "step unchanged", expected: 24 * gib, change: func(*harness, *attempt, *fakeProc, func()) {}},
-		{name: "supervisor became the command", expected: 24 * gib, change: func(h *harness, a *attempt, step *fakeProc, release func()) {
-			h.w.mu.Lock()
-			a.proc, a.phase = step, contract.PhaseRunning
-			h.w.mu.Unlock()
-			release()
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h := newHarness(t)
-				w := h.w
-				probe := &straddledProbe{fakeProber: h.prober}
-				w.cfg.Runner = &stallRunner{fakeRunner: h.runner, stalls: map[string]time.Duration{"attempt": time.Hour}}
-				w.cfg.Envs, w.cfg.Cluster, w.cfg.Prober = installingEnvs{}, "fixture", probe
-				h.prober.set(func(s *contract.Sample) {
-					s.FreeCPUs = 8
-					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: 4 * gib, FreeBytes: 48 * gib}}
-				})
-				w.observe(h.ctx, true)
-				w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "locked"}, PrepareKey: "locked", PrepareID: "request"})
-				synctest.Wait()
-				p := w.preparation
-				if p == nil || p.installer == "" {
-					t.Fatal("fixture did not start an installer")
-				}
-				defer func() { w.stopPreparation(); clear(w.attempts) }()
-				a := &attempt{ref: ref1, phase: contract.PhasePreparing, launchCtx: h.ctx}
-				a.launch.Expected = map[string]uint64{"ram": tc.expected}
-				w.attempts[ref1] = a
-				var spec contract.ProcessSpec
-				release := w.trackSupervisor(a, &spec)
-				step := newProc(contract.AttemptRef{Job: "env-setup"}, contract.AttemptDirs{}, h.ev)
-				spec.Observe(step)
-				h.prober.set(func(s *contract.Sample) {
-					s.Pools[0].FreeBytes = 20 * gib
-					s.Attempts = []contract.AttemptReading{{Ref: step.ref, Footprint: map[string]uint64{"ram": 20 * gib}}}
-				})
-				h.prober.pulse = true
-				probe.hook = func() {
-					tc.change(h, a, step, release)
-					if tc.paired {
-						return
-					}
-					// A concurrent launch prevents pairing.
-					other := &attempt{ref: contract.AttemptRef{Job: "other", Attempt: 1}, phase: contract.PhasePreparing, launchCtx: h.ctx}
-					other.launch.Expected = map[string]uint64{"ram": gib}
-					w.mu.Lock()
-					w.attempts[other.ref] = other
-					w.mu.Unlock()
-					w.trackSupervisor(other, new(contract.ProcessSpec))
-				}
-				w.observe(h.ctx, false)
-				synctest.Wait()
-				if tc.stop {
-					if context.Cause(p.ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
-						t.Fatalf("credited memory that was already free: %v, %s", context.Cause(p.ctx), p.stopEvidence)
-					}
-					return
-				}
-				if p.ctx.Err() != nil || p.confirmPSI == nil {
-					t.Fatalf("did not wait for a paired reading: %s", p.stopEvidence)
-				}
-				// The timeout reports the last raw reading. The published one
-				// still shows 48 GiB from before the launch.
-				h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 18 * gib })
-				w.observe(h.ctx, false)
-				h.clock.Advance(contract.LinuxPressureWindow + w.period - time.Millisecond)
-				synctest.Wait()
-				if p.ctx.Err() != nil {
-					t.Fatalf("stopped before the deadline: %s", p.stopEvidence)
-				}
-				h.clock.Advance(time.Millisecond)
-				synctest.Wait()
-				if w.sample.Pools[0].FreeBytes != 48*gib {
-					t.Fatal("published an unpaired reading")
-				}
-				want := fmt.Sprintf("free_bytes=%d reserve_bytes=%d pressure=false stale=true attempts=2 others_quiet=false stall_interval=no_baseline", 18*gib, 4*gib)
-				if !strings.HasPrefix(p.stopEvidence, "reason=confirmation_timeout ") || !strings.HasSuffix(p.stopEvidence, want) {
-					t.Fatalf("timeout evidence %q, want suffix %q", p.stopEvidence, want)
-				}
-			})
 		})
 	}
 }
@@ -1515,7 +784,7 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true},
 		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib},
 		{name: "paired probe confirms commitments exceed room", free: 5 * gib, yield: true},
-		{name: "physical pressure still yields", free: 5 * gib, stale: true, pressure: true, yield: true},
+		{name: "pressure with physical room", free: 5 * gib, stale: true, pressure: true},
 		{name: "physical reserve still yields", free: gib, stale: true, yield: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1728,7 +997,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				sample.Pools = slices.Clone(sample.Pools)
 				sample.Pools[0].Pressure = true
 				sample.Pools[0].FreeBytes = 0 // exhausted RAM must still stop immediately
-				w.checkPreparation(sample, true)
+				w.checkPreparation(sample)
 				w.mu.Unlock()
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
@@ -1863,7 +1132,7 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	}
 	h.w.mu.Lock()
 	done := h.w.preparation.done
-	h.w.checkPreparation(h.w.sample, true)
+	h.w.checkPreparation(h.w.sample)
 	h.w.mu.Unlock()
 	h.clock.Advance(2*time.Hour + time.Second)
 	// The state volume is full, but the build on the separate cache
@@ -1918,7 +1187,7 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 	w.mu.Lock()
 	prep := w.preparation
 	w.sample.Pools[0].FreeBytes = 0
-	w.checkPreparation(w.sample, true)
+	w.checkPreparation(w.sample)
 	w.mu.Unlock()
 	select {
 	case <-prep.done:

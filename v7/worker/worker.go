@@ -552,9 +552,6 @@ func (w *worker) sampleHost(ctx context.Context) {
 func (w *worker) watchingMemory() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.preparation != nil && w.preparation.confirmPSI != nil {
-		return true
-	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return true
@@ -1237,14 +1234,12 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
 	var live []*attempt
-	probed := make(map[contract.AttemptRef]contract.Process, len(w.attempts))
 	for _, a := range w.attempts {
 		tree := a.tree()
 		if tree == nil {
 			continue
 		}
 		procs = append(procs, tree)
-		probed[a.ref] = tree
 		if a.live() {
 			live = append(live, a)
 		} else {
@@ -1269,7 +1264,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	applied := false
 	apply := func(s contract.Sample) {
 		defer unlock()
-		w.attributePressure(s)
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		applied = true
@@ -1286,14 +1280,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		// straddled a launch and cannot establish room for another grant.
 		if !pairedLocked() {
 			s.MemoryStale = true
-		}
-		if p := w.preparation; p != nil {
-			p.endedTrees = nil
-			for ref, tree := range probed {
-				if a := w.attempts[ref]; a == nil || !a.holdsTree(tree) {
-					p.endedTrees = append(p.endedTrees, ref)
-				}
-			}
 		}
 		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
 			w.setupPSIUntil = time.Time{}
@@ -1401,9 +1387,8 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 	if !hasRAM {
 		w.owners.paired = false
 	}
-	w.checkPreparation(s, hasRAM)
-	// The builder needs raw events to detect renewed pressure. Publish
-	// the same hold that gates launch until a paired probe clears it.
+	w.checkPreparation(s)
+	// Hold launches and new builds until a paired probe clears the event.
 	if !w.setupPSIUntil.IsZero() {
 		for i := range s.Pools {
 			if s.Pools[i].Name == "ram" {

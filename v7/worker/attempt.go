@@ -155,18 +155,6 @@ func (a *attempt) tree() contract.Process {
 	return a.supervisor
 }
 
-// holdsTree reports whether the tree a probe measured is still the attempt's.
-// Custody also matches a supervisor that became the command. A setup step can
-// exit before its caller releases it. The caller holds worker.mu.
-func (a *attempt) holdsTree(probed contract.Process) bool {
-	tree := a.tree()
-	if tree == nil || tree.Custody() != probed.Custody() {
-		return false
-	}
-	timed, ok := tree.(treeTiming)
-	return a.live() || !ok || timed.TreeExitAt().IsZero()
-}
-
 // deviceUse counts the union of overlapping process lifetimes, excluding
 // staging, result publication and time spent waiting for a launch permit.
 // Changes happen under worker.mu at process start, adoption and exact exit.
