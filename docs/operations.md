@@ -562,10 +562,9 @@ Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops when another retirement would exceed 1 GiB of
-measurable residue or 1,000 unmeasurable entries, or at the 40 GiB free-space
-floor. After a reboot, the helper remeasures recorded residue without
-changing files in the retired per-user directories.
+space. Rotation stops only at the 40 GiB free-space floor. After a reboot,
+the helper remeasures recorded residue without changing files in the retired
+per-user directories.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.
