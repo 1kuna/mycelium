@@ -13,9 +13,8 @@ Each attempt gets four sibling folders on its worker:
 - `checkpoint/`: `MYCE_CHECKPOINT_DIR`.
 - `scratch/`: `MYCE_SCRATCH_DIR`, for caches and intermediates nobody collects.
 
-Read these paths from the environment. r6.77 kept scratch at `.scratch` inside
-the work folder under `job-files/JOB/ATTEMPT`; a path built from the working
-directory, such as `./.scratch`, now writes into `work/` instead.
+Read these paths from the environment. A path built from the working
+directory, such as `./.scratch`, writes into `work/` instead.
 
 ## Checkpoints
 

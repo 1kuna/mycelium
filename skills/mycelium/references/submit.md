@@ -1,6 +1,6 @@
 # Submit
 
-Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
+Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 ## Ways to submit
 

@@ -1,6 +1,6 @@
 ---
 name: mycelium
-description: "Use a shared local model for agent prompts, run commands and project jobs on your computers, get verified results, and handle completion or failure."
+description: "Run commands, project jobs and GPU work on your shared computers with the `myce` CLI, or send agent prompts to a shared local model. Use when submitting, waiting for, fetching, prioritizing or troubleshooting a Mycelium job, creating or changing a `.mycelium/adapter.yaml` entry, or making work portable across machines."
 ---
 
 # Mycelium

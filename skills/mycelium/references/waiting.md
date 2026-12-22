@@ -1,12 +1,13 @@
 # Waiting
 
-Detail for "Wait" and "Read why a job waits or stopped" in [the guide](../SKILL.md#handle-a-wait-or-failure).
+Detail for "Handle a wait or failure" in [the guide](../SKILL.md#handle-a-wait-or-failure).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
-The [bound orchestrator thread](../t3-binding.md) gets one completion wake
-per submitted job; a job with pieces wakes it once, after its pieces settle.
+A job submitted with or attached to a [completion receiver](../t3-binding.md)
+sends it one wake; a job with pieces sends one after its pieces settle. Without
+a receiver, nothing wakes you, so wait on the job.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
@@ -15,10 +16,11 @@ notices and a wait that continues through holds.
 
 Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
 1 on failure or cancellation, 2 on a usage, API or download error, 3 on
-`--timeout`, 4 on interruption and 5 when it finds `needs_you` or
-`cant_run_anywhere` owned by the submitter. For an actionable hold, resolve it
-and repeat the wait with the same IDs. After timeout or interruption, wait
-again with those IDs. A wait ending early leaves the jobs in the queue.
+`--timeout`, 4 on interruption and 5 when it finds `needs_you`,
+`parity_required` or `cant_run_anywhere`, the holds a submitter fixes. For an
+actionable hold, resolve it and repeat the wait with the same IDs. After
+timeout or interruption, wait again with those IDs. A wait ending early
+leaves the jobs in the queue.
 
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.
@@ -70,10 +72,13 @@ observed by the planner.
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
+| `parity_required` | consumer | The project hasn't approved this kind of machine. Compare outputs with the reference, then [record approval](portability.md). |
 | `cant_run_anywhere` | consumer | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `darwin_job_repair` | mycelium | Plain macOS accounts are withheld. Wait for the worker’s next automatic repair. |
 | `darwin_job_cleanup` | operator | The same repair step failed again. Give the operator the job ID and hold. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
+| `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
+| `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
 | `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
@@ -87,10 +92,8 @@ host reports `installer_stop_failed` for a foreground or background
 installer, give the operator the host hold so they can drain the worker,
 inspect the failed stop, and confirm cleanup before resuming.
 
-`custody_unconfirmed` names earlier attempts whose reservations still need
-exact release evidence. Give the fleet operator the machine and attempt IDs
-from the hold. The compact machine status counts ended or expired attempts
-awaiting release under `release_pending`.
+The compact machine status counts ended or expired attempts awaiting release
+under `release_pending`.
 
 ## Why an attempt ended
 
@@ -200,15 +203,11 @@ the loss in its history. A command failure still ends the job.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
 - `release_confirmed: true`: the attempt provably released its machine.
-  Absent is not proof. It replaces r6.77's `execution_release`; the cancel
-  reply's `release` (`pending`, `confirmed`, `not_applicable`) covers every
-  attempt of a cancelled job.
+  Absent is not proof. The cancel reply's `release` (`pending`, `confirmed`,
+  `not_applicable`) covers every attempt of a cancelled job.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs,
   from its first grant. It stays after the job succeeds, fails or is cancelled;
   cite this `digest` as the exact extension a finished job ran.
-An installer that exhausts its background RAM allocation can retry when a
-fresh reading supports a larger allocation.
-
 - `environment_preparation`: the worker preparing the next missing recipe
   and its state. A route needs its main and sidecar images ready before it
   can receive a grant. If a worker loses build isolation, the job can use
@@ -217,6 +216,8 @@ fresh reading supports a larger allocation.
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
+  An installer that exhausts its background RAM allocation can retry when a
+  fresh reading supports a larger allocation.
 - `memory_attempts[]`, one per attempt in order:
   - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
     `combined_host_gb` on unified memory. Declare from these.
@@ -226,8 +227,8 @@ fresh reading supports a larger allocation.
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
 
-r6.77's `storage_attempts` has no successor. Mycelium learns each job's disk
-use; give hints or a hard `min_scratch_bytes` in `advanced.disk`.
+Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
+in `advanced.disk`.
 
 ## Failed jobs
 

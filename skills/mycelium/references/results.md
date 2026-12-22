@@ -1,6 +1,6 @@
 # Results
 
-Detail for "Results" in [the guide](../SKILL.md#submit-and-get-the-result).
+Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
@@ -21,9 +21,6 @@ Don't exit 0 just to return logs. Declare
 Each path is one regular file in the work folder; a folder, symlink or missing
 file is skipped. A failed attempt publishes them as `kept/NAME`, fetched with
 `myce result JOB_ID --attempt N --out DIR`.
-
-An adapter with r6.77's `advanced.diagnostics` fails with `adapter_invalid`.
-Move each `diagnostics.reports` entry into `advanced.keep_on_failure` as is.
 
 ## Standalone files
 
