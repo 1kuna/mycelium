@@ -25,6 +25,7 @@ type preparation struct {
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
 	confirmPSI   <-chan time.Time
+	unpairedPSI  bool                     // a quiet event arrived unpaired and still needs its own confirmation
 	installer    string                   // custody group of the latest installer step
 	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
 	othersQuiet  bool                     // their stalls alone would not have raised the latest event
@@ -448,27 +449,43 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to actual host pressure, and wait for paired evidence
 	// before using the attempt commitments to stop a build.
-	diskLow := !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
-		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
-	})
 	var reason string
 	if p.confirmPSI != nil {
-		// Lost evidence, lost room or a renewed alert that reached anyone
-		// but the installer ends the grace period. Only a paired probe
-		// after the kernel window clears it.
+		// Lost room or a renewed alert that reached anyone but the
+		// installer ends the grace period. Only a paired probe after the
+		// kernel window clears it.
 		room, proven := w.buildHeadroom(s, false)
 		switch {
-		case s.MemoryStale || !hasRAM:
+		case !hasRAM:
 			reason = "missing_confirmation"
+		case s.MemoryStale:
+			// A launch in progress hides only the attempts' commitments.
+			// Act on what the host still shows. Otherwise the deadline
+			// already running bounds the wait for a paired reading.
+			for _, pool := range s.Pools {
+				if pool.Name != "ram" {
+					continue
+				}
+				if pool.FreeBytes <= pool.AdmissionReserve() {
+					reason = "reduced_headroom"
+				} else if pool.Pressure && !p.othersQuiet {
+					reason = "renewed_pressure"
+				}
+				p.unpairedPSI = p.unpairedPSI || pool.Pressure
+			}
 		case !proven || room == 0:
 			reason = "reduced_headroom"
 			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
 				reason = "renewed_pressure"
-				if !diskLow && p.othersQuiet && w.canConfirmPressure(s, p) {
+				if p.othersQuiet && w.canConfirmPressure(s, p) {
 					w.confirmPressure(p)
 					return
 				}
 			}
+		case p.unpairedPSI && !w.setupPSIUntil.IsZero():
+			// Paired evidence shows room for the event a launch hid.
+			w.confirmPressure(p)
+			return
 		}
 		if w.setupPSIUntil.IsZero() {
 			p.confirmPSI = nil
@@ -481,32 +498,30 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 		}
 	} else if hasRAM && w.preparationRAM(s) == 0 {
 		reason = "ram"
-		if !diskLow && w.canConfirmPressure(s, p) {
+		if w.canConfirmPressure(s, p) {
 			w.confirmPressure(p)
 			return
 		}
 	}
-	// Ordinary installers can outgrow their estimate. Isolated installers
-	// write into backing allocated by the sweeper before they run.
 	if reason != "" {
 		w.interruptPreparation(p, s, reason, errPreparationPressure)
-	} else if diskLow {
-		w.interruptPreparation(p, s, "disk", errPreparationPressure)
 	}
 }
 
-// Each pulse needs its own paired confirmation before the deadline. The
-// caller holds w.mu.
+// Each pulse needs its own paired confirmation before the deadline, one
+// period after its window. The caller holds w.mu.
 func (w *worker) confirmPressure(p *preparation) {
-	timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
-	p.confirmPSI = timeout
+	timeout := w.clock.After(w.setupPSIUntil.Sub(w.clock.Now()) + w.period)
+	p.confirmPSI, p.unpairedPSI = timeout, false
 	go func() {
 		select {
 		case <-p.ctx.Done():
 		case <-timeout:
 			w.mu.Lock()
 			if p.confirmPSI == timeout && w.preparation == p {
-				w.interruptPreparation(p, w.sample, "confirmation_timeout", errPreparationPressure)
+				s := w.sample
+				s.MemoryStale = w.memoryStaleLocked()
+				w.interruptPreparation(p, s, "confirmation_timeout", errPreparationPressure)
 			}
 			w.mu.Unlock()
 		}

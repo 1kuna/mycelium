@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -424,6 +425,8 @@ type fakeProber struct {
 	sample      contract.Sample
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 	entered     chan struct{} // receipt of a blocked read
+	hostGate    chan struct{} // set: Sample blocks here after its memory reading
+	pulse       bool          // a pressure event the next memory reading consumes
 	memoryReads int
 }
 
@@ -438,7 +441,26 @@ func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
 	}, nil
 }
 
-func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	s, err := p.read(ctx)
+	if err != nil {
+		return s, err
+	}
+	memory(s)
+	p.mu.Lock()
+	gate := p.hostGate
+	p.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return contract.Sample{}, ctx.Err()
+		}
+	}
+	return s, nil
+}
+
+func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	p.mu.Lock()
 	gate, entered := p.gate, p.entered
 	p.mu.Unlock()
@@ -455,16 +477,21 @@ func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
+	if p.pulse {
+		p.pulse = false
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].Pressure = true
+	}
 	s.At = p.clock.Now()
 	s.Owner.Pause = p.pause
 	return s, nil
 }
 
-func (p *fakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	p.memoryReads++
 	p.mu.Unlock()
-	return p.Sample(ctx, attempts)
+	return p.read(ctx)
 }
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }

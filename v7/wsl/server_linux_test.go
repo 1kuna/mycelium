@@ -247,8 +247,11 @@ func (p guestProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
 	return inv, err
 }
 
-func (p guestProbe) Sample(ctx context.Context, procs []contract.Process) (contract.Sample, error) {
-	s, err := p.Prober.Sample(ctx, procs)
+func (p guestProbe) Sample(ctx context.Context, procs []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.Prober.Sample(ctx, procs, func(s contract.Sample) { memory(p.withGuest(s, procs)) })
+}
+
+func (p guestProbe) withGuest(s contract.Sample, procs []contract.Process) contract.Sample {
 	s.Pools = append(s.Pools, contract.Pool{Name: RAMPool, CapacityBytes: 4 << 30, FreeBytes: 4 << 30})
 	if len(procs) > 0 {
 		for i, pool := range s.Pools {
@@ -257,7 +260,7 @@ func (p guestProbe) Sample(ctx context.Context, procs []contract.Process) (contr
 			}
 		}
 	}
-	return s, err
+	return s
 }
 
 type guestAdmission struct {

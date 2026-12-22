@@ -177,11 +177,17 @@ type worker struct {
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
+	// memoryRead is held from a memory reading to its application. Reading
+	// consumes the pressure event, so readings apply once and in order.
+	memoryRead        sync.Mutex
 	memoryProbes      int    // a read in progress can supersede the last sample
 	memoryFailed      bool   // the last read did not produce paired evidence
 	memoryGeneration  uint64 // custody paired with the published memory sample
 	diskFailed        bool   // the last full sample failed, so the disk reading predates it
+	hostProbes        int    // full samples in progress, past or before their memory reading
+	awaitingHost      bool   // no full sample has published since this process started
 	reportFreshMemory bool   // the last check-in needs a newer memory reading
+	reportFreshHost   bool   // the last check-in went out during a full sample
 	probeGeneration   uint64 // changes invalidate a probe in flight
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
@@ -268,8 +274,9 @@ func (w *worker) run(ctx context.Context) error {
 		stopMaintenance()
 		<-maintained
 	}()
-	// Send recovered custody even if the first device memory reading blocks.
-	// The queue withholds new placements until it sees the RAM pool.
+	// Send recovered custody even if the first full sample blocks. The queue
+	// withholds new placements until it sees RAM and disk evidence.
+	w.awaitingHost = true
 	go w.sampleLoop(sampling)
 	if watcher, ok := w.cfg.API.(interface {
 		WatchCheckins(context.Context, contract.WorkerSession, func())
@@ -475,38 +482,40 @@ func (w *worker) requestSample() {
 // sampleLoop takes a sample every check-in period and on each host signal,
 // apart from the check-ins. A probe can block for as long as its own
 // timeout: nvidia-smi waits on the driver while a large unified-memory
-// model load holds it (#2928). Check-ins meanwhile carry the last finished
-// sample, and the machine stays alive to the queue.
+// model load holds it (#2928), and inventory and disk readings wait on a
+// busy volume. Check-ins meanwhile carry the last finished sample, and the
+// machine stays alive to the queue.
 //
-// While a tree runs, a memory-only sample every MemoryPeriod supplies
-// the high-water marks and the readings for the immediate RAM stop.
+// Full samples run beside the loop, one at a time, so memory readings go on
+// while one is blocked. While a tree runs, a memory-only sample every
+// MemoryPeriod supplies the high-water marks and the readings for the
+// immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context) {
-	full := true
-	var sampled time.Time // when the last full sample finished
+	full, tick := true, false
+	var running chan struct{} // closes when the full sample in progress ends
+	var sampled time.Time     // when the last full sample finished
 	for {
 		w.mu.Lock()
-		asleep, readInv := w.asleep, w.readInv
-		w.readInv = false
+		asleep := w.asleep
 		w.mu.Unlock()
-		if !asleep {
-			began := w.clock.Now()
-			full = full || began.Sub(sampled) >= w.currentPeriod()
-			if readInv {
-				w.refreshInventory(ctx)
-			}
-			w.observe(ctx, full)
-			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
-				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
-			}
-			if full {
-				if sampled.IsZero() {
-					w.poke()
-				}
-				sampled = w.clock.Now()
-			}
+		switch period := w.currentPeriod(); {
+		case asleep:
+		case running == nil && (full || w.clock.Now().Sub(sampled) >= period):
 			full = false
+			done := make(chan struct{})
+			running = done
+			go func() {
+				defer close(done)
+				w.sampleHost(ctx)
+			}()
+		case full || tick:
+			w.observe(ctx, false) // a signal during a full sample still needs fresh memory now
 		}
-		wait := w.currentPeriod() - w.clock.Now().Sub(sampled)
+		tick = false
+		wait := w.currentPeriod()
+		if running == nil && !asleep {
+			wait -= w.clock.Now().Sub(sampled)
+		}
 		if w.watchingMemory() {
 			wait = min(wait, contract.MemoryPeriod)
 		}
@@ -515,8 +524,27 @@ func (w *worker) sampleLoop(ctx context.Context) {
 			return
 		case <-w.sampleWake:
 			full = true
+		case <-running:
+			running, sampled = nil, w.clock.Now()
 		case <-w.clock.After(wait):
+			tick = true
 		}
+	}
+}
+
+// sampleHost takes one full sample, after any inventory refresh it needs.
+func (w *worker) sampleHost(ctx context.Context) {
+	began := w.clock.Now()
+	w.mu.Lock()
+	readInv := w.readInv
+	w.readInv = false
+	w.mu.Unlock()
+	if readInv {
+		w.refreshInventory(ctx)
+	}
+	w.observe(ctx, true)
+	if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
+		log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous host reading", took.Round(time.Millisecond), period)
 	}
 }
 
@@ -1185,34 +1213,34 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 }
 
 // observe takes one sample, or with full false only the memory reading, and
-// applies the worker's own rules to it: owner freeze and thaw (MY-65,
-// MY-72) on a full sample and memory v2 R4's immediate stop on both.
+// applies the worker's own rules to it: memory v2 R4's immediate stop as soon
+// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
+// MY-72) once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
-	type attemptFiles struct {
-		a          *attempt
-		progress   *contract.ProgressReport
-		checkpoint *contract.FileCheckpoint
-	}
 	if full {
 		w.checkRecoveredExits()
 	}
+	w.memoryRead.Lock()
+	unlock := sync.OnceFunc(w.memoryRead.Unlock)
+	defer unlock()
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
-	var ready, cached []string
-	var builds map[string]contract.EnvironmentPreparation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	setupRead := w.setupRead
 	began := w.clock.Now()
 	w.memoryProbes++
+	if full {
+		w.hostProbes++
+	}
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
-	var read []attemptFiles
+	var live []*attempt
 	for _, a := range w.attempts {
 		if a.live() {
 			procs = append(procs, a.proc)
-			read = append(read, attemptFiles{a: a})
+			live = append(live, a)
 		} else if a.supervisor != nil {
 			procs = append(procs, a.supervisor)
 			if steps == nil {
@@ -1222,7 +1250,24 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 	}
 	w.mu.Unlock()
+	// A reading that straddled a launch cannot pair the host with its
+	// attempts. The caller holds w.mu.
+	pairedLocked := func() bool {
+		if paired && probeGeneration == w.probeGeneration {
+			return true
+		}
+		if w.unpaired == 0 {
+			w.requestSample()
+		}
+		return false
+	}
+	applied := false
 	apply := func(s contract.Sample) {
+		defer unlock()
+		w.attributePressure(s)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		applied = true
 		w.memoryProbes--
 		if steps != nil {
 			s.Attempts = slices.Clone(s.Attempts)
@@ -1232,63 +1277,46 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				}
 			}
 		}
-		// Keep local pressure and owner rules active even when this probe
+		// Keep local pressure and memory rules active even when this probe
 		// straddled a launch and cannot establish room for another grant.
-		if !paired || probeGeneration != w.probeGeneration {
+		if !pairedLocked() {
 			s.MemoryStale = true
-			if w.unpaired == 0 {
-				w.requestSample()
-			}
-		}
-		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
-			w.diskReady, w.diskCached = ready, cached
-			w.diskBuilds = builds
 		}
 		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
 			w.setupPSIUntil = time.Time{}
 		}
-		w.applyLocked(s, full, idle && generation == w.owners.generation)
+		w.applyLocked(s, idle && generation == w.owners.generation)
 		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
 			close(setupRead)
 			w.setupRead = nil
 		}
 	}
-	if !full {
-		s, err := w.cfg.Prober.Memory(ctx, procs)
-		if err != nil {
-			w.mu.Lock()
-			w.memoryProbes--
-			w.memoryFailed = true
-			w.mu.Unlock()
-			log.Printf("worker: memory reading: %v", err)
-			return
-		}
-		w.attributePressure(s)
-		w.mu.Lock()
-		defer w.mu.Unlock()
+	var s contract.Sample
+	var err error
+	if full {
+		s, err = w.cfg.Prober.Sample(ctx, procs, apply)
+	} else if s, err = w.cfg.Prober.Memory(ctx, procs); err == nil {
 		apply(s)
-		return
 	}
-	// Small local files the job writes, read outside the lock. A file that
-	// vanished because the attempt just ended reads as unknown.
-	for i := range read {
-		a := read[i].a
-		read[i].progress = readProgress(a.dirs, w.clock.Now())
-		if a.launch.Resumable {
-			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
-		}
-	}
-	s, err := w.cfg.Prober.Sample(ctx, procs)
 	if err != nil {
 		w.mu.Lock()
-		w.memoryProbes--
-		w.memoryFailed = true
-		w.diskFailed = true
+		if !applied {
+			w.memoryProbes--
+			w.memoryFailed = true
+		}
+		if full {
+			w.hostProbes--
+			w.diskFailed = true
+		}
 		w.mu.Unlock()
-		log.Printf("worker: sample: %v", err)
+		log.Printf("worker: sample (full %t): %v", full, err)
 		return
 	}
-	w.attributePressure(s)
+	if !full {
+		return
+	}
+	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	if s.HasVolumeLedger() {
 		// Only credit content published before this free-space reading.
 		// Inventory and receipts advance together on a full sample.
@@ -1310,20 +1338,39 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 	}
 	s.LocalProcesses = nil
+	// Small local files the job writes, read outside the lock. A file that
+	// vanished because the attempt just ended reads as unknown.
+	type attemptFiles struct {
+		progress   *contract.ProgressReport
+		checkpoint *contract.FileCheckpoint
+	}
+	read := make([]attemptFiles, len(live))
+	for i, a := range live {
+		read[i].progress = readProgress(a.dirs, w.clock.Now())
+		if a.launch.Resumable {
+			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, f := range read {
-		if f.progress != nil { // a missing or invalid file keeps the last good report
-			f.a.progress = f.progress
+	w.hostProbes--
+	for i, a := range live {
+		if read[i].progress != nil { // a missing or invalid file keeps the last good report
+			a.progress = read[i].progress
 		}
-		f.a.checkpoint = f.checkpoint
+		a.checkpoint = read[i].checkpoint
 	}
-	apply(s)
+	matched := pairedLocked()
+	if matched || w.cfg.Cluster == "" && probeGeneration == w.probeGeneration {
+		w.diskReady, w.diskCached = ready, cached
+		w.diskBuilds = builds
+	}
+	w.applyHostLocked(s, matched || w.cfg.Cluster == "")
 }
 
-// applyLocked takes the sample's attempt readings and applies the owner
-// rule (on a full sample) and the memory rule.
-func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+// applyLocked takes a memory reading's pools and attempts and applies the
+// memory rule. It leaves the last host reading in place.
+func (w *worker) applyLocked(s contract.Sample, idle bool) {
 	paired := w.cfg.Cluster == "" || !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
@@ -1389,26 +1436,41 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if paired {
 		w.memoryGeneration = w.probeGeneration
 		if w.cfg.Cluster != "" {
-			s.Sequence = w.sample.Sequence + 1
+			w.sample.Sequence++
 		}
-		if full {
-			w.sample = s
-			w.diskFailed = false
-		} else {
-			w.sample.Sequence = s.Sequence
-			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
-		}
-		if w.refreshRAM || w.reportFreshMemory {
+		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
+		w.sample.MemoryStale = s.MemoryStale
+		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
 			w.refreshRAM, w.reportFreshMemory = false, false
 			w.poke()
 		}
 	}
-	before := w.phasesLocked()
-	if full {
-		w.ownerRule(s)
+}
+
+// applyHostLocked takes the rest of a full sample. Its memory part was
+// applied when it was read, and newer readings may have followed.
+func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
+	if p := w.preparation; p != nil && !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
+	}) {
+		// Ordinary installers can outgrow their estimate. Isolated installers
+		// write into backing allocated by the sweeper before they run.
+		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
 	}
+	if publish {
+		last := w.sample
+		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		w.sample = s
+		w.diskFailed = false
+		if w.awaitingHost || w.reportFreshHost {
+			w.awaitingHost, w.reportFreshHost = false, false
+			w.poke()
+		}
+	}
+	before := w.phasesLocked()
+	w.ownerRule(s)
 	if !maps.Equal(before, w.phasesLocked()) {
 		w.poke() // report a freeze, thaw or stop now, not at the next period
 	}
@@ -1628,6 +1690,7 @@ func (w *worker) checkin() contract.Checkin {
 	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
 	c.Sample.MemoryStale = w.memoryStaleLocked()
 	w.reportFreshMemory = c.Sample.MemoryStale
+	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory
 		_, inv.ResidentStages = w.cfg.API.(contract.PipelineControl)
@@ -1665,7 +1728,7 @@ func (w *worker) checkin() contract.Checkin {
 }
 
 func (w *worker) memoryStaleLocked() bool {
-	return w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
+	return w.awaitingHost || w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
 }
 
 // Probe only tools named by jobs. Keep watching those names after a trial
