@@ -52,7 +52,9 @@ fi
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  go test -json -count=1 -vet=off ${test_io[@]+"${test_io[@]}"} "$@"
+  # Core alone takes minutes. Leave room for a busy signing Mac.
+  # A caller's later -timeout wins.
+  go test -json -count=1 -vet=off -timeout=30m ${test_io[@]+"${test_io[@]}"} "$@"
 }
 release_linux_tests() {
   # The signer already ran the common tests, including bulk load checks.

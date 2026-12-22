@@ -49,7 +49,9 @@ func runTests(m *testing.M) int {
 	defer os.RemoveAll(bin)
 	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(`#!/bin/sh
 set -eu
-if [ "$1" = pip ]; then
+if [ "$1 $2" = "pip compile" ]; then
+    exit 1 # no registry to plan from, so the worker installs directly
+elif [ "$1" = pip ]; then
     mkdir -p "$UV_CACHE_DIR"
     printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
