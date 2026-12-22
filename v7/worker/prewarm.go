@@ -28,7 +28,9 @@ type preparation struct {
 	unpairedPSI  bool                     // a quiet event arrived unpaired and still needs its own confirmation
 	installer    string                   // custody group of the latest installer step
 	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
-	othersQuiet  bool                     // their stalls alone would not have raised the latest event
+	stallsAt     time.Time
+	stallDetail  string
+	othersQuiet  bool // their stalls alone would not have raised the latest event
 	phase        string
 	stopEvidence string
 	disk         contract.BuildDiskWait
@@ -59,6 +61,9 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	}
 	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d others_quiet=%t",
 		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts), p.othersQuiet)
+	if ram.Pressure {
+		p.stopEvidence += p.stallDetail
+	}
 	p.cancel(cause)
 }
 
@@ -557,12 +562,25 @@ func (w *worker) attributePressure(s contract.Sample) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var stalled time.Duration
+	now := w.clock.Now()
+	var stalled, largest time.Duration
 	for group, total := range stalls {
-		stalled += max(0, total-p.stalls[group])
+		delta := max(0, total-p.stalls[group])
+		stalled += delta
+		largest = max(largest, delta)
+	}
+	// A missing baseline cannot distinguish cumulative counters from new
+	// stalls. Keep cgroup names (which can identify workloads) out of logs.
+	switch {
+	case stalls == nil:
+		p.stallDetail = " stall_interval=unreadable"
+	case p.stalls == nil:
+		p.stallDetail = " stall_interval=no_baseline"
+	default:
+		p.stallDetail = fmt.Sprintf(" stall_interval=%s other_stalls=%s largest_stall=%s", now.Sub(p.stallsAt), stalled, largest)
 	}
 	p.othersQuiet = stalls != nil && p.stalls != nil && stalled < contract.LinuxPressureStall
-	p.stalls = stalls
+	p.stalls, p.stallsAt = stalls, now
 }
 
 // Both ordinary and isolated background installers run with the admitted

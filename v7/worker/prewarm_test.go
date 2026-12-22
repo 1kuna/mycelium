@@ -748,16 +748,17 @@ func TestInstallerPressureAttribution(t *testing.T) {
 	const gib = 1 << 30
 	stall := contract.LinuxPressureStall
 	for _, tc := range []struct {
-		name   string
-		change func(*harness, *stallRunner, *contract.Sample)
-		launch uint64 // expected RAM of a launch that waits behind the pulses
-		reason string // empty: the installer keeps running
+		name     string
+		change   func(*harness, *stallRunner, *contract.Sample)
+		launch   uint64 // expected RAM of a launch that waits behind the pulses
+		evidence string
+		reason   string // empty: the installer keeps running
 	}{
 		{name: "kernel and installer stalls only"},
 		{name: "stalled neighbor", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
 			r.stalls["attempt"] += stall
 		}},
-		{name: "stall shared by neighbors", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
+		{name: "stall shared by neighbors", evidence: "stall_interval=2s other_stalls=50ms largest_stall=25ms", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) {
 			r.stalls["attempt"] += stall / 2
 			r.stalls["queue"] += stall / 2
 		}},
@@ -765,7 +766,7 @@ func TestInstallerPressureAttribution(t *testing.T) {
 			r.stalls["started"] = stall
 		}},
 		{name: "neighbor exited", change: func(_ *harness, r *stallRunner, _ *contract.Sample) { delete(r.stalls, "attempt") }},
-		{name: "unreadable stalls", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) { r.stalls = nil }},
+		{name: "unreadable stalls", evidence: "stall_interval=unreadable", reason: "renewed_pressure", change: func(_ *harness, r *stallRunner, _ *contract.Sample) { r.stalls = nil }},
 		{name: "at reserve", reason: "renewed_pressure", change: func(_ *harness, _ *stallRunner, s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib }},
 		{name: "neighbors may still grow", reason: "renewed_pressure", change: func(_ *harness, _ *stallRunner, s *contract.Sample) {
 			s.Pools[0].FreeBytes = 6 * gib
@@ -848,6 +849,9 @@ func TestInstallerPressureAttribution(t *testing.T) {
 					pulse()
 				}
 				if tc.reason != "" {
+					if !strings.Contains(p.stopEvidence, tc.evidence) {
+						t.Fatalf("missing %q in %s", tc.evidence, p.stopEvidence)
+					}
 					if context.Cause(p.ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason="+tc.reason+" ") {
 						t.Fatalf("kept or misreported the installer: %v, %s", context.Cause(p.ctx), p.stopEvidence)
 					}
