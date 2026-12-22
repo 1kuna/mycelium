@@ -25,6 +25,9 @@ type preparation struct {
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
 	confirmPSI   <-chan time.Time
+	installer    string                   // custody group of the latest installer step
+	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
+	othersQuiet  bool                     // their stalls alone would not have raised the latest event
 	phase        string
 	stopEvidence string
 	disk         contract.BuildDiskWait
@@ -53,8 +56,8 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	if p.registryWait {
 		phase = "registry_wait"
 	}
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d",
-		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts))
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d others_quiet=%t",
+		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts), p.othersQuiet)
 	p.cancel(cause)
 }
 
@@ -195,6 +198,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	}
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight, BuildReceipt: receipt,
+		PrepareStep: func(spec *contract.ProcessSpec) func() {
+			spec.Observe = func(step contract.Process) {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				p.installer = step.Custody().Group
+			}
+			return func() {}
+		},
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
 			p.phase = phase
@@ -387,11 +398,11 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 }
 
 // Only a running memory-limited build can wait for confirmation. Ignore
-// the first PSI pulse for that calculation alone, never the reserve or
+// the PSI pulse for that calculation alone, never the reserve or
 // remaining growth of other attempts.
-func (w *worker) buildHeadroom(s contract.Sample, firstPulse bool) (uint64, bool) {
+func (w *worker) buildHeadroom(s contract.Sample, ignorePulse bool) (uint64, bool) {
 	for _, pool := range s.Pools {
-		if firstPulse {
+		if ignorePulse {
 			if !pool.Pressure {
 				continue
 			}
@@ -442,8 +453,9 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	})
 	var reason string
 	if p.confirmPSI != nil {
-		// A renewed alert, lost evidence or competing work ends the grace
-		// period. Only a paired probe after the kernel window clears it.
+		// Lost evidence, lost room or a renewed alert that reached anyone
+		// but the installer ends the grace period. Only a paired probe
+		// after the kernel window clears it.
 		room, proven := w.buildHeadroom(s, false)
 		switch {
 		case s.MemoryStale || !hasRAM:
@@ -452,6 +464,10 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 			reason = "reduced_headroom"
 			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
 				reason = "renewed_pressure"
+				if !diskLow && p.othersQuiet && w.canConfirmPressure(s, p) {
+					w.confirmPressure(p)
+					return
+				}
 			}
 		}
 		if w.setupPSIUntil.IsZero() {
@@ -466,19 +482,7 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	} else if hasRAM && w.preparationRAM(s) == 0 {
 		reason = "ram"
 		if !diskLow && w.canConfirmPressure(s, p) {
-			timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
-			p.confirmPSI = timeout
-			go func() {
-				select {
-				case <-p.ctx.Done():
-				case <-timeout:
-					w.mu.Lock()
-					if p.confirmPSI == timeout && w.preparation == p {
-						w.interruptPreparation(p, w.sample, "confirmation_timeout", errPreparationPressure)
-					}
-					w.mu.Unlock()
-				}
-			}()
+			w.confirmPressure(p)
 			return
 		}
 	}
@@ -491,8 +495,63 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	}
 }
 
+// Each pulse needs its own paired confirmation before the deadline. The
+// caller holds w.mu.
+func (w *worker) confirmPressure(p *preparation) {
+	timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
+	p.confirmPSI = timeout
+	go func() {
+		select {
+		case <-p.ctx.Done():
+		case <-timeout:
+			w.mu.Lock()
+			if p.confirmPSI == timeout && w.preparation == p {
+				w.interruptPreparation(p, w.sample, "confirmation_timeout", errPreparationPressure)
+			}
+			w.mu.Unlock()
+		}
+	}()
+}
+
+// The host's pressure event also counts the kernel's own page reclaim and
+// the installer's stalls. Neither means that running work lacks memory, and
+// restarting the installer repeats the writes behind both. Compare what
+// every other cgroup lost since the previous event with the stall that
+// raises one. An unreadable total proves nothing. Reads cgroup files, so
+// call it without w.mu, after the probe that consumed the event.
+func (w *worker) attributePressure(s contract.Sample) {
+	if !slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
+		return
+	}
+	w.mu.Lock()
+	p, installer := w.preparation, ""
+	if p != nil {
+		installer = p.installer
+	}
+	w.mu.Unlock()
+	reader, ok := w.cfg.Runner.(interface {
+		OtherMemoryStalls(group string) (map[string]time.Duration, error)
+	})
+	if !ok || installer == "" {
+		return
+	}
+	stalls, err := reader.OtherMemoryStalls(installer)
+	if err != nil {
+		log.Printf("worker: environment %.12q: attribute memory pressure: %v", p.key, err)
+		stalls = nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var stalled time.Duration
+	for group, total := range stalls {
+		stalled += max(0, total-p.stalls[group])
+	}
+	p.othersQuiet = stalls != nil && p.stalls != nil && stalled < contract.LinuxPressureStall
+	p.stalls = stalls
+}
+
 // Both ordinary and isolated background installers run with the admitted
-// memory limit. A second pulse, missing evidence or lost room stops either.
+// memory limit. Missing evidence or lost room stops either.
 func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
 	if p.admittedRAM == 0 || w.inventory.Kind.OS != "linux" || w.cfg.Node.Role == "interactive" || !w.inventory.RetainsData(0) {
 		return false

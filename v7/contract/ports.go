@@ -609,6 +609,10 @@ const MemoryPeriod = 200 * time.Millisecond
 // LinuxPressureWindow is the kernel PSI trigger's notification interval.
 const LinuxPressureWindow = 2 * time.Second
 
+// LinuxPressureStall is the full memory stall within that window that raises
+// a pressure event.
+const LinuxPressureStall = 50 * time.Millisecond
+
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
