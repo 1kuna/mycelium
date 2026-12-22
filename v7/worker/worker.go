@@ -1237,12 +1237,17 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
 	var live []*attempt
+	probed := make(map[contract.AttemptRef]contract.Process, len(w.attempts))
 	for _, a := range w.attempts {
+		tree := a.tree()
+		if tree == nil {
+			continue
+		}
+		procs = append(procs, tree)
+		probed[a.ref] = tree
 		if a.live() {
-			procs = append(procs, a.proc)
 			live = append(live, a)
-		} else if a.supervisor != nil {
-			procs = append(procs, a.supervisor)
+		} else {
 			if steps == nil {
 				steps = make(map[contract.AttemptRef]contract.AttemptRef)
 			}
@@ -1281,6 +1286,14 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		// straddled a launch and cannot establish room for another grant.
 		if !pairedLocked() {
 			s.MemoryStale = true
+		}
+		if p := w.preparation; p != nil {
+			p.endedTrees = nil
+			for ref, tree := range probed {
+				if a := w.attempts[ref]; a == nil || !a.holdsTree(tree) {
+					p.endedTrees = append(p.endedTrees, ref)
+				}
+			}
 		}
 		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
 			w.setupPSIUntil = time.Time{}

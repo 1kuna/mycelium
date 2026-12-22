@@ -146,6 +146,27 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+// tree is the process tree whose memory a probe charges to the attempt: its
+// command, or the setup step running before it.
+func (a *attempt) tree() contract.Process {
+	if a.live() {
+		return a.proc
+	}
+	return a.supervisor
+}
+
+// holdsTree reports whether the tree a probe measured is still the attempt's.
+// Custody also matches a supervisor that became the command. A setup step can
+// exit before its caller releases it. The caller holds worker.mu.
+func (a *attempt) holdsTree(probed contract.Process) bool {
+	tree := a.tree()
+	if tree == nil || tree.Custody() != probed.Custody() {
+		return false
+	}
+	timed, ok := tree.(treeTiming)
+	return a.live() || !ok || timed.TreeExitAt().IsZero()
+}
+
 // deviceUse counts the union of overlapping process lifetimes, excluding
 // staging, result publication and time spent waiting for a launch permit.
 // Changes happen under worker.mu at process start, adoption and exact exit.

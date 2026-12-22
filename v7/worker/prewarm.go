@@ -29,9 +29,11 @@ type preparation struct {
 	installer    string                   // custody group of the latest installer step
 	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
 	stallsAt     time.Time
-	firstEvent   bool // the latest event is this installer's first, so its totals had no baseline
+	noBaseline   bool // no recent totals preceded the latest event
 	stallDetail  string
-	othersQuiet  bool // their stalls alone would not have raised the latest event
+	othersQuiet  bool                  // their stalls alone would not have raised the latest event
+	lastRAM      contract.Pool         // latest raw reading, including ones too unpaired to publish
+	endedTrees   []contract.AttemptRef // attempts whose tree in the latest reading ended or changed before it applied
 	phase        string
 	stopEvidence string
 	disk         contract.BuildDiskWait
@@ -62,7 +64,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	}
 	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d others_quiet=%t",
 		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts), p.othersQuiet)
-	if ram.Pressure {
+	if ram.Pressure || reason == "confirmation_timeout" {
 		p.stopEvidence += p.stallDetail
 	}
 	p.cancel(cause)
@@ -451,6 +453,9 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	if p == nil {
 		return
 	}
+	if i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" }); i >= 0 {
+		p.lastRAM = s.Pools[i]
+	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to actual host pressure, and wait for paired evidence
@@ -529,8 +534,7 @@ func (w *worker) confirmPressure(p *preparation) {
 		case <-timeout:
 			w.mu.Lock()
 			if p.confirmPSI == timeout && w.preparation == p {
-				s := w.sample
-				s.MemoryStale = w.memoryStaleLocked()
+				s := contract.Sample{Pools: []contract.Pool{p.lastRAM}, MemoryStale: w.memoryStaleLocked()}
 				w.interruptPreparation(p, s, "confirmation_timeout", errPreparationPressure)
 			}
 			w.mu.Unlock()
@@ -584,7 +588,9 @@ func (w *worker) attributePressure(s contract.Sample) {
 	default:
 		p.stallDetail = fmt.Sprintf(" stall_interval=%s other_stalls=%s largest_stall=%s", now.Sub(p.stallsAt), stalled, largest)
 	}
-	p.firstEvent = p.stallsAt.IsZero()
+	// Totals older than one whole confirmation, or unreadable last time,
+	// cannot tell a neighbor's recent stall from old ones.
+	p.noBaseline = p.stalls == nil || now.Sub(p.stallsAt) > contract.LinuxPressureWindow+w.period
 	p.othersQuiet = stalls != nil && p.stalls != nil && stalled < contract.LinuxPressureStall
 	p.stalls, p.stallsAt = stalls, now
 }
@@ -604,12 +610,19 @@ func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
 
 // A launch in progress hides how much of its commitment already sits in the
 // free reading. Charging it in full can only understate the room, so room left
-// after that is enough to wait for a paired reading. The wait has one deadline,
-// and only that reading can clear or renew it. An installer's first event has
-// no earlier totals to blame a neighbor with, but it sets the baseline that
-// judges the next one. Known neighbor stalls or unreadable totals still stop
-// the build. The caller holds w.mu.
+// after that is enough to wait for a paired reading. A tree that ended during
+// the reading may have returned its memory to the free total already, so its
+// footprint earns no credit. The wait has one deadline, and only a paired
+// reading can clear or renew it. An event without recent totals cannot blame a
+// neighbor, but it sets the baseline that judges the next one. Recent neighbor
+// stalls or unreadable totals still stop the build. The caller holds w.mu.
 func (w *worker) canAwaitPairing(s contract.Sample, p *preparation) bool {
 	s.MemoryStale = false
-	return p.stalls != nil && (p.firstEvent || p.othersQuiet) && w.canConfirmPressure(s, p)
+	s.Attempts = slices.Clone(s.Attempts)
+	for i, r := range s.Attempts {
+		if slices.Contains(p.endedTrees, r.Ref) {
+			s.Attempts[i].Footprint = nil
+		}
+	}
+	return p.stalls != nil && (p.noBaseline || p.othersQuiet) && w.canConfirmPressure(s, p)
 }
