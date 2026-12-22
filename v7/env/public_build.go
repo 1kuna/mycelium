@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -505,7 +506,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 }
 
 func readWheelPlan(stage string, authored bool) (wheelPlan, error) {
-	data, err := os.ReadFile(filepath.Join(stage, wheelPlanFile))
+	data, err := confine.ReadFile(stage, wheelPlanFile, contract.RequestBodyLimit)
 	if err != nil {
 		return wheelPlan{}, err
 	}

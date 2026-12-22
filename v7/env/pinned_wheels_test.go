@@ -6,16 +6,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -369,6 +374,205 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+// uv stands in for the index on a direct install; the wheels are real.
+type directInstallRunner struct {
+	registryRunner
+	wheels string
+	direct int
+}
+
+func (r *directInstallRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if slices.Contains(spec.Command, "sync") && slices.Contains(spec.Command, "requirements.txt") {
+		r.direct++
+		spec.Command = append(slices.Clone(spec.Command), "--no-index", "--find-links", r.wheels)
+	}
+	return r.registryRunner.Start(ctx, spec)
+}
+
+// An archive directory the worker cannot write used to read as a registry
+// outage, which repeated the install until the job was canceled.
+func TestUnwritableWheelCacheInstallsDirectly(t *testing.T) {
+	need(t, "uv")
+	need(t, "python3")
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	home := t.TempDir()
+	python := run(t, home, "python3", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))")
+	wheels := map[string][]byte{"small-1.0-py3-none-any.whl": fixtureWheel(t, "small"), "large-1.0-py3-none-any.whl": fixtureWheel(t, "large")}
+	useRegistry(t, &wheelRegistry{files: wheels})
+	links := t.TempDir()
+	for name, data := range wheels {
+		mustWrite(t, filepath.Join(links, name), data, 0600)
+	}
+	runner := &directInstallRunner{registryRunner: registryRunner{plan: registryPlan(wheels)}, wheels: links}
+	cache := New(t.TempDir(), files.NewSweeper(0), runner).(*Cache)
+	archives := filepath.Join(cache.public.root, publicWheelDir)
+	if err := os.MkdirAll(archives, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(archives, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(archives, 0700) })
+	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "requirements.txt", Python: python,
+		Files: map[string][]byte{"requirements.txt": []byte("small==1.0\nlarge==1.0\n")}}
+	recipe.PublicPackages = publicPythonRecipe(recipe)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	act, err := cache.Prepare(ctx, contract.EnvRequest{Recipe: recipe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Release(act.Key)
+	if runner.direct != 1 {
+		t.Fatalf("uv installed directly %d times", runner.direct)
+	}
+	for _, name := range []string{"small", "large"} {
+		if out := run(t, home, filepath.Join(act.Dir, "venv", "bin", name)); out != "1.0" {
+			t.Fatalf("installed %s printed %q", name, out)
+		}
+	}
+}
+
+func TestWheelFailureClassification(t *testing.T) {
+	const name = "fixture-1.0-py3-none-any.whl"
+	payload := []byte(strings.Repeat("verified wheel ", 100))
+	wheel, err := publicWheel("https://files.pythonhosted.org/packages/"+name, fmt.Sprintf("%x", sha256.Sum256(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	respond := func(status int, body io.Reader) *http.Response {
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(body), ContentLength: int64(len(payload))}
+	}
+	open := func(t *testing.T, c *Cache, transport wheelTransport) error {
+		t.Helper()
+		http.DefaultTransport = transport
+		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+		if err == nil {
+			f.Close()
+			t.Fatal("download succeeded")
+		}
+		return err
+	}
+	newCache := func(t *testing.T) *Cache {
+		return newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
+	}
+	type exchange struct {
+		title     string
+		transport wheelTransport
+		transient bool
+	}
+	cases := []exchange{
+		{"connection refused", func(*http.Request) (*http.Response, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		}, true},
+		{"error naming a signed URL", func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection lost to https://example.invalid/?sig=secret")
+		}, true},
+		{"connection reset", func(*http.Request) (*http.Response, error) {
+			return respond(200, io.MultiReader(bytes.NewReader(payload[:300]), errorReader{})), nil
+		}, true},
+		{"short body", func(*http.Request) (*http.Response, error) {
+			return respond(200, bytes.NewReader(payload[:300])), nil
+		}, true},
+		{"stalled body", func(r *http.Request) (*http.Response, error) {
+			return respond(200, stalledReader{r.Context()}), nil
+		}, true},
+		{"stalled headers", func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}, true},
+		{"untrusted certificate", func(*http.Request) (*http.Response, error) {
+			return nil, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+		}, false},
+		{"malformed redirect", func(*http.Request) (*http.Response, error) {
+			res := respond(302, http.NoBody)
+			res.Header.Set("Location", "https://%zz/?sig=secret")
+			return res, nil
+		}, false},
+		{"wrong bytes", func(*http.Request) (*http.Response, error) {
+			return respond(200, bytes.NewReader(bytes.Repeat([]byte("x"), len(payload)))), nil
+		}, false},
+	}
+	for status, transient := range map[int]bool{400: false, 403: false, 404: false, 410: false, 408: true, 425: true, 429: true, 500: true, 503: true, 507: true} {
+		cases = append(cases, exchange{fmt.Sprintf("HTTP %d", status), func(*http.Request) (*http.Response, error) {
+			return respond(status, http.NoBody), nil
+		}, transient})
+	}
+	for _, tc := range cases {
+		t.Run(tc.title, func(t *testing.T) {
+			c := newCache(t)
+			synctest.Test(t, func(t *testing.T) {
+				err := open(t, c, tc.transport)
+				if transientWheelFailure(err) != tc.transient {
+					t.Fatalf("transient = %t: %v", !tc.transient, err)
+				}
+				if strings.Contains(err.Error(), "secret") {
+					t.Fatalf("failure names a signed URL: %v", err)
+				}
+				if strings.HasPrefix(tc.title, "stalled") && !errors.Is(err, errWheelStalled) {
+					t.Fatalf("stall reported as %v", err)
+				}
+			})
+			if exists(filepath.Join(c.root, publicWheelDir, wheel.digest)) {
+				t.Fatal("a failed download reached the verified cache")
+			}
+		})
+	}
+	whole := wheelTransport(func(*http.Request) (*http.Response, error) { return respond(200, bytes.NewReader(payload)), nil })
+	t.Run("local write", func(t *testing.T) {
+		http.DefaultTransport = whole
+		path := filepath.Join(t.TempDir(), "archive")
+		mustWrite(t, path, nil, 0600)
+		f, err := os.Open(path) // read-only, so the kernel refuses the write
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := newCache(t).fetchWheel(t.Context(), wheel, f, sha256.New(), 0, 0); err == nil || transientWheelFailure(err) {
+			t.Fatalf("failed local write: %v", err)
+		}
+	})
+	t.Run("publish rename", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		c := newCache(t)
+		dir := filepath.Join(c.root, publicWheelDir)
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+		err := open(t, c, func(r *http.Request) (*http.Response, error) {
+			if err := os.Chmod(dir, 0500); err != nil { // the partial file is already open
+				t.Error(err)
+			}
+			return whole(r)
+		})
+		if !errors.Is(err, os.ErrPermission) || transientWheelFailure(err) {
+			t.Fatalf("failed rename: %v", err)
+		}
+	})
+	t.Run("unreadable archive", func(t *testing.T) {
+		f, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close() // Stat now fails
+		var entry servedWheel
+		if entry.settle(f, nil); entry.err == nil || entry.file != nil || transientWheelFailure(entry.err) {
+			t.Fatalf("uninspectable archive: %+v", entry)
+		}
+	})
+}
+
+type stalledReader struct{ context.Context }
+
+func (r stalledReader) Read([]byte) (int, error) {
+	<-r.Done()
+	return 0, r.Err()
+}
 
 func TestPinnedPlanEnforcesAuthoredHashes(t *testing.T) {
 	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)

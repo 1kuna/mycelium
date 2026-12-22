@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -106,16 +105,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 // readPinnedPlan parses uv's plan and drops every candidate the author's
 // hashes exclude. uv compile reports hashes without enforcing them.
 func readPinnedPlan(dir, requirements string) (wheelPlan, error) {
-	f, err := confine.Open(dir, wheelPlanFile)
-	if err != nil {
-		return wheelPlan{}, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return wheelPlan{}, err
-	}
-	plan, err := parseWheelPlan(data, false)
+	plan, err := readWheelPlan(dir, false)
 	if err != nil {
 		return wheelPlan{}, err
 	}

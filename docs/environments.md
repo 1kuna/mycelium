@@ -150,8 +150,9 @@ verified archive by SHA-256, along with the bytes of unfinished ones, so the
 next install on that worker continues where the last one stopped. An archive
 reaches uv only after its whole digest matches. The archives count against
 the disk floor and are evicted like other cache entries. uv downloads
-directly when a pin needs a source build or another index, or when there is
-no room to keep the archives. `uv.lock` installs outside verified wheel
+directly when a pin needs a source build or another index, or when the
+worker cannot keep the archives, for example with no room or an unwritable
+cache directory. `uv.lock` installs outside verified wheel
 images, and attempts that own their whole cache, also use uv directly.
 
 If a Linux worker cannot create a launch view for an authored wheel lock

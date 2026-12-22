@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -36,10 +37,18 @@ const wheelReadTimeout = 30 * time.Second
 
 var errWheelStalled = errors.New("wheel download made no progress")
 
+// wheelTransferError marks a registry or connection failure that a repeated
+// request can clear. Anything unmarked, such as a cache directory the worker
+// cannot write, would fail the same way again, so uv downloads directly.
+type wheelTransferError struct{ error }
+
+func (e *wheelTransferError) Unwrap() error { return e.error }
+
 type servedWheel struct {
 	wheel directWheel
 	done  chan struct{}
 	file  *os.File
+	size  int64
 	err   error
 	held  bool
 }
@@ -120,20 +129,15 @@ func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, u
 			http.Error(out, "wheel verification or download failed", status)
 			return
 		}
-		info, err := entry.file.Stat()
-		if err != nil {
-			http.Error(out, "wheel unavailable", http.StatusInternalServerError)
-			return
-		}
-		http.ServeContent(out, req, entry.wheel.filename, time.Time{}, io.NewSectionReader(entry.file, 0, info.Size()))
+		http.ServeContent(out, req, entry.wheel.filename, time.Time{}, io.NewSectionReader(entry.file, 0, entry.size))
 	})
 	go w.server.Serve(listener)
 	return lock, w, nil
 }
 
 func transientWheelFailure(err error) bool {
-	return err != nil && !errors.Is(err, contract.ErrPublicEnvironment) &&
-		!errors.Is(err, contract.ErrPublicEnvironmentBuild) && !buildResourceRefusal(err)
+	var transfer *wheelTransferError
+	return errors.As(err, &transfer)
 }
 
 func (e *servedWheel) retryable() bool {
@@ -148,13 +152,27 @@ func (e *servedWheel) retryable() bool {
 	}
 }
 
+// settle records the archive and its size before any request is answered, so
+// a file the worker cannot inspect counts as a failed fetch.
+func (e *servedWheel) settle(f *os.File, err error) {
+	if err == nil {
+		var info os.FileInfo
+		if info, err = f.Stat(); err == nil {
+			e.file, e.size = f, info.Size()
+			return
+		}
+		_ = f.Close()
+	}
+	e.err = err
+}
+
 // fetch belongs to the installer, so a client's retried range request
 // can reuse it. The installer cancels all outstanding fetches when it exits.
 func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *servedWheel) {
 	defer w.fetches.Done()
 	defer close(entry.done)
 	if entry.wheel.size > 0 {
-		entry.file, entry.err = w.openProjectWheel(ctx, scratch, entry.wheel)
+		entry.settle(w.openProjectWheel(ctx, scratch, entry.wheel))
 		return
 	}
 	c := w.wheelCache()
@@ -167,7 +185,7 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 	c.mu.Lock()
 	c.inUse[held]++
 	c.mu.Unlock()
-	entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.unsized)
+	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.unsized))
 	entry.held = entry.err == nil
 	if !entry.held {
 		c.Release(held)
@@ -447,8 +465,8 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 	stall := time.AfterFunc(wheelReadTimeout, func() { cancel(errWheelStalled) })
 	defer stall.Stop()
 	defer func() {
-		if err != nil && context.Cause(ctx) == errWheelStalled {
-			err = fmt.Errorf("download public wheel %s: %w", wheel.filename, errWheelStalled)
+		if transientWheelFailure(err) && context.Cause(ctx) == errWheelStalled {
+			err = &wheelTransferError{fmt.Errorf("download public wheel %s: %w", wheel.filename, errWheelStalled)}
 		}
 	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wheel.source, nil)
@@ -459,7 +477,7 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 	if saved > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", saved))
 	}
-	client := http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	client := http.Client{Transport: wheelRequests{}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if publicArtifactURL(req.URL.String(), true) == nil {
 			return fmt.Errorf("%w: public wheel download redirected outside the HTTPS allowlist", contract.ErrPublicEnvironment)
 		}
@@ -471,7 +489,11 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("download public wheel %s: %w", wheel.filename, downloadError(err))
+		failure := fmt.Errorf("download public wheel %s: %w", wheel.filename, downloadError(err))
+		if transientWheelFailure(err) { // downloadError can replace the marked error
+			failure = &wheelTransferError{failure}
+		}
+		return false, failure
 	}
 	defer resp.Body.Close()
 	switch {
@@ -488,14 +510,13 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 		return true, nil // the prefix does not fit this archive
 	default:
 		err := fmt.Errorf("download public wheel %s: HTTP %d", wheel.filename, resp.StatusCode)
-		switch resp.StatusCode {
-		case http.StatusNotFound, http.StatusGone:
+		switch code := resp.StatusCode; {
+		case code == http.StatusNotFound || code == http.StatusGone:
 			err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironment, err)
-		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		case code == http.StatusRequestTimeout || code == http.StatusTooEarly || code == http.StatusTooManyRequests || code >= 500:
+			err = &wheelTransferError{err}
 		default:
-			if resp.StatusCode < 500 {
-				err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironmentBuild, err)
-			}
+			err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironmentBuild, err)
 		}
 		return false, err
 	}
@@ -504,7 +525,9 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 		if resp.ContentLength > 0 {
 			size = uint64(resp.ContentLength)
 		}
-		stall.Stop() // making room is not the server's delay
+		if !stall.Stop() { // making room is not the server's delay
+			return resumed, &wheelTransferError{errWheelStalled}
+		}
 		// Retaining an archive is work ahead of need. It must not evict
 		// what waiting jobs read.
 		hold, err := c.sweep.Need(files.WithBackground(files.WithWriteContent(ctx, publicWheelDir+"/"+wheel.digest)), c.root, size)
@@ -520,11 +543,27 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 	}
 	// An unspecified body length on a custom transport is zero.
 	if resp.ContentLength > 0 && n != resp.ContentLength {
-		return resumed, fmt.Errorf("size mismatch for wheel %s", wheel.filename)
+		return resumed, &wheelTransferError{fmt.Errorf("size mismatch for wheel %s", wheel.filename)}
 	}
 	return resumed, nil
 }
 
+// wheelRequests marks failed exchanges with the registry. Redirect refusals
+// come from the client above it and stay final, as does a server certificate
+// this worker does not trust.
+type wheelRequests struct{}
+
+func (wheelRequests) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	var untrusted *tls.CertificateVerificationError
+	if err != nil && !errors.As(err, &untrusted) {
+		err = &wheelTransferError{err}
+	}
+	return resp, err
+}
+
+// progressReader reads a response body. Its errors are the connection's, while
+// io.Copy returns a failed local write unmarked.
 type progressReader struct {
 	io.Reader
 	stall *time.Timer
@@ -534,6 +573,9 @@ func (r progressReader) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
 	if n > 0 {
 		r.stall.Reset(wheelReadTimeout)
+	}
+	if err != nil && err != io.EOF {
+		err = &wheelTransferError{err}
 	}
 	return n, err
 }
