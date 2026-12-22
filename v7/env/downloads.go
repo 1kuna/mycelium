@@ -2,11 +2,14 @@ package env
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -49,16 +52,25 @@ func uvDownloadData(entry fs.DirEntry) bool {
 
 // uv takes a shared flock while it uses the cache. Skip a busy cache and
 // leave the lock inode in place so future uv processes synchronize with us.
+func lockUVDownloads(dir string) (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := localfs.TryLock(lock); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("lock uv download cache: %w", err)
+	}
+	return lock, nil
+}
+
 func (c *Cache) removeUVDownloads(ctx context.Context, key string) error {
 	dir := filepath.Join(c.root, key)
-	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
+	lock, err := lockUVDownloads(dir)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := localfs.TryLock(lock); err != nil {
-		return fmt.Errorf("lock uv download cache: %w", err)
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -73,4 +85,83 @@ func (c *Cache) removeUVDownloads(ctx context.Context, key string) error {
 		}
 	}
 	return failures
+}
+
+// uv unpacks each wheel in a .tmpXXXXXX directory at the cache root, then
+// renames it into a bucket. Only a uv that was killed leaves one behind.
+var uvPartialDownload = regexp.MustCompile(`^\.tmp[A-Za-z0-9]{6}$`)
+
+const evictedDownloads = ".evict-"
+
+// removePartialDownloads deletes what interrupted installs left in the
+// shared uv caches and keeps every finished download. The locks cover only
+// the renames, so a new install never waits for gigabytes to be deleted.
+func (c *Cache) removePartialDownloads(ctx context.Context) error {
+	var failures error
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
+		failures = errors.Join(failures, c.evictPartialDownloads(ctx, key))
+	}
+	// This also finishes a pass that an earlier worker did not complete.
+	root := filepath.Join(c.root, "downloads")
+	dirs, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(failures, err)
+	}
+	for _, d := range dirs {
+		if !d.IsDir() || !strings.HasPrefix(d.Name(), evictedDownloads) {
+			continue
+		}
+		dir := filepath.Join(root, d.Name())
+		entries, err := os.ReadDir(dir)
+		failures = errors.Join(failures, err)
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(failures, err)
+			}
+			failures = errors.Join(failures, os.RemoveAll(filepath.Join(dir, entry.Name())))
+		}
+		failures = errors.Join(failures, os.RemoveAll(dir))
+	}
+	return failures
+}
+
+func (c *Cache) evictPartialDownloads(ctx context.Context, key string) error {
+	// A host's own uv may predate the shared cache lock, so also wait until
+	// this worker has no install under way. A later pass retries.
+	if !c.packages.TryLock() {
+		return nil
+	}
+	defer c.packages.Unlock()
+	dir := filepath.Join(c.root, key)
+	lock, err := lockUVDownloads(dir)
+	if errors.Is(err, fs.ErrNotExist) || localfs.LockBusy(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var trash string
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !entry.IsDir() || !uvPartialDownload.MatchString(entry.Name()) {
+			continue
+		}
+		if trash == "" {
+			trash = filepath.Join(c.root, "downloads", evictedDownloads+rand.Text())
+			if err := os.Mkdir(trash, 0700); err != nil {
+				return err
+			}
+		}
+		if err := os.Rename(filepath.Join(dir, entry.Name()), filepath.Join(trash, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }

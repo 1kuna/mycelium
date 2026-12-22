@@ -73,8 +73,9 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 	}
 }
 
-// PruneRetired removes builds the current cache can never reuse. It also
-// checks Python caches published by workers that resumed partial installs.
+// PruneRetired removes builds and partial downloads the current cache can
+// never reuse. It also checks Python caches published by workers that
+// resumed partial installs.
 func (c *Cache) PruneRetired(ctx context.Context) error {
 	checked := c.checkCachedEnvironments(ctx, log.Writer())
 	if protection, ok := c.run.(interface {
@@ -91,6 +92,7 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 	if held {
 		return checked
 	}
+	checked = errors.Join(checked, c.removePartialDownloads(ctx))
 	root := filepath.Join(c.root, retiredEnvsDir)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
