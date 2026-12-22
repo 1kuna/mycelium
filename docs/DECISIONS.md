@@ -58,12 +58,14 @@ approve individual workloads for production or change shared model defaults.
 
 - Owner-fixable launch refusals end the job as failed with the cause and the action to take. Waits for memory, capacity, inventory and rank keep their existing behavior. (MY-75)
 - Check every independent prerequisite available at submission and recheck mutable prerequisites before launch. Return all known submission errors together before queuing. On any terminal failure, send one completion to the submitting agent's registered receiver with the known errors and what to fix. A move, retry or hold that keeps the job alive sends no completion. (MY-75)
+- An agent that submits a job and moves on hears once when it finishes or fails, by default and without registering a receiver. This belongs in Mycelium, not in agent instructions. A submitter already waiting gets no second wake. Not built yet ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
 
 <details><summary>Sources</summary>
 
 - MY-77, direct from Zach, 2026-12-09, answering "A" to the orchestrator's option A: for safety-critical changes, merge once an independent review finds no likely problems; rare crash-window and deliberate-misuse findings become tracked follow-ups fixed one at a time. (Option B, iterate until a review is fully clean, was declined.)
 - MY-75, relayed by the robotics orchestrator, 2026-12-09, after a launch refusal in a consumer project: “why would it pause instead of saying there's an error and to resubmit? pausing it makes the agent think it'll resume without action, no?” and “and yes it should've sent a follow up so the agent fixes it. so tell mycelium”
 - MY-75, direct from Zach, 2026-12-09: “if an agent submits a job that fails for any reason it should wake that worker saying the job is cancelled due to error and tells it what to fix. it shouldn't spam it errors though, mycelium should do all the checks it can and send all the possible things to fix in a single message so we don't keep waking our agents”
+- MY-75, 2026-12-22, on correcting the guide that said every finished job wakes its submitter, relayed by the agent workflow orchestrator and checked against the original message: “for myce yes but the second one it should be an architectural thing rather than instructions unless we're not only talking about instructions which i assume we're not.” The default described above is the orchestrators' reading of it.
 
 </details>
 
