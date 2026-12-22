@@ -1,7 +1,10 @@
 package env
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,8 +107,21 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 	need(t, "uv")
 	c, _, _ := newCache(t)
 	cache := filepath.Join(c.root, uvDownloadsKey)
-	wheel := fixtureWheel(t, "fixture")
+	// Keep the first half larger than the stream buffers after compression.
+	padding := make([]byte, 256<<10)
+	rand.Read(padding)
+	wheel := fixtureWheelWithMain(t, "fixture", "pass #"+base64.StdEncoding.EncodeToString(padding))
+	// uv also creates short-lived temporary entries during cache setup.
+	// Only an extracted wheel member proves the installer reached unpacking.
+	unpacking := func(n int) bool {
+		files, err := filepath.Glob(filepath.Join(cache, ".tmp??????", "fixture", "__init__.py"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files) == n
+	}
 	finish := make(chan struct{})
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -120,6 +136,7 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	defer server.CloseClientConnections()
 	install := func(target string, args ...string) *exec.Cmd {
 		argv := append([]string{"pip", "install", "--no-config", "--no-deps", "--target", target}, args...)
 		cmd := exec.CommandContext(t.Context(), "uv", append(argv, "fixture @ "+server.URL+"/fixture-1.0-py3-none-any.whl")...)
@@ -132,7 +149,7 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 	if err := interrupted.Start(); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the first partial download", func() bool { return len(partialDownloads(t, cache)) == 1 })
+	eventually(t, "the first partial download", func() bool { return unpacking(1) })
 	if err := interrupted.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -143,10 +160,12 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 	}
 
 	live := install(t.TempDir())
+	var stderr bytes.Buffer
+	live.Stderr = &stderr
 	if err := live.Start(); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the second partial download", func() bool { return len(partialDownloads(t, cache)) == 2 })
+	eventually(t, "the second partial download", func() bool { return unpacking(2) })
 	if err := c.PruneRetired(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +174,7 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 	}
 	close(finish)
 	if err := live.Wait(); err != nil {
-		t.Fatalf("concurrent install: %v", err)
+		t.Fatalf("concurrent install: %v\n%s", err, stderr.String())
 	}
 	if got := partialDownloads(t, cache); !slices.Equal(got, orphan) {
 		t.Fatalf("after the install: %v, want only %v", got, orphan)
