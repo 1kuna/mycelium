@@ -307,7 +307,7 @@ func TestSaveAndMove(t *testing.T) {
 		// The job's mirror folder holds a FIFO where checkpoint.json goes:
 		// the mirror's first NAS operation for it blocks in the kernel, as
 		// on a hung mount, until something opens the other end.
-		dir := filepath.Join(f.nas, "checkpoints", j.ID)
+		dir := filepath.Join(f.nas, "mycelium-checkpoint-mirror", j.ID)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -362,6 +362,51 @@ func TestSaveAndMove(t *testing.T) {
 		})
 		if got := alerts(); len(got) != 0 {
 			t.Fatalf("status alerts %v after the mirror finished", got)
+		}
+	})
+	t.Run("a mirrored checkpoint goes once its finished job's files expire, and an unknown job's stays", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		f.nas = filepath.Join(f.root, "nas")
+		f.restart()
+		ctx, cancel := context.WithCancel(f.ctx)
+		ran := make(chan error, 1)
+		go func() { ran <- f.node.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-ran; err != nil {
+				t.Errorf("run: %v", err)
+			}
+		}()
+		mirrored := func(id string) bool {
+			_, err := os.Stat(filepath.Join(f.nas, "mycelium-checkpoint-mirror", id, "checkpoint.json"))
+			return err == nil
+		}
+		m := f.machine("cpu-a")
+		save := func(name string) string {
+			j := f.submit(resumable(command(name)))
+			f.until("running", m.runsAny(j.ID))
+			if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
+				t.Fatalf("save %+v %v", ack, err)
+			}
+			waitFor(t, "the mirror of "+name, func() bool { return mirrored(j.ID) })
+			return j.ID
+		}
+		done := save("done")
+		unknown := filepath.Join(f.nas, "mycelium-checkpoint-mirror", "00000000deadbeef")
+		if err := os.MkdirAll(unknown, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unknown, "checkpoint.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m.exit(done, 0, nil)
+		f.until("it succeeds", f.is(done, contract.StateSucceeded))
+		f.clock.Advance(73 * time.Hour)
+		f.step()
+		live := save("live") // a job change starts the next pass
+		waitFor(t, "the expired mirror to go", func() bool { return !mirrored(done) })
+		if !mirrored(live) || !mirrored(filepath.Base(unknown)) {
+			t.Fatal("a live or unknown job's mirror was removed")
 		}
 	})
 	t.Run("a sleep notice resumes the job elsewhere at once without a charge", func(t *testing.T) {

@@ -480,7 +480,7 @@ func TestMemberMirrorRenewsDuringCopy(t *testing.T) {
 	// Let the event pin expire too while its send is blocked by the copy.
 	time.Sleep(memberTestReadLifetime)
 	close(resume)
-	waitForMirroredCheckpoint(t, ctx, mirror, filepath.Join(nas, "checkpoints", grant.Job), next)
+	waitForMirroredCheckpoint(t, ctx, mirror, filepath.Join(nas, "mycelium-checkpoint-mirror", grant.Job), next)
 }
 
 func testMemberCheckpointMirror(t *testing.T, ctx context.Context, leader *Member, blobs contract.Blobs, id string, cp contract.FileCheckpoint) {
@@ -488,7 +488,7 @@ func testMemberCheckpointMirror(t *testing.T, ctx context.Context, leader *Membe
 	for _, name := range []string{"missing", "empty marker with same-length damaged payload"} {
 		t.Run("checkpoint mirror "+name, func(t *testing.T) {
 			nas := t.TempDir()
-			dir := filepath.Join(nas, "checkpoints", id)
+			dir := filepath.Join(nas, "mycelium-checkpoint-mirror", id)
 			marker := filepath.Join(dir, "checkpoint.json")
 			if name != "missing" {
 				must(t, os.MkdirAll(dir, 0700))

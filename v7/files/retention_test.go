@@ -153,7 +153,7 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	job.ResumeFiles = &contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"generation-2/state.bin": put("two")}}
-	root := filepath.Join(nas, "checkpoints", "job-1")
+	root := filepath.Join(nas, "mycelium-checkpoint-mirror", "job-1")
 	marker := filepath.Join(root, "checkpoint.json")
 	prior, err := os.ReadFile(marker)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	if err := m.Pass(ctx, view); err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join("checkpoints", job.ID, "generation-1", "state.bin")
+	file := filepath.Join("mycelium-checkpoint-mirror", job.ID, "generation-1", "state.bin")
 	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
 		t.Fatalf("recovered mirror file = %q, %v", data, err)
 	}
@@ -266,7 +266,7 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	if err := m.Pass(ctx, view); err != nil {
 		t.Fatal(err)
 	}
-	checkpoints := filepath.Join(root, "checkpoints")
+	checkpoints := filepath.Join(root, "mycelium-checkpoint-mirror")
 	if err := os.Rename(checkpoints, filepath.Join(mount, "old-checkpoints")); err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestMirrorWritesStayOnVerifiedDirectoryAfterSwap(t *testing.T) {
 	if entries, err := os.ReadDir(nas); err != nil || len(entries) != 0 {
 		t.Fatalf("replacement path was used: %v, %v", entries, err)
 	}
-	oldJob := filepath.Join(detached, "checkpoints", job.ID)
+	oldJob := filepath.Join(detached, "mycelium-checkpoint-mirror", job.ID)
 	if data, err := os.ReadFile(filepath.Join(oldJob, "generation-1", "state.bin")); err != nil || string(data) != "state" {
 		t.Fatalf("verified directory got %q, %v", data, err)
 	}
@@ -375,7 +375,7 @@ func TestMirrorRestartPublishesNewGenerationsBeforeRechecks(t *testing.T) {
 	reader := mirrorCheckpointReader(func(_ context.Context, id string, _ int64) (*contract.FileCheckpoint, error) {
 		read = append(read, id)
 		if id != fresh.ID {
-			if _, err := os.Stat(filepath.Join(nas, "checkpoints", fresh.ID, "checkpoint.json")); err != nil {
+			if _, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", fresh.ID, "checkpoint.json")); err != nil {
 				t.Fatalf("new generation was not published before checking %s: %v", id, err)
 			}
 		}
@@ -469,7 +469,7 @@ func TestMirrorPrunesSupersededPartialBeforeAdmission(t *testing.T) {
 	if err := m.Pass(ctx, view); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(nas, "checkpoints", job.ID)
+	dir := filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID)
 	marker := filepath.Join(dir, "checkpoint.json")
 	prior, err := os.ReadFile(marker)
 	if err != nil {
@@ -523,10 +523,10 @@ func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
 	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, bigger, small}}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("pass = %v, want oversized checkpoint to wait", err)
 	}
-	if _, err := os.Stat(filepath.Join(nas, "checkpoints", big.ID, "checkpoint.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", big.ID, "checkpoint.json")); !os.IsNotExist(err) {
 		t.Fatalf("oversized checkpoint marker = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", small.ID, "checkpoint.json")); err != nil {
 		t.Fatalf("checkpoint that fits was blocked: %v", err)
 	}
 	alerts := m.Alerts(m.clock.Now())
@@ -564,7 +564,7 @@ func TestMirrorReservesDestinationAllocationUnits(t *testing.T) {
 	if err := m.Pass(t.Context(), view); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("one allocation block admitted a marker and payload: %v", err)
 	}
-	marker := filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json")
+	marker := filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID, "checkpoint.json")
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("unadmitted marker: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestMirrorRefusesConcurrentDestinationOwner(t *testing.T) {
 	if err := other.Pass(t.Context(), view); err != nil {
 		t.Fatalf("another owner could not recover after the pass: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(nas, "checkpoints", job.ID, "generation-1", "state.bin"))
+	data, err := os.ReadFile(filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID, "generation-1", "state.bin"))
 	if err != nil || string(data) != "payload" {
 		t.Fatalf("published data = %q, %v", data, err)
 	}
@@ -614,7 +614,7 @@ func TestMirrorPrunesLegacyMarkerTempsWithoutDeletingPublishedPayload(t *testing
 	job := checkpointMirrorJob(t, side.store, "job", "payload")
 	const payload = ".myce-0123456789abcdef.tmp"
 	job.ResumeFiles.Files = contract.FileManifest{payload: job.ResumeFiles.Files["generation-1/state.bin"]}
-	dir := filepath.Join(nas, "checkpoints", job.ID)
+	dir := filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID)
 	marker, err := json.Marshal(job.ResumeFiles)
 	if err != nil {
 		t.Fatal(err)
@@ -683,7 +683,7 @@ func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 			big.ResumeFiles.Files["generation-1/sibling"] = sibling.ResumeFiles.Files["generation-1/state.bin"]
 			small := checkpointMirrorJob(t, side.store, "small", strings.Repeat("c", 200))
 
-			bigJobDir := filepath.Join(nas, "checkpoints", big.ID)
+			bigJobDir := filepath.Join(nas, "mycelium-checkpoint-mirror", big.ID)
 			bigDir := filepath.Join(bigJobDir, "generation-1")
 			stagedMarker := filepath.Join(bigJobDir, ".myce-1234567890abcdef.tmp")
 			if tc.interrupted {
@@ -712,7 +712,7 @@ func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 				if err := m.Pass(t.Context(), view); !errors.Is(err, ErrNoRoom) {
 					t.Fatalf("pass %d = %v, want the oversized generation held", pass, err)
 				}
-				smallMarker := filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")
+				smallMarker := filepath.Join(nas, "mycelium-checkpoint-mirror", small.ID, "checkpoint.json")
 				if _, err := os.Stat(smallMarker); err != nil {
 					t.Fatalf("pass %d blocked the smaller checkpoint: %v", pass, err)
 				}
@@ -756,7 +756,7 @@ func TestMirrorReclaimsFailedGenerationBeforeTryingNextJob(t *testing.T) {
 	big.Queued = time.Unix(1, 0)
 	next.Queued = time.Unix(2, 0)
 
-	jobDir := filepath.Join(nas, "checkpoints", big.ID)
+	jobDir := filepath.Join(nas, "mycelium-checkpoint-mirror", big.ID)
 	bigDir := filepath.Join(jobDir, "generation-2")
 	const previous = "published checkpoint"
 	previousFile := filepath.Join(jobDir, "generation-1", "state.bin")
@@ -806,7 +806,7 @@ func TestMirrorReclaimsFailedGenerationBeforeTryingNextJob(t *testing.T) {
 	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small}}); !errors.Is(err, sourceFailure) {
 		t.Fatalf("expected a source failure, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", small.ID, "checkpoint.json")); err != nil {
 		t.Fatalf("failed generation blocked smaller checkpoint: %v", err)
 	}
 	if _, err := os.Stat(bigDir); !os.IsNotExist(err) {
@@ -841,7 +841,7 @@ func TestMirrorReclaimsNewPartialDespiteCorruptMarker(t *testing.T) {
 		"generation-2/first":  job.ResumeFiles.Files["generation-1/state.bin"],
 		"generation-2/second": second.ResumeFiles.Files["generation-1/state.bin"],
 	}}
-	dir := filepath.Join(nas, "checkpoints", job.ID)
+	dir := filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID)
 	old := filepath.Join(dir, "generation-1", "state.bin")
 	writeFile(t, old, []byte("old copy"))
 	marker := filepath.Join(dir, "checkpoint.json")
@@ -881,7 +881,7 @@ func TestMirrorExpiryStillRunsDuringFloorHold(t *testing.T) {
 	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
 	held := checkpointMirrorJob(t, side.store, "held", "state")
 	expired := contract.Job{ID: "expired", State: contract.StateSucceeded, FilesExpired: true}
-	expiredDir := filepath.Join(nas, "checkpoints", expired.ID)
+	expiredDir := filepath.Join(nas, "mycelium-checkpoint-mirror", expired.ID)
 	writeFile(t, filepath.Join(expiredDir, "checkpoint.json"), []byte("old mirror marker"))
 	m.floor = 1024
 	m.disk = func(*os.Root) (uint64, uint64, error) { return 512, 4096, nil }
@@ -909,7 +909,7 @@ func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
 	readyRef, missingRef := refOf(ready), refOf(missing)
 	checkpoint := &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{readyName: readyRef, missingName: missingRef}}
 	view := contract.View{Jobs: []contract.Job{{ID: "job-1", State: contract.StateRunning, ResumeFiles: checkpoint}}}
-	dir := filepath.Join(nas, "checkpoints", "job-1")
+	dir := filepath.Join(nas, "mycelium-checkpoint-mirror", "job-1")
 	readyPath := filepath.Join(dir, filepath.FromSlash(readyName))
 	marker := filepath.Join(dir, "checkpoint.json")
 	missingPath := filepath.Join(dir, filepath.FromSlash(missingName))
@@ -987,7 +987,7 @@ func TestMirrorFailureIsShownAndRetriedWithoutAJobChange(t *testing.T) {
 	if err := os.Remove(nas); err != nil {
 		t.Fatal(err)
 	}
-	mirrored := filepath.Join(nas, "checkpoints", "job-1", "checkpoint.json")
+	mirrored := filepath.Join(nas, "mycelium-checkpoint-mirror", "job-1", "checkpoint.json")
 	eventually(t, "the retry", func() bool {
 		clock.Advance(mirrorRetry)
 		_, err := os.Stat(mirrored)
@@ -1128,7 +1128,7 @@ func TestMirrorRetriesFloorHoldWhenSpaceReturns(t *testing.T) {
 	if alerts := m.Alerts(clock.Now()); len(alerts) != 0 {
 		t.Fatalf("after recovered pass: %+v", alerts)
 	}
-	if _, err := os.Stat(filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID, "checkpoint.json")); err != nil {
 		t.Fatalf("marker was not published on timer recovery: %v", err)
 	}
 	cancel()
@@ -1157,7 +1157,7 @@ func TestMirrorOutlastsRefusedReads(t *testing.T) {
 	q.refuses.Store(2)
 	ran := make(chan error, 1)
 	go func() { ran <- m.Run(ctx, q) }()
-	mirrored := filepath.Join(nas, "checkpoints", "job-1", "checkpoint.json")
+	mirrored := filepath.Join(nas, "mycelium-checkpoint-mirror", "job-1", "checkpoint.json")
 	eventually(t, "a pass after the refused start", func() bool {
 		select {
 		case err := <-ran:
@@ -1239,7 +1239,7 @@ func TestMirrorRecoversFromFailedSubscription(t *testing.T) {
 	})
 	eventually(t, "the checkpoint from the new view", func() bool {
 		clock.Advance(mirrorRetry)
-		_, err := os.Stat(filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json"))
+		_, err := os.Stat(filepath.Join(nas, "mycelium-checkpoint-mirror", job.ID, "checkpoint.json"))
 		return err == nil && len(m.Alerts(clock.Now())) == 0
 	})
 	cancel()

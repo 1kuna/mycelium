@@ -75,7 +75,7 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 }
 
 // Mirror copies accepted checkpoints from the queue's store to a NAS root,
-// as checkpoints/JOB/generation-N/... with checkpoint.json (the accepted
+// as mycelium-checkpoint-mirror/JOB/generation-N/... with checkpoint.json (the accepted
 // FileCheckpoint) written last. The NAS is never required: the store stays
 // the authority, and the mirror is a second copy for recovery.
 //
@@ -99,6 +99,8 @@ type Mirror struct {
 	checkpoints os.FileInfo // identity under which done and repair were observed
 	done        map[string]int64
 	repair      map[string]mirrorRepair
+	lookup      func(context.Context, string) (contract.Job, error) // the running queue's job read
+	swept       time.Time                                           // when leftover folders were last checked
 
 	mu        sync.Mutex           // the health below; never held across NAS I/O
 	running   bool                 // a pass is under way
@@ -117,6 +119,14 @@ type mirrorVerifiedFile struct {
 	info    os.FileInfo
 	corrupt bool
 }
+
+// mirrorFolder is named for Mycelium so NAS rules that match a folder name
+// at any depth, such as a recycle-bin exclusion, touch nothing else.
+const mirrorFolder = "mycelium-checkpoint-mirror"
+
+// mirrorSweepEvery spaces reads of finished jobs the view no longer lists.
+// Their records outlive their files by days, so an hour loses nothing.
+const mirrorSweepEvery = time.Hour
 
 // mirrorStuckAfter is how long a pass may move no byte before status calls
 // the mirror stuck. A LAN NAS that moves nothing for a minute is hung, not
@@ -154,7 +164,7 @@ func (c *ColdTier) GuardMirror(m *Mirror) {
 // the configured mirror directory is missing and must be created there.
 func (m *Mirror) openDestination() (*os.Root, string, error) {
 	parent := existing(m.root)
-	relative, err := filepath.Rel(parent, filepath.Join(m.root, "checkpoints"))
+	relative, err := filepath.Rel(parent, filepath.Join(m.root, mirrorFolder))
 	if err != nil {
 		return nil, "", err
 	}
@@ -181,6 +191,7 @@ func (m *Mirror) openDestination() (*os.Root, string, error) {
 // retried like a failed pass instead of ending the queue.
 func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 	reader, _ := q.(checkpointReader)
+	m.lookup = q.Job
 	for ctx.Err() == nil {
 		err := m.watch(ctx, q, reader)
 		if ctx.Err() != nil {
@@ -482,6 +493,13 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			}
 		}
 	}
+	if m.lookup != nil && (m.swept.IsZero() || now.Sub(m.swept) >= mirrorSweepEvery) {
+		if err := m.sweepLeftovers(ctx, root, v); err != nil {
+			failures = append(failures, err)
+		} else {
+			m.swept = now
+		}
+	}
 	var hold *nasFloorError
 	var heldJobs []contract.CheckpointMirrorHold
 	var heldCount, required uint64
@@ -538,6 +556,41 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		hold.space.HeldCount, hold.space.RequiredBytes = heldCount, required
 	}
 	return hold, errors.Join(failures...)
+}
+
+// sweepLeftovers removes the folders of jobs that left the view because
+// their files expired. Only a job's own record proves that: a folder whose
+// record is unknown stays, so a new or restored queue never deletes the
+// copies it may need for recovery.
+func (m *Mirror) sweepLeftovers(ctx context.Context, root *os.Root, v contract.View) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	listed := make(map[string]bool, len(v.Jobs))
+	for _, j := range v.Jobs {
+		listed[j.ID] = true
+	}
+	var errs []error
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || listed[id] {
+			continue
+		}
+		j, err := m.lookup(ctx, id)
+		var refused *contract.APIError
+		if errors.As(err, &refused) && refused.Code == contract.CodeJobUnknown {
+			continue
+		}
+		if err == nil && j.ID == id && j.State.Terminal() && j.FilesExpired {
+			err = root.RemoveAll(id)
+			m.moved()
+			delete(m.done, id)
+			delete(m.repair, id)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func prepareMirror(root *os.Root, dir string, generation int64) (published contract.FileCheckpoint, err error) {
