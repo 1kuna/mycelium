@@ -456,6 +456,16 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	if i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" }); i >= 0 {
 		p.lastRAM = s.Pools[i]
 	}
+	// A setup tree can exit before its supervisor releases custody, even
+	// without a concurrent launch. Its memory may already be counted as free.
+	if len(p.endedTrees) != 0 {
+		s.Attempts = slices.Clone(s.Attempts)
+		for i, r := range s.Attempts {
+			if slices.Contains(p.endedTrees, r.Ref) {
+				s.Attempts[i].Footprint = nil
+			}
+		}
+	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to actual host pressure, and wait for paired evidence
@@ -618,11 +628,5 @@ func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
 // stalls or unreadable totals still stop the build. The caller holds w.mu.
 func (w *worker) canAwaitPairing(s contract.Sample, p *preparation) bool {
 	s.MemoryStale = false
-	s.Attempts = slices.Clone(s.Attempts)
-	for i, r := range s.Attempts {
-		if slices.Contains(p.endedTrees, r.Ref) {
-			s.Attempts[i].Footprint = nil
-		}
-	}
 	return p.stalls != nil && (p.noBaseline || p.othersQuiet) && w.canConfirmPressure(s, p)
 }

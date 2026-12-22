@@ -1296,9 +1296,15 @@ func TestInstallerPressureStraddlesTreeExit(t *testing.T) {
 		// change runs between the reading and its use.
 		change func(h *harness, a *attempt, step *fakeProc, release func())
 		stop   bool
+		paired bool
 	}{
 		{name: "step released", expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, _ *fakeProc, release func()) { release() }},
 		{name: "step exited before its release", expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, step *fakeProc, _ func()) {
+			step.mu.Lock()
+			step.treeExit = time.Now()
+			step.mu.Unlock()
+		}},
+		{name: "step exited before its release without another launch", paired: true, expected: 24 * gib, stop: true, change: func(_ *harness, _ *attempt, step *fakeProc, _ func()) {
 			step.mu.Lock()
 			step.treeExit = time.Now()
 			step.mu.Unlock()
@@ -1351,7 +1357,10 @@ func TestInstallerPressureStraddlesTreeExit(t *testing.T) {
 				h.prober.pulse = true
 				probe.hook = func() {
 					tc.change(h, a, step, release)
-					// Another launch leaves every case without a paired reading.
+					if tc.paired {
+						return
+					}
+					// A concurrent launch prevents pairing.
 					other := &attempt{ref: contract.AttemptRef{Job: "other", Attempt: 1}, phase: contract.PhasePreparing, launchCtx: h.ctx}
 					other.launch.Expected = map[string]uint64{"ram": gib}
 					w.mu.Lock()
