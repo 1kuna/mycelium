@@ -272,7 +272,8 @@ built whole. What package `plan` must do:
    order breaks the tie: starts now, fewer jobs whose only opening is there,
    least scarce machine (MY-18), CPU work off card machines, fewer cards (one
    card before sharded), warm cache, existing environment, smaller machine,
-   pack occupied machines/cards tightly before empty ones, then ID. With no
+   an idle card before sharing one, pack occupied machines tightly before
+   empty ones, then ID. With no
    history every spread is unbounded, so the objective starts as the tie order
    and departs only on clear evidence.
 5. **A slower machine takes the job** unless faster routes are expected to

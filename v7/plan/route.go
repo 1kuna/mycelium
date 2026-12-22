@@ -1282,8 +1282,8 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	return p.placementTie(a, b)
 }
 
-// Preserve scarce machines, pack onto one card, and prefer warm routes
-// when equivalent placements leave the same work startable.
+// Preserve scarce machines, prefer warm routes, and use an idle card before
+// sharing one when equivalent placements leave the same work startable.
 func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := compareBool(!a.startable(), !b.startable()); c != 0 {
 		return c, "starts now"
@@ -1331,6 +1331,9 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.v.Inventory.RAMBytes, b.m.v.Inventory.RAMBytes); c != 0 {
 		return c, "smaller machine"
 	}
+	if c := compareBool(a.besidePeer(), b.besidePeer()); c != 0 {
+		return c, "idle card"
+	}
 	if c := compareBool(len(a.m.holders) == 0, len(b.m.holders) == 0); c != 0 {
 		return c, "pack occupied machine"
 	}
@@ -1341,6 +1344,11 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 		return c, "machine ID"
 	}
 	return cmp.Compare(a.vi, b.vi), "variant order"
+}
+
+// besidePeer reports whether r would share a card with other work.
+func (r *route) besidePeer() bool {
+	return slices.ContainsFunc(r.devices, func(id string) bool { return r.m.devicePeers(id, nil) > 0 })
 }
 
 // fitSlack is the tightest remaining pool slack after placing r now,

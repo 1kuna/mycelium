@@ -121,7 +121,7 @@ approve individual workloads for production or change shared model defaults.
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
 - Split work across machines that can run it, in parallel; a machine or variant joins a split only after its outputs match the reference. (MY-07, MY-19)
 - Maximize speed and concurrency.
-- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09))
+- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09)) Orchestrator's reading, 2026-12-22: use an idle card before sharing one, unless ready work needs that card to start now.
 - Keep filling partly occupied cards. If four queued jobs can safely run together on two GPUs, run all four concurrently. Count missed usable capacity even while both cards show activity. (MY-52, MY-74)
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
