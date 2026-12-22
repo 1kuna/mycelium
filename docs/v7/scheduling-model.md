@@ -36,7 +36,8 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    start, fewer conflicts with jobs that have one opening, a less scarce
    machine, CPU work off GPU hosts, fewer cards, fewer missing input bytes,
    fewer missing cache keys, a prepared
-   environment and a smaller host. Pack occupied hosts and cards by tightest
+   environment and a smaller host. Use an idle card before sharing one, unless
+   that stops ready work from starting now. Pack occupied hosts by tightest
    fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
 For inputs with known sizes, estimate staging from the distinct bytes

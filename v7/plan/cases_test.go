@@ -766,6 +766,50 @@ func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 	}
 }
 
+// An idle card starts the next job before two share one. Pairing still
+// wins when it leaves the idle card for whole-card work that is ready now.
+func TestIdleCardBeforeSharing(t *testing.T) {
+	setup := func() (contract.MachineView, []contract.JobView) {
+		m := node("a", 16, 64, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+		m.SetupPermits = 4
+		jobs := []contract.JobView{cardJob("held", "xpu", 1, 2, 4, 9), cardJob("next", "xpu", 1, 2, 4, 8)}
+		jobs[0].Variants[0].MinDeviceBytes, jobs[1].Variants[0].MinDeviceBytes = 11*gb, 16*gb
+		known(&jobs[1], "a", 0, time.Minute, 30*time.Second, 1)
+		return m, jobs
+	}
+	for _, busy := range []string{"xpu:0", "xpu:1"} {
+		m, jobs := setup()
+		run(&m, &jobs[0], t0.Add(-time.Minute), busy)
+		if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, jobs...)), "next"); s == nil || s.Devices[0] == busy {
+			t.Fatalf("held on %s: want the idle card, got %+v", busy, s)
+		}
+		for _, before := range []bool{true, false} {
+			m, jobs := setup()
+			run(&m, &jobs[0], t0.Add(-time.Minute), busy)
+			whole := cardJob("whole", "xpu", 1, 2, 4, 16)
+			whole.Variants[0].Exclusive = true
+			whole.Queued = jobs[1].Queued.Add(time.Minute)
+			if before {
+				whole.Queued = jobs[1].Queued.Add(-time.Minute)
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{m}, append(jobs, whole)...))
+			next, w := startOf(p, "next"), startOf(p, "whole")
+			if next == nil || w == nil || next.Devices[0] != busy || w.Devices[0] == busy {
+				t.Fatalf("held on %s, whole first %t: want both started, got %+v, reasons %+v", busy, before, p.Starts, p.Reasons)
+			}
+		}
+	}
+	// Both arrive together, then a third shares because no card is idle.
+	m, jobs := setup()
+	third := cardJob("third", "xpu", 1, 2, 4, 9)
+	third.Queued = t0
+	p := planChecked(t, snapshot([]contract.MachineView{m}, append(jobs, third)...))
+	a, b := startOf(p, "held"), startOf(p, "next")
+	if a == nil || b == nil || a.Devices[0] == b.Devices[0] || startOf(p, "third") == nil {
+		t.Fatalf("want two cards in use and the third sharing: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
 func TestExitedCardHolderNeedsFreshRoomAndKeepsItsSlot(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 24})
 	first := cardJob("first", "cuda", 1, 1, 4, 18)
