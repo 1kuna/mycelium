@@ -29,6 +29,7 @@ type preparation struct {
 	installer    string                   // custody group of the latest installer step
 	stalls       map[string]time.Duration // other cgroups' totals at the last pressure event
 	stallsAt     time.Time
+	firstEvent   bool // the latest event is this installer's first, so its totals had no baseline
 	stallDetail  string
 	othersQuiet  bool // their stalls alone would not have raised the latest event
 	phase        string
@@ -500,6 +501,10 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 			return pool.Name == "ram" && pool.BlocksStart()
 		}) {
 			reason = "ram"
+			if w.canAwaitPairing(s, p) {
+				w.confirmPressure(p)
+				return
+			}
 		}
 	} else if hasRAM && w.preparationRAM(s) == 0 {
 		reason = "ram"
@@ -579,6 +584,7 @@ func (w *worker) attributePressure(s contract.Sample) {
 	default:
 		p.stallDetail = fmt.Sprintf(" stall_interval=%s other_stalls=%s largest_stall=%s", now.Sub(p.stallsAt), stalled, largest)
 	}
+	p.firstEvent = p.stallsAt.IsZero()
 	p.othersQuiet = stalls != nil && p.stalls != nil && stalled < contract.LinuxPressureStall
 	p.stalls, p.stallsAt = stalls, now
 }
@@ -594,4 +600,16 @@ func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
 	// already accounts for the running build. Requiring the whole limit
 	// again would stop a build as soon as it used any of its own budget.
 	return proven && room > 0
+}
+
+// A launch in progress hides how much of its commitment already sits in the
+// free reading. Charging it in full can only understate the room, so room left
+// after that is enough to wait for a paired reading. The wait has one deadline,
+// and only that reading can clear or renew it. An installer's first event has
+// no earlier totals to blame a neighbor with, but it sets the baseline that
+// judges the next one. Known neighbor stalls or unreadable totals still stop
+// the build. The caller holds w.mu.
+func (w *worker) canAwaitPairing(s contract.Sample, p *preparation) bool {
+	s.MemoryStale = false
+	return p.stalls != nil && (p.firstEvent || p.othersQuiet) && w.canConfirmPressure(s, p)
 }

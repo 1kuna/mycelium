@@ -87,6 +87,12 @@ attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
 
+A memory-limited background installer on a dedicated Linux worker can outlast
+a pressure event while it waits for a reading paired with every launch. It
+needs room above the reserve after each attempt's full commitment. RAM at the
+reserve, stalls in other work or an unanswered deadline stops it. New starts
+stay held throughout.
+
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
 then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)

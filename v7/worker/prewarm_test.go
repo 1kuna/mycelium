@@ -899,6 +899,7 @@ func TestInstallerPressureDuringBlockedSample(t *testing.T) {
 		// launch enters a supervisor's start and returns the call that
 		// makes it measurable.
 		launch func() func()
+		ready  func() // pairs a launch that preceded the first event
 	}
 	alive := func(t *testing.T, f *fixture) {
 		t.Helper()
@@ -929,6 +930,12 @@ func TestInstallerPressureDuringBlockedSample(t *testing.T) {
 			}
 		}
 	}
+	type scenario struct {
+		// before runs inside a launch that precedes the first event.
+		before func(*fixture)
+		check  func(*testing.T, *fixture)
+	}
+	scenarios := map[string]scenario{}
 	for name, check := range map[string]func(*testing.T, *fixture){
 		"event settles": func(t *testing.T, f *fixture) {
 			f.pulse()
@@ -1020,7 +1027,127 @@ func TestInstallerPressureDuringBlockedSample(t *testing.T) {
 			stopped(t, f, "reason=confirmation_timeout", "stale=true")
 			close(gate)
 		},
+		"later event during a launch": func(t *testing.T, f *fixture) {
+			settles(t, f)
+			ready := f.launch()
+			f.pulse()
+			alive(t, f)
+			ready()
+			settles(t, f)
+		},
+		"neighbor stalls before a later event during a launch": func(t *testing.T, f *fixture) {
+			settles(t, f)
+			f.launch()
+			f.runner.stalls["attempt"] += contract.LinuxPressureStall
+			f.pulse()
+			stopped(t, f, "reason=ram", "stale=true", "other_stalls=50ms")
+		},
+		"stalls unreadable before a later event during a launch": func(t *testing.T, f *fixture) {
+			settles(t, f)
+			f.launch()
+			f.runner.stalls = nil
+			f.pulse()
+			stopped(t, f, "reason=ram", "stale=true", "stall_interval=unreadable")
+		},
 	} {
+		scenarios[name] = scenario{check: check}
+	}
+	// The first event has no earlier stall totals to compare with.
+	waits := func(t *testing.T, f *fixture) {
+		t.Helper()
+		alive(t, f)
+		f.w.mu.Lock()
+		defer f.w.mu.Unlock()
+		if f.p.confirmPSI == nil {
+			t.Fatal("kept the installer without a deadline")
+		}
+		if !f.w.memoryStaleLocked() || f.w.admitStartLocked(f.w.attempts[ref1]) == nil {
+			t.Fatal("the wait admitted new work")
+		}
+	}
+	stops := func(evidence ...string) func(*testing.T, *fixture) {
+		return func(t *testing.T, f *fixture) {
+			t.Helper()
+			stopped(t, f, append(evidence, "reason=ram", "pressure=true stale=true")...)
+		}
+	}
+	during := func(*fixture) {}
+	for name, tc := range map[string]scenario{
+		"settles": {during, func(t *testing.T, f *fixture) {
+			waits(t, f)
+			for range 3 {
+				f.step()
+				waits(t, f)
+			}
+			f.ready()
+			settles(t, f)
+		}},
+		"renewed by the installer": {during, func(t *testing.T, f *fixture) {
+			f.pulse()
+			waits(t, f)
+			f.ready()
+			settles(t, f)
+		}},
+		"renewed by a neighbor": {during, func(t *testing.T, f *fixture) {
+			f.runner.stalls["attempt"] += contract.LinuxPressureStall
+			f.pulse()
+			stopped(t, f, "reason=renewed_pressure", "stale=true")
+		}},
+		"launch stays blocked": {during, func(t *testing.T, f *fixture) {
+			deadline := f.start.Add(contract.LinuxPressureWindow + f.w.period)
+			for f.clock.Now().Add(contract.MemoryPeriod).Before(deadline) {
+				f.pulse()
+				waits(t, f)
+			}
+			f.step()
+			stopped(t, f, "reason=confirmation_timeout", "stale=true")
+		}},
+		"RAM runs out while waiting": {during, func(t *testing.T, f *fixture) {
+			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
+			// The sampler was already waiting one idle period.
+			for waited := time.Duration(0); waited < f.w.period; waited += contract.MemoryPeriod {
+				f.step()
+			}
+			stopped(t, f, "reason=reduced_headroom", "stale=true")
+		}},
+		"paired reading lacks proof": {during, func(t *testing.T, f *fixture) {
+			f.prober.set(func(s *contract.Sample) {
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, Incomplete: true}}
+			})
+			f.ready()
+			f.step()
+			stopped(t, f, "reason=reduced_headroom", "stale=false")
+		}},
+		"paired reading lacks room": {during, func(t *testing.T, f *fixture) {
+			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 6 * gib })
+			f.step()
+			waits(t, f) // above the reserve, and only a paired reading settles commitments
+			f.ready()
+			f.step()
+			stopped(t, f, "reason=reduced_headroom", "stale=false")
+		}},
+		"RAM at the reserve": {func(f *fixture) {
+			f.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 4 * gib })
+		}, stops()},
+		"launch needs the room": {func(f *fixture) {
+			f.w.attempts[ref1].launch.Expected["ram"] = 44 * gib
+		}, stops()},
+		"launch of unknown size": {func(f *fixture) {
+			f.w.attempts[ref1].launch.Expected = nil
+		}, stops()},
+		"interactive launch": {func(f *fixture) {
+			f.w.attempts[ref1].launch.InteractiveReserveGB = 1
+		}, stops()},
+		"interactive host": {func(f *fixture) { f.w.cfg.Node.Role = "interactive" }, stops()},
+		"not Linux":        {func(f *fixture) { f.w.inventory.Kind.OS = "windows" }, stops()},
+		"no memory limit":  {func(f *fixture) { f.p.admittedRAM = 0 }, stops()},
+		"no installer yet": {func(f *fixture) { f.p.installer = "" }, stops()},
+		"stalls unreadable": {func(f *fixture) { f.runner.stalls = nil },
+			stops("stall_interval=unreadable")},
+	} {
+		scenarios["first event during a launch/"+name] = tc
+	}
+	for name, tc := range scenarios {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newHarness(t)
@@ -1059,7 +1186,7 @@ func TestInstallerPressureDuringBlockedSample(t *testing.T) {
 					t.Fatal("no reading took the pressure event")
 				}
 				f.launch = func() func() {
-					a := &attempt{ref: ref1, phase: contract.PhasePreparing}
+					a := &attempt{ref: ref1, phase: contract.PhasePreparing, launchCtx: h.ctx}
 					a.launch.Expected = map[string]uint64{"ram": 2 * gib}
 					w.mu.Lock()
 					w.attempts[ref1] = a
@@ -1074,14 +1201,20 @@ func TestInstallerPressureDuringBlockedSample(t *testing.T) {
 					clear(w.attempts)
 				}()
 				// The full sample itself reads the first event, then blocks.
+				if tc.before != nil {
+					f.ready = f.launch()
+					tc.before(f)
+				}
 				h.prober.pulse = true
 				go w.sampleLoop(h.ctx)
 				synctest.Wait()
-				if w.hostProbes != 1 || f.p.confirmPSI == nil {
-					t.Fatal("the blocked sample withheld the pressure event it consumed")
+				if tc.before == nil {
+					if w.hostProbes != 1 || f.p.confirmPSI == nil {
+						t.Fatal("the blocked sample withheld the pressure event it consumed")
+					}
+					settles(t, f)
 				}
-				settles(t, f)
-				check(t, f)
+				tc.check(t, f)
 				if w.hostProbes != 1 {
 					t.Fatal("the full sample did not stay blocked")
 				}
