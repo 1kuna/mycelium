@@ -34,7 +34,7 @@ func TestGPUPlacement(t *testing.T) {
 		a, b := f.submit(job("one", 8)), f.submit(job("two", 8))
 		f.until("both cards released", func() bool { return m.runs(a.ID) && m.runs(b.ID) })
 	})
-	t.Run("measured jobs pack an occupied card before an empty one", func(t *testing.T) {
+	t.Run("measured jobs use an idle card before sharing one", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
 		m := f.machine("two-gpu-a")
 		work := job("small", 8)
@@ -60,13 +60,18 @@ func TestGPUPlacement(t *testing.T) {
 		if err := m.exit(blocker.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
-		c := f.submit(keyed(work, "pack"))
+		c := f.submit(keyed(work, "idle"))
 		f.until("another learned job starts", m.runsAny(c.ID))
-		l := m.attempt(c.ID).launch
-		if !slices.Equal(l.Devices, []string{"cuda:1"}) || l.Expected["cuda:1"] != 8*gib || l.WholeDevices {
-			t.Fatalf("packed grant: devices %v, charges %v", l.Devices, l.Expected)
+		if got := m.attempt(c.ID).launch.Devices; !slices.Equal(got, []string{"cuda:0"}) {
+			t.Fatalf("second learned grant has devices %v, want the idle card", got)
 		}
-		if status := f.job(c.ID).Reason; status != "one shared cuda card" {
+		d := f.submit(keyed(work, "share"))
+		f.until("a third learned job shares a card", m.runsAny(d.ID))
+		l := m.attempt(d.ID).launch
+		if len(l.Devices) != 1 || l.Expected[l.Devices[0]] != 8*gib || l.WholeDevices {
+			t.Fatalf("shared grant: devices %v, charges %v", l.Devices, l.Expected)
+		}
+		if status := f.job(d.ID).Reason; status != "one shared cuda card" {
 			t.Fatalf("shared status: %q", status)
 		}
 	})
