@@ -150,6 +150,19 @@ fresh view probe succeeds.
 If the copy cannot be attached, the job waits on that worker with
 `environment_not_ready` and keeps its loss history and qualification record.
 
+uv and Pixi keep a source package's build directory in their cache, and
+setuptools normally reuses files there by timestamp. A build that was killed
+could therefore pass a truncated file to the next one. Every install, recipe
+build step and extension setup on a worker now runs with a distutils user
+config in its own `HOME` that makes setuptools rewrite those files. The
+user's home and running jobs don't see it. The worker leaves an existing
+`.pydistutils.cfg` in that directory alone. A package whose `setup.cfg` turns
+`force` off keeps its own setting. The setting doesn't reach C libraries
+declared through setuptools' `libraries` option, whose object files are still
+reused by timestamp, or output that CMake, Meson, Cargo or a package's own
+script leaves in its source tree. It also doesn't repair a damaged wheel that
+uv has already cached.
+
 ## Discover CPU targets from locks
 
 A non-production CPU entry with no `targets` runs where its lock covers:

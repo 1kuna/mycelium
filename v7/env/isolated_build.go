@@ -519,6 +519,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
+	// The sandbox makes TMPDIR the build's HOME. Write there only now, before
+	// package code can replace the directory with a link.
+	if err := writeBuildConfig(environ["TMPDIR"]); err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	}
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}

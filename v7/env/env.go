@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1271,6 +1272,15 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		root = filepath.Dir(custody)
 	}
 	_, installer := logs.(*installerOutput)
+	if installer {
+		home := dir
+		if runtime.GOOS == "windows" {
+			home = filepath.Join(tmp, "profile") // the Windows runtime's HOME
+		}
+		if err := writeBuildConfig(home); err != nil {
+			return contract.AttemptReading{}, err
+		}
+	}
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
