@@ -189,7 +189,7 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	h.cycle() // reports released once
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased {
 		t.Fatalf("released attempt not reported: %+v", r)
@@ -615,7 +615,7 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if h.runner.count() != 0 {
 		t.Fatal("a refused attempt ran")
 	}
@@ -2321,7 +2321,7 @@ func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
 	release := contract.Directive{Ref: ref1, Action: contract.ActRelease, ResultAccepted: true}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{release}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	h.untilReleased(ref1, true)
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("retained the accepted attempt's scratch: %v", err)
 	}
@@ -2931,7 +2931,7 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("the attempt's files were removed: %v", err)
 	}
@@ -3117,7 +3117,7 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	h.api.push(contract.CheckinReply{Leaving: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if leaving() {
 		t.Fatal("left before the queue acknowledged the release")
 	}

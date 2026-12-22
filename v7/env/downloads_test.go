@@ -138,14 +138,18 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 	defer server.Close()
 	defer server.CloseClientConnections()
 	install := func(target string, args ...string) *exec.Cmd {
-		argv := append([]string{"pip", "install", "--no-config", "--no-deps", "--target", target}, args...)
+		argv := append([]string{"pip", "install", "--no-config", "--no-deps", "--no-index", "--no-python-downloads", "--target", target}, args...)
 		cmd := exec.CommandContext(t.Context(), "uv", append(argv, "fixture @ "+server.URL+"/fixture-1.0-py3-none-any.whl")...)
-		cmd.Env = append(os.Environ(), "UV_CACHE_DIR="+cache, "NO_PROXY=127.0.0.1")
+		// The release gate sets UV_OFFLINE, which also forbids loopback.
+		// Only the explicit fixture URL is needed. The final invocation
+		// passes --offline after the server has shut down.
+		cmd.Env = append(os.Environ(), "UV_OFFLINE=0", "UV_CACHE_DIR="+cache, "NO_PROXY=127.0.0.1")
 		cmd.Dir = t.TempDir()
 		return cmd
 	}
 
 	interrupted := install(t.TempDir())
+	interrupted.Stderr = os.Stderr
 	if err := interrupted.Start(); err != nil {
 		t.Fatal(err)
 	}

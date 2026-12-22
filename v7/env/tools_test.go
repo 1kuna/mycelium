@@ -54,7 +54,9 @@ func TestNativeCompilerOutsideServicePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix compiler layout")
 	}
-	root := t.TempDir()
+	// Match the path normalization used by filepath.Join below even
+	// when TMPDIR contains repeated separators.
+	root := filepath.Clean(t.TempDir())
 	service := t.TempDir()
 	t.Setenv("PATH", service)
 	roots := []string{"", filepath.Join(root, "removed"), root}

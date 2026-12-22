@@ -775,6 +775,19 @@ func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool)
 // until cond holds.
 func (h *harness) until(cond func() bool, advance bool) {
 	h.t.Helper()
+	h.wait(cond, advance, h.cycle)
+}
+
+// untilReleased waits for a release already delivered to finish. It does not
+// check in: the check-in that reports a release also forgets the attempt, so
+// one landing between two looks would hide the phase for good.
+func (h *harness) untilReleased(ref contract.AttemptRef, advance bool) {
+	h.t.Helper()
+	h.wait(h.phase(ref, contract.PhaseReleased), advance, func() {})
+}
+
+func (h *harness) wait(cond func() bool, advance bool, step func()) {
+	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
@@ -783,7 +796,7 @@ func (h *harness) until(cond func() bool, advance bool) {
 		if advance {
 			h.clock.Advance(firstPeriod)
 		}
-		h.cycle()
+		step()
 		time.Sleep(time.Millisecond)
 	}
 }
