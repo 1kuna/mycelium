@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1133,22 +1134,41 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
+		run := func(argv []string, stepEnv map[string]string, lockRoot string) error {
+			reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil {
+				return installerFailure(r.Key, err, output, lock, version)
+			}
+			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+			m.CPUSeconds += reading.CPUSeconds
+			return nil
+		}
 		var lockRoot string
 		if tool == "uv" && !req.AttemptOnly && req.PrivateRoot == "" && c.measurements == nil {
 			lockRoot = c.root
 		}
-		reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
-			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-		})
+		var installed bool
+		if step.python != "" {
+			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: dir, scratch: dir, python: step.python, env: stepEnv,
+				unsized: r.BuildDisk(nil), logs: logs,
+				// uv would key its own copies by this broker's address. Use a
+				// cache that goes away with the step's temporary directory.
+				cache: filepath.Join(dir, ".tmp", "uv-wheels"),
+				run: func(env map[string]string, args ...string) error {
+					return run(append([]string{argv[0]}, args...), env, lockRoot)
+				}})
+		}
+		if err == nil && !installed {
+			err = run(argv, stepEnv, lockRoot)
+		}
 		if err != nil {
-			err = installerFailure(r.Key, err, output, lock, version)
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
 			return marker{}, err
 		}
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-		m.CPUSeconds += reading.CPUSeconds
 		layer := step.activate
 		if step.pixi != "" {
 			var vars map[string]string
@@ -1271,6 +1291,15 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		root = filepath.Dir(custody)
 	}
 	_, installer := logs.(*installerOutput)
+	if installer {
+		home := dir
+		if runtime.GOOS == "windows" {
+			home = filepath.Join(tmp, "profile") // the Windows runtime's HOME
+		}
+		if err := writeBuildConfig(home); err != nil {
+			return contract.AttemptReading{}, err
+		}
+	}
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
@@ -1953,7 +1982,7 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
-	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)
 	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {

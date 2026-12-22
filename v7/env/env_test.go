@@ -56,7 +56,8 @@ func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contrac
 	p := &execProcess{ref: s.Ref, cmd: c, done: make(chan contract.Exit, 1)}
 	go func() {
 		_ = c.Wait()
-		p.done <- contract.Exit{Code: c.ProcessState.ExitCode(), At: time.Now()}
+		code := c.ProcessState.ExitCode()
+		p.done <- contract.Exit{Code: code, Signaled: code < 0, At: time.Now()}
 	}()
 	return p, nil
 }

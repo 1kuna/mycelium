@@ -616,11 +616,15 @@ const LinuxPressureStall = 50 * time.Millisecond
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
-	Sample(ctx context.Context, attempts []Process) (Sample, error)
+	// Sample reads memory first and hands it to memory at once, exactly as
+	// Memory would return it. The slower host readings follow and can block
+	// while the caller reads memory again. A failed memory reading returns
+	// its error without the call.
+	Sample(ctx context.Context, attempts []Process, memory func(Sample)) (Sample, error)
 	// Memory is the memory part of a sample: each attempt's reading and the
-	// pools with keep (Sample includes it). The worker takes it alone every
-	// MemoryPeriod while an attempt runs beside a pool the kernel doesn't
-	// contain.
+	// pools with keep. The worker takes it alone every MemoryPeriod while an
+	// attempt runs beside a pool the kernel doesn't contain. Reading memory
+	// consumes the host's pressure event, so callers take one at a time.
 	Memory(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
 	// AllowSleep lets an announced sleep proceed once the worker has sent

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -113,6 +114,7 @@ func LockFiles(backend, lock string) ([]string, error) {
 type buildStep struct {
 	argv     []string
 	activate map[string]string // paths this step makes available to later steps and jobs
+	python   string            // the interpreter this step installs requirements.txt for
 	pixi     string            // the Pixi environment this step installs; Pixi reports its activation
 }
 
@@ -154,7 +156,9 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 			add(venv, "uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
 		} else {
 			add(venv, "uv", "venv", "--python", r.Python, filepath.Join(dir, "venv"))
-			add(nil, "uv", "pip", "sync", "--python", filepath.Join(dir, "venv", bin, python), "requirements.txt")
+			target := filepath.Join(dir, "venv", bin, python)
+			add(nil, "uv", "pip", "sync", "--python", target, "requirements.txt")
+			steps[len(steps)-1].python = target
 		}
 		if r.PublicPackages {
 			for i := range steps {
@@ -310,6 +314,47 @@ func buildEnv(root, dir string) map[string]string {
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
 		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
 	})
+}
+
+// uv and Pixi keep a source package's build directory in their shared cache.
+// setuptools reuses any file there that looks newer than its source, so a
+// build killed mid-copy leaves a truncated file that the next one packages.
+// build_py, build_ext and build_scripts inherit force from [build]. The other
+// commands default to off and must be named.
+const forceSourceBuilds = `[build]
+force=1
+[build_clib]
+force=1
+[install_lib]
+force=1
+[install_data]
+force=1
+[install_scripts]
+force=1
+[install_headers]
+force=1
+`
+
+// writeBuildConfig gives an installer's setuptools builds that setting
+// through home, which must be a directory the worker made for the installer.
+// It never replaces or follows an existing entry: a build may own that file.
+func writeBuildConfig(home string) error {
+	name := ".pydistutils.cfg"
+	if runtime.GOOS == "windows" {
+		name = "pydistutils.cfg"
+	}
+	config := filepath.Join(home, name)
+	if _, err := os.Lstat(config); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return err
+	}
+	return localfs.PublishTemp(config, name+".tmp-", func(f *os.File) error {
+		_, err := f.WriteString(forceSourceBuilds)
+		// The installer can run under a separate job account.
+		return errors.Join(err, f.Chmod(0644))
+	}, os.Rename)
 }
 
 // expand replaces the literal argv placeholders: {extension}, {cache},

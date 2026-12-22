@@ -587,6 +587,10 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	// copy requires room for its full logical size on the worker volume.
 	const payloadBytes = 520 << 20
 	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		// The sandbox replaces HOME with the build's temporary directory.
+		if config, err := os.ReadFile(filepath.Join(spec.Dirs.Tmp, ".pydistutils.cfg")); err != nil || string(config) != forceSourceBuilds {
+			t.Fatalf("isolated install can reuse partial build output: %q, %v", config, err)
+		}
 		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
 		if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
 			return err

@@ -31,7 +31,7 @@ func TestFakeInventoryAndSample(t *testing.T) {
 	}
 	ref := contract.AttemptRef{Job: "j", Attempt: 1}
 	attempt := fakeProcess{reading: contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": 2 << 30, "fake:0": 4 << 30}}}
-	s, err := p.Sample(context.Background(), []contract.Process{attempt})
+	s, err := p.Sample(context.Background(), []contract.Process{attempt}, func(contract.Sample) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestFakeInventoryAndSample(t *testing.T) {
 	if sig := <-p.Signals(); sig != contract.SignalOwnerReturned {
 		t.Fatal(sig)
 	}
-	if s, _ := p.Sample(context.Background(), nil); !s.Owner.OwnerHere {
+	if s, _ := p.Sample(context.Background(), nil, func(contract.Sample) {}); !s.Owner.OwnerHere {
 		t.Fatal("owner presence not reported")
 	}
 }
@@ -105,10 +105,10 @@ func TestLocalReadsThisMachine(t *testing.T) {
 			t.Fatalf("metal devices %+v", inv.Devices)
 		}
 	}
-	p.Sample(context.Background(), nil)
+	p.Sample(context.Background(), nil, func(contract.Sample) {})
 	base := p.(*local).cpu.base
 	time.Sleep(50 * time.Millisecond)
-	s, err := p.Sample(context.Background(), nil)
+	s, err := p.Sample(context.Background(), nil, func(contract.Sample) {})
 	if err != nil {
 		t.Fatal(err)
 	}

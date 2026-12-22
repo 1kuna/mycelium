@@ -41,20 +41,19 @@ func (p *Probe) Inventory(ctx context.Context) (contract.Inventory, error) {
 	return inv, nil
 }
 
-func (p *Probe) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
-	s, err := p.Prober.Sample(ctx, attempts)
-	return p.merge(ctx, s, err, true)
+func (p *Probe) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.Prober.Sample(ctx, attempts, func(s contract.Sample) { memory(p.merge(ctx, s, true)) })
 }
 
 func (p *Probe) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s, err := p.Prober.Memory(ctx, attempts)
-	return p.merge(ctx, s, err, false)
-}
-
-func (p *Probe) merge(ctx context.Context, s contract.Sample, err error, gpu bool) (contract.Sample, error) {
 	if err != nil {
 		return s, err
 	}
+	return p.merge(ctx, s, false), nil
+}
+
+func (p *Probe) merge(ctx context.Context, s contract.Sample, gpu bool) contract.Sample {
 	timeout := time.Second
 	if gpu {
 		timeout = 4 * time.Second // allow the guest's bounded NVIDIA query to return
@@ -63,13 +62,13 @@ func (p *Probe) merge(ctx context.Context, s contract.Sample, err error, gpu boo
 	defer cancel()
 	g, err := p.Guest.Sample(ctx, gpu)
 	if err != nil {
-		return s, nil // a missing guest pool blocks new guest placements
+		return s // a missing guest pool blocks new guest placements
 	}
 	s.Pools = append(s.Pools, g.Memory)
 	if g.Device != nil {
 		s.Pools = append(s.Pools, g.VRAM)
 	}
-	return s, nil
+	return s
 }
 
 func (p *Probe) LaneTools(ctx context.Context, req env.ToolCheck) map[string]map[string]string {
