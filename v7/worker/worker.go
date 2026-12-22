@@ -1263,6 +1263,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			log.Printf("worker: memory reading: %v", err)
 			return
 		}
+		w.attributePressure(s)
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		apply(s)
@@ -1287,6 +1288,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		log.Printf("worker: sample: %v", err)
 		return
 	}
+	w.attributePressure(s)
 	if s.HasVolumeLedger() {
 		// Only credit content published before this free-space reading.
 		// Inventory and receipts advance together on a full sample.
