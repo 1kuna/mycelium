@@ -115,8 +115,11 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** Check `exit_code`. A command that redirects its
-  output can leave `myce logs` empty. When the failed command kept diagnostics,
+- **Your command's exit:** Check `exit_code`. With logging enabled, a
+  failed command can include a hint about Python or Node imports, native
+  libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
+  A command that redirects its output can leave the log empty.
+  When the failed command kept diagnostics,
   `myce wait` and the completion webhook give the same next step. Run
   `myce result JOB_ID --attempt N --out DIR` for that attempt and
   inspect [the files under kept/](results.md#keep-files-on-failure).
@@ -142,6 +145,13 @@ or permit restarting from scratch (`--preemptible`). It yields immediately
 when needed and requeues without spending a retry. Production can also
 interrupt ordinary work that loses progress. Running production keeps its
 room regardless of a waiting job's priority. Disjoint work keeps running.
+
+In v8, read the `stopping` entry in `myce status JOB_ID --history` for the
+requesting class and priority at the time of the stop. A `checkpoint requested`
+entry records the request only. Verify the saved generation before counting
+progress. Repeated `stop: rank` entries with `restart from scratch` mean
+the command can lose progress on each interruption. Keep the queued ID
+and use [checkpoints](execution.md#checkpoints) for future long runs.
 
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or
@@ -170,9 +180,11 @@ If an environment setup or installer exits without a specific recovery signal,
 the affected worker reports the last completed step. Inspect the build log and
 restart the worker after repair. Other eligible workers can still build the recipe.
 For a cold isolated Python build, `myce status` shows the bytes needed
-and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
-the build can retry as soon as fresh disk evidence shows room for it. An
-allocation refusal on the cache volume waits for a fresh reading with more space.
+and the bytes available above the disk floor. If it reports a larger staging
+reservation (`build_reservation_grew`), the installer filled its temporary
+volume. Keep the same job. It can retry once the larger build fits, without
+spending an infrastructure retry. A separate allocation refusal on the cache
+volume waits for a fresh reading with more space.
 Infrastructure interruptions requeue work under the same job ID and record
 the loss in its history. A command failure still ends the job.
 

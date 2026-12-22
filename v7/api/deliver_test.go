@@ -374,6 +374,17 @@ func TestWaitLongPoll(t *testing.T) {
 	if took := time.Since(started); took < time.Second || got["jobs"].([]any)[0].(map[string]any)["revision"] != float64(4) {
 		t.Errorf("deadline reply after %v: %v", took, got)
 	}
+	// A canceled connection can still deliver a response to the client.
+	// Returning without writing would turn this into an empty HTTP 200.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/api/wait", strings.NewReader(`{"ids":["example-job-id"],"after":{"example-job-id":4},"seconds":30}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || decodeBody(t, w)["code"] != "status_unavailable" {
+		t.Fatalf("canceled wait: %d %q", w.Code, w.Body)
+	}
 }
 
 func TestDestinations(t *testing.T) {

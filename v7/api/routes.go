@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -29,6 +30,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
 	m.HandleFunc(contract.RouteCancel, s.cancel)
+	m.HandleFunc(contract.RouteWithdrawReplica, s.cancel)
 	m.HandleFunc(contract.RouteCancelKey, s.cancelKey)
 	m.HandleFunc(contract.RouteWait, s.wait)
 	m.HandleFunc(contract.RouteStatus, s.status)
@@ -60,6 +62,7 @@ func (s *server) routes() {
 	}
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
+	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
 	m.HandleFunc(contract.RouteComplete, s.complete)
 	m.HandleFunc(contract.RoutePipelinePull, s.pipelinePull)
 	m.HandleFunc(contract.RoutePipelineSettle, s.pipelineSettle)
@@ -98,10 +101,6 @@ func (s *server) ping(w http.ResponseWriter, r *http.Request) {
 
 // ---- jobs ---------------------------------------------------------------
 
-var (
-	submissionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-)
-
 // validKey decodes a raw submission_key: absent is allowed; anything present
 // must be a string of the documented alphabet.
 func validKey(raw json.RawMessage) (string, bool) {
@@ -109,7 +108,7 @@ func validKey(raw json.RawMessage) (string, bool) {
 		return "", true
 	}
 	var key string
-	if json.Unmarshal(raw, &key) != nil || !submissionKeyPattern.MatchString(key) {
+	if json.Unmarshal(raw, &key) != nil || !contract.ValidSubmissionKey(key) {
 		return "", false
 	}
 	return key, true
@@ -294,7 +293,11 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	c, err := s.q.Cancel(r.Context(), id)
+	cancel := s.q.Cancel
+	if r.Pattern == contract.RouteWithdrawReplica {
+		cancel = s.q.WithdrawReplica
+	}
+	c, err := cancel(r.Context(), id)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
@@ -340,26 +343,80 @@ func (s *server) failJob(w http.ResponseWriter, err error, id string) {
 
 // ---- reads and registrations --------------------------------------------
 
+func checkingTools(route string, r *http.Request) bool {
+	return route == contract.RouteResolve && r.URL.Query().Get("check_tools") == "1"
+}
+
 func (s *server) advice(route string, f contract.AdviceFunc) {
 	if f == nil {
 		return
 	}
 	s.mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+		if route == contract.RouteResolve && r.URL.Query().Get("replica_preview") == "1" {
+			var request contract.ReplicaPreviewRequest
+			if decode(w, r, &request) {
+				out, err := s.q.PreviewReplicas(r.Context(), request)
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				reply(w, out)
+			}
+			return
+		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return
 		}
-		v, err := s.q.View(r.Context())
-		if err != nil {
-			fail(w, err)
-			return
+		var changed chan struct{}
+		if checkingTools(route, r) {
+			// A cold qualification can wait for the next inventory without
+			// first creating a pinned job or uploading project files.
+			changed = make(chan struct{}, 1)
+			defer s.probes.Delete(changed)
 		}
-		out, err := f(r.Context(), body, v)
-		if err != nil {
-			fail(w, err)
-			return
+		var deadline <-chan time.Time
+		var expired bool
+		for {
+			v, err := s.q.View(r.Context())
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if changed != nil {
+				v.ToolChecks = make(map[string][]string)
+			}
+			out, err := f(r.Context(), body, v)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if len(v.ToolChecks) == 0 || expired {
+				reply(w, out)
+				return
+			}
+			s.probes.Store(changed, v.ToolChecks)
+			if deadline == nil {
+				allowance := contract.SilentPeriods * contract.IdlePeriod
+				for _, m := range v.Machines {
+					if _, waiting := v.ToolChecks[m.ID]; waiting {
+						allowance = max(allowance, m.Allowance)
+						// Ask once. The worker reports the result when its probe finishes.
+						if h := s.o.CheckinHints; h != nil {
+							h.WakeCheckin(contract.WorkerSession{Machine: m.ID, Session: m.Session})
+						}
+					}
+				}
+				deadline = time.After(allowance)
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+			case <-deadline:
+				expired = true // one last snapshot, excluding unanswered routes
+			}
 		}
-		reply(w, out)
 	})
 }
 
@@ -416,6 +473,31 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 
 // ---- workers ------------------------------------------------------------
 
+func (s *server) checkinHint(w http.ResponseWriter, r *http.Request) {
+	var id contract.WorkerSession
+	r.Body = http.MaxBytesReader(w, r.Body, contract.ControlBytes)
+	if !decodeWorker(w, r, &id) {
+		return
+	}
+	if id.Machine == "" || id.Session == "" {
+		fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+		return
+	}
+	if s.o.CheckinHints == nil {
+		fail(w, refusal(http.StatusNotFound, "route_unknown"))
+		return
+	}
+	wake, stop := s.o.CheckinHints.WatchCheckin(id)
+	defer stop()
+	select {
+	case <-r.Context().Done():
+	case <-wake:
+		reply(w, true)
+	case <-time.After(contract.CheckinHintWait):
+		reply(w, false)
+	}
+}
+
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
 	if !decodeWorker(w, r, &c) {
@@ -436,7 +518,37 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	s.checkTools(c.Machine, &out)
 	reply(w, out)
+}
+
+// Hints never displace the committed reply. Only a subsequent queue
+// snapshot can establish that a worker has the requested executable.
+func (s *server) checkTools(machine string, out *contract.CheckinReply) {
+	if out.Binding != nil && out.Binding.Replayed {
+		return
+	}
+	var extra []string
+	s.probes.Range(func(key, entry any) bool {
+		if names, waiting := entry.(map[string][]string)[machine]; waiting {
+			extra = append(extra, names...)
+			select {
+			case key.(chan struct{}) <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	})
+	if len(extra) == 0 {
+		return
+	}
+	original := out.Tools
+	all := append(extra, original...)
+	slices.Sort(all)
+	out.Tools = slices.Compact(all)
+	if !out.FitsControl() {
+		out.Tools = original
+	}
 }
 
 func (s *server) complete(w http.ResponseWriter, r *http.Request) {

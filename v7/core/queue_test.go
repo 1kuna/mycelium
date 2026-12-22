@@ -777,6 +777,74 @@ func TestCheckinWriterFairness(t *testing.T) {
 	})
 }
 
+func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			ctx := t.Context()
+			e := newEnv(t)
+			var q contract.Queue = e.q
+			check := workerRound(1)
+			if returned {
+				open, generation := returnedMemberFixture(t, e.cfg)
+				q, _ = open()
+				check.TerminalGeneration, check.ControlBytes = generation.Generation, contract.ControlBytes
+			}
+			srv := httptest.NewServer(api.Handler(q, e.blobs, api.Options{Token: "fixture"}))
+			defer srv.Close()
+			c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+			must(t, err)
+			s := demandSpec(1, 0, 0)
+			s.Class, s.Preemptible, s.SubmissionKey = "interactive", true, "waiting"
+			j, err := q.Submit(ctx, contract.SubmitRequest{Spec: s, QueueReplicas: true})
+			must(t, err)
+			child := j.FanOut.Children[0]
+			for _, id := range []string{j.ID, child[:8]} {
+				if _, err := c.WithdrawReplica(ctx, id); code(err) != "replica_not_queued" {
+					t.Fatalf("withdrew by parent or prefix: %v", err)
+				}
+			}
+			for range 2 {
+				ack, err := c.WithdrawReplica(ctx, child)
+				must(t, err)
+				if !ack.WillNotRun || ack.State != "cancelled" || *ack.JobID != child {
+					t.Fatalf("withdrawal acknowledgement %+v", ack)
+				}
+			}
+
+			check.Sample.At, check.Sample.Sequence = e.clock.Now(), 1
+			_, err = q.Checkin(ctx, check)
+			must(t, err)
+			s.SubmissionKey = "granted"
+			s.PlacementCost = &contract.PlacementCost{Version: 1, Rows: []contract.PlacementTime{
+				{Machine: "worker", Inventory: "fp", LowUS: 100, HighUS: 200},
+			}}
+			before := q.EventSequence()
+			preview, err := q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, s}})
+			must(t, err)
+			if len(preview.Sets) != 2 || !reflect.DeepEqual(preview.Sets[0], preview.Sets[1]) ||
+				preview.Sequence != before || q.EventSequence() != before {
+				t.Fatalf("alternatives changed the queue or competed: %+v, before %d", preview, before)
+			}
+			first := preview.Sets[0][0]
+			if !first.Ready || first.Machine != "worker" || first.WaitUS == nil || *first.WaitUS != 0 ||
+				first.Service == nil || first.Service.LowUS != 100 {
+				t.Fatalf("preview did not price the available worker: %+v", first)
+			}
+			j, err = q.Submit(ctx, contract.SubmitRequest{Spec: s, Replicas: true})
+			must(t, err)
+			child = j.FanOut.Children[0]
+			if _, err := c.WithdrawReplica(ctx, child); code(err) != "replica_not_queued" {
+				t.Fatalf("withdrew an existing grant: %v", err)
+			}
+			after, err := q.Job(ctx, child)
+			must(t, err)
+			if after.State != contract.StateRunning || after.Attempt != 1 {
+				t.Fatalf("grant changed: state %s attempt %d", after.State, after.Attempt)
+			}
+		})
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
 	s := spec("sleep", "100")
@@ -2334,6 +2402,55 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 	}
 }
 
+func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	// The old compiler offered the CPU at index zero despite the minimum.
+	e.checkin("worker", "session")
+	s := spec("compute")
+	s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu", "cuda"}}, MinDeviceMemoryGB: 8}
+	j := e.submit(s)
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 1 {
+		t.Fatalf("missing unsent CPU grant: %+v", got)
+	}
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+	if start := find(e.checkin("worker", "session"), contract.ActStart); start != nil {
+		t.Fatalf("restored CPU grant bypassed the device minimum: %+v", start.Launch.Variant)
+	}
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 1 || got.Starts != 0 || got.Losses != 0 || !got.ReleaseConfirmed {
+		t.Fatalf("unsafe grant not retired cleanly: %+v", got)
+	}
+}
+
+func TestExtensionMinimumsDuringReplay(t *testing.T) {
+	x := contract.Extension{Digest: "ext", Platforms: []string{"cuda"}}
+	s := contract.Spec{ExtensionDigest: x.Digest, Needs: contract.ResourceNeeds{MinDeviceMemoryGB: 16, MinHostMemoryGB: 4, MinCPUCores: 2},
+		Disk: &contract.DiskNeeds{MinScratchBytes: 512}}
+	j := &pagedJob{}
+	j.ID, j.Spec = "job", s
+	vs, err := buildenv.Variants(s, &x)
+	must(t, err)
+	image := &liveJob{job: j, variants: vs, extension: &x}
+	for _, historical := range []bool{false, true, false} {
+		q := queueImage(Config{Variants: buildenv.Variants})
+		q.legacyPlacement, q.exts[x.Digest] = historical, x
+		q.useCompiled(image)
+		got := q.variants[j.ID][0]
+		scale := 1
+		if historical {
+			scale = 0
+		}
+		if got.MinCPUCores != 2*scale || got.MinHostBytes != uint64(scale)*4<<30 ||
+			got.MinDeviceBytes != uint64(scale)*16<<30 || got.MinScratch != uint64(scale)*512 {
+			t.Fatalf("historical=%t: %+v", historical, got)
+		}
+	}
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {
@@ -3065,7 +3182,11 @@ func TestSubmitValidationCodes(t *testing.T) {
 		mut  func(*contract.Spec)
 		code string
 	}{
-		"checkpoint":  {func(s *contract.Spec) { s.Resumable = true }, contract.CodeCheckpointPolicy},
+		"checkpoint": {func(s *contract.Spec) { s.Resumable = true }, contract.CodeCheckpointPolicy},
+		"resume": {func(s *contract.Spec) {
+			s.Resumable, s.CheckpointPolicy = true, "local_files"
+			s.ResumeCompatibility = &contract.ResumeCompatibility{Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{Platform: "cpu"}}}}
+		}, contract.CodeCheckpointPolicy},
 		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
 		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
 		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
@@ -3940,6 +4061,15 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 	if err := e.complete("m1", "s4", r, true, "", nil); err != nil {
 		t.Fatalf("held result refused: %v", err)
 	}
+	// Complete committed, but the worker still has the result. Only its
+	// own attempt can settle it, even when a peer reports the same ref.
+	ack, err := checkin("s4", "", exited)
+	if d := find(ack, contract.ActRelease); err != nil || len(ack.Stale) != 0 || d == nil || !d.ResultAccepted {
+		t.Fatalf("lost completion reply: %+v %v", ack, err)
+	}
+	if peer := e.checkin("m2", "other", exited); !slices.Equal(peer.Stale, []contract.AttemptRef{r}) || find(peer, contract.ActRelease) != nil {
+		t.Fatalf("wrong worker confirmed transfer: %+v", peer)
+	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("%s", got.State)
 	}
@@ -4171,6 +4301,60 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 			t.Fatalf("%v resumes on %v, want only its writer", files, got)
 		}
 	}
+}
+
+func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
+	e := newEnv(t)
+	writer := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	reader := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	proof := func(target contract.ExecutionTarget) contract.ResumeTarget {
+		return contract.ResumeTarget{Target: target, Environment: "none", ResultCheck: "compare-orders"}
+	}
+	rc := &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders"}
+	j := &store.Job{ID: "j", Spec: spec("orders"), State: contract.StateQueued, Checkpoint: &store.Checkpoint{Generation: 1, Target: writer}}
+	j.Spec.Resumable, j.Spec.CheckpointPolicy, j.Spec.ResumeCompatibility = true, "local_files", rc
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	e.q.variants[j.ID] = []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}}}
+	check := func(want ...contract.ExecutionTarget) {
+		t.Helper()
+		if got := e.q.jobView(j, nil).ResumeTargets; got == nil || !slices.Equal(got, want) {
+			t.Errorf("resume targets %v, want %v", got, want)
+		}
+	}
+	rc.Targets = []contract.ResumeTarget{proof(reader)}
+	check(writer)
+	rc.Targets = append(rc.Targets, proof(writer))
+	check(writer, reader)
+	j.Checkpoint.Target.Arch = "" // A missing writer fact must not match every architecture.
+	check()
+	j.Checkpoint.Target = writer
+	rc.Targets[0].Target.Arch = ""
+	check(writer)
+	rc.Targets[0] = proof(reader)
+	rc.Targets[0].Environment = "old-lock"
+	check(writer)
+	e.q.legacyResume = true
+	check(writer, reader, writer)
+	e.q.legacyResume = false
+	rc.Targets[0].Environment = "current-lock"
+	j.Spec.Environment.LockFile = "requirements.txt"
+	e.q.variants[j.ID][0].Environment = &contract.EnvironmentRecipe{Key: "current-lock"}
+	check(writer)
+	rc.Targets[1].Environment = "current-lock"
+	check(writer, reader)
+	// A registered platform-only extension may have exact restore tests
+	// without making each execution a separate extension.
+	j.Spec.ExtensionDigest = "portable-orders"
+	j.Spec.Environment = contract.Environment{}
+	rc.Targets[0].Environment, rc.Targets[1].Environment = "qualified", "qualified"
+	x := contract.Extension{Digest: j.Spec.ExtensionDigest, Platforms: []string{"cpu"}}
+	variants, err := buildenv.Variants(j.Spec, &x)
+	must(t, err)
+	must(t, j.Spec.ValidateResumeCompatibility(variants))
+	e.q.variants[j.ID] = variants
+	e.q.legacyPlacement = true
+	check(writer, reader)
 }
 
 // Round-8 B1, round-9 B5 and round-10: the worker starts a production job
@@ -4477,6 +4661,28 @@ func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 	}
 }
 
+func TestInteractiveLaunchProofBelongsToOneGrant(t *testing.T) {
+	e := newEnv(t)
+	s := spec("serve")
+	s.Class = "interactive"
+	e.submit(s)
+	ref := e.start("m1", "s1")
+	report := running(ref)
+	report.LaunchProofSHA256 = strings.Repeat("a", 64)
+	e.checkin("m1", "s1", report)
+	e.reopen()
+	changed := report
+	changed.LaunchProofSHA256 = strings.Repeat("b", 64)
+	e.checkin("m1", "s1", changed)
+	view, err := e.q.View(e.ctx)
+	if err != nil || len(view.Machines) != 1 || len(view.Machines[0].Running) != 1 {
+		t.Fatalf("expected one running grant: %v", err)
+	}
+	if got := view.Machines[0].Running[0]; got.Ref != ref || got.LaunchProofSHA256 != report.LaunchProofSHA256 {
+		t.Fatal("launch proof changed on replay or duplicate check-in")
+	}
+}
+
 func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -4623,6 +4829,34 @@ func (c viewClock) Now() time.Time {
 	default:
 	}
 	return now
+}
+
+func TestResolveSeesActiveHostReservation(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, x)
+		vs[0].Exclusive = true
+		return vs, err
+	}
+	e.reopen()
+	e.submit(spec("private-command"))
+	ref := e.start("one", "session")
+	v, err := e.q.View(e.ctx)
+	must(t, err)
+	must(t, e.complete("one", "session", ref, true, contract.OutcomeAccepted, nil))
+	next, err := e.q.View(e.ctx)
+	must(t, err)
+	// Resolve the earlier snapshot after release. It must still account
+	// for the job and reveal only the obstruction.
+	for _, view := range []contract.View{v, next} {
+		reply, err := buildenv.Resolve(e.ctx, []byte(`{"spec":{"needs":{"platform":{"required":["cpu"]},"memory_gb":1}}}`), view)
+		must(t, err)
+		target := reply.(buildenv.ResolveReport).Targets[0]
+		wait := target.ResourceWait
+		if !target.Eligible || (view.Seq == v.Seq && wait != "exclusive use of the host") || (view.Seq == next.Seq && wait != "") {
+			t.Fatalf("at %d got %+v", view.Seq, target)
+		}
+	}
 }
 
 func TestStandaloneViewRetentionDuringWrite(t *testing.T) {

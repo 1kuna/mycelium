@@ -220,7 +220,15 @@ start the fence already computes.
   opening is there, the least scarce machine (MY-18), CPU work off card
   machines, a warm cache, an existing environment, the smaller machine, then
   the ID. With no history every spread is unbounded, so the objective is exactly
-  today's order. It departs from that order only where the evidence is clear.
+  today's order.
+- **Verified command ties in v8** ([#3694](https://github.com/1kuna/mycelium/issues/3694)).
+  A single comparison on each backend gives overlapping spreads even on a
+  host where the CPU takes a third of the GPU time. For verified routes
+  ready now, preserve ranked starts, fences and machine scarcity first.
+  Then prefer fewer measured co-runners, a lower estimated `T` (known
+  before unknown), and fewer cards. Apply this order across all eligible
+  hosts and cards before the remaining tie-breaks. The spread rule for
+  waiting on a faster route still applies.
 - **A slower machine takes the job** unless faster routes are expected to finish
   it, and the comparable backlog behind it, first. In that case the job waits as
   `faster_elsewhere`, bounded by that start. This is today's tail rule, applied

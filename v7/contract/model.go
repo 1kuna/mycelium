@@ -1,9 +1,11 @@
 package contract
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math"
-
 	"slices"
 	"time"
 )
@@ -21,8 +23,33 @@ type IdleEngine struct {
 }
 
 type IdleRelease struct {
-	Head    string       `json:"head,omitempty"`
-	Engines []AttemptRef `json:"engines,omitempty"`
+	Head       string       `json:"head,omitempty"`
+	Engines    []AttemptRef `json:"engines,omitempty"`
+	DeviceOnly bool         `json:"device_only,omitempty"` // head fits without reclaiming host memory
+}
+
+// Each set is an alternative on the same snapshot. Pieces within one
+// set compete for room, just as they do on admission.
+type ReplicaPreviewRequest struct {
+	Sets   []Spec `json:"sets"`
+	Queued bool   `json:"queued,omitempty"`
+}
+
+type ReplicaPreview struct {
+	Sequence uint64           `json:"sequence"`
+	Sets     [][]ReplicaQuote `json:"sets"`
+}
+
+type ReplicaQuote struct {
+	Reason       Reason         `json:"reason"`
+	Ready        bool           `json:"ready"`
+	Machine      string         `json:"machine,omitempty"`
+	Devices      []string       `json:"devices,omitempty"`
+	Variant      int            `json:"variant"`
+	WaitUS       *int64         `json:"wait_us"` // nil means no known opening
+	SetupUS      *int64         `json:"setup_us"`
+	MissingBytes uint64         `json:"missing_bytes"`
+	Service      *PlacementTime `json:"service,omitempty"`
 }
 
 // ---- Machines ----------------------------------------------------------
@@ -59,22 +86,23 @@ type Inventory struct {
 	BinarySHA256   string `json:"binary_sha256,omitempty"`
 	WorkerService  string `json:"worker_service,omitempty"`
 
-	Kind        MachineKind     `json:"kind"`
-	Lanes       []ExecutionLane `json:"lanes,omitempty"`
-	LogicalCPUs int             `json:"logical_cpus"`
-	RAMBytes    uint64          `json:"ram_bytes"`
-	Devices     []Device        `json:"devices"`
-	Chassis     string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
-	Personal    bool            `json:"personal,omitempty"`
-	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
-	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	ToolsAsked  []string        `json:"tools_asked,omitempty"` // names this worker has checked on PATH
-	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
-	Containment string          `json:"containment"`           // cgroup-v2 | none
-	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
-	StorageRole string          `json:"storage_role,omitempty"`
-	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
-	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+	Kind         MachineKind       `json:"kind"`
+	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
+	LogicalCPUs  int               `json:"logical_cpus"`
+	RAMBytes     uint64            `json:"ram_bytes"`
+	Devices      []Device          `json:"devices"`
+	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal     bool              `json:"personal,omitempty"`
+	Fingerprint  string            `json:"fingerprint"`             // hardware + driver; a change resets setup estimates
+	Tools        []string          `json:"tools,omitempty"`         // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	ToolsAsked   []string          `json:"tools_asked,omitempty"`   // names this worker has checked on PATH
+	ToolVersions map[string]string `json:"tool_versions,omitempty"` // opaque identities of the executables found
+	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
+	Containment  string            `json:"containment"`             // cgroup-v2 | none
+	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
+	StorageRole  string            `json:"storage_role,omitempty"`
+	SliceGB      float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores   float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
 	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
 	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
@@ -88,6 +116,11 @@ type Inventory struct {
 }
 
 const NoRetainedData = "no-retained-data"
+
+const (
+	IsolatedBuildProbePending = "pending isolated build probe"
+	IsolatedViewsPending      = "waiting for protected copy-on-write views"
+)
 
 func (inv Inventory) SupportsTargetedStaging() bool {
 	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
@@ -135,21 +168,22 @@ type DarwinUnmeasuredResidue struct {
 // ExecutionLane qualifies targets under one machine's physical ledger.
 // A guest can have an additional RAM ceiling within the host's shared RAM.
 type ExecutionLane struct {
-	Kind            MachineKind `json:"kind"`
-	Tools           []string    `json:"tools,omitempty"`
-	ToolsAsked      []string    `json:"tools_asked,omitempty"`       // names checked in this lane
-	ToolProbeFailed bool        `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
-	Sandbox         []string    `json:"sandbox,omitempty"`
-	RAMPool         string      `json:"ram_pool,omitempty"`
-	ExclusiveGPU    bool        `json:"exclusive_gpu,omitempty"`
-	PlainCommands   bool        `json:"plain_commands,omitempty"`
+	Kind            MachineKind       `json:"kind"`
+	Tools           []string          `json:"tools,omitempty"`
+	ToolsAsked      []string          `json:"tools_asked,omitempty"` // names checked in this lane
+	ToolVersions    map[string]string `json:"tool_versions,omitempty"`
+	ToolProbeFailed bool              `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
+	Sandbox         []string          `json:"sandbox,omitempty"`
+	RAMPool         string            `json:"ram_pool,omitempty"`
+	ExclusiveGPU    bool              `json:"exclusive_gpu,omitempty"`
+	PlainCommands   bool              `json:"plain_commands,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox}}
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
@@ -409,6 +443,7 @@ type WorkKey string
 // environment and needs that go with it. Package env compiles a Spec (and
 // its Extension) into variants; nothing else does.
 type Variant struct {
+	CompareTools   bool               `json:"compare_tools,omitempty"`
 	Target         ExecutionTarget    `json:"target"`
 	Cards          int                `json:"cards"` // 0 = CPU only; GPU width is decided by placement
 	Shardable      bool               `json:"shardable,omitempty"`
@@ -429,10 +464,17 @@ type Variant struct {
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 
 	SidecarEnvironments []EnvironmentRecipe `json:"sidecar_environments,omitempty"`
+
+	// Keep incompatible variants in place for grants persisted by older queues.
+	PlatformConflict bool `json:"-"`
 }
 
-// Observation is one ended attempt, the only input to learning.
+// Observation records one ended attempt or one completed background build.
+// A build has no job or outcome and teaches only setup time.
 type Observation struct {
+	BuildRecipe      string     `json:"build_recipe,omitempty"`
+	Comparison       Comparison `json:"comparison,omitzero"`
+	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -454,6 +496,121 @@ type Observation struct {
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
+}
+
+// A failed command consumes a trial key but gives no output verdict.
+// Remember only its most recent identity, separately from the comparison.
+type FailedTrial struct {
+	Fingerprint string `json:"fingerprint"`
+	Job         string `json:"job,omitempty"`
+	Revision    string `json:"revision,omitempty"`
+}
+
+// Fingerprint is set only for an output verdict. Failed is private to
+// qualification and never authorizes or rules out a placement.
+type Comparison struct {
+	Fingerprint string       `json:"fingerprint"`
+	Trial       string       `json:"trial,omitempty"`
+	Failed      *FailedTrial `json:"failed,omitempty"`
+	Devices     []string     `json:"devices,omitempty"`
+	Matched     bool         `json:"matched"`
+	Invalidated bool         `json:"invalidated,omitempty"` // implementation changed during execution
+	Timing      *RunTiming   `json:"timing,omitempty"`      // estimates only, never taken from a trial
+}
+
+// TrialRevision adopts a repeated failure, but rotates the key after a
+// different implementation ran, even on rollback. Don't expose job IDs.
+func (c Comparison) TrialRevision(current string) string {
+	if current == "" {
+		return ""
+	}
+	fingerprint, job := c.Fingerprint, c.Trial
+	if f := c.Failed; f != nil {
+		if f.Fingerprint == current && f.Revision != "" {
+			return f.Revision
+		}
+		fingerprint, job = f.Fingerprint, f.Job
+	}
+	sum := sha256.Sum256([]byte(current + "\x00" + fingerprint + "\x00" + job))
+	return hex.EncodeToString(sum[:])
+}
+
+// RunTiming prices accepted commands on one implementation and card set.
+type RunTiming struct {
+	Duration     time.Duration `json:"duration,omitempty"`
+	Spread       time.Duration `json:"spread,omitempty"`
+	Samples      float64       `json:"samples,omitempty"`
+	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
+}
+
+// Comparisons are specific to the sorted set of awarded cards. A pass on
+// a pair proves neither card alone, and CPU evidence has an empty set.
+type Comparisons []Comparison
+
+func (cs Comparisons) For(devices []string) Comparison {
+	for _, c := range cs {
+		if slices.Equal(c.Devices, devices) {
+			return c
+		}
+	}
+	return Comparison{}
+}
+
+// Only include the tools used by this implementation on its execution
+// lane. Installing a compiler for another backend must not erase a pass.
+func (i Inventory) ComparisonFingerprint(v Variant) string {
+	// Inventory covers OS, hardware and drivers. A worker upgrade can
+	// also change preparation and launch behavior.
+	if i.Fingerprint == "" {
+		return ""
+	}
+	base := i.Fingerprint + "/" + i.BinarySHA256
+	// The same lock can run as an isolated image or as a local
+	// installation. Worker capability selects the implementation.
+	// Eviction alone only changes the cost of preparing it again.
+	if r := v.Environment; r != nil && r.ImageKey != "" {
+		key := r.Key
+		if i.IsolatedEnvironmentBuilds == "ready" {
+			key = r.ImageKey
+		} else if r.IsolatedImage() {
+			return "" // capability disappeared after delivery
+		}
+		sum := sha256.Sum256([]byte(key))
+		base += "/env-" + hex.EncodeToString(sum[:])
+	}
+	if len(v.Tools) == 0 {
+		return base
+	}
+	lane, ok := i.Lane(v.Target)
+	if !ok || lane.ToolProbeFailed {
+		return ""
+	}
+	h := sha256.New()
+	for _, name := range v.Tools {
+		revision := lane.ToolVersions[name]
+		if revision == "" {
+			return ""
+		}
+		h.Write([]byte(name + "\x00" + revision + "\x00"))
+	}
+	return base + "/" + hex.EncodeToString(h.Sum(nil))
+}
+
+func (i Inventory) ToolBlocker(v Variant) string {
+	if v.CompareTools && i.ComparisonFingerprint(v) == "" {
+		return "the worker could not identify the required executables, check its PATH and version"
+	}
+	return ""
+}
+
+func (c Comparison) Blocker(verifiedOnly bool) string {
+	if c.Fingerprint != "" && !c.Matched {
+		return "output differed from the reference on this target, check the implementation or reference"
+	}
+	if verifiedOnly && !c.Matched {
+		return "no matching result on this target, use --qualify with --reference only for a repeatable test or run once with --reference"
+	}
+	return ""
 }
 
 // Outcome attributes an attempt end. Planned and cancelled teach nothing.
@@ -510,22 +667,33 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
 }
 
-// Prepared reports a variant that needs no environment build or
-// qualification check on a machine whose Ready list is ready.
-func Prepared(v Variant, ready []string) bool {
-	if v.MissingEnvironment(ready) != nil {
-		return false
-	}
-	return v.Extension == "" || slices.Contains(ready, ReadyKey(v))
+// ReusesRecipe is the boundary between an attempt-owned install and a
+// retained recipe. Only the latter can use a Ready key or share build space.
+func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
+	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
-// MissingEnvironment is the first absent recipe, in main and sidecar order.
-func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
-	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(ready, v.Environment.Key) {
+func (v Variant) HasEnvironment() bool {
+	return v.Environment != nil || len(v.SidecarEnvironments) != 0
+}
+
+// Prepared reports that this launch needs no build or qualification.
+func (v Variant) Prepared(ephemeral bool, m *MachineView) bool {
+	if v.missingEnvironment(ephemeral, m, m.Ready) != nil {
+		return false
+	}
+	return v.Extension == "" || slices.Contains(m.Ready, ReadyKey(v))
+}
+
+func (v Variant) missingEnvironment(ephemeral bool, m *MachineView, ready []string) *EnvironmentRecipe {
+	missing := func(r *EnvironmentRecipe) bool {
+		return !slices.Contains(ready, r.Key) || !v.ReusesRecipe(r, ephemeral, m)
+	}
+	if v.Environment != nil && v.Environment.Key != "" && missing(v.Environment) {
 		return v.Environment
 	}
 	for i := range v.SidecarEnvironments {
-		if r := &v.SidecarEnvironments[i]; !slices.Contains(ready, r.Key) {
+		if r := &v.SidecarEnvironments[i]; missing(r) {
 			return r
 		}
 	}
@@ -652,7 +820,7 @@ func (v Variant) MissingBeforeGrant(ephemeral bool, m *MachineView, ready []stri
 		return nil
 	}
 	if !ephemeral || !(v.UsesIsolatedImages() || v.UsesWheelImages()) {
-		return v.MissingEnvironment(ready)
+		return v.missingEnvironment(ephemeral, m, ready)
 	}
 	missingImage := func(r *EnvironmentRecipe) bool {
 		return (r.LockedWheels() || r.IsolatedImage()) && !slices.Contains(ready, r.Key)
@@ -692,6 +860,10 @@ type DeviceTiming struct {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
+	Comparisons Comparisons `json:"comparisons,omitempty"`
+	// Resolve uses the displaced trial to key a repeat. A fresh PATH
+	// answer during a first trial must not create a second submission.
+	Superseded   Comparisons   `json:"-"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
@@ -706,6 +878,20 @@ type Estimate struct {
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+}
+
+// OnDevices starts from an unoccupied card. Placement can then apply
+// that card's measured contention for the expected command overlap.
+func (e Estimate) OnDevices(devices []string) Estimate {
+	c := e.Comparisons.For(devices)
+	if t := c.Timing; c.Matched && t != nil {
+		e.Duration, e.Spread, e.Samples = t.Duration, t.Spread, t.Samples
+		e.DeviceTiming = t.DeviceTiming
+		if d := t.DeviceTiming; d.Solo > 0 && d.Shared > 0 {
+			e.Duration, e.Spread = d.Solo, d.SoloSpread
+		}
+	}
+	return e
 }
 
 // T is the expected time to an accepted result for a route that starts
@@ -724,6 +910,64 @@ type EstimateInput struct {
 	Work, MemoryWork          WorkKey
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
+	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
+	Ephemeral                 bool
+	LegacyPlan                bool
+}
+
+// TransferHints combines the reported cache and recent producer outputs
+// for transfer estimates only. Disk admission needs the reported cache.
+func (m *MachineView) TransferHints() map[string]bool {
+	if len(m.Cached) == 0 {
+		return m.RecentInputs
+	}
+	cached := make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
+	maps.Copy(cached, m.RecentInputs)
+	for _, key := range m.Cached {
+		cached[key] = true
+	}
+	return cached
+}
+
+// EstimateInput prices known files even if a model has no declared size.
+// Private staging downloads every key, regardless of shared cache contents.
+func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
+	d := j.SetupDisk
+	if !j.PriceInputs {
+		return input
+	}
+	if d == nil {
+		d = &SetupDisk{} // only snapshots without a byte declaration
+	}
+	// The paged manifest contributes one download, not its writable copy.
+	input.MissingBytes = AddBytes(d.RestoreBytes, d.UnkeyedCache-d.modelBytes)
+	var hit, miss bool
+	for _, key := range j.Inputs {
+		warm := !j.Ephemeral && cached[key]
+		size, known := d.Cache[key]
+		if !known {
+			hit, miss = hit || warm, miss || !warm
+			continue
+		}
+		if archive, ok := d.ArchiveBytes[key]; ok {
+			size = archive
+		}
+		if warm {
+			input.CachedBytes = AddBytes(input.CachedBytes, size)
+		} else {
+			input.MissingBytes = AddBytes(input.MissingBytes, size)
+		}
+	}
+	// An aggregate declaration prices all the snapshots together. Do
+	// not guess the share of a partially cached set.
+	if miss && !hit && d.modelBytes > 0 {
+		input.MissingBytes = AddBytes(input.MissingBytes, d.modelBytes)
+	} else if miss {
+		input.UnsizedDownload = true
+	}
+	input.CompleteSizes = !input.UnsizedDownload
+	return input
 }
 
 // Estimator answers estimates. Package learn builds it from Observations.
@@ -803,7 +1047,8 @@ type MachineView struct {
 
 type RunningAttempt struct {
 	Ref                AttemptRef
-	Variant            int // index into the job's variants
+	LaunchProofSHA256  string `json:"launch_proof_sha256,omitempty"`
+	Variant            int    // index into the job's variants
 	Machine            string
 	Devices            []string
 	Whole              bool // holds its devices whole (SharesDevice)
@@ -825,6 +1070,7 @@ type RunningAttempt struct {
 	Class              string
 
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
+	StopFor   string    `json:"-"` // waiter that already requested this release
 }
 
 // JobView is one schedulable job as the planner sees it.
@@ -837,6 +1083,8 @@ type LaunchFailure struct {
 }
 
 type JobView struct {
+	PlacementCost *PlacementCost `json:",omitempty"`
+	VerifiedOnly  bool           `json:",omitempty"`
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
@@ -899,10 +1147,84 @@ type JobView struct {
 type SetupDisk struct {
 	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
+	modelBytes   uint64            // aggregate part of UnkeyedCache without per-snapshot sizes
 	UnkeyedCache uint64
 	Copies       uint64
 	Cache        map[string]uint64
 }
+
+// StagingDisk accounts for downloads and writable copies in both live
+// preflight and queue admission. Only known content can share a download.
+// Pass a fresh setup to request the per-volume breakdown.
+func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
+	var d DiskNeeds
+	if s.Disk != nil {
+		d = *s.Disk
+	}
+	inputs := AddBytes(pagedBytes, pagedBytes)
+	if setup != nil {
+		setup.Copies, setup.UnkeyedCache = pagedBytes, pagedBytes
+	}
+	cache := func(key string, size uint64) {
+		inputs = AddBytes(inputs, size)
+		if setup != nil {
+			if setup.Cache == nil {
+				setup.Cache = map[string]uint64{}
+			}
+			setup.Cache[key] = max(setup.Cache[key], size)
+		}
+	}
+	copies := func(files FileManifest) {
+		for _, f := range files {
+			size := uint64(max(0, f.SizeBytes))
+			inputs = AddBytes(inputs, size)
+			if setup != nil {
+				setup.Copies = AddBytes(setup.Copies, size)
+			}
+			cache(FileKey(f), size)
+		}
+	}
+	copies(s.Files)
+	copies(dependencies)
+	for _, in := range s.SharedInputs {
+		var size uint64
+		if len(in.Manifest) > 0 {
+			for _, f := range in.Manifest {
+				size = AddBytes(size, uint64(max(0, f.SizeBytes)))
+			}
+		} else {
+			size = AddBytes(uint64(max(0, in.SizeBytes)), uint64(max(0, in.UnpackedBytes)))
+		}
+		key := SharedInputKey(in)
+		cache(key, size)
+		if setup != nil && in.Archive != "" {
+			if setup.ArchiveBytes == nil {
+				setup.ArchiveBytes = map[string]uint64{}
+			}
+			setup.ArchiveBytes[key] = uint64(max(0, in.SizeBytes))
+		}
+	}
+	if setup != nil && d.InputBytes > inputs {
+		extra := d.InputBytes - inputs
+		switch len(s.ModelSnapshots) {
+		case 0:
+			setup.Copies = AddBytes(setup.Copies, extra)
+		case 1:
+			for _, model := range s.ModelSnapshots {
+				cache(ModelKey(model), extra)
+			}
+		default:
+			// An aggregate declaration gives no per-model sizes.
+			setup.modelBytes = extra
+			setup.UnkeyedCache = AddBytes(setup.UnkeyedCache, extra)
+		}
+	}
+	d.InputBytes = max(inputs, d.InputBytes)
+	return d
+}
+
+// Old plan records used the worker's entire ready list for setup credit.
+func (j *JobView) PrivateSetup() bool { return j.Ephemeral && !j.LegacyPlan }
 
 // VariantForInventory preserves the all-platform estimate during legacy replay.
 func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
@@ -1162,7 +1484,7 @@ type StopCause string
 
 const (
 	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank     StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopRank     StopCause = "rank"         // higher priority in the same class band (MY-78)
 	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
 	StopMemory   StopCause = "memory"       // memory v2 R4
 	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)

@@ -19,6 +19,7 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
+	checkinHints
 	data            *paged.Store
 	scratch         string
 	retentionSource store.ReplicaID
@@ -250,7 +251,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			if input.submitted.Pipeline != nil && e.returned {
 				return e.preparePipelineSubmission(v, a, input, f)
 			}
-			return input.bindRegistration(v)
+			return input.bindRegistration(v, &e.extensions)
 		}); err != nil {
 			return nil, nil, err
 		}
@@ -546,6 +547,12 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 		}
 	}
 	published = true
+	if p := x.request.planning; p != nil && p.refusal == nil {
+		x.owner.wake(p.hints)
+		if p.write != nil {
+			x.owner.wake(p.write.granted)
+		}
+	}
 
 	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
 		x.owner.foldObservationPrefix(x.binding, fold.rows)

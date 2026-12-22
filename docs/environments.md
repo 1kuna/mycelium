@@ -17,9 +17,11 @@ environment: {backend: pixi, lock_file: pixi.lock}                # Pixi (with p
 environment: {backend: npm, lock_file: package-lock.json}         # npm (with package.json)
 ```
 
-The file name must be exactly one of those. A **relative** path, with
-`myce run --entry`, is read from the project root and uploaded
-with its companion. The queue freezes the submitted bytes into the job.
+Use one of these filenames. Entries resolve `lock_file` from the project
+root. For `myce spec check --resolve` and `myce submit`, jobs and pipeline
+stages resolve it from the directory containing the job file. Keep the lock
+and its companions inside that directory. `--files-from` sets the base for
+`inputs` only. The queue freezes the submitted bytes into the job.
 Each file is limited to 1 MiB. Optional
 `platforms: [cpu, cuda]` limits which platforms the environment serves.
 
@@ -131,6 +133,27 @@ retry policy. Status and the worker log report a stable code, such as
 repository, background preparation lets uv wait for the checkout lock up to
 the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
+Background preparation holds one setup permit, so uv installs wheels into the
+environment with one thread (`UV_CONCURRENT_INSTALLS=1`) and downloads and
+extracts at most eight at once (`UV_CONCURRENT_DOWNLOADS=8`). Foreground
+installation and recipe build steps keep uv's defaults. These limits reduce
+simultaneous writers, not the amount written.
+If a wheel download stalls past uv's read window during extraction, the worker
+waits and repeats the install with a longer window, keeping finished downloads.
+A corrupt archive or a disk error still fails the build.
+
+Stopping uv discards every wheel it is still downloading or unpacking. For a
+`requirements.txt` made only of exact pins from public registries, shared
+installs and isolated image builds therefore get their wheels through the
+worker. uv still resolves, selects and installs them. The worker keeps each
+verified archive by SHA-256, along with the bytes of unfinished ones, so the
+next install on that worker continues where the last one stopped. An archive
+reaches uv only after its whole digest matches. The archives count against
+the disk floor and are evicted like other cache entries. uv downloads
+directly when a pin needs a source build or another index, or when the
+worker cannot keep the archives, for example with no room or an unwritable
+cache directory. `uv.lock` installs outside verified wheel
+images, and attempts that own their whole cache, also use uv directly.
 
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
@@ -139,6 +162,19 @@ inventory and `myce status`. A worker restart can restore support after a
 fresh view probe succeeds.
 If the copy cannot be attached, the job waits on that worker with
 `environment_not_ready` and keeps its loss history and qualification record.
+
+uv and Pixi keep a source package's build directory in their cache, and
+setuptools normally reuses files there by timestamp. A build that was killed
+could therefore pass a truncated file to the next one. Every install, recipe
+build step and extension setup on a worker now runs with a distutils user
+config in its own `HOME` that makes setuptools rewrite those files. The
+user's home and running jobs don't see it. The worker leaves an existing
+`.pydistutils.cfg` in that directory alone. A package whose `setup.cfg` turns
+`force` off keeps its own setting. The setting doesn't reach C libraries
+declared through setuptools' `libraries` option, whose object files are still
+reused by timestamp, or output that CMake, Meson, Cargo or a package's own
+script leaves in its source tree. It also doesn't repair a damaged wheel that
+uv has already cached.
 
 ## Discover CPU targets from locks
 

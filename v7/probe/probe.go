@@ -117,11 +117,12 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 }
 
 // Sample takes one live reading of the machine and its attempts.
-func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
 	s, err := p.Memory(ctx, attempts)
 	if err != nil {
 		return s, err
 	}
+	memory(s)
 	busy, all, err := readCPU()
 	if err != nil {
 		return s, err

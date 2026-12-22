@@ -27,6 +27,28 @@ func preferIsolatedRoutes(routes []*route) []*route {
 	})
 }
 
+func (j *job) pricesPreparation() bool {
+	v := j.v
+	return v.Opening == nil && (v.Replica && v.PlacementCost != nil || v.VerifiedOnly && !v.LegacyPlan)
+}
+
+func (p *pass) fasterPreparation(cold, other *route) bool {
+	j := cold.j.v
+	if !cold.j.pricesPreparation() {
+		return false
+	}
+	// A stalled installer cannot promise an earlier finish. Keep the
+	// ready route once the build has already consumed its setup estimate.
+	state := cold.m.v.Environments[cold.missing.Key]
+	if state.RegistryWait || state.BuildElapsed != nil && *state.BuildElapsed >= cold.est.Setup {
+		return false
+	}
+	return cold.open() && cold.fits && cold.fence == nil &&
+		(cold.m.v.Role != "interactive" || other.m.v.Role == "interactive") &&
+		(!other.matched() || cold.matched()) && j.Refused[cold.m.v.ID] <= j.Refused[other.m.v.ID] &&
+		p.worthWaiting(cold.j, cold, other)
+}
+
 // prewarm requests the best cold route. One outstanding recipe per worker
 // keeps builders serial.
 func (p *pass) prewarm(j *job, cold []*route) *route {
@@ -48,7 +70,8 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	r, _ := p.best(available)
 	if r == nil {
 		r, _ = p.best(cold)
-	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] {
+	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] &&
+		!p.fasterPreparation(r, common) {
 		r = common // share a build when doing so does not repeat a failed route
 	}
 	// An earlier copy can already own the last opening beside a shared
@@ -172,6 +195,7 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 }
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
+	p.quote(r)
 	if p.preparationDiskBlocked(r) {
 		p.reclaim(r)
 	}
@@ -193,9 +217,10 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 		p.out.Reasons[j.v.ID] = reason
 		return
 	}
-	// A replacement can need a new image. Keep its opening while the
-	// worker prepares it, or an exclusive job could take the released card.
-	if j.v.Replica && r.fence == nil && p.canChoosePreparation(r) {
+	// Keep a replacement's opening while it builds. An admitted exclusive
+	// production build also needs its opening clear of new resident engines.
+	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev
+	if (j.v.Replica || protect) && r.fence == nil && p.canChoosePreparation(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}
 	detail := "waiting for a cached environment before granting the attempt"

@@ -3,10 +3,12 @@ package env
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -30,15 +32,24 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
-	Hold       *contract.Hold   `json:"hold,omitempty"`
-	ObservedAt time.Time        `json:"observed_at"`
-	Resolved   []string         `json:"resolved"`
-	Targets    []ResolveTarget  `json:"targets"`
-	Findings   []ResolveFinding `json:"findings"`
-	Notes      []string         `json:"notes"`
+	ReferenceChecked bool             `json:"reference_checked,omitempty"`
+	TrialKeys        bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
+	Hold             *contract.Hold   `json:"hold,omitempty"`
+	ObservedAt       time.Time        `json:"observed_at"`
+	Resolved         []string         `json:"resolved"`
+	Targets          []ResolveTarget  `json:"targets"`
+	Findings         []ResolveFinding `json:"findings"`
+	Notes            []string         `json:"notes"`
 }
 
 type ResolveTarget struct {
+	Stage          string                   `json:"stage,omitempty"`
+	ResourceWait   string                   `json:"resource_wait,omitempty"`
+	Comparison     string                   `json:"comparison,omitempty"`
+	Devices        []string                 `json:"devices,omitempty"`
+	Scope          string                   `json:"trial_scope,omitempty"`
+	Revision       string                   `json:"comparison_revision,omitempty"`
+	ReadyCost      *float64                 `json:"ready_cost_seconds,omitempty"`
 	DeviceIdentity string                   `json:"device_identity,omitempty"`
 	Machine        string                   `json:"machine"`
 	Target         contract.ExecutionTarget `json:"target"`
@@ -62,7 +73,7 @@ func decode(body []byte, v any) error {
 	return nil
 }
 
-// Resolve answers which machines could run a spec now, and why not.
+// Resolve distinguishes eligible targets from current resource waits.
 func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	var req resolveRequest
 	if err := decode(body, &req); err != nil {
@@ -80,19 +91,103 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	for _, in := range req.UnstagedInputs {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "inputs." + in, Side: "submitter", Problem: "input is not readable here", Fix: "create the file or correct its path"})
 	}
-	variants, err := Variants(s, extensionFor(s, req.Recipe, v))
+	if len(s.Reference) != 0 {
+		report.ReferenceChecked = true
+		report.TrialKeys = v.ToolChecks != nil
+	}
+	// Never offer a target or issue trial keys for choices admission refuses.
+	start := len(report.Findings)
+	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority()}
+	// Coverage probes may ask about resources alone. An actual command
+	// can also be checked against admission's execution and file rules.
+	if s.Pipeline == nil && (s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "") {
+		s.FoldDiagnostics()
+		checks = append(checks, s.ValidateJob())
+	} else {
+		checks = append(checks, s.ValidateReferences(), s.ValidateRecovery())
+	}
+	for _, err := range checks {
+		if err != nil {
+			report.Findings = append(report.Findings, finding(err))
+		}
+	}
+	if len(report.Findings) > start {
+		return report, nil
+	}
+	if s.Pipeline != nil {
+		report.stages(&s, v)
+	} else {
+		report.placements(s, req.Recipe, v)
+	}
+	return report, nil
+}
+
+func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extension, v contract.View) {
+	x := extensionFor(s, recipe, v)
+	variants, err := Variants(s, x)
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
+	} else if err := s.ValidateResumeCompatibility(variants); err != nil {
+		report.Findings = append(report.Findings, finding(err))
+		return
+	}
+	job := previewJob(s, x, &v)
+	var parity *contract.Hold
+	if job.ResidentStage {
+		variants = contract.ResidentVariants(variants)
+	}
+	// Saved grant indexes matter in the queue only. A CPU placeholder
+	// must not hide the missing accelerator implementation in a preview.
+	if slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
+		variants = slices.DeleteFunc(variants, func(v contract.Variant) bool { return v.PlatformConflict })
+	}
+	// Plain variants share one lock. Explain an unavoidable private install
+	// once, without echoing the submitter's package sources or credentials.
+	if job.Ephemeral && len(variants) != 0 && variants[0].Extension == "" {
+		r := variants[0].Environment
+		if r != nil && r.ImageKey == "" && !r.PublicPackages && len(r.Files["requirements.txt"]) != 0 {
+			if why := publicWheelFinding(*r); why != "" {
+				report.Notes = append(report.Notes, "Each attempt installs privately because "+why+". To prepare before a grant on workers with isolated builds, specify the Python version and pin every package with a SHA-256 hash.")
+			}
+		}
+	}
+	job.Work = s.SiblingRecipe()
+	if v.Estimator != nil {
+		job.MemoryWork = s.MemoryRecipe()
+	}
+	if report.ReferenceChecked {
+		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
+		job.PriceInputs = len(job.Inputs) > 0
 	}
 	for _, m := range v.Machines {
 		listed := false
+		var cached map[string]bool
+		if job.PriceInputs && !job.Ephemeral {
+			cached = m.TransferHints()
+		}
+		input := job.EstimateInput(cached)
 		for _, vt := range variants {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := admission(m, vt, s, v.Policy)
+			var estimate contract.Estimate
+			if v.Estimator != nil {
+				estimate = v.Estimator.Estimate(input, vt.ForInventory(m.Inventory), m)
+			}
+			if report.ReferenceChecked {
+				report.compare(&s, job, m, vt, v, estimate)
+				listed = true
+				continue
+			}
+			ok, why, hold := admission(m, vt, job, &v)
+			if hold != nil {
+				parity = hold
+			}
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
+			if ok {
+				target.ResourceWait = planner.ResourceWait(&v, m, job, vt, estimate)
+			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
 					if d.ID == s.Needs.GPU.Devices[0] {
@@ -107,21 +202,227 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 		}
 		if !listed && len(variants) > 0 {
-			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: concrete(variants[0].Target, m), Freshness: freshness(m),
-				Reason: "no variant for this machine's OS, architecture and devices"})
+			// Name the missing build on the worker's actual execution
+			// lane. Several packaged architectures may request one backend.
+			seen := make(map[contract.ExecutionTarget]bool)
+			for _, lane := range m.Inventory.ExecutionLanes() {
+				k := lane.Kind
+				for _, variant := range variants {
+					t := contract.ExecutionTarget{OS: k.OS, Arch: k.Arch, Platform: variant.Target.Platform}
+					if seen[t] {
+						continue
+					}
+					seen[t] = true
+					fix := "provide a native build for " + t.Platform
+					if !slices.Contains(k.Platforms, t.Platform) {
+						fix = "this system lacks " + t.Platform + ", check the required platform and native build"
+					} else if s.Environment.LockFile != "" {
+						fix += " and check the environment lock"
+					}
+					report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m),
+						Reason: fmt.Sprintf("no variant for %s/%s (%s), %s", k.OS, k.Arch, strings.Join(k.Platforms, ", "), fix)})
+				}
+			}
+		}
+	}
+	if report.TrialKeys {
+		// Another implementation can complete between submission and
+		// retry. Reuse the original key while this exact trial is live.
+		pending := make(map[string]string)
+		for i := range v.Jobs {
+			j := &v.Jobs[i]
+			if trial := j.Spec.Trial; trial != nil && !j.State.Terminal() && j.Spec.Project == s.Project {
+				if old := pending[trial.Scope]; old == "" || trial.Revision < old {
+					pending[trial.Scope] = trial.Revision
+				}
+			}
+		}
+		for i := range report.Targets {
+			t := &report.Targets[i]
+			if t.Scope != "" && pending[t.Scope] != "" {
+				t.Revision = pending[t.Scope]
+			}
 		}
 	}
 	if len(report.Resolved) == 0 {
+		if parity != nil {
+			report.Hold = parity
+			return
+		}
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
 	}
-	return report, nil
+}
+
+// No worker runs the pipeline parent. A different worker may be needed for
+// each stage, and one missing stage blocks the whole pipeline.
+func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
+	if view.PipelineRestriction != "" {
+		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "queue",
+			Problem: view.PipelineRestriction, Fix: "use a single-writer queue for resident stages or submit ordinary jobs"})
+		return
+	}
+	pipeline, _, err := parent.PreparePipeline()
+	if err != nil {
+		report.Findings = append(report.Findings, finding(err))
+		return
+	}
+	for i, stage := range pipeline.Stages {
+		field := fmt.Sprintf("pipeline.stages[%d].job", i)
+		var r ResolveReport
+		r.placements(stage.Job, nil, view)
+		for _, t := range r.Targets {
+			t.Stage = stage.Name
+			report.Targets = append(report.Targets, t)
+		}
+		for _, f := range r.Findings {
+			f.Field = field + "." + f.Field
+			report.Findings = append(report.Findings, f)
+		}
+		for _, note := range r.Notes {
+			report.Notes = append(report.Notes, stage.Name+": "+note)
+		}
+		if len(r.Resolved) == 0 && len(r.Findings) == 0 {
+			f := ResolveFinding{Field: field, Side: "worker",
+				Problem: "no eligible worker for stage " + stage.Name, Fix: "check the stage's targets and worker requirements"}
+			if r.Hold != nil && r.Hold.Kind == contract.ReasonParityRequired {
+				f.Side, f.Problem, f.Fix = "submitter", stage.Name+": "+r.Hold.Detail, r.Hold.Next
+			}
+			report.Findings = append(report.Findings, f)
+		}
+		report.Resolved = append(report.Resolved, r.Resolved...)
+	}
+	if len(report.Findings) != 0 {
+		report.Resolved = []string{}
+	}
+}
+
+func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, estimate contract.Estimate) {
+	t := concrete(vt.Target, m)
+	for _, devices := range comparisonTargets(m, vt, job, estimate) {
+		job := job
+		selected := m
+		if len(devices) == 1 {
+			job.PinDevice = devices[0]
+		} else if len(devices) > 1 {
+			selected.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), func(d contract.Device) bool {
+				return !slices.Contains(devices, d.ID)
+			})
+		}
+		ok, why, _ := admission(selected, vt, job, &view)
+		// The initial worker check-in need not wait for the image probe.
+		// Qualification must wait, or it can execute an extra trial for
+		// a temporary fallback before the image becomes available.
+		if ok && m.Fresh && view.ToolChecks != nil && vt.Environment != nil && vt.Environment.ImageKey != "" {
+			inv := m.Inventory
+			if inv.IsolatedEnvironmentBuilds == contract.IsolatedBuildProbePending ||
+				inv.IsolatedEnvironmentBuilds == contract.IsolatedViewsPending && inv.WheelImageProbePending {
+				if _, waiting := view.ToolChecks[m.ID]; !waiting {
+					view.ToolChecks[m.ID] = nil
+				}
+				ok, why = false, "waiting for the worker's environment probe, retry after its next check-in"
+			}
+		}
+		// A trial can fail before producing a comparison. Key even the
+		// first attempt by the selected tools and environment, so repairs
+		// don't recover a failed job from the previous implementation.
+		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
+			Eligible: ok, Reason: why, Comparison: "unverified"}
+		evidence := estimate.Comparisons.For(devices)
+		var prior contract.Comparison
+		if evidence.Fingerprint == "" {
+			prior = previousTrial(estimate.Superseded, vt, devices)
+		}
+		current := m.Inventory.ComparisonFingerprint(vt)
+		target.Revision = prior.TrialRevision(current)
+		if report.TrialKeys && current != "" && evidence.Fingerprint == "" {
+			data, _ := json.Marshal([]any{s.SubmissionKey, job.Work, m.ID, t, devices, current})
+			target.Scope = fmt.Sprintf("%x", sha256.Sum256(data))
+		}
+		if evidence.Matched {
+			target.Comparison = "matched"
+			current := estimate.OnDevices(devices)
+			if cost := current.T(0); cost != contract.Unknown {
+				seconds := cost.Seconds()
+				target.ReadyCost = &seconds
+			} else if ok {
+				if current.Setup == contract.Unknown {
+					target.Reason += ", setup cost unknown for current inputs and environment"
+				} else {
+					target.Reason += ", no measured run time"
+				}
+			}
+		} else if evidence.Fingerprint != "" {
+			target.Comparison = "mismatch"
+		}
+		// StaticFit sees hardware only. Check the exact card group's
+		// comparison here, after selecting it from the measured routes.
+		if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
+			target.Eligible, target.Reason = false, why
+		}
+		if target.Eligible {
+			job.VerifiedOnly = s.VerifiedOnly
+			target.ResourceWait = planner.ResourceWait(&view, selected, job, vt, estimate)
+			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
+		}
+		report.Targets = append(report.Targets, target)
+	}
+}
+
+func previousTrial(stale contract.Comparisons, v contract.Variant, devices []string) contract.Comparison {
+	if v.Cards == 0 || len(devices) != 0 {
+		return stale.For(devices)
+	}
+	// A shard trial has no device pin at submission. Its receipt names
+	// the actual group, which may be different when it runs again.
+	for i := len(stale) - 1; i >= 0; i-- {
+		if len(stale[i].Devices) > 1 {
+			return stale[i]
+		}
+	}
+	return contract.Comparison{}
+}
+
+// A trial can name a single card. The planner chooses a shard set. Show
+// only measured groups of the current width, or the untested route.
+func comparisonTargets(m contract.MachineView, v contract.Variant, j contract.JobView, e contract.Estimate) [][]string {
+	if v.Cards == 0 {
+		return [][]string{nil}
+	}
+	lane, _ := m.Inventory.Lane(v.Target)
+	var devices [][]string
+	var capacities []uint64
+	for _, d := range m.Inventory.Devices {
+		if lane.DeviceFor(v, d, j.PinDevice) {
+			devices = append(devices, []string{d.ID})
+			capacities = append(capacities, d.MemoryBytes)
+		}
+	}
+	_, declared := v.DeclaredMemory(lane.Kind.MemoryLayout)
+	width, _ := contract.DeviceWidth(capacities, max(declared, e.PeakCard, v.MinDeviceBytes), v.Shardable)
+	if width == 1 {
+		return devices
+	}
+	var sets [][]string
+	for _, c := range e.Comparisons {
+		if len(c.Devices) == width && width > 1 {
+			sets = append(sets, c.Devices)
+		}
+	}
+	if len(sets) == 0 {
+		return [][]string{nil}
+	}
+	return sets
 }
 
 func finding(err error) ResolveFinding {
 	f := ResolveFinding{Field: "spec", Side: "submitter", Problem: err.Error(), Fix: "correct the spec"}
 	var api *contract.APIError
 	if errors.As(err, &api) {
+		f.Field = cmp.Or(api.Field, f.Field)
+		if api.Code == contract.CodeSubmissionInvalid {
+			f.Field = "submission_key"
+		}
 		f.Problem = api.Code + ": " + api.Message
 	}
 	return f
@@ -133,7 +434,11 @@ func finding(err error) ResolveFinding {
 func extensionFor(s contract.Spec, recipe *contract.Extension, v contract.View) *contract.Extension {
 	if recipe != nil {
 		if len(recipe.Files) == 0 {
-			return recipe // already frozen locally, with only the lock inputs
+			// The client can strip source files for preview. Apply the same
+			// rule as registration even when it omitted the derived flag.
+			x := *recipe
+			x.ProductionParityRequired = x.ProductionParityRequired || len(x.Variants) > 1
+			return &x
 		}
 		if x, err := Register(*recipe); err == nil {
 			return &x
@@ -173,18 +478,42 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 	return t.On(m.Inventory.KindFor(t))
 }
 
+// Build the input map once per preview, outside the machine and variant loops.
+func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) contract.JobView {
+	j := adviceJob(s)
+	j.Project, j.Class = s.Project, s.EffectiveClass()
+	if !j.Recheck && x.NeedsProductionParity(j.Class) && view.ApprovedKinds != nil {
+		j.ParityKinds = view.ApprovedKinds(j.Project, "extension:"+x.Name)
+	}
+	j.ResidentStage = s.AuthoringOrigin == "pipeline_replica"
+	j.Extension, j.PlacementCost = s.Extension, s.PlacementCost
+	j.RAMLimit = s.ColdRAMLimit()
+	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
+	j.SetupDisk = &contract.SetupDisk{}
+	j.PrivateDisk = s.StagingDisk(0, nil, j.SetupDisk)
+	return j
+}
+
 // admission explains policy exclusions in the live reports. JobPortability
 // measures coverage only within the project's permitted fleet.
-func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	if why := p.MachineRestriction(s.Project, s.EffectiveClass(), m.ID); why != "" {
-		return false, why
+func admission(m contract.MachineView, v contract.Variant, j contract.JobView, view *contract.View) (bool, string, *contract.Hold) {
+	if why := view.Policy.MachineRestriction(j.Project, j.Class, m.ID); why != "" {
+		return false, why, nil
 	}
-	return fits(m, v, adviceJob(s), p)
+	ok, why := fits(m, v, j, view.Policy, view.ToolChecks)
+	if ok && j.ParityKinds != nil {
+		target := concrete(v.Target, m)
+		if !target.ApprovedBy(j.ParityKinds) {
+			block := planner.ParityRequired(m.ID, target)
+			return false, block.Detail, block.Hold()
+		}
+	}
+	return ok, why, nil
 }
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy) (bool, string) {
+func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (bool, string) {
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -216,7 +545,14 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		unchecked = append(unchecked, tool)
 	}
 	if len(unchecked) > 0 {
+		if checks != nil && v.CompareTools && m.Fresh {
+			checks[m.ID] = append(checks[m.ID], unchecked...)
+			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report"
+		}
 		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", ")
+	}
+	if why := m.Inventory.ToolBlocker(v); why != "" {
+		return false, why
 	}
 	return true, "eligible"
 }
@@ -262,7 +598,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, adviceJob(s), view.Policy)
+			ok, _ := fits(m, v, adviceJob(s), view.Policy, nil)
 			return ok
 		}) {
 			report.EligibleMachines++
@@ -283,7 +619,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, adviceJob(s), p); ok {
+		if ok, _ := fits(m, v, adviceJob(s), p, nil); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
@@ -384,12 +720,13 @@ type portabilityRequest struct {
 
 // PortabilityReport is the /api/portability body.
 type PortabilityReport struct {
-	FleetTargets []contract.ExecutionTarget `json:"fleet_targets,omitempty"`
-	ObservedAt   time.Time                  `json:"observed_at"`
-	Inventory    string                     `json:"inventory"`
-	Requirements []PortabilityRequirement   `json:"requirements"`
-	Targets      []PortabilityTarget        `json:"targets"`
-	Notes        []string                   `json:"notes"`
+	ParityChecked bool                       `json:"parity_checked,omitempty"`
+	FleetTargets  []contract.ExecutionTarget `json:"fleet_targets,omitempty"`
+	ObservedAt    time.Time                  `json:"observed_at"`
+	Inventory     string                     `json:"inventory"`
+	Requirements  []PortabilityRequirement   `json:"requirements"`
+	Targets       []PortabilityTarget        `json:"targets"`
+	Notes         []string                   `json:"notes"`
 }
 
 type PortabilityRequirement struct {
@@ -488,6 +825,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	if req.SourceUnverified {
 		report.Notes = append(report.Notes, "source not verified locally; the frozen source is checked at submission")
 	}
+	job := previewJob(s, x, &v)
 	for _, vt := range variants {
 		pt := PortabilityTarget{Target: vt.Target, Declared: vt.Target.OS != "" || len(s.Targets) > 0, Runtime: "native", Environments: []PortabilityEnvironment{}, Hosts: []PortabilityHost{}, Actions: []string{}}
 		if x != nil && x.ProductionParityRequired {
@@ -508,7 +846,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := admission(m, vt, s, v.Policy)
+			ok, why, _ := admission(m, vt, job, &v)
 			pt.Observed = true
 			h := PortabilityHost{Host: fmt.Sprintf("host-%d", i+1), LastSeen: m.Sample.At, Freshness: freshness(m), LogicalCPUs: m.Inventory.LogicalCPUs,
 				FreeCPUCores: int(m.Sample.FreeCPUs), Builds: map[string]string{}, Prepared: "nothing to prepare", Qualification: "not needed", Admission: why}
@@ -530,13 +868,20 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			// worker's selected image, including sidecar environments.
 			if len(recipes) > 0 {
 				h.Prepared = "ready"
-				for i, selected := range portabilityRecipes(vt.ForInventory(m.Inventory)) {
+				chosen := vt.ForInventory(m.Inventory)
+				for i, selected := range portabilityRecipes(chosen) {
 					key := recipes[i].Key
-					if slices.Contains(m.Ready, selected.Key) {
+					switch {
+					case !chosen.ReusesRecipe(&selected, job.Ephemeral, &m):
+						h.Builds[key] = "attempt"
+						h.Prepared = "prepares each attempt"
+					case slices.Contains(m.Ready, selected.Key):
 						h.Builds[key] = "ready"
-					} else {
+					default:
 						h.Builds[key] = "absent"
-						h.Prepared = "builds on first use"
+						if h.Prepared == "ready" {
+							h.Prepared = "builds on first use"
+						}
 					}
 				}
 			}
@@ -581,7 +926,50 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		}
 		report.Targets = append(report.Targets, pt)
 	}
+	if x != nil && v.ApprovedKinds != nil && (req.Coverage || x.ProductionParityRequired) {
+		work := "extension:" + x.Name
+		kinds := job.ParityKinds
+		if kinds == nil {
+			kinds = v.ApprovedKinds(s.Project, work)
+		}
+		report.ShowParity(s.Project, work, kinds)
+	}
 	return report, nil
+}
+
+var plainProjectArg = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// ShowParity handles wildcard variants on several concrete kinds. Approval follows
+// the granted kind, independently of current availability and native checks.
+func (report *PortabilityReport) ShowParity(project, work string, kinds []string) {
+	report.ParityChecked = true
+	projectArg := project
+	if !plainProjectArg.MatchString(project) {
+		projectArg = "PROJECT"
+	}
+	action := "after comparing outputs: myce parity add --project " + projectArg + " --work " + work + " --evidence JOB_ID"
+	for i := range report.Targets {
+		t := &report.Targets[i]
+		if project == "" {
+			t.Parity = "check parity with --project PROJECT"
+			continue
+		}
+		t.Parity = ""
+		for j := range t.Hosts {
+			h := &t.Hosts[j]
+			target := cmp.Or(h.Target, &t.Target)
+			if target.OS == "" || target.Arch == "" || target.Platform == "" {
+				h.Parity = "unknown"
+				continue
+			}
+			if target.ApprovedBy(kinds) {
+				h.Parity = "recorded"
+				continue
+			}
+			h.Parity = "missing"
+			t.Parity = action
+		}
+	}
 }
 
 func adviceJob(s contract.Spec) contract.JobView {
@@ -618,7 +1006,7 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 			check.Recheck, check.PinDevice = true, d.ID
 			selected := m
 			selected.Inventory.Devices = []contract.Device{d}
-			if ok, why := fits(selected, v, check, policy); !ok {
+			if ok, why := fits(selected, v, check, policy, nil); !ok {
 				state += " (blocked: " + why + ")"
 			}
 		}

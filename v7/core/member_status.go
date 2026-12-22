@@ -26,7 +26,7 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		return out, ctx.Err()
 	}
 	err = m.bulkRead(ctx, func(v *paged.View) error {
-		q, err := m.projection(v)
+		q, _, err := m.projection(v, true)
 		if err != nil {
 			return err
 		}
@@ -39,6 +39,9 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
+		if !m.exec.returned {
+			out.PipelineRestriction = pipelineRestriction
+		}
 		return err
 	})
 	return out, err
@@ -48,7 +51,7 @@ func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine)
 	var out contract.IdleRelease
 	var base paged.Root
 	err := m.bulkRead(ctx, func(v *paged.View) error {
-		q, err := m.projection(v)
+		q, _, err := m.projection(v, true)
 		if err != nil {
 			return err
 		}
@@ -60,6 +63,28 @@ func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine)
 		return contract.IdleRelease{}
 	}
 	return out
+}
+
+func (m *Member) PreviewReplicas(ctx context.Context, request contract.ReplicaPreviewRequest) (out contract.ReplicaPreview, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		view, state, err := m.projection(v, true)
+		if err != nil {
+			return err
+		}
+		q := view.Queue
+		if err := m.exec.extensions.read(v, q); err != nil {
+			return err
+		}
+		if err := materializeStagingKeys(v, q, state.keys, state.staging); err != nil {
+			return err
+		}
+		q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+			return materializeStagingKeys(v, q, keys, state.staging)
+		})
+		out, err = q.previewReplicas(ctx, request, v.Root().Sequence)
+		return err
+	})
+	return out, err
 }
 
 func (m *Member) CapacityHistory(from, through time.Time) (out []contract.CapacityMiss, err error) {

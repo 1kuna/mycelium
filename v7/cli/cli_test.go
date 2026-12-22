@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/macho"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
@@ -248,8 +251,9 @@ func TestConcurrentReceipts(t *testing.T) {
 	run := func(key string) string {
 		var out, stderr bytes.Buffer
 		s := stdio{strings.NewReader(""), &out, &stderr}
-		a := &authority{queue: srv.URL, token: token, err: &stderr}
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, false, false, "")
+		_, a := newFlags(s, "run")
+		a.queue, a.token, a.joining = srv.URL, token, ""
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
 		var r receipt
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -888,6 +892,1385 @@ func TestInit(t *testing.T) {
 	}
 }
 
+func TestPortableCommand(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("measure.py", []byte("from math import sqrt\nprint(42)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for file, src := range map[string]string{
+		"__main__.py":             "import decimal",
+		"analysis/__main__.py":    "import os, sys as system\nurl = 'https://example.org'",
+		"dual.py":                 "import random",
+		"dual/__init__.py":        "",              // The package shadows dual.py even without __main__.
+		"measure/__main__.py":     "import random", // A namespace directory loses to measure.py.
+		"hidden/__init__.py":      "",
+		"hidden/__main__.py":      "import random",
+		"hidden.py":               "import decimal",
+		"checks/__init__.py":      "import fractions",
+		"checks/start.py":         "from . import helper\nfrom .nested import parser as p",
+		"checks/helper.py":        "from . import start\nimport httpx\nurl = 'https://example.org/local-only'",
+		"checks/nested/parser.py": "from ..helper import url\nimport orjson\nconfig = Path('private-name.json').read_text()",
+		"checks/plain.py":         "import helper",
+		"helper.py":               "import wrong_search_path",
+		"unused.py":               "import unrelated\nopen('unused')",
+		"data.py": "'''\n" + strings.Repeat("open('example')\n", 8) + `'''
+open('measure.py')
+open('report', 'w')
+open(name)
+open('/etc/hosts')
+open('.env')
+# open('example')
+with open('./private-name.json', 'rb') as f: pass`,
+		"data.js": "require('./loader')",
+		"loader.js": "let docs = `\n" + strings.Repeat("fs.readFile('example')\n", 8) + "`;" + `
+fs.readFileSync('measure.py')
+fs.writeFileSync('out', '')
+fs.readFile('a' + name, cb)
+/* fs.readFile('ignored') */ fs.promises.readFile('private-name.json', 'utf8')`,
+	} {
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Linux arm64 executable header. Neither resolution nor submission
+	// should try executing this file on the submitting machine.
+	header := make([]byte, 64)
+	copy(header, "\x7fELF\x02\x01\x01")
+	header[16], header[18] = 2, 183
+	if err := os.WriteFile("worker", header, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".gitattributes", []byte("excluded.py export-ignore\nhidden/__init__.py export-ignore\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("excluded.py", []byte("raise Exception()"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, dest := range []string{"analysis", "analysis/__main__.py/item", "Analysis/__Main__.py", ".myce-temp", "MEASURE.py"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", dest+"=measure.py", "--", "python3", "measure.py")
+		if code != 64 || !strings.Contains(diagnostic, "--input") || strings.Contains(diagnostic, dir) {
+			t.Fatalf("conflicting destination %q: %d %q", dest, code, diagnostic)
+		}
+	}
+	for _, python := range []string{"python3", "python3.12"} {
+		for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}, {"-m", "dual"}, {"-m", "hidden"}} {
+			cmd := append([]string{"run", "--portable", "--", python}, args...)
+			if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+				t.Fatalf("excluded script %s %v: %d %q", python, args, code, diagnostic)
+			}
+		}
+	}
+	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--gpu", "cuda", "--", "./worker"); code != 1 || !strings.Contains(out, `"eligible": false`) {
+		t.Fatalf("missing target: %d %s", code, out)
+	}
+	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--summary", "--gpu", "cuda", "--", "./worker"); code != 1 ||
+		!strings.Contains(out, `"eligible":false`) || strings.Contains(out, "discovery") {
+		t.Fatalf("blocked preview: %d %s", code, out)
+	}
+	for _, option := range []string{"--wait", "--out=preview", "--key=preview", "--detach", "--id-only", "--notify=auto"} {
+		if _, _, code := runCLI(t, url, "", "run", "--resolve", "--summary", option, "--", "./worker"); code != 64 {
+			t.Fatalf("preview accepted %q: %d", option, code)
+		}
+	}
+	f.mu.Lock()
+	body, jobs := f.bodies["POST /api/resolve"], len(f.keys)
+	f.mu.Unlock()
+	var req adviceRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil || req.Spec == nil || jobs != 0 || strings.Contains(body, dir) {
+		t.Fatalf("resolve: %v, %d submissions, %s", err, jobs, body)
+	}
+	if len(req.Spec.Targets) != 1 || req.Spec.Targets[0].OS != "linux" || req.Spec.Targets[0].Arch != "arm64" || !slices.Equal(req.Spec.Needs.Platform.Required, []string{"cuda"}) {
+		t.Fatalf("wrong native target: %+v", req.Spec)
+	}
+	for _, invalid := range []string{"{platform: cpu, min_device_memory_gb: 2}", "{host_memory_gb: -1}", "{unknown: 42}", "null"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--needs", invalid, "--", "python3", "measure.py"); code != 64 {
+			t.Fatalf("invalid requirements %q: %d %s", invalid, code, diagnostic)
+		}
+	}
+	// Even if a script supports CPU, this run requires an accelerator.
+	const resources = "{platform: [cpu, cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
+	f.resolveEligible = true
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", "analysis/data=measure.py", "--", "python3", "analysis"); code != 0 {
+		t.Fatalf("disjoint input: %d %s", code, diagnostic)
+	}
+	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--resumable", "--priority", "low", "--needs", resources, "--", "python3", "measure.py")
+	var report struct{ Discovery author.Discovery }
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+		!slices.Equal(report.Discovery.Observed.Files, []string{"measure.py"}) || !slices.Equal(report.Discovery.Inferred.Imports, []string{"math"}) {
+		t.Fatalf("resource check: %d %q %s", code, diagnostic, out)
+	}
+	f.mu.Lock()
+	body = f.bodies["POST /api/resolve"]
+	f.mu.Unlock()
+	var preview adviceRequest
+	if err := json.Unmarshal([]byte(body), &preview); err != nil || preview.Spec == nil || strings.Contains(body, "math") {
+		t.Fatalf("preview: %v %s", err, body)
+	}
+	run := func() (string, string, int) {
+		return runCLI(t, url, "", "run", "--portable", "--resumable", "--priority", "low", "--needs", resources, "--id-only", "--", "python3", "measure.py")
+	}
+	for range 2 {
+		if out, diagnostic, code := run(); code != 0 || out != jobID+"\n" {
+			t.Fatalf("portable replay: %d %q %q", code, out, diagnostic)
+		}
+	}
+	f.mu.Lock()
+	submitted := f.jobs[jobID].Spec
+	f.mu.Unlock()
+	for _, spec := range []contract.Spec{*preview.Spec, submitted} {
+		if !spec.Resumable || spec.CheckpointPolicy != "local_files" || spec.JobPriority != "low" || spec.Preemptible {
+			t.Fatalf("lost checkpoint or restart policy: %+v", spec)
+		}
+		n := spec.Needs
+		// Keep the submitted platform list stable for keyed retries after upgrades.
+		if !slices.Equal(n.Platform.Required, []string{"cpu", "cuda", "xpu"}) || n.MinCPUCores != 3 || n.HostMemoryGB != 8 ||
+			n.MinDeviceMemoryGB != 16 || !slices.Equal(n.Tools, []string{"tar", "python3"}) || spec.Disk == nil || spec.Disk.MinScratchBytes != 2048 {
+			t.Fatalf("lost requirements: %+v %+v", n, spec.Disk)
+		}
+	}
+	if preview.Spec.SubmissionKey != submitted.SubmissionKey {
+		t.Fatal("preview and submission keys differ")
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--needs", resources, "--key", submitted.SubmissionKey, "--", "python3", "measure.py"); code != 65 || !strings.Contains(diagnostic, "submission_key_conflict") {
+		t.Fatalf("replayed checkpoint job as an ordinary command: %d %q", code, diagnostic)
+	}
+	for _, args := range [][]string{{"--resumable"}, {"--resumable", "--reference", "result=measure.py"}} {
+		cmd := append(append([]string{"run"}, args...), "--", "python3", "measure.py")
+		if _, _, code := runCLI(t, url, "", cmd...); code != 64 {
+			t.Fatalf("accepted incompatible checkpoint request %v: %d", args, code)
+		}
+	}
+	for _, tc := range []struct {
+		args, files, imports []string
+		network              bool
+	}{
+		{[]string{"-Iu", "-X", "dev", "-Wignore", "./measure.py"}, []string{"measure.py"}, []string{"math"}, false},
+		{[]string{"-m", "measure"}, []string{"measure.py"}, []string{"math", "measure"}, false},
+		{[]string{"-um", "analysis"}, []string{"analysis/__main__.py"}, []string{"analysis", "os", "sys"}, true},
+		{[]string{"analysis/"}, []string{"analysis/__main__.py"}, []string{"os", "sys"}, true},
+		{[]string{"-u", "--", "."}, []string{"__main__.py"}, []string{"decimal"}, false},
+		{[]string{"-m", "pytest", "missing.py"}, nil, []string{"pytest"}, false},
+		{[]string{"-I", "-m", "excluded"}, nil, []string{"excluded"}, false},
+		{[]string{"-m", "checks.start"}, []string{"checks/start.py"}, []string{"checks", "fractions", "httpx", "orjson"}, true},
+		{[]string{"checks/plain.py"}, []string{"checks/plain.py"}, []string{"helper", "httpx"}, true},
+		{[]string{"-P", "checks/plain.py"}, []string{"checks/plain.py"}, []string{"helper"}, false},
+		{[]string{"-u", "-c", "print(42)", "missing.py"}, nil, nil, false},
+	} {
+		cmd := append([]string{"run", "--resolve", "--", "python3"}, tc.args...)
+		out, diagnostic, code := runCLI(t, url, "", cmd...)
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			!slices.Equal(report.Discovery.Observed.Files, tc.files) ||
+			!slices.Equal(report.Discovery.Inferred.Imports, tc.imports) || report.Discovery.Inferred.Network != tc.network {
+			t.Fatalf("discovery %v: %d %q %s", tc.args, code, diagnostic, out)
+		}
+	}
+	t.Run("infer reads without disclosing paths or staging data", func(t *testing.T) {
+		for _, tc := range []struct{ command, site string }{
+			{"python3 -m checks.start", "checks/nested/parser.py:3"},
+			{"python3 data.py", "data.py:17"},
+			{"node data.js", "loader.js:14"},
+		} {
+			for _, args := range [][]string{nil, {"--input", "private-name.json=measure.py"}} {
+				cmd := append([]string{"run", "--resolve"}, args...)
+				cmd = append(append(cmd, "--"), strings.Fields(tc.command)...)
+				out, diagnostic, code := runCLI(t, url, "", cmd...)
+				var report struct{ Discovery author.Discovery }
+				if code != 0 || json.Unmarshal([]byte(out), &report) != nil {
+					t.Fatalf("%v: %d %s %s", cmd, code, diagnostic, out)
+				}
+				reads := report.Discovery.Inferred.UnstagedReads
+				if args == nil && !slices.Equal(reads, []string{tc.site}) || args != nil && len(reads) != 0 {
+					t.Fatalf("%s %v: %s", tc.command, args, out)
+				}
+				f.mu.Lock()
+				body := f.bodies["POST /api/resolve"]
+				f.mu.Unlock()
+				if strings.Contains(body, tc.site) || args == nil && strings.Contains(out+body, "private-name.json") {
+					t.Fatal("inferred input path disclosed or hint reached queue")
+				}
+			}
+		}
+	})
+	var defaultID string
+	for i := range 2 {
+		out, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py")
+		if code != 0 || out == "" || out == jobID+"\n" || (i > 0 && out != defaultID) {
+			t.Fatalf("default portable replay: %d %q %q", code, out, diagnostic)
+		}
+		defaultID = out
+	}
+	if err := os.WriteFile("measure.py", []byte("print(43)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, diagnostic, code := run(); code != 64 || !strings.Contains(diagnostic, "dirty HEAD") {
+		t.Fatalf("dirty source: %d %q", code, diagnostic)
+	}
+	t.Run("bounded local hints", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		// Neither a large import graph nor an explicit input should lead
+		// to extra reads beyond the shared source budget.
+		for file, src := range map[string]string{
+			"start.py":  "import helper, staged\n#" + strings.Repeat("a", 600<<10),
+			"helper.py": "import numpy\n#" + strings.Repeat("b", 600<<10) + "\nimport past_limit",
+		} {
+			if err := os.WriteFile(file, []byte(src), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, pkg := range []string{"first", "second"} {
+			if err := os.Mkdir(pkg, 0755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := strings.Repeat(" ", 600<<10) + "{\"main\":\"run.js\"}"
+			if err := os.WriteFile(filepath.Join(pkg, "package.json"), []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pkg, "run.js"), []byte("require('"+pkg+"')"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, dir)
+		for _, preload := range []string{"./first", "./second"} {
+			out, errOut, code := runCLI(t, url, "", "run", "--resolve", "--", "node", "-r", preload, "./second")
+			var report struct{ Discovery author.Discovery }
+			if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+				report.Discovery.Inferred.Partial != (preload == "./first") ||
+				!slices.Equal(report.Discovery.Inferred.Imports, []string{"second"}) {
+				t.Fatalf("Node entry and preload metadata: %d %s %s", code, errOut, out)
+			}
+		}
+		input := filepath.Join(t.TempDir(), "local-only.py")
+		if err := os.WriteFile(input, []byte("import private_input_package"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code := runCLI(t, url, "", "run", "--resolve", "--input", "staged.py="+input, "--", "python3", "start.py")
+		var preview struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &preview) != nil || !preview.Discovery.Inferred.Partial ||
+			!slices.Equal(preview.Discovery.Inferred.Imports, []string{"helper", "numpy", "staged"}) || strings.Contains(out, input) {
+			t.Fatalf("import limits: %d %s %s", code, errOut, out)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if strings.Contains(f.bodies["POST /api/resolve"], "numpy") {
+			t.Fatal("inferred package names reached the queue")
+		}
+	})
+}
+
+func TestPortableSummary(t *testing.T) {
+	cost := 1.25
+	base := env.ResolveTarget{Machine: "b", Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+		Eligible: true, Reason: "eligible", Devices: []string{"cuda:0"}, Freshness: "fresh",
+		Comparison: "matched", ReadyCost: &cost, Revision: "omit", Scope: "omit", DeviceIdentity: "omit"}
+	r := env.ResolveReport{Targets: []env.ResolveTarget{base, base, base, base, base}, Notes: []string{"private setup"}}
+	r.Targets[1].Machine, r.Targets[1].Revision = "a", "different"
+	r.Targets[2].ResourceWait = "waiting for RAM"
+	r.Targets[3].ReadyCost = nil
+	r.Targets[4].Devices = []string{"cuda:1"}
+	r.Targets[4].Eligible, r.Targets[4].Reason, r.Targets[4].Comparison = false, "wrong output", "mismatch"
+	var out bytes.Buffer
+	var d author.Discovery
+	d.Inferred.Network, d.Inferred.Partial = true, true
+	d.Inferred.UnstagedReads = []string{"lib.py:4"}
+	if err := printResolveSummary(stdio{out: &out}, &r, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"machines":["a","b"]`, "linux/amd64/cuda", "waiting for RAM", "cuda:1", "mismatch", "wrong output", "private setup", "network", "partial", "lib.py:4", "--input"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q: %s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), `"omit"`) || strings.Count(out.String(), `"target":`) != 4 ||
+		strings.Count(out.String(), `"ready_cost_seconds":1.25`) != 3 {
+		t.Fatalf("lost decision or printed evidence identity: %s", out.String())
+	}
+}
+
+func TestPortableReference(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	want := filepath.Join(t.TempDir(), "private-answer")
+	t.Chdir(dir)
+	if err := os.WriteFile("measure.py", []byte("print(42)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	call := func(file string, opts ...string) (string, string, int) {
+		args := append([]string{"run", "--reference", "out=" + file}, opts...)
+		return runCLI(t, url, "", append(args, "--", "python3", "measure.py")...)
+	}
+	if _, _, code := call("measure.py", "--id-only"); code != 64 {
+		t.Fatal("accepted a reference included in the source archive")
+	}
+	for _, file := range []string{".aws/credentials", ".config/myce/caller.token", ".config/myce/fleet.env"} {
+		secret := filepath.Join(t.TempDir(), filepath.FromSlash(file))
+		if err := os.MkdirAll(filepath.Dir(secret), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secret, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(t.TempDir(), "data")
+		if err := os.Symlink(filepath.Dir(secret), alias); err == nil {
+			secret = filepath.Join(alias, filepath.Base(secret))
+		}
+		if _, diagnostic, code := call(secret, "--id-only"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("accepted restricted reference %s: %d %q", file, code, diagnostic)
+		}
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--input", "item="+secret, "--", "python3", "measure.py"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("accepted restricted input %s: %d %q", file, code, diagnostic)
+		}
+	}
+	for i, value := range []string{"answer-one", "answer-two"} {
+		if err := os.WriteFile(want, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, code := call(want, "--input", "label="+want); code != 64 {
+			t.Fatal("uploaded a reference as an input")
+		}
+		if i == 0 {
+			f.resolveEligible = true
+			for _, args := range [][]string{{"--resolve", "--verified"}, {"--resolve", "--verified", "--summary"}} {
+				if out, diagnostic, code := call(want, args...); code == 0 || out != "" || !strings.Contains(diagnostic, "v8 queue") {
+					t.Fatalf("accepted advice from an older queue: %d %q %q", code, out, diagnostic)
+				}
+			}
+		}
+		for range 2 {
+			if _, diagnostic, code := call(want, "--id-only"); code != 0 {
+				t.Fatalf("reference submission: %s", diagnostic)
+			}
+		}
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+		f.mu.Lock()
+		jobs, body := len(f.keys), f.bodies["POST /api/jobs"]
+		_, leaked := f.blobs[hash]
+		f.mu.Unlock()
+		if jobs != i+1 || leaked || strings.Contains(body, want) || strings.Contains(body, value) || !strings.Contains(body, hash) {
+			t.Fatalf("jobs=%d leaked=%t body=%s", jobs, leaked, body)
+		}
+	}
+}
+
+func TestPortableQualification(t *testing.T) {
+	f, _ := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	want := filepath.Join(t.TempDir(), "answer")
+	for _, name := range []string{"measure.c", "measure.sycl.cpp", want} {
+		if err := os.WriteFile(name, []byte("42"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	var phase atomic.Int32
+	var work atomic.Value
+	var loseReply atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/jobs" && phase.Load() == 1 && loseReply.Swap(false) {
+			// The queue accepts the final submission, but the reply is lost.
+			f.ServeHTTP(httptest.NewRecorder(), r)
+			return
+		}
+		if r.URL.Path != "/api/resolve" {
+			f.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Query().Get("check_tools") != "1" {
+			t.Error("qualification must check required tools before staging trials")
+		}
+		var req adviceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Spec == nil {
+			t.Errorf("invalid qualification resolve request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		work.Store(req.Spec.ComparisonWork())
+		report := env.ResolveReport{ReferenceChecked: true, TrialKeys: phase.Load() >= 0, Targets: []env.ResolveTarget{{
+			Machine: "two", Target: contract.ExecutionTarget{Platform: "cpu"},
+			Scope: strings.Repeat("b", 64), Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: "unverified",
+		}}}
+		if phase.Load() > 0 {
+			report.Targets[0].Comparison = "matched"
+		}
+		if phase.Load() == 2 {
+			report.Targets[0].Freshness = "stale"
+		}
+		for _, id := range []string{"gpu-0", "gpu-1", "offline"} {
+			route := env.ResolveTarget{Machine: "one", Target: contract.ExecutionTarget{Platform: "xpu"},
+				Devices: []string{id}, Scope: strings.Repeat("b", 64), Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: "unverified"}
+			if phase.Load() > 0 {
+				route.Comparison = "matched"
+			}
+			if id == "offline" || phase.Load() == 2 {
+				route.Freshness = "stale"
+			}
+			if id == "gpu-0" && phase.Load() == 3 {
+				route.Comparison, route.Eligible = "mismatch", false
+			}
+			report.Targets = append(report.Targets, route)
+		}
+		send(w, report)
+	}))
+	defer server.Close()
+	run := func(wantCode, wantJobs int, flags ...string) string {
+		t.Helper()
+		args := append([]string{"run", "--qualify"}, flags...)
+		out, diagnostic, code := runCLI(t, server.URL, "", append(args, "--reference", "out="+want, "--", "./measure", "arg")...)
+		if code != wantCode || len(f.jobs) != wantJobs {
+			t.Fatalf("qualification: %d jobs, exit %d: %s %s", len(f.jobs), code, diagnostic, out)
+		}
+		return out
+	}
+	f.waitFailure = http.StatusInternalServerError
+	phase.Store(-1) // A worker-only revision cannot recover individual tool repairs.
+	run(1, 0)
+	phase.Store(0)
+	run(1, 3)
+	f.waitFailure = 0
+	f.finish = func(j *contract.Job) {
+		j.State = contract.StateSucceeded
+		phase.Store(1)
+	}
+	if out := run(0, 3); !strings.Contains(out, `"targets":`) {
+		t.Fatalf("missing target report after recovery: %s", out)
+	}
+	if out := run(0, 3, "--summary"); strings.TrimSpace(out) != `{"failed":0,"jobs":[],"matched":3,"mismatched":0}` {
+		t.Fatalf("expected only counts and no repeat jobs: %s", out)
+	}
+	for _, job := range f.jobs {
+		spec := job.Spec
+		if spec.Trial == nil || spec.Trial.Scope != strings.Repeat("b", 64) || spec.Trial.Revision != strings.Repeat("a", 64) ||
+			len(spec.Targets) != 1 || spec.ComparisonWork() != work.Load() ||
+			spec.Files[".myce-source.tar"].SHA256 == "" || spec.Run.Command[len(spec.Run.Command)-1] != "arg" {
+			t.Fatalf("qualification changed work identity: %+v", spec)
+		}
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != 1 || variants[0].Target != spec.Targets[0] {
+			t.Fatalf("trial target: %+v %v", variants, err)
+		}
+		if spec.Targets[0].Platform == "cpu" {
+			if !slices.Equal(spec.AllowedMachines, []string{"two"}) || spec.Needs.GPU != nil || !slices.Equal(variants[0].Tools, []string{"sh", "cc"}) {
+				t.Fatalf("unbound CPU trial: %+v", spec)
+			}
+		} else if spec.Needs.GPU == nil || len(spec.Needs.GPU.Devices) != 1 ||
+			!slices.Equal(spec.AllowedMachines, []string{"one"}) || !slices.Equal(variants[0].Tools, []string{"sh", "icpx"}) {
+			t.Fatalf("unbound qualification trial: %+v", job.Spec)
+		}
+	}
+	phase.Store(2)
+	run(1, 3) // all matches are stale
+	phase.Store(3)
+	if out := run(1, 3, "--summary"); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("summary hid a card mismatch: %s", out)
+	}
+
+	// Asking for the result must keep a mismatch from reaching the final
+	// submission, and must never leave a trial's machine or card pin on it.
+	result := t.TempDir()
+	flags := []string{"--summary", "--out", result, "--key", "one-command"}
+	if out := run(1, 3, flags...); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("qualified run hid a mismatch: %s", out)
+	}
+	noStage := func() {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "*"))
+		if err != nil || len(files) != 0 {
+			t.Fatalf("unaccepted trials left staged files: %v %v", files, err)
+		}
+	}
+	noStage()
+	phase.Store(0)
+	f.finish = func(j *contract.Job) {
+		succeed(f, map[string]string{"out": "42"})(j)
+		phase.Store(1)
+	}
+	f.waitFailure = http.StatusInternalServerError
+	run(1, 6, flags...)
+	noStage()
+	if f.keys["one-command"] != "" {
+		t.Fatal("submitted final work before the new trials completed")
+	}
+	f.waitFailure = 0
+	loseReply.Store(true)
+	run(1, 7, flags...)
+	source := filepath.Join(filepath.Dir(onlyReceipt(t)), "source.tar")
+	phase.Store(3)
+	if out := run(1, 7, flags...); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("retry ignored a changed comparison: %s", out)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("lost the pending submission's frozen source: %v", err)
+	}
+	phase.Store(1)
+	for range 2 {
+		if out := run(0, 7, flags...); out != "" {
+			t.Fatalf("unexpected summary output: %s", out)
+		}
+	}
+	final := f.jobs[f.keys["one-command"]]
+	if len(f.jobs) != 7 || final == nil || !final.Spec.VerifiedOnly || final.Spec.Trial != nil || len(final.Spec.AllowedMachines) > 0 ||
+		final.Spec.Needs.GPU != nil || len(final.Spec.Targets) != 2 || final.Spec.ComparisonWork() != work.Load() {
+		t.Fatalf("expected one verified, unpinned result, got %d jobs and %+v", len(f.jobs), final)
+	}
+	if data, err := os.ReadFile(filepath.Join(result, "out")); err != nil || string(data) != "42" {
+		t.Fatalf("verified download: %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
+		t.Fatalf("missing final receipt: %s, %v", data, err)
+	}
+	// A caller that waits through the SDK needs the verified job receipt
+	// without a second freeze, download, or a trial's machine pin.
+	var adopted receipt
+	if data := run(0, 7, "--verified", "--key", "one-command"); json.Unmarshal([]byte(data), &adopted) != nil ||
+		adopted.JobID != final.ID || !adopted.Spec.VerifiedOnly || len(adopted.Spec.AllowedMachines) != 0 {
+		t.Fatalf("expected the original verified receipt: %s", data)
+	}
+	phase.Store(3)
+	run(1, 7, "--verified", "--key", "blocked")
+	run(1, 7, flags...)
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("frozen source after failed requalification: %v", err)
+	}
+	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
+		t.Fatalf("failed requalification replaced receipt: %s, %v", data, err)
+	}
+
+	// The SDK consumes the JSON report, not individual stderr lines.
+	phase.Store(0)
+	f.finish = func(j *contract.Job) {
+		j.State, j.Reason, j.Next = contract.StateFailed, "check native libraries", "inspect the failed attempt"
+	}
+	for range 2 {
+		out := run(1, 10, "--key", "missing-libraries", "--summary")
+		var report struct {
+			Failures map[string]struct {
+				Machine, State, Reason, Next string
+				Devices                      []string
+				Target                       contract.ExecutionTarget
+			}
+		}
+		if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Failures) != 3 {
+			t.Fatalf("missing failure diagnostics: %s", out)
+		}
+		for id, failure := range report.Failures {
+			job := f.jobs[id]
+			if job == nil || failure.Machine != job.Spec.AllowedMachines[0] || failure.Target != job.Spec.Targets[0] ||
+				failure.State != "failed" || failure.Reason != job.Reason || failure.Next != job.Next ||
+				job.Spec.Needs.GPU != nil && !slices.Equal(failure.Devices, job.Spec.Needs.GPU.Devices) {
+				t.Fatalf("trial %s on wrong route or missing diagnosis: %+v", id, failure)
+			}
+		}
+	}
+}
+
+func TestPortableUniversalExecutable(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// The second image lies beyond discovery's initial read of the file.
+	const arm = 2 << 20
+	image := make([]byte, arm+4096)
+	binary.BigEndian.PutUint32(image, macho.MagicFat)
+	binary.BigEndian.PutUint32(image[4:], 3)
+	table := image[8:]
+	for _, slice := range []macho.FatArchHeader{
+		{Cpu: macho.CpuAmd64, SubCpu: 3, Offset: 4096, Size: 4096, Align: 12},
+		{Cpu: macho.Cpu386, SubCpu: 3, Offset: 8192, Size: 4096, Align: 12}, // legacy slice alongside usable builds
+		{Cpu: macho.CpuArm64, Offset: arm, Size: 4096, Align: 12},
+	} {
+		n, err := binary.Encode(table, binary.BigEndian, slice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table = table[n:]
+		header := macho.FileHeader{Magic: macho.Magic64, Cpu: slice.Cpu, SubCpu: slice.SubCpu, Type: macho.TypeExec}
+		if slice.Cpu == macho.Cpu386 {
+			header.Magic = macho.Magic32
+		}
+		if _, err := binary.Encode(image[slice.Offset:], binary.LittleEndian, header); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string][]byte{"both": image, "truncated": image[:arm+64], "thin": image[arm:]} {
+		if err := os.WriteFile(name, data, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binary.LittleEndian.PutUint32(image[arm+4:], uint32(macho.CpuAmd64))
+	if err := os.WriteFile("mismatched", image, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// A Haswell-only slice cannot satisfy a generic amd64 target. Its
+	// presence must not prevent using the portable arm64 slice.
+	binary.LittleEndian.PutUint32(image[arm+4:], uint32(macho.CpuArm64))
+	binary.BigEndian.PutUint32(image[12:], 8)
+	binary.LittleEndian.PutUint32(image[4096+8:], 8)
+	if err := os.WriteFile("hybrid", image, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("specialized", image[4096:8192], 0755); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	arches := []contract.ExecutionTarget{{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:], "hybrid": arches[1:]} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name)
+		f.mu.Lock()
+		body := f.bodies["POST /api/resolve"]
+		f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || json.Unmarshal([]byte(body), &request) != nil || request.Spec == nil || !slices.Equal(request.Spec.Targets, want) {
+			t.Fatalf("%s native targets: %d %s %.500s", name, code, diagnostic, body)
+		}
+	}
+	for _, name := range []string{"truncated", "mismatched", "specialized"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name); code != 64 || !strings.Contains(diagnostic, "executable") {
+			t.Fatalf("accepted invalid universal image %s: %d %s", name, code, diagnostic)
+		}
+	}
+}
+
+func TestPortableNativeVariants(t *testing.T) {
+	f, url := newFake(t)
+	dir, bin, build := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	for _, name := range []string{
+		"measure job.c", "measure job.cu", "measure job.sycl.cpp", "measure job.metal.mm",
+		"other.c", "other.cu", "ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu", "solo.cpp",
+	} {
+		if err := os.WriteFile(name, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(name, "measure job.") {
+			if err := os.WriteFile(filepath.Join(build, name), []byte(name), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile("explicit", []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"cc", "nvcc", "icpx", "clang++"} {
+		// Stand in for accelerator toolchains. Check the exact unit compiled
+		// and have the resulting executable print the original argument.
+		suffix := map[string]string{"cc": ".c", "nvcc": ".cu", "icpx": ".sycl.cpp", "clang++": ".metal.mm"}[tool]
+		prefix := ""
+		if tool == "icpx" {
+			prefix = "test \"$1\" = -fsycl\nshift\n"
+		} else if tool == "clang++" {
+			prefix = "test \"$1 $2 $3 $4 $5 $6\" = '-std=c++17 -fobjc-arc -framework Metal -framework Foundation'\nshift 6\n"
+		}
+		script := "#!/bin/sh\nset -eu\n" + prefix + "test \"$1\" = -o\ntest \"$3\" = \"$2\"" + suffix +
+			"\ntest -f \"$3\"\ncat > \"$2\" <<'EOF'\n#!/bin/sh\nprintf '%s\\n' \"$1\"\nEOF\nchmod +x \"$2\"\n"
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	f.resolveEligible = true
+	const literal = "$(exit 3); *"
+	resolve := func(options ...string) contract.Spec {
+		t.Helper()
+		args := append([]string{"run", "--resolve"}, options...)
+		out, diagnostic, code := runCLI(t, url, "", append(args, "--", "./measure job", literal)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || !strings.Contains(out, `"native_builds"`) ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil || request.Spec == nil {
+			t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+		}
+		return *request.Spec
+	}
+	base := resolve()
+	body, err := json.Marshal(adviceRequest{Spec: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := env.Resolve(t.Context(), body, contract.View{Machines: []contract.MachineView{{
+		ID: "fixture", Fresh: true, Inventory: contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda", "xpu"}},
+			LogicalCPUs: 8, RAMBytes: 16 << 30,
+			Tools: []string{"sh", "cc", "nvcc"}, ToolsAsked: []string{"sh", "cc", "nvcc", "icpx"},
+			Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}, {ID: "xpu:0", Platform: "xpu", MemoryBytes: 8 << 30}},
+		},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := report.(env.ResolveReport).Targets
+	if len(targets) != 3 || !targets[0].Eligible || !targets[1].Eligible || targets[2].Eligible ||
+		targets[2].Target.Platform != "xpu" || !strings.Contains(targets[2].Reason, "icpx missing") {
+		t.Fatalf("missing compiler should affect only XPU: %+v", targets)
+	}
+	for _, tc := range []struct {
+		options   []string
+		platforms []string
+	}{
+		{nil, []string{"cpu", "cuda", "metal", "xpu"}},
+		{[]string{"--gpu", "xpu"}, []string{"xpu"}},
+		{[]string{"--gpu", "metal"}, []string{"metal"}},
+		{[]string{"--needs", "{platform: cpu}"}, []string{"cpu"}},
+		{[]string{"--needs", "{platform: {preferred: [xpu]}}"}, []string{"xpu", "cuda", "metal"}},
+		{[]string{"--needs", "{platform: [cpu, cuda, xpu], min_device_memory_gb: 2}"}, []string{"cuda", "xpu"}},
+		{[]string{"--needs", "{gpu: {shardable: true}}"}, []string{"cuda", "xpu", "metal"}},
+		{[]string{"--needs", "{memory_gb: 2}"}, []string{"cpu", "cuda", "metal", "xpu"}},
+	} {
+		spec := base
+		if len(tc.options) > 0 {
+			spec = resolve(tc.options...)
+		}
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != len(tc.platforms) || spec.ComparisonWork() != base.ComparisonWork() {
+			t.Fatalf("variants for %v: %+v %v", tc.options, variants, err)
+		}
+		for i, v := range variants {
+			platform := tc.platforms[i]
+			tool := map[string]string{"cpu": "cc", "cuda": "nvcc", "xpu": "icpx", "metal": "clang++"}[platform]
+			if v.Target.Platform != platform || !slices.Equal(v.Tools, []string{"sh", tool}) {
+				t.Fatalf("wrong route for %v: %+v", tc.options, v)
+			}
+			if len(tc.options) == 0 {
+				cmd := exec.Command(spec.Run.Command[0], spec.Run.Command[1:]...)
+				cmd.Dir = build
+				cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), contract.EnvPlatform+"="+platform)
+				if out, err := cmd.CombinedOutput(); err != nil || string(out) != literal+"\n" {
+					t.Fatalf("%s build and run: %v %q", platform, err, out)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--gpu", "metal", "--", "./other"}, "leave no way to run"},
+		{[]string{"--gpu", "cuda", "--", "./ambiguous"}, "ambiguous build for ambiguous on cpu"},
+		{[]string{"--gpu", "cuda", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{platform: any}", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{platform: {preferred: [xpu]}}", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{min_device_memory_gb: 2}", "--", "./solo"}, "CPU work cannot select a GPU"},
+		{[]string{"--needs", "{gpu: {shardable: true}}", "--", "./solo"}, "CPU work cannot select a GPU"},
+	} {
+		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, tc.args...)...)
+		if code != 64 || !strings.Contains(diagnostic, tc.want) {
+			t.Fatalf("incompatible %v: %d %s", tc.args, code, diagnostic)
+		}
+	}
+	// A broad request cannot turn a single CPU implementation into a GPU variant.
+	for _, needs := range []string{"{platform: [cpu, metal]}", "{platform: {preferred: [cpu]}}"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", needs, "--", "./solo")
+		f.mu.Lock()
+		body := f.bodies["POST /api/resolve"]
+		f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || json.Unmarshal([]byte(body), &request) != nil || request.Spec == nil ||
+			!slices.Equal(request.Spec.Needs.Platform.Required, []string{"cpu"}) {
+			t.Fatalf("single CPU variant for %s: %d %s %s", needs, code, diagnostic, body)
+		}
+	}
+	if out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./explicit"); code != 0 || strings.Contains(out, "native_build") {
+		t.Fatalf("committed executable: %d %s %s", code, diagnostic, out)
+	}
+	want := filepath.Join(t.TempDir(), "answer")
+	if err := os.WriteFile(want, []byte("42"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.resolveReferenceChecked = true
+	preview := resolve("--reference", "out="+want)
+	for range 2 {
+		out, diagnostic, code := runCLI(t, url, "", "run", "--verified", "--reference", "out="+want, "--key", "native-variants", "--id-only", "--", "./measure job", literal)
+		if code != 0 || out != jobID+"\n" {
+			t.Fatalf("verified replay: %d %s %s", code, diagnostic, out)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	submitted := f.jobs[jobID].Spec
+	if len(f.jobs) != 1 || submitted.SubmissionKey != "native-variants" || !submitted.VerifiedOnly ||
+		submitted.ComparisonWork() != preview.ComparisonWork() {
+		t.Fatalf("verified submission changed work identity: %+v", submitted)
+	}
+}
+
+func TestPortableNativeBuild(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("app/util", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir("lib", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"report job.c":      "#include <stdio.h>\nint main(int argc, char **argv) { puts(argv[1]); }",
+		"reduce.cu":         "int main() {}",
+		"package.json":      `{"main":"./analysis"}`,
+		"app/package.json":  `{"main":"main.js"}`,
+		"app/main.js":       "throw Error()",
+		"lib/package.json":  `{"main":"missing.js"}`,
+		"lib/index.js":      "require('node:fs')",
+		"app/util/index.js": "require('node:path')",
+		"package-lock.json": `{"lockfileVersion":3}`,
+		".python-version":   "3.12\n",
+		"requirements.txt":  "# standard library only\n",
+		".gitattributes":    "omitted export-ignore\nexcluded.mjs export-ignore\napp/main.js export-ignore\n",
+		"excluded.mjs":      "throw Error()",
+		"analysis.js":       "const x = require('csv-parse/sync')",
+		"run.mjs": `import {readFile} from 'node:fs/promises'
+import 'dotenv/config'
+await import('@scope/pkg/internal')
+import './local.js'
+await import('https://example.org/private')`,
+		"local.js":  "require('./run.mjs')\nrequire('transitive')",
+		"setup.cjs": "require('./app/util')\nrequire('preload')",
+		"unused.js": "require('unrelated')",
+		"omitted.c": "int main() {}",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, header := range map[string]string{
+		"count":      "#!/usr/bin/env python3\nimport csv\n",
+		"versioned":  "#!/usr/bin/env python3.12\nimport csv\n",
+		"absolute":   "#!/usr/bin/python3.12\n",
+		"unbuffered": "#!/usr/bin/env -S python3 -u\nimport csv\n",
+		"report":     "#!/usr/bin/env node\nconst fs = require('node:fs')\n",
+		"system":     "#!/usr/bin/python3\n",
+		"omitted":    "#!/usr/bin/env python3\n",
+		"unsplit":    "#!/usr/bin/env python3 -u\n",
+	} {
+		if err := os.WriteFile(name, []byte(header), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	f.resolveEligible = true
+	var discovery author.Discovery
+	resolve := func(args ...string) contract.Spec {
+		t.Helper()
+		out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve", "--"}, args...)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var r adviceRequest
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &r) != nil || r.Spec == nil || len(f.keys) != 0 {
+			t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+		}
+		discovery = report.Discovery
+		return *r.Spec
+	}
+	for _, args := range [][]string{{"npm", "test"}, {"./report"}} {
+		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(spec.Run.Command, args) {
+			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
+		}
+		if args[0] == "./report" && !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
+			t.Fatalf("Node executable: %+v", discovery)
+		}
+	}
+	node := []string{"node", "--enable-source-maps", "--require", "node:path", "--"}
+	args := append(slices.Clone(node), "run.mjs", "missing.cjs")
+	if spec := resolve(args...); spec.Environment.Backend != "npm" || !slices.Equal(spec.Run.Command, args) ||
+		!slices.Equal(discovery.Observed.Files, []string{"run.mjs"}) || !discovery.Inferred.Network ||
+		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "dotenv", "node:fs", "node:path", "transitive"}) {
+		t.Fatalf("Node module: %+v %+v", spec, discovery)
+	}
+	resolve("node", "-r", "./setup.cjs", "--import=./local.js", "analysis")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js", "local.js", "setup.cjs"}) ||
+		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "csv-parse", "dotenv", "node:fs", "node:path", "preload", "transitive"}) ||
+		!discovery.Inferred.Network {
+		t.Fatalf("Node preloads: %+v", discovery)
+	}
+	for _, flag := range []string{"--require", "--import", "--loader"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--", "node", flag+"=./excluded.mjs", "analysis"); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+			t.Fatalf("excluded preload %s: %d %s", flag, code, diagnostic)
+		}
+	}
+	resolve("node", "--no-warnings", "analysis")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"csv-parse"}) {
+		t.Fatalf("implicit Node script: %+v", discovery)
+	}
+	for _, flag := range []string{"--eval", "--print", "-", "--test", "--unknown-option"} {
+		resolve("node", flag, "excluded.mjs")
+	}
+	excluded := append([]string{"run", "--resolve", "--"}, node...)
+	for _, entry := range []string{"excluded.mjs", "app"} {
+		if _, diagnostic, code := runCLI(t, url, "", append(excluded, entry)...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+			t.Fatalf("excluded Node entry %s: %d %s", entry, code, diagnostic)
+		}
+	}
+	resolve("node", "--enable-source-maps", ".")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"csv-parse"}) {
+		t.Fatalf("Node package main: %+v", discovery)
+	}
+	resolve("node", "app/util")
+	if !slices.Equal(discovery.Observed.Files, []string{"app/util/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:path"}) {
+		t.Fatalf("Node directory index: %+v", discovery)
+	}
+	resolve("node", "lib")
+	if !slices.Equal(discovery.Observed.Files, []string{"lib/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
+		t.Fatalf("Node package index fallback: %+v", discovery)
+	}
+	for _, args := range [][]string{{"./count"}, {"./unbuffered"}, {"./versioned"}, {"python3.12", "-u", "count"}} {
+		spec := resolve(args...)
+		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(spec.Run.Command, args) ||
+			len(spec.Needs.Tools) != 0 || !slices.Equal(discovery.Inferred.Imports, []string{"csv"}) {
+			t.Fatalf("script %v: %+v %+v", args, spec.Environment, discovery)
+		}
+	}
+	if spec := resolve("python3.11", "count"); spec.Environment.Python != "3.11" {
+		t.Fatalf("lost explicit interpreter: %+v", spec.Environment)
+	}
+	for name, want := range map[string]string{
+		"./absolute": "python3.12 absolute",
+		"./system":   "python3 system", "./omitted": "missing from frozen source", "./unsplit": "explicit interpreter",
+	} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", name); code != 64 || !strings.Contains(diagnostic, want) {
+			t.Fatalf("script %s: %d %s", name, code, diagnostic)
+		}
+	}
+	if spec := resolve("./reduce"); !slices.Equal(spec.Needs.Platform.Required, []string{"cuda"}) || !slices.Contains(spec.Needs.Tools, "nvcc") {
+		t.Fatalf("wrong CUDA build: %v", spec)
+	}
+	for _, args := range [][]string{{"--gpu", "xpu", "--", "./reduce"}, {"--", "npm", "--token=local-only"}} {
+		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
+		if code != 64 || strings.Contains(diagnostic, "local-only") {
+			t.Fatalf("invalid request: %d %s", code, diagnostic)
+		}
+	}
+	const literal = "$(exit 3); *"
+	spec := resolve("./report job", literal)
+	if _, err := os.Stat("report job"); !os.IsNotExist(err) {
+		t.Fatal("resolution created a binary")
+	}
+	if _, err := exec.LookPath("cc"); err == nil {
+		argv := spec.Run.Command
+		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil || string(out) != literal+"\n" {
+			t.Fatalf("native command: %v %s", err, out)
+		}
+	}
+}
+
+func TestPortableLockSelection(t *testing.T) {
+	files := map[string]string{
+		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
+		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
+		"uv.lock":          "version = 1\n[[package]]\nname = \"demo\"\nsource = { virtual = \".\" }\n",
+		"pyproject.toml":   "[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.12'\n",
+		"package-lock.json": `{"lockfileVersion":3,"packages":{
+"":{"bin":{"own":"own.js"}},
+"node_modules/odd":{"bin":"odd.js"},
+"node_modules/typescript":{"bin":{"tsc":"bin/tsc"},"dev":true},
+"node_modules/mac":{"bin":{"mac":"mac.js"},"os":["darwin"],"optional":true},
+"node_modules/a/node_modules/b":{"bin":{"nested":"b.js"}}}}`,
+		"package.json":    "{}",
+		"pixi.lock":       "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64: []\n      osx-arm64: []\npackages: []\n",
+		"pixi.toml":       "[workspace]\nname = 'demo'\nchannels = []\nplatforms = ['linux-64', 'osx-arm64']\n",
+		".python-version": "3.12\n",
+	}
+	py := []string{"requirements.txt", ".python-version"}
+	npm := []string{"package-lock.json", "package.json"}
+	uv := []string{"uv.lock", "pyproject.toml"}
+	pixi := []string{"pixi.lock", "pixi.toml"}
+	join := func(sets ...[]string) []string { return slices.Concat(sets...) }
+	setup := func(t *testing.T, names []string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Chdir(dir)
+		for _, name := range names {
+			if err := os.WriteFile(name, []byte(files[name]), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
+			if err := os.WriteFile(name, []byte(data), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, dir)
+	}
+	const npmLock, reqs = "package-lock.json", "requirements.txt"
+	for _, tc := range []struct {
+		name    string
+		files   []string
+		command string // may start with --lock
+		lock    string // "" for installed tools
+		tools   string // required from the worker
+		unused  string
+		refuse  string
+	}{
+		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
+		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
+		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
+		{name: "pinned pytest", files: py, command: "pytest -q", lock: reqs},
+		{name: "pinned pylock pytest", files: []string{"pylock.toml", ".python-version"}, command: "pytest", lock: "pylock.toml"},
+		{name: "conditional torch", files: py, command: "torchrun run.py", lock: reqs, tools: "torchrun"},
+		{name: "tsx outside the lock", files: npm, command: "tsx run.ts", lock: npmLock, tools: "tsx"},
+		{name: "tsx script outside the lock", files: npm, command: "./tsx.sh", lock: npmLock, tools: "tsx"},
+		{name: "package named like a tool", files: py, command: "docker build .", tools: "docker", unused: reqs},
+		{name: "npm command", files: npm, command: "tsc", tools: "tsc", unused: npmLock},
+		{name: "invalid UTF-8 command", files: py, command: "a\xff", tools: "a\ufffd", unused: reqs},
+
+		{name: "mixed pytest", files: join(py, npm), command: "pytest", lock: reqs},
+		{name: "mixed tsx", files: join(uv, npm), command: "tsx run.ts", lock: npmLock, tools: "tsx"},
+		{name: "mixed python", files: join(uv, npm), command: "python3 run.py", lock: "uv.lock"},
+		{name: "mixed shell", files: join(py, npm), command: "bash run.sh", refuse: "--lock requirements.txt, --lock package-lock.json or --lock none"},
+		{name: "uv shell beside npm", files: join(uv, npm), command: "bash run.sh", lock: "uv.lock", unused: npmLock},
+		{name: "uv script beside npm", files: join(uv, npm), command: "./run.sh", lock: "uv.lock", unused: npmLock},
+		{name: "Pixi shell beside npm", files: join(pixi, npm), command: "make", lock: "pixi.lock", unused: npmLock},
+		{name: "uv before requirements", files: join(uv, py), command: "bash run.sh", lock: "uv.lock"},
+		{name: "uv picks its lock", files: join(uv, pixi), command: "uv run --frozen run.py", lock: "uv.lock"},
+		{name: "pixi picks its lock", files: join(uv, pixi), command: "pixi run test", lock: "pixi.lock"},
+		{name: "uv or Pixi", files: join(uv, pixi), command: "python3 run.py", refuse: "--lock uv.lock, --lock pixi.lock"},
+
+		{name: "choose npm", files: join(py, npm), command: "--lock package-lock.json bash run.sh", lock: npmLock, tools: "bash"},
+		{name: "choose npm command", files: join(py, npm), command: "--lock package-lock.json tsc", lock: npmLock},
+		{name: "choose nested npm command", files: npm, command: "--lock package-lock.json nested", lock: npmLock, tools: "nested"},
+		{name: "choose optional npm command", files: npm, command: "--lock package-lock.json mac", lock: npmLock, tools: "mac"},
+		{name: "choose a Python tool", files: py, command: "--lock requirements.txt ruff", lock: reqs, tools: "ruff"},
+		{name: "choose another language", files: join(py, npm), command: "--lock package-lock.json python3 run.py", lock: npmLock, tools: "python3"},
+		{name: "choose Pixi", files: join(uv, pixi), command: "--lock pixi.lock python3 run.py", lock: "pixi.lock"},
+		{name: "choose none", files: join(uv, npm), command: "--lock none bash run.sh", tools: "bash"},
+		{name: "choose none for a system interpreter", files: py, command: "--lock none ./system.py", tools: "python3"},
+		{name: "choose a missing lock", files: py, command: "--lock uv.lock python3 run.py", refuse: "restore uv.lock"},
+		{name: "choose an unknown lock", files: py, command: "--lock other.lock python3 run.py", refuse: "or none"},
+
+		{name: "no Python version", files: py[:1], command: "bash run.sh", refuse: "--lock none"},
+		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, url := newFake(t)
+			f.resolveEligible = true
+			setup(t, tc.files)
+			command := strings.Fields(tc.command)
+			var flags []string
+			if command[0] == "--lock" {
+				flags, command = command[:2], command[2:]
+			}
+			args := slices.Concat(flags, []string{"--"}, command)
+			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
+			if tc.refuse != "" {
+				if code == 0 || !strings.Contains(diagnostic, tc.refuse) || strings.Contains(diagnostic, "--python") || strings.Contains(diagnostic, "myce init") {
+					t.Fatalf("refusal: %d %s", code, diagnostic)
+				}
+				return
+			}
+			f.mu.Lock()
+			body := f.bodies["POST /api/resolve"]
+			f.mu.Unlock()
+			var req adviceRequest
+			var report struct{ Discovery author.Discovery }
+			if code != 0 || json.Unmarshal([]byte(out), &report) != nil || json.Unmarshal([]byte(body), &req) != nil || req.Spec == nil {
+				t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+			}
+			if got := req.Spec; got.Environment.LockFile != tc.lock || strings.Join(got.Needs.Tools, " ") != tc.tools ||
+				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
+				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
+			}
+			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--portable", "--detach"}, args...)...)
+			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
+				t.Fatalf("submission: %d %s", code, diagnostic)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, job := range f.jobs {
+				if job.Spec.ComparisonWork() != req.Spec.ComparisonWork() {
+					t.Fatal("submission differs from the preview")
+				}
+			}
+		})
+	}
+	t.Run("invalid detected lock", func(t *testing.T) {
+		_, url := newFake(t)
+		original := files[reqs]
+		files[reqs] = "-e .\n"
+		setup(t, py)
+		files[reqs] = original
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh")
+		if code != 64 || !strings.Contains(diagnostic, reqs) || !strings.Contains(diagnostic, "local filesystem") || !strings.Contains(diagnostic, "--lock none") {
+			t.Fatalf("lock diagnosis: %d %s", code, diagnostic)
+		}
+	})
+	t.Run("unsafe metadata", func(t *testing.T) {
+		f, url := newFake(t)
+		f.resolveEligible = true
+		setup(t, py)
+		// An ignored lock never reaches the job, so it must not block a shell.
+		if err := os.WriteFile(".git/info/exclude", []byte("package-lock.json\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(npmLock, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh"); code != 0 {
+			t.Fatalf("ignored lock: %d %s", code, diagnostic)
+		}
+		for _, tc := range []struct {
+			name, want string
+			write      func(string) error
+		}{
+			{".python-version", "regular", func(name string) error { return os.Symlink("run.py", name) }},
+			{".python-version", "1 MiB", func(name string) error { return os.WriteFile(name, make([]byte, 1<<20+1), 0600) }},
+			{reqs, "regular", func(name string) error { return os.Symlink("run.py", name) }},
+			{reqs, "1 MiB", func(name string) error { return os.WriteFile(name, make([]byte, 1<<20+1), 0600) }},
+		} {
+			setup(t, py)
+			if err := os.Remove(tc.name); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(tc.name); err != nil {
+				t.Skip(err)
+			}
+			commitProject(t, ".")
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "bash", "run.sh"); code != 64 || !strings.Contains(diagnostic, tc.want) {
+				t.Fatalf("%s %s: %d %s", tc.name, tc.want, code, diagnostic)
+			}
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--lock", "none", "--", "bash", "run.sh"); code != 0 {
+				t.Fatalf("%s without a lock: %d %s", tc.name, code, diagnostic)
+			}
+		}
+	})
+	t.Run("retry", func(t *testing.T) {
+		f, url := newFake(t)
+		setup(t, join(py, npm))
+		run := func(lock, key string) (string, int) {
+			args := []string{"run", "--id-only", "--lock", lock}
+			if key != "" {
+				args = append(args, "--key", key)
+			}
+			out, diagnostic, code := runCLI(t, url, "", append(args, "--", "bash", "run.sh")...)
+			return out + diagnostic, code
+		}
+		f.interruptUpload = true
+		if out, code := run(reqs, "retry"); code == 0 {
+			t.Fatalf("upload was not interrupted: %s", out)
+		}
+		f.interruptUpload = false
+		// The saved submission keeps its choice, even after HEAD moves.
+		if err := os.WriteFile("later.txt", []byte("later"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		commitProject(t, ".")
+		if out, code := run("none", "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") {
+			t.Fatalf("retried with another lock: %d %s", code, out)
+		}
+		first, code := run(reqs, "retry")
+		if code != 0 || len(f.jobs) != 1 || f.jobs[f.keys["retry"]].Spec.Environment.LockFile != reqs {
+			t.Fatalf("retry: %d %s", code, first)
+		}
+		if again, code := run(reqs, "retry"); code != 0 || again != first || len(f.jobs) != 1 {
+			t.Fatalf("repeated retry: %d %s", code, again)
+		}
+		// Naming the detected lock is the same submission.
+		for range 2 {
+			for _, args := range [][]string{{"--portable"}, {"--lock", reqs}} {
+				args = append(append([]string{"run", "--id-only"}, args...), "--", "python3", "run.py")
+				if out, diagnostic, code := runCLI(t, url, "", args...); code != 0 || len(f.jobs) != 2 {
+					t.Fatalf("explicit default: %d jobs, %d %s %s", len(f.jobs), code, diagnostic, out)
+				}
+			}
+		}
+	})
+	t.Run("qualification", func(t *testing.T) {
+		f, _ := newFake(t)
+		setup(t, join(py, npm))
+		want := filepath.Join(t.TempDir(), "answer")
+		if err := os.WriteFile(want, []byte("42"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var matched atomic.Bool
+		f.finish = func(j *contract.Job) {
+			succeed(f, map[string]string{"out": "42"})(j)
+			matched.Store(true)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/resolve" {
+				f.ServeHTTP(w, r)
+				return
+			}
+			comparison := "unverified"
+			if matched.Load() {
+				comparison = "matched"
+			}
+			send(w, env.ResolveReport{ReferenceChecked: true, TrialKeys: true, Targets: []env.ResolveTarget{{
+				Machine: "one", Target: contract.ExecutionTarget{Platform: "cpu"}, Scope: strings.Repeat("b", 64),
+				Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: comparison}}})
+		}))
+		defer server.Close()
+		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--lock", npmLock, "--reference", "out="+want,
+			"--out", t.TempDir(), "--", "bash", "run.sh")
+		if code != 0 || len(f.jobs) != 2 {
+			t.Fatalf("qualification: %d jobs, %d %s %s", len(f.jobs), code, diagnostic, out)
+		}
+		for _, job := range f.jobs {
+			if job.Spec.Environment.LockFile != npmLock || !slices.Contains(job.Spec.Needs.Tools, "bash") {
+				t.Fatalf("lost the chosen lock: %+v", job.Spec)
+			}
+		}
+	})
+}
+
+func TestPortableUVRun(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// A metadata check may see the frozen pair, never job code or the caller's credentials.
+	const checker = `#!/bin/sh
+set -eu
+test "$*" = "lock --check --offline --no-build --no-cache --no-python-downloads --no-config"
+test -f uv.lock && test -f pyproject.toml && test ! -e report.py
+test -z "${MYCE_TOKEN:-}"
+test -z "${UV_PYTHON:-}"
+first=${PATH%%:*}
+case ":$PATH:" in *:"${0%/*}":*) exit 1 ;; esac
+PATH=/usr/bin:/bin
+test "$(readlink "$first/python3.12")" = "$(readlink "${0%/*}/python3.12")"
+for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
+! grep -q 'stale' pyproject.toml
+`
+	// Simulate a venv link and check that uv can find its base on PATH.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = filepath.Join(base, "python3.12")
+	if err := os.WriteFile(base, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(base, filepath.Join(bin, "python3.12")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UV_PYTHON", "ignored")
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(checker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A project-local environment can precede both external tools.
+	for _, name := range []string{"python3.12", "uv"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// uv does its own interpreter discovery. Its directory also contains
+	// a good versioned Python above and aliases into this checkout.
+	for _, name := range []string{"python", "python3", "python3.13"} {
+		if err := os.Symlink(filepath.Join(dir, "python3.12"), filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", strings.Join([]string{dir, bin, os.Getenv("PATH")}, string(os.PathListSeparator)))
+	t.Setenv("MYCE_TOKEN", "local-test-credential")
+	const lock = "version = 1\n[[package]]\nname='report'\nversion='1'\nsource={virtual='.'}\n"
+	const project = "[project]\nname='report'\nversion='1'\nrequires-python='>=3.12'\n"
+	for name, data := range map[string]string{
+		"uv.lock":        lock,
+		"pyproject.toml": project,
+		"report.py":      "import csv\n",
+		".gitattributes": "hidden.py export-ignore\n",
+		"hidden.py":      "print(1)",
+		"inline.py":      "# /// script\n# dependencies = ['extra']\n# ///\n",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	resolve := func(args ...string) (string, string, int) {
+		return runCLI(t, url, "", append([]string{"run", "--resolve", "--", "uv", "run"}, args...)...)
+	}
+	check := func(args, want []string) {
+		t.Helper()
+		out, diag, code := resolve(args...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var req adviceRequest
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+			!slices.Equal(req.Spec.Run.Command, want) || req.Spec.Environment.LockFile != "uv.lock" ||
+			len(req.Spec.Needs.Tools) != 0 || !slices.Contains(report.Discovery.Inferred.Imports, "csv") ||
+			!slices.Contains(report.Discovery.Observed.Files, "report.py") || len(f.keys) != 0 {
+			t.Fatalf("uv run %v: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
+		}
+	}
+	check([]string{"python3", "-u", "report.py", "--with", "a b"}, []string{"python3", "-u", "report.py", "--with", "a b"})
+	check([]string{"python3.12", "report.py"}, []string{"python3.12", "report.py"})
+	check([]string{"--frozen", "report.py", "a b"}, []string{"python", "report.py", "a b"})
+	check([]string{"-m", "report"}, []string{"python", "-m", "report"})
+	for _, args := range [][]string{
+		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"}, {"python3.11", "report.py"},
+		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "--frozen", "report.py"},
+	} {
+		if _, diag, code := resolve(args...); code != 64 || !(strings.Contains(diag, "uv run") || strings.Contains(diag, "missing from frozen source")) {
+			t.Fatalf("unsafe uv run %v: %d %s", args, code, diag)
+		}
+	}
+	if err := os.WriteFile("pyproject.toml", []byte(project+"dependencies=['stale']\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, args := range [][]string{{"report.py"}, {"--locked", "python", "report.py"}} {
+		if _, diag, code := resolve(args...); code != 64 || !strings.Contains(diag, "uv lock") {
+			t.Fatalf("accepted stale lock %v: %d %s", args, code, diag)
+		}
+	}
+	check([]string{"--frozen", "report.py"}, []string{"python", "report.py"})
+	if err := os.WriteFile("uv.lock", []byte(lock+"[[package]]\nname='other'\nsource={directory='../other'}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "local filesystem paths") {
+		t.Fatalf("sent a local source to the uv checker: %d %s", code, diag)
+	}
+	if err := os.WriteFile("pyproject.toml", []byte(project), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("uv.lock", []byte(lock+"[package.dev-dependencies]\ndev=[{name='pytest'}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("python", "report.py"); code != 64 || !strings.Contains(diag, "--no-dev") {
+		t.Fatalf("dropped the default dev group: %d %s", code, diag)
+	}
+	check([]string{"--locked", "--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
+	if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--input", "uv.toml=report.py", "--", "uv", "run", "--no-dev", "report.py"); code != 64 || !strings.Contains(diag, "uv.toml") {
+		t.Fatalf("ignored staged uv settings: %d %s", code, diag)
+	}
+	if err := os.WriteFile("uv.lock", []byte(strings.Replace(lock, "virtual", "editable", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "explicit build") {
+		t.Fatalf("omitted the project install: %d %s", code, diag)
+	}
+	if err := os.WriteFile("uv.lock", []byte(lock), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("uv.toml", []byte("required-version='>1000'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, args := range [][]string{{"report.py"}, {"--frozen", "report.py"}} {
+		if _, diag, code := resolve(args...); code != 64 || !strings.Contains(diag, "uv.toml") {
+			t.Fatalf("ignored standalone settings %v: %d %s", args, code, diag)
+		}
+	}
+}
+
 func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
 	smoketest.Require(t)
 	f, url := newFake(t)
@@ -1104,6 +2487,10 @@ func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
 func TestProjectPortability(t *testing.T) {
 	root := project(t)
 	t.Chdir(root)
+	if err := os.WriteFile("requirements.txt", []byte("idna==3.10\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, root)
 	adapter := `project: example
 entries:
   report:
@@ -1111,6 +2498,7 @@ entries:
   train:
     run: {command: ["true"]}
     needs: {platform: cuda}
+    environment: {lock_file: requirements.txt, python: "3.12"}
   verify:
     run: {command: [sh, -c, echo verify]}
 `
@@ -1124,6 +2512,7 @@ entries:
 	live := m
 	live.ID, live.Off = "online-host", ""
 	live.Inventory.ToolsAsked = []string{"zip"}
+	live.Inventory.StorageRole = contract.NoRetainedData
 	var rejectTrain atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/portability" {
@@ -1149,7 +2538,7 @@ entries:
 	defer server.Close()
 	out, stderr, code := runCLI(t, server.URL, "", "portability", "--all", "--summary")
 	if code != 0 || !strings.HasPrefix(out, "report, verify  linux/amd64/cpu") || !strings.Contains(out, "train  linux/amd64/cuda") ||
-		strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
+		!strings.Contains(out, "prepares each attempt") || strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
 	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--json")
@@ -1189,11 +2578,17 @@ entries:
 
 func TestExtensionPortabilityParity(t *testing.T) {
 	var reads atomic.Int32
+	var snapshot atomic.Bool
 	linux := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
 	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/portability":
+			if snapshot.Load() {
+				send(w, env.PortabilityReport{ParityChecked: true, FleetTargets: []contract.ExecutionTarget{linux},
+					Targets: []env.PortabilityTarget{{Hosts: []env.PortabilityHost{{Target: &linux, Admission: "eligible", Parity: "recorded"}}}}})
+				return
+			}
 			send(w, env.PortabilityReport{FleetTargets: []contract.ExecutionTarget{linux, mac},
 				Targets: []env.PortabilityTarget{{Parity: "generic reminder", Hosts: []env.PortabilityHost{
 					{Target: &linux, Admission: "eligible", Qualification: "qualified", Freshness: "fresh"},
@@ -1245,10 +2640,16 @@ func TestExtensionPortabilityParity(t *testing.T) {
 		reports["test"].Targets[0].Hosts[1].Parity != "recorded" || reports["second"].Targets[0].Hosts[1].Parity != "missing" {
 		t.Fatalf("exit %d, %d parity reads: %s %s", code, reads.Load(), out, diagnostic)
 	}
+	snapshot.Store(true)
+	reads.Store(0)
+	out, diagnostic, code = runCLI(t, server.URL, "", "portability", "--extension", "test@1", "--project", "demo", "--summary")
+	if code != 0 || reads.Load() != 0 || !strings.Contains(out, "parity recorded") || strings.Contains(out, "parity missing") {
+		t.Fatalf("replaced queue snapshot: %d reads, %s %s", reads.Load(), out, diagnostic)
+	}
 }
 
 func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
-	_, url := newFake(t)
+	f, url := newFake(t)
 	t.Chdir(project(t))
 	adapter := filepath.Join(".mycelium", "adapter.yaml")
 	if _, stderr, code := runCLI(t, url, "", "spec", "check", "--resolve", "--entry", "report", adapter); code != 1 || !strings.Contains(stderr, "no eligible target") {
@@ -1256,6 +2657,96 @@ func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 	}
 	if _, stderr, code := runCLI(t, url, "", "portability", "--adapter", adapter, "--entry", "report"); code != 0 {
 		t.Fatalf("portability exit %d: %s", code, stderr)
+	}
+	local := filepath.Join(t.TempDir(), "private.txt")
+	if err := os.WriteFile(local, []byte("only the digest may travel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.requests = nil
+	f.resolveEligible = true
+	f.mu.Unlock()
+	// Entry-specific flags must not forward the caller's own authority.
+	other := project(t)
+	private := filepath.Join(other, ".config", "myce")
+	if err := os.MkdirAll(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(private, "caller.token"), []byte("test-caller-only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, other)
+	if alias := filepath.Join(t.TempDir(), "local"); os.Symlink(private, alias) == nil {
+		private = alias
+	}
+	for _, mode := range []string{"--resolve", "--id-only"} {
+		for _, extra := range [][]string{
+			{"--input", "data=" + filepath.Join(private, "caller.token")},
+			{"--", "key=" + token},
+			{"--", "--api-key=test-caller-only"},
+		} {
+			out, diag, code := runCLI(t, url, "", append([]string{"run", mode, "--entry", "report"}, extra...)...)
+			if code != 64 || out != "" || !strings.Contains(diag, "credential") ||
+				strings.Contains(diag, private) || strings.Contains(diag, token) || strings.Contains(diag, "test-caller-only") {
+				t.Errorf("%s accepted or disclosed a credential override (exit %d)", mode, code)
+			}
+		}
+	}
+	t.Run("source", func(t *testing.T) {
+		t.Chdir(other)
+		if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--entry", "report"); code != 64 || !strings.Contains(diag, "credential") {
+			t.Fatalf("entry accepted reserved credentials from the archive (exit %d)", code)
+		}
+		directory := filepath.Join(t.TempDir(), "entry.yaml")
+		if err := os.WriteFile(directory, []byte("project: sample\nentries:\n  report:\n    source: {directory: .}\n    run: {command: [echo]}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--adapter", directory, "--entry", "report"); code != 64 || !strings.Contains(diag, "credential") || strings.Contains(diag, "allow_dirty") {
+			t.Fatalf("wrong credential advice for a directory: %d %s", code, diag)
+		}
+	})
+	t.Run("resolved authority", func(t *testing.T) {
+		t.Setenv(contract.EnvToken, "")
+		t.Setenv(contract.EnvQueue, "")
+		t.Setenv(contract.EnvJoin, "")
+		t.Setenv(contract.EnvDevSessionRoot, "")
+		write := func(data string) string {
+			p := filepath.Join(t.TempDir(), "fixture")
+			if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		cred := write(fmt.Sprintf("MYCE_TOKEN=%q\n", token))
+		config := write(fmt.Sprintf(`{"queue":%q,"credentials":%q}`, url, cred))
+		join := write(fmt.Sprintf(`{"version":1,"token":%q,"fingerprint":%q,"address":%q}`, token, strings.Repeat("0", 64), "https://127.0.0.1:1"))
+		for _, auth := range [][]string{{"--queue", url, "--token", token}, {"--config", config}, {"--joining-file", join}} {
+			for _, mode := range []string{"--resolve", "--id-only"} {
+				var out, diag bytes.Buffer
+				args := append([]string{"run", mode, "--entry", "report"}, auth...)
+				code := Main(append(args, "--", "key="+token), strings.NewReader(""), &out, &diag)
+				if code != 64 || out.Len() != 0 || !strings.Contains(diag.String(), "credential") || strings.Contains(diag.String(), token) {
+					t.Fatalf("%s via %s accepted or disclosed resolved authority (exit %d)", mode, auth[0], code)
+				}
+			}
+		}
+	})
+	args := []string{"run", "--resolve", "--summary", "--entry", "report", "--input", "payload=" + local,
+		"--priority", "low", "--preemptible", "--", "one argument"}
+	t.Setenv("MYCE_NOTIFY", "inherited")
+	var out, diag bytes.Buffer
+	if code := Main(args, strings.NewReader(""), &out, &diag); code != 0 || diag.Len() != 0 || !strings.Contains(out.String(), `"machines":["m1"]`) {
+		t.Fatalf("entry preview: %d %s %s", code, &out, &diag)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req adviceRequest
+	raw := f.bodies["POST /api/resolve"]
+	if !slices.Equal(f.requests, []string{"POST /api/resolve"}) || json.Unmarshal([]byte(raw), &req) != nil ||
+		req.Spec == nil || req.Spec.Files["payload"].SHA256 == "" || req.Spec.Files[SourceBundle].SHA256 == "" ||
+		!slices.Equal(req.Spec.Run.Command, []string{"sh", "-c", "echo report", "one argument"}) ||
+		req.Spec.JobPriority != "low" || !req.Spec.Preemptible || strings.Contains(raw, local) || strings.Contains(raw, "only the digest") {
+		t.Fatalf("preview changed the entry or sent local data: %v %s", f.requests, raw)
 	}
 	if _, err := os.Stat(filepath.Join(".mycelium", "receipts")); !os.IsNotExist(err) {
 		t.Fatalf("advice created receipt storage: %v", err)
@@ -1301,11 +2792,52 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 		reject("inputs: {data: outside}", "escapes")
 	}
 	write(filepath.Join(root, "private-source"), "abc")
-	write("job.yaml", job+"inputs: {data: private-source}")
+	const locked = "inputs: {data: private-source}\nenvironment: {python: '3.12', lock_file: requirements.txt}"
+	write(filepath.Join(root, "requirements.txt"), "different input root")
+	reject(locked, "missing requirements.txt")
+	reject(strings.Replace(locked, "requirements.txt", "../requirements.txt", 1), "lock_file")
+	if err := os.Symlink(root, "outside"); err == nil {
+		reject(strings.Replace(locked, "requirements.txt", "outside/requirements.txt", 1), "lock_file")
+	}
+	if err := os.Mkdir("uv.lock", 0700); err != nil {
+		t.Fatal(err)
+	}
+	reject(strings.Replace(locked, "requirements.txt", "uv.lock", 1), "regular file")
+	write("package-lock.json", "{}")
+	reject("environment: {backend: npm, lock_file: package-lock.json}", "missing package.json")
+	write("requirements.txt", strings.Repeat("a", (1<<20)+1))
+	reject(locked, "exceeds 1 MiB")
+	for _, body := range []string{
+		"inputs: {data: private-source}\npipeline: {}",
+		"pipeline:\n  stages:\n  - name: infer\n    job:\n      inputs: {data: private-source}",
+	} {
+		write("job.yaml", "name: batch\nproject: test\n"+body)
+		for _, args := range [][]string{resolve, submit} {
+			out, diagnostic, code := runCLI(t, url, "", args...)
+			if code == 0 || !strings.Contains(diagnostic, "inputs") || strings.Contains(out+diagnostic, "private-source") {
+				t.Errorf("%s did not refuse pipeline-local inputs safely", args[0])
+			}
+		}
+	}
+	if len(f.requests) != 0 {
+		t.Fatalf("invalid batch reached the queue: %v", f.requests)
+	}
+	const lock = "anyio==4.8.0\n"
+	write("requirements.txt", lock)
+	write("job.yaml", job+locked)
 	if _, err, code := runCLI(t, url, "", resolve...); code != 0 || len(f.blobs) != 0 || len(f.jobs) != 0 || f.bodies[contract.RouteResolve] == "" || strings.Contains(f.bodies[contract.RouteResolve], "private-source") {
 		t.Fatalf("read-only resolve: %s %v", err, f.requests)
 	}
 	if _, err, code := runCLI(t, url, "", submit...); code != 0 || f.jobs[jobID] == nil || f.jobs[jobID].Spec.Files["data"].SizeBytes != 3 {
 		t.Fatalf("mapped submit: %s", err)
+	}
+	var resolved adviceRequest
+	if err := json.Unmarshal([]byte(f.bodies[contract.RouteResolve]), &resolved); err != nil || resolved.Spec == nil {
+		t.Fatalf("resolve request missing spec: %v", err)
+	}
+	for _, spec := range []*contract.Spec{resolved.Spec, &f.jobs[jobID].Spec} {
+		if got := spec.Environment.Files; len(got) != 1 || string(got["requirements.txt"]) != lock {
+			t.Fatalf("did not freeze the job's lock: %q", got)
+		}
 	}
 }

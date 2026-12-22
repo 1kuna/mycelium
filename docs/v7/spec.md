@@ -272,7 +272,8 @@ built whole. What package `plan` must do:
    order breaks the tie: starts now, fewer jobs whose only opening is there,
    least scarce machine (MY-18), CPU work off card machines, fewer cards (one
    card before sharded), warm cache, existing environment, smaller machine,
-   pack occupied machines/cards tightly before empty ones, then ID. With no
+   an idle card before sharing one, pack occupied machines tightly before
+   empty ones, then ID. With no
    history every spread is unbounded, so the objective starts as the tie order
    and departs only on clear evidence.
 5. **A slower machine takes the job** unless faster routes are expected to
@@ -909,7 +910,11 @@ launch without a separate round trip.
    attempt's folder is kept until the worker next starts.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
-longer when nothing does, measured from queue load. The measured placement
+longer when nothing does, measured from queue load. A v8 worker can also
+wait for an authenticated, session-specific hint that a grant, new build,
+prefetch or tool check needs its attention. The hint only requests an early
+check-in. It carries no job data, renews no lease and authorizes no action.
+An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the
 [custody model](custody-model.md) for expiry, proofs and accounting.
 
@@ -1187,6 +1192,9 @@ isolation and stale cleanup after a digest is reused.
 A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
+Memory is applied as soon as it is read, one reading at a time, because a
+reading consumes the kernel's pressure event. The slower inventory, disk and
+cache readings follow beside it and never replace newer memory evidence.
 While any attempt runs, it also reads memory alone every 200 ms for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)

@@ -24,11 +24,13 @@ import (
 	"io/fs"
 	"log"
 	"maps"
-	"math"
+	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,9 +50,10 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
-	// DevVolumeProbe runs the mounted part of a disposable inventory
-	// probe in a process that owns the volume through detach.
+	// A disposable worker has no successor to clean up an interrupted
+	// mount. Its probe process owns the volume through detach and removal.
 	DevVolumeProbe func(context.Context, string) error
+	DevViewProbe   func(context.Context, ViewProbe) error
 
 	root            string
 	run             contract.Runner
@@ -110,6 +113,7 @@ type marker struct {
 	Variables           map[string]string `json:"variables,omitempty"` // exact values; {root} is the environment dir
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
+	PrepareID           string            `json:"prepare_id,omitempty"`
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
@@ -121,10 +125,11 @@ type marker struct {
 
 // check records one passed qualification and what it ran against.
 type check struct {
-	Extension string            `json:"extension"`      // digest
-	Variant   string            `json:"variant"`        // contract.VariantKey
-	Devices   map[string]string `json:"devices"`        // device ID -> fingerprint at check time
-	Host      string            `json:"host,omitempty"` // host fingerprint at check time
+	Revision  int               `json:"revision,omitempty"` // comparison rule used for a pass
+	Extension string            `json:"extension"`          // digest
+	Variant   string            `json:"variant"`            // contract.VariantKey
+	Devices   map[string]string `json:"devices"`            // device ID -> fingerprint at check time
+	Host      string            `json:"host,omitempty"`     // host fingerprint at check time
 	At        time.Time         `json:"at"`
 	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
 }
@@ -309,6 +314,15 @@ func readMarker(dir string) (marker, error) {
 	return m, err
 }
 
+// The cache marker is the commit point. A crash after publication must
+// leave the receipt and its duration together, including for wheel images.
+func (m *marker) measure(req contract.EnvRequest, start time.Time) {
+	m.Build = time.Since(start)
+	if req.BuildReceipt != nil && m.Key == req.Recipe.Key {
+		m.PrepareID = req.BuildReceipt()
+	}
+}
+
 // Attempt-owned installers use the same disk admission without adding
 // their working trees to retention.
 func (c *Cache) privateCache(root string) *Cache {
@@ -339,7 +353,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 }
 
 // Prepare makes the recipe's environment present (building it from the
-// exact lock when missing) and qualifies GPU or explicitly requested variants
+// exact lock when missing) and verifies the selected variant's qualification
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
@@ -397,12 +411,6 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 		return contract.Activation{}, invalidRecipe(err)
 	}
-	// A recovered launch may still carry a pre-upgrade npm key. Derive
-	// the current identity for every setup, leaving recovered running
-	// attempts' holds on their original cache paths.
-	if recipe.Key == "" || recipe.LockedNPM() {
-		recipe.Key = RecipeKey(recipe)
-	}
 	act, err := c.prepareRecipe(ctx, recipe, r, logs)
 	if err != nil {
 		return act, err
@@ -417,9 +425,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		var viewStartFailed bool
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-			// A host-level warm hint can predate the grant or describe a
-			// sibling. Always consult the exact receipt for a GPU launch.
-			if err == nil && (r.Check || len(r.Devices) != 0) {
+			// A warm hint can predate an upgrade or describe a sibling.
+			// Consult the exact receipt even for a warm CPU launch.
+			if err == nil {
 				// A launch check's output belongs to its verdict. Capture it
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
@@ -455,6 +463,25 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 }
 
 func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRecipe, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
+	if recipe.LockFile == "" && recipe.Binary == "" && len(recipe.Build) == 0 {
+		// A native main command can use the host's tools directly. Keep
+		// setup, checks and eviction in a cache scoped to this exact bundle
+		// and target. Named environments still require an install recipe.
+		var v contract.ExtensionVariant
+		var ok bool
+		if r.Extension != nil && recipe.Key == "" {
+			v, ok = variantFor(r.Extension, r.Target)
+		}
+		if !ok || v.Execution.Main.Environment != "" {
+			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
+		}
+		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
+		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
+	} else if recipe.Key == "" || recipe.LockedNPM() {
+		// A recovered launch may carry a pre-upgrade npm key. Keep running
+		// attempts' holds on their original paths, derive new ones at setup.
+		recipe.Key = RecipeKey(recipe)
+	}
 	r.Recipe = recipe
 	switch {
 	case recipe.LockedWheels():
@@ -1107,22 +1134,41 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
+		run := func(argv []string, stepEnv map[string]string, lockRoot string) error {
+			reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil {
+				return installerFailure(r.Key, err, output, lock, version)
+			}
+			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+			m.CPUSeconds += reading.CPUSeconds
+			return nil
+		}
 		var lockRoot string
 		if tool == "uv" && !req.AttemptOnly && req.PrivateRoot == "" && c.measurements == nil {
 			lockRoot = c.root
 		}
-		reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
-			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-		})
+		var installed bool
+		if step.python != "" {
+			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: dir, scratch: dir, python: step.python, env: stepEnv,
+				unsized: r.BuildDisk(nil), logs: logs,
+				// uv would key its own copies by this broker's address. Use a
+				// cache that goes away with the step's temporary directory.
+				cache: filepath.Join(dir, ".tmp", "uv-wheels"),
+				run: func(env map[string]string, args ...string) error {
+					return run(append([]string{argv[0]}, args...), env, lockRoot)
+				}})
+		}
+		if err == nil && !installed {
+			err = run(argv, stepEnv, lockRoot)
+		}
 		if err != nil {
-			err = installerFailure(r.Key, err, output, lock, version)
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
 			return marker{}, err
 		}
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-		m.CPUSeconds += reading.CPUSeconds
 		layer := step.activate
 		if step.pixi != "" {
 			var vars map[string]string
@@ -1167,7 +1213,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}
 	}
-	m.Build = time.Since(start)
+	m.measure(req, start)
 	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
 	if err = c.publishEnvironment(ctx, dir, func() error {
@@ -1245,6 +1291,15 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		root = filepath.Dir(custody)
 	}
 	_, installer := logs.(*installerOutput)
+	if installer {
+		home := dir
+		if runtime.GOOS == "windows" {
+			home = filepath.Join(tmp, "profile") // the Windows runtime's HOME
+		}
+		if err := writeBuildConfig(home); err != nil {
+			return contract.AttemptReading{}, err
+		}
+	}
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
@@ -1520,7 +1575,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
-	} else if _, err := os.Stat(recorded); err == nil {
+	} else if _, ok := readPass(recorded); ok {
 		return nil
 	}
 	fail := func(err error) error {
@@ -1597,7 +1652,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fail(fmt.Errorf("qualification check: %w", err))
 	}
-	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
+	rec, _ := json.Marshal(check{Revision: checkRevision, Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
@@ -1618,6 +1673,19 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 // environment doesn't reopen a route whose check failed.
 const failedDir = "checks-failed-v2"
 
+// Unversioned passes could have compared null as zero. They did not
+// record the measure, so refresh them on demand. Failures remain binding.
+const checkRevision = 1
+
+func readPass(file string) (check, bool) {
+	var ch check
+	data, err := os.ReadFile(file)
+	if err != nil || json.Unmarshal(data, &ch) != nil || ch.Revision != checkRevision || ch.Failed != "" {
+		return check{}, false
+	}
+	return ch, filepath.Base(file) == checkID(ch.Extension, ch.Variant, ch.Devices, ch.Host)+".json"
+}
+
 func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
 		Extension, Variant, Host string
@@ -1631,8 +1699,8 @@ func (c *Cache) changedDevices(dir, digest, variant string, now map[string]strin
 	files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 	var changed []string
 	for _, f := range files {
-		var old check
-		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &old) != nil || old.Extension != digest || old.Variant != variant {
+		old, ok := readPass(f)
+		if !ok || old.Extension != digest || old.Variant != variant {
 			continue
 		}
 		for id, fp := range now {
@@ -1654,16 +1722,45 @@ func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error 
 		}
 		return nil
 	}
-	var a, w []float64
+	var a, w []json.RawMessage
 	if json.Unmarshal(actual, &a) != nil || json.Unmarshal(expected, &w) != nil || len(w) == 0 || len(a) != len(w) {
 		return errors.New("numeric outputs must be matching nonempty JSON arrays")
 	}
-	for i, v := range a {
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.IsNaN(w[i]) || math.IsInf(w[i], 0) || math.Abs(v-w[i]) > b.Absolute+b.Relative*math.Abs(w[i]) {
+	// Compare the written decimals. Rounding the samples to float64 can
+	// merge distinct integers or overflow both sides of the inequality.
+	var abs, rel, got, want, limit big.Rat
+	abs.SetString(strconv.FormatFloat(b.Absolute, 'g', -1, 64))
+	rel.SetString(strconv.FormatFloat(b.Relative, 'g', -1, 64))
+	for i := range a {
+		if !baselineNumber(&got, a[i]) || !baselineNumber(&want, w[i]) {
+			return errors.New("numeric outputs must contain only finite JSON numbers in float64 range")
+		}
+		got.Sub(&got, &want)
+		limit.Mul(&rel, want.Abs(&want))
+		if got.Abs(&got).Cmp(limit.Add(&limit, &abs)) > 0 {
 			return errors.New("output exceeds declared native variation")
 		}
 	}
 	return nil
+}
+
+func baselineNumber(dst *big.Rat, token json.RawMessage) bool {
+	// Enforce the existing range before expanding exponents. ParseFloat
+	// silently rounds tiny nonzero inputs to zero.
+	s := string(token)
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return false
+	}
+	if f == 0 {
+		dst.SetInt64(0)
+		if i := strings.IndexAny(s, "eE"); i >= 0 {
+			s = s[:i]
+		}
+		return !strings.ContainsAny(s, "123456789")
+	}
+	_, ok := dst.SetString(s)
+	return ok
 }
 
 // extensionDir materializes an extension's files once per digest.
@@ -1702,8 +1799,14 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // A check recorded on a device or host whose fingerprint has since changed
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
+	return c.ReadyWithBuilds(inv, nil)
+}
+
+// ReadyWithBuilds recovers receipts during the first inventory after
+// rebind. Only the queue knows which offer might still be outstanding.
+func (c *Cache) ReadyWithBuilds(inv contract.Inventory, builds map[string]contract.EnvironmentPreparation) []string {
 	blocked := map[string]bool{}
-	out := c.collectReady(inv, blocked)
+	out := c.collectReady(inv, blocked, builds)
 	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
 	sort.Strings(out)
 	return slices.Compact(out)
@@ -1724,13 +1827,13 @@ func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
 	return slices.Compact(out)
 }
 
-func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []string {
+func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, builds map[string]contract.EnvironmentPreparation) []string {
 	var out []string
 	if c.public != nil {
-		out = append(out, c.public.collectReady(inv, blocked)...)
+		out = append(out, c.public.collectReady(inv, blocked, builds)...)
 	}
 	if c.project != nil {
-		out = append(out, c.project.collectReady(inv, blocked)...)
+		out = append(out, c.project.collectReady(inv, blocked, builds)...)
 	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
@@ -1746,16 +1849,21 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
+		m, err := readMarker(dir)
+		if err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
 			continue
+		}
+		if builds != nil && m.PrepareID != "" && m.Build > 0 {
+			elapsed := m.Build
+			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed}
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 		imageChecks, _ := filepath.Glob(filepath.Join(c.root, imageChecksDir, d.Name(), "*.json"))
 		files = append(files, imageChecks...)
 		for _, f := range files {
-			var ch check
-			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
+			ch, ok := readPass(f)
+			if !ok || !fingerprintsMatch(ch, inv) {
 				continue
 			}
 			out = append(out, ch.readyKey("qualified:"))
@@ -1874,7 +1982,7 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
-	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)
 	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {

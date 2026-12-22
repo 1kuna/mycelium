@@ -147,7 +147,9 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
 	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
 		env := bulk.Environments[key]
-		if env.BuildElapsed != nil || env.CleanupElapsed != 0 {
+		// A completed build's time is immutable. It belongs with the
+		// receipt, outside the bounded live readings on each heartbeat.
+		if env.State != EnvironmentReady && env.BuildElapsed != nil || env.CleanupElapsed != 0 {
 			c.BuildTimes = append(c.BuildTimes, BuildTime{i, env.BuildElapsed, env.CleanupElapsed})
 			env.BuildElapsed, env.CleanupElapsed = nil, 0
 			bulk.Environments[key] = env
@@ -245,8 +247,12 @@ func SetupLimit(configured int) int {
 }
 
 const CauseSetupBusy = "setup_busy"
+const CauseImplementationChanged = "implementation_changed"
 
 type AttemptReport struct {
+	// This digest travels in bulk evidence, outside the heartbeat budget.
+	LaunchProofSHA256 string `json:"launch_proof_sha256,omitempty"`
+
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
 	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
 	RefusedRAM      *RAMRetry          `json:"refused_ram,omitempty"`      // RAM reading at the allocation refusal
@@ -403,6 +409,21 @@ type CheckinBinding struct {
 	Replayed   bool   `json:"replayed,omitempty"`
 }
 
+// WorkerSession addresses an optional early check-in. A hint carries no
+// work, does not renew custody and never replaces a scheduled check-in.
+type WorkerSession struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+}
+
+const CheckinHintWait = 25 * time.Second
+
+// CheckinHints is transient, outside both the ledger and frozen replies.
+type CheckinHints interface {
+	WatchCheckin(WorkerSession) (<-chan struct{}, func())
+	WakeCheckin(WorkerSession)
+}
+
 // PrefetchRequest binds a speculative read to the worker selected by the queue.
 type PrefetchRequest struct {
 	Machine string `json:"machine"`
@@ -492,7 +513,7 @@ type EnvironmentPreparation struct {
 	RetryDisk      *BuildDiskWait `json:"retry_disk,omitempty"`
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
-	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // worker elapsed time for a live or failed build
+	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // worker elapsed time on this build receipt
 	RegistryWait   bool           `json:"registry_wait,omitempty"`
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
@@ -661,6 +682,8 @@ const CauseIsolatedBuildUnavailable = "isolated_build_unavailable"
 // recorded a larger reservation. A corrected reservation gets another try.
 const BuildReservationGrew = "build_reservation_grew"
 
+const BuildReservationReason = "The installer exceeded its temporary disk budget. Mycelium recorded a larger staging reservation and can retry when it fits"
+
 const (
 	BuildDiagnosticHashMismatch = "hash_mismatch"
 	BuildDiagnosticNetwork      = "registry_unreachable"
@@ -761,8 +784,9 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	CacheOutputs bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
-	Pipeline     *PipelineLaunch `json:"pipeline,omitempty"`
+	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
+	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
+	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`

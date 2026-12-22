@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -543,6 +544,60 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(withoutIO, "io.weight")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing controller created a weight file: %v", err)
+	}
+}
+
+func TestMemoryStallsBesideInstaller(t *testing.T) {
+	root := t.TempDir()
+	stall := func(group string, us int) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, group), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, group, "memory.pressure"), fmt.Appendf(nil,
+			"some avg10=0.00 avg60=9.00 avg300=0.00 total=999999\nfull avg10=0.00 avg60=4.57 avg300=0.00 total=%d\n", us), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for group, us := range map[string]int{
+		"system.slice": 1, "system.slice/db.service": 100, "user.slice": 200, "user.slice/worker": 300,
+		"user.slice/worker/worker": 2, "user.slice/worker/attempt-job-1": 3, "user.slice/worker/attempt-job-1/limit": 400,
+		"user.slice/worker/attempt-env-step-0": 500, "user.slice/worker/attempt-env-step-0/limit": 500, "user.slice/shell": 4,
+	} {
+		stall(group, us)
+	}
+	installer := filepath.Join(root, "user.slice/worker/attempt-env-step-0")
+	want := map[string]time.Duration{}
+	for group, us := range map[string]int{"system.slice": 1, "user.slice/worker/worker": 2, "user.slice/worker/attempt-job-1": 3, "user.slice/shell": 4} {
+		want[filepath.Join(root, group)] = time.Duration(us) * time.Microsecond
+	}
+	got, err := stallsBeside(root, installer)
+	if err != nil || !maps.Equal(got, want) {
+		t.Fatalf("stalls = %v, %v; want %v", got, err, want)
+	}
+	// The totals still cover everyone else after the step's group is gone.
+	if err := os.RemoveAll(installer); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := stallsBeside(root, installer); err != nil || !maps.Equal(got, want) {
+		t.Fatalf("stalls after the step = %v, %v; want %v", got, err, want)
+	}
+	if _, err := stallsBeside(root, root); err == nil {
+		t.Fatal("attributed stalls without an installer group")
+	}
+	// Accounting switched off for one neighbor leaves its stalls unknown.
+	if err := os.Remove(filepath.Join(root, "system.slice/memory.pressure")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := stallsBeside(root, installer); err == nil {
+		t.Fatalf("ignored an unreadable neighbor: %v", got)
+	}
+	stall("system.slice", 1)
+	if err := os.WriteFile(filepath.Join(root, "cgroup.events"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := stallsBeside(root, installer); err == nil {
+		t.Fatalf("trusted a namespaced view of the host: %v", got)
 	}
 }
 

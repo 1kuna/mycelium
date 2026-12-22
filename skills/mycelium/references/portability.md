@@ -6,8 +6,18 @@ Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-porta
 myce portability --all --summary          # every entry against observed fleet kinds
 myce portability --all --json             # detailed reports keyed by entry
 myce portability --entry NAME             # which machine kinds this entry covers
-myce spec check --resolve --entry NAME    # eligible targets and tools still to verify
+myce run --resolve --entry NAME --summary # eligible targets and tools still to verify
 ```
+
+Preview the intended run with the same `--input DEST=PATH`, `--platform`,
+class, priority and arguments. For example,
+`myce run --resolve --entry report --input data=orders.csv -- --month 5`
+checks eligibility without uploading the files or creating a job. Use
+`client.run_entry("report", mode="resolve", inputs={"data": "orders.csv"}, args=["--month", "5"])`
+in Python. As with ordinary commands, the queue receives metadata, arguments
+and lock data. Keep credentials out of arguments and Mycelium's private
+caller files out of inputs and source. Leave out completion options and
+submission keys.
 
 The summary lists entries with identical advice together. Use `--all --json` for separate reports.
 If an entry reports a missing lock, check its path from the project root.
@@ -15,9 +25,11 @@ Run `uv lock` beside `pyproject.toml` or `pixi lock` beside `pixi.toml` as appro
 An invalid entry makes the command exit nonzero. Read its error on stderr and
 the other entries on stdout, then repeat `myce portability --all --summary`.
 
-These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
+These checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to `myce portability` or `myce run --resolve`. Preview freezes a temporary local copy and removes it when the check finishes.
 
-An eligible route passes the current admission checks. A build or native check may still be pending. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
+Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
+
+An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
 A pending build can be the main environment or a sidecar. For a registered
 extension, use the reported native check command with a fresh key and an
@@ -33,6 +45,11 @@ show parity per observed OS, architecture and platform. `recorded` means the
 project approved that kind for the extension name, across versions. Check
 `myce parity list --project PROJECT` for the evidence. `missing` calls for
 comparison and `unknown` means the execution target is incomplete.
+
+On v8 single-writer queues, preview a production entry with
+`myce run --entry NAME --resolve` and its intended inputs. If the result is
+`parity_required`, check the named execution kind. A working native check
+alone cannot approve production. A queued job can wait under its existing ID.
 
 For production, compare outputs on the new kind of machine. Verify
 `execution_target` on the successful physical job and record the evidence
@@ -94,7 +111,13 @@ entries:
         # same shape: needs, execution, checks, baselines
 ```
 
-Record each baseline on hardware that runs the work natively; never fabricate one. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
+For a variant that uses installed tools and bundled scripts, list the
+executables in `needs.tools` and omit the environment. Mycelium still runs
+the qualification check. Record each baseline on hardware that runs the
+work natively. Use `exact`
+for bytes or `numeric` for equal-length, nonempty JSON arrays of finite
+numbers. A missing or quoted value fails the numeric check. Set tolerances
+from measured variation. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
 
 ## Pins
 

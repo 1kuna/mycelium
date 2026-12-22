@@ -76,6 +76,7 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
+	hints                              []contract.WorkerSession
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -121,6 +122,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		return err
 	}
 	q, p, h := e.controlPlanImage(state, f)
+	q.legacyResume = q.legacyPlacement && f.Placement == 0
 	a.planning = p
 	if a.op == command.Tick {
 		return a.prepareTick(q, f)
@@ -151,11 +153,12 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
 			return err
 		}}
-		publish, err := d.stagePlan()
+		publish, hints, err := d.stagePlan()
 		if err != nil {
 			return err
 		}
 		publish()
+		p.hints = hints
 		p.mergeResidents(residents)
 		h.remember(q.plan)
 		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {
@@ -464,7 +467,7 @@ func (cache planManifests) mount(v *paged.View, j *pagedJob) (*planManifest, err
 		j.Spec.Files, base = files, shared
 	}
 	if base == nil {
-		j.MemoryRecipe = memoryRecipe(j.Spec)
+		j.MemoryRecipe = j.Spec.MemoryRecipe()
 		return nil, nil
 	}
 	// The source and the unchanged base manifest are immutable. Compare
@@ -475,7 +478,7 @@ func (cache planManifests) mount(v *paged.View, j *pagedJob) (*planManifest, err
 		base.inputs = nil
 	}
 	if j.SpecRef != base.source || !reflect.DeepEqual(spec, base.spec) {
-		base.source, base.spec, base.recipe = j.SpecRef, spec, memoryRecipe(j.Spec)
+		base.source, base.spec, base.recipe = j.SpecRef, spec, j.Spec.MemoryRecipe()
 	}
 	j.MemoryRecipe = base.recipe
 	return base, nil
@@ -592,7 +595,7 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		}
 		spec.SharedInputs[name] = shared
 	}
-	variants, err := q.cfg.Variants(spec, input.extension)
+	variants, err := q.compileVariants(spec, input.extension)
 	if err != nil {
 		p.refusal = err
 		return nil

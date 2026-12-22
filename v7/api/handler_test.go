@@ -78,6 +78,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/pause", body: `{"reason":"later"}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/resume", body: `{"if_revision":3}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/cancel"}, status: 200, example: "cancel-queued.json"},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/withdraw-replica"}, status: 200, example: "cancel-queued.json"},
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":"example-key"}`}, status: 200, example: "cancel-absent.json"},
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
@@ -173,6 +174,35 @@ func TestCheckinDeliveryHeader(t *testing.T) {
 	})
 	if w.Code != 200 || q.received.Session != "original" || q.received.DeliverySession != "successor" || q.received.DeliveryNumber != 2 {
 		t.Fatalf("check-in delivery lost at HTTP boundary: status %d, report %+v", w.Code, q.received)
+	}
+}
+
+func TestPreflightToolsStayWithinWorkerReply(t *testing.T) {
+	s := &server{}
+	first, second := make(chan struct{}, 1), make(chan struct{}, 1)
+	s.probes.Store(first, map[string][]string{"one": {"cc", "sh"}})
+	s.probes.Store(second, map[string][]string{"one": {"cc"}, "two": {"icpx"}})
+	reply := contract.CheckinReply{Tools: []string{"sh"}, Binding: &contract.CheckinBinding{Replayed: true}}
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"sh"}) || len(first) != 0 {
+		t.Fatal("preflight modified a replayed check-in")
+	}
+	reply.Binding.Replayed = false
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"cc", "sh"}) || len(first) != 1 || len(second) != 1 {
+		t.Fatalf("overlapping preflights: %+v", reply)
+	}
+	s.probes.Delete(first)
+	s.probes.Store(second, map[string][]string{"one": {strings.Repeat("x", contract.ControlBytes)}})
+	s.checkTools("one", &reply)
+	if !reply.FitsControl() || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("preflight displaced the committed tool list")
+	}
+	s.probes.Store(first, map[string][]string{"three": nil})
+	<-first
+	s.checkTools("three", &reply)
+	if len(first) != 1 || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("worker inventory alone must wake preflight without requesting an executable")
 	}
 }
 
@@ -310,10 +340,10 @@ func allRoutes() []string {
 	out := []string{}
 	for _, r := range []string{
 		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
-		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
+		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
-		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
+		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
 		contract.RoutePipelinePull, contract.RoutePipelineSettle,
 		contract.RouteEvidence, contract.RoutePrefetch, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
@@ -605,8 +635,10 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		WorkerDataPending: map[int]string{1: "m0"},
 		ReleasedAttempts:  map[int]string{2: "m1", 3: "m0"},
 		SpecProjection:    &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
+		ReplicaHostLimit:  2,
 		CompletionTarget:  "receiver",
 		Spec: contract.Spec{Name: "n", Project: "p", JobPriority: "urgent", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
+			PlacementCost:  &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}, {HostPeers: 1}}},
 			Needs:          contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1},
 			ExtensionCheck: json.RawMessage(`{"work":"extension:x","directory":"private/dir","timeout":"1h"}`)},
 	}

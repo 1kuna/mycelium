@@ -33,6 +33,15 @@ var uvRegistryTimeout = regexp.MustCompile(`(?m)^(?:error: |error: Request faile
 	`[ \t]+Caused by: error sending request for url \(https?://[^\r\n]+\)\r?\n` +
 	`[ \t]+Caused by: operation timed out\r?$`)
 
+// uv does not retry a read that times out while it extracts the wheel it is
+// downloading. Match its whole error chain as the final output. A corrupt
+// archive or a full disk ends the same chain with a different cause.
+var uvWheelReadTimeout = regexp.MustCompile("(?m)^  × Failed to download(?: [^\\r\\n]+)?\\r?\\n(?:  │ [^\\r\\n]*\\r?\\n)*" +
+	`  ├─▶ Failed to extract archive:[^\r\n]*\r?\n(?:  │ [^\r\n]*\r?\n)*` +
+	`  ├─▶ I/O operation failed during extraction\r?\n` +
+	`  ╰─▶ Failed to download distribution due to network timeout\. Try increasing\s+UV_HTTP_TIMEOUT\s+\(current\s+value:\s+([0-9]+)s\)\.\r?\n?` +
+	`(?:  help: [^\r\n]*\r?\n?(?:        [^\r\n]*\r?\n?)*)?\z`)
+
 func failedUVRegistryRequest(output []byte) bool {
 	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output) || uvRegistryConnectRefused.Match(output)
 }
@@ -40,6 +49,18 @@ func failedUVRegistryRequest(output []byte) bool {
 // Keep the same uv operation through a proven registry outage or shared
 // cache lock wait. Waiting time does not count as installer progress.
 func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoot string, env map[string]string, run func(*installerOutput, map[string]string) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
+	if uv && req.BackgroundRAM > 0 {
+		// A background preparation holds one setup permit. uv otherwise
+		// sizes its install pool to every CPU on the host, and extracts up
+		// to 50 wheels while they download. In local tests, eight streams
+		// took at most 8% longer than 50. One stream could more than double
+		// the build time.
+		limited := make(map[string]string, len(env)+2)
+		maps.Copy(limited, env)
+		limited["UV_CONCURRENT_INSTALLS"] = "1"
+		limited["UV_CONCURRENT_DOWNLOADS"] = "8"
+		env = limited
+	}
 	var output installerOutput
 	var attemptStarted time.Time
 	execute := func() (contract.AttemptReading, error) {
@@ -64,7 +85,8 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 		}
 	}()
 	for IsInstallerExit(err) {
-		readTimedOut := uvRegistryTimeout.Match(output.tail)
+		wheelTimeout := uvWheelReadTimeout.FindSubmatch(output.tail)
+		readTimedOut := wheelTimeout != nil || uvRegistryTimeout.Match(output.tail)
 		outage := readTimedOut || failedUVRegistryRequest(output.tail)
 		if ctx.Err() != nil {
 			if outage {
@@ -81,6 +103,15 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 		registryWait = outage
 		if registryWait {
 			elapsed := time.Since(attemptStarted)
+			window := elapsed
+			if wheelTimeout != nil {
+				// Other wheels may have installed for much longer than the
+				// stalled read, so pace by the read window uv reported.
+				if limit, err := strconv.ParseInt(string(wheelTimeout[1]), 10, 32); err == nil {
+					elapsed = min(elapsed, time.Duration(limit)*time.Second)
+					window = 2 * elapsed
+				}
+			}
 			if readTimedOut {
 				// The native read cutoff can reject an index that is still
 				// preparing a reply. Give this operation a read window longer
@@ -90,7 +121,7 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 					maps.Copy(retryEnv, env)
 					env = retryEnv
 				}
-				readSeconds = max(readSeconds, int64(elapsed/time.Second)) + 1
+				readSeconds = max(readSeconds, int64(window/time.Second)) + 1
 				env["UV_HTTP_TIMEOUT"] = strconv.FormatInt(readSeconds, 10)
 			}
 			// Replay the same uv operation to verify recovery. Pace retries

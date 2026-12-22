@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/launch"
@@ -39,18 +41,19 @@ import (
 // and nothing has to remember to release it.
 type Stager struct {
 	private bool
-	keeps   bool // this machine keeps files for the queue (Keep)
+	keeper  *Keeper
 	root    string
 	nas     string
 	t       contract.Transfer
 	sweep   contract.Sweeper
 	hub     hub
 	moved   *meter
+	link    func(string, string) error
 
 	evictions atomic.Uint64
 	staging   sync.RWMutex
 	mu        sync.Mutex
-	locks     map[string]*sync.Mutex
+	locks     map[string]*semaphore.Weighted
 }
 
 // StagerOption configures NewStager.
@@ -75,7 +78,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	moved := meterOf(t)
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{}, moved: moved,
+	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved, link: os.Link,
 		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
@@ -103,7 +106,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
 		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
-			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*sync.Mutex{}}
+			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*semaphore.Weighted{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
 				return contract.Staged{}, err
@@ -116,8 +119,11 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		return out, err
 	}
 	var findings []error
+	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Source != nil && len(l.Inputs) != 0 {
+		out.Eval = &contract.EvalInputs{Source: *l.Source, Files: l.Inputs}
+	}
 	if l.Pin != nil {
-		n, err := s.stagePin(ctx, dir, l)
+		n, err := s.stagePin(ctx, dir, l, &out)
 		out.Bytes += n
 		if err != nil {
 			return out, err
@@ -163,8 +169,10 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 }
 
 // Verify the entire launch and locate the optional source before writing
-// any work file. Merge inputs on a second pass without retaining the dictionary.
-func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (uint64, error) {
+// any work file. Only a frozen eval sidecar needs a dictionary for its
+// launcher receipt. Keep that exception within one submission's metadata
+// budget. Larger merged jobs still stream and run without a receipt.
+func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, out *contract.Staged) (uint64, error) {
 	if l.Pin.Ref != l.Ref || len(l.Inputs) != 0 || l.Source != nil {
 		return 0, launch.ErrInvalid
 	}
@@ -174,9 +182,15 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 	}
 	defer pin.Close()
 	var source *contract.FileRef
+	var inputs contract.FileManifest
+	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Pin.Bytes <= contract.CommandRecordLimit {
+		inputs = make(contract.FileManifest)
+	}
 	_, err = launch.Read(pin, *l.Pin, func(name string, ref contract.FileRef) error {
 		if name == contract.SourceBundle {
 			source = &ref
+		} else if inputs != nil {
+			inputs[name] = ref
 		}
 		return ctx.Err()
 	})
@@ -188,6 +202,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 		total, err = s.stageSource(ctx, *source, dir)
 		if err != nil {
 			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
+		}
+		if len(inputs) != 0 {
+			out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
 		}
 	}
 	_, err = launch.Read(pin, *l.Pin, func(dest string, ref contract.FileRef) error {
@@ -473,11 +490,12 @@ func manifestBytes(m contract.FileManifest) uint64 {
 
 // ---- Entries ----------------------------------------------------------------
 
-func (s *Stager) keyLock(key string) *sync.Mutex {
+// A reader can abandon its wait without cancelling another job's transfer.
+func (s *Stager) keyLock(key string) *semaphore.Weighted {
 	s.mu.Lock()
 	l := s.locks[key]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = semaphore.NewWeighted(1)
 		s.locks[key] = l
 	}
 	s.mu.Unlock()
@@ -533,17 +551,103 @@ func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func()
 	return hold.Release, nil
 }
 
+// verifiedFile runs under the file key lock. An unreadable file or a
+// conflicting size in a request is not proof of corruption. Only withdraw
+// a name after reading the entire file and finding a different digest.
+func (s *Stager) verifiedFile(ctx context.Context, name string, ref contract.FileRef) (bool, error) {
+	info, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, ErrIntegrity
+	}
+	f, err := os.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil // the queue released the kept name
+	}
+	if err != nil {
+		return false, err
+	}
+	got, err := hashContent(contextReader{ctx, f})
+	if err = errors.Join(err, f.Close()); err != nil {
+		return false, err
+	}
+	if got.SHA256 != ref.SHA256 {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		s.evictions.Add(1)
+		if s.keeper != nil {
+			s.keeper.changed.Store(true)
+		}
+		return false, nil
+	}
+	if got.SizeBytes != ref.SizeBytes {
+		return false, ErrIntegrity
+	}
+	return true, nil
+}
+
+// A kept copy can outlive eviction of the cache link. Use the ordinary
+// cache name to pin it for the reader even if the queue drops its copy.
+func (s *Stager) cachedFile(ctx context.Context, path string, ref contract.FileRef) (bool, error) {
+	if ok, err := s.verifiedFile(ctx, path, ref); s.private || ok || err != nil {
+		return ok, err
+	}
+	kept := keptPath(s.root, ref.SHA256)
+	if ok, err := s.verifiedFile(ctx, kept, ref); !ok || err != nil {
+		return false, err
+	}
+	if s.link(kept, path) == nil {
+		return true, nil
+	}
+	// A volume without hard links needs room for a separate cache
+	// entry. Pin the source before admission in case a drop follows.
+	f, err := os.Open(kept)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	err = s.installFile(ctx, ref, path, func(dest string) error {
+		return copyVerifiedFile(contextReader{ctx, f}, dest, ref)
+	})
+	return err == nil, err
+}
+
 // file returns the cached file for ref, fetching it on a miss.
 func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fetch func(string) error) (string, uint64, error) {
+	if !validRef(ref) {
+		return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
+	}
 	key := contract.FileKey(ref)
 	lock := s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return "", 0, err
+	}
+	defer lock.Release(1)
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
 	path := filepath.Join(s.root, key)
-	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil {
+		if errors.Is(err, ErrIntegrity) {
+			return "", 0, fail("input_staging", "integrity", "", err)
+		}
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		if _, typed := CauseOf(err); typed {
+			return "", 0, err
+		}
+		return "", 0, fail("input_staging", "io_error", "", err)
+	} else if ok {
 		touch(path)
 		s.moved.hits.Add(1)
 		s.read(ctx, key, 0, uint64(ref.SizeBytes))
@@ -551,28 +655,33 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	}
 	s.moved.misses.Add(1)
 	start := time.Now()
-	release, err := s.reserveFile(s.content(ctx, key), s.root, "tmp/file/data", uint64(ref.SizeBytes))
-	if err != nil {
-		return "", 0, err
-	}
-	defer release()
-	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
-	if err != nil {
-		return "", 0, err
-	}
-	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
-	tmp := filepath.Join(work, "data")
-	if err := fetch(tmp); err != nil {
-		return "", 0, err
-	}
-	if err := os.Chmod(tmp, 0o444); err != nil {
-		return "", 0, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := s.installFile(ctx, ref, path, fetch); err != nil {
 		return "", 0, err
 	}
 	s.read(ctx, key, time.Since(start), uint64(ref.SizeBytes))
 	return path, uint64(ref.SizeBytes), nil
+}
+
+// installFile publishes one verified copy under the caller's file key lock.
+func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path string, fetch func(string) error) error {
+	release, err := s.reserveFile(s.content(ctx, contract.FileKey(ref)), s.root, "tmp/file/data", uint64(ref.SizeBytes))
+	if err != nil {
+		return err
+	}
+	defer release()
+	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
+	tmp := filepath.Join(work, "data")
+	if err := fetch(tmp); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o444); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // read teaches the sweep what a shared cache entry is worth. A fetch ahead
@@ -635,8 +744,10 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 // itself.
 func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	lock := s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return "", 0, err
+	}
+	defer lock.Release(1)
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
@@ -777,7 +888,7 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if err != nil {
 				continue
 			}
-			if _, err := os.Lstat(keptPath(s.root, item.Name())); kind == "files" && err == nil {
+			if kept, err := os.Lstat(keptPath(s.root, item.Name())); kind == "files" && err == nil && os.SameFile(kept, info) {
 				continue // the kept name counts these bytes
 			}
 			bytes := uint64(info.Size())
@@ -786,9 +897,9 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			}
 			lock := s.keyLock(key)
 			inUse := true
-			if lock.TryLock() {
+			if lock.TryAcquire(1) {
 				inUse = s.inUse(key)
-				lock.Unlock()
+				lock.Release(1)
 			}
 			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
 		}
@@ -811,10 +922,10 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 		return errors.New("not a cache entry")
 	}
 	lock := s.keyLock(key)
-	if !lock.TryLock() {
+	if !lock.TryAcquire(1) {
 		return errors.New("cache entry is in use")
 	}
-	defer lock.Unlock()
+	defer lock.Release(1)
 	if s.inUse(key) {
 		return errors.New("cache entry is in use")
 	}

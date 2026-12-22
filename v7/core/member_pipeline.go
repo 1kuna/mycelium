@@ -11,10 +11,12 @@ import (
 
 var _ contract.PipelineControl = (*Member)(nil)
 
+const pipelineRestriction = "resident pipelines require a single-writer queue authority"
+
 func (m *Member) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
 	var reply contract.PipelineLeases
 	if !m.exec.returned {
-		return reply, apiErr(http.StatusNotImplemented, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+		return reply, apiErr(http.StatusNotImplemented, "pipeline_unavailable", pipelineRestriction)
 	}
 	err := m.request(ctx, command.Request{Op: command.PipelinePull}, r, 0, false, publicationResult(&reply))
 	return reply, err
@@ -22,7 +24,7 @@ func (m *Member) PullPipeline(ctx context.Context, r contract.PipelinePull) (con
 
 func (m *Member) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
 	if !m.exec.returned {
-		return apiErr(http.StatusNotImplemented, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+		return apiErr(http.StatusNotImplemented, "pipeline_unavailable", pipelineRestriction)
 	}
 	return m.request(ctx, command.Request{Op: command.PipelineSettle}, r, 0, false, publicationResult(nil))
 }

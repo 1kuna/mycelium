@@ -70,6 +70,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 		case <-deadline.C:
 			last = true
 		case <-ctx.Done():
+			fail(w, ctx.Err())
 			return
 		}
 	}

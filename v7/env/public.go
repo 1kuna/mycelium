@@ -64,7 +64,11 @@ func requirementLines(raw string) iter.Seq[string] {
 	}
 }
 
-func publicRequirements(requirements string) bool {
+func publicRequirements(requirements string) bool { return registryRequirements(requirements, true) }
+
+// registryRequirements accepts exact pins from public registries and no
+// other installer option. Hashed also demands a digest for every pin.
+func registryRequirements(requirements string, hashed bool) bool {
 	for line := range requirementLines(requirements) {
 		flag, value, found := strings.Cut(line, "=")
 		if i := strings.IndexAny(line, " \t"); i >= 0 && (!found || i < len(flag)) {
@@ -78,7 +82,7 @@ func publicRequirements(requirements string) bool {
 		default:
 			// Ordinary retained installs and prewarm use uv directly.
 			// Require an authored digest at that boundary too.
-			if !pinnedRequirement.MatchString(line) || !strings.Contains(line, "--hash=sha256:") {
+			if !pinnedRequirement.MatchString(line) || hashed && !strings.Contains(line, "--hash=sha256:") {
 				return false
 			}
 		}

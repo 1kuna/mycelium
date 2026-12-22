@@ -44,7 +44,8 @@ const (
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
 	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; the zero record asks for one
 
-	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
+	RouteQueueReplicas   = "POST /api/jobs/replicas/queue"        // place interactive copies as room opens
+	RouteWithdrawReplica = "POST /api/jobs/{id}/withdraw-replica" // only before its first grant
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
 	RouteEvidence       = "POST /api/workers/evidence"
@@ -54,6 +55,7 @@ const (
 	RouteDemand         = "POST /api/workers/demand"
 	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
 	RouteCheckin        = "POST /api/workers/checkin"
+	RouteCheckinHint    = "POST /api/workers/checkin-hint" // WorkerSession -> bool
 	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
 	RoutePipelineSettle = "POST /api/workers/pipeline/settle"
 	RouteComplete       = "POST /api/workers/complete"
@@ -102,6 +104,7 @@ const (
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
+	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive
 	EnvMemoryLimit      = "MYCE_MEMORY_LIMIT_BYTES"
 	EnvInputPrefix      = "MYCE_INPUT_"   // + upper-cased shared input name
@@ -118,9 +121,10 @@ const (
 	EnvCheckWork        = "MYCE_CHECK_WORK" // the check's work, as MYCE_WORK
 
 	// Never passed to a job.
-	EnvToken = "MYCE_TOKEN"
-	EnvQueue = "MYCE_QUEUE"
-	EnvJoin  = "MYCE_JOINING_FILE"
+	EnvToken          = "MYCE_TOKEN"
+	EnvQueue          = "MYCE_QUEUE"
+	EnvJoin           = "MYCE_JOINING_FILE"
+	EnvDevSessionRoot = "MYCE_DEV_SESSION_ROOT"
 )
 
 // Checkpoint layout (docs/files.md "Resumable jobs"); the worker reads and

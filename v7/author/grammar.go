@@ -26,6 +26,8 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
+	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`
 	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	Supersedes          string                   `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`
@@ -126,6 +128,8 @@ type runSpec struct {
 	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
+
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type sidecar struct {

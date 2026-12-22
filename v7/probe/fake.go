@@ -59,13 +59,17 @@ func (f *FakeProber) Signals() <-chan contract.HostSignal { return f.signals }
 
 func (f *FakeProber) AllowSleep() {}
 
-// Memory is Sample: the worker reads only its attempts and pools.
-func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
-	return f.Sample(ctx, attempts)
+// Sample is Memory: the worker reads only its attempts and pools from it.
+func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	s, err := f.Memory(ctx, attempts)
+	if err == nil {
+		memory(s)
+	}
+	return s, err
 }
 
-// Sample reports the fake pools less the attempts' real footprints.
-func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+// Memory reports the fake pools less the attempts' real footprints.
+func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s := contract.Sample{At: time.Now(), FreeCPUs: float64(f.inv.LogicalCPUs)}
 	used := map[string]uint64{}
 	s.Attempts = runtime.Readings(ctx, attempts)

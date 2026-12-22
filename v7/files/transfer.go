@@ -12,6 +12,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -163,7 +165,7 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		req.Header.Set(k, v)
 	}
 	started := time.Now()
-	res, err := src.hc.Do(req)
+	res, err := src.hc.Do(AwaitUpload(req))
 	if err != nil {
 		stop()
 		if context.Cause(ctx) == errStalled {
@@ -182,6 +184,59 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		stop()
 	}
 	return res, done, nil
+}
+
+// AwaitUpload holds a cooperative PATCH body until the store grants its
+// offset. Go otherwise sends it on ExpectContinueTimeout, even on a proxy
+// where reading from the client would itself grant premature permission.
+func AwaitUpload(req *http.Request) *http.Request {
+	if req.Method != http.MethodPatch || req.Body == nil || req.Header.Get(joinUpload) != "1" ||
+		!strings.EqualFold(req.Header.Get("Expect"), "100-continue") || !strings.HasPrefix(req.URL.Path, uploadsPath) {
+		return req
+	}
+	ready := make(chan struct{})
+	grant := sync.OnceFunc(func() { close(ready) })
+	// ReverseProxy forwards the interim response before this hook runs.
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+		if code == http.StatusContinue {
+			grant()
+		}
+		return nil
+	}}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	wait, cancel := context.WithCancel(req.Context())
+	if req.RequestURI != "" {
+		// net/http owns an incoming body and closes it after flushing the
+		// response. A proxy's earlier Close would try to drain a small body
+		// from a sender still waiting for admission or a final refusal.
+		req.Body = io.NopCloser(req.Body)
+	}
+	req.Body = &joiningBody{req.Body, ready, wait, cancel}
+	return req
+}
+
+type joiningBody struct {
+	io.ReadCloser
+	ready  <-chan struct{}
+	wait   context.Context
+	cancel context.CancelFunc
+}
+
+func (b *joiningBody) Read(p []byte) (int, error) {
+	if b.ready != nil {
+		select {
+		case <-b.ready:
+			b.ready = nil
+		case <-b.wait.Done():
+			return 0, b.wait.Err()
+		}
+	}
+	return b.ReadCloser.Read(p)
+}
+
+func (b *joiningBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
 }
 
 type ticker struct {
@@ -287,9 +342,8 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
-	tus := map[string]string{"Tus-Resumable": tusVersion}
 	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta,
+		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta, joinUpload: "1",
 	})
 	if err != nil {
 		return -1, err
@@ -300,10 +354,12 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return -1, err
 	}
 	placed := res.Header.Get(verifiedHead) == ref.SHA256
+	join := res.Header.Get(joinUpload) == "1"
 	done()
 	if placed {
 		return ref.SizeBytes, nil
 	}
+	tus := map[string]string{"Tus-Resumable": tusVersion}
 	res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
 	if err != nil {
 		return -1, err
@@ -323,20 +379,27 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
 	}
-	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
-	})
+	tus["Upload-Offset"] = strconv.FormatInt(offset, 10)
+	tus["Content-Type"] = tusContent
+	if join {
+		// Let a concurrent writer finish before sending the same bytes.
+		tus[joinUpload] = "1"
+		if offset < length {
+			tus["Expect"] = "100-continue"
+		}
+	}
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, length-offset), length-offset, tus)
 	if err != nil {
 		return offset, err
 	}
-	defer done()
-	if res.StatusCode == http.StatusNotFound {
-		return t.sessionGone(ctx, p, ref, offset)
-	}
-	if res.StatusCode != http.StatusNoContent {
+	if res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotFound {
+		defer done()
 		return offset, apiError(res)
 	}
-	if res.Header.Get(verifiedHead) == ref.SHA256 {
+	// Release the PATCH connection before checking the winning blob.
+	placed = res.StatusCode == http.StatusNoContent && res.Header.Get(verifiedHead) == ref.SHA256
+	done()
+	if placed {
 		return ref.SizeBytes, nil
 	}
 	return t.sessionGone(ctx, p, ref, offset)
@@ -387,8 +450,8 @@ func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) e
 type sources struct {
 	looked   bool
 	holders  []contract.FileHolder
-	excluded map[string]bool // peer URLs this download stopped using
-	used     map[string]bool // peer URLs that wrote part of the file
+	excluded map[string]bool   // peer URLs this download stopped using
+	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
 func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool) error {
@@ -401,7 +464,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	part := dest + ".myce-part"
 	p := &pace{}
 	restarted := false
-	from := sources{excluded: map[string]bool{}, used: map[string]bool{}}
+	from := sources{excluded: map[string]bool{}, used: map[string]string{}}
 	for {
 		src := t.queue()
 		if peers {
@@ -411,10 +474,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, src, endpoint, ref, f)
-		if got && src.peer != nil {
-			from.used[src.peer.URL] = true
-		}
+		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used)
 		_, local := CauseOf(err)
 		// Sync even a prefix we intend to resume after a transport error.
 		// Reopening the file can lose evidence of a writeback failure.
@@ -432,15 +492,13 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 				return os.Rename(part, dest)
 			}
 			local = true
-			// Bytes that fail the digest never come from these peers again,
-			// and the queue stops counting them as copies until they check.
+		}
+		if local && errors.Is(err, ErrIntegrity) {
+			// A disconnected peer is excluded from further reads, but its
+			// prefix still needs a recheck if the completed file is corrupt.
 			var suspects contract.FileSuspects
-			for _, h := range from.holders {
-				if from.used[h.URL] && !from.excluded[h.URL] {
-					suspects.Machines = append(suspects.Machines, h.Machine)
-				}
-			}
-			for url := range from.used {
+			for url, machine := range from.used {
+				suspects.Machines = append(suspects.Machines, machine)
 				from.excluded[url] = true
 			}
 			t.suspect(ctx, ref, suspects)
@@ -580,7 +638,8 @@ func (t *transfer) pinned(pin string) *http.Client {
 
 // fetch appends the rest of the blob to f and reports whether any byte
 // arrived. File failures carry a cause so get can discard the partial.
-func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, f *os.File) (bool, error) {
+func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
+	f *os.File, used map[string]string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, fail("input_staging", "io_error", "", err)
@@ -617,11 +676,17 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if err := f.Truncate(offset); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
+	if offset == 0 {
+		clear(used) // fresh file or a server that ignored Range
+	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
 	n, err := io.Copy(downloadWriter{t, f, newDrain(f, offset)}, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	if src.peer != nil {
+		if n > 0 {
+			used[src.peer.URL] = src.peer.Machine
+		}
 		t.moved.peer.Add(n)
 	} else {
 		t.moved.queue.Add(n)

@@ -36,6 +36,8 @@ type fakeAPI struct {
 	health          contract.HealthReport
 	requests        []string
 	bodies          map[string]string
+
+	resolveReferenceChecked bool
 }
 
 func newFake(t *testing.T) (*fakeAPI, string) {
@@ -188,9 +190,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /api/extensions/fixture@1":
 		send(w, contract.Extension{Name: "fixture", Version: "1", Digest: strings.Repeat("a", 64)})
 	case route == "POST /api/resolve":
-		send(w, map[string]any{"targets": []map[string]any{{
-			"machine": "m1", "eligible": f.resolveEligible, "target": contract.ExecutionTarget{Platform: "cpu"},
-		}}})
+		send(w, map[string]any{
+			"reference_checked": f.resolveReferenceChecked,
+			"targets": []map[string]any{{
+				"machine": "m1", "eligible": f.resolveEligible, "target": contract.ExecutionTarget{Platform: "cpu"},
+			}},
+		})
 	default: // host maintenance, parity, policy set, receivers, portability: echo
 		send(w, map[string]any{"route": route, "body": json.RawMessage(body)})
 	}

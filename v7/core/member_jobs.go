@@ -23,20 +23,23 @@ import (
 
 // Project from one immutable generation, including retained jobs and
 // attempts. Only the private image is locked by the shared reply builders.
-func (m *Member) projection(v *paged.View) (queueView, error) {
+func (m *Member) projection(v *paged.View, placement bool) (queueView, *plannerState, error) {
 	f, err := m.choices(v.Root().Term, 0)
 	if err != nil {
-		return queueView{}, err
+		return queueView{}, nil, err
 	}
 	// Samples carry the term of the decision that wrote them; a view reads
 	// them at its own committed term, or every machine looks silent.
 	f.Term = v.Root().Term
-	q, _, _, err := m.exec.planImage(v, f)
+	// Resolve and idle handback need the same committed observations as
+	// placement, even without a warm projection. A job lookup does not.
+	state, err := m.exec.plannerAt(v, f.Term, placement)
 	if err != nil {
-		return queueView{}, err
+		return queueView{}, nil, err
 	}
+	q, _, _ := m.exec.controlPlanImage(state, f)
 	q.cfg.Portability = environment.JobPortability
-	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, nil
+	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, state, nil
 }
 
 func resolveJob(v *paged.View, id string) (string, error) {
@@ -128,7 +131,7 @@ func (q queueView) jobAttempts(id string, visit func(*store.Attempt) error) erro
 }
 
 func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
-	q, err := m.projection(v)
+	q, _, err := m.projection(v, false)
 	if err != nil {
 		return contract.Job{}, err
 	}
@@ -290,7 +293,7 @@ func statusRecipe(v *paged.View, recipes map[string]contract.WorkKey, id string)
 			return "", err
 		}
 	}
-	recipes[id] = siblingRecipe(spec)
+	recipes[id] = spec.SiblingRecipe()
 	return recipes[id], nil
 }
 
@@ -642,6 +645,13 @@ func (m *Member) Cancel(ctx context.Context, id string) (contract.Cancellation, 
 	err := m.request(ctx, command.Request{Op: command.Cancel, First: id}, nil, 0, false, receiptValue(&out))
 	return out, err
 }
+
+func (m *Member) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	var out contract.Cancellation
+	err := m.request(ctx, command.Request{Op: command.WithdrawReplica, First: id}, nil, 0, false, receiptValue(&out))
+	return out, err
+}
+
 func (m *Member) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	var out contract.Cancellation
 	err := m.request(ctx, command.Request{Op: command.CancelKey}, map[string]string{"project": project, "submission_key": key}, 0, false, receiptValue(&out))
@@ -721,7 +731,7 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 
 func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	if r.Spec.Pipeline != nil && !m.exec.returned {
-		return contract.Job{}, apiErr(400, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+		return contract.Job{}, apiErr(400, "pipeline_unavailable", pipelineRestriction)
 	}
 	req := command.Request{Op: command.Submit}
 	switch {

@@ -15,6 +15,13 @@ import (
 // resident settlement. File contents travel separately through the store.
 const RequestBodyLimit = 64 << 20
 
+// A command can also carry identity fields and framing. A worker that
+// materializes launch metadata for an eval receipt uses the same ceiling.
+const (
+	CommandFieldsLimit = 2 << 20
+	CommandRecordLimit = RequestBodyLimit + CommandFieldsLimit + 3200
+)
+
 // ---- Queue: implemented by package core, called by package api ---------
 
 // Queue is the queue authority. Every method is one short transaction or
@@ -30,6 +37,7 @@ type Queue interface {
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
 	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
@@ -40,6 +48,7 @@ type Queue interface {
 
 	// Reads for status, resolve and portability (package api projects them).
 	View(ctx context.Context) (View, error)
+	PreviewReplicas(context.Context, ReplicaPreviewRequest) (ReplicaPreview, error)
 	IdleRelease(context.Context, []IdleEngine) IdleRelease
 	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
 
@@ -95,6 +104,18 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// Approval for the execution kind at this snapshot. Legacy replicated
+	// placement relies on authored targets and leaves the lookup nil.
+	ApprovedKinds func(project, work string) []string `json:"-"`
+	// A queue-level refusal precedes worker placement for resident stages.
+	PipelineRestriction string `json:"-"`
+	// Qualification waits for these workers' next inventory. A nonempty
+	// list also asks the worker to check specific executables.
+	ToolChecks map[string][]string `json:"-"`
+	// Active route and staging commitments by machine for local resolution.
+	Commitments func() map[string][]JobView `json:"-"`
+	// Immutable estimates as of the last plan, for read-only resolution.
+	Estimator       Estimator `json:"-"`
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
@@ -360,6 +381,7 @@ type Stager interface {
 type Staged struct {
 	Bytes uint64            // fetched to this machine for it (cache misses)
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
+	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the
@@ -423,6 +445,7 @@ type Runner interface {
 }
 
 type EvalInputs struct {
+	LaunchSHA256  string       `json:"launch_sha256,omitempty"` // verified launch pin on a replicated queue
 	Machine       string       `json:"machine"`
 	SessionSHA256 string       `json:"session_sha256"`
 	Inventory     string       `json:"inventory"`
@@ -586,14 +609,22 @@ const MemoryPeriod = 200 * time.Millisecond
 // LinuxPressureWindow is the kernel PSI trigger's notification interval.
 const LinuxPressureWindow = 2 * time.Second
 
+// LinuxPressureStall is the full memory stall within that window that raises
+// a pressure event.
+const LinuxPressureStall = 50 * time.Millisecond
+
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
-	Sample(ctx context.Context, attempts []Process) (Sample, error)
+	// Sample reads memory first and hands it to memory at once, exactly as
+	// Memory would return it. The slower host readings follow and can block
+	// while the caller reads memory again. A failed memory reading returns
+	// its error without the call.
+	Sample(ctx context.Context, attempts []Process, memory func(Sample)) (Sample, error)
 	// Memory is the memory part of a sample: each attempt's reading and the
-	// pools with keep (Sample includes it). The worker takes it alone every
-	// MemoryPeriod while an attempt runs beside a pool the kernel doesn't
-	// contain.
+	// pools with keep. The worker takes it alone every MemoryPeriod while an
+	// attempt runs beside a pool the kernel doesn't contain. Reading memory
+	// consumes the host's pressure event, so callers take one at a time.
 	Memory(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
 	// AllowSleep lets an announced sleep proceed once the worker has sent
@@ -643,6 +674,7 @@ type EnvRequest struct {
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildPhase              func(string)           // fixed phase names only, never installer arguments
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
+	BuildReceipt            func() string          // eligible background receipt to publish with the completed marker
 	BuildRegistryWait       func(bool)             // reports a confirmed upstream server outage while replaying an installer step
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	AttemptOnly             bool                   // all package, image and extension paths belong to PrivateRoot

@@ -3,19 +3,20 @@ package wsl
 import (
 	"context"
 	"fmt"
-	"os/exec"
-	"path/filepath"
+	"net/rpc"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 type Probe struct {
 	contract.Prober
-	Guest *Client
+	Guest  *Client
+	native env.ToolProbe
 }
 
-func (p Probe) Inventory(ctx context.Context) (contract.Inventory, error) {
+func (p *Probe) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv, err := p.Prober.Inventory(ctx)
 	if err != nil {
 		return inv, err
@@ -40,20 +41,19 @@ func (p Probe) Inventory(ctx context.Context) (contract.Inventory, error) {
 	return inv, nil
 }
 
-func (p Probe) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
-	s, err := p.Prober.Sample(ctx, attempts)
-	return p.merge(ctx, s, err, true)
+func (p *Probe) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.Prober.Sample(ctx, attempts, func(s contract.Sample) { memory(p.merge(ctx, s, true)) })
 }
 
-func (p Probe) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (p *Probe) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s, err := p.Prober.Memory(ctx, attempts)
-	return p.merge(ctx, s, err, false)
-}
-
-func (p Probe) merge(ctx context.Context, s contract.Sample, err error, gpu bool) (contract.Sample, error) {
 	if err != nil {
 		return s, err
 	}
+	return p.merge(ctx, s, false), nil
+}
+
+func (p *Probe) merge(ctx context.Context, s contract.Sample, gpu bool) contract.Sample {
 	timeout := time.Second
 	if gpu {
 		timeout = 4 * time.Second // allow the guest's bounded NVIDIA query to return
@@ -62,28 +62,31 @@ func (p Probe) merge(ctx context.Context, s contract.Sample, err error, gpu bool
 	defer cancel()
 	g, err := p.Guest.Sample(ctx, gpu)
 	if err != nil {
-		return s, nil // a missing guest pool blocks new guest placements
+		return s // a missing guest pool blocks new guest placements
 	}
 	s.Pools = append(s.Pools, g.Memory)
 	if g.Device != nil {
 		s.Pools = append(s.Pools, g.VRAM)
 	}
-	return s, nil
+	return s
 }
 
-func (p Probe) LaneTools(ctx context.Context, names []string) map[string][]string {
-	out := map[string][]string{"windows": nil}
-	for _, name := range names {
-		if filepath.Base(name) != name {
-			continue
-		}
-		if _, err := exec.LookPath(name); err == nil {
-			out["windows"] = append(out["windows"], name)
-		}
-	}
-	var guest []string
-	if p.Guest.Call(ctx, "Tools", names, &guest) == nil {
+func (p *Probe) LaneTools(ctx context.Context, req env.ToolCheck) map[string]map[string]string {
+	out := map[string]map[string]string{"windows": p.native.Versions(ctx, req)}
+	var guest map[string]string
+	err := p.Guest.Call(ctx, "ToolVersions", req, &guest)
+	if err == nil {
 		out["linux"] = guest
+	} else if err == rpc.ServerError("rpc: can't find method Guest.ToolVersions") {
+		// An older guest can still run ordinary jobs during an upgrade.
+		// Empty identities prevent a reference pass on presence alone.
+		var names []string
+		if p.Guest.Call(ctx, "Tools", req.Names, &names) == nil {
+			out["linux"] = make(map[string]string, len(names))
+			for _, name := range names {
+				out["linux"][name] = ""
+			}
+		}
 	}
 	return out
 }

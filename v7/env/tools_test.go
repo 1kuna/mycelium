@@ -18,6 +18,101 @@ import (
 	"testing"
 )
 
+func TestToolProbeIncludesCompilerFrontend(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	lib := filepath.Join(root, "libexec", "gcc", "example", "13")
+	for _, dir := range []string{bin, lib} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	driver := "cc"
+	if runtime.GOOS == "windows" {
+		driver += ".exe"
+	}
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, driver), []byte("unchanged driver"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var probe ToolProbe
+	frontend := filepath.Join(lib, "cc1")
+	version := func(contents string) string {
+		t.Helper()
+		if err := os.WriteFile(frontend, []byte(contents), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return probe.Versions(t.Context(), ToolCheck{Names: []string{"cc"}})["cc"]
+	}
+	first, second := version("first"), version("second")
+	if first == "" || second == "" || first == second {
+		t.Fatalf("compiler frontend change: %q -> %q", first, second)
+	}
+}
+
+func TestNativeCompilerOutsideServicePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix compiler layout")
+	}
+	// Match the path normalization used by filepath.Join below even
+	// when TMPDIR contains repeated separators.
+	root := filepath.Clean(t.TempDir())
+	service := t.TempDir()
+	t.Setenv("PATH", service)
+	roots := []string{"", filepath.Join(root, "removed"), root}
+	probe := linuxToolProbe(roots, roots)
+	for name, sdk := range map[string]string{"nvcc": root, "icpx": filepath.Join(root, "compiler", "latest")} {
+		bin := filepath.Join(sdk, "bin")
+		if err := os.MkdirAll(bin, 0755); err != nil {
+			t.Fatal(err)
+		}
+		tools := ToolCheck{Names: []string{name}}
+		if _, ok := probe.Versions(t.Context(), tools)[name]; ok {
+			t.Fatalf("advertised missing %s", name)
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("driver"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		revision := probe.Versions(t.Context(), tools)[name]
+		job := map[string]string{"PATH": service}
+		probe.Activate(job, tools.Names)
+		if revision == "" || job["PATH"] != joinPath(service, bin) || !strings.HasPrefix(job["LD_LIBRARY_PATH"], sdk) {
+			t.Fatalf("%s missing at launch: %v", name, job)
+		}
+		if probe.PathConflict(job["PATH"], tools.Names) != "" || probe.PathConflict(service, tools.Names) != name {
+			t.Fatal("expected only the activated PATH to match inventory")
+		}
+		shadow := t.TempDir()
+		if err := os.WriteFile(filepath.Join(shadow, hostTools[name]), []byte("other tool"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if probe.PathConflict(joinPath(shadow, job["PATH"]), tools.Names) != hostTools[name] {
+			t.Fatal("the job could change the compiler's host tools")
+		}
+		if name == "icpx" {
+			if err := os.Mkdir(filepath.Join(bin, "compiler"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "compiler", "llvm-link"), []byte("new linker"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			next := probe.Versions(t.Context(), tools)[name]
+			if next == "" || next == revision {
+				t.Fatal("SYCL linker changed without invalidating the comparison")
+			}
+			revision = next
+		}
+		if err := os.WriteFile(filepath.Join(service, name), []byte("operator's driver"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		job = map[string]string{"PATH": service}
+		probe.Activate(job, tools.Names)
+		if next := probe.Versions(t.Context(), tools)[name]; next == "" || next == revision || len(job) != 1 || job["PATH"] != service {
+			t.Fatalf("service PATH lost priority for %s", name)
+		}
+	}
+}
+
 // A worker under launchd or systemd has no uv on PATH: the build fetches
 // the pinned release once, refuses a wrong digest, and reuses the copy.
 func TestPinnedToolWhenPathLacksIt(t *testing.T) {

@@ -1,10 +1,10 @@
-// Package learn folds ended attempts into the one estimate per (work,
+// Package learn folds attempts and builds into one estimate per (work,
 // variant, machine) the planner prices routes with (design-proposal.md,
 // "Never stuck: one estimate, one objective", and memory v2's R5 and R6).
 //
 // Build is pure: a learned State and observations in, an Estimator out. No benchmark, probe or
-// forecast feeds it (MY-49); only attempts that ended for a job or machine
-// cause teach it. Planned and cancelled ends teach nothing.
+// forecast feeds it (MY-49). Only job or machine causes and completed
+// background builds teach it. Planned and cancelled ends teach nothing.
 package learn
 
 import (
@@ -68,14 +68,24 @@ func (m *moments) spreadFor(samples float64) float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Device   *deviceRuns `json:"device,omitempty"`
-	Run      moments     `json:"run"`
-	Cores    moments     `json:"cores"`
-	Save     moments     `json:"save"`
-	OK       float64     `json:"ok"`   // decayed accepted ends
-	Ends     float64     `json:"ends"` // decayed attributed ends
-	Setup    setupTimes  `json:"setup,omitempty"`
-	Prepared setupTimes  `json:"prepared,omitempty"`
+	Comparisons []comparison `json:"comparisons,omitempty"`
+	Device      *deviceRuns  `json:"device,omitempty"`
+	Run         moments      `json:"run"`
+	Cores       moments      `json:"cores"`
+	Save        moments      `json:"save"`
+	OK          float64      `json:"ok"`   // decayed accepted ends
+	Ends        float64      `json:"ends"` // decayed attributed ends
+	Setup       setupTimes   `json:"setup,omitempty"`
+	Prepared    setupTimes   `json:"prepared,omitempty"`
+	Retained    setupTimes   `json:"retained,omitempty"`
+}
+
+// Keep timing and validity together. A replacement proof starts a fresh
+// sample for that card set. Older folded records have no Run yet.
+type comparison struct {
+	contract.Comparison
+	Run    moments    `json:"run,omitzero"`
+	Device deviceRuns `json:"device,omitzero"`
 }
 
 // Keep two decayed summaries per exact work/machine route. A short
@@ -85,14 +95,13 @@ type deviceRuns struct {
 	Solo, Shared moments
 }
 
-func (r *route) observeDevice(o *contract.Observation) {
+func (d *deviceRuns) observe(o *contract.Observation) {
 	if o.DeviceOverlap == nil || o.Run <= 0 || *o.DeviceOverlap < 0 || *o.DeviceOverlap > o.Run {
 		return
 	}
-	if r.Device == nil || r.Device.Fingerprint != o.Fingerprint {
-		r.Device = &deviceRuns{Fingerprint: o.Fingerprint}
+	if d.Fingerprint != o.Fingerprint {
+		*d = deviceRuns{Fingerprint: o.Fingerprint}
 	}
-	d := r.Device
 	if *o.DeviceOverlap == 0 {
 		d.Solo.add(o.Run.Seconds())
 	} else {
@@ -178,11 +187,12 @@ type PoolPeaks struct {
 	Card uint64 `json:"card,omitempty"`
 }
 
-// State is everything the queue learns from ended attempts. Folding an
+// State is everything the queue learns from attempts and builds. Folding an
 // observation into it is final: the raw record can then expire (7-day
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
+	Builds   setupTimes                    `json:"builds,omitempty"`
 	Routes   map[string]*route             `json:"routes,omitempty"`
 	Windows  map[string]*window            `json:"windows,omitempty"`
 	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
@@ -232,11 +242,14 @@ func (s *State) Clone() *State {
 	out := &State{}
 	if s != nil {
 		out.Folded = s.Folded
+		out.Builds = maps.Clone(s.Builds)
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
+			c.Comparisons = slices.Clone(r.Comparisons)
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
+			c.Retained = maps.Clone(r.Retained)
 			if r.Device != nil {
 				device := *r.Device
 				c.Device = &device
@@ -358,9 +371,12 @@ func (s *State) route(k string) *route {
 // Machine routes key setup by fingerprint, platform routes by machine.
 type setupTimes map[string]moments
 
-func (r *route) setupTimes(prepared bool) setupTimes {
+func (r *route) setupTimes(prepared, retained bool) setupTimes {
 	if r == nil {
 		return nil
+	}
+	if retained {
+		return r.Retained
 	}
 	if prepared {
 		return r.Prepared
@@ -396,21 +412,73 @@ func machineKey(w contract.WorkKey, variant, machine string) string {
 	return string(w) + "\x00" + variant + "\x00m:" + machine
 }
 
+func buildKey(machine, fingerprint, recipe string) string {
+	return machine + "\x00" + fingerprint + "\x00" + recipe
+}
+
 func platformKey(w contract.WorkKey, variant, layout string) string {
 	return string(w) + "\x00" + variant + "\x00p:" + layout
 }
 
 func family(variant, layout string) string { return variant + "/" + layout }
 
+// A mismatch stays closed even if an overlapping attempt succeeds.
+// A change during a run displaces a pass, including after rollback.
+// Put new proofs last so an unpinned shard trial can find its latest key.
+func (r *route) comparison(o *contract.Observation) *comparison {
+	c := o.Comparison
+	next := comparison{Comparison: c}
+	for i := len(r.Comparisons) - 1; i >= 0; i-- {
+		old := &r.Comparisons[i]
+		if !slices.Equal(old.Devices, c.Devices) {
+			continue
+		}
+		if c.Failed != nil {
+			next = *old // keep the actual verdict and timing
+		} else if old.Fingerprint == c.Fingerprint && !old.Invalidated {
+			if !old.Matched || c.Matched && !c.Invalidated {
+				return old
+			}
+		}
+		r.Comparisons = slices.Delete(r.Comparisons, i, i+1)
+		break
+	}
+	if c.Failed != nil {
+		// A concurrent trial may have finished since submission. Only
+		// the revision actually used can recover this failed command.
+		next.Failed = c.Failed
+	} else {
+		next.Trial, next.Timing = o.Job, nil
+	}
+	r.Comparisons = append(r.Comparisons, next)
+	return &r.Comparisons[len(r.Comparisons)-1]
+}
+
 func (s *State) fold(o *contract.Observation) {
+	if o.BuildRecipe != "" {
+		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
+		return
+	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
 		return // planned and cancelled ends teach nothing
 	}
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
-	if accepted {
-		exact.observeDevice(o)
+	// A matching output still counts as a success when the implementation
+	// changed, but its elapsed time cannot price either implementation.
+	timed := accepted && !o.Comparison.Invalidated
+	if o.Comparison.Fingerprint != "" || o.Comparison.Failed != nil {
+		proof := exact.comparison(o)
+		if proof.Matched && timed && o.Run > 0 {
+			proof.Run.add(o.Run.Seconds())
+			proof.Device.observe(o)
+		}
+	} else if accepted && o.DeviceOverlap != nil {
+		if exact.Device == nil {
+			exact.Device = &deviceRuns{}
+		}
+		exact.Device.observe(o)
 	}
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
@@ -420,10 +488,12 @@ func (s *State) fold(o *contract.Observation) {
 		r.OK, r.Ends = r.OK*decay, r.Ends*decay+1
 		if accepted {
 			r.OK++
-			r.Run.add(o.Run.Seconds())
 			if o.CPUCores > 0 {
 				r.Cores.add(o.CPUCores)
 			}
+		}
+		if timed {
+			r.Run.add(o.Run.Seconds())
 		}
 		if o.SaveSeconds > 0 {
 			r.Save.add(o.SaveSeconds)
@@ -431,8 +501,11 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
-	if launch := o.Setup - o.Staging; accepted && launch > 0 {
-		if o.Prepared {
+	if launch := o.Setup - o.Staging; timed && launch > 0 {
+		if o.ReadyEnvironment {
+			exact.Retained.add(o.Fingerprint, launch)
+			plat.Retained.add(o.Machine, launch)
+		} else if o.Prepared {
 			exact.Prepared.add(o.Fingerprint, launch)
 			plat.Prepared.add(o.Machine, launch)
 		} else {
@@ -521,6 +594,24 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
+	if exact != nil && len(exact.Comparisons) > 0 {
+		current := m.Inventory.ComparisonFingerprint(v)
+		for _, proof := range exact.Comparisons {
+			c := proof.Comparison
+			if current != "" && c.Fingerprint == current && !c.Invalidated {
+				c.Trial, c.Failed = "", nil
+				if proof.Run.known() {
+					c.Timing = &contract.RunTiming{Duration: secs(proof.Run.mean()), Spread: secs(proof.Run.spread()), Samples: proof.Run.samples()}
+					if len(c.Devices) == 1 && !v.Exclusive {
+						c.Timing.DeviceTiming = proof.Device.timing(m.Inventory.Fingerprint)
+					}
+				}
+				out.Comparisons = append(out.Comparisons, c)
+			} else if job == "" {
+				out.Superseded = append(out.Superseded, c)
+			}
+		}
+	}
 	if r := pick(func(r *route) bool { return r.Run.known() }); r != nil {
 		out.Duration, out.Spread, out.Samples = secs(r.Run.mean()), secs(r.Run.spread()), r.Run.samples()
 	}
@@ -535,7 +626,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}
-	if exact != nil && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
+	if exact != nil && len(exact.Comparisons) == 0 && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
 		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
@@ -565,12 +656,18 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	var staging time.Duration
 	bytes := float64(input.MissingBytes)
 	if !input.CompleteSizes {
-		if st := e.Staged[input.Work]; st.known() {
+		st := e.Staged[input.Work]
+		// A warm run or one whose entire measured volume is already
+		// cached cannot price a new, unsized cache miss.
+		if input.UnsizedDownload && (!st.known() || st.mean() <= float64(input.CachedBytes)) {
+			return contract.Unknown
+		}
+		if st.known() {
 			bytes = max(bytes, st.mean()-float64(input.CachedBytes))
 		}
 	}
 	r := e.Rate[m.ID]
-	if input.MissingBytes > 0 && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
+	if (input.MissingBytes > 0 || input.UnsizedDownload) && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
 		return contract.Unknown
 	}
 	if bytes > 0 && r != nil && r.Bytes > 0 {
@@ -579,19 +676,50 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 			return contract.Unknown
 		}
 	}
-	prepared := contract.Prepared(v, m.Ready)
-	if s := exact.setupTimes(prepared)[m.Inventory.Fingerprint]; s.known() {
-		return staging + secs(s.mean())
+	// A prewarm can serve many commands. Price each missing recipe once
+	// on this worker, then price the launch as it will be after publication.
+	if !input.LegacyPlan && v.HasEnvironment() {
+		m.Ready = slices.Clip(m.Ready)
+		for {
+			r := v.MissingBeforeGrant(input.Ephemeral, &m, m.Ready)
+			if r == nil {
+				break
+			}
+			s := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
+			if !s.known() || !v.ReusesRecipe(r, input.Ephemeral, &m) {
+				return contract.Unknown
+			}
+			d := secs(s.mean())
+			if d < 0 || d >= contract.Unknown-staging {
+				return contract.Unknown
+			}
+			staging += d
+			m.Ready = append(m.Ready, r.Key)
+		}
+	}
+	prepared := v.Prepared(input.Ephemeral, &m)
+	// Old prepared observations can include attempt-private builds when a
+	// different job had this lock cached. Their run times remain usable.
+	retained := prepared && !input.LegacyPlan && v.HasEnvironment()
+	addLaunch := func(seconds float64) time.Duration {
+		d := secs(seconds)
+		if d < 0 || d >= contract.Unknown-staging {
+			return contract.Unknown
+		}
+		return staging + d
+	}
+	if s := exact.setupTimes(prepared, retained)[m.Inventory.Fingerprint]; s.known() {
+		return addLaunch(s.mean())
 	}
 	var w, s1 float64
-	times := plat.setupTimes(prepared)
+	times := plat.setupTimes(prepared, retained)
 	for _, machine := range slices.Sorted(maps.Keys(times)) { // sorted: float sums stay deterministic
 		if s := times[machine]; machine != m.ID {
 			w, s1 = w+s.W, s1+s.S1
 		}
 	}
 	if w > 0 {
-		return staging + secs(s1/w)
+		return addLaunch(s1 / w)
 	}
 	if prepared {
 		return staging

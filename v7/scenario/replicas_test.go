@@ -182,6 +182,66 @@ func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 	}
 }
 
+func TestReplicaPreviewDuringExclusiveReclaim(t *testing.T) {
+	t.Parallel()
+	spare := xpuHost
+	spare.devices = []contract.Device{xpuHost.devices[0]}
+	spare.devices[0].MemoryBytes = 32 * gib
+	f := newFleet(t, largeGPU, spare)
+	cuda, xpu := f.machine("large-gpu-a"), f.machine("xpu-b")
+	model := func(backend string) contract.Spec {
+		s := replicaSpec("serve-" + backend)
+		s.FanOut.Pieces = s.FanOut.Pieces[:1]
+		s.Needs.Platform.Required = []string{backend}
+		s.Needs.MemoryGB, s.ExclusiveDevice, s.ReplicaDrainSeconds = 25.2, true, 1800
+		return s
+	}
+	request := contract.ReplicaPreviewRequest{Sets: []contract.Spec{model("cuda"), model("xpu")}}
+	check := func(cudaReady, xpuReady bool) {
+		t.Helper()
+		status, body := f.call("POST", "/api/resolve?replica_preview=1", request)
+		var q contract.ReplicaPreview
+		if status != 200 || json.Unmarshal(body, &q) != nil || len(q.Sets) != 2 ||
+			len(q.Sets[0]) != 1 || len(q.Sets[1]) != 1 || q.Sets[0][0].Ready != cudaReady || q.Sets[1][0].Ready != xpuReady {
+			t.Fatalf("want CUDA ready %v, XPU ready %v, got %d %s", cudaReady, xpuReady, status, body)
+		}
+	}
+	check(true, true)
+	engine := queueReplica(t, f, model("cuda")).FanOut.Children[0]
+	f.until("CUDA resident", cuda.runsAny(engine))
+	f.step()
+	job := sized(class(gpu("exclusive", 36.8), "production"), 8)
+	job.ExclusiveDevice = true
+	head := f.submit(job)
+	check(false, true)
+	f.until("drain while production waits", func() bool { return cuda.stopped(engine) != nil })
+	f.restart()
+	f.step()
+	check(false, true)
+	peer := queueReplica(t, f, model("xpu")).FanOut.Children[0]
+	f.until("XPU serving during drain", xpu.runsAny(peer))
+	if cuda.runs(head.ID) || !cuda.runs(engine) {
+		t.Fatal("reused the exclusive card before handback")
+	}
+	if err := cuda.exit(engine, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production takes CUDA", cuda.runsAny(head.ID))
+	if err := xpu.exit(peer, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	check(false, true)
+	if err := cuda.exit(head.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	check(true, true)
+	if f.state(engine) != contract.StateCancelled || f.job(engine).Attempt != 1 {
+		t.Fatal("released resident restarted without demand")
+	}
+}
+
 func TestReplicaResizeBeforeRelease(t *testing.T) {
 	t.Parallel()
 	single := xpuHost
@@ -225,6 +285,26 @@ func TestReplicaAdmission(t *testing.T) {
 	prod := f.submit(xpuJob("prod", "production", ""))
 	f.until("production holds one card", m.runsAny(prod.ID))
 	f.step()
+	preview := func() int {
+		t.Helper()
+		seq := f.node.Queue.EventSequence()
+		status, body := f.call("POST", "/api/resolve?replica_preview=1", contract.ReplicaPreviewRequest{Sets: []contract.Spec{s}})
+		var out contract.ReplicaPreview
+		if status != 200 || json.Unmarshal(body, &out) != nil || len(out.Sets) != 1 || len(out.Sets[0]) != 2 ||
+			out.Sequence != seq || f.node.Queue.EventSequence() != seq {
+			t.Fatalf("expected a read-only preview, got %d %s", status, body)
+		}
+		ready := 0
+		for _, piece := range out.Sets[0] {
+			if piece.Ready {
+				ready++
+			}
+		}
+		return ready
+	}
+	if n := preview(); n != 1 {
+		t.Fatalf("preview with production on one card: %d ready", n)
+	}
 	status, body := f.call("POST", path, s)
 	var refusal contract.APIError
 	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "model_not_loaded" ||
@@ -239,6 +319,9 @@ func TestReplicaAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.step()
+	if n := preview(); n != 2 {
+		t.Fatalf("preview after release: %d ready", n)
+	}
 	submit := func() contract.Job {
 		status, body := f.call("POST", path, s)
 		var j contract.Job
@@ -318,6 +401,135 @@ func TestReplicaAdmission(t *testing.T) {
 	f.until("resident returns", both)
 	if j := f.job(victim); j.Attempt != 2 || j.Losses != 0 || j.InfrastructureRetries != 0 {
 		t.Fatalf("return attempt %d, losses %d, retries %d", j.Attempt, j.Losses, j.InfrastructureRetries)
+	}
+}
+
+func TestQualifiedReplicaSharingAcrossRestart(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	s := replicaSpec("bound")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	s.Needs.GPU = &contract.GPUSelection{Devices: []string{"xpu:0"}}
+	s.RequirementReasons = map[string]string{"device": "architecture: measured card"}
+	s.ExclusiveDevice, s.ReplicaDrainSeconds = true, 1800
+	row := contract.PlacementTime{Machine: m.id, Inventory: "fp-" + m.id, Device: "xpu:0",
+		Fingerprint: xpuHost.devices[0].Fingerprint, LowUS: 10, HighUS: 20}
+	peer := row
+	peer.HostPeers, peer.HighUS = 1, 40
+	for _, change := range []func(*contract.PlacementTime){
+		func(r *contract.PlacementTime) { r.HostPeers = 2 },
+		func(r *contract.PlacementTime) { r.DevicePeers = 1 },
+		func(r *contract.PlacementTime) { r.Fingerprint = "other" },
+	} {
+		bad := peer
+		change(&bad)
+		s.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{row, bad}}
+		if status, body := f.call("POST", "/api/jobs/replicas/queue", s); status != 400 {
+			t.Fatalf("invalid sharing grid: %d %s", status, body)
+		}
+	}
+	s.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{row, peer}}
+	child := queueReplica(t, f, s).FanOut.Children[0]
+	f.until("qualified load", m.runsAny(child))
+	if reply := f.job(child); reply.ReplicaHostLimit != 2 || reply.Spec.PlacementCost != nil {
+		t.Fatal("public reply must confirm only the enforced limit")
+	}
+	cpu := f.submit(sized(command("cpu"), 1))
+	f.until("first host peer", m.runsAny(cpu.ID))
+	f.restart()
+	other := f.submit(sized(command("other"), 1))
+	f.step()
+	if m.runs(other.ID) || !m.runs(child) || !m.runs(cpu.ID) {
+		t.Fatal("lost a live sharing commitment on restart")
+	}
+	if err := m.exit(cpu.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("next peer after release", m.runsAny(other.ID))
+	if !m.runs(child) || f.job(child).Attempt != 1 {
+		t.Fatal("unnecessarily replaced the resident")
+	}
+	// Production can still reclaim over the sharing limit, but only
+	// after the resident's actual release.
+	head := f.submit(sized(class(command("production"), "production"), 1))
+	f.until("production requests drain", func() bool { return m.stopped(child) != nil })
+	if m.runs(head.ID) {
+		t.Fatal("counted a draining replica as released")
+	}
+	if err := m.exit(child, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production after drain", m.runsAny(head.ID))
+}
+
+func TestReplicaAdmissionRepricesAfterPreview(t *testing.T) {
+	t.Parallel()
+	for _, layout := range []string{"one host", "two hosts"} {
+		for _, path := range []string{"/api/jobs/replicas", "/api/jobs/replicas/queue"} {
+			t.Run(layout+path, func(t *testing.T) {
+				host := xpuHost
+				if layout == "two hosts" {
+					host.devices = host.devices[:1]
+				}
+				f := newFleet(t, host)
+				first := f.machine("xpu-a")
+				second := first
+				if layout == "two hosts" {
+					host.devices = xpuHost.devices[1:]
+					second = f.join(host, "xpu-b")
+				}
+				s := replicaSpec("priced")
+				s.FanOut.Pieces = s.FanOut.Pieces[:1]
+				s.Needs.MemoryGB = 6 // fits alongside the competitor on either card
+				s.PlacementCost = &contract.PlacementCost{Version: 1}
+				for i, device := range xpuHost.devices {
+					m := first
+					if i == 1 {
+						m = second
+					}
+					for peers := 0; peers <= 1; peers++ {
+						// 256,000 prompt tokens at 500/s solo or 250/s shared.
+						us := int64(512_000_000 * (1 + peers))
+						row := contract.PlacementTime{Machine: m.id, Inventory: "fp-" + m.id, Device: device.ID,
+							Fingerprint: device.Fingerprint, HostPeers: peers, DevicePeers: peers, LowUS: us, HighUS: us}
+						if first == second {
+							row.HostPeers = 1
+						}
+						s.PlacementCost.Rows = append(s.PlacementCost.Rows, row)
+					}
+				}
+				busy := f.submit(xpuJob("first", "experiment", "xpu:0"))
+				f.until("first card busy", first.runsAny(busy.ID))
+				f.step()
+				request := contract.ReplicaPreviewRequest{Sets: []contract.Spec{s}, Queued: path == "/api/jobs/replicas/queue"}
+				status, body := f.call("POST", "/api/resolve?replica_preview=1", request)
+				var preview contract.ReplicaPreview
+				if status != 200 || json.Unmarshal(body, &preview) != nil || len(preview.Sets) != 1 || len(preview.Sets[0]) != 1 {
+					t.Fatalf("preview %d %s", status, body)
+				}
+				q := preview.Sets[0][0]
+				if !q.Ready || q.Machine != second.id || len(q.Devices) != 1 || q.Devices[0] != "xpu:1" ||
+					q.Service == nil || q.Service.LowUS != 512_000_000 {
+					t.Fatalf("wrong forecast: %s", body)
+				}
+				if err := first.exit(busy.ID, 0, nil); err != nil {
+					t.Fatal(err)
+				}
+				busy = f.submit(xpuJob("second", "experiment", "xpu:1"))
+				f.until("second card busy", second.runsAny(busy.ID))
+				f.step()
+				status, body = f.call("POST", path, s)
+				var parent contract.Job
+				if status != 200 || json.Unmarshal(body, &parent) != nil || parent.FanOut == nil {
+					t.Fatalf("submit %d %s", status, body)
+				}
+				child := parent.FanOut.Children[0]
+				f.until("repriced grant", first.runsAny(child))
+				if cards := first.attempt(child).launch.Devices; len(cards) != 1 || cards[0] != "xpu:0" || !second.runs(busy.ID) {
+					t.Fatalf("expected the newly idle card, got %v", cards)
+				}
+			})
+		}
 	}
 }
 

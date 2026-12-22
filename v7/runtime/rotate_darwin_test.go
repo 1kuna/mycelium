@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -272,31 +271,18 @@ func TestDarwinRotationPersistsUnusableUIDs(t *testing.T) {
 	}
 }
 
-func TestDarwinRetirementBudget(t *testing.T) {
+func TestDarwinRetirementStatus(t *testing.T) {
 	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{
 		UID: 1 << 30, Residue: []darwinResidue{
-			{Bytes: darwinRetirementBytes - 1024},
+			{Bytes: 2 << 30},
 			{Parent: "0", Unmeasured: 2}, {Parent: "T", Unmeasured: 3}, {Parent: "C", Unmeasured: 4},
 		},
 	}}}
 	status := ledger.status()
 	classes := status.UnmeasuredByClass
-	if status.Retired != 1 || status.KnownBytes != darwinRetirementBytes-1024 || status.Unmeasured != 9 ||
+	if status.Retired != 1 || status.KnownBytes != 2<<30 || status.Unmeasured != 9 ||
 		classes.UserDir != 2 || classes.Temp != 3 || classes.Cache != 4 {
 		t.Fatalf("status lost measured or opaque data: %+v", status)
-	}
-	if why := ledger.reserve([]darwinResidue{{Bytes: 1024, Unmeasured: darwinRetirementOpaque - status.Unmeasured}}); why != "" {
-		t.Fatalf("refused at the exact remaining allowance: %s", why)
-	}
-	if why := ledger.reserve([]darwinResidue{{Bytes: 1025}}); !strings.Contains(why, "1 GiB") {
-		t.Fatalf("storage cap did not block rotation: %q", why)
-	}
-	if why := ledger.reserve([]darwinResidue{{Unmeasured: darwinRetirementOpaque - status.Unmeasured + 1}}); !strings.Contains(why, "unmeasurable entries") {
-		t.Fatalf("opaque residue cap did not block rotation: %q", why)
-	}
-	ledger.Retired = make([]darwinRetiredAccount, 1001)
-	if why := ledger.reserve([]darwinResidue{{Unmeasured: 1}}); why != "" {
-		t.Fatalf("permanent UID reservations consumed the retained-data budget: %q", why)
 	}
 }
 

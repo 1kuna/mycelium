@@ -47,7 +47,7 @@ var threadVariables = strings.Fields(`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_N
 	VECLIB_MAXIMUM_THREADS NUMEXPR_NUM_THREADS RAYON_NUM_THREADS GOMAXPROCS`)
 
 // fleetVariables never reach a work process (MY-23).
-var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
+var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin, contract.EnvDevSessionRoot}
 
 // ProgressName is the file where the job reports
 // progress (MYCE_PROGRESS_FILE).

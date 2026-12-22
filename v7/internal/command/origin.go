@@ -53,6 +53,7 @@ const (
 	Reprioritize       Op = 35
 	ImportJobHistory   Op = 36
 	AttachNotify       Op = 37
+	WithdrawReplica    Op = 38
 
 	// Fixed-size observations. A delivery or sweep result identifies one
 	// committed obligation. The selected rows and retry state live at base.
@@ -136,7 +137,7 @@ func (op Op) shape() shape {
 		return body
 	case RenewBlob, RenewResume:
 		return first
-	case SubmitNotify, AttachNotify, Cancel, Pause, Resume, Reprioritize, Leave, SetHostOff, SetSetting:
+	case SubmitNotify, AttachNotify, Cancel, WithdrawReplica, Pause, Resume, Reprioritize, Leave, SetHostOff, SetSetting:
 		return first | body
 	case SetReceiver:
 		return first | second | body
@@ -238,6 +239,8 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = QueueReplicas
 	case contract.RouteCancel:
 		req.Op, req.First = Cancel, r.PathValue("id")
+	case contract.RouteWithdrawReplica:
+		req.Op, req.First = WithdrawReplica, r.PathValue("id")
 	case contract.RouteCancelKey:
 		req.Op = CancelKey
 	case contract.RouteAttachNotify:

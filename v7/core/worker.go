@@ -6,12 +6,38 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
+
+// Only an outstanding wait holds memory. Missing a hint costs at most
+// the usual check-in interval. A late disconnect cannot remove a new wait.
+type checkinHints struct{ waits sync.Map }
+
+func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
+	c := make(chan struct{}, 1)
+	h.waits.Store(id, c)
+	return c, func() { h.waits.CompareAndDelete(id, c) }
+}
+
+func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
+	if waiter, ok := h.waits.Load(id); ok {
+		select {
+		case waiter.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *checkinHints) wake(ids []contract.WorkerSession) {
+	for _, id := range ids {
+		h.WakeCheckin(id)
+	}
+}
 
 // Check-in periods: about a second while anything changes for the machine,
 // longer when nothing does. Placement and controls use the measured allowance.
@@ -199,7 +225,7 @@ func legacyDiskSample(sample contract.Sample) contract.Sample {
 	return sample
 }
 
-// Reconciliation builds directives in private. Deletion acknowledgements
+// Reconciliation builds directives in private. Retained acknowledgements
 // are filled in by the transaction when it checks the retained attempt.
 func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
 	q := d.Queue
@@ -309,6 +335,13 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				w.attempt(id).Session = c.Session
 			}
 			a := w.attemptOr(id)
+			// A rollback can make the launch and completion inventories
+			// identical. Remember a change on every affected live trial.
+			if c.Inventory != nil && !a.Unsent && a.EndedAt == nil && a.ComparisonFingerprint != "" &&
+				!a.ComparisonInvalidated && q.comparisonChanged(a, rec.Inventory) {
+				a = w.attempt(id)
+				a.ComparisonInvalidated = true
+			}
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
@@ -323,12 +356,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			// A deletion receipt settles a released attempt. One the queue
 			// still holds live (ended without a result: abandoned) is
 			// released first; the worker repeats the receipt until acked.
-			if r.PrivateData && a == nil && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
+			if a == nil && retainedReport(r, !q.legacyPlacement) && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				if w.custody != nil {
-					w.custody.Deletions = append(w.custody.Deletions, r)
+					w.custody.retained = append(w.custody.retained, r)
 				} else {
 					w.extra = append(w.extra, func(tx *store.Tx) error {
-						return reconcileDeletion(tx, c, r, reply)
+						return reconcileRetained(tx, c, r, reply)
 					})
 				}
 				continue
@@ -564,11 +597,14 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			// A replacement worker must advertise its own staging recovery.
 			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
-			// The new session has no build. End the receipt rather than drop
-			// it, so a paused start window keeps its credit. A recorded
-			// failure stays for the plan to charge.
+			// The installer is gone. Stop start-window credit immediately,
+			// but let a successor deliver a published marker even if its
+			// first contact arrives while the cache inventory is uploading.
 			if p := rec.Preparation; p != nil && p.Fault == nil {
 				rec.Preparation = p.End(w.now)
+				if !q.legacyPlacement && !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
+					rec.Preparation.Ended, rec.Preparation.Recovering = false, true
+				}
 			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
@@ -655,6 +691,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.Replacement = &replacement
 		}
 		a = wa
+	}
+	if alive && a.Class == "interactive" && a.LaunchProofSHA256 == "" && contract.ValidSHA(r.LaunchProofSHA256) {
+		a = w.attempt(id)
+		a.LaunchProofSHA256 = r.LaunchProofSHA256
 	}
 	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
 		a = w.attempt(id)
@@ -802,6 +842,11 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, o
 	}
 	q.releaseAttempt(w, a, &contract.Cause{Operation: "worker", Class: "dropped"})
 	return nil
+}
+
+func (q *Queue) comparisonChanged(a *store.Attempt, inv contract.Inventory) bool {
+	v, ok := grantedVariant(q.variants[a.Ref.Job], a)
+	return !ok || a.ComparisonFingerprint != inv.ComparisonFingerprint(v)
 }
 
 // An unseen grant can only replay its saved route. If compilation no longer
@@ -1037,6 +1082,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "stop: " + string(a.Stop.Cause)
 		case rec.Off != "" || rec.Leaving:
 			withdrawn = "worker off or leaving"
+		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
+			withdrawn = "worker changed since reference placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
 			withdrawn = "worker cannot enforce the interactive reserve"
 		case mv.CustodyIncomplete:
@@ -1226,6 +1273,11 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
+		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
+			outcome = contract.OutcomeJobFault
+			r.Success, r.ExitCode = false, nil
+			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
+				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success:
 			outcome = contract.OutcomeAccepted
 		case a.Stop != nil && outcome != contract.OutcomeJobFault:
@@ -1241,19 +1293,35 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 	})
 }
 
-// reconcileDeletion reads the retained attempt, which leaves the live set
-// as soon as Complete commits. Only a bound worker reconciles its records.
-func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
+// Complete has verified these output identities outside the transaction.
+// Comparing the named refs never opens files under the queue lock.
+func matchesReference(want, got contract.FileManifest) bool {
+	for name, ref := range want {
+		if got[name] != ref {
+			return false
+		}
+	}
+	return true
+}
+
+// Complete can release the attempt before its reply reaches the worker.
+// Confirm that transfer from the retained record, just like private cleanup.
+func retainedReport(r contract.AttemptReport, current bool) bool {
+	return r.PrivateData || current && r.Phase == contract.PhaseExited
+}
+
+func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	return acknowledgeDeletion(&a, ok, c.Machine, r, reply, tx.PutAttempt)
+	return acknowledgeRetained(&a, ok, c, r, reply, tx.PutAttempt)
 }
 
-func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
-	if !ok || a.Machine != machine || a.Live() || a.EndedAt == nil {
+func acknowledgeRetained(a *store.Attempt, ok bool, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
+	if !ok || a.Ref != r.Ref || a.Machine != c.Machine || a.Live() || a.EndedAt == nil ||
+		!r.PrivateData && (a.Session != c.Session || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
@@ -1271,7 +1339,7 @@ func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.A
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
 		return nil
 	}
 	if a.Deletion == nil {
@@ -1504,9 +1572,10 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
-		CacheOutputs: a.CacheOutputs,
-		PlannedOn:    a.PlannedOn,
-		Ref:          a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		ComparisonFingerprint: a.ComparisonFingerprint,
+		CacheOutputs:          a.CacheOutputs,
+		PlannedOn:             a.PlannedOn,
+		Ref:                   a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
@@ -1577,7 +1646,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
-	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true,
+	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true, contract.CauseImplementationChanged: true,
 }
 
 // retainProgress keeps an attempt's newest application progress report

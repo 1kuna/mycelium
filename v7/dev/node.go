@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"sync"
 	"time"
@@ -242,6 +243,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 		o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	}
 	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
+	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)
@@ -600,7 +602,12 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
-			return probeVolume(ctx, native, uv)
+			return probeVolume(ctx, volumeProbe{Runner: native, UV: uv})
+		}
+		if goruntime.GOOS == "linux" {
+			cache.(*env.Cache).DevViewProbe = func(ctx context.Context, view env.ViewProbe) error {
+				return probeVolume(ctx, volumeProbe{Runner: native, View: &view})
+			}
 		}
 	}
 	wc := worker.Config{

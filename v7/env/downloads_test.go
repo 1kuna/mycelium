@@ -1,0 +1,197 @@
+package env
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"mycelium/v7/localfs"
+)
+
+func partialDownloads(t *testing.T, cache string) []string {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(cache, ".tmp??????"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dirs
+}
+
+func TestPruneRemovesOnlyUnownedPartialDownloads(t *testing.T) {
+	c, _, _ := newCache(t)
+	var partial, kept []string
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
+		cache := filepath.Join(c.root, key)
+		partial = append(partial, filepath.Join(cache, ".tmpAb3dE9", "pkg", "data"))
+		kept = append(kept, filepath.Join(cache, ".lock"), filepath.Join(cache, "CACHEDIR.TAG"),
+			filepath.Join(cache, "archive-v0", "wheel", "data"),
+			filepath.Join(cache, "builds-v0", ".tmpAb3dE9", "data"), // uv's own bucket
+			filepath.Join(cache, ".tmpAb3dE9-kept", "data"), filepath.Join(cache, ".tmpFile01"))
+	}
+	for _, path := range slices.Concat(partial, kept) {
+		mustWrite(t, path, []byte("data"), 0600)
+	}
+	prune := func(ctx context.Context) {
+		t.Helper()
+		if err := c.PruneRetired(ctx); err != nil && ctx.Err() == nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when string, want bool) {
+		t.Helper()
+		for _, path := range partial {
+			if exists(path) != want {
+				t.Fatalf("%s: partial download present = %v, want %v", when, !want, want)
+			}
+		}
+		for _, path := range kept {
+			if !exists(path) {
+				t.Fatalf("%s: removed %s", when, path)
+			}
+		}
+	}
+
+	release := c.HoldRecovered()
+	prune(t.Context())
+	check("recovered attempt", true)
+	release()
+
+	c.packages.RLock() // a Prepare in progress, whatever its uv version
+	prune(t.Context())
+	check("install under way", true)
+	c.packages.RUnlock()
+
+	var locks []*os.File
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
+		lock, err := os.Open(filepath.Join(c.root, key, ".lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := localfs.TrySharedLock(lock); err != nil {
+			t.Fatal(err)
+		}
+		locks = append(locks, lock)
+	}
+	prune(t.Context())
+	check("uv holds the cache", true)
+	for _, lock := range locks {
+		lock.Close()
+	}
+
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	prune(stopped)
+	check("worker stopping", true)
+
+	// An earlier worker stopped after the rename and before the delete.
+	mustWrite(t, filepath.Join(c.root, "downloads", evictedDownloads+"old", ".tmpZzzzz9", "data"), nil, 0600)
+	prune(t.Context())
+	check("idle cache", false)
+	if left, _ := filepath.Glob(filepath.Join(c.root, "downloads", evictedDownloads+"*")); len(left) != 0 {
+		t.Fatalf("evicted downloads remain: %v", left)
+	}
+}
+
+// Kill a real uv while it unpacks a wheel, then prune during and after a
+// second install that shares its cache.
+func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
+	need(t, "uv")
+	c, _, _ := newCache(t)
+	cache := filepath.Join(c.root, uvDownloadsKey)
+	// Keep the first half larger than the stream buffers after compression.
+	padding := make([]byte, 256<<10)
+	rand.Read(padding)
+	wheel := fixtureWheelWithMain(t, "fixture", "pass #"+base64.StdEncoding.EncodeToString(padding))
+	// uv also creates short-lived temporary entries during cache setup.
+	// Only an extracted wheel member proves the installer reached unpacking.
+	unpacking := func(n int) bool {
+		files, err := filepath.Glob(filepath.Join(cache, ".tmp??????", "fixture", "__init__.py"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files) == n
+	}
+	finish := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = w.Write(wheel[:len(wheel)/2])
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+			_, _ = w.Write(wheel[len(wheel)/2:])
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer server.CloseClientConnections()
+	install := func(target string, args ...string) *exec.Cmd {
+		argv := append([]string{"pip", "install", "--no-config", "--no-deps", "--no-index", "--no-python-downloads", "--target", target}, args...)
+		cmd := exec.CommandContext(t.Context(), "uv", append(argv, "fixture @ "+server.URL+"/fixture-1.0-py3-none-any.whl")...)
+		// The release gate sets UV_OFFLINE, which also forbids loopback.
+		// Only the explicit fixture URL is needed. The final invocation
+		// passes --offline after the server has shut down.
+		cmd.Env = append(os.Environ(), "UV_OFFLINE=0", "UV_CACHE_DIR="+cache, "NO_PROXY=127.0.0.1")
+		cmd.Dir = t.TempDir()
+		return cmd
+	}
+
+	interrupted := install(t.TempDir())
+	interrupted.Stderr = os.Stderr
+	if err := interrupted.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the first partial download", func() bool { return unpacking(1) })
+	if err := interrupted.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = interrupted.Wait()
+	orphan := partialDownloads(t, cache)
+	if len(orphan) != 1 {
+		t.Fatalf("killed uv left %v, want one partial download", orphan)
+	}
+
+	live := install(t.TempDir())
+	var stderr bytes.Buffer
+	live.Stderr = &stderr
+	if err := live.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the second partial download", func() bool { return unpacking(2) })
+	if err := c.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := partialDownloads(t, cache); len(got) != 2 {
+		t.Fatalf("pruned under a live uv: %v remain", got)
+	}
+	close(finish)
+	if err := live.Wait(); err != nil {
+		t.Fatalf("concurrent install: %v\n%s", err, stderr.String())
+	}
+	if got := partialDownloads(t, cache); !slices.Equal(got, orphan) {
+		t.Fatalf("after the install: %v, want only %v", got, orphan)
+	}
+
+	if err := c.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := partialDownloads(t, cache); len(got) != 0 {
+		t.Fatalf("interrupted download remains: %v", got)
+	}
+	server.Close()
+	if out, err := install(t.TempDir(), "--offline").CombinedOutput(); err != nil {
+		t.Fatalf("finished download was not reusable: %v\n%s", err, out)
+	}
+}

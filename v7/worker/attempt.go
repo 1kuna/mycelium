@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -118,6 +119,7 @@ func (a *attempt) report() contract.AttemptReport {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData = a.rec.PrivateData
+	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
 		r.Deletion = a.rec.Deletion
@@ -142,6 +144,27 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// tree is the process tree whose memory a probe charges to the attempt: its
+// command, or the setup step running before it.
+func (a *attempt) tree() contract.Process {
+	if a.live() {
+		return a.proc
+	}
+	return a.supervisor
+}
+
+// holdsTree reports whether the tree a probe measured is still the attempt's.
+// Custody also matches a supervisor that became the command. A setup step can
+// exit before its caller releases it. The caller holds worker.mu.
+func (a *attempt) holdsTree(probed contract.Process) bool {
+	tree := a.tree()
+	if tree == nil || tree.Custody() != probed.Custody() {
+		return false
+	}
+	timed, ok := tree.(treeTiming)
+	return a.live() || !ok || timed.TreeExitAt().IsZero()
 }
 
 // deviceUse counts the union of overlapping process lifetimes, excluding
@@ -608,8 +631,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
-	attemptEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
+		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
+		w.tools.Activate(job, l.Variant.Tools)
+		return job
 	}
 	// A check that runs before an ordinary job's command keeps that job's
 	// models but never sees its inputs: the verdict is reused for later jobs
@@ -620,7 +645,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
 	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, checkInputs, devices, w.cfg.Node.Host)
+		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
 	var err error
@@ -708,7 +733,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Dirs:            a.dirs,
 		Command:         command,
 		Workdir:         wd,
-		Env:             attemptEnv(act),
+		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
 		Cores:           l.Cores,
@@ -730,14 +755,15 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
 	// before any payload has had a chance to change its files or environment.
-	if l.Class == "eval" && l.Source != nil && len(l.Inputs) > 0 && spec.Isolation == "sandboxed" &&
+	if l.Class == "eval" && st.Eval != nil && spec.Isolation == "sandboxed" &&
 		l.Extension == nil && l.Variant.Environment == nil && len(l.Env) == 0 && wd == a.dirs.Work &&
 		len(sidecars) == 1 && sidecars[0].Readiness != nil && len(sidecars[0].Env) == 0 {
 		w.mu.Lock()
 		inventory, session := w.inventory.Fingerprint, a.rec.Session
 		w.mu.Unlock()
-		spec.Eval = &contract.EvalInputs{Machine: w.cfg.Node.Host, Inventory: inventory,
-			SessionSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(session))), Source: *l.Source, Files: l.Inputs}
+		spec.Eval = st.Eval
+		spec.Eval.Machine, spec.Eval.Inventory = w.cfg.Node.Host, inventory
+		spec.Eval.SessionSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(session)))
 	}
 	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
 		// The overlay's one writable view is mounted over its lower path.
@@ -762,12 +788,21 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}
+	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
+	// to this specific launch without returning the proof to the queue.
+	var launchDigest string
+	if l.Class == "interactive" && len(sidecars) > 0 && l.Env[contract.EnvAttemptProof] == "required" {
+		proof := rand.Text()
+		spec.Env[contract.EnvAttemptProof] = proof
+		launchDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(proof)))
+	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		err := w.writeRecordLocked(a, a.rec)
@@ -802,7 +837,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		// Confirm a recent Linux pressure event before serializing custody.
 		// Record still checks the latest reservations after the journal sync.
 		w.mu.Lock()
-		pending := !w.setupPSIUntil.IsZero() && (w.cfg.Cluster != "" || w.sharedHost(a))
+		pending := !w.setupPSIUntil.IsZero() && w.checksLaunchRAM(a)
 		w.mu.Unlock()
 		if pending {
 			if err := w.admitSetup(startCtx, a); err != nil {
@@ -884,6 +919,28 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 		w.startMu.Unlock()
 		if reexec {
 			return nil, nil, errLaunchReexec
+		}
+		// A compiler or interpreter can change during staging or a long
+		// process-capacity wait. Publish the new inventory before refusing.
+		if l := &a.launch; l.ComparisonFingerprint != "" {
+			w.mu.Lock()
+			inv := w.inventory
+			w.mu.Unlock()
+			if len(l.Variant.Tools) != 0 {
+				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true})
+			}
+			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+					Reason: "the execution target or its tools changed after placement, resolve the command again",
+				}}
+			}
+			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools); name != "" {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "job", Code: "tool_path_conflict",
+					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",
+				}}
+			}
 		}
 		var untrack func()
 		if w.sharedHost(a) || w.cfg.Cluster != "" {
@@ -1020,7 +1077,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.Operation == "environment" {
+		if cause.ReservationSuperseded() {
+			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
+		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
 		} else {
 			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
@@ -1157,14 +1216,22 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 		}
 		w.mu.Lock()
 		if !confirmed || !w.setupPSIUntil.IsZero() {
-			a.refusedSequence = w.sample.Sequence
-			w.mu.Unlock()
-			return contract.ErrLaunchRAM
+			defer w.mu.Unlock()
+			if !confirmed {
+				return w.refuseRAMLocked(a, "timed out waiting for a paired RAM reading after memory pressure")
+			}
+			return w.refuseRAMLocked(a, "memory pressure did not clear on the confirmation reading")
 		}
 		break
 	}
 	defer w.mu.Unlock()
 	return w.admitStartLocked(a)
+}
+
+// Every launch subject to a final RAM check must also confirm a recent
+// pressure event while its supervisor is still suspended. Caller holds w.mu.
+func (w *worker) checksLaunchRAM(a *attempt) bool {
+	return w.cfg.Cluster != "" || len(w.buildCleanup) != 0 || w.sharedHost(a) || w.sharedCUDA(a)
 }
 
 // Record calls this with custody on disk and the supervisor still suspended.
@@ -1173,7 +1240,7 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 func (w *worker) admitStart(a *attempt) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.cfg.Cluster == "" && !w.sharedHost(a) && !w.sharedCUDA(a) {
+	if !w.checksLaunchRAM(a) {
 		return nil
 	}
 	return w.admitStartLocked(a)
@@ -1185,17 +1252,25 @@ func (w *worker) sharedCUDA(a *attempt) bool {
 	})
 }
 
+func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
+	a.refusedSequence = w.sample.Sequence
+	cause := contract.ErrLaunchRAM.Cause
+	cause.Reason = reason
+	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
+}
+
 func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
 	// An unpaired pressure event can leave the last usable sequence unchanged.
 	if !w.setupPSIUntil.IsZero() {
-		a.refusedSequence = w.sample.Sequence
-		return contract.ErrLaunchRAM
+		return w.refuseRAMLocked(a, "memory pressure has not been cleared by a paired reading before launch")
 	}
 	planned := a.launch.PlannedOn
-	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	// A prewarm can enter cleanup without advancing the sample sequence.
+	buildRAM := w.cleanupRAMLocked()
+	if buildRAM == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
 	var running []contract.RunningAttempt
@@ -1206,10 +1281,9 @@ func (w *worker) admitStartLocked(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory}
-	if !plan.ReservationFits(&mv, lane.RAMPool, a.launch.Devices) {
-		a.refusedSequence = w.sample.Sequence
-		return contract.ErrLaunchRAM
+	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory, BuildRAM: buildRAM}
+	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
+		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
 }
@@ -1432,6 +1506,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
+		if !exit.Signaled && a.launch.Logs != "none" {
+			if hint := a.spool.commandHint(a.rec.LogBase); hint != "" {
+				res.Cause.Code = "command_failed"
+				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
+			}
+		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
 		res.RefusedRAM = ramAtExit
@@ -1958,7 +2038,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.DetailCode == "" {
 		cause.DetailCode = contract.BuildDiagnosticSetup
 	}
-	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
+	if cause.BuildDiskReservationGrew() {
+		cause.Reason = contract.BuildReservationReason
+	} else if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
 	if exit, _ := env.InstallerEvidence(err); exit != "" {

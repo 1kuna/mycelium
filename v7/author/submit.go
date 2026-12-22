@@ -56,7 +56,21 @@ type plan struct {
 	sourceID   string
 }
 
+func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
+	ref, err := identifyFile(ctx, under(root, local))
+	if errors.Is(err, errMyceConfig) {
+		return fileRef{}, refusal(64, "entry_input_invalid: "+err.Error())
+	}
+	if err != nil {
+		return fileRef{}, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+	}
+	return ref, nil
+}
+
 func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if err := checkCredentialArgs(o.Args); err != nil {
+		return nil, refusal(64, "entry_invalid: "+err.Error())
+	}
 	if o.Supersedes != nil {
 		p.Supersedes = *o.Supersedes
 	}
@@ -96,9 +110,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		if _, ok := p.Inputs[dest]; ok {
 			return nil, refusal(64, "entry_input_invalid: destination overlaps an entry input")
 		}
-		ref, err := identifyFile(ctx, under(root, local))
+		ref, err := identifyInput(ctx, root, dest, local)
 		if err != nil {
-			return nil, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+			return nil, err
 		}
 		pl.itemRefs[dest] = ref
 	}
@@ -107,6 +121,13 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
+	if len(p.Reference) != 0 {
+		pl.intent = digest(struct {
+			Intent       string
+			Reference    manifest
+			VerifiedOnly bool
+		}{pl.intent, p.Reference, p.VerifiedOnly})
+	}
 	if o.Class != nil || o.Deadline != nil {
 		pl.intent = digest(struct {
 			Intent, Class string
@@ -130,7 +151,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		lockErr = errors.Join(lockErr, validationErr)
 	}
 	if lockErr != nil {
-		return nil, refusal(64, "entry_input_invalid: "+lockErr.Error())
+		return nil, refusal(64, "entry_input_invalid: "+p.discovery.lockError(lockErr).Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
@@ -170,20 +191,28 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 // attachLock reads a relative inline lock and its companions from the
 // project root; an npm lock may bring its Pixi Node layer (both files).
 func attachLock(e *environment, root string) error {
-	if e.LockFile == "" || filepath.IsAbs(e.LockFile) || e.Files != nil {
+	if e.LockFile == "" || e.Files != nil {
 		return nil
+	}
+	if !filepath.IsLocal(e.LockFile) {
+		return errors.New("environment.lock_file must be a relative path inside the project or job directory")
 	}
 	names, err := LockFiles(e.Backend, e.LockFile)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(filepath.Join(root, e.LockFile))
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer project.Close()
+	dir := filepath.Dir(e.LockFile)
 	files := map[string][]byte{}
-	read := func(n string, optional bool) (bool, error) {
-		b, err := os.ReadFile(filepath.Join(dir, n))
+	read := func(n string, optional bool) error {
+		b, err := readLockFile(project, filepath.Join(dir, n))
 		switch {
 		case optional && errors.Is(err, os.ErrNotExist):
-			return false, nil
+			return nil
 		case errors.Is(err, os.ErrNotExist):
 			action := "restore the file or correct environment.lock_file"
 			switch n {
@@ -192,34 +221,49 @@ func attachLock(e *environment, root string) error {
 			case "pixi.lock":
 				action = "run pixi lock beside pixi.toml or correct environment.lock_file"
 			}
-			return false, fmt.Errorf("missing %s: %s", filepath.Join(filepath.Dir(e.LockFile), n), action)
-		case err == nil && len(b) > maxDocument:
-			err = errors.New("exceeds 1 MiB")
+			return fmt.Errorf("missing %s: %s", filepath.Join(dir, n), action)
 		}
 		if err != nil {
-			return false, fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
+			return fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
 		}
 		files[n] = b
-		return true, nil
+		return nil
+	}
+	var findings []error
+	for _, n := range names {
+		if err := read(n, false); err != nil {
+			findings = append(findings, err)
+		}
 	}
 	if e.Backend == "npm" {
-		var findings []error
-		for _, n := range append(names, "pixi.lock", "pixi.toml") {
-			if _, err := read(n, true); err != nil {
+		for _, n := range []string{"pixi.lock", "pixi.toml"} {
+			if err := read(n, true); err != nil {
 				findings = append(findings, err)
-			}
-		}
-		e.Files = files
-		return errors.Join(findings...)
-	} else {
-		for _, n := range names {
-			if _, err := read(n, false); err != nil {
-				return err
 			}
 		}
 	}
 	e.Files = files
-	return nil
+	return errors.Join(findings...)
+}
+
+func readLockFile(project *os.Root, name string) ([]byte, error) {
+	info, err := project.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file")
+	}
+	f, err := project.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
+	if len(data) > maxDocument {
+		return nil, errors.New("exceeds 1 MiB")
+	}
+	return data, err
 }
 
 // identify resolves the source and inputs and derives the default key.
@@ -227,6 +271,9 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	p, root := &pl.selected, pl.root
 	var err error
 	if p.Source, pl.sourceID, err = identifySource(ctx, root, p.Source); err != nil {
+		if errors.Is(err, errMyceConfig) {
+			return "", refusal(64, "entry_source_invalid: "+err.Error())
+		}
 		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
 	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}
@@ -234,8 +281,8 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		if !inputName(dest) {
 			return "", refusal(64, "entry_invalid: invalid input name")
 		}
-		if pl.inputRefs[dest], err = identifyFile(ctx, under(root, local)); err != nil {
-			return "", refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		if pl.inputRefs[dest], err = identifyInput(ctx, root, dest, local); err != nil {
+			return "", err
 		}
 		if !strings.HasPrefix(dest, piecePrefix) { // per-piece bytes differ by piece
 			pl.commonRefs[dest] = pl.inputRefs[dest]
@@ -301,7 +348,13 @@ type frozen struct {
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
 	tarPath := filepath.Join(stage, "source.tar")
-	ref, err := freezeSource(ctx, root, p.Source, tarPath)
+	ref, names, err := pl.freezeSource(ctx, tarPath)
+	if errors.Is(err, errMyceConfig) {
+		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
+	}
+	if errors.Is(err, errInputOverlap) {
+		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
+	}
 	if err != nil {
 		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
 	}
@@ -309,6 +362,11 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
 	}
 	s := p.spec
+	if p.discovery != nil {
+		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
+			return frozen{}, refusal(64, "portable command: "+err.Error())
+		}
+	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil
@@ -349,7 +407,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		Check  []string
 		Inputs manifest
 		Class  string
-	}{p.Run, p.Check, pl.commonRefs, p.MemoryClass})
+	}{s.Run, p.Check, pl.commonRefs, p.MemoryClass})
 	if len(s.SharedInputs) > 0 {
 		s.ProfileMemory = digest(struct {
 			Base   string
@@ -381,7 +439,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		e.Main.Command = checkedCommand(append(slices.Clone(e.Main.Command), pl.args...), p.Check)
 		s.Execution = &e
 	default:
-		s.Run.Command = checkedCommand(append(slices.Clone(p.Run.Command), pl.args...), p.Check)
+		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
 	}
 	s.SubmissionKey = key
 	out.spec = s

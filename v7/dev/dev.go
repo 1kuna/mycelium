@@ -205,7 +205,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if o.Storage != "" {
 		fmt.Fprintf(stdout, "Simulated storage domains · %s\n", o.Storage)
 	}
-	return runChild(ctx, cmdArgs, queue, o.Token, joining, stdin, stdout, stderr)
+	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
 }
 
 // ready waits until every fake worker has checked in.
@@ -233,9 +233,8 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 }
 
 // runChild runs the command in its own process group, in the terminal's
-// foreground when it has one, with no ambient MYCE_* variables except the
-// dev queue's address and token.
-func runChild(ctx context.Context, args []string, queue, token, joining string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+// foreground when it has one. Only this dev session supplies MYCE_* variables.
+func runChild(ctx context.Context, args []string, queue, joining string, o Options, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd, err := runtime.DevCommand(args)
 	if err != nil {
 		return 127, err
@@ -246,7 +245,7 @@ func runChild(ctx context.Context, args []string, queue, token, joining string, 
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+token)
+	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+o.Token, contract.EnvDevSessionRoot+"="+o.Root)
 	if joining != "" {
 		cmd.Env = append(cmd.Env, "MYCE_DEV_JOINING="+joining)
 	}

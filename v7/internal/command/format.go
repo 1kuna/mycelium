@@ -7,14 +7,16 @@ import (
 	"io"
 	"math"
 	"strings"
+
+	"mycelium/v7/contract"
 )
 
 const (
-	MaxBody   = 64 << 20
-	MaxFields = 2 << 20
+	MaxBody   = contract.RequestBodyLimit
+	MaxFields = contract.CommandFieldsLimit
 	Fragment  = 1<<20 - 4096
 	chunkSize = 4 * Fragment
-	MaxRecord = MaxBody + MaxFields + 3200
+	MaxRecord = contract.CommandRecordLimit
 	version   = 1
 	page      = 64 << 10
 )
@@ -40,6 +42,20 @@ type Input struct {
 	Digest       [32]byte
 }
 
+// Placement rules belong to the ordered decision, not to the worker or
+// the binary replaying it. Revision zero is the original destination-only
+// checkpoint rule. The upper half of the old big-endian 0/1 verdict was
+// always zero. Its new use preserves every old descriptor and execution ID.
+const TestedRestores = 1
+
+func (op Op) PlacementRevision() uint32 {
+	switch op {
+	case Plan, Replicas, Checkin:
+		return TestedRestores
+	}
+	return 0
+}
+
 // Facts are assigned separately from the request. Semantic is the method-
 // bound canonical digest (excluding check-in Retry), never the wire hash.
 // Canonicalizer belongs to the receipt.
@@ -51,7 +67,7 @@ type Facts struct {
 	BaseIndex, BaseTerm, Sequence, Index, Term     uint64
 	OpenedAt, Clock, Arrival                       int64
 	Generation, UploadedBytes, Steps, ScratchBytes uint64
-	Verdict                                        uint64
+	Placement, Verdict                             uint32
 	Seed, Semantic, BaseRoot, Effects, ResultRoot  [32]byte
 }
 
@@ -214,6 +230,9 @@ func describe(in Input, facts Facts) (descriptor, error) {
 		return descriptor{}, err
 	}
 	if facts.Canonicalizer != version || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+		return descriptor{}, ErrFormat
+	}
+	if facts.Placement > in.Op.PlacementRevision() {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

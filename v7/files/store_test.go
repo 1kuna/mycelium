@@ -8,13 +8,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -67,8 +72,22 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
+	// The retry may land on an older queue that doesn't advertise joining.
 	cut := &cutTransport{base: q.srv.Client().Transport}
-	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
+	transport := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch {
+			wantJoin := !cut.cut
+			if (req.Header.Get(joinUpload) == "1") != wantJoin || (req.Header.Get("Expect") == "100-continue") != wantJoin {
+				t.Errorf("wrong negotiation at offset %s", req.Header.Get("Upload-Offset"))
+			}
+		}
+		res, err := cut.RoundTrip(req)
+		if err == nil && req.Method == http.MethodPost && cut.cut {
+			res.Header.Del(joinUpload)
+		}
+		return res, err
+	})
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: transport})
 	data := pattern(6 * mib)
 	path := t.TempDir() + "/input.bin"
 	writeFile(t, path, data)
@@ -164,19 +183,10 @@ func TestStorageUploadPeakBytes(t *testing.T) {
 	readBlob(t, q.store, ref, string(data))
 }
 
-// rivalTransport lets another sender of the same bytes finish the upload
-// just before this sender's first PATCH, which then finds no session.
-type rivalTransport struct {
-	base  http.RoundTripper
-	rival func()
-	once  sync.Once
-}
+type rivalTransport func(*http.Request) (*http.Response, error)
 
-func (r *rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodPatch {
-		r.once.Do(r.rival)
-	}
-	return r.base.RoundTrip(req)
+func (r rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return r(req)
 }
 
 // Two attempts that write byte-identical outputs upload them at once; the
@@ -186,7 +196,21 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
 	ref := refOf(data)
-	rival := &rivalTransport{base: q.srv.Client().Transport, rival: func() {
+	base := q.srv.Client().Transport.(*http.Transport).Clone()
+	base.MaxConnsPerHost = 1
+	// Force the HTTP transport's fallback before the final reply arrives.
+	base.ExpectContinueTimeout = time.Nanosecond
+	t.Cleanup(base.CloseIdleConnections)
+	var resent atomic.Bool
+	var heads int
+	rival := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodHead && strings.HasPrefix(req.URL.Path, blobsPath) {
+			heads++
+		}
+		if req.Method != http.MethodPatch {
+			return base.RoundTrip(req)
+		}
+		// Finish after the offset check, before this PATCH reaches the queue.
 		if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
 			t.Errorf("rival create: %s", res.Status)
 		}
@@ -196,13 +220,124 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 		if res.StatusCode != http.StatusNoContent {
 			t.Errorf("rival patch: %s", res.Status)
 		}
-	}}
+		req.Body = takeoverBody{req.Body, func() { resent.Store(true) }}
+		return base.RoundTrip(req)
+	})
 	path := t.TempDir() + "/result.txt"
 	writeFile(t, path, data)
 	got, err := putPath(context.Background(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}), path)
 	if err != nil || got != ref {
 		t.Fatalf("Put = %+v, %v", got, err)
 	}
+	if resent.Load() || heads != 2 {
+		t.Fatalf("lost PATCH race: resent body = %v, blob checks = %d", resent.Load(), heads)
+	}
+}
+
+type takeoverBody struct {
+	io.ReadCloser
+	takeover func()
+}
+
+func (b takeoverBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.takeover()
+	}
+	return n, err
+}
+
+func TestUploadTakeoverRetiresInterruptedConnection(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	// A competing sender cancels the writer just as the final bytes
+	// arrive. Even a successful PATCH may have interrupted the socket.
+	req := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, bytes.NewReader(data))
+	req.Header.Set("Tus-Resumable", tusVersion)
+	req.Header.Set("Upload-Offset", "0")
+	req.Header.Set("Content-Type", tusContent)
+	req.Body = takeoverBody{req.Body, func() {
+		q.store.mu.Lock()
+		defer q.store.mu.Unlock()
+		q.store.writers[ref.SHA256].cancel()
+	}}
+	w := httptest.NewRecorder()
+	q.store.Handler().ServeHTTP(w, req)
+	if res := w.Result(); res.StatusCode != http.StatusNoContent || res.Header.Get("Connection") != "close" {
+		t.Fatalf("interrupted PATCH: %s, Connection %q", res.Status, res.Header.Get("Connection"))
+	}
+	readBlob(t, q.store, ref, string(data))
+}
+
+type uploadRecorder struct {
+	*httptest.ResponseRecorder
+	body *io.PipeReader
+}
+
+func (w uploadRecorder) SetReadDeadline(time.Time) error { return w.body.Close() }
+
+func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	path := t.TempDir() + "/input.bin"
+	writeFile(t, path, data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		body, sender := io.Pipe()
+		defer sender.Close()
+		w := uploadRecorder{httptest.NewRecorder(), body}
+		req := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, body)
+		req.Header.Set("Tus-Resumable", tusVersion)
+		req.Header.Set("Upload-Offset", "0")
+		req.Header.Set("Content-Type", tusContent)
+		req.Header.Set(joinUpload, "1")
+		go q.store.Handler().ServeHTTP(w, req)
+		synctest.Wait()
+		// The transfer outlives the inactivity window. A second sender
+		// must neither take it over nor strand it after the last byte.
+		var offsets []string
+		route := q.store.Handler()
+		next := rivalTransport(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch {
+				offsets = append(offsets, req.Header.Get("Upload-Offset"))
+				// This in-process transport stands in for net/http.
+				httptrace.ContextClientTrace(req.Context()).Got1xxResponse(http.StatusContinue, nil)
+			}
+			rec := httptest.NewRecorder()
+			route.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		})
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			got, err := putPath(t.Context(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: next}), path)
+			if err != nil || got != ref {
+				t.Errorf("joining sender = %+v, %v", got, err)
+			}
+		}()
+		for i := 0; i < 2; i++ {
+			time.Sleep(3 * maxRetransmit / 4)
+			if _, err := sender.Write(data[i*100 : (i+1)*100]); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		<-finished
+		if len(offsets) != 1 || offsets[0] != "200" {
+			t.Fatalf("resume offsets %v", offsets)
+		}
+		synctest.Wait()
+		if w.Code != http.StatusRequestTimeout {
+			t.Fatalf("stalled sender: %d", w.Code)
+		}
+	})
 }
 
 func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, headers map[string]string) *http.Response {
@@ -448,10 +583,10 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 				}
 			}
 			lock := s.keyLock(key)
-			if !lock.TryLock() {
+			if !lock.TryAcquire(1) {
 				t.Fatal("download retained the cache lock")
 			}
-			lock.Unlock()
+			lock.Release(1)
 			if err := CheckHeadroom(t.Context(), sweep, s.root, 12*mib); err != nil {
 				t.Fatalf("download retained its reservation: %v", err)
 			}

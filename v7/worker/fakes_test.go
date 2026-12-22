@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -52,6 +53,7 @@ type fakeAPI struct {
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
@@ -116,6 +118,10 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	}
 	f.results = append(f.results, r)
 	f.ev.add("complete")
+	if f.loseComplete {
+		f.loseComplete = false
+		return errOffline
+	}
 	return nil
 }
 
@@ -419,6 +425,8 @@ type fakeProber struct {
 	sample      contract.Sample
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 	entered     chan struct{} // receipt of a blocked read
+	hostGate    chan struct{} // set: Sample blocks here after its memory reading
+	pulse       bool          // a pressure event the next memory reading consumes
 	memoryReads int
 }
 
@@ -433,7 +441,26 @@ func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
 	}, nil
 }
 
-func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	s, err := p.read(ctx)
+	if err != nil {
+		return s, err
+	}
+	memory(s)
+	p.mu.Lock()
+	gate := p.hostGate
+	p.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return contract.Sample{}, ctx.Err()
+		}
+	}
+	return s, nil
+}
+
+func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	p.mu.Lock()
 	gate, entered := p.gate, p.entered
 	p.mu.Unlock()
@@ -450,16 +477,21 @@ func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
+	if p.pulse {
+		p.pulse = false
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].Pressure = true
+	}
 	s.At = p.clock.Now()
 	s.Owner.Pause = p.pause
 	return s, nil
 }
 
-func (p *fakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	p.memoryReads++
 	p.mu.Unlock()
-	return p.Sample(ctx, attempts)
+	return p.read(ctx)
 }
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
@@ -743,6 +775,19 @@ func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool)
 // until cond holds.
 func (h *harness) until(cond func() bool, advance bool) {
 	h.t.Helper()
+	h.wait(cond, advance, h.cycle)
+}
+
+// untilReleased waits for a release already delivered to finish. It does not
+// check in: the check-in that reports a release also forgets the attempt, so
+// one landing between two looks would hide the phase for good.
+func (h *harness) untilReleased(ref contract.AttemptRef, advance bool) {
+	h.t.Helper()
+	h.wait(h.phase(ref, contract.PhaseReleased), advance, func() {})
+}
+
+func (h *harness) wait(cond func() bool, advance bool, step func()) {
+	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
@@ -751,7 +796,7 @@ func (h *harness) until(cond func() bool, advance bool) {
 		if advance {
 			h.clock.Advance(firstPeriod)
 		}
-		h.cycle()
+		step()
 		time.Sleep(time.Millisecond)
 	}
 }

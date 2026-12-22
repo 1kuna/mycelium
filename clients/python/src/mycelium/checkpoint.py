@@ -57,12 +57,17 @@ _DEFAULT_INTERRUPTION_SECONDS = 2 * 60 * 60
 
 
 def _atomic_local(path: Path, data: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-        temporary = Path(stream.name)
-    temporary.replace(path)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(fd)

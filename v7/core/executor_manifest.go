@@ -38,28 +38,12 @@ type submissionInput struct {
 
 // Bind once to the exact base. A replayed submission key takes precedence
 // over registration and compilation failures, just as in Queue.Submit.
-func (s *submissionInput) bindRegistration(v *paged.View) error {
+func (s *submissionInput) bindRegistration(v *paged.View, registered *extensionRows) error {
 	ext, err := resolveExtension(&s.spec, func(name, version string) (string, error) {
 		if version == "" {
 			return store.LatestRegistration(v, name)
 		}
-		var c paged.Cursor
-		var digest bytes.Buffer
-		for {
-			var more bool
-			err := v.ReadStep(func(step *paged.View) error {
-				var mask uint8
-				var err error
-				mask, more, err = store.MatchNext(step, store.Extensions, &c, [2]string{"name", name}, [2]string{"version", version})
-				if err != nil || mask != 3 {
-					return err
-				}
-				return store.CopyColumn(step, store.Extensions, store.RowNumber(c.After), "id", &digest)
-			})
-			if err != nil || !more || digest.Len() != 0 {
-				return digest.String(), err
-			}
-		}
+		return registered.digest(v, name, version)
 	}, func(digest string) (*contract.Extension, error) { return demandExtension(v, digest) })
 	if errors.Is(err, paged.ErrMissing) {
 		err = unknownExtension(s.spec)
@@ -600,7 +584,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	}
 	// Validate the bounded request once per opening of the verified spool.
 	// A bound key still wins over preflight errors in start.
-	s.spec, err = prepare(s.submitted)
+	s.spec, err = s.submitted.PrepareJob()
 	s.preflight = contract.ValidationErrors(s.preflight, err)
 	s.declared = slices.Sorted(maps.Keys(s.submitted.Outputs))
 	s.shared = slices.Sorted(maps.Keys(s.submitted.SharedInputs))
@@ -1365,7 +1349,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 		}
 	}
 	if j.Parent == "" {
-		return observationRecipes{siblingRecipe(j.Spec), memoryWork(&j.Job)}, nil
+		return observationRecipes{j.Spec.SiblingRecipe(), memoryWork(&j.Job)}, nil
 	}
 	memory := memoryWork(&j.Job)
 	parent, err := loadJob(v, j.Parent)
@@ -1378,7 +1362,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 			return observationRecipes{}, err
 		}
 	}
-	return observationRecipes{siblingRecipe(parent.Spec), memory}, nil
+	return observationRecipes{parent.Spec.SiblingRecipe(), memory}, nil
 }
 
 func (e *executor) primeImportedRecipes(v *paged.View) error {

@@ -200,16 +200,23 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 // A fresh view supplies both the work to reconcile and the event cursor
 // after an interrupted subscription. Subscribe before starting any NAS I/O.
 func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointReader) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	v, err := q.View(ctx)
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	events, err := q.Events(ctx, v.Seq)
 	if err != nil {
+		cancel()
 		return err
 	}
+	// A member subscription can still hold a read slot after cancellation.
+	// Join it before the queue closes its store or we start another watch.
+	defer func() {
+		cancel()
+		for range events.Events {
+		}
+	}()
 	m.recordFailure(mirrorWatch, nil)
 	fresh := true
 	for {

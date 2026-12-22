@@ -29,6 +29,8 @@ for tool in go git python3 uv; do
     exit 1
   fi
 done
+# Don't silently skip the serving and agent tests in the locked gate.
+python3.11 -c 'import aiohttp, tomli_w'
 python3 - "$(go env GOVERSION)" <<'PYTHON'
 import re, sys
 version = re.match(r"go(\d+)\.(\d+)(?:\.(\d+))?", sys.argv[1])

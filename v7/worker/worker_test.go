@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,6 +147,9 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	model := filepath.Join(t.TempDir(), "model")
 	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": shared, "MYCE_MODEL_FIXTURE": model}}
 	d := start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })
+	// Check-ins while waiting for the supervisor must not record a main
+	// command start before the simulated runtime supplies its timestamp.
+	h.runner.waiting = true
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}) // lost on the way back
 	h.cycle()
@@ -155,13 +159,13 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}, contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	// Put the simulated runtime stamp on the worker's fake clock.
-	began := h.clock.Now()
-	h.w.mu.Lock()
-	h.w.attempts[ref1].mainAt = &began
-	h.w.mu.Unlock()
+	h.cycle() // force a check-in after the supervisor starts
+	p := h.runner.proc(0)
+	p.mu.Lock()
+	p.started = h.clock.Now()
+	p.mu.Unlock()
 	h.clock.Advance(4 * time.Second)
-	h.cycle() // the queue re-sends start until it sees the report
+	h.cycle() // first report after the main command starts
 	if n := h.runner.count(); n != 1 {
 		t.Fatalf("started %d times", n)
 	}
@@ -185,7 +189,7 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	h.cycle() // reports released once
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased {
 		t.Fatalf("released attempt not reported: %+v", r)
@@ -611,7 +615,7 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if h.runner.count() != 0 {
 		t.Fatal("a refused attempt ran")
 	}
@@ -699,7 +703,7 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 				proc.mu.Unlock()
 				h.clock.Advance(4 * time.Second)
 				h.w.mu.Lock()
-				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, false, false)
+				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, false)
 				overlap := h.w.attempts[ref1].reading.DeviceOverlap
 				h.w.mu.Unlock()
 				if !c.draining && overlap != 2*time.Second {
@@ -1374,6 +1378,39 @@ func TestOwnerStaysSavingJobMoves(t *testing.T) {
 
 // A restarted worker adopts a live tree and reports it with
 // previous_session; a tree that cannot be adopted is preserved.
+func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
+	h := newHarness(t)
+	h.runner.waiting = true // sidecar is authorizing before the main command
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Class = "interactive"
+		l.Env = map[string]string{contract.EnvAttemptProof: "required"}
+		l.Sidecars = []contract.Sidecar{{Name: "engine", Command: []string{"serve"}}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	proof := h.runner.spec(0).Env[contract.EnvAttemptProof]
+	if proof == "" || proof == "required" {
+		t.Fatal("worker did not issue a launch proof")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(proof)))
+	check := func() {
+		t.Helper()
+		h.cycle()
+		report, ok := h.report(ref1)
+		if !ok || report.LaunchProofSHA256 != digest || report.Started {
+			t.Fatal("missing launch proof while sidecar is waiting")
+		}
+		raw, err := os.ReadFile(recordPath(h.root, ref1))
+		if err != nil || strings.Contains(string(raw), proof) {
+			t.Fatal("expected a custody record containing only the digest")
+		}
+	}
+	check()
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	h.restart()
+	check()
+}
+
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -2270,6 +2307,31 @@ func restartPrivateInstall(t *testing.T, stage string) {
 	}
 }
 
+func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
+	h := newHarness(t)
+	h.api.loseComplete = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+
+	// The check-in proves transfer before the next retry of Complete.
+	release := contract.Directive{Ref: ref1, Action: contract.ActRelease, ResultAccepted: true}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{release}})
+	h.cycle()
+	h.untilReleased(ref1, true)
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("retained the accepted attempt's scratch: %v", err)
+	}
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if len(h.api.results) != 1 {
+		t.Fatalf("sent the accepted result %d times", len(h.api.results))
+	}
+}
+
 // A result settled before a restart is delivered by the next worker.
 func TestRestartDeliversSettledResult(t *testing.T) {
 	h := newHarness(t)
@@ -2405,6 +2467,45 @@ func TestRetentionRefusalResendsOutputs(t *testing.T) {
 
 // Outputs the command left broken are the job's fault; a file store that
 // refuses them for good is Mycelium's, a host fault the queue requeues.
+func TestCommandExitGuidance(t *testing.T) {
+	const missing = "ModuleNotFoundError: No module named 'private_name'\n"
+	// The spool can also contain preparation output from an older worker.
+	spool, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.close()
+	if _, err := io.WriteString(spool, missing+"ordinary exit\n"); err != nil || spool.commandHint(int64(len(missing))) != "" {
+		t.Fatalf("consulted preparation output: %v", err)
+	}
+	for _, c := range []struct{ log, output, want string }{
+		{"", missing, "Python"},
+		{"", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'private_name'\n", "Node"},
+		{"", "./private_name: error while loading shared libraries: private.so\n", "libraries"},
+		{"", "RuntimeError: CUDA error: no kernel image is available for execution on the device\n", "accelerator"},
+		{"none", missing, ""},
+		{"", missing + strings.Repeat("x", 16384) + "\nexit 1\n", ""},
+		{"", "other error in private_name\n", ""},
+	} {
+		h := newHarness(t)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Logs = c.log })}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		if _, err := io.WriteString(h.runner.spec(0).Logs, c.output); err != nil {
+			t.Fatal(err)
+		}
+		h.runner.proc(0).exit(contract.Exit{Code: 1})
+		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+		r, _ := h.api.result()
+		cause := r.Cause
+		if r.Success || r.Outcome != contract.OutcomeJobFault || cause == nil || cause.Class != "command_exit" ||
+			cause.ExitCode == nil || *cause.ExitCode != 1 || strings.Contains(cause.Reason, "private") ||
+			(c.want == "") != (cause.Reason == "") || !strings.Contains(cause.Reason, c.want) {
+			t.Fatalf("logs=%q want %q: %+v", c.log, c.want, cause)
+		}
+	}
+}
+
 func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -2673,8 +2774,10 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 }
 
 // writeGeneration writes generation gen as the helper does: its folder,
-// then the marker.
-func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte) {
+// then the marker. The running publisher may take the save as soon as the
+// marker exists, so a local failure meant to meet it goes in by spoil,
+// between the two.
+func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte, spoil ...func(dir string) error) {
 	t.Helper()
 	g := fmt.Sprintf("generation-%d", gen)
 	if err := os.MkdirAll(filepath.Join(dir, g), 0o700); err != nil {
@@ -2682,6 +2785,11 @@ func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte
 	}
 	if err := os.WriteFile(filepath.Join(dir, g, "state.json"), state, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range spoil {
+		if err := f(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":%d,"files":{"%s/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
 		contract.CheckpointProtocolFiles, gen, g, h.xfer.ref(string(state)).SHA256, len(state))
@@ -2710,13 +2818,12 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	spec := h.runner.spec(0)
 	dir := spec.Dirs.Checkpoint
-	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
-	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
-	// The generation's folder can't be read now.
-	if err := os.Chmod(filepath.Join(dir, "generation-3"), 0); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+	// The generation's folder can't be read.
+	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), func(dir string) error {
+		return os.Chmod(filepath.Join(dir, "generation-3"), 0)
+	})
+	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
@@ -2762,11 +2869,8 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 			dir := spec.Dirs.Checkpoint
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: contract.StopPreempt}}})
 			h.cycle()
-			writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
-			if err := c.spoil(dir); err != nil {
-				t.Fatal(err)
-			}
 			t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+			writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), c.spoil)
 			h.runner.proc(0).exit(contract.Exit{Code: 0, Signaled: false})
 			if c.fix != nil {
 				h.until(func() bool {
@@ -2827,7 +2931,7 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("the attempt's files were removed: %v", err)
 	}
@@ -3013,7 +3117,7 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	h.api.push(contract.CheckinReply{Leaving: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.untilReleased(ref1, false)
 	if leaving() {
 		t.Fatal("left before the queue acknowledged the release")
 	}
@@ -3146,26 +3250,35 @@ func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 // installed later is reported when a reply asks for it again.
 func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h := newHarness(t)
+	check := func() {
+		h.cycle()
+		h.w.mu.Lock()
+		done := h.w.toolCheck
+		h.w.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
 	h.cycle()
 	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || len(inv.ToolsAsked) != 0 {
 		t.Fatalf("first inventory %+v", inv)
 	}
 	h.api.push(contract.CheckinReply{Tools: []string{"myce-no-such-tool"}})
-	h.cycle()
+	check()
 	h.cycle()
 	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || !slices.Equal(inv.ToolsAsked, []string{"myce-no-such-tool"}) {
 		t.Fatalf("negative answer %+v", inv)
 	}
 	asked := contract.CheckinReply{Tools: []string{"myce-no-such-tool", "sh"}}
 	h.api.push(asked)
-	h.cycle() // the queue asks
+	check()   // the queue asks
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"sh"}) || !slices.Equal(inv.ToolsAsked, asked.Tools) {
 		t.Fatalf("answer %+v", inv)
 	}
 	h.api.push(asked, asked)
-	h.cycle()
-	h.cycle()
+	check()
+	check()
 	if inv := h.api.last().Inventory; inv != nil {
 		t.Fatalf("an unchanged answer was sent again: %+v", inv)
 	}
@@ -3175,16 +3288,104 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	h.api.push(asked)
-	h.cycle() // the queue asks again
+	check()   // the queue asks again
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"myce-no-such-tool", "sh"}) {
 		t.Fatalf("a tool installed later: %+v", inv)
 	}
 }
 
-type laneToolResults map[string][]string
+func TestToolReplacementOnJobPathCannotReuseServiceComparison(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable search")
+	}
+	service, project := t.TempDir(), t.TempDir()
+	const name = "trial-compiler"
+	for _, dir := range []string{service, project} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", service+":"+os.Getenv("PATH"))
+	h := newHarness(t)
+	h.w.inventory.Fingerprint = "machine"
+	req := env.ToolCheck{Names: []string{name}}
+	before := h.w.probeTools(h.ctx, req)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Env = map[string]string{"PATH": project + ":" + os.Getenv("PATH")}
+		l.Variant.Tools, l.Variant.CompareTools = req.Names, true
+		l.ComparisonFingerprint = before.ComparisonFingerprint(l.Variant)
+	})}})
+	h.cycle()
+	h.until(func() bool { return h.runner.count() != 0 || h.phase(ref1, contract.PhaseRefused)() }, false)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Cause == nil || report.Cause.Code != "tool_path_conflict" || h.runner.count() != 0 {
+		t.Fatalf("shadowed compiler ran or lost refusal: %+v", report)
+	}
+	if after := h.w.probeTools(h.ctx, req); after.ToolVersions[name] != before.ToolVersions[name] {
+		t.Fatal("job-specific compiler polluted the worker inventory")
+	}
+}
 
-func (p laneToolResults) LaneTools(context.Context, []string) map[string][]string { return p }
+func TestToolReplacementRefusesStaleComparisonBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	name := "trial-compiler"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(dir, name)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(path, []byte("before"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.w.inventory.Fingerprint = "machine"
+	req := env.ToolCheck{Names: []string{name}}
+	before := h.w.probeTools(h.ctx, req)
+	if before.ToolVersions[name] == "" {
+		t.Fatal("no executable revision")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep identity, size and mtime. Metadata alone is insufficient at launch.
+	if err := os.WriteFile(path, []byte("update"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Tools, l.Variant.CompareTools = req.Names, true
+		l.ComparisonFingerprint = before.ComparisonFingerprint(l.Variant)
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Cause == nil || report.Cause.Code != contract.CauseImplementationChanged || h.runner.count() != 0 {
+		t.Fatalf("changed executable ran or lost refusal: %+v", report)
+	}
+	after := h.w.probeTools(h.ctx, req)
+	if after.ToolVersions[name] == "" || after.ToolVersions[name] == before.ToolVersions[name] {
+		t.Fatal("replacement was not published separately from the frozen inventory")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	removed := h.w.probeTools(h.ctx, req)
+	if slices.Contains(removed.Tools, name) || !slices.Contains(removed.ToolsAsked, name) || removed.ToolVersions[name] != "" {
+		t.Fatal("removed compiler remained eligible")
+	}
+}
+
+type laneToolResults map[string]map[string]string
+
+func (p laneToolResults) LaneTools(context.Context, env.ToolCheck) map[string]map[string]string {
+	return p
+}
 
 func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	h := newHarness(t)
@@ -3194,7 +3395,7 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	}
 	h.w.sentInv = true
 	asked := []string{"tar"}
-	h.w.answerLaneTools(laneToolResults{"windows": nil}, asked)
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil}, env.ToolCheck{Names: asked})
 	lanes := h.w.inventory.Lanes
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
@@ -3203,7 +3404,7 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
 	}
 	h.w.sentInv = true
-	h.w.answerLaneTools(laneToolResults{"windows": nil, "linux": asked}, asked)
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil, "linux": {"tar": "guest"}}, env.ToolCheck{Names: asked})
 	lanes = h.w.inventory.Lanes
 	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
 		t.Fatalf("both lanes answered: %+v", lanes)
@@ -4725,10 +4926,10 @@ variants:
 				reply.Needed = nil
 			}
 			w.mu.Lock()
-			w.prepFailures = map[string]contract.EnvironmentPreparation{"retry": {PrepareID: "failure"}}
+			w.prepReports = map[string]contract.EnvironmentPreparation{"retry": {PrepareID: "failure"}}
 			w.mu.Unlock()
 			w.applyPreparation(contract.CheckinReply{Demand: reply.Demand, ReleasePreparations: map[string]string{key: "older", "retry": "older"}})
-			if prep.ctx.Err() != nil || len(w.prepFailures) != 1 {
+			if prep.ctx.Err() != nil || len(w.prepReports) != 1 {
 				t.Fatal("stale release or pending download stopped a live preparation")
 			}
 			if reply.ReleasePreparations[key] != "request" {
@@ -4740,7 +4941,7 @@ variants:
 				t.Fatal("builder still occupied")
 			}
 			<-prep.done
-			if len(w.prepFailures) != 0 {
+			if len(w.prepReports) != 0 {
 				t.Fatal("retained released retry")
 			}
 			const gb = 1 << 30
@@ -4836,10 +5037,28 @@ func TestEnvironmentCacheMissWithdrawsPublication(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
 		FreeBytes: 50 << 30, RoomBytes: 15 << 30}}
-	h.w.cfg.Envs = publishedRecipes{keys: []string{"missing", "other"}}
-	h.w.observe(h.ctx, true)
 	cache := env.New(t.TempDir(), nil, h.runner)
-	_, err := cache.Prepare(t.Context(), contract.EnvRequest{CacheOnly: true, Recipe: contract.EnvironmentRecipe{Key: "missing"}})
+	h.w.cfg.Envs = cache
+	publish := func(name string) contract.EnvironmentRecipe {
+		t.Helper()
+		r := contract.EnvironmentRecipe{Binary: name, Files: map[string][]byte{"extension/" + name: []byte("fixture")}}
+		r.Key = env.RecipeKey(r)
+		act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Release(act.Key)
+		return r
+	}
+	missing, other := publish("missing"), publish("other")
+	h.w.observe(h.ctx, true)
+	if err := cache.Remove(t.Context(), missing.Key); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(h.w.checkin().Ready, missing.Key) {
+		t.Fatal("expected a stale publication before the refusal")
+	}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{CacheOnly: true, Recipe: missing})
 	if err == nil {
 		t.Fatal("missing cache was acquired")
 	}
@@ -4848,7 +5067,7 @@ func TestEnvironmentCacheMissWithdrawsPublication(t *testing.T) {
 	h.w.attempts[ref1] = a
 	h.w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err)
 	c := h.w.checkin()
-	if !slices.Equal(c.Ready, []string{"other"}) || len(c.Attempts) != 1 || c.Attempts[0].Cause == nil ||
+	if !slices.Equal(c.Ready, []string{other.Key}) || len(c.Attempts) != 1 || c.Attempts[0].Cause == nil ||
 		c.Attempts[0].Cause.DetailCode != contract.EnvironmentCacheMiss {
 		t.Fatalf("missing recipe was not withdrawn with the refusal: ready %v, reports %+v", c.Ready, c.Attempts)
 	}

@@ -114,9 +114,25 @@ func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string, invalidate
 	return nil
 }
 
+// ViewProbe carries only the storage and isolation needed to test a view.
+// A disposable probe never needs the job's recipe, credentials or callbacks.
+type ViewProbe struct {
+	CacheRoot, ViewRoot, ViewLeaseRoot, Isolation string
+}
+
+func (p ViewProbe) Run(ctx context.Context, runner contract.Runner) error {
+	c := newCacheAt(p.CacheRoot, nil, runner, contract.SystemClock{})
+	return c.probeView(ctx, contract.EnvRequest{
+		ViewRoot: p.ViewRoot, ViewLeaseRoot: p.ViewLeaseRoot, Isolation: p.Isolation,
+	})
+}
+
 // probeView checks both volumes before starting a cold build. The sample
 // file forces Linux's reflink probe to exercise a real file.
 func (c *Cache) probeView(ctx context.Context, req contract.EnvRequest) (err error) {
+	if tools := c.buildTools; tools != nil && tools.DevViewProbe != nil {
+		return tools.DevViewProbe(ctx, ViewProbe{c.root, req.ViewRoot, req.ViewLeaseRoot, req.Isolation})
+	}
 	probes := filepath.Join(c.root, publicBuilds)
 	if err := os.MkdirAll(probes, 0700); err != nil {
 		return err

@@ -2,6 +2,8 @@ package contract
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path"
 	"slices"
@@ -9,6 +11,13 @@ import (
 )
 
 const WorkerDataEphemeral = "ephemeral"
+
+// TrialIdentity lets a retry find a pending or failed qualification.
+// Neither value is evidence about what the worker actually ran.
+type TrialIdentity struct {
+	Scope    string `json:"scope"`    // invocation, route and implementation
+	Revision string `json:"revision"` // changes on requalification after rollback
+}
 
 // Spec is the job submission body of POST /api/jobs, field for field the
 // r6.77 wire form. The queue decodes it with unknown fields refused
@@ -39,9 +48,14 @@ type Spec struct {
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
 	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
 
-	Files          FileManifest             `json:"files,omitempty" yaml:"files,omitempty"`
-	Inputs         map[string]string        `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	Outputs        map[string]string        `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
+	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	// Reference names the expected results of this exact invocation. Only
+	// their identities travel. Reference bytes are never staged or retained.
+	Reference      FileManifest             `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly   bool                     `json:"verified_only,omitempty" yaml:"-"`
+	Trial          *TrialIdentity           `json:"trial,omitempty" yaml:"-"`
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
@@ -80,14 +94,74 @@ type Spec struct {
 	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
 
 	// Client-set.
-	AuthoringOrigin     string `json:"authoring_origin,omitempty" yaml:"-"`
-	ReplicaDrainSeconds int    `json:"replica_drain_seconds,omitempty" yaml:"-"`
-	PrepareSource       bool   `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory       string `json:"profile_memory,omitempty" yaml:"-"`
+	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
+	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
+	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
+	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
 	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+// PlacementCost estimates service after setup. A resident may live long
+// past the request being priced, so this never supplies a wall time.
+// Version 1 is advisory. Version 2 binds one exclusive card and covers each
+// allowed number of other host holders, starting at zero in ascending order.
+type PlacementCost struct {
+	Version int             `json:"version"`
+	Rows    []PlacementTime `json:"rows"`
+}
+
+// HostLimit includes the resident itself. Zero leaves sharing unrestricted.
+func (c *PlacementCost) HostLimit() int {
+	if c != nil && c.Version == 2 {
+		return len(c.Rows)
+	}
+	return 0
+}
+
+// HostPeers counts other holders on the machine, including DevicePeers.
+// A CPU route leaves Device and Fingerprint empty.
+type PlacementTime struct {
+	Machine     string `json:"machine"`
+	Inventory   string `json:"inventory"`
+	Variant     int    `json:"variant"`
+	Device      string `json:"device,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	HostPeers   int    `json:"host_peers"`
+	DevicePeers int    `json:"device_peers"`
+	LowUS       int64  `json:"low_us"`
+	HighUS      int64  `json:"high_us"`
+}
+
+// ComparisonWork binds the result policy to the complete frozen invocation.
+// The scheduler adds the concrete execution target and the worker identity.
+// A new key, priority or narrower list of backends can reuse the same proof.
+func (s Spec) ComparisonWork() WorkKey {
+	data, _ := json.Marshal(struct {
+		Project, Isolation, WorkerData string
+		PrepareSource                  bool
+		Run                            RunSpec
+		Environment                    Environment
+		Files, Reference               FileManifest
+		Outputs                        map[string]string
+		Tools                          []string
+		Cores                          int
+		Network                        bool
+	}{s.Project, s.Isolation, s.WorkerData, s.PrepareSource, s.Run, s.Environment,
+		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+	sum := sha256.Sum256(data)
+	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
+}
+
+// ColdRAMLimit is the explicit cap eligible for first-run admission.
+func (s *Spec) ColdRAMLimit() uint64 {
+	if limit := s.MemoryLimitGB; limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
+		return uint64(*limit * (1 << 30))
+	}
+	return 0
 }
 
 // public keeps the spec fields r6.77's status projection kept: identity,
@@ -132,8 +206,8 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "wall_time",
+	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
 type RunSpec struct {
@@ -142,6 +216,9 @@ type RunSpec struct {
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []Sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
 	MemoryGB float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+
+	// PlatformTools augments the common tools for each native build route.
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type Sidecar struct {
@@ -186,6 +263,12 @@ type ResourceNeeds struct {
 	GPU               *GPUSelection `json:"gpu,omitempty" yaml:"gpu,omitempty"`
 	Tools             []string      `json:"tools,omitempty" yaml:"tools,omitempty"`
 	Network           bool          `json:"network,omitempty" yaml:"network,omitempty"`
+}
+
+// RequiresDevice distinguishes a hard requirement from a list of supported
+// platforms. Explicit CPU fallback can relax a selector, never a pin or minimum.
+func (n ResourceNeeds) RequiresDevice(allowCPUFallback bool) bool {
+	return n.MinDeviceMemoryGB > 0 || n.GPU != nil && (!allowCPUFallback || len(n.GPU.Devices) > 0)
 }
 
 // Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in

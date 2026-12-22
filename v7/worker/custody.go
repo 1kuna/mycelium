@@ -28,6 +28,7 @@ type record struct {
 	Ref                   contract.AttemptRef       `json:"ref"`
 	Session               string                    `json:"session"` // the worker session the queue holds it under
 	Launch                contract.Launch           `json:"launch"`
+	LaunchProofSHA256     string                    `json:"launch_proof_sha256,omitempty"`
 	Dirs                  contract.AttemptDirs      `json:"dirs"`
 	Granted               time.Time                 `json:"granted"`
 	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started

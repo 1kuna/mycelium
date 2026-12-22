@@ -203,7 +203,7 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 		for vi, source := range j.v.Variants {
 			target := contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
 			v := ported(source, target)
-			e := coldEstimate(&v, m)
+			e := coldEstimate(j.v, v, m)
 			on := m
 			if platform != "cpu" {
 				on, _ = m.withDiskRoom(j.v, v)
@@ -255,7 +255,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 // unless a higher-ranked head distinguishes between the cards.
 func (p *pass) opportunityCards(r *route) []*device {
 	cards := r.m.freeCards(r, nil)
-	if len(r.failedSets) == 0 && len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
+	if !r.restrictedSets() && len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.protects(r.j) }) {
 		return cards
 	}
 	alternative := *r

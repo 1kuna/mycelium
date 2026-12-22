@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -954,8 +955,10 @@ type viewQueue struct {
 }
 
 func (q viewQueue) View(context.Context) (contract.View, error) { return q.v, nil }
-func (q viewQueue) Events(context.Context, uint64) (contract.EventStream, error) {
-	return contract.EventStream{Events: make(chan contract.Event)}, nil
+func (q viewQueue) Events(ctx context.Context, _ uint64) (contract.EventStream, error) {
+	events := make(chan contract.Event)
+	context.AfterFunc(ctx, func() { close(events) })
+	return contract.EventStream{Events: events}, nil
 }
 
 // A failing NAS shows in status and is retried on the mirror's own timer,
@@ -1013,6 +1016,28 @@ func (q *refusingQueue) View(ctx context.Context) (contract.View, error) {
 
 func (q *refusingQueue) Events(context.Context, uint64) (contract.EventStream, error) {
 	return contract.EventStream{Events: q.events}, nil
+}
+
+func TestMirrorWaitsForSubscriptionRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := &refusingQueue{events: make(chan contract.Event)}
+		m := NewMirror(nil, t.TempDir(), contract.SystemClock{}, nil)
+		done := make(chan error, 1)
+		go func() { done <- m.Run(ctx, q) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("mirror returned with an event reader still holding the store")
+		default:
+		}
+		close(q.events)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestMirrorFloorIgnoresJobEventsUntilRetry(t *testing.T) {
@@ -1128,6 +1153,7 @@ func TestMirrorOutlastsRefusedReads(t *testing.T) {
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
 	q := &refusingQueue{viewQueue: viewQueue{v: contract.View{Jobs: []contract.Job{job}}}, events: make(chan contract.Event, 1)}
+	context.AfterFunc(ctx, func() { close(q.events) })
 	q.refuses.Store(2)
 	ran := make(chan error, 1)
 	go func() { ran <- m.Run(ctx, q) }()
@@ -1180,11 +1206,11 @@ func (q *endedMirrorQueue) View(ctx context.Context) (contract.View, error) {
 	return q.viewQueue.View(ctx)
 }
 
-func (q *endedMirrorQueue) Events(context.Context, uint64) (contract.EventStream, error) {
-	events := make(chan contract.Event)
+func (q *endedMirrorQueue) Events(ctx context.Context, seq uint64) (contract.EventStream, error) {
 	if q.subscribed.Swap(true) {
-		return contract.EventStream{Events: events}, nil
+		return q.viewQueue.Events(ctx, seq)
 	}
+	events := make(chan contract.Event)
 	ended := make(chan error, 1)
 	ended <- errors.New("event index read failed")
 	close(ended)

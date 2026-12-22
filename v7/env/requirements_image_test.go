@@ -235,7 +235,9 @@ func TestNativeRegistryWheelSelection(t *testing.T) {
 	}
 	root := t.TempDir()
 	recipe := pythonRequirements("cryptography==45.0.7\n")
-	recipe.Python = run(t, root, "python3", "-c", "import platform; print(platform.python_version())")
+	// The withdrawal test needs both the cp37 and cp311 ABI3 wheels.
+	// An older system Python can select only the first one.
+	recipe.Python = "3.12"
 	recipe.Key = publicRecipeKey(recipe)
 	sweep := &sweeper{}
 	prepare := func(runner contract.Runner) marker {

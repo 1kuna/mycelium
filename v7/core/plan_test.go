@@ -14,6 +14,232 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestPortableReferencePlacement(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	s := spec("measure", "input")
+	s.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(3)}
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	// A waiter can resolve again as soon as completion commits, before
+	// the background planning pass has incorporated the trial.
+	complete := func(machine, session string, attempt contract.AttemptRef, result contract.FileRef) {
+		t.Helper()
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		must(t, e.complete(machine, session, attempt, true, "", contract.FileManifest{"result": result}))
+		view, err := e.q.View(e.ctx)
+		must(t, err)
+		variants, err := cpuVariants(s, nil)
+		must(t, err)
+		for _, host := range view.Machines {
+			if host.ID == machine {
+				est := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, variants[0], host)
+				got := est.Comparisons.For(nil)
+				if got.Fingerprint == "" || got.Matched != (result == s.Reference["result"]) {
+					t.Fatalf("stale comparison after completion on %s: %+v", machine, got)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing machine %s", machine)
+	}
+	// An exit of zero with the wrong bytes must not publish an accepted
+	// output, retry the command or qualify the machine.
+	j := e.submit(s)
+	a := e.start("a", "one")
+	complete("a", "one", a, ref(4))
+	if got := e.job(j.ID); got.State != contract.StateFailed ||
+		got.DiagnosticCode != "reference_mismatch" || len(got.OutputRefs) != 0 || got.Starts != 1 {
+		t.Fatalf("mismatch: %+v", got)
+	}
+	e.reopen()
+	e.checkin("a", "one")
+	e.checkin("b", "two")
+	j = e.submit(s)
+	a = e.start("b", "two")
+	complete("b", "two", a, ref(3))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.OutputRefs["result"] != ref(3) {
+		t.Fatalf("matched: %+v", got)
+	}
+	e.reopen()
+	e.checkin("a", "one")
+	e.checkin("b", "two")
+	e.checkin("c", "three")
+	s.VerifiedOnly = true
+	j = e.submit(s)
+	e.tick()
+	if got := find(e.checkin("b", "two"), contract.ActStart); got == nil || got.Ref.Job != j.ID {
+		t.Fatalf("missing verified grant: %+v", e.job(j.ID))
+	}
+	must(t, e.complete("b", "two", contract.AttemptRef{Job: j.ID, Attempt: 1}, true, "", s.Reference))
+	for _, change := range []string{"input", ".myce-source.tar", "environment", "command", "reference", "driver"} {
+		next := s
+		switch change {
+		case "input", ".myce-source.tar":
+			next.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}
+			next.Files[change] = ref(4)
+		case "command":
+			next.Run.Command = []string{"other"}
+		case "environment":
+			next.Environment.Python = "3.14"
+		case "reference":
+			next.Reference = contract.FileManifest{"result": ref(4)}
+		case "driver":
+			inv := inventory
+			inv.Fingerprint = "updated"
+			e.checkinInventory(e.clock.Now(), "b", "two", inv)
+		}
+		job := e.submit(next)
+		e.tick()
+		if got := e.job(job.ID); got.Attempt != 0 || got.State == contract.StateRunning {
+			t.Fatalf("%s change reused verification: %+v", change, got)
+		}
+	}
+	// Restoring the original driver makes the last waiting job eligible.
+	a = e.start("b", "two")
+	// A failure committed while a pass learns must invalidate its match
+	// before the next verified job can start, even without a restart.
+	q := e.q
+	var completeErr error
+	func() {
+		q.planMu.Lock()
+		defer q.planMu.Unlock()
+		j = e.submit(s)
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.estimator = nil
+		failOnce := sync.OnceFunc(func() {
+			completeErr = q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "b", Session: "two", Released: true,
+				Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract"}})
+		})
+		q.cfg.Learn = func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator {
+			failOnce()
+			return learn.Build(prior, obs, now)
+		}
+	}()
+	e.tick()
+	must(t, completeErr)
+	if got := e.job(j.ID); got.Attempt != 0 {
+		t.Fatalf("granted on a comparison revoked during planning: %+v", got)
+	}
+	if got := e.job(a.Job); got.State != contract.StateFailed {
+		t.Fatalf("missing output: %+v", got)
+	}
+	e.reopen()
+	e.checkin("b", "two")
+	j = e.submit(s)
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 0 {
+		t.Fatalf("missing output did not withdraw evidence: %+v", got)
+	}
+}
+
+func TestPortableTrialRetryAfterRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	s := spec("compile")
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(1)}
+	s.SubmissionKey = "one-trial"
+	s.Trial = &contract.TrialIdentity{Scope: ref(3).SHA256, Revision: ref(2).SHA256}
+	if s.ValidateJob() == nil {
+		t.Fatal("accepted an unpinned trial")
+	}
+	v, err := cpuVariants(s, nil)
+	must(t, err)
+	s.AllowedMachines, s.Targets = []string{"a"}, []contract.ExecutionTarget{v[0].Target}
+	s.RequirementReasons = map[string]string{"host": "architecture: compare native command"}
+	e.blobs.add(ref(1))
+	j := e.submit(s)
+	a := e.start("a", "one")
+	e.reopen()
+	e.checkin("a", "one", running(a))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "a", Session: "one", Released: true,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "command_exit"}}))
+	e.reopen()
+	e.checkin("a", "one")
+	view, err := e.q.View(e.ctx)
+	must(t, err)
+	m := view.Machines[0]
+	got := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, v[0], m)
+	failed := got.Superseded.For(nil)
+	if len(got.Comparisons) != 0 || failed.Failed == nil || failed.Failed.Job != j.ID ||
+		failed.TrialRevision(m.Inventory.ComparisonFingerprint(v[0])) != s.Trial.Revision {
+		t.Fatalf("failed trial changed identity or produced a verdict: %+v", got)
+	}
+	if again := e.submit(s); again.ID != j.ID || again.Public().Spec.Trial != nil || again.Starts != 1 {
+		t.Fatalf("unexpected recovery: %+v", again)
+	}
+}
+
+func TestPortableTrialChangedInFlight(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].FirstRunHost = 1 << 30
+		return vs, err
+	}
+	e.reopen()
+	s := spec("compile")
+	s.Needs.Tools = []string{"cc"}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(1)}
+	e.blobs.add(ref(1))
+	job := e.submit(s)
+	inv := inventory
+	inv.Tools = s.Needs.Tools
+	inv.ToolVersions = map[string]string{"cc": "original"}
+	report := func(r ...contract.AttemptReport) contract.CheckinReply {
+		return e.checkinInventory(e.clock.Now(), "a", "one", inv, r...)
+	}
+	report()
+	e.tick()
+	start := find(report(), contract.ActStart)
+	if start == nil {
+		t.Fatal("missing trial")
+	}
+	report(running(start.Ref))
+	peer := e.submit(s)
+	e.tick()
+	second := find(report(running(start.Ref)), contract.ActStart)
+	if second == nil || second.Ref.Job != peer.ID {
+		t.Fatalf("missing overlapping trial: %+v", e.job(peer.ID))
+	}
+	inv.ToolVersions = map[string]string{"cc": "replacement"}
+	report(running(start.Ref), running(second.Ref))
+	must(t, e.complete("a", "one", start.Ref, true, "", s.Reference))
+	if e.job(job.ID).State != contract.StateSucceeded {
+		t.Fatal("a matching output must still complete its job")
+	}
+	e.reopen()
+	// The other trial spanned the same change, but its completion
+	// sees the original compiler after a restart and rollback.
+	inv.ToolVersions = map[string]string{"cc": "original"}
+	report(running(second.Ref))
+	must(t, e.complete("a", "one", second.Ref, true, "", s.Reference))
+	if e.job(peer.ID).State != contract.StateSucceeded {
+		t.Fatal("rollback must not discard a matching output")
+	}
+	for _, version := range []string{"replacement", "original"} {
+		inv.ToolVersions = map[string]string{"cc": version}
+		report()
+		e.tick()
+		view, err := e.q.View(e.ctx)
+		must(t, err)
+		variants, err := cpuVariants(s, nil)
+		must(t, err)
+		estimate := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, variants[0], view.Machines[0])
+		if len(estimate.Comparisons) != 0 || estimate.Superseded.For(nil).Trial != peer.ID {
+			t.Fatalf("%s: result authorized an implementation or stranded the trial: %+v", version, estimate)
+		}
+	}
+}
+
 func TestCommandAgeAtFirstReport(t *testing.T) {
 	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
 		t.Run(elapsed.String(), func(t *testing.T) {
@@ -53,9 +279,41 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 }
 
 func TestPreparedLaunchSurvivesRestart(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { checkPreparedRestart(t, false) })
+	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
+}
+
+func checkPreparedRestart(t *testing.T, retained bool) {
 	e := newEnv(t)
+	if retained {
+		e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+			vs, err := cpuVariants(s, x)
+			vs[0].Environment = &contract.EnvironmentRecipe{Key: "cached"}
+			return vs, err
+		}
+	}
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	ready := func() contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory,
+			Ready: []string{"cached"}, Sample: contract.Sample{At: t0, FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
 	e.submit(spec("compute"))
-	ref := e.start("m1", "s1")
+	ready()
+	e.tick()
+	start := find(ready(), contract.ActStart)
+	if start == nil {
+		t.Fatal("expected prepared grant")
+	}
+	ref := start.Ref
+	e.checkin("m1", "s1", running(ref))
+	e.reopen()
 	exit := 0
 	if err := e.q.Complete(e.ctx, contract.AttemptResult{
 		Ref: ref, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &exit,
@@ -68,14 +326,13 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	if got := e.job(ref.Job).WorkerSetup; got == nil || *got != want {
 		t.Fatalf("worker setup after restart: %+v, want %+v", got, want)
 	}
-	if o := e.lastObs(); !o.Prepared || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
+	if o := e.lastObs(); !o.Prepared || o.ReadyEnvironment != retained || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
 	// The worker has the same prepared route. Preserve its measured launch
 	// cost through another reopen, before it reports starting the command.
-	e.q.cfg.Planner, e.q.cfg.Learn = plan.New(), learn.Build
 	e.submit(spec("compute"))
-	e.checkin("m1", "s1")
+	ready()
 	e.tick()
 	e.reopen()
 	s := e.q.snapshot()
@@ -173,6 +430,22 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	if p := plan.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
 		t.Fatalf("expected faster launch despite missing input: %+v", p.Starts)
 	}
+	// On isolated builders, only the image key is warm. A stale
+	// non-isolated environment must not hide a missing build.
+	image := v
+	image.Environment = &contract.EnvironmentRecipe{Key: "plain", ImageKey: "image"}
+	warm := contract.Snapshot{Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a}}
+	warm.Jobs[0].Variants = []contract.Variant{image}
+	warm.Machines[0].Inventory.IsolatedEnvironmentBuilds = "ready"
+	launches[0].ReadyEnvironment = true
+	for _, key := range []string{"image", "plain"} {
+		warm.Machines[0].Ready = []string{key}
+		fillEstimates(&warm, learn.Build(nil, launches[:1], t0))
+		got := warm.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup
+		if key == "image" && got != 101*time.Second || key == "plain" && got != contract.Unknown {
+			t.Errorf("ready %s: setup %v", key, got)
+		}
+	}
 	s.Jobs[0].Inputs = append(j.Inputs, "unsized-model")
 	fillEstimates(&s, learn.Build(nil, history, t0))
 	if got := s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup; got != 100*time.Second {
@@ -187,6 +460,75 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	}
 }
 
+func TestPlacementPricesSnapshotTransfers(t *testing.T) {
+	e := newEnv(t)
+	const mb = 1 << 20
+	file := ref(1)
+	file.SizeBytes = 2 * mb
+	source := &store.Job{ID: "cold"}
+	source.Spec.Files = contract.FileManifest{"command": file}
+	source.Spec.ModelSnapshots = map[string]contract.ModelSnapshot{"a": {Repo: "a"}, "b": {Repo: "b"}}
+	keys := contract.InputKeys(nil, nil, source.Spec.ModelSnapshots)
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
+	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerRound(1).Sample}
+	rate := contract.Observation{Work: "other", Machine: m.ID, Platform: inventory.Kind,
+		Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
+		Setup: time.Second, Staging: time.Second, StagedBytes: mb}
+	estimate := func(cached []string, bytes uint64, want time.Duration, history ...contract.Observation) {
+		t.Helper()
+		j := e.q.jobView(source, nil)
+		j.Class, j.Project, j.Ready, j.State, j.Variants = "experiment", "p", true, contract.StateQueued, []contract.Variant{v}
+		m.Cached = cached
+		s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{m}}
+		fillEstimates(&s, learn.Build(nil, append([]contract.Observation{rate}, history...), t0))
+		got := s.Jobs[0].Estimates[contract.RouteKey{Machine: m.ID}]
+		if got.Setup != want || got.MissingBytes != bytes {
+			t.Errorf("setup %v for %d bytes, want %v for %d", got.Setup, got.MissingBytes, want, bytes)
+		}
+		quote := plan.PreviewReplicas(s, 1)[0]
+		if !quote.Ready || quote.MissingBytes != bytes || (quote.SetupUS == nil) != (want == contract.Unknown) ||
+			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
+			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
+		}
+		if p := plan.New().Plan(s); len(p.Starts) != 1 {
+			t.Errorf("available room must stay usable even without a forecast: %+v", p.Reasons)
+		} else if at := p.Starts[0].ForecastStart; want == contract.Unknown && !at.IsZero() || want != contract.Unknown && !at.Equal(t0.Add(want)) {
+			t.Errorf("grant advertised command start %v for setup %v", at, want)
+		}
+	}
+	// A measured transfer rate cannot turn the small command into a price
+	// for its two unknown snapshots. Cache hits are evidence only for shared work.
+	estimate(nil, 2*mb, contract.Unknown)
+	estimate(keys, 2*mb, 2*time.Second)
+	prior := rate
+	prior.Work = e.q.work(source)
+	prior.StagedBytes, prior.Staging, prior.Setup = 0, 0, 0
+	estimate(nil, 2*mb, contract.Unknown, prior) // a warm run says nothing about a cold transfer
+	prior.StagedBytes = mb
+	estimate([]string{contract.FileKey(file)}, 0, contract.Unknown, prior)
+	source.Spec.WorkerData = contract.WorkerDataEphemeral
+	estimate(keys, 2*mb, contract.Unknown)
+	prior.Work = e.q.work(source)
+	prior.StagedBytes, prior.Setup, prior.Staging = 22*mb, 22*time.Second, 22*time.Second
+	estimate(keys, 2*mb, 22*time.Second, prior)
+	// Two copies of the command and one aggregate model declaration.
+	source.Spec.Disk = &contract.DiskNeeds{InputBytes: 24 * mb}
+	estimate(keys, 22*mb, 22*time.Second)
+	source.Spec.WorkerData = ""
+	estimate(nil, 22*mb, 22*time.Second)
+	estimate(keys, 2*mb, 2*time.Second)
+	estimate(keys[:1], 2*mb, contract.Unknown)
+	source.PagedFileBytes = 3 * mb
+	estimate(nil, 19*mb, 19*time.Second)
+	estimate(keys, 5*mb, 5*time.Second)
+	source.PagedFileBytes = 0
+	source.Spec.Files, source.Spec.Disk = nil, nil
+	estimate(nil, 0, contract.Unknown)
+	estimate(keys, 0, 0)
+	source.Spec.ModelSnapshots, source.PagedFileBytes = nil, 7*mb
+	estimate(nil, 7*mb, 7*time.Second)
+}
+
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	source := &store.Job{}
 	source.Spec.SharedInputs = map[string]contract.SharedInput{"data": {
@@ -194,7 +536,7 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	}}
 	j := contract.JobView{Inputs: inputKeys(source), PriceInputs: true}
 	setDisk(&j, source)
-	if got := estimateInput(&j, nil).MissingBytes; got != 100 {
+	if got := j.EstimateInput(nil).MissingBytes; got != 100 {
 		t.Fatalf("archive transfer includes expansion: %d", got)
 	}
 	// The prewarm stage embeds SetupDisk in the committed plan. Pricing
@@ -208,6 +550,31 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	if err != nil || string(got) != string(want) {
 		t.Fatalf("changed prewarm disk encoding: %s, want %s (%v)", got, want, err)
 	}
+}
+
+func TestRankStopHistory(t *testing.T) {
+	e := newEnv(t)
+	low := spec("long")
+	low.JobPriority, low.Preemptible = "low", true
+	job := e.submit(low)
+	ref := e.start("m1", "s1")
+	other := spec("private-command")
+	other.Project, other.Name = "private-project", "private-job"
+	head := e.submit(other)
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopRank, For: head.ID})
+	e.tick()
+	e.reopen()
+	page, err := e.q.Ledger(e.ctx, job.ID, 0, -1, 100)
+	must(t, err)
+	for _, entry := range page.Entries {
+		if entry.State == string(contract.StateStopping) {
+			if entry.Reason != "stop: rank (normal priority experiment, restart from scratch)" {
+				t.Fatalf("unexpected public stop reason %q", entry.Reason)
+			}
+			return
+		}
+	}
+	t.Fatal("missing stop in retained history")
 }
 
 func TestPriorityStopCannotCommitForProduction(t *testing.T) {

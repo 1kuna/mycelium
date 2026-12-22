@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -414,7 +415,8 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
-	m.Build, m.Bytes = time.Since(start), treeBytes(image)
+	m.measure(req, start)
+	m.Bytes = treeBytes(image)
 	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
@@ -504,7 +506,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 }
 
 func readWheelPlan(stage string, authored bool) (wheelPlan, error) {
-	data, err := os.ReadFile(filepath.Join(stage, wheelPlanFile))
+	data, err := confine.ReadFile(stage, wheelPlanFile, contract.RequestBodyLimit)
 	if err != nil {
 		return wheelPlan{}, err
 	}
@@ -599,7 +601,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document != nil {
 		m.Key = "" // uv has not selected the image's wheels yet
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, plan)
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, 0, plan)
 	if err != nil {
 		return marker{}, err
 	}

@@ -69,17 +69,21 @@ name the OS and architecture. Production entries keep explicit targets until eac
 output parity (MY-19, MY-51).
 
 Before submitting, run `myce portability --entry NAME` for coverage and
-`myce spec check --resolve --entry NAME` for current eligibility. Both read
-`.mycelium/adapter.yaml` and check local variants before registration. To use
-another file, pass `--adapter FILE` to portability or append `FILE` to the
-resolve command. Record any hard placement pin as `advanced.pin`.
+`myce run --resolve --entry NAME` for current eligibility. Both read
+`.mycelium/adapter.yaml` and check local variants before registration.
+Pass `--adapter FILE` to either command for another file. Preview accepts
+the same `--input DEST=PATH`, scheduling flags and trailing arguments as a run.
+The queue receives arguments, input digests and lock data. Keep credentials
+out of arguments and exclude `.config/myce/` from source and inputs.
+Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
 `needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). For anything deeper, such as a library, SDK or
-rendering path, give the entry a variant with a qualification check and a
-recorded baseline; workers where the check fails stay unqualified for it:
+work, on supporting workers). If the command uses only installed tools and
+bundled scripts, omit the environment. For a library, SDK or rendering path,
+give the variant a qualification check and a recorded baseline. A worker
+where the check fails stays unqualified for that variant.
 
 ```yaml
 entries:
@@ -320,6 +324,10 @@ baselines:
     variation: Describe the repeated measurements supporting these allowances.
 ```
 
+`exact` compares bytes. For `numeric`, both files must be nonempty JSON
+arrays of equal length containing only numbers in the finite float64
+range. A missing measurement such as `null` fails the check. Each decimal
+must satisfy `|actual - expected| <= absolute + relative * |expected|`.
 `platform_baselines.PLATFORM.KEY` records a different baseline per backend.
 Never fabricate a baseline or widen an allowance to pass.
 
@@ -342,7 +350,10 @@ The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt
 on a machine runs the check, the check gets that job's models
 (`MYCE_MODEL_*`) and environment but not its inputs (`MYCE_INPUT_*`). Its
-verdict is reused for later jobs. A check job submitted with
+verdict is reused for later jobs. On upgrade, the worker reruns an
+unversioned pass at first use because the old receipt omitted which
+comparison ran. Earlier failures still require an explicit recheck.
+A check job submitted with
 `extension_check` keeps its own declared inputs as check data.
 `myce portability --extension NAME@VERSION` lists uncovered targets.
 

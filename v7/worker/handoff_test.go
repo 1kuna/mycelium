@@ -279,10 +279,25 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 func TestReplicatedReplyBinding(t *testing.T) {
 	t.Run("reply consumed once", func(t *testing.T) {
 		h, api := replicatedWorker(t)
-		h.cycle()
-		c := api.last()
-		binding := contract.CheckinBinding{Cluster: "test", Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Term: api.term}
-		if err := h.w.confirmRound(c, contract.CheckinReply{Binding: &binding, CustodyProofs: true}); err == nil {
+		h.w.observe(h.ctx, true)
+		c, err := h.w.nextCheckin(h.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := api.Checkin(h.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A full sample checks whether to recover builds while the reply
+		// confirms that this session is on disk.
+		var sample sync.WaitGroup
+		sample.Go(func() { h.w.observe(h.ctx, true) })
+		err = h.w.confirmRound(c, reply)
+		sample.Wait()
+		if err != nil || !h.w.saved {
+			t.Fatalf("first reply: saved=%t, err=%v", h.w.saved, err)
+		}
+		if err := h.w.confirmRound(c, reply); err == nil {
 			t.Fatal("accepted a duplicate after confirming the round")
 		}
 	})
@@ -619,7 +634,7 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	}
 	a := add(ref1, 44)
 	peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 8)
-	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "shared CUDA") {
 		t.Fatalf("shared launch after loss of immediately free RAM: %v", err)
 	}
 	w.sample.Pools[0].ReclaimableBytes = 3 << 30
@@ -657,7 +672,24 @@ func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 		t.Fatalf("released job during builder cleanup: %v", err)
 	}
 	delete(w.attempts, builder.Ref)
+	// A canceled background install has no attempt to charge. It keeps
+	// its own reservation until both stop and exit have been confirmed.
+	killed, exited := make(chan struct{}), make(chan contract.Exit, 1)
+	w.buildCleanup = []preparationCleanup{{ram: 2 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
+		t.Fatalf("ignored background installer cleanup: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes += 1 << 30
 	if err := w.admitStart(a); err != nil {
+		t.Fatalf("charged background cleanup twice: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes -= 1 << 30
+	exited <- contract.Exit{Signaled: true}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("released cleanup RAM before stop returned: %v", err)
+	}
+	close(killed)
+	if err := w.admitStart(a); err != nil || len(w.buildCleanup) != 0 {
 		t.Fatalf("reservation survived cleanup: %v", err)
 	}
 }
@@ -748,6 +780,12 @@ func TestQualificationPressure(t *testing.T) {
 					}
 				} else if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
 					t.Fatalf("check escaped RAM gate or stalled, released=%v", runner.released)
+				} else {
+					r := h.w.attempts[ref1].report()
+					want := map[string]string{"persistent": "pressure", "in flight": "pressure", "timeout": "timed out", "less room": "reserve"}[outcome]
+					if !r.Cause.ReservationSuperseded() || !strings.Contains(r.Cause.Reason, want) {
+						t.Fatalf("missing %q in refusal: %+v", want, r.Cause)
+					}
 				}
 			})
 		})
@@ -779,38 +817,64 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 
 func TestReplicatedLaunchPressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
-		h.w.cfg.Stager = samplingStager{sample: func() {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
-		}}
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-		h.cycle()
-		synctest.Wait()
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-		h.w.observe(h.ctx, false)
-		synctest.Wait()
-		if h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
-			t.Fatal("discarded a staged attempt or blocked other launches during confirmation")
-		}
-		h.w.startMu.Unlock()
-		if h.phase(ref1, contract.PhaseRunning)() {
-			t.Fatal("empty poll inside the pressure window released the supervisor")
-		}
-		if !h.w.checkin().Sample.Pools[0].Pressure {
-			t.Fatal("empty poll advertised room while launch was still blocked by pressure")
-		}
-		h.clock.Advance(contract.LinuxPressureWindow)
-		synctest.Wait()
-		h.w.observe(h.ctx, false)
-		synctest.Wait()
-		if h.runner.count() != 1 {
-			t.Fatal("expected one launch on the original grant after pressure cleared")
-		}
-		if h.w.checkin().Sample.Pools[0].Pressure {
-			t.Fatal("paired reading after the pressure window did not reopen admission")
-		}
+		h, _ := replicatedWorker(t)
+		checkLaunchPressure(t, h, start(ref1))
 	})
+}
+
+func TestUnifiedCUDALaunchPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := makeHarness(t)
+		h.prober.inv = &contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu", "cuda"}},
+			LogicalCPUs: 8,
+			Devices:     []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Unified: true}},
+		}
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 90 << 30, ReserveBytes: 4 << 30}}
+		})
+		h.boot()
+		checkLaunchPressure(t, h, start(ref1, func(l *contract.Launch) {
+			l.Devices = []string{"cuda:0"}
+			l.Variant.Target.Arch, l.Variant.Target.Platform = "arm64", "cuda"
+			l.Variant.Cards = 1
+			l.Expected["ram"] = 40 << 30
+		}))
+	})
+}
+
+func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive) {
+	t.Helper()
+	h.w.cfg.Stager = samplingStager{sample: func() {
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+		h.w.observe(h.ctx, false)
+	}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{directive}})
+	h.cycle()
+	synctest.Wait()
+	h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+	h.w.observe(h.ctx, false)
+	synctest.Wait()
+	if h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
+		t.Fatal("discarded a staged attempt or blocked other launches during confirmation")
+	}
+	h.w.startMu.Unlock()
+	if h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("empty poll inside the pressure window released the supervisor")
+	}
+	if !h.w.checkin().Sample.Pools[0].Pressure {
+		t.Fatal("empty poll advertised room while launch was still blocked by pressure")
+	}
+	h.clock.Advance(contract.LinuxPressureWindow)
+	synctest.Wait()
+	h.w.observe(h.ctx, false)
+	synctest.Wait()
+	if h.runner.count() != 1 {
+		t.Fatal("expected one launch on the original grant after pressure cleared")
+	}
+	if h.w.checkin().Sample.Pools[0].Pressure {
+		t.Fatal("paired reading after the pressure window did not reopen admission")
+	}
 }
 
 func TestStartDeadlineDuringPressure(t *testing.T) {
@@ -855,7 +919,7 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 		h.cycle()
 		r, ok := h.report(ref1)
 		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
-			r.Cause.Code != contract.CauseMemoryHeadroom || h.runner.count() != 0 {
+			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "pressure") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor under RAM pressure: %+v", r)
 		}
 	})
@@ -1089,8 +1153,14 @@ func TestReplicatedSampleOrder(t *testing.T) {
 		t.Fatal("re-evaluated the planned sample")
 	}
 	a.launch.PlannedOn.Session = "predecessor"
-	if h.w.admitStart(a) != contract.ErrLaunchRAM {
+	if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 		t.Fatal("a successor reused the predecessor's sample sequence")
+	}
+	delete(h.w.attempts, peer.Ref)
+	a.launch.PlannedOn.Session = h.w.session
+	h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
+	if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
+		t.Fatal("ignored new installer cleanup on the planned reading")
 	}
 }
 
@@ -1677,7 +1747,8 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatal("restart lost the pending evidence version")
 		}
 		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger, DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}}
+		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger,
+			DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}, Tools: []string{"job-tool"}}
 		data, err := json.Marshal(details)
 		if err != nil {
 			t.Fatal(err)
@@ -1687,7 +1758,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			_, err := dst.Write(data)
 			return err
 		}
-		reply := contract.CheckinReply{Details: &version}
+		reply := contract.CheckinReply{Details: &version, Tools: []string{"preflight-tool"}}
 		h.api.push(reply, reply)
 		h.cycle()
 		synctest.Wait()
@@ -1697,6 +1768,10 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		h.cycle()
 		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
 			t.Fatal("lost verified volume request")
+		}
+		synctest.Wait()
+		if got := strings.Join(h.w.inventory.ToolsAsked, ","); got != "job-tool,preflight-tool" {
+			t.Fatalf("lost tool request while attaching worker details: %s", got)
 		}
 	})
 }

@@ -4,6 +4,36 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ## Current rulings
 
+### v8 — universal job portability
+
+Zach, 2026-12-18: “can we make that universal job portability thing a v8 and start working on it and figuring out how it works?”
+
+“we can make it a separate branch or something so we can focus on making v7 work well first at least.”
+
+Implementer's reading: let an agent submit its usual command once. Discover
+requirements, prepare native implementations, compare their results and
+explain any remaining constraints. This reduces the compatibility work per
+job (MY-26). Track design and verification in [#3694](https://github.com/1kuna/mycelium/issues/3694).
+
+Zach, 2026-12-19: “portable execution is a core feature i'd want.”
+“its cpu, gpu, ram, whatever is needed”
+“shared inference is part of "intelligence" because it makes more sense
+than creating copies of the same thing.” “the best part is no part”
+
+Implementer's reading: start with the ordinary command. Keep preparation and
+placement inside Mycelium. Independent agents and short-lived workers can
+share one suitable loaded model while keeping separate sessions. Drain a
+workflow after its last outstanding request. Give chat a defined idle window
+and release the model when no consumer still needs it. Smarter scheduling is
+desirable and secondary to portability and simple access.
+
+Zach, 2026-12-21: “i still want to deploy v8 so we can maximize utilization
+of our systems and improve on the intelligence of myce”.
+
+Implementer's reading: take the tested v8 work through the normal release
+process. Keep existing jobs running during the upgrade. A release does not
+approve individual workloads for production or change shared model defaults.
+
 ### Environment preparation and start windows
 
 - Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit
@@ -91,7 +121,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
 - Split work across machines that can run it, in parallel; a machine or variant joins a split only after its outputs match the reference. (MY-07, MY-19)
 - Maximize speed and concurrency.
-- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09))
+- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09)) Orchestrator's reading, 2026-12-22: use an idle card before sharing one, unless ready work needs that card to start now.
 - Keep filling partly occupied cards. If four queued jobs can safely run together on two GPUs, run all four concurrently. Count missed usable capacity even while both cards show activity. (MY-52, MY-74)
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)

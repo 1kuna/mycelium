@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/runtime"
 )
 
 type Server struct {
+	tools     env.ToolProbe
 	runner    contract.Runner
 	mu        sync.Mutex
 	decisions map[string]*decision
@@ -386,6 +388,12 @@ func (b *Server) Control(c Control, _ *bool) error {
 	return errors.New("unknown guest process control")
 }
 
+func (b *Server) ToolVersions(req env.ToolCheck, available *map[string]string) error {
+	*available = b.tools.Versions(context.Background(), req)
+	return nil
+}
+
+// Older Windows workers only ask about presence during a rolling upgrade.
 func (b *Server) Tools(names []string, available *[]string) error {
 	for _, name := range names {
 		if name != filepath.Base(name) {

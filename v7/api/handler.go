@@ -33,6 +33,7 @@ import (
 type Options struct {
 	FeedbackDir     string // private inbox on the storage authority
 	Pipeline        contract.PipelineControl
+	CheckinHints    contract.CheckinHints
 	Cluster         *contract.QueueCluster
 	WorkerTransfer  contract.WorkerTransfer
 	Token           string
@@ -71,13 +72,15 @@ type server struct {
 	hub   *hub
 	dest  destinations
 	prog  progress
+
+	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
 
 // untracked routes make no queue call, or hold a request open for reasons
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
@@ -119,7 +122,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusUpgradeRequired, "worker_protocol_mismatch"))
 		return
 	}
-	if !slices.Contains(untracked, pattern) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
+	if !slices.Contains(untracked, pattern) && !checkingTools(pattern, r) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
 		done := s.prog.begin()
 		defer done()
 	}

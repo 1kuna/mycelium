@@ -31,6 +31,51 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	return p.out
 }
 
+// PreviewReplicas runs the same ranked pass as admission. Record each
+// proposed child's route before charging its own resources. No stops,
+// preparations, claims or grants leave this pass.
+func PreviewReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
+	p := newPass(&s)
+	proposed := s.Jobs[len(s.Jobs)-count:]
+	quotes := make([]contract.ReplicaQuote, count)
+	for i, j := range proposed {
+		p.jobs[j.ID].quote = &quotes[i]
+	}
+	p.placeRanked()
+	for i, j := range proposed {
+		quotes[i].Reason = p.out.Reasons[j.ID]
+		switch quotes[i].Reason.Code {
+		case contract.ReasonProjectLimit, contract.ReasonReleasing:
+			// A recheck deadline is not a forecast of resource release.
+			quotes[i].WaitUS = nil
+		}
+	}
+	for _, st := range p.out.Starts {
+		if q := p.jobs[st.Job].quote; q != nil {
+			q.Ready = true
+		}
+	}
+	return quotes
+}
+
+func (p *pass) quote(r *route) {
+	q := r.j.quote
+	if q == nil {
+		return
+	}
+	q.Machine, q.Devices, q.Variant = r.m.v.ID, r.devices, r.vi
+	q.MissingBytes = r.est.MissingBytes
+	q.Service = p.serviceTime(r)
+	if wait := p.routeWait(r); wait != contract.Unknown {
+		us := wait.Microseconds()
+		q.WaitUS = &us
+	}
+	if r.est.Setup != contract.Unknown {
+		us := r.est.Setup.Microseconds()
+		q.SetupUS = &us
+	}
+}
+
 func (p *pass) placeRanked() {
 	p.stopForMemory()
 	for _, j := range p.order {
@@ -59,6 +104,7 @@ type pass struct {
 }
 
 type job struct {
+	quote    *contract.ReplicaQuote
 	v        *contract.JobView
 	rank     rankKey
 	yield    *fence // room owed to the named waiter while choosing this job's route

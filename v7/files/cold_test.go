@@ -632,8 +632,8 @@ func TestColdTierRetentionAndRecoveryDuringPacedCopy(t *testing.T) {
 	c.budget = NewNASCopyBudget(1000, advancingCopyClock{clock})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	_, release, ok := s.tryWriter(ctx, legacy.SHA256)
-	if !ok {
+	_, release, busy := s.tryWriter(ctx, legacy.SHA256, false)
+	if busy != nil {
 		cancel()
 		t.Fatal("could not hold the legacy upload writer")
 	}
