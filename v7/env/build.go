@@ -114,6 +114,7 @@ func LockFiles(backend, lock string) ([]string, error) {
 type buildStep struct {
 	argv     []string
 	activate map[string]string // paths this step makes available to later steps and jobs
+	python   string            // the interpreter this step installs requirements.txt for
 	pixi     string            // the Pixi environment this step installs; Pixi reports its activation
 }
 
@@ -155,7 +156,9 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 			add(venv, "uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
 		} else {
 			add(venv, "uv", "venv", "--python", r.Python, filepath.Join(dir, "venv"))
-			add(nil, "uv", "pip", "sync", "--python", filepath.Join(dir, "venv", bin, python), "requirements.txt")
+			target := filepath.Join(dir, "venv", bin, python)
+			add(nil, "uv", "pip", "sync", "--python", target, "requirements.txt")
+			steps[len(steps)-1].python = target
 		}
 		if r.PublicPackages {
 			for i := range steps {

@@ -532,13 +532,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
-	run := func(args ...string) error {
+	runWith := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
+	run := func(args ...string) error { return runWith(environ, args...) }
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
 	switch path.Base(r.LockFile) {
 	case "uv.lock", "pyproject.toml":
@@ -546,11 +547,19 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	case "requirements.txt":
 		err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 		if err == nil {
-			args := []string{"pip", "sync", "--python", filepath.Join(image, "venv", "bin", "python")}
+			python := filepath.Join(image, "venv", "bin", "python")
+			var installed bool
 			if public {
-				args = append(args, "--only-binary", ":all:")
+				installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
+					unsized: staging, logs: logs, run: runWith})
 			}
-			err = run(append(args, "requirements.txt")...)
+			if err == nil && !installed {
+				args := []string{"pip", "sync", "--python", python}
+				if public {
+					args = append(args, "--only-binary", ":all:")
+				}
+				err = run(append(args, "requirements.txt")...)
+			}
 		}
 	}
 	if err != nil {

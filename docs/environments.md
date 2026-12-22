@@ -142,6 +142,18 @@ If a wheel download stalls past uv's read window during extraction, the worker
 waits and repeats the install with a longer window, keeping finished downloads.
 A corrupt archive or a disk error still fails the build.
 
+Stopping uv discards every wheel it is still downloading or unpacking. For a
+`requirements.txt` made only of exact pins from public registries, shared
+installs and isolated image builds therefore get their wheels through the
+worker. uv still resolves, selects and installs them. The worker keeps each
+verified archive by SHA-256, along with the bytes of unfinished ones, so the
+next install on that worker continues where the last one stopped. An archive
+reaches uv only after its whole digest matches. The archives count against
+the disk floor and are evicted like other cache entries. uv downloads
+directly when a pin needs a source build or another index, or when there is
+no room to keep the archives. `uv.lock` installs outside verified wheel
+images, and attempts that own their whole cache, also use uv directly.
+
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
 wheel cache. The worker withdraws view support and reports the failure in

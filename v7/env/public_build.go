@@ -600,7 +600,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document != nil {
 		m.Key = "" // uv has not selected the image's wheels yet
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, plan)
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, 0, plan)
 	if err != nil {
 		return marker{}, err
 	}

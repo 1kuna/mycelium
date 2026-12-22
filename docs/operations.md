@@ -926,7 +926,9 @@ recovered attempts release custody. A build with unresolved process custody
 stays in place.
 
 An interrupted uv install starts with an empty environment and reuses
-the package downloads. The ready marker is written after the installed
+the finished package downloads. Public registry pins in `requirements.txt`
+also resume unfinished wheels, kept as `SHA256.partial` beside the verified
+archives in `public/downloads/public-wheels`. The ready marker is written after the installed
 wheel records are checked. On upgrade, older uv environments become ready
 after the same check. Incomplete ones are evicted when their custody is
 clear and rebuilt when next needed.

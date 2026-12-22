@@ -131,7 +131,8 @@ func (r *stepRunner) record() []string {
 	return slices.Clone(r.starts)
 }
 
-// uvRecipe is a requirements.txt recipe: two uv steps. The test's PATH holds
+// uvRecipe is a requirements.txt recipe: uv creates the venv, plans the pins
+// and, as this stand-in writes no plan, installs them directly. The test's PATH holds
 // a stand-in uv so no real one is needed or downloaded.
 func uvRecipe(t *testing.T) contract.EnvRequest {
 	bin := t.TempDir()
@@ -292,7 +293,7 @@ func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.record()) != 2 || len(r.blind) != 0 {
+	if len(r.record()) != 3 || len(r.blind) != 0 {
 		t.Fatalf("steps %q ran without custody on disk: %q", r.record(), r.blind)
 	}
 }
@@ -324,7 +325,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if r.adopted[0].Leader != 7 || len(r.record()) != 2 {
+	if r.adopted[0].Leader != 7 || len(r.record()) != 3 {
 		t.Fatalf("adopted %+v, steps %q", r.adopted, r.record())
 	}
 }
