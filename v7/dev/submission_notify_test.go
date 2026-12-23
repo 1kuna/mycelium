@@ -249,8 +249,8 @@ func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
 	if body := status(n, "/api/status"); !bytes.Contains(body, []byte("webhook_retrying")) {
 		t.Fatal("status missed the webhook failures")
 	}
-	if body := status(n, "/"); !bytes.Contains(body, []byte("Webhook delivery retrying")) {
-		t.Fatal("status page missed the webhook failures")
+	if body := status(n, "/api/status?sections=alerts"); !bytes.Contains(body, []byte("Webhook delivery retrying")) {
+		t.Fatal("the web page's alerts missed the webhook failures")
 	}
 
 	for _, class := range []string{"production", ""} {

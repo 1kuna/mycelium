@@ -1052,7 +1052,7 @@ func (p *pass) try() {
 		for _, e := range j.v.Estimates {
 			again[kind(j)] = max(again[kind(j)], 1+e.Samples)
 		}
-		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check || v.Target.OS == "linux" }) {
+		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check }) {
 			order = append(order, j)
 		}
 	}
