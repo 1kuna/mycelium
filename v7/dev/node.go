@@ -504,6 +504,7 @@ type WorkerConfig struct {
 	Replaced      func() bool
 	OnDisk        func(context.Context) (string, error)
 	Restart       func() error
+	Ends          func() bool
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -593,7 +594,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)
