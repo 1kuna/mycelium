@@ -137,7 +137,7 @@ func OpenReturnedMember(ctx context.Context, id store.ReplicaID, root paged.Root
 	}
 	owner := m.memberOwner.(*terminalOwner)
 	m.exec.retentionSource = id
-	m.exec.returned = true
+	m.exec.returned, m.exec.places = true, config.Planner
 	m.exec.startupEdits = make(map[paged.Key]bool)
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
 	return m, data, nil

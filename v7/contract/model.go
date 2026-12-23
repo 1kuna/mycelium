@@ -946,6 +946,7 @@ type Estimate struct {
 	// answer during a first trial must not create a second submission.
 	Superseded   Comparisons   `json:"-"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
+	Sharing      Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
@@ -955,10 +956,12 @@ type Estimate struct {
 	PeakHost     uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
 	HostSource   MemorySource  `json:"-"`
 	CardSource   MemorySource  `json:"-"`
+	HostPast     uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+	FetchRate    float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
 	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
 	Refused string `json:"refused,omitempty"` // why this form can never run this work here
@@ -1069,6 +1072,7 @@ type Opening struct {
 	PeakCard   uint64
 	CardSource MemorySource
 	Since      time.Time
+	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string
 	Variant    int
@@ -1671,6 +1675,22 @@ type IdleSlot struct {
 // Planner is the pure placement function (package plan).
 type Planner interface {
 	Plan(s Snapshot) Plan
+}
+
+// Deliverer is a planner that also rechecks its own grants.
+type Deliverer interface {
+	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
+}
+
+// Delivery tests planned starts and builds, in grant order, against the
+// check-in that would deliver them, and charges those that still fit.
+type Delivery interface {
+	IncludePeer(MachineView)
+	ReservePeer(Start)
+	Check(Start) (lacks string, disk bool)
+	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
+	CanStage(j JobView, recipe string) bool
+	AdmitPreparation(openings []string, recipe string, disk uint64) bool
 }
 
 func itoa(n int) string {
