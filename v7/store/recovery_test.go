@@ -1,0 +1,214 @@
+package store
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/internal/testhost"
+)
+
+var errLost = errors.New("disk I/O error")
+
+// faultyCommits is the real driver, except that a commit can report an
+// error after it landed, or before it ran.
+type faultyCommits struct {
+	dsn   string
+	fault *string
+}
+
+func (c faultyCommits) Driver() driver.Driver { return quietsql.Driver }
+func (c faultyCommits) Connect(context.Context) (driver.Conn, error) {
+	conn, err := quietsql.Driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return faultyConn{quietsql.Wrap(conn.(quietsql.Conn)), c.fault}, nil
+}
+
+type faultyConn struct {
+	quietsql.Conn
+	fault *string
+}
+
+func (c faultyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if *c.fault == "gone" {
+		return nil, errLost
+	}
+	tx, err := c.Conn.BeginTx(ctx, opts)
+	return faultyTx{tx, c.fault}, err
+}
+
+func (c faultyConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if *c.fault == "gone" {
+		return nil, errLost
+	}
+	return c.Conn.QueryContext(ctx, q, args)
+}
+
+type faultyTx struct {
+	driver.Tx
+	fault *string
+}
+
+func (t faultyTx) Commit() error {
+	switch *t.fault {
+	case "landed":
+		*t.fault = ""
+		return errors.Join(t.Tx.Commit(), errLost)
+	case "not run":
+		*t.fault = ""
+		return errLost // the transaction is still open on this connection
+	case "disk gone":
+		*t.fault = "gone"
+		return errLost
+	}
+	return t.Tx.Commit()
+}
+
+func TestUncertainCommitIsReadBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := openTest(t, path)
+	defer d.Close()
+	var fault string
+	d.w.Close()
+	d.w = sql.OpenDB(faultyCommits{sqliteDSN(path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
+	d.w.SetMaxOpenConns(1)
+	put := func(v int) (uint64, error) {
+		return d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", v) })
+	}
+	want := func(v int) {
+		t.Helper()
+		var got int
+		if err := d.Read(func(tx *Tx) error { _, err := tx.Get(Settings, "k", &got); return err }); err != nil || got != v {
+			t.Fatalf("read %d, want %d: %v", got, v, err)
+		}
+	}
+	first, err := put(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault = "landed"
+	if seq, err := put(2); err != nil || seq != first+1 {
+		t.Fatalf("a saved decision was reported lost: %d %v", seq, err)
+	}
+	want(2)
+	fault = "not run"
+	if _, err := put(3); !errors.Is(err, errLost) {
+		t.Fatalf("a lost decision was reported saved: %v", err)
+	}
+	want(2)
+	if seq, err := put(4); err != nil || seq != first+2 {
+		t.Fatalf("the queue did not recover: %d %v", seq, err)
+	}
+	want(4)
+	fault = "disk gone"
+	if _, err := put(5); !errors.Is(err, errUnsettled) {
+		t.Fatalf("an unknown result was guessed: %v", err)
+	}
+	select {
+	case <-d.Damaged():
+	default:
+		t.Fatal("the queue kept running with an unknown result")
+	}
+}
+
+// Killed at any moment, the queue keeps every decision it acknowledged and
+// opens again. The child's rows are large, so its checkpoint runs nearly
+// all the time and most kills land inside one.
+func TestKilledWriterKeepsAcknowledgedCommits(t *testing.T) {
+	if path := os.Getenv("STORE_TEST_WRITER"); path != "" {
+		d := openTest(t, path)
+		body := strings.Repeat("x", 200<<10)
+		for i := 0; ; i++ {
+			seq, err := d.Write(func(tx *Tx) error {
+				if _, err := tx.Append(Logs, body, "job", i); err != nil {
+					return err
+				}
+				return tx.Put(Settings, "last", i)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Printf("ack %d\n", seq)
+			if i%50 == 49 {
+				write(t, d, func(tx *Tx) error { _, err := tx.Expire(Logs, "at<?", i-20); return err })
+				if _, err := d.Prune(time.Unix(1<<40, 0), 1000); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	path := filepath.Join(t.TempDir(), "queue.db")
+	var acked uint64
+	for round := range 8 {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestKilledWriterKeepsAcknowledgedCommits$")
+		cmd.Env = append(os.Environ(), "STORE_TEST_WRITER="+path)
+		testhost.InheritSlot(cmd)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lines := bufio.NewScanner(out)
+		for n := 0; lines.Scan(); n++ {
+			var seq uint64
+			if _, err := fmt.Sscanf(lines.Text(), "ack %d", &seq); err != nil {
+				t.Fatalf("writer: %s", lines.Text())
+			}
+			acked = seq
+			if n == 20+7*round {
+				cmd.Process.Kill()
+			}
+		}
+		cmd.Wait()
+		d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0))) // verifies every row
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if d.Seq() < acked {
+			t.Fatalf("round %d: acknowledged %d, kept %d", round, acked, d.Seq())
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Decisions never checkpoint, so the separate connection must keep up: the
+// WAL is reused instead of growing with every commit.
+func TestCheckpointKeepsUpWithCommits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := openTest(t, path)
+	defer d.Close()
+	body := strings.Repeat("x", 100<<10)
+	var most int64
+	for i := range 600 { // 60 MB of rows, and as much again of changes
+		write(t, d, func(tx *Tx) error { return tx.Put(Settings, "k", body) })
+		if i%20 == 0 {
+			info, err := os.Stat(path + "-wal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			most = max(most, info.Size())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("largest WAL %d MiB", most>>20)
+	if most > 60<<20 {
+		t.Fatalf("the WAL grew to %d bytes", most)
+	}
+}

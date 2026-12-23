@@ -104,7 +104,8 @@ func corruptRow(table, id string) error {
 	return fmt.Errorf("%w: %s row %q does not match its checksum", ErrCorrupt, table, id)
 }
 
-// check remembers the first corruption, from a checksum or from SQLite.
+// check remembers the first error that must stop the queue: corruption, from
+// a checksum or from SQLite, or a commit whose result cannot be read back.
 func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
@@ -113,7 +114,7 @@ func (d *DB) check(err error) error {
 	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
-	if errors.Is(err, ErrCorrupt) && d.damage.CompareAndSwap(nil, &err) {
+	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
 		close(d.damaged)
 	}
 	return err
@@ -126,10 +127,10 @@ func (d *DB) usable() error {
 	return nil
 }
 
-// Damaged closes when the database is found corrupt. Err then says where.
+// Damaged closes when the database can no longer be trusted. Err says why.
 func (d *DB) Damaged() <-chan struct{} { return d.damaged }
 
-// Err is the corruption that stopped this database, if any.
+// Err is the error that stopped this database, if any.
 func (d *DB) Err() error { return d.usable() }
 
 // Verify reads the whole database: its structure, then every row.
