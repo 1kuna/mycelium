@@ -374,7 +374,8 @@ Running attempts keep running. The command performs these steps in order.
    queue enables worker downloads.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
-   already received.
+   already received. While the publisher is down, a worker keeps its jobs and
+   takes new ones on the release it has, then updates once the download works.
 7. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each

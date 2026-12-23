@@ -217,6 +217,7 @@ type worker struct {
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
+	fetching          *releaseFetch
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
@@ -318,6 +319,10 @@ func (w *worker) run(ctx context.Context) error {
 		w.heard = false
 		w.cycle(ctx)
 		if w.restarting() {
+			if f := w.fetching; f != nil { // another file came first
+				f.cancel()
+				<-f.done
+			}
 			w.stopPreparation()
 			// Re-exec skips defers. Let the probe finish its mount and
 			// release the staging volume before replacing the worker.
@@ -1282,13 +1287,32 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names, or takes over the binary another
-// role or an install put here. Running work keeps running: the restarted
-// worker adopts it. replaced was read before the check-in reply answers.
+// upgrade fetches a release the queue names and restarts into it, or into the
+// binary another role or an install put here. Running work keeps running: the
+// restarted worker adopts it. replaced was read before the check-in reply answers.
 func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, replaced bool) {
 	t := reply.Release
 	if t == nil {
 		w.refusedRelease = contract.ReleaseTarget{}
+	}
+	if f := w.fetching; f != nil {
+		select {
+		case err := <-f.done:
+			w.fetching = nil
+			if err == nil {
+				w.restartInto()
+				return
+			}
+			log.Printf("worker: upgrade to %s: %v", f.target.Version, err)
+			if !errors.Is(err, ErrReleaseRefused) {
+				return // the next check-in tries again
+			}
+			w.refusedRelease = f.target
+		default:
+			if t == nil || *t != f.target || w.isOff() {
+				f.cancel()
+			}
+		}
 	}
 	if w.upgraded || w.isOff() {
 		return
@@ -1301,18 +1325,9 @@ func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, repla
 			return
 		}
 	}
-	if t != nil && w.cfg.Upgrade != nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
+	if t != nil && w.cfg.Upgrade != nil && w.fetching == nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
 		w.refusedRelease = contract.ReleaseTarget{}
-		err := w.cfg.Upgrade(ctx, *t)
-		if err == nil {
-			w.restartInto()
-			return
-		}
-		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		if !errors.Is(err, ErrReleaseRefused) {
-			return
-		}
-		w.refusedRelease = *t
+		w.fetch(ctx, *t)
 	}
 	if !replaced {
 		return
@@ -1332,6 +1347,29 @@ func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, repla
 		w.inventory.WorkerService, w.sentInv = state, false
 	}
 	w.mu.Unlock()
+}
+
+// releaseFetch is one release on its way to this machine.
+type releaseFetch struct {
+	target contract.ReleaseTarget
+	cancel context.CancelFunc
+	done   chan error
+}
+
+// fetch installs a release beside the check-in loop, never in it: while the
+// download server is down this worker keeps its contact and its jobs.
+func (w *worker) fetch(ctx context.Context, t contract.ReleaseTarget) {
+	ctx, cancel := context.WithCancel(ctx)
+	f := &releaseFetch{target: t, cancel: cancel, done: make(chan error, 1)}
+	w.fetching = f
+	w.wg.Go(func() {
+		defer cancel()
+		err := w.cfg.Upgrade(ctx, t)
+		f.done <- err
+		if err == nil {
+			w.poke()
+		}
+	})
 }
 
 // restartInto ends launches, and the loop once restarting allows it, so that a
