@@ -84,12 +84,31 @@ variants:
 		}
 		return out.String()
 	}
+	live := filepath.Join(n.CacheRoot, "environments")
+	if err := os.MkdirAll(live, 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := func() contract.Environments {
+		t.Helper()
+		runner := runtime.New(runtime.Config{Installed: true, StateRoot: n.StateRoot, EnvironmentEntryParents: env.EnvironmentEntryParents(live), BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
+			PublicImages: env.PublicImageRoot(live), PrivateWheelCache: env.ProjectWheelCache(live)})
+		cache := env.NewWithProjectWheels(live, files.NewSweeper(0), runner, nil, nil)
+		if err := cache.RecoverBuilds(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// What the hourly maintenance does. On an installed Mac it sets permissions.
+		if err := cache.PruneRetired(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		go cache.(*env.Cache).AdoptPrepared()(t.Context())
+		return cache
+	}
+	start()
 	key, how, _ := strings.Cut(prepare(), " ")
 	if !strings.Contains(how, "built in") || !strings.Contains(prepare(), key+" ready") {
 		t.Fatal("the second preparation lost the first one's image")
 	}
 
-	live := filepath.Join(n.CacheRoot, "environments")
 	// Damage to a finished image is caught by the next check and repaired.
 	module, err := filepath.Glob(filepath.Join(env.PreparedRoot(live), "*", "envs-v2", key, "venv", "lib", "python*", "site-packages", "docopt", "__init__.py"))
 	if err != nil || len(module) != 1 {
@@ -101,18 +120,16 @@ variants:
 	if out := prepare(); !strings.HasPrefix(out, key) || !strings.Contains(out, "built in") {
 		t.Fatalf("a damaged image is ready: %q", out)
 	}
-
-	start := func() contract.Environments {
-		t.Helper()
-		runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
-			PublicImages: env.PublicImageRoot(live), PrivateWheelCache: env.ProjectWheelCache(live)})
-		cache := env.NewWithProjectWheels(live, files.NewSweeper(0), runner, nil, nil)
-		if err := cache.RecoverBuilds(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		go cache.(*env.Cache).AdoptPrepared(t.Context())
-		return cache
+	// The import check in docs/operations.md, before the image has moved.
+	site := filepath.Dir(filepath.Dir(module[0]))
+	base, err := filepath.Glob(filepath.Join(site, "..", "..", "..", "..", "python", "*", "bin", "python3"))
+	if err != nil || len(base) != 1 {
+		t.Fatalf("prepared interpreter: %v, %v", base, err)
 	}
+	if out, err := exec.CommandContext(t.Context(), base[0], "-B", "-c", "import site, sys; site.addsitedir(sys.argv[1]); import docopt, pygments", site).CombinedOutput(); err != nil {
+		t.Fatalf("prepared packages don't import: %v\n%s", err, out)
+	}
+
 	cache := start()
 	if out := prepare("--adopted"); !strings.HasPrefix(out, key) || !strings.Contains(out, "in the worker's cache") {
 		t.Fatalf("after the switch: %q", out)

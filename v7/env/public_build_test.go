@@ -87,7 +87,7 @@ func emptyWheelLock() contract.EnvironmentRecipe {
 func writeTestImage(t *testing.T, c *Cache, key string) string {
 	t.Helper()
 	dir := c.envDir(key)
-	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+dir+"/python/cpython-3.12/bin\n"), 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+c.finalDir(key)+"/python/cpython-3.12/bin\n"), 0600)
 	// A build can run under a wider umask than the worker's.
 	if err := os.Chmod(filepath.Join(dir, "venv", "pyvenv.cfg"), 0666); err != nil {
 		t.Fatal(err)

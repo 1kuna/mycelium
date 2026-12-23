@@ -87,13 +87,12 @@ class ReleaseTests(unittest.TestCase):
         full = ['prove', 'publish', 'prepare', 'prepare', 'approve', 'prepare --adopted']
         for flags, fails, want in (
                 ({}, None, full),
-                (dict(outage=True), None, full[1:]),
+                (dict(outage=True), None, ['publish', 'approve']),
                 (dict(prepare_only=True), None, full[:3]),
-                (dict(prepare_only=True, outage=True), None, full[1:3]),
+                (dict(prepare_only=True, outage=True), None, ['publish']),
                 ({}, 'prove', full[:1]),
                 ({}, 'publish', full[:2]),
-                ({}, 'prepare', full[:3]),
-                (dict(outage=True), 'prepare', full[1:3])):
+                ({}, 'prepare', full[:3])):
             with self.subTest(flags=flags, fails=fails), tempfile.TemporaryDirectory() as tmp:
                 order = []
 
@@ -123,8 +122,8 @@ class ReleaseTests(unittest.TestCase):
     def test_prepares_again_right_before_approval_and_on_resume(self):
         for state, release, want in (
                 ('fresh', 'old', [(), (), ('--adopted',)]),
-                ('stopped before the queue upgrade', 'old', [(), (), ('--adopted',)]),
-                ('interrupted in the queue upgrade', None, [('--adopted',)])):
+                ('stopped at the recheck, and one status read fails', None, [(), (), ('--adopted',)]),
+                ('interrupted in the queue upgrade', 'old', [('--adopted',)])):
             with self.subTest(state), tempfile.TemporaryDirectory() as tmp:
                 spec = dict(shell='true', artifact='myce-linux-amd64')
                 cfg = dict(ledger=tmp, publisher_url='https://example.test', prepare=['x'], queue_upgrade=spec)
@@ -132,8 +131,13 @@ class ReleaseTests(unittest.TestCase):
                     config = deploy.hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
                     (Path(tmp) / 'commit.json').write_text(json.dumps(dict(
                         version='new', publisher='https://example.test', artifacts={}, published=True, roster={}, expected=[],
-                        upgrade_from='old', upgrade_config=config)))
-                order = []
+                        upgrade_from='old', upgrade_config=config, **(dict(upgrading=True) if 'interrupted' in state else {}))))
+                order, marked = [], []
+
+                def upgrade(*_):
+                    order.append('upgrade')
+                    marked.append(json.loads((Path(tmp) / 'commit.json').read_text()).get('upgrading'))
+
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
                 with patch.multiple(
@@ -141,10 +145,11 @@ class ReleaseTests(unittest.TestCase):
                         check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish, run=DEFAULT,
                         status=lambda *_: release and dict(queue_release=release, machines=[]),
                         prepare_environments=lambda *args: order.append(args[3:]),
-                        upgrade_queue=lambda *_: order.append('upgrade'),
+                        upgrade_queue=upgrade,
                         convergence=lambda *_, **__: dict(all_converged=True, queue=dict(version='new', converged_s=1), machines=[])), \
                         contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual(marked, [True])  # saved before the upgrade starts
                 self.assertEqual([step for step in order if step != 'upgrade'], want)
                 self.assertEqual(order[-2:], ['upgrade', ('--adopted',)])
 

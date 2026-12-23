@@ -138,9 +138,9 @@ the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
 
 Before an image counts as ready, the worker starts its Python and records a
-digest of every file in it. `myce prepare`, a new worker taking over prepared
-images and a worker fetching an image from another machine all check that
-digest and refuse an image that doesn't match.
+digest of every file in it. `myce prepare` and a worker fetching an image from
+another machine check that digest and refuse an image that doesn't match. A new
+worker uses prepared images at once and checks them in the background.
 
 A worker that can no longer attach an image copy takes no job that needs one.
 The job runs on another machine that can, or waits and names the fault. The

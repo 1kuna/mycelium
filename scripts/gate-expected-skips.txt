@@ -2,6 +2,7 @@
 any TestPlannerReplay a private copy of a queue projection
 any TestIndexedCheckinLoad a deliberate load measurement
 darwin TestCandidate a release binary and a spare Mac
+darwin TestInstalledMacWorkerAdoptsPreparedImages the job group an installed worker creates
 linux TestKeepSigningIdentifier macOS code signing
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup

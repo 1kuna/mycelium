@@ -72,28 +72,21 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 	}
 
 	live := filepath.Join(n.CacheRoot, "environments")
-	var lock *os.File
-	for {
-		if lock, err = env.LockPrepared(live); err == nil {
-			break
-		}
-		if !localfs.LockBusy(err) {
-			return err
-		}
-		if !cfg.Adopted {
-			return errors.New("another preparation or a starting worker holds the prepared environments")
-		}
-		// The new worker holds them from before it checks in until it has moved them.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-	defer lock.Close()
+	prepared := env.PreparedRoot(live)
 	if cfg.Adopted {
+		for env.PreparedUnchecked(live) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
 		var failures error
 		for _, r := range recipes {
+			if _, _, err := env.FindImage(prepared, r); err == nil {
+				failures = errors.Join(failures, fmt.Errorf("environment %s was prepared, but the worker has not taken it over yet, for example while a running job uses a damaged copy. The worker's log says why", r.Key))
+				continue
+			}
 			dir, bytes, err := env.FindImage(live, r)
 			if err != nil {
 				failures = errors.Join(failures, fmt.Errorf("environment %s is not in the worker's cache, so its next job builds it. The worker's log says why", r.Key))
@@ -103,7 +96,14 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 		}
 		return failures
 	}
-	prepared := env.PreparedRoot(live)
+	lock, err := env.LockPrepared(live)
+	if err != nil {
+		if localfs.LockBusy(err) {
+			return errors.New("another preparation, or a worker still taking over the last one, holds the prepared environments")
+		}
+		return err
+	}
+	defer lock.Close()
 	home, _ := os.UserHomeDir()
 	hidden, credentials := hiddenPaths(home, n)
 	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: !n.Personal, Slice: n.Slice,
@@ -111,7 +111,7 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 		PublicImages: env.PublicImageRoot(prepared), PrivateWheelCache: env.ProjectWheelCache(prepared), EnvironmentCache: prepared,
 		EnvironmentEntryParents: env.EnvironmentEntryParents(prepared)})
 	sweep := files.NewSweeper(files.LentBytes(n.StorageGB))
-	cache := env.NewWithProjectWheels(prepared, sweep, runner, nil, nil)
+	cache := env.NewPrepared(live, sweep, runner)
 	if err := cache.RecoverBuilds(ctx); err != nil {
 		return err
 	}
@@ -134,7 +134,18 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 			if env.DamagedImage(err) {
 				fmt.Fprintf(cfg.Logs, "environment %s: replacing the worker's copy: %v\n", r.Key, err)
 			}
-			if err != nil {
+			if err == nil {
+				// The worker's copy is good, so one built here must not replace it.
+				if extra, _, e := env.FindImage(prepared, r); e == nil {
+					if held[r.Key] {
+						cache.Release(r.Key)
+						held[r.Key] = false
+					}
+					if e := os.RemoveAll(extra); e != nil {
+						return e
+					}
+				}
+			} else {
 				// Hold it first, so that no build here evicts it.
 				if !held[r.Key] {
 					_, miss := cache.Prepare(ctx, contract.EnvRequest{Recipe: r, CacheOnly: true})

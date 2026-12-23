@@ -321,7 +321,7 @@ Running attempts keep running. The command performs these steps in order.
    run once. This takes about two minutes, during the checks below. A failure
    stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
    that is away is passed over if another one passes. `--outage` skips this
-   step to restore service.
+   step and step 6 to restore service.
 4. Requires the `main-quick` results for the main push of this exact commit.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
@@ -341,9 +341,10 @@ Running attempts keep running. The command performs these steps in order.
    This needs the queue. A failed build stops the deploy. The driver checks the
    environments again right before approval.
 
-   Use `--prepare-only` to stop here. Without a `prepare` list that works even
-   while the queue is down. Keep the private deploy ledger and rerun the same
-   commit without `--prepare-only` to approve the published target.
+   Use `--prepare-only` to stop here. Without a `prepare` list, or with
+   `--outage`, that works even while the queue is down. Keep the private deploy
+   ledger and rerun the same commit without `--prepare-only` to approve the
+   published target.
 7. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
@@ -457,12 +458,20 @@ already using, and again when a deploy resumes before the queue has upgraded.
 
 - The images go to `project-wheels/prepared` in the worker's environment
   cache. A worker started from the old release never lists, evicts or writes
-  that folder. The new worker takes other jobs while it checks each image and
-  moves it into its cache. A job that needs one checks that image first. The
-  driver runs `myce prepare --adopted NAME@VERSION...`, which waits for all of them.
-  If one didn't arrive, it says so, records `environments_ready: false` in the
+  that folder. The new worker moves the images into its cache before it first
+  checks in, so jobs use them at once. It then reads every file again in the
+  background, and drops a damaged image so that the next job builds it. The
+  driver runs `myce prepare --adopted NAME@VERSION...`, which waits for that
+  check. If one didn't arrive or was dropped, it says so, records `environments_ready: false` in the
   receipt and exits 1. The release stays live, and the first job that needs that
   environment waits for a build.
+- A prepared image already names its final place, so some Python releases don't
+  start from its `venv` before the switch. To import its packages earlier, use
+  the interpreter it carries:
+
+  ```sh
+  "$IMAGE"/python/*/bin/python3 -B -c 'import site, sys; site.addsitedir(sys.argv[1]); import PACKAGE' "$IMAGE"/venv/lib/python*/site-packages
+  ```
 - If you abandon the deploy, run `myce prepare --discard` on that machine to
   delete the images.
 - It builds one environment at a time at background priority. A build
@@ -479,9 +488,10 @@ already using, and again when a deploy resumes before the queue has upgraded.
   new release is live and before production resumes, run
   `myce extension check NAME@VERSION` on each device that needs a receipt.
 
-Without the `prepare` list a deploy never waits for builds. Remove it to ship
-an urgent fix or to restore a queue that is down. `--outage` skips only the
-proof on the spare Macs.
+Without the `prepare` list a deploy never waits for builds. `--outage` skips
+the preparation too, so you never edit the list in an emergency. Production
+may then rebuild its environments after the release takes over, and the driver
+says so.
 
 A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later

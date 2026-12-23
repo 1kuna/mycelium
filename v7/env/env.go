@@ -82,7 +82,8 @@ type Cache struct {
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
 	prepared     *Cache   // images this release prepared before it took over
-	preparedLock *os.File // held until AdoptPrepared has moved them
+	preparedLock *os.File // held until the worker has moved and read them
+	finalRoot    string   // set in a prepared cache: the cache its images move to
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 

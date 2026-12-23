@@ -492,6 +492,11 @@ sdist = { url = "https://registry.invalid/example-1.tar.gz" }
 wheels = [{ url = "https://registry.invalid/example-1-py3-none-any.whl", hash = "` + hash + `" }]`, false},
 		{"commit", `source = { git = "https://example.invalid/example?rev=main#` + strings.Repeat("b", 40) + `" }`, true},
 		{"branch", `source = { git = "https://example.invalid/example?rev=main" }`, false},
+		{"hashed URL", `source = { url = "https://example.invalid/example-1.tar.gz" }
+sdist = { hash = "` + hash + `" }`, true},
+		{"unhashed URL", `source = { url = "https://example.invalid/example-1.tar.gz" }`, false},
+		{"unhashed URL file", `source = { url = "https://example.invalid/example-1.tar.gz" }
+sdist = { size = 1 }`, false},
 	} {
 		r := contract.EnvironmentRecipe{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
 			"uv.lock": []byte("version = 1\n[[package]]\nname = \"example\"\nversion = \"1\"\n" + tc.pkg + "\n"), "pyproject.toml": []byte("[project]\n")}}

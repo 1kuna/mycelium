@@ -396,13 +396,14 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
         # An interrupted queue upgrade must finish first: preparing needs the queue.
-        preparing = cfg.get('prepare') and ('upgrade_from' not in target or
-                                            (status(cli, auth) or {}).get('queue_release') == target['upgrade_from'])
+        upgrading = target.get('upgrading') or target.get('upgraded')
+        preparing = cfg.get('prepare') and not outage and not upgrading
         if preparing:
             prepare_environments(cfg, out, target)
             t = mark('prepare', t)
         elif cfg.get('prepare'):
-            print('prepare: skipped, the queue upgrade has already begun', file=sys.stderr, flush=True)
+            print('prepare: skipped by --outage. PRODUCTION MAY REBUILD ITS ENVIRONMENTS after this release takes over'
+                  if outage else 'prepare: skipped, the queue upgrade has already begun', file=sys.stderr, flush=True)
         if prepare_only:
             print(json.dumps(dict(version=version, commit=commit, log=str(log))))
             return 0
@@ -436,6 +437,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
                 config_hash = hashlib.sha256(json.dumps(cfg.get('queue_upgrade'), sort_keys=True).encode()).hexdigest()
                 if config_hash != target['upgrade_config']:
                     raise ValueError('restore the original queue upgrade configuration to resume')
+                target['upgrading'] = True
+                save(intent, target)
                 upgrade_queue(cfg, out, target)
                 target['upgraded'] = True
                 save(intent, target)
@@ -457,7 +460,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
-        if cfg.get('prepare'):
+        if cfg.get('prepare') and not outage:
+            save(ledger / 'receipt.json', receipt)  # the worker may still be reading them
             try:
                 prepare_environments(cfg, out, target, '--adopted')
                 receipt['environments_ready'] = True
@@ -475,7 +479,7 @@ def main():
     p.add_argument('--prepare-only', action='store_true',
                    help='qualify and publish the signed release, prepare its environments and stop before approval')
     p.add_argument('--outage', action='store_true',
-                   help='restore service without proving the release on the spare Macs first')
+                   help='restore service without proving the release on the spare Macs or preparing environments first')
     p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')

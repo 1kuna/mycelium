@@ -327,6 +327,9 @@ func frozenUVLock(data []byte) bool {
 		return false
 	}
 	for _, p := range lock.Package {
+		if p.Source["url"] != "" && p.SDist == nil && len(p.Wheels) == 0 {
+			return false // edited by hand: uv records the file and its hash
+		}
 		if git, ok := p.Source["git"]; ok {
 			u, err := url.Parse(git)
 			if err != nil || !fullCommit.MatchString(u.Fragment) {
