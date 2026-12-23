@@ -241,7 +241,7 @@ func TestDetach(t *testing.T) {
 	if _, removed := Attached(q)(t.Context(), bearer); !removed {
 		t.Fatal("the removed credential still works")
 	}
-	if got := fmt.Sprint(q.left); got != "[m2-abctrue m2-abcs1]" {
+	if got := fmt.Sprint(q.left); got != "[m2-abcs1 m2-abctrue]" {
 		t.Fatal(got)
 	}
 	if s := remove(); s != 404 {

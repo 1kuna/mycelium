@@ -228,7 +228,9 @@ func (s *server) attachedMachine(w http.ResponseWriter, r *http.Request) (ok, re
 
 func workerRoute(method, path string) bool {
 	switch path {
-	case "/api/ping", "/api/attach/self", "/api/fleet/release", "/api/fleet/artifact":
+	case "/api/attach/self": // its own facts, and giving up its own access
+		return method == http.MethodGet || method == http.MethodDelete
+	case "/api/ping", "/api/fleet/release", "/api/fleet/artifact":
 		return method == http.MethodGet
 	case "/api/bodies": // what it lends; reading who lends is for homes
 		return method == http.MethodPost || method == http.MethodDelete

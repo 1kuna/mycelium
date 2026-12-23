@@ -391,6 +391,26 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("a machine that said goodbye can be forgotten at once", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("moved"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown || !custodyHeld(e, original) {
+			t.Fatalf("leave did not forget just the machine: %v", err)
+		}
+		e.checkin("m2", "t1")
+		e.tick()
+		if next := find(e.checkin("m2", "t1"), contract.ActStart); next == nil || next.Ref.Job != j.ID || next.Ref.Attempt != 2 {
+			t.Fatalf("its job did not move: %+v", next)
+		}
+	})
+
 	t.Run("machines that left earlier are no outage", func(t *testing.T) {
 		e := newEnv(t)
 		e.checkin("gone1", "g1")

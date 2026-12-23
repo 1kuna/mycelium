@@ -189,6 +189,10 @@ func (d *attachDesk) remove(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	d.take(w, r, req.Machine)
+}
+
+func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	ctx := r.Context()
@@ -199,11 +203,11 @@ func (d *attachDesk) remove(w http.ResponseWriter, r *http.Request) {
 	}
 	var match []string
 	for id := range all {
-		if id == req.Machine {
+		if id == name {
 			match = []string{id}
 			break
 		}
-		if shortName(id) == req.Machine {
+		if shortName(id) == name {
 			match = append(match, id)
 		}
 	}
@@ -238,7 +242,12 @@ func (d *attachDesk) remove(w http.ResponseWriter, r *http.Request) {
 	reply(w, map[string]string{"machine": id})
 }
 
-// release moves a removed computer's work and stops offering it more.
+// leave is a computer giving up its own access, once it is no longer lent.
+func (d *attachDesk) leave(w http.ResponseWriter, r *http.Request) {
+	d.take(w, r, r.Header.Get("X-Myce-Attached"))
+}
+
+// release moves a removed computer's work and forgets the computer.
 func (d *attachDesk) release(ctx context.Context, id string) error {
 	v, err := d.q.View(ctx)
 	if err != nil {
@@ -248,10 +257,10 @@ func (d *attachDesk) release(ctx context.Context, id string) error {
 		if m.ID != id {
 			continue
 		}
-		if _, err := d.q.Leave(ctx, id, true); err != nil {
+		if err := d.q.Sleep(ctx, contract.SleepNotice{Machine: id, Session: m.Session}); err != nil && !errors.Is(err, contract.ErrStale) {
 			return err
 		}
-		if err := d.q.Sleep(ctx, contract.SleepNotice{Machine: id, Session: m.Session}); err != nil && !errors.Is(err, contract.ErrStale) {
+		if _, err := d.q.Leave(ctx, id, true); err != nil {
 			return err
 		}
 	}
@@ -281,6 +290,7 @@ func AttachHandler(q contract.Queue, pin string, gone func(machine string)) http
 	m.HandleFunc("POST "+RouteAttachKnock, d.knock)
 	m.HandleFunc("POST "+RouteAttachPair, d.exchange)
 	m.HandleFunc("GET "+RouteAttachSelf, d.self)
+	m.HandleFunc("DELETE "+RouteAttachSelf, d.leave)
 	m.HandleFunc("GET "+routeAttachPending, d.pending)
 	m.HandleFunc("POST "+routeAttachApprove, d.approve)
 	m.HandleFunc("POST "+routeAttachRemove, d.remove)
@@ -626,12 +636,9 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		if err := c.Start(); err != nil {
 			return err
 		}
-		gone := make(chan error, 1)
-		go func() { gone <- c.Wait() }()
-		if err := s.firstWork(ctx, stdout); err != nil {
-			return err
-		}
-		return <-gone
+		go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
+		err = c.Wait()
+		return errors.Join(err, s.takeBack(context.WithoutCancel(ctx)))
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
@@ -659,6 +666,22 @@ func (s Setup) place(ctx context.Context) error {
 		return err
 	}
 	return errors.Join(s.writeAuthority(), ensureSelf(ctx, s.Binary()), writeJSON(s.Config(), s.Node))
+}
+
+// takeBack ends this computer's access, so nothing is left at the queue of a
+// computer that was lent for a while.
+func (s Setup) takeBack(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // someone is waiting for their prompt
+	defer cancel()
+	c, err := client.FromInstalled(s.Config())
+	if err != nil {
+		return err
+	}
+	err = c.Call(ctx, http.MethodDelete, RouteAttachSelf, nil, nil)
+	if e := (*contract.APIError)(nil); errors.As(err, &e) && e.Code == contract.CodeMachineRemoved {
+		return nil
+	}
+	return err
 }
 
 // AttachedSelf is GET /api/attach/self: only the asking machine's own facts.

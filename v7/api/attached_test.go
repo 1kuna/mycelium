@@ -33,6 +33,7 @@ func TestAttachedMachineReach(t *testing.T) {
 	}{
 		{"GET", "/api/ping", "", open},
 		{"GET", "/api/attach/self", "", open},
+		{"DELETE", "/api/attach/self", "", open},
 		{"POST", "/api/workers/checkin", `{"machine":"m1"}`, open},
 		{"POST", "/api/workers/m1/leave", `{"now":true}`, open},
 		{"GET", "/api/files/blobs/" + sha, "", open},
