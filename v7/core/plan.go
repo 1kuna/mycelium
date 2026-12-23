@@ -359,7 +359,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	v := contract.RunningAttempt{
 		LaunchProofSHA256: a.LaunchProofSHA256,
 		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
-		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
+		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited, ExitedAt: a.ExitedAt,
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
@@ -1006,14 +1006,26 @@ func (q *Queue) producer(j *store.Job) string {
 	if a == nil {
 		return ""
 	}
-	if p := q.jobs[a.Job]; p != nil && a.Piece != "" {
-		for _, id := range p.Children {
-			if c := q.jobs[id]; c != nil && c.Piece == a.Piece {
+	p := q.jobs[a.Job]
+	if p == nil {
+		return a.Job
+	}
+	last := ""
+	for _, id := range p.Children {
+		switch c := q.jobs[id]; {
+		case c == nil:
+		case a.Piece != "":
+			if c.Piece == a.Piece {
 				return id
 			}
+		case !c.State.Terminal():
+			if last != "" || q.legacyPlacement {
+				return a.Job
+			}
+			last = id
 		}
 	}
-	return a.Job
+	return cmp.Or(last, a.Job)
 }
 
 func needsInputs(state contract.JobState) bool {

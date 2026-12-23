@@ -191,8 +191,8 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 	for i, name := range []string{"full", "near", "fits"} {
 		m.ID = name
 		m.Sample.FreeCPUs = 6
-		m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 24 << 30, FreeBytes: 12 << 30,
-			ReserveBytes: 3 << 30, OwnersPeakBytes: []uint64{21 << 30, 13<<30 + 512<<20, 13 << 30}[i]}}
+		m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 24 << 30, ReserveBytes: 3 << 30,
+			FreeBytes: []uint64{3<<30 + 1, 10<<30 + 512<<20, 11 << 30}[i]}}
 		v.Machines = append(v.Machines, m)
 	}
 	spec := contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}},
@@ -225,7 +225,7 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 	spec.Needs.MemoryGB = 5
 	v.Machines[2].Sample.MemoryStale = true
 	check("0.0 GiB allocatable", "", "no current RAM reading")
-	v.Machines[0].Sample.Pools[0].OwnersPeakBytes = 0
+	v.Machines[0].Sample.Pools[0].FreeBytes = 12 << 30
 	v.Machines[0].Sample.FreeCPUs = 2
 	v.Machines[1].Running = []contract.RunningAttempt{{Expected: map[string]uint64{"ram": 1 << 30}}}
 	check("cores", "6.5 GiB allocatable", "no current RAM reading")
