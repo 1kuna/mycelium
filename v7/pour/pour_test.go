@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -1087,24 +1088,39 @@ func TestLessThanStatedIsALastResort(t *testing.T) {
 	}
 }
 
-// Low work gives way at once, but work that starts over does so once: sent
-// back by every arrival, it would never finish.
-func TestLowWorkStartsOverOnce(t *testing.T) {
+// Low work that would start over gives way only when the job that waits gains
+// more than it loses. Urgent work and production never wait for it.
+func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 	t.Parallel()
-	for attempt, gives := range map[int]bool{1: true, 2: false} {
+	for name, c := range map[string]struct {
+		ran             time.Duration
+		priority, class string
+		saves, gives    bool
+	}{
+		"just begun":          {ran: time.Hour, gives: true},
+		"an hour from done":   {ran: 4 * time.Hour},
+		"but it has saved":    {ran: 4 * time.Hour, saves: true, gives: true},
+		"but for urgent work": {ran: 4 * time.Hour, priority: "urgent", gives: true},
+		"but for production":  {ran: 4 * time.Hour, class: "production", gives: true},
+	} {
 		w := newWorld(box("a", 8, 16, "linux"))
-		low, next := work("low", 5*time.Hour, 8, 12, "linux"), work("next", time.Hour, 8, 12, "linux")
-		low.v.Priority, low.v.Preemptible = "low", true
-		for _, j := range []*truth{low, next} {
+		add := func(j *truth) {
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
 			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: j.run[0], Spread: time.Minute, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown}
+			w.submit(j)
 		}
-		w.submit(low)
-		w.step(t, 4*time.Hour)
-		low.on.Ref.Attempt = attempt
-		w.submit(next)
-		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != gives {
-			t.Errorf("attempt %d, an hour from done: %d stops, want it to give way %t", attempt, len(pl.Stops), gives)
+		low := work("low", 5*time.Hour, 8, 12, "linux")
+		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.saves
+		add(low)
+		w.step(t, c.ran)
+		if low.on.Resumable = c.saves; c.saves {
+			low.on.LastSave = w.now.Add(-time.Minute)
+		}
+		next := work("next", time.Minute, 8, 12, "linux")
+		next.v.Priority, next.v.Class = cmp.Or(c.priority, next.v.Priority), cmp.Or(c.class, next.v.Class)
+		add(next)
+		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != c.gives {
+			t.Errorf("%s: %d stops, want it to give way %t", name, len(pl.Stops), c.gives)
 		}
 	}
 }

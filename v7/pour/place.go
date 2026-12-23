@@ -240,9 +240,9 @@ func (j *job) lent(h *hold) bool {
 }
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
-// starts as soon as it can, and low work only borrows what nothing else
-// wants. But low work that starts over does so once: if every arrival could
-// send it back again it would never finish, and all of its time is lost.
+// starts as soon as it can, and low work that keeps its progress only borrows
+// what nothing else wants. Low work that would start over is weighed like any
+// other: near its end, waiting for it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
@@ -250,7 +250,7 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Ref.Attempt <= 1 || h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
+	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
 }
 
 func (p *pass) limit(v *contract.JobView) string {
