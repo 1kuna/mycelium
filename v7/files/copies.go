@@ -217,6 +217,21 @@ func newCopies() copies {
 		dirty: map[string]struct{}{}, fresh: map[string]uint64{}, waiting: map[string]bool{}, wake: make(chan struct{}, 1), lent: make(chan struct{})}
 }
 
+// starting: the queue can't tell yet which files its machines keep. It reads
+// its own lists once a machine offers to keep files, and every machine there
+// has reported within two periods.
+func (x *index) starting() bool {
+	if x.host == "" || x.listing == nil {
+		return false
+	}
+	select {
+	case <-x.lent:
+		return true
+	default:
+		return x.now().Sub(x.since) <= 2*contract.IdlePeriod
+	}
+}
+
 func (x *index) active() bool { return x.host != "" && x.listing == nil }
 
 func (x *index) touch(sha string) {
@@ -847,9 +862,11 @@ func (x *index) keepOwn(sha string) {
 // elsewhere reports whether a present machine keeps sha at size (-1: any
 // size), and whether the file is known at all: the queue's index
 // references it, or a machine, present or not, was last known to keep it.
+// A queue that has just started can't say yet, so any file may be known.
 func (x *index) elsewhere(sha string, size int64) (present, known bool) {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
+	known = x.starting()
 	if ref, ok := x.refs[sha]; ok && (size < 0 || ref == size) {
 		known = true
 	}

@@ -633,6 +633,16 @@ func TestALostFileCanBeStoredAgain(t *testing.T) {
 	f.want(ref.SHA256, "a", "b")
 	f.kill("a")
 	f.kill("b")
+	// A queue that has just started has heard from nobody and read no index.
+	started := newIndex()
+	started.host = "queue-host"
+	if _, known := started.elsewhere(ref.SHA256, -1); !known {
+		t.Fatal("a queue that just started says the file never existed")
+	}
+	started.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if _, known := started.elsewhere(ref.SHA256, -1); known {
+		t.Fatal("no machine keeps files, and an unknown one is still expected")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "again")
