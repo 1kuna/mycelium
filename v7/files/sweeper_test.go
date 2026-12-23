@@ -523,6 +523,11 @@ func TestFullReservationAdmitsNewWorkByEvictingCache(t *testing.T) {
 		t.Fatalf("the queue sees room %d GiB lent %d GiB writes %+v, want 30 GiB before the 25 GiB pending write inside 100",
 			sample.RoomBytes/gb, sample.LentBytes/gb, sample.Writes)
 	}
+	s.lent = 60 * gb // the store holds 70
+	if less := SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{vol}}})[0]; less.RoomBytes != 0 || less.OverBytes != 10*gb {
+		t.Fatalf("room %d GiB, over by %d GiB, want 0 and 10", less.RoomBytes/gb, less.OverBytes/gb)
+	}
+	s.lent = 100 * gb
 	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "too-big"), Bytes: 70 * gb}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a write larger than everything evictable was admitted: %v", err)
 	}

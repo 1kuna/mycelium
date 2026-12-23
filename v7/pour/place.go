@@ -11,9 +11,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-// serverTries is how long a machine may find no GPU server before work is
-// stopped for that. Its worker tries at least every ten seconds, and on a real
-// machine without one free block of RAM the longest wait was twenty.
+// serverTries is how long a machine may find no GPU server before that counts:
+// work goes elsewhere or, where it can't, other work is stopped once. Its
+// worker tries at least every ten seconds, and on a real machine without one
+// free block of RAM the longest wait was twenty.
 const serverTries = time.Minute
 
 // claim is room a waiting job will take on one machine once enough of the
@@ -276,12 +277,27 @@ func (p *pass) limit(v *contract.JobView) string {
 	return ""
 }
 
+// routes lists the ways j could run. A machine that has found no GPU server
+// for a while is none of them while another will have room for j: the next
+// server may be hours away.
 func (p *pass) routes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
+	fails := false
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
-			out = append(out, p.route(j, vi, m))
+			r := p.route(j, vi, m)
+			fails = fails || m.fails(p.now, r)
+			out = append(out, r)
 		}
+	}
+	if fails && slices.ContainsFunc(out, func(r *route) bool {
+		if r.never != "" || r.trial || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
+			return false
+		}
+		_, _, ok := p.opening(r, true)
+		return ok
+	}) {
+		out = slices.DeleteFunc(out, func(r *route) bool { return r.m.fails(p.now, r) })
 	}
 	return out
 }
@@ -569,12 +585,12 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			outs = nil
 		}
 		if r.m.noServer(r) {
-			if !urgent(j) || p.now.Sub(r.m.failing) < serverTries {
+			if !urgent(j) || !r.m.fails(p.now, r) {
 				continue
 			}
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
-		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // evicting files may be enough
+		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })

@@ -529,3 +529,92 @@ func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
 		})
 	}
 }
+
+// A worker deletes a stopped job's files once its result is delivered, and
+// the next disk reading shows it. Until then the planner stopped another job
+// on almost every plan: up to six for production that needed one.
+func TestOneStopWhileFilesAreDeleted(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	submit := func(name, class string, disk uint64) string {
+		s := spec("x", name)
+		s.Class, s.Preemptible, s.Needs.CPUCores, s.Needs.HostMemoryGB = class, class != "production", 1, 1
+		s.Disk = &contract.DiskNeeds{ScratchBytes: disk << 30}
+		return e.submit(s).ID
+	}
+	type run struct {
+		ref    contract.AttemptRef
+		disk   uint64
+		phase  contract.AttemptPhase
+		exited time.Time
+	}
+	var runs []*run
+	var reading contract.Sample
+	var next string
+	stops, began := 0, false
+	inv := inventory
+	inv.LogicalCPUs, inv.RAMBytes = 32, 128<<30
+	step := func() {
+		e.clock.Advance(2 * time.Second)
+		now := e.clock.Now()
+		if now.Sub(reading.DiskAt) >= 10*time.Second {
+			room, rows := uint64(130), []contract.PendingWrite(nil)
+			for i, r := range runs {
+				room -= r.disk
+				if r.phase == contract.PhaseRunning {
+					rows = append(rows, contract.PendingWrite{ID: uint64(i + 1), Owner: r.ref, Peak: r.disk << 30})
+				}
+			}
+			reading.DiskAt = now
+			reading.Disk = []contract.DiskVolume{{ID: "v", StateRoot: true, CacheRoot: true, FreeBytes: room << 30, TotalBytes: 400 << 30, RoomBytes: room << 30, LentBytes: 130 << 30, Writes: rows, Idle: &contract.IdleDisk{}}}
+		}
+		reading.At, reading.FreeCPUs = now, 24
+		reading.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 128 << 30, FreeBytes: 100 << 30}}
+		c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, SetupPermits: 8, Sample: reading}
+		for _, r := range runs {
+			if r.phase == contract.PhaseExited && now.Sub(r.exited) == 14*time.Second {
+				if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: r.ref, Machine: "m1", Session: "s1", Outcome: contract.OutcomePlanned}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: r.ref, Phase: r.phase, Started: true, StartedAt: &t0})
+		}
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = slices.DeleteFunc(runs, func(r *run) bool { return r.phase == contract.PhaseReleased })
+		for _, d := range reply.Directives {
+			i := slices.IndexFunc(runs, func(r *run) bool { return r.ref == d.Ref })
+			switch {
+			case d.Action == contract.ActStart && i < 0:
+				began = began || d.Ref.Job == next
+				runs = append(runs, &run{ref: d.Ref, disk: d.Launch.DiskBytes >> 30, phase: contract.PhaseRunning})
+			case d.Action == contract.ActStop && runs[i].phase == contract.PhaseRunning:
+				runs[i].phase, runs[i].exited = contract.PhaseExited, now
+				stops++
+			case d.Action == contract.ActRelease && i >= 0:
+				runs[i].phase = contract.PhaseReleased
+			}
+		}
+		e.tick()
+	}
+	for i := range 3 {
+		submit(fmt.Sprint("low", i), "experiment", 40)
+	}
+	for range 60 {
+		step()
+	}
+	if len(runs) != 3 {
+		t.Fatalf("%d of 3 run", len(runs))
+	}
+	next = submit("next", "production", 45)
+	for range 30 {
+		step()
+	}
+	if stops != 1 || !began {
+		t.Fatalf("%d stops, production began %t", stops, began)
+	}
+}

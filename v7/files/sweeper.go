@@ -549,20 +549,20 @@ func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
 
 // roomLocked is what may still be written on dev before the pending writes
 // held there: free above the MY-58 floor, and inside the reservation once
-// every held write elsewhere lands. Over reports a volume below its floor
-// or a store past its reservation, which a lowered reservation leaves.
+// every held write elsewhere lands. Over is how far a volume is below its
+// floor or a store past its reservation, which a lowered reservation leaves.
 // Caller holds spaceMu.
-func (s *sweeper) roomLocked(dev uint64, free, total uint64) (room, lent uint64, over bool) {
+func (s *sweeper) roomLocked(dev uint64, free, total uint64) (room, lent, over uint64) {
 	return s.roomBeside(s.usedLocked(dev), free, total)
 }
 
-func (s *sweeper) roomBeside(used, free, total uint64) (room, lent uint64, over bool) {
+func (s *sweeper) roomBeside(used, free, total uint64) (room, lent, over uint64) {
 	floor := Floor(total)
-	room, lent, over = free-min(free, floor), total-min(total, floor), free < floor
+	room, lent, over = free-min(free, floor), total-min(total, floor), floor-min(floor, free)
 	if s.lent == 0 {
 		return room, lent, over
 	}
-	return min(room, s.lent-min(s.lent, used)), min(lent, s.lent), over || used > s.lent
+	return min(room, s.lent-min(s.lent, used)), min(lent, s.lent), max(over, used-min(used, s.lent))
 }
 
 // idleFiles is what evicting entries would free, per device and in all.
@@ -724,7 +724,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			refusal.room -= keep
 			refusal.kept = true
 		}
-		if mode == sweepAll || over || pending > room || bytes > refusal.room ||
+		if mode == sweepAll || over > 0 || pending > room || bytes > refusal.room ||
 			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
 			return false, s.shortOfBudgetLocked(dev, bytes), nil
 		}

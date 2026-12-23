@@ -181,6 +181,14 @@ func (p *pass) account(m *machine) {
 			continue // its processes are gone; only its result is still being settled
 		}
 		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy, disk: m.disk.private[a.Ref]}
+		if a.Exited {
+			h.disk = 0 // on its way: see MachineView.DiskLeaving
+		}
+		if h.j != nil && h.j.v.SetupDisk != nil && !a.Exited {
+			for key, size := range h.j.v.SetupDisk.Cache { // in use, so none of what eviction frees
+				m.disk.coming[key] = max(size, m.disk.coming[key])
+			}
+		}
 		ran := p.now.Sub(a.StartedAt)
 		h.known = a.Known
 		if h.known == nil && a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
@@ -749,6 +757,11 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 // noServer says whether r would find no GPU server to start on.
 func (m *machine) noServer(r *route) bool {
 	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
+}
+
+// fails says whether that has lasted.
+func (m *machine) fails(now time.Time, r *route) bool {
+	return m.noSpare && now.Sub(m.failing) >= serverTries && m.noServer(r)
 }
 
 // bare is the RAM that is free without freeing any cache.

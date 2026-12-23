@@ -443,6 +443,8 @@ type DiskVolume struct {
 	// free. LentBytes is the most it may ever hold here (#3372).
 	RoomBytes uint64 `json:"room_bytes"`
 	LentBytes uint64 `json:"lent_bytes"`
+	// OverBytes is what has to go before RoomBytes rises above zero.
+	OverBytes uint64 `json:"over_bytes,omitempty"`
 	// Idle is what evicting unused files would add to RoomBytes, as of the
 	// worker's last count. It is nil before the first.
 	Idle *IdleDisk `json:"idle,omitempty"`
@@ -1169,6 +1171,7 @@ type MachineView struct {
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
+	DiskLeaving  uint64       `json:",omitempty"` // what attempts whose processes are gone still have on disk
 	Reserve      uint64       // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM  bool         // an immediate stop needs a newer memory reading
 	Unsized      []UnsizedRun `json:"-"` // the last jobs of unknown size that ended here
