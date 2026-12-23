@@ -157,9 +157,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
-	// Voters replay ends that were committed without this evidence.
-	o.Stopped = !q.legacyPlacement && a.StartedAt != nil &&
-		(o.Outcome == contract.OutcomePlanned || o.Outcome == contract.OutcomeCancelled)
+	// A memory stop recast as planned above is still no evidence of need.
+	// Voters replay ends that were committed without this field.
+	o.Stopped = !q.legacyPlacement && a.StartedAt != nil && o.Outcome == outcome &&
+		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
