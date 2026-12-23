@@ -13,8 +13,7 @@ import (
 const memoryGiB = 1 << 30
 
 func ramReading(ref contract.AttemptRef, bytes uint64) contract.AttemptReading {
-	ram := map[string]uint64{"ram": bytes}
-	return contract.AttemptReading{Ref: ref, Footprint: ram, HighWater: ram, Clean: true}
+	return contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": bytes}, HighWater: map[string]uint64{"ram": bytes}, Clean: true}
 }
 
 func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
@@ -108,117 +107,165 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	}
 }
 
-func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
-	for _, kind := range []string{"reserve", "xpu"} {
+// easingHarness runs one attempt per ref and lets a test set the machine's
+// memory reading.
+func easingHarness(t *testing.T, launch func(*contract.Launch), refs ...contract.AttemptRef) (*harness, func(free uint64, foot ...uint64), map[contract.AttemptRef]*fakeProc) {
+	t.Helper()
+	h := newHarness(t)
+	const capacity = 16 * memoryGiB
+	set := func(free uint64, foot ...uint64) {
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: capacity, FreeBytes: free, Short: free == 0}}
+			s.Attempts = nil
+			for i, b := range foot {
+				if b > 0 { // 0: it has ended
+					s.Attempts = append(s.Attempts, ramReading(refs[i], b))
+				}
+			}
+		})
+	}
+	set(capacity)
+	for i, ref := range refs {
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+			l.MemorySources = map[string]contract.MemorySource{"ram": contract.MemoryGuess}
+			if launch != nil && i == len(refs)-1 {
+				launch(l)
+			}
+		})}})
+		h.cycle()
+		h.until(h.phase(ref, contract.PhaseRunning), false)
+	}
+	procs := map[contract.AttemptRef]*fakeProc{}
+	for i, ref := range refs {
+		procs[ref] = h.runner.proc(i)
+		began := h.clock.Now().Add(time.Duration(i-len(refs)) * time.Minute) // later refs are newer
+		h.w.mu.Lock()
+		h.w.attempts[ref].mainAt = &began
+		h.w.mu.Unlock()
+	}
+	return h, set, procs
+}
+
+func (h *harness) readMemory() {
+	h.clock.Advance(contract.MemoryPeriod)
+	h.w.observe(h.ctx, false)
+}
+
+func isFrozen(p *fakeProc) func() bool {
+	return func() bool { _, _, frozen, _ := p.state(); return frozen }
+}
+
+func TestShortMemoryHoldsTheNewestJobAndContinuesIt(t *testing.T) {
+	old, young := ref1, contract.AttemptRef{Job: "young", Attempt: 1}
+	h, set, procs := easingHarness(t, nil, old, young)
+	set(0, 8*memoryGiB, 8*memoryGiB)
+	h.readMemory()
+	h.until(isFrozen(procs[young]), false)
+	if isFrozen(procs[old])() {
+		t.Fatal("the job with the most work done was held too")
+	}
+	h.w.mu.Lock()
+	fill := h.w.sample.Attempts
+	h.w.mu.Unlock()
+	if len(fill) != 2 {
+		t.Fatalf("attempts: %+v", fill)
+	}
+	// The older job ends; its memory comes back.
+	procs[old].exit(contract.Exit{})
+	set(8*memoryGiB, 0, 8*memoryGiB)
+	for range 20 {
+		h.readMemory()
+		h.clock.Advance(h.w.currentPeriod())
+	}
+	h.until(func() bool { return !isFrozen(procs[young])() }, false)
+	for ref, p := range procs {
+		if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+			t.Fatalf("%v was stopped: TERM=%d KILL=%d", ref, term, kill)
+		}
+	}
+}
+
+func TestLastingShortagePutsTheCheapestJobBackWithoutBlame(t *testing.T) {
+	old, young := ref1, contract.AttemptRef{Job: "young", Attempt: 1}
+	h, set, procs := easingHarness(t, nil, old, young)
+	set(0, 8*memoryGiB, 8*memoryGiB)
+	h.readMemory()
+	h.until(isFrozen(procs[young]), false)
+	for range 4 {
+		h.clock.Advance(h.w.currentPeriod())
+		h.readMemory()
+	}
+	h.until(func() bool { _, kill, _, _ := procs[young].state(); return kill == 1 }, false)
+	if term, kill, _, _ := procs[old].state(); term != 0 || kill != 0 {
+		t.Fatalf("the older job was stopped: TERM=%d KILL=%d", term, kill)
+	}
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if res.Outcome != contract.OutcomePlanned || res.StopKind != contract.StopMemory || res.MemoryAtStop == nil {
+		t.Fatalf("a job put back for its neighbours was blamed: %+v", res)
+	}
+}
+
+func TestMemoryReliefLeavesIntelGPUAndProductionAlone(t *testing.T) {
+	for kind, launch := range map[string]func(*contract.Launch){
+		"xpu": func(l *contract.Launch) {
+			l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0"}
+		},
+		"production": func(l *contract.Launch) { l.Class = "production" },
+	} {
 		t.Run(kind, func(t *testing.T) {
-			h := newHarness(t)
-			const expected, reserve = 84 * memoryGiB, 4 * memoryGiB
-			over := uint64(8439 * memoryGiB / 100)
-			h.prober.set(func(s *contract.Sample) {
-				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: 117 * memoryGiB, ReserveBytes: reserve}}
-			})
-			inside := contract.AttemptRef{Job: "inside", Attempt: 1}
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
-				start(ref1, func(l *contract.Launch) {
-					l.Expected["ram"] = expected
-					if kind == "xpu" {
-						l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
-						l.Devices = []string{"fake:0"}
-					}
-				}),
-				start(inside),
-			}})
-			h.cycle()
-			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(inside, contract.PhaseRunning)() }, false)
-			set := func(free uint64, pressure bool, incomplete bool) {
-				h.prober.set(func(s *contract.Sample) {
-					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
-					r := ramReading(ref1, over)
-					r.Incomplete = incomplete
-					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
-				})
+			old, young := ref1, contract.AttemptRef{Job: "young", Attempt: 1}
+			h, set, procs := easingHarness(t, launch, old, young)
+			set(0, 8*memoryGiB, 7*memoryGiB)
+			h.readMemory()
+			h.until(isFrozen(procs[old]), false) // the newest cannot be held, so the other is
+			set(0, 0, 7*memoryGiB)
+			for range 4 {
+				h.clock.Advance(h.w.currentPeriod())
+				h.readMemory()
 			}
-			a, b := h.runner.proc(0), h.runner.proc(1)
-			if a.ref != ref1 {
-				a, b = b, a
-			}
-			for _, reading := range []struct {
-				free       uint64
-				pressure   bool
-				incomplete bool
-			}{{reserve + 17*memoryGiB, false, false}, {reserve + 17*memoryGiB, true, false}, {reserve, false, true}} {
-				set(reading.free, reading.pressure, reading.incomplete)
-				h.cycle()
-				if term, kill, _, _ := a.state(); term != 0 || kill != 0 {
-					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
-				}
-			}
-			set(reserve, true, false)
-			h.clock.Advance(contract.MemoryPeriod)
-			h.w.observe(h.ctx, false)
-			if kind != "xpu" {
-				h.until(func() bool { _, kill, _, _ := a.state(); return kill == 1 }, false)
-			}
-			term, kill, _, _ := a.state()
-			if kind == "xpu" {
-				if term != 1 || kill != 0 {
-					t.Fatalf("XPU memory stop: TERM=%d KILL=%d", term, kill)
-				}
-				h.clock.Advance(3 * h.w.currentPeriod())
-				h.cycle()
-				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
-					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)
-				}
-				a.exit(contract.Exit{Code: 143, Signaled: true})
-			} else if kill != 1 {
-				t.Fatalf("over-E attempt kept running on short RAM: TERM=%d KILL=%d", term, kill)
-			}
-			if term, kill, _, _ := b.state(); term != 0 || kill != 0 {
-				t.Fatalf("within-E attempt stopped: TERM=%d KILL=%d", term, kill)
-			}
-			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-			res, _ := h.api.result()
-			if p := res.Peaks["ram"]; !p.OverE || p.Bytes != over || p.Expected != expected {
-				t.Fatalf("wrong exit peak: %+v", p)
-			}
-			if res.StopKind != contract.StopMemory || res.MemoryAtStop == nil {
-				t.Fatalf("result missing stop reading: %+v", res)
-			}
-			if p := res.MemoryAtStop.Pools["ram"]; p.FootprintBytes == nil || *p.FootprintBytes != over ||
-				p.FreeBytes != reserve || p.ReserveBytes != reserve || !p.Pressure {
-				t.Fatalf("wrong stop reading: %+v", p)
-			}
-			if res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !res.Cause.RAMAtReserve ||
-				!strings.Contains(res.Cause.Reason, "footprint 84.39 GiB over its expected 84.00 GiB (free ") ||
-				!strings.Contains(res.Cause.Reason, "reserve 4.00 GiB") {
-				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
+			if term, kill, frozen, _ := procs[young].state(); term != 0 || kill != 0 || frozen {
+				t.Fatalf("TERM=%d KILL=%d frozen=%t", term, kill, frozen)
 			}
 		})
 	}
 }
 
-func TestMemoryStopWaitsForCommandStart(t *testing.T) {
+func TestJobTooBigForTheMachineTeachesItsSize(t *testing.T) {
+	h, set, procs := easingHarness(t, nil, ref1)
+	for foot := uint64(12); foot <= 16; foot++ {
+		set(16*memoryGiB-foot*memoryGiB, foot*memoryGiB)
+		h.clock.Advance(h.w.currentPeriod())
+		h.readMemory()
+	}
+	set(0, 17*memoryGiB) // still climbing into swap
+	h.clock.Advance(h.w.currentPeriod())
+	h.readMemory()
+	h.until(func() bool { _, kill, _, _ := procs[ref1].state(); return kill == 1 }, false)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !strings.Contains(res.Cause.Reason, "alone on a machine with 16.00 GiB") {
+		t.Fatalf("cause: %+v", res.Cause)
+	}
+}
+
+func TestMemoryReliefWaitsForCommandStart(t *testing.T) {
 	h := newHarness(t)
 	h.runner.waiting = true
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 4 * memoryGiB, ReserveBytes: 4 * memoryGiB}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, Short: true}}
 		s.Attempts = []contract.AttemptReading{ramReading(ref1, 60*memoryGiB)}
 	})
-	h.clock.Advance(contract.MemoryPeriod)
-	h.w.observe(h.ctx, false)
-	p := h.runner.proc(0)
-	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
-		t.Fatalf("stopped a launch whose command had not started: TERM=%d KILL=%d", term, kill)
+	for range 4 {
+		h.clock.Advance(h.w.currentPeriod())
+		h.readMemory()
 	}
-	p.mu.Lock()
-	p.started = h.clock.Now()
-	p.mu.Unlock()
-	h.clock.Advance(contract.MemoryPeriod)
-	h.w.observe(h.ctx, false)
-	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+	if term, kill, frozen, _ := h.runner.proc(0).state(); term != 0 || kill != 0 || frozen {
+		t.Fatalf("touched a launch whose command had not started: TERM=%d KILL=%d frozen=%t", term, kill, frozen)
+	}
 }
 
 func TestOwnersPeakUsesOnlyConsecutiveIdleReadings(t *testing.T) {

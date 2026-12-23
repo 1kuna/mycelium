@@ -33,6 +33,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/fill"
 	"mycelium/v7/machine"
 )
 
@@ -212,6 +213,8 @@ type worker struct {
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
+	meter             fill.Meter
+	easing            easing
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -1529,7 +1532,12 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s)
-	if w.memoryRule(s) {
+	known := make(map[contract.AttemptRef]map[string]uint64, len(w.attempts))
+	for ref, a := range w.attempts {
+		known[ref] = a.known()
+	}
+	w.meter.Memory.Observe(&s, known)
+	if w.ease(s) {
 		w.poke()
 	}
 	// A relay can still be draining after its supervisor has exited.
@@ -1558,6 +1566,7 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 			if !incomplete {
 				r.Quiet = a.observeQuiet(s.At, r)
 			}
+			r.Cores, r.Rate, r.Frozen, r.Movable = a.cores, a.rate, a.frozen, a.movable()
 			a.reading = r
 			if incomplete {
 				// The last good footprint is not paired with today's free
@@ -1571,7 +1580,8 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.memoryGeneration = w.probeGeneration
 		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
-		w.sample.MemoryStale = s.MemoryStale
+		w.sample.MemoryStale, w.sample.Swapped = s.MemoryStale, s.Swapped
+		w.sample.Fill = w.meter.Refresh(s, w.sample.Fill)
 		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
@@ -1589,6 +1599,17 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 			a.beside.observe(s, r, w.inventory.LogicalCPUs)
 		}
 	}
+	running := map[contract.AttemptRef]bool{}
+	for ref, a := range w.attempts {
+		running[ref] = a.live() && a.mainStarted() != nil && !a.frozen
+	}
+	s.Attempts = slices.Clone(s.Attempts)
+	w.meter.Observe(&s, w.inventory.LogicalCPUs, running)
+	for _, r := range s.Attempts {
+		if a := w.attempts[r.Ref]; a != nil {
+			a.cores, a.rate = r.Cores, r.Rate
+		}
+	}
 	if dt := s.At.Sub(w.diskAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.diskAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
@@ -1602,7 +1623,12 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	}
 	if publish {
 		last := w.sample
-		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, slices.Clone(last.Attempts)
+		for i := range s.Attempts {
+			if a := w.attempts[s.Attempts[i].Ref]; a != nil {
+				s.Attempts[i].Cores, s.Attempts[i].Rate = a.cores, a.rate
+			}
+		}
 		w.sample = s
 		w.diskFailed = false
 		if w.awaitingHost || w.reportFreshHost {

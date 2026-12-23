@@ -147,7 +147,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
 	s.DiskBytes = diskBytes()
 	s.Waited = waitedForCPU()
-	s.Stalls = p.sense.stalls(readStalls(), s.At)
+	s.Stall = p.sense.stalls(readStalls(), s.At)
 	s.Devices = activity
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false

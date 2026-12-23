@@ -12,7 +12,6 @@ package fill
 import (
 	"fmt"
 	"math"
-	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -24,51 +23,54 @@ type Meter struct {
 	prev     map[contract.AttemptRef]counters
 	best     map[contract.AttemptRef]float64
 	levels   map[int]*level // offered load in cores -> output there
-	fallen   int            // readings in a row with less output than fewer jobs gave
 	Memory   Memory
-	jobCores mean // cores a job uses once it has settled
+	waited   *float64
+	limit    int                            // lightest load found to give all the output there is; 0 = none
+	step     struct{ load, output float64 } // before the last jobs were added
+	jobCores mean                           // cores a job uses once it has settled
 }
 
 type counters struct {
-	cpu, gpu, disk float64
+	cpu, gpu, wait float64
 	instructions   uint64
 	settled        bool // seen for a whole interval
 }
 
-// Host is what the meter needs besides the sample itself.
-type Host struct {
-	CPUs    int
-	Waited  float64                      // core-seconds of ready work that had no core since the last sample; negative = unknown
-	Running map[contract.AttemptRef]bool // attempts whose command runs and is not frozen
-}
-
 // Observe folds in one full sample, writes each attempt's rates into it and
-// sets its Fill.
-func (m *Meter) Observe(s *contract.Sample, h Host) {
+// sets its Fill. running holds the attempts whose command runs now.
+func (m *Meter) Observe(s *contract.Sample, cpus int, running map[contract.AttemptRef]bool) {
 	dt := s.At.Sub(m.at).Seconds()
 	first := m.at.IsZero() || dt <= 0
+	var ready float64 // core-seconds jobs spent ready with no core
+	knowsReady := false
 	next := make(map[contract.AttemptRef]counters, len(s.Attempts))
 	var instructions, cores, waited float64
 	counted, jobs, young := true, 0, 0
 	for i := range s.Attempts {
 		r := &s.Attempts[i]
-		now := counters{cpu: r.CPUSeconds, instructions: r.Instructions, disk: float64(r.Disk.Bytes())}
+		now := counters{cpu: r.CPUSeconds, instructions: r.Instructions}
 		for _, used := range r.DeviceSeconds {
 			now.gpu += used
+		}
+		if r.WaitSeconds != nil {
+			now.wait, knowsReady = *r.WaitSeconds, true
 		}
 		was, seen := m.prev[r.Ref]
 		now.settled = seen && !first
 		next[r.Ref] = now
-		if !h.Running[r.Ref] {
+		if !running[r.Ref] {
 			continue
 		}
 		jobs++
-		if !seen || first || r.Incomplete {
+		if first || r.Incomplete {
 			young++
 			continue
 		}
+		// A job seen for the first time started since the last sample, so
+		// all it has done was done since then.
 		r.Cores = max(0, now.cpu-was.cpu) / dt
 		cores += r.Cores
+		ready += max(0, now.wait-was.wait)
 		rate := r.Cores
 		if r.Instructions > 0 {
 			rate = float64(now.instructions-min(now.instructions, was.instructions)) / dt
@@ -100,25 +102,30 @@ func (m *Meter) Observe(s *contract.Sample, h Host) {
 			delete(m.best, ref)
 		}
 	}
-	m.at, m.prev = s.At, next
-	f := contract.Fill{Verdict: contract.FillMore, Jobs: jobs}
+	was := m.waited
+	m.at, m.prev, m.waited = s.At, next, s.Waited
+	f := contract.Fill{Verdict: contract.FillMore}
 	if first {
-		s.Fill = m.memory(s, f, jobs, h)
+		f.Starts = 1
+		s.Fill = m.Refresh(*s, f)
 		return
 	}
 	output := cores
 	if counted && instructions > 0 {
 		output = instructions / 1e9
 	}
-	if h.Waited >= 0 {
-		waited = h.Waited / dt
-		share := waited / max(waited+cores, 1e-9)
-		if s.Stalls.CPU == nil {
-			s.Stalls.CPU = &share
+	if s.Waited != nil && was != nil { // the host's own count covers everything on it
+		ready, knowsReady = *s.Waited-*was, true
+	}
+	if knowsReady {
+		waited = max(0, ready) / dt
+		if s.Stall.CPU == nil {
+			share := waited / max(waited+cores, 1e-9)
+			s.Stall.CPU = &share
 		}
 	}
 	f.Output = output
-	busy := float64(h.CPUs) - s.FreeCPUs
+	busy := float64(cpus) - s.FreeCPUs
 	// Jobs that only just started have not shown what they use. Leave each
 	// one what jobs here usually use, or their idle cores are handed out twice.
 	typical := m.jobCores.value(1)
@@ -127,35 +134,29 @@ func (m *Meter) Observe(s *contract.Sample, h Host) {
 	switch {
 	case jobs == 0:
 	case idle < 1: // no core is left for even one more thread
-		f.Full = append(f.Full, "cpu")
-		f.Why = fmt.Sprintf("%.1f of %d cores free with %d jobs", s.FreeCPUs, h.CPUs, jobs)
+		f.Verdict, f.Limit = contract.FillHold, "cpu"
+		f.Why = fmt.Sprintf("%.1f of %d cores free with %d jobs", s.FreeCPUs, cpus, jobs)
 	case full:
-		f.Full = append(f.Full, limitOf(s.Stalls))
-		f.Why = why
-	}
-	for _, d := range s.Devices {
-		// Once a GPU is busy the whole interval another job only shares it.
-		// Drivers report whole percents, so 99% is full.
-		if d.Busy != nil && *d.Busy >= 0.99 {
-			f.Full = append(f.Full, d.ID)
-		}
-	}
-	if len(f.Full) > 0 && f.Full[0] != "" && !isDevice(s, f.Full[0]) {
-		f.Verdict = contract.FillHold
+		f.Verdict, f.Limit, f.Why = contract.FillHold, limitOf(s.Stall), why
 	}
 	if f.Verdict == contract.FillMore {
 		// Double like a connection finding its speed, never past the idle cores.
 		f.Starts = max(1, min(jobs+1, int(idle/max(typical, 0.1))))
+		// The last step should have brought output in step with its load. If
+		// it brought less than half of that, go on one job at a time, so each
+		// load is measured before the next.
+		load := busy + waited
+		if was := m.step; was.load > 0 && load > was.load+0.5 && output-was.output < was.output*(load-was.load)/was.load/2 {
+			f.Starts = 1
+		} else if output > 0 {
+			m.step.load, m.step.output = load, output
+		}
 	}
-	s.Fill = m.memory(s, f, jobs, h)
-}
-
-func isDevice(s *contract.Sample, id string) bool {
-	return slices.ContainsFunc(s.Devices, func(d contract.DeviceSense) bool { return d.ID == id })
+	s.Fill = m.Refresh(*s, f)
 }
 
 // limitOf names what work waited for most when output stopped rising.
-func limitOf(s contract.Stalls) string {
+func limitOf(s contract.StallSense) string {
 	if s.Disk != nil && (s.CPU == nil || *s.Disk > *s.CPU) {
 		return "disk"
 	}
@@ -164,7 +165,9 @@ func limitOf(s contract.Stalls) string {
 
 // plateau records output at this offered load and reports whether a lighter
 // load already gave as much. It compares means with their own scatter, so a
-// noisy machine needs more evidence, not a tuned threshold.
+// noisy machine needs more evidence, not a tuned threshold. The lightest such
+// load stays the limit until its readings have faded; then the machine is
+// tried again, because by then it runs other work.
 func (m *Meter) plateau(load int, output float64, jobs int) (bool, string) {
 	if m.levels == nil {
 		m.levels = map[int]*level{}
@@ -181,22 +184,25 @@ func (m *Meter) plateau(load int, output float64, jobs int) (bool, string) {
 		m.levels[load] = here
 	}
 	here.add(output)
-	if here.n < 3 {
-		return false, ""
+	if l := m.levels[m.limit]; l == nil || l.n < 1 {
+		m.limit = 0
 	}
 	for at, l := range m.levels {
-		if at >= load || l.n < 3 {
+		if at >= load || at < 1 || l.n < 2 || here.n < 2 || m.limit != 0 && at >= m.limit {
 			continue
 		}
 		// The extra load should have brought its share of what the lighter
 		// one gave. Full means it brought no measurable part of that.
 		noise := 2 * math.Sqrt(l.variance()/l.n+here.variance()/here.n)
-		share := l.mean() * float64(load-at) / float64(max(at, 1))
-		if gain := here.mean() - l.mean(); gain <= noise && noise < share {
-			return true, fmt.Sprintf("output stopped rising: %.2f at %d busy cores, %.2f at %d", l.mean(), at, here.mean(), load)
+		share := l.mean() * float64(load-at) / float64(at)
+		if here.mean()-l.mean() <= noise && noise < share {
+			m.limit = at
 		}
 	}
-	return false, ""
+	if m.limit == 0 || load < m.limit {
+		return false, ""
+	}
+	return true, fmt.Sprintf("output stopped rising: %.3g at %d busy cores, %.3g at %d", m.levels[m.limit].mean(), m.limit, here.mean(), load)
 }
 
 // level is a fading mean and variance.
@@ -224,24 +230,28 @@ func (m *mean) value(unknown float64) float64 {
 	return m.level.mean()
 }
 
-func (m *Meter) memory(s *contract.Sample, f contract.Fill, jobs int, h Host) contract.Fill {
-	f.Room = map[string]uint64{}
+// Refresh brings a verdict up to date with a newer memory reading.
+func (m *Meter) Refresh(s contract.Sample, f contract.Fill) contract.Fill {
+	if f.Verdict == "" {
+		return f // no full sample has been judged yet
+	}
+	f.Room = make(map[string]uint64, len(s.Pools))
 	for _, p := range s.Pools {
 		f.Room[p.Name] = m.Memory.Room(p)
 		if p.Name != "ram" {
 			continue
 		}
-		if m.Memory.Short(p) {
-			f.Verdict, f.Starts = contract.FillLess, 0
-			f.Full, f.Why = append(f.Full, "ram"), "memory is short"
-			continue
-		}
-		if f.Starts > 0 && jobs > 0 {
-			if usual := m.Memory.usual.value(0); usual > 0 {
+		switch usual := m.Memory.usual.value(0); {
+		case m.Memory.Short(p):
+			f.Verdict, f.Starts, f.Limit, f.Why = contract.FillLess, 0, "ram", "memory is short"
+		case f.Verdict == contract.FillLess:
+			f.Verdict, f.Why = contract.FillHold, "memory was short at the last full reading"
+		case f.Verdict == contract.FillMore && len(m.Memory.jobs) > 0:
+			if usual > 0 {
 				f.Starts = min(f.Starts, int(float64(f.Room["ram"])/usual))
 			}
-			if f.Starts == 0 {
-				f.Verdict, f.Full, f.Why = contract.FillHold, append(f.Full, "ram"), "what runs is expected to need the memory that is left"
+			if f.Room["ram"] == 0 || usual > 0 && f.Starts == 0 {
+				f.Verdict, f.Starts, f.Limit, f.Why = contract.FillHold, 0, "ram", "what runs is expected to need the memory that is left"
 			}
 		}
 	}

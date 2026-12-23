@@ -268,6 +268,7 @@ type Pool struct {
 	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
 	Pressure        bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
 	OSWarning       bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	Short           bool   `json:"short,omitempty"`      // the OS is running out: macOS pressure, or Linux swapping out while tasks wait for memory
 	LegacyDiscount  bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
 }
 
@@ -387,6 +388,8 @@ type Sample struct {
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
+	Swapped uint64        `json:"swapped_bytes,omitempty"` // written to swap since boot
+	Waited  *float64      `json:"-"`                       // core-seconds ready work has waited for a core since boot, host-wide
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -488,8 +491,15 @@ type AttemptReading struct {
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
+	// What the tree has done so far, where this host counts it. Instructions
+	// are the better measure of work: a core that waits on memory, a slow
+	// core and a shared core all burn the same CPU seconds.
+	Instructions  uint64             `json:"instructions,omitempty"`
+	WaitSeconds   *float64           `json:"wait_seconds,omitempty"`   // ready to run, with no core to run on
+	DeviceSeconds map[string]float64 `json:"device_seconds,omitempty"` // device ID -> GPU time used; absent where nothing counts it
+
 	Cores   float64            `json:"cores,omitempty"`   // cores used over the last interval
-	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
+	Rate    *float64           `json:"rate,omitempty"`    // work now against the best this attempt has shown, 0 to 1; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
 	Movable string             `json:"movable,omitempty"` // cheapest safe way off this machine; "" means it must not be stopped

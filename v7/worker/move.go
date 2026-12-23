@@ -27,6 +27,7 @@ type stopReq struct {
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
+	putBack      bool   // it made room for its neighbours: no fault of its own, and nothing learned
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 }
 
@@ -42,6 +43,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	switch {
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
+	case r.putBack:
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
@@ -97,9 +99,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		w.killTreeLocked(a)
 		return
 	}
-	if err := a.proc.Terminate(); err != nil {
-		log.Printf("worker: %v: terminate: %v", a.ref, err)
-	}
+	w.terminate(a)
 	if a.xpu {
 		return
 	}
@@ -252,6 +252,9 @@ func (w *worker) ownerRule(s contract.Sample) {
 			continue
 		}
 		a.background = here
+		if a.frozen {
+			continue // it takes its priority when it continues
+		}
 		if err := a.proc.Thaw(here); err != nil {
 			log.Printf("worker: %v: priority: %v", a.ref, err)
 		}
@@ -319,32 +322,6 @@ func (w *worker) offIdle() bool {
 		}
 	}
 	return true
-}
-
-// memoryRule applies R4 to complete paired readings at the RAM reserve.
-func (w *worker) memoryRule(s contract.Sample) bool {
-	stopped := false
-	for _, p := range s.Pools {
-		if !p.AtReserve() {
-			continue
-		}
-		for _, r := range s.Attempts {
-			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
-				continue
-			}
-			e, ok := a.launch.Expected[p.Name]
-			fp := r.Footprint[p.Name]
-			if !ok || fp <= e {
-				continue
-			}
-			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
-				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
-					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
-		}
-	}
-	return stopped
 }
 
 func (w *worker) ramPoolName() string {

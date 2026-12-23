@@ -19,7 +19,7 @@ type senses struct {
 	gpuUse map[string]float64
 }
 
-func (m *senses) stalls(now waits, at time.Time) contract.Stalls {
+func (m *senses) stalls(now waits, at time.Time) contract.StallSense {
 	dt := at.Sub(m.at).Seconds()
 	first := m.at.IsZero() || dt <= 0
 	share := func(was, is *float64) *float64 {
@@ -29,7 +29,7 @@ func (m *senses) stalls(now waits, at time.Time) contract.Stalls {
 		v := min(1, max(0, *is-*was)/dt)
 		return &v
 	}
-	out := contract.Stalls{CPU: share(m.last.cpu, now.cpu), Memory: share(m.last.memory, now.memory),
+	out := contract.StallSense{CPU: share(m.last.cpu, now.cpu), Memory: share(m.last.memory, now.memory),
 		MemoryFull: share(m.last.memoryFull, now.memoryFull), Disk: share(m.last.disk, now.disk)}
 	m.at, m.last = at, now
 	return out

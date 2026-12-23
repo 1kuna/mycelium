@@ -70,8 +70,15 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
-	killing         bool // a stop has an outstanding drain
-	background      bool // the owner is at this machine: the tree yields to them
+	killing         bool       // a stop has an outstanding drain
+	background      bool       // the owner is at this machine: the tree yields to them
+	treeMu          sync.Mutex // orders freezing and continuing the tree; taken without worker.mu
+	frozen          bool       // held in place while memory is short
+	heldAt          time.Time
+	heldFor         time.Duration // total time held, before the current hold
+	wallHeld        time.Duration // of that, already added to its wall time
+	cores           float64       // over the last full sample
+	rate            *float64
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -1229,6 +1236,15 @@ func (w *worker) admitStart(a *attempt) error {
 	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
+	if a.launch.MemorySources["ram"] == contract.MemoryGuess {
+		// Nothing is known about its size, so only a real shortage counts.
+		for _, p := range w.sample.Pools {
+			if p.Name == "ram" && w.meter.Memory.Short(p) {
+				return w.refuseRAMLocked(a, "memory is short now: "+gib(p.FreeBytes)+" free")
+			}
+		}
+		return nil
+	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
 	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
@@ -1350,6 +1366,11 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
+			if held := w.takeHeld(a); held > 0 {
+				a.wall = w.clock.After(held)
+				w.mu.Unlock()
+				continue
+			}
 			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
 			w.mu.Unlock()
 		case <-w.ctx.Done():

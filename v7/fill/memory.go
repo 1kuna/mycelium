@@ -2,6 +2,7 @@ package fill
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"time"
 
@@ -80,7 +81,7 @@ func (m *Memory) Observe(s *contract.Sample, known map[contract.AttemptRef]map[s
 			// Remember a spike for a few seconds: allocations come in
 			// bursts, and the next one is as steep as the last.
 			rate := (float64(b) - float64(m.last[pool])) / dt.Seconds()
-			m.growth[pool] = max(rate, m.growth[pool]*0.97, 0)
+			m.growth[pool] = max(rate, m.growth[pool]*math.Exp2(-dt.Seconds()/5), 0)
 		}
 	}
 	m.at, m.last = s.At, total
@@ -145,8 +146,12 @@ func (m *Memory) Room(p contract.Pool) uint64 {
 // Short reports that a pool runs out before the worker could act twice, or
 // that the system itself says it is running out.
 func (m *Memory) Short(p contract.Pool) bool {
-	return p.Short || p.FreeBytes <= m.margin(p.Name)
+	return p.Short || m.Gone(p)
 }
+
+// Gone reports that running jobs could take all that is left before the
+// worker could act.
+func (m *Memory) Gone(p contract.Pool) bool { return p.FreeBytes <= m.margin(p.Name) }
 
 // Job is one running attempt as a candidate for relief.
 type Job struct {
@@ -154,7 +159,7 @@ type Job struct {
 	Footprint uint64
 	Growth    float64
 	Work      float64 // seconds of computing lost if it starts over
-	Relief    contract.Relief
+	Movable   string
 	Frozen    bool
 }
 
@@ -170,7 +175,7 @@ func (m *Memory) Freeze(p contract.Pool, jobs []Job) []contract.AttemptRef {
 		}
 		running++
 		growth += max(0, j.Growth)
-		if j.Relief == contract.ReliefFreeze {
+		if j.Movable == contract.MovableFreeze {
 			can = append(can, j)
 		}
 	}
@@ -194,7 +199,7 @@ func (m *Memory) Freeze(p contract.Pool, jobs []Job) []contract.AttemptRef {
 func PutBack(jobs []Job) (contract.AttemptRef, bool) {
 	best, found := Job{}, false
 	for _, j := range jobs {
-		if j.Relief == contract.ReliefNone || j.Footprint == 0 {
+		if j.Movable == "" || j.Footprint == 0 {
 			continue
 		}
 		if !found || j.Work/float64(j.Footprint) < best.Work/float64(best.Footprint) {
