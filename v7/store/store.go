@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -148,12 +149,13 @@ type DB struct {
 	background sync.WaitGroup // the checkpoint loop and the full check
 	stop       context.CancelFunc
 
-	wmu      sync.Mutex // serializes writes and publication
-	seq      uint64
-	id       uint64
-	subs     []func(Commit)
-	streams  []func(Commit)
-	advanced chan struct{}
+	wmu        sync.Mutex // serializes writes and publication
+	seq        uint64
+	id         uint64
+	generation uint64
+	subs       []func(Commit)
+	streams    []func(Commit)
+	advanced   chan struct{}
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
@@ -170,6 +172,11 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	}
 	name, err := sqlitePath(path)
 	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	// SQLite would let everyone read a database it creates.
+	if err := createPrivate(path); err != nil && !errors.Is(err, os.ErrExist) {
 		lock.Close()
 		return nil, err
 	}
@@ -201,6 +208,14 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+func createPrivate(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 type databaseRole int
