@@ -444,6 +444,18 @@ every eligible device for this turn. Close any finished scopes you own
 and retry once a device is available. For two workflows sharing an engine,
 request the largest required window and feature set up front.
 
+### Find idle machines and blocked loads
+
+Each model's row in `GET /v1/deployments` also reports:
+
+- `unoffered_machines`: lent machines that served these exact weights
+  before, but that no configured recipe can run on now. Each entry has the
+  `last_recipe` that worked, when it `last_served` and whether the machine
+  is `idle`. The gateway checks every ten minutes and logs each new one. Its
+  own state file holds the record, so it outlasts the queue's history. Add
+  the recipe back with `--extra-job`, or leave the machine out on purpose.
+- `blocked`: while turns wait, why the queue has no room for another engine.
+
 ### Drain one engine
 
 Read the authenticated `GET /status` or `GET /v1/deployments`. Each model’s

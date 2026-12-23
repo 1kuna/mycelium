@@ -2724,6 +2724,25 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             await group.grow()
             self.assertEqual(client.submit.call_count, 2)
 
+    async def test_blocked_shows_only_the_current_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"only": 40})
+            quotes = self.quotes(client, only=False)
+            turns(3, 0)
+            turns(3, 40)
+            await group.grow()
+            self.assertEqual(group.report()["blocked"], "no room")
+            turns(1, 50)
+            self.assertNotIn("blocked", group.report())
+            turns(3, 60)  # not looked for room yet
+            self.assertNotIn("blocked", group.report())
+            await group.grow()
+            self.assertEqual(group.report()["blocked"], "no room")
+            quotes["only"] = True
+            client.submit.return_value = {"fan_out": {"children": ["added"]}}
+            await group.grow()
+            self.assertNotIn("blocked", group.report())
+
     async def test_added_engine_moves_or_leaves_before_it_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
             client, group, turns = self.busy_group(tmp, {"first": 40, "second": 60})
@@ -2785,6 +2804,43 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             calmed.grow.assert_not_called()
             self.assertIn("TypeError: fault", errors.getvalue())
 
+    async def test_reports_a_machine_that_lost_its_recipe(self):
+        from mycelium.serving import Capacity, Gateway, PoolState
+
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            def gateway(*names):
+                pools = [Gateway(client, dict(project="fixture", name=name, model_snapshots={"chat": "pinned"}),
+                                 "demo", "caller", PoolState(Path(tmp, f"state{i}"), client, "fixture"), 1,
+                                 clock=lambda: 100) for i, name in enumerate(names)]
+                return Capacity(pools)
+
+            group = gateway("large", "small")
+            for pool, machine in zip(group.pools, ("a", "b")):
+                group.record_served(pool, machine)
+            client.status.return_value = dict(machines=[dict(id="a", lending=True, running=["job"]),
+                                                        dict(id="b", lending=True), dict(id="c", lending=True)])
+
+            def preview(jobs):
+                return dict(sets=[[dict(reason=dict(code="starting" if (job["name"], job["allowed_machines"]) in (
+                    ("large", ["a"]), ("small", ["b"])) else "cant_run_anywhere"))] for job in jobs])
+
+            client.preview_replicas.side_effect = preview
+            await group.check_offers()
+            self.assertEqual(group.report(), dict(unoffered_machines=[]))
+            # The recipe is removed "for now". Its machine sits idle.
+            group = gateway("large")
+            with patch("sys.stderr") as log:
+                await group.check_offers()
+                await group.check_offers()
+            self.assertEqual(sum("b served this model with small" in str(c) for c in log.write.call_args_list), 1)
+            self.assertEqual(group.report()["unoffered_machines"],
+                             [dict(machine="b", idle=True, last_recipe="small", last_served=100)])
+            # Different weights have proved nothing about that machine.
+            group.pools[0].job["model_snapshots"] = {"chat": "newer"}
+            await group.check_offers()
+            self.assertEqual(group.unoffered, [])
+
     async def test_workflow_overflow_uses_the_second_engine(self):
         from mycelium import serving
 
@@ -2834,7 +2890,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_engine_follows_the_queues_choice(self):
         from mycelium.client import APIError
-        from mycelium.serving import request_capacity
+        from mycelium.serving import Refusal, request_capacity
 
         with tempfile.TemporaryDirectory() as tmp:
             client, group, answers, _ = self.cold_group(tmp, slow=272, fast=31)
@@ -2845,7 +2901,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 return slow.published, fast.published
 
             answers.update(slow=False, fast=False)
-            self.assertEqual(await request(), (set(), set()))
+            with self.assertRaisesRegex(Refusal, "no room"):
+                await request()
+            client.submit.assert_not_called()
             answers["fast"] = True
             self.assertEqual(await request(), (set(), {"fast-1"}))
             self.assertNotIn("replica_spare", client.submit.call_args.args[0])
@@ -3595,6 +3653,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(3)
             self.assertEqual(self.engines(group), {only})
             self.assertEqual((await asyncio.to_thread(client.get, last))["state"], "queued")
+            self.assertTrue(group.report()["blocked"])
 
             await asyncio.to_thread(client.cancel, last)
             # A Mac builds at background priority, which took a minute on a busy one.
@@ -3612,6 +3671,14 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.engines(group), {only})
             self.finish_turn.set()
             self.assertEqual({status for status, _ in await asyncio.gather(*turns)}, {200})
+
+            # Both recipes have served. Take away the one that fits fake-3.
+            await group.check_offers()
+            self.assertEqual(group.unoffered, [])
+            pools, group.pools = group.pools, group.pools[:1]
+            await group.check_offers()
+            self.assertEqual([row["machine"] for row in group.unoffered], ["fake-3"])
+            group.pools = pools
 
             # The machine with the only engine disappears. Chat asks again,
             # as clients do, and the other recipe serves it.
