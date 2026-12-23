@@ -28,3 +28,21 @@ func TestPowerDriftNamesTheSetting(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestShareCheckSaysWhyItIsNotMounted(t *testing.T) {
+	m := mac{uid: "0"} // no such login session, so no helper is loaded
+	if err := m.checkShare(t.Context(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "helper is not loaded") {
+		t.Error(err)
+	}
+	for code, want := range map[string]string{
+		"68: EX_NOHOST":   "can't be found",
+		"75: EX_TEMPFAIL": "did not finish",
+		"77: EX_NOPERM":   "rejected the saved login",
+		"80":              "code 80",
+		"(never exited)":  "still trying",
+	} {
+		if got := remountReason("\truns = 4\n\tlast exit code = " + code + "\n\tstate = active"); !strings.Contains(got, want) {
+			t.Errorf("%s: %s", code, got)
+		}
+	}
+}

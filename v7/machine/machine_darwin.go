@@ -388,6 +388,10 @@ func (m *mac) items(ctx context.Context) []Item {
 			return err
 		}},
 	}
+	if root := m.nasRoot(); root != "" {
+		// The remount helper is the repair and runs by itself.
+		list = append(list, Item{Name: "NAS share", Check: func(ctx context.Context) error { return m.checkShare(ctx, root) }})
+	}
 	if jobAccounts(ctx) != nil {
 		// Creating them edits the at and cron lists, which macOS protects.
 		list = append(list, Item{Name: "helper's Full Disk Access", Check: func(context.Context) error { return diskAccess() },
@@ -405,6 +409,57 @@ func (m *mac) items(ctx context.Context) []Item {
 		}})
 	}
 	return list
+}
+
+// nasRoot is where the worker expects the NAS; "" when it uses none.
+func (m *mac) nasRoot() string {
+	var cfg contract.NodeConfig
+	if data, err := os.ReadFile(filepath.Join(filepath.Dir(m.Binary), "config.json")); err != nil || json.Unmarshal(data, &cfg) != nil {
+		return ""
+	}
+	return cfg.NASRoot
+}
+
+func (m *mac) checkShare(ctx context.Context, root string) error {
+	// The mount table answers at once even when the NAS has stopped.
+	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil {
+		return err
+	}
+	mounts := make([]unix.Statfs_t, n)
+	if n, err = unix.Getfsstat(mounts, unix.MNT_NOWAIT); err != nil {
+		return err
+	}
+	for _, mount := range mounts[:n] {
+		at := unix.ByteSliceToString(mount.Mntonname[:])
+		if mount.Flags&unix.MNT_LOCAL == 0 && (root == at || strings.HasPrefix(root, at+"/")) {
+			return nil
+		}
+	}
+	out, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.nas-remount")
+	if err != nil {
+		return errors.New("not mounted, and its remount helper is not loaded")
+	}
+	return errors.New("not mounted: " + remountReason(out))
+}
+
+// remountReason explains the remount helper's last exit code, which
+// deploy/macos-nas-remount.md lists.
+func remountReason(service string) string {
+	_, rest, _ := strings.Cut(service, "last exit code = ")
+	code, _, _ := strings.Cut(rest, "\n")
+	code, _, _ = strings.Cut(code, ":")
+	switch code {
+	case "68":
+		return "the NAS can't be found on the network; still trying"
+	case "75":
+		return "the last try did not finish; still trying"
+	case "77":
+		return "the NAS rejected the saved login; correct it, then clear the remount helper's hold"
+	case "", "0", "(never exited)":
+		return "the remount helper is still trying"
+	}
+	return "the remount helper stopped with code " + code
 }
 
 func jobAccounts(context.Context) error {

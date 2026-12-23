@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"mycelium/v7/contract"
 )
@@ -133,8 +134,9 @@ func (s *spool) close() {
 }
 
 // next reads the unsent bytes, at most one span, ending at a line break
-// when a full chunk holds one. Caller holds s.send.
-func (s *spool) next() ([]byte, error) {
+// when a full chunk holds one, and never inside a character unless the output
+// ends there: readers show each chunk as text. Caller holds s.send.
+func (s *spool) next(last bool) ([]byte, error) {
 	s.mu.Lock()
 	size, closed := s.size, s.f == nil
 	s.mu.Unlock()
@@ -155,7 +157,24 @@ func (s *spool) next() ([]byte, error) {
 			buf = buf[:i+1]
 		}
 	}
+	if !last || s.sent+int64(len(buf)) < size {
+		buf = buf[:len(buf)-splitCharacter(buf)]
+	}
 	return buf, nil
+}
+
+// splitCharacter is how many bytes at the end of b begin a UTF-8 character
+// without finishing it.
+func splitCharacter(b []byte) int {
+	for n := 1; n < utf8.UTFMax && n <= len(b); n++ {
+		if tail := b[len(b)-n:]; utf8.RuneStart(tail[0]) {
+			if utf8.FullRune(tail) {
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
 }
 
 // The durable server cursor corrects a local offset after a lost reply or
@@ -175,7 +194,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 	s.send.Lock()
 	defer s.send.Unlock()
 	for {
-		chunk, err := s.next()
+		chunk, err := s.next(all)
 		if err != nil || len(chunk) == 0 {
 			return err
 		}

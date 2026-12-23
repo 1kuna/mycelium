@@ -1075,6 +1075,7 @@ func (s *jobStep) stopGrant(task jobTask, row *pagedJob) error {
 	}
 	j := &row.Job
 	q := s.local(j)
+	q.legacyPlacement = !s.req.returned
 	id := store.AttemptID(a.Ref)
 	s.grantContext(q, a)
 	// Releasing an unsent grant can immediately settle its job. Supply

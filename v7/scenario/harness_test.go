@@ -544,7 +544,7 @@ func (m *machine) exit(job string, exitCode int, outputs map[string]string) erro
 	}
 	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &exitCode, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
 		Setup: a.staging, Staging: a.staging, StagedBytes: a.staged,
-		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Expected: a.launch.Expected["ram"], Clean: true}}}
 	switch {
 	case a.stop != nil && exitCode != 0:
 		res.Outcome, res.Cause = contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(a.stop.Cause)}

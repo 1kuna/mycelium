@@ -403,7 +403,7 @@ esac
     def test_release_needs_passing_ci_before_publication(self):
         for conclusion, code in (("success", 0), ("failure", 0), ("success", 1)):
             with self.subTest(conclusion=conclusion, code=code), tempfile.TemporaryDirectory() as tmp:
-                evidence = {"headSha": "commit", "status": "completed", "jobs": [
+                evidence = {"headSha": "commit", "status": "completed", "conclusion": conclusion, "jobs": [
                     {"name": name, "status": "completed", "conclusion": conclusion} for name in deploy.RELEASE_JOBS]}
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
@@ -452,15 +452,19 @@ esac
             self.assertNotIn("roster", intent)
 
     def test_ci_evidence_requires_matching_commit_and_passing_jobs(self):
-        def reply(head="commit", status="completed", conclusion="success", names=deploy.RELEASE_JOBS, run="completed"):
-            return ['[{"databaseId": 7}]', json.dumps({"headSha": head, "status": run, "jobs": [
+        def reply(head="commit", status="completed", conclusion="success", names=deploy.RELEASE_JOBS, run="completed",
+                  outcome=""):
+            return ['[{"databaseId": 7}]', json.dumps({"headSha": head, "status": run, "conclusion": outcome, "jobs": [
                 {"name": name, "status": status, "conclusion": conclusion} for name in names]})]
 
         with patch.object(deploy, "run", side_effect=reply()):
             deploy.check_ci("commit", io.StringIO(), 0)
         # A failed need skips the release job; a renamed job never appears.
-        for bad in (reply(head="other"), reply(conclusion="skipped"), reply(names=["windows-commands"])):
-            with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, "not for|no passing"):
+        # Main drops a waiting run when a newer commit lands.
+        for bad, error in ((reply(head="other"), "not for"), (reply(conclusion="skipped"), "no passing"),
+                           (reply(names=["windows-commands"]), "no passing"),
+                           (reply(names=[], outcome="cancelled"), "deploy a newer commit")):
+            with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, error):
                 deploy.check_ci("commit", io.StringIO(), float("inf"))
         # GitHub lists the release job only once the jobs it needs finish.
         replies = ["[]", *reply(names=["windows-commands"], run="in_progress"),
@@ -468,6 +472,8 @@ esac
         with patch.object(deploy, "run", side_effect=replies), patch.object(deploy.time, "sleep") as sleep:
             deploy.check_ci("commit", io.StringIO(), float("inf"))
         self.assertEqual(sleep.call_count, 3)
+        with patch.object(deploy, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "never started"):
+            deploy.check_ci("commit", io.StringIO(), 0)
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

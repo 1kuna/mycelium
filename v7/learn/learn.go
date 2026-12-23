@@ -460,7 +460,8 @@ func (s *State) fold(o *contract.Observation) {
 		return
 	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
-		return // planned and cancelled ends teach nothing
+		s.foldStopped(o)
+		return // a requested end says nothing about time or success
 	}
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
@@ -532,24 +533,13 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	fam := family(o.Variant, layout)
 	for pool, pk := range o.Peaks {
-		k := string(o.MemoryWork) + "\x00" + fam + "\x00" + pool
-		w := s.Windows[k]
-		if w == nil {
-			w = &window{}
-			s.Windows[k] = w
-		}
+		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
 		switch {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
 			w.Raised, w.From = 0, 0
 			if o.Work != "" {
-				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
-				sw := s.Siblings[sk]
-				if sw == nil {
-					sw = &window{}
-					s.Siblings[sk] = sw
-				}
-				sw.addPeak(pk.Bytes)
+				windowOf(s.Siblings, o.Work, fam, pool).addPeak(pk.Bytes)
 			}
 			fk := string(cmp.Or(o.Work, o.MemoryWork)) + "\x00" + fam + "\x00" + pool
 			if !s.Seen[fk] {
@@ -564,6 +554,39 @@ func (s *State) fold(o *contract.Observation) {
 			w.Raised = w.From + min(w.From, ^uint64(0)-w.From)
 		}
 	}
+}
+
+// foldStopped learns memory from a run that was asked to end. It might
+// still have grown, so its peak counts only when it passed the job's charge.
+// This holds for a model engine too: one released before it did much work
+// can peak far below what the next one will need.
+func (s *State) foldStopped(o *contract.Observation) {
+	if !o.Stopped || o.MemoryWork == "" {
+		return
+	}
+	fam := family(o.Variant, o.Platform.MemoryLayout)
+	for pool, pk := range o.Peaks {
+		if !pk.Clean || pk.Expected == 0 || pk.Bytes <= pk.Expected {
+			continue
+		}
+		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
+		if pk.Bytes > w.Raised {
+			w.addPeak(pk.Bytes)
+			w.Raised, w.From = 0, 0
+		}
+	}
+}
+
+func windowKey(work contract.WorkKey, fam, pool string) string {
+	return string(work) + "\x00" + fam + "\x00" + pool
+}
+
+func windowOf(windows map[string]*window, work contract.WorkKey, fam, pool string) *window {
+	k := windowKey(work, fam, pool)
+	if windows[k] == nil {
+		windows[k] = &window{}
+	}
+	return windows[k]
 }
 
 // current is the E a stop is measured against: the raise while it stands,
@@ -737,7 +760,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 //  6. cold unknown live reach (capacity: live RAM reach, or zero until the
 //     planner sizes the selected discrete card from its own readings).
 func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
-	if w := e.Windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
+	if w := e.Windows[windowKey(memoryWork, fam, pool)]; w != nil {
 		if w.Raised > 0 {
 			if capped := min(w.Raised, maxCap); capped > w.From {
 				return capped, contract.MemoryDoubled
@@ -749,7 +772,7 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 		}
 	}
 	if work != "" {
-		if sw := e.Siblings[string(work)+"\x00"+fam+"\x00"+pool]; sw != nil && len(sw.Peaks) > 0 {
+		if sw := e.Siblings[windowKey(work, fam, pool)]; sw != nil && len(sw.Peaks) > 0 {
 			return sw.e(), contract.MemorySibling
 		}
 	}
