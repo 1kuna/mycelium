@@ -10,7 +10,7 @@ import (
 const attachedHeader = "X-Myce-Attached"
 
 func attachOpen(path string) bool {
-	return path == "/api/attach/knock" || path == "/api/attach/pair"
+	return path == "/api/attach/knock" || path == "/api/attach/pair" || path == "/attach" || path == "/attach/myce" || path == "/api/attach/door"
 }
 
 // attachedMachine admits a computer by the key it made when its owner
