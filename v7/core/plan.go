@@ -271,7 +271,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
+		Resumable:          a.Resumable, Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
@@ -665,7 +665,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
-		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill,
+		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if len(wj.Spec.Reference) > 0 {

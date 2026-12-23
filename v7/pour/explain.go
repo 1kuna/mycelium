@@ -118,7 +118,7 @@ func (m *machine) holders(pool string) string {
 
 func (p *pass) startOf(h *hold, why string) contract.Start {
 	r := h.r
-	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, Cores: h.cores,
+	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
 	for _, o := range r.m.holds {

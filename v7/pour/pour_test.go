@@ -282,7 +282,7 @@ func (w *world) obey(pl contract.Plan) {
 			j.begun = w.now
 		}
 		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: j.n}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
-			Cores: st.Cores, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill,
+			Cores: st.Cores, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
 			Guessed: st.MemorySources["ram"] == contract.MemoryGuess}
 	}
 	for _, x := range pl.Stops {
@@ -1356,5 +1356,69 @@ func TestUnusedRoomIsExplained(t *testing.T) {
 	slot := slices.IndexFunc(pl.Idle, func(s contract.IdleSlot) bool { return s.Machine == "spare" && s.Slot == "cuda:0" })
 	if slot < 0 || !pl.Idle[slot].Opportunity {
 		t.Errorf("the pinned job's chance is not in the idle list: %+v", pl.Idle)
+	}
+}
+
+// Room a big job is gathering is lent out meanwhile, but only to work that is
+// out again fast enough: whatever the borrowers do, and even if the room comes
+// free sooner than anyone thought, the big job starts about when it would have
+// with the room kept for it.
+func TestLentRoomComesBackInTime(t *testing.T) {
+	t.Parallel()
+	for i, class := range []string{"experiment", "production", "experiment", "production"} {
+		size := []uint64{60, 62}[i/2] // beside 60 GB there is room for one that stays
+		w := newWorld(box("a", 16, 64, "linux"))
+		known := func(j *truth, e contract.Estimate) {
+			w.submit(j)
+			e.Success, e.Samples, e.Cores, e.Spread = 1, 9, 1, time.Minute
+			w.seen[w.key(j, 0, "a")] = e
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		}
+		blocker := work("blocker", time.Hour, 1, 40, "linux")
+		blocker.v.Class = "production"
+		known(blocker, contract.Estimate{Duration: 3 * time.Hour, SaveTime: contract.Unknown}) // it is done far sooner
+		w.step(t, time.Minute)
+		big := work("big", time.Hour, 1, size, "linux")
+		big.v.Class, big.v.Priority = class, "urgent"
+		known(big, contract.Estimate{Duration: time.Hour, SaveTime: contract.Unknown})
+		w.step(t, time.Minute)
+		kinds := map[string]*truth{}
+		for _, k := range []string{"plain", "overruns", "saves", "saves slowly", "never saved", "restarts"} {
+			j := work(k, 90*time.Minute, 1, 4, "linux")
+			j.v.Resumable, j.v.Preemptible = strings.Contains(k, "save"), k == "restarts" || k == "overruns"
+			e := contract.Estimate{Duration: 90 * time.Minute, SaveTime: contract.Unknown}
+			switch k {
+			case "saves":
+				e.SaveTime = 4 * time.Second
+			case "saves slowly":
+				e.SaveTime = 20 * time.Minute
+				j.save = e.SaveTime
+			case "never saved":
+				j.save = 14 * time.Minute
+			case "overruns":
+				j.run[0] = 9 * time.Hour
+			}
+			known(j, e)
+			kinds[k] = j
+		}
+		var free time.Time
+		for i := 0; big.begun.IsZero() && i < 3000; i++ {
+			w.step(t, 5*time.Second)
+			if free.IsZero() && blocker.ended {
+				free = w.now
+			}
+		}
+		most := 6*time.Minute + 20*time.Second // a tenth of its run
+		if class == "production" {
+			most = 30 * time.Second
+		}
+		if late := big.begun.Sub(free); big.begun.IsZero() || late > most {
+			t.Errorf("%s: it started %v after its room came free, want at most %v", class, late, most)
+		}
+		for k, j := range kinds {
+			if lent := !j.begun.IsZero() && j.begun.Before(big.begun); size == 62 && lent != (k == "saves" || k == "restarts" || k == "overruns") {
+				t.Errorf("%s: room lent to work that %s: %t", class, k, lent)
+			}
+		}
 	}
 }

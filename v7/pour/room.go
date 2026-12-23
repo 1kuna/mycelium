@@ -66,10 +66,12 @@ type hold struct {
 	tier   int
 	start  time.Time         // when its command started or will
 	end    time.Time         // best guess; zero for work that never ends by itself
+	sure   time.Time         // when a hard limit ends it; zero without one
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
 	known  map[string]uint64 // the size its guess has turned out to have
+	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
 }
 
@@ -163,7 +165,7 @@ func (p *pass) account(m *machine) {
 		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
-		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill}
+		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy}
 		ran := p.now.Sub(a.StartedAt)
 		h.known = a.Known
 		if h.known == nil && a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
@@ -313,6 +315,9 @@ func (p *pass) describe(m *machine, h *hold) {
 		}
 	}
 	h.end = p.endOf(h)
+	if h.j != nil {
+		h.sure = p.hardEnd(h)
+	}
 }
 
 // endOf guesses when work ends. With no history, or once it has outlasted

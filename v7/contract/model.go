@@ -1150,7 +1150,8 @@ type RunningAttempt struct {
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
 	Resumable          bool
-	Backfill           bool // started as movable backfill behind a higher-ranked fence
+	Backfill           bool   // started as movable backfill behind a higher-ranked fence
+	LetInBy            string `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
 	Class              string
 
@@ -1640,8 +1641,9 @@ type Start struct {
 	Machine       string
 	Variant       int
 	Devices       []string
-	Whole         bool // holds its devices whole (SharesDevice)
-	Backfill      bool // admitted as movable backfill behind a fence
+	Whole         bool   // holds its devices whole (SharesDevice)
+	Backfill      bool   // admitted as movable backfill behind a fence
+	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
 	MemorySources map[string]MemorySource

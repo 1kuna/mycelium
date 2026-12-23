@@ -1345,8 +1345,8 @@ Two planners can decide what runs where. The default is unchanged. The new one,
   work and history are the same for both.
 
 Restart the queue role after either change. An unknown name stops it from
-starting. With `pour` in charge, `myce health` does not yet list idle capacity
-in full, and advice on what else a job could run on is incomplete.
+starting. `myce health`, advice on what else a job could run on, and the model
+gateway's preview all come from the planner in charge.
 
 ### Schedule backups of a terminal queue
 
