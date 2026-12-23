@@ -1691,3 +1691,110 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 func (w *world) busy() bool {
 	return slices.ContainsFunc(w.order, func(id string) bool { return !w.jobs[id].ended })
 }
+
+// CUDA has failed to allocate over file cache the kernel counted as free, so
+// jobs share a unified card only within RAM that is free, or that the worker
+// can free before the launch.
+func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes = 4 * gb
+	w := newWorld(m)
+	job := func(id, class string, need uint64) *truth {
+		j := onGPU(work(id, time.Hour, 1, need, "linux"), "cuda", 0)
+		j.v.Class = class
+		j.v.Variants[0].FirstRunHost = need * gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+		return j
+	}
+	service, next := job("service", "interactive", 47), job("next", "experiment", 50)
+	w.submit(service)
+	if pl := w.step(t, time.Minute); len(pl.Starts) != 1 {
+		t.Fatalf("the service did not start: %+v", pl.Reasons)
+	}
+	w.submit(next)
+	// 74 GiB is available beside the service: 13 free, 61 file cache.
+	ram.ReclaimableBytes = 61 * gb
+	pl := New().Plan(w.snapshot())
+	mustHold(t, w.snapshot(), pl)
+	why := pl.Reasons["next"]
+	if len(pl.Starts) != 0 || why.Code != contract.ReasonWaitingForRoom || why.By != nil {
+		t.Fatalf("a service that never ends leaves 9 GiB free at once: starts %+v, reason %+v", pl.Starts, why)
+	}
+	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache", "held by service"} {
+		if !strings.Contains(why.Detail, text) {
+			t.Errorf("%q does not say %q", why.Detail, text)
+		}
+	}
+	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
+		ram.ReleasableBytes = own * gb
+		s := w.snapshot()
+		pl := New().Plan(s)
+		mustHold(t, s, pl)
+		if len(pl.Starts) != starts {
+			t.Errorf("%d GiB of the cache is the worker's own: %d starts, want %d: %+v", own, len(pl.Starts), starts, pl.Reasons)
+		}
+	}
+}
+
+// A memory stall says nothing about how much RAM is free, so work that fits in
+// what nothing uses starts through it. The rest, and all work for a unified
+// CUDA card, waits it out, and a real shortage holds everything.
+func TestStallHoldsOnlyWhatWouldAddToIt(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name        string
+		free, cache uint64 // available, and how much of that is file cache
+		ram         uint64
+		card, sized bool
+		starts      bool
+	}{
+		{"small", 60, 40, 2, false, true, true},
+		{"all of what is wholly free", 60, 40, 16, false, true, true},
+		{"needs cache freed", 60, 40, 17, false, true, false},
+		{"unified CUDA", 60, 40, 2, true, true, false},
+		{"small at the reserve", 4, 3, 1, false, true, false},
+		{"unknown size", 60, 40, 0, false, false, true},
+		{"unknown size, little wholly free", 60, 54, 0, false, false, false},
+		{"nothing says what is wholly free", 60, 0, 2, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 20, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			ram := &m.Sample.Pools[0]
+			ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.Pressure = tc.free*gb, tc.cache*gb, tc.cache*gb, 4*gb, true
+			w := newWorld(m)
+			j := work("next", time.Second, 1, tc.ram, "linux")
+			if tc.card {
+				onGPU(j, "cuda", 0)
+			}
+			if tc.sized {
+				j.v.Variants[0].FirstRunHost = tc.ram * gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{tc.ram * gb, 0}
+			}
+			w.submit(j)
+			for i := range 9 { // jobs that ran before used 10 GiB
+				past := work(fmt.Sprint("past", i), time.Minute, 1, 10, "linux")
+				past.ended = true
+				w.peaks[fmt.Sprint(past.v.Work, "/", contract.VariantKey(past.v.Variants[0]))] = [2]uint64{10 * gb, 0}
+				w.submit(past)
+			}
+			s := w.snapshot()
+			pl := New().Plan(s)
+			mustHold(t, s, pl)
+			if (len(pl.Starts) == 1) != tc.starts {
+				t.Fatalf("%d starts, want it to start: %t; reason %+v", len(pl.Starts), tc.starts, pl.Reasons["next"])
+			}
+			s.Machines[0].Sample.Pools[0].Pressure = false
+			if pl := New().Plan(s); tc.free > 4 && len(pl.Starts) != 1 {
+				t.Fatalf("still held once the stall has passed: %+v", pl.Reasons["next"])
+			}
+		})
+	}
+}
