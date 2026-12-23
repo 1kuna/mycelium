@@ -168,9 +168,11 @@ func TestRunningJobKeepsItsImage(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		own, damaged, ready, ok bool // ok: usable without a build after the job
+		early                   bool // the job ends before the background check
 	}{
 		{name: "good copy and an extra one", own: true, ready: true, ok: true},
 		{name: "copy the preparation found damaged", own: true, damaged: true, ok: true},
+		{name: "damaged copy whose job ends during the check", own: true, damaged: true, ok: true, early: true},
 		{name: "damaged after the preparation", damaged: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,6 +198,24 @@ func TestRunningJobKeepsItsImage(t *testing.T) {
 			if !slices.Contains(c.Ready(contract.Inventory{}), other.Key) {
 				t.Error("one image kept out another")
 			}
+			if tc.early {
+				c.Release(r.Key)
+				act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r}) // a build would panic
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Release(act.Key)
+				check(t.Context())
+				if _, _, err := CheckImage(t.Context(), root, r); err != nil {
+					t.Error(err)
+				}
+				lock, err := LockPrepared(root)
+				if err != nil {
+					t.Fatalf("the worker kept the lock: %v", err)
+				}
+				lock.Close()
+				return
+			}
 			before, err := os.Stat(live)
 			if err != nil {
 				t.Fatal(err)
@@ -217,16 +237,28 @@ func TestRunningJobKeepsItsImage(t *testing.T) {
 				t.Errorf("second launch: %v", err)
 			}
 			c.Release(launch.Key)
-			if !tc.ready {
-				var refused *contract.CauseError
-				if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r}); !errors.As(err, &refused) || refused.Cause.DetailCode != contract.EnvironmentInUse {
-					t.Errorf("preparation beside the running job: %v", err)
+			refused := func(beside string) {
+				t.Helper()
+				var refusal *contract.CauseError
+				if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r}); !errors.As(err, &refusal) || refusal.Cause.DetailCode != contract.EnvironmentInUse {
+					t.Errorf("preparation beside %s: %v", beside, err)
 				}
+			}
+			if !tc.ready {
+				refused("the running job")
 			}
 
 			c.Release(r.Key)
 			if !tc.ok {
 				return
+			}
+			if !tc.ready {
+				lock, err := LockPrepared(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				refused("the next release's preparation")
+				lock.Close()
 			}
 			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
 			if err != nil {

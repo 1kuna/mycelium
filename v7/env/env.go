@@ -82,6 +82,7 @@ type Cache struct {
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
 	prepared  *Cache // where a release prepares this cache's images before it takes over
+	takeover  *takeover
 	finalRoot string // set in a prepared cache: the cache its images move to
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
@@ -178,6 +179,8 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
 	c.public.buildTools, c.project.buildTools = c, c
+	c.public.takeover = &takeover{root: root}
+	c.project.takeover = c.public.takeover
 	c.public.prepared = newCacheAt(filepath.Join(PreparedRoot(root), publicCacheDir), nil, run, c.clock)
 	c.project.prepared = newCacheAt(ProjectWheelCache(PreparedRoot(root)), nil, run, c.clock)
 	c.project.publish = c.publish

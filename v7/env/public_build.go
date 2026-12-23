@@ -212,7 +212,9 @@ func (c *Cache) acquireImage(ctx context.Context, req contract.EnvRequest, logs 
 	if err := c.startPublicImage(ctx, req, key); err != nil {
 		return marker{}, false, err
 	}
-	if m, ok := c.takeWaiting(ctx, req.Recipe); ok {
+	if m, ok, err := c.takeWaiting(ctx, req.Recipe); err != nil {
+		return marker{}, false, err
+	} else if ok {
 		c.hold(key)
 		c.offerImage(req.Recipe, m)
 		return m, false, nil

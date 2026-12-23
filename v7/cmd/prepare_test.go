@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -89,6 +90,7 @@ variants:
 	if err := os.MkdirAll(live, 0700); err != nil {
 		t.Fatal(err)
 	}
+	var checks sync.WaitGroup
 	start := func() contract.Environments {
 		t.Helper()
 		runner := runtime.New(runtime.Config{Installed: true, StateRoot: n.StateRoot, EnvironmentEntryParents: env.EnvironmentEntryParents(live), BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
@@ -102,7 +104,7 @@ variants:
 			t.Fatal(err)
 		}
 		check := cache.(*env.Cache).AdoptPrepared(t.Context())
-		go check(t.Context())
+		checks.Go(func() { check(t.Context()) })
 		return cache
 	}
 	start()
@@ -136,6 +138,7 @@ variants:
 	if out := prepare("--adopted"); !strings.HasPrefix(out, key) || !strings.Contains(out, "in the worker's cache") {
 		t.Fatalf("after the switch: %q", out)
 	}
+	checks.Wait() // it still deletes the emptied folder
 	// A worker that stopped before its check leaves this. Nobody is reading it.
 	unchecked := filepath.Join(filepath.Dir(env.PublicImageRoot(env.PreparedRoot(live))), "unchecked", key)
 	if err := errors.Join(os.MkdirAll(filepath.Dir(unchecked), 0700), os.WriteFile(unchecked, nil, 0600)); err != nil {
@@ -143,6 +146,9 @@ variants:
 	}
 	if code := run([]string{"prepare", "--config", config, "--adopted", "fixture@1"}, nil, t.Output(), t.Output()); code == 0 {
 		t.Fatal("an unchecked environment passed")
+	}
+	if err := os.RemoveAll(env.PreparedRoot(live)); err != nil {
+		t.Fatal(err)
 	}
 	x, err = env.Register(x)
 	if err != nil {
@@ -171,7 +177,15 @@ variants:
 		}
 	}
 	start()
+	checks.Wait()
+	// An earlier check failed. This one passes, so its record must go.
+	if err := env.RecordDamaged(live, dir); err != nil {
+		t.Fatal(err)
+	}
 	if out := prepare(); !strings.HasPrefix(out, key) || !strings.Contains(out, "already present: "+dir) {
 		t.Fatalf("after use and a restart: %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(env.PreparedRoot(live), "damaged", key)); !os.IsNotExist(err) {
+		t.Fatalf("a good copy is still recorded as damaged: %v", err)
 	}
 }

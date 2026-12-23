@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -21,9 +23,8 @@ func PreparedRoot(root string) string {
 }
 
 // LockPrepared admits one process to PreparedRoot until the file closes.
-func LockPrepared(root string) (*os.File, error) { return lockPrepared(PreparedRoot(root)) }
-
-func lockPrepared(prepared string) (*os.File, error) {
+func LockPrepared(root string) (*os.File, error) {
+	prepared := PreparedRoot(root)
 	if err := os.MkdirAll(filepath.Dir(prepared), 0700); err != nil {
 		return nil, err
 	}
@@ -35,6 +36,44 @@ func lockPrepared(prepared string) (*os.File, error) {
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil
+}
+
+// takeover shares one LockPrepared between everything this worker moves in or
+// checks. The key locks protect each image.
+type takeover struct {
+	root     string
+	mu       sync.Mutex
+	users    int
+	finished bool // delete the prepared images once nobody reads them
+	lock     *os.File
+}
+
+func (t *takeover) acquire() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.users == 0 {
+		lock, err := LockPrepared(t.root)
+		if err != nil {
+			return err
+		}
+		t.lock = lock
+	}
+	t.users++
+	return nil
+}
+
+func (t *takeover) release(finished bool) (err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.finished = t.finished || finished
+	if t.users--; t.users > 0 {
+		return nil
+	}
+	if t.finished {
+		err = os.RemoveAll(PreparedRoot(t.root))
+		t.finished = false
+	}
+	return errors.Join(err, t.lock.Close())
 }
 
 // FindImage finds a built environment under its key without reading its
@@ -93,6 +132,15 @@ func RecordDamaged(root, dir string) error {
 	return errors.Join(os.MkdirAll(damaged, 0700), os.WriteFile(filepath.Join(damaged, filepath.Base(dir)), marker, 0600))
 }
 
+// ForgetDamaged drops that record once the worker's copy passes the check.
+func ForgetDamaged(root, key string) error {
+	err := os.Remove(filepath.Join(PreparedRoot(root), damagedDir, key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // finalDir is where the worker uses the image that this cache builds.
 func (c *Cache) finalDir(key string) string {
 	if c.finalRoot != "" {
@@ -120,11 +168,10 @@ func PreparedUnchecked(root string) bool {
 // use the images at once. The returned function reads them again, which can
 // take minutes, and drops a damaged one. Nothing here waits for a job.
 func (c *Cache) AdoptPrepared(ctx context.Context) (check func(context.Context)) {
-	from := PreparedRoot(c.root)
-	if !exists(from) {
+	if !exists(PreparedRoot(c.root)) {
 		return func(context.Context) {}
 	}
-	lock, err := LockPrepared(c.root)
+	err := c.public.takeover.acquire()
 	if err != nil {
 		log.Printf("worker: prepared environments left in place: %v", err)
 		return func(context.Context) {}
@@ -138,17 +185,13 @@ func (c *Cache) AdoptPrepared(ctx context.Context) (check func(context.Context))
 		}
 	}
 	return func(ctx context.Context) {
-		defer lock.Close()
 		for _, c := range []*Cache{c.public, c.project} {
 			entries, _ := os.ReadDir(filepath.Join(c.prepared.root, uncheckedDir))
 			for _, entry := range entries {
 				err = errors.Join(err, c.checkAdopted(ctx, entry.Name()))
 			}
 		}
-		if err == nil {
-			err = os.RemoveAll(from)
-		}
-		if err != nil {
+		if err := errors.Join(err, c.public.takeover.release(err == nil)); err != nil {
 			log.Printf("worker: prepared environments left in place: %v", err)
 		}
 	}
@@ -202,28 +245,43 @@ func (c *Cache) moveIn(key string) error {
 }
 
 // takeWaiting moves in a prepared image that a running job kept out at
-// startup, instead of building it. It requires the key lock and an empty place.
-func (c *Cache) takeWaiting(ctx context.Context, r contract.EnvironmentRecipe) (marker, bool) {
-	if c.prepared == nil {
-		return marker{}, false
+// startup, instead of building it. While a preparation holds it, the caller
+// must retry later. It requires the key lock and an empty place.
+func (c *Cache) takeWaiting(ctx context.Context, r contract.EnvironmentRecipe) (m marker, ok bool, err error) {
+	if c.prepared == nil || !exists(filepath.Join(c.prepared.envDir(r.Key), markerFile)) {
+		return marker{}, false, nil
 	}
-	m, err := readMarker(c.prepared.envDir(r.Key))
+	if err := c.takeover.acquire(); localfs.LockBusy(err) {
+		return marker{}, false, &contract.CauseError{Cause: contract.Cause{
+			Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, DetailCode: contract.EnvironmentInUse,
+			Reason: fmt.Sprintf("waiting for myce prepare, which holds a copy of environment %s", short(r.Key)),
+		}, Err: err}
+	} else if err != nil {
+		return marker{}, false, err
+	}
+	defer c.takeover.release(false)
+	m, err = readMarker(c.prepared.envDir(r.Key))
 	if err != nil || !m.matches(r) || !m.IsolatedBuild {
-		return marker{}, false
+		return marker{}, false, nil
 	}
-	lock, err := lockPrepared(filepath.Dir(c.prepared.root))
-	if err != nil {
-		return marker{}, false // a preparation owns it
-	}
-	defer lock.Close()
-	err = checkImageTree(ctx, c.prepared.envDir(r.Key), m)
+	err = readImageTree(ctx, c.prepared.envDir(r.Key), m)
 	if err == nil {
 		err = c.moveIn(r.Key)
 	}
 	if err != nil {
 		log.Printf("worker: prepared environment %s not used: %v", short(r.Key), err)
 	}
-	return m, err == nil
+	return m, err == nil, nil
+}
+
+// readImageTree is checkImageTree with a second try, because one failed read
+// is not damage.
+func readImageTree(ctx context.Context, dir string, m marker) error {
+	err := checkImageTree(ctx, dir, m)
+	if err != nil && !DamagedImage(err) {
+		err = checkImageTree(ctx, dir, m)
+	}
+	return err
 }
 
 // checkAdopted reads one image while launches use it. The hold keeps it from
@@ -236,8 +294,8 @@ func (c *Cache) checkAdopted(ctx context.Context, key string) error {
 	m, err := readMarker(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil // evicted
-	} else if err = checkImageTree(ctx, dir, m); err != nil && !DamagedImage(err) {
-		err = checkImageTree(ctx, dir, m) // one failed read is not damage
+	} else {
+		err = readImageTree(ctx, dir, m)
 	}
 	c.Release(key)
 	if ctx.Err() != nil {

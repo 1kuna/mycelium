@@ -142,6 +142,10 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 				if err := env.RecordDamaged(live, dir); err != nil {
 					return err
 				}
+			} else if err == nil {
+				if err := env.ForgetDamaged(live, r.Key); err != nil {
+					return err
+				}
 			}
 			if err != nil {
 				// Hold it first, so that no build here evicts it.

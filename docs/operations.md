@@ -471,7 +471,8 @@ already using, and again when a deploy resumes before the queue has upgraded.
   damaged. If a running job still uses the damaged one, no new job starts from
   it here, and other machines can build theirs. `--adopted` reports the wait
   and exits 1. The prepared image moves in when a job next needs it after the
-  running one ends, and the next deploy can prepare meanwhile.
+  running one ends, and the next deploy can prepare meanwhile. A job that needs
+  it while `myce prepare` runs waits here, or runs on another machine.
 - A prepared image already names its final place, so some Python releases don't
   start from its `venv` before the switch. To import its packages earlier, use
   the interpreter it carries:
