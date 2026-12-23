@@ -47,7 +47,8 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 	stage := t.TempDir()
 	image := filepath.Join(stage, buildVolumeBacking)
 	stop := errors.New("stop after the first helper")
-	err := createBuildVolume(t.Context(), stage, "", 1<<20, nil, func(cmd *exec.Cmd) error {
+	v := &buildVolume{stage: stage, image: image, bytes: 1 << 20}
+	v.run = func(cmd *exec.Cmd) error {
 		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("the worker created the image before %v: %v", cmd.Args, err)
 		}
@@ -56,8 +57,8 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 		}
 		_, err := os.Stat(image)
 		return errors.Join(err, stop)
-	})
-	if !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
+	}
+	if err := v.create(t.Context()); !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("first helper did not create the image: %v", err)
 	}
 }
@@ -95,7 +96,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 		flock -n -E 42 "$dir/repo" true || status=$?
 		test "$status" = 42
 	`
-	work := filepath.Join(volume, "build")
+	work := filepath.Join(volume.work, "build")
 	c := &Cache{run: run}
 	_, err = c.runIsolatedBuildStep(t.Context(), stage, work, "/bin/sh", []string{"/bin/sh", "-c", script},
 		buildEnv(work, work), contract.EnvRequest{}, installerLock{})
@@ -123,7 +124,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	work, err := c.mountBuildVolume(t.Context(), stage, 96<<20, nil, contract.DiskWeight("experiment", "normal"))
+	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, nil, contract.DiskWeight("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Fatalf("FUSE cgroup member = %q, %v", comm, err)
 		}
 	}
-	name := filepath.Join(work, "tmp_pack")
+	name := filepath.Join(v.work, "tmp_pack")
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0444)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +163,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
 		}
 	}
 	stalled := make(chan error, 1)
-	go func() { stalled <- os.WriteFile(filepath.Join(work, "file"), []byte("x"), 0o600) }()
+	go func() { stalled <- os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600) }()
 	select {
 	case err := <-stalled:
 		t.Fatalf("a stopped helper answered: %v", err)

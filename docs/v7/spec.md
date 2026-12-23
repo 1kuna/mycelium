@@ -1224,6 +1224,7 @@ collect outputs, upload, `Complete` → on `release`, clean. The move path
 where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
 complete reading is over their RAM E when RAM is at or below its reserve.
+Environment builds give their RAM back first, within five seconds.
 An OS memory warning holds new starts where the probe says it means no room
 ([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable
 custody under §4.4 before replaying any pre-start record. Adopt verified

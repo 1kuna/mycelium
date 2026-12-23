@@ -212,7 +212,8 @@ type machine struct {
 	setupPermits       int
 	prewarm            bool
 	supportsSharedHost bool
-	preparing          bool // offered or still held, including cancellation
+	preparing          bool   // offered or still held, including cancellation
+	offered            string // recipe in the last reply, until the next report says what became of it
 	buildRAM           uint64
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation

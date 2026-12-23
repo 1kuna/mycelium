@@ -199,8 +199,14 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 	})
 	if remove {
 		// A worker can check in before the next plan is published.
-		// Retain the recipe and its claimants for failure settlement.
-		q.plan.PrewarmDemand = nil
+		// Retain each recipe and its claimants for failure settlement.
+		builds := make(map[string][]*contract.Build, len(q.plan.Builds))
+		for id, bs := range q.plan.Builds {
+			for _, b := range bs {
+				builds[id] = append(builds[id], &contract.Build{Recipe: b.Recipe, Jobs: b.Jobs})
+			}
+		}
+		q.plan.Builds = builds
 		q.plan.Prefetch = nil
 	} else {
 		q.approvals = append(q.approvals, p)

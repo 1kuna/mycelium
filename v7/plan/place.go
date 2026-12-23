@@ -67,18 +67,26 @@ func (p *pass) place(j *job) {
 			}
 		}
 		for _, r := range cold {
-			if p.canChoosePreparation(r) {
+			if p.canPrepare(r) {
 				leastCold = min(leastCold, j.v.Refused[r.m.v.ID])
 			}
 		}
 		if leastWarm < math.MaxInt && leastCold < leastWarm {
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
-				return !p.canChoosePreparation(r) || j.v.Refused[r.m.v.ID] != leastCold
+				return !p.canPrepare(r) || j.v.Refused[r.m.v.ID] != leastCold
 			})
 			open = slices.DeleteFunc(open, func(r *route) bool { return j.v.Refused[r.m.v.ID] > leastCold })
 		}
 	}
 	var preparing *route
+	if i := slices.IndexFunc(routes, func(r *route) bool {
+		return r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block)
+	}); i >= 0 {
+		preparing, cold = routes[i], nil
+		state := preparing.m.v.Environments[preparing.missing.Key]
+		state.Machine = preparing.m.v.ID
+		p.out.Environments[id] = state
+	}
 	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
 		preparing = p.prewarm(j, cold)
 	}
@@ -119,7 +127,7 @@ func (p *pass) place(j *job) {
 			// Include the build and comparable backlog before passing
 			// up an immediate start on a prepared worker.
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
-				return !p.canChoosePreparation(r) || !p.fasterPreparation(r, b) ||
+				return !p.canPrepare(r) || !p.fasterPreparation(r, b) ||
 					slices.ContainsFunc(now, func(other *route) bool { return !p.fasterPreparation(r, other) })
 			})
 			if len(cold) > 0 {
@@ -146,16 +154,18 @@ func (p *pass) place(j *job) {
 	if !j.v.Spare && p.makeRoom(j, routes, wait, only) {
 		return
 	}
-	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canChoosePreparation(preparing) {
+	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canPrepare(preparing) {
 		p.waitForEnvironment(j, preparing)
 		return
 	}
 	// A nearest reason describes one wait. Every otherwise viable peer
 	// may have the idle cache that can clear it.
-	if preparing == nil || !slices.Contains(p.out.PrewarmJobs[preparing.m.v.ID], id) {
+	if preparing == nil || !p.waitsOnBuild(preparing.m, id) {
+		yields := false // on one machine at most
 		for _, r := range routes {
 			if r.diskBlocked || r.missing != nil && r.m.v.Prewarm && r.allowsPreparation() && p.preparationDiskBlocked(r) {
 				p.reclaim(r)
+				yields = yields || p.yieldDisk(r)
 			}
 		}
 	}

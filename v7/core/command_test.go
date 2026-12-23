@@ -2929,7 +2929,7 @@ func TestCommandDifferential(t *testing.T) {
 			if !fresh {
 				p.ID = "replacement"
 			}
-			m := store.Machine{ID: "builder", Preparation: p}
+			m := store.Machine{ID: "builder", Preparations: []*store.Preparation{p}}
 			must(t, e.q.write(func(tx *store.Tx) error { return tx.PutMachine(&m) }))
 			e.q.mu.Lock()
 			e.q.machines[m.ID] = &machine{rec: m}

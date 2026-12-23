@@ -1650,8 +1650,8 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 		e.submit(spec(cmd))
 	}
 	e.tick()
-	// A tighter limit and a builder appeared after placement.
-	c.SetupPermits = 2
+	// A tighter limit appeared after placement, and a build that takes none of it.
+	c.SetupPermits = 1
 	c.Environments = map[string]contract.EnvironmentPreparation{"building": {State: contract.EnvironmentBuilding}}
 	first := check()
 	if len(first) != 1 {
@@ -1670,12 +1670,6 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	e.tick()
 	if got := check(); len(got) != 1 {
 		t.Fatalf("after launch: %v", got)
-	}
-	c.Environments = nil
-	check() // publish the freed permit before replanning withdrawn grants
-	e.tick()
-	if got := check(); len(got) != 2 {
-		t.Fatalf("after prewarm: %v", got)
 	}
 }
 
@@ -2692,8 +2686,7 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 	t.Parallel()
 	const key = "recipe"
 	q := &Queue{plan: contract.Plan{
-		Prewarm:       map[string]*contract.EnvironmentRecipe{"m1": {Key: key}},
-		PrewarmDemand: map[string]contract.PrewarmDemand{"m1": {}},
+		Builds: map[string][]*contract.Build{"m1": {{Recipe: &contract.EnvironmentRecipe{Key: key}, Lead: "lead"}}},
 	}}
 	m := &store.Machine{ID: "m1", Inventory: inventory}
 	c := contract.Checkin{Prewarm: true, Sample: contract.Sample{At: t0.Add(time.Second), FreeCPUs: 8,
@@ -2703,12 +2696,12 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 		}},
 	}
 	w := &txn{now: c.Sample.At}
-	if recipe, _ := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != "" {
-		t.Fatalf("replayed a stale plan without enough RAM to retry %q", recipe)
+	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 0 {
+		t.Fatalf("replayed a stale plan without enough RAM to retry %+v", builds)
 	}
 	c.Sample.Pools[0].FreeBytes++
-	if recipe, demand := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != key || demand == nil {
-		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %q, %+v", recipe, demand)
+	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 1 {
+		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %+v", builds)
 	}
 }
 

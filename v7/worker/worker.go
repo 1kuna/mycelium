@@ -241,9 +241,12 @@ type worker struct {
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
-	preparation  *preparation
+	preparations map[string]*preparation // environments being built, by recipe key
+	buildStopped time.Time               // when one last gave its room back
+	ramYield     time.Time               // when a build last had to stop for RAM, until there is enough
+	jobsSpared   time.Time               // since when a job over its estimate has waited for builds to give RAM back
 	buildCleanup []preparationCleanup
-	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
+	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
 }
 
@@ -307,7 +310,7 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	sampling, stopSampling := context.WithCancel(ctx)
 	defer stopSampling()
-	defer w.stopPreparation()
+	defer w.stopPreparations()
 	maintenance, stopMaintenance := context.WithCancel(ctx)
 	maintained := make(chan struct{})
 	go func() {
@@ -344,7 +347,7 @@ func (w *worker) run(ctx context.Context) error {
 				f.cancel()
 				<-f.done
 			}
-			w.stopPreparation()
+			w.stopPreparations()
 			// Re-exec skips defers. Give the probe time to finish its mount
 			// and release the staging volume before replacing the worker.
 			if w.stopBuildProbe != nil {
@@ -502,7 +505,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		w.mu.Lock()
 		disk, need := w.sample.Disk, w.diskNeed
-		idlePackages := w.noRetainedData && len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
+		idlePackages := w.noRetainedData && len(w.attempts) == 0 && len(w.preparations) == 0 && len(w.buildCleanup) == 0
 		if w.noRetainedData {
 			trim, all = true, true
 		}
@@ -741,7 +744,7 @@ func (w *worker) start(ctx context.Context) error {
 		done := make(chan struct{})
 		w.stopBuildProbe = func() {
 			cancel()
-			w.leaveAfter(done, "the storage check")
+			w.leaveAfter("the storage check", done)
 		}
 		w.wg.Go(func() {
 			defer cancel()
@@ -1041,8 +1044,11 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	if w.prepLog == c.PreparationLog {
-		w.prepLog = nil
+	if sent := c.PreparationLog; sent != nil {
+		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
+		if len(w.prepLogs) > 0 {
+			w.poke()
+		}
 	}
 	for key, r := range c.Environments {
 		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
@@ -1556,6 +1562,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	if !full {
 		return
 	}
+	s.BuildCPUs = min(w.buildCPUs(s.At), max(0, float64(inv.LogicalCPUs)-s.FreeCPUs))
+	s.FreeCPUs += s.BuildCPUs
 	var ready, cached []string
 	var builds map[string]contract.EnvironmentPreparation
 	if s.HasVolumeLedger() {
@@ -1628,7 +1636,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	w.markGPUServer(s.Pools)
-	w.checkPreparation(s)
+	w.checkPreparations(s)
 	if w.memoryRule(s) {
 		w.poke()
 	}
@@ -1693,7 +1701,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
 	w.diskAt, w.diskBytes = s.At, s.DiskBytes
-	if p := w.preparation; p != nil && !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
 		// Ordinary installers can outgrow their estimate. Isolated installers
@@ -1881,6 +1889,7 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:              ready,
 		SetupPermits:       w.setupLimitLocked(),
 		Prewarm:            retain,
+		ParallelBuilds:     true,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
 		PublicEnvironments: retain,
@@ -1910,12 +1919,24 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = putLeftoverReport(c.Environments, l, w.clock.Now())
 		}
 	}
-	c.PreparationLog = w.prepLog
-	if prep := w.preparation; prep != nil {
+	// A check-in carries one build's log. The queue settles a failure on its
+	// first report, so another failure waits for the round with its own log.
+	for i, l := range w.prepLogs {
+		if i == 0 {
+			c.PreparationLog = &l
+			continue
+		}
+		for key, r := range c.Environments {
+			if r.PrepareID == l.PrepareID {
+				c.Environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}
+			}
+		}
+	}
+	for _, prep := range w.preparations {
 		// An installer publishes the cache marker before returning to
 		// this lock. Keep its final receipt and readiness in one round.
-		if i := slices.Index(ready, prep.key); i >= 0 {
-			c.Ready = slices.Delete(slices.Clone(ready), i, i+1)
+		if i := slices.Index(c.Ready, prep.key); i >= 0 {
+			c.Ready = slices.Delete(slices.Clone(c.Ready), i, i+1)
 		}
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
@@ -2157,7 +2178,7 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 		w.readInv = true
 		w.mu.Unlock()
 	case contract.SignalSleepSoon:
-		w.stopPreparation()
+		w.stopPreparations()
 		w.sleep(ctx)
 	case contract.SignalWoke:
 		w.mu.Lock()

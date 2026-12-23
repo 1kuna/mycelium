@@ -910,7 +910,7 @@ func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
 }
 
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
-	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
 	builder.Launch.Expected["ram"] = 2 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
@@ -1938,7 +1938,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			defer a.cancel()
 			a.phase, a.mainAt = contract.PhaseRunning, &began
 			h.w.attempts[ref1] = a
-			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
+			h.w.preparations = map[string]*preparation{"build": &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}}
 			var uploads int
 			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
 				uploads++
