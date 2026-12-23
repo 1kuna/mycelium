@@ -193,6 +193,9 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if len(m.claims) == 0 {
 		return c, true
 	}
+	if !r.known && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.soon }) {
+		return c, false // it may use more than anyone thinks, and that room is about to be needed
+	}
 	h := m.add(r, devs, p.now.Add(r.ready))
 	defer m.drop(h)
 	if h.end = p.sureEnd(h, c.finish); !r.guessed && m.honors(h, g) { // a guess may turn out to need the claimed room
@@ -243,6 +246,9 @@ func (m *machine) honors(n *hold, g gone) bool {
 
 // out says whether h will have left when c needs its room.
 func (c *claim) out(h *hold) bool {
+	if c.soon {
+		return h.leaves
+	}
 	if h.a == nil && h.j.start != h && !h.leaves { // it would start now
 		return !h.end.IsZero() && !h.end.After(c.due)
 	}
@@ -729,12 +735,8 @@ func (p *pass) relieve() {
 				worst = h
 			}
 		}
-		if worst != nil {
-			var to choice
-			if worst.j != nil {
-				to = p.elsewhere(worst)
-			}
-			p.stop(worst, contract.StopMemory, nil, to)
+		if worst != nil { // it queues again: nothing that outranks it has its place yet
+			p.stop(worst, contract.StopMemory, nil, choice{})
 		}
 	}
 }
