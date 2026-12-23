@@ -941,7 +941,7 @@ func (q *Queue) producer(j *store.Job) string {
 				return id
 			}
 		case !c.State.Terminal():
-			if last != "" {
+			if last != "" || q.legacyPlacement {
 				return a.Job
 			}
 			last = id

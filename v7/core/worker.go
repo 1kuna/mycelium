@@ -756,7 +756,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	if !a.Reported || a.Phase != r.Phase || r.StartedAt != nil && a.StartedAt == nil {
 		wa := w.attempt(id)
-		if r.Phase == contract.PhaseExited && wa.Phase != r.Phase {
+		if !q.legacyPlacement && r.Phase == contract.PhaseExited && wa.Phase != r.Phase {
 			wa.ExitedAt = w.now
 		}
 		wa.Reported, wa.Phase = true, r.Phase
