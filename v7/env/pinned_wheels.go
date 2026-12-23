@@ -3,8 +3,10 @@ package env
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -94,7 +96,13 @@ func (c *Cache) syncWheels(ctx context.Context, req contract.EnvRequest, in pyth
 		return nil, err
 	}
 	defer server.release()
-	if err := os.WriteFile(filepath.Join(in.dir, wheelPlanFile), lock, 0600); err != nil {
+	// fuse2fs built on libfuse 3 ignores truncation on open, which leaves the
+	// tail of uv's longer plan behind. Replace the file instead.
+	file := filepath.Join(in.dir, wheelPlanFile)
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err := os.WriteFile(file, lock, 0600); err != nil {
 		return nil, err
 	}
 	env := maps.Clone(in.env)

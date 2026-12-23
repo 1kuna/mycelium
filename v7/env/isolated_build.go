@@ -492,10 +492,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// neutral: Python replaces it on import, and the files can be shared and
 	// moved. A checked hash still notices a source file the attempt edits.
 	// Packages ship templates that do not compile, and an image works without
-	// bytecode, so only a build that has to stop returns here.
+	// bytecode, so only a build that has to stop returns here. Files that
+	// arrived compiled carry a source time the published copy won't have.
 	phase("compile")
 	python := filepath.Join(image, "venv", "bin", "python")
-	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-m", "compileall", "-qq", "-j", "0",
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-qq", "-f", "-j", "0",
 		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil {
 		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
 			return marker{}, err
@@ -585,6 +586,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	c.recordBytes(r.Key, max(measured, needed, used+used/8))
 	return m, nil
 }
+
+// compileImage is python -m compileall, whose workers on Linux otherwise
+// need a socket in a temporary directory too deep for a socket's name.
+const compileImage = `import compileall, multiprocessing, sys
+if __name__ == "__main__":
+    multiprocessing.set_start_method("spawn")
+    sys.exit(not compileall.main())`
 
 func pythonMarker(r contract.EnvironmentRecipe) marker {
 	bin := "bin"

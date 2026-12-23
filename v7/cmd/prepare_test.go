@@ -112,12 +112,9 @@ variants:
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := filepath.Join(root, "attempt")
-	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: vs[0].Environment.SelectImage(), CacheOnly: true,
-		ViewRoot: filepath.Join(attempt, "view"), PrivateRoot: filepath.Join(attempt, "private"), Logs: io.Discard})
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: vs[0].Environment.SelectImage(), CacheOnly: true})
 	if err != nil {
 		t.Fatalf("a production launch would build: %v", err)
 	}
-	act.CloseViews()
 	cache.Release(act.Key)
 }

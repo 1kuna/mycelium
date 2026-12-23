@@ -154,7 +154,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				return string(out)
 			}
 			module := peer.public.envDir(r.Key)
-			if out := python3("print('ran ' + docopt.docopt.__code__.co_filename)"); !strings.Contains(out, ".pyc matches "+module) || !strings.Contains(out, "ran "+module) {
+			if out := python3("print('ran ' + docopt.docopt.__code__.co_filename)"); !strings.Contains(out, ".pyc matches "+module) || strings.Contains(out, "bytecode is stale") || !strings.Contains(out, "ran "+module) {
 				t.Fatalf("fetched image compiled its sources or names another path:\n%s", out)
 			}
 			sources, err := filepath.Glob(filepath.Join(module, "venv", "lib", "python*", "site-packages", "docopt*", "__init__.py"))
@@ -593,7 +593,7 @@ func TestBytecodeNeverForcesAnotherBuild(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, &stepRunner{install: func(spec contract.ProcessSpec) error {
 		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
 		site := filepath.Join(venv, "lib", "python3.12", "site-packages")
-		if !slices.Contains(spec.Command, "compileall") {
+		if !slices.Contains(spec.Command, compileImage) {
 			mustWrite(t, filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 			mustWrite(t, filepath.Join(venv, "bin", "python"), nil, 0700)
 			return os.MkdirAll(site, 0700)
@@ -764,7 +764,7 @@ const (
 func stagingFillRunner(scratch int64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
-		if slices.Contains(spec.Command, "compileall") {
+		if slices.Contains(spec.Command, compileImage) {
 			return nil
 		}
 		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
