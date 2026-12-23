@@ -900,8 +900,8 @@ launch without a separate round trip.
    before it is, follows this rule and counts as a loss. The third such
    attempt in a row fails the job with `sidecar_failed`. A sidecar that can't
    be executed fails it at once, like the command. An attempt whose GPU
-   server ended first is ended and counts as a loss. The third in a row
-   fails the job with `gpu_server_lost`.
+   server ended first is ended and counts as a loss. After two of them the
+   job starts without a GPU server, so a broken server never fails it.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across

@@ -700,6 +700,7 @@ type EnvRequest struct {
 	Check                   bool                      // run the variant's check (qualification) after building
 	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout            time.Duration             // bounds the check command itself; 0 = none
+	NoGPUServer             bool                      // run the check without a GPU server, as its job would
 	QualificationRoot       string                    // attempt-owned work and custody for a supervised check
 	PrepareStep             func(*ProcessSpec) func() // install release checks and return cleanup for this step
 	OOMScoreAdj             int

@@ -108,6 +108,7 @@ type process struct {
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
 	started    time.Time
+	serverLost bool // its GPU server ended while its supervisor lived
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -399,7 +400,10 @@ func (p *process) watch(wait func() error) {
 		go p.enforceCap()
 	}
 	ended := make(chan struct{})
-	if p.plan.GPUServer != "" {
+	// A tree that had ended before a worker adopted it may have gone with the
+	// machine. That says nothing about its server.
+	watched := p.plan.GPUServer != "" && (p.exits != nil || p.LiveTree())
+	if watched {
 		go p.watchGPUServer(ended)
 	}
 	var exited *exec.ExitError
@@ -410,7 +414,12 @@ func (p *process) watch(wait func() error) {
 		return
 	}
 	exit := p.recordedExit()
-	if p.plan.GPUServer != "" && (exit.Code != 0 || exit.Signaled) && lostGPUServer(p.plan.GPUServer) {
+	p.mu.Lock()
+	lost := p.serverLost
+	p.mu.Unlock()
+	// Without a record of the exit the supervisor went too, unless the watcher
+	// ended it.
+	if lost || watched && exit.Cause == nil && (exit.Code != 0 || exit.Signaled) && lostGPUServer(p.plan.GPUServer) {
 		exit.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost,
 			Reason: "the GPU server this attempt ran on ended before it did"}
 	}
@@ -570,12 +579,10 @@ func (p *process) watchGPUServer(ended <-chan struct{}) {
 			return
 		case <-time.After(time.Second):
 		}
-		if lostGPUServer(p.plan.GPUServer) {
-			select {
-			case <-ended:
-				return
-			default:
-			}
+		if lostGPUServer(p.plan.GPUServer) && p.LiveTree() {
+			p.mu.Lock()
+			p.serverLost = true
+			p.mu.Unlock()
 			fmt.Fprintf(os.Stderr, "mycelium runtime: %v: its GPU server ended, so the attempt is ended too\n", p.plan.Ref)
 			if err := p.Kill(); err != nil {
 				p.retain(err)

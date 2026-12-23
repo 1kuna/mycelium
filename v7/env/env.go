@@ -1308,7 +1308,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
 	}
-	spec.GPUServer = !spec.Background && slices.ContainsFunc(devices, contract.Device.UnifiedCUDA)
+	spec.GPUServer = !spec.Background && !req.NoGPUServer && slices.ContainsFunc(devices, contract.Device.UnifiedCUDA)
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
 		spec.ImageCopies = act.ImageCopies
@@ -1524,7 +1524,13 @@ func IsInstallerExit(err error) bool {
 	return errors.As(err, &exit) && completedInstallerFailure(exit.exit)
 }
 
+// qualificationFailure says whether err is a verdict on the extension. A check
+// that the machine ended is none.
 func qualificationFailure(err error) bool {
+	var exit *buildStepExit
+	if errors.As(err, &exit) && exit.exit.Cause != nil && exit.exit.Cause.Class == "host" {
+		return false
+	}
 	return !errors.Is(err, contract.ErrPublicViewUnavailable) &&
 		!errors.Is(err, contract.ErrImageCopyUnavailable) && preparationHeadroom(err) == nil
 }
@@ -1660,6 +1666,11 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+		var exit *buildStepExit
+		if !qualificationFailure(err) && errors.As(err, &exit) && exit.exit.Cause != nil && preparationHeadroom(err) == nil {
+			return &contract.CauseError{Cause: contract.Cause{Operation: "qualification", Class: "host", Code: exit.exit.Cause.Code,
+				Reason: "this machine ended the extension check before it had a result"}, Err: err}
+		}
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])

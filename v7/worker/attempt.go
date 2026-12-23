@@ -712,6 +712,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
+			NoGPUServer:    l.NoGPUServer,
 			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
@@ -756,8 +757,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
-			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost {
-				return w.refuse(a, lost, err), nil // the check never began, so it has no verdict
+			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost || lost.Operation == "qualification" && lost.Class == "host" {
+				return w.refuse(a, lost, err), nil // the check never began or the machine ended it, so it has no verdict
 			}
 			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				if l.CheckOnly {
@@ -791,7 +792,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
-		GPUServer:       w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
+		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
 		Cores:           l.Cores,
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
@@ -1923,9 +1924,10 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	w.mu.Unlock()
 }
 
-// keepFiles preserves the only local copy when the exit was lost.
+// keepFiles preserves the only local copy when the exit was lost. A check that
+// was lost leaves none.
 func keepFiles(res *contract.AttemptResult) bool {
-	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
+	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown && res.Cause.Operation != "qualification"
 }
 
 func privateInstallReason(v contract.Variant) string {

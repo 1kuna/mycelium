@@ -14,26 +14,33 @@ import (
 )
 
 // fakeMPS stands in for NVIDIA's control program: two processes for the daemon
-// and its server, which finds no block of RAM while the file FULL exists.
+// and its server. What the file MODE holds decides how it fares.
 const fakeMPS = `#!/bin/sh
 cd "$CUDA_MPS_PIPE_DIRECTORY"
+mode=$(cat "MODE" 2>/dev/null)
 if [ "$1" = -d ]; then
+	if [ "$mode" = broken ]; then echo version mismatch; exit 1; fi
 	for i in 1 2; do sleep 61 </dev/null >/dev/null 2>&1 & done
 	exit
 fi
 read command
 case $command in
-start_server*) if [ -e "FULL" ]; then echo "Failed to start : out of memory" >server.log; else echo "Server has started" >server.log; fi ;;
+start_server*) if [ "$mode" = full ]; then echo "Failed to start : out of memory" >server.log; else echo "Any text" >server.log; fi ;;
+get_server_list) echo 61 ;;
+"get_server_status 61") if [ "$mode" = hangs ]; then echo INITIALIZING; else echo ACTIVE; fi ;;
 esac
 `
 
-func TestEachGPUJobHasItsOwnServer(t *testing.T) {
+// gpuServerRunner keeps servers of fakeMPS and returns the function that sets
+// their mode.
+func gpuServerRunner(t *testing.T) (*Runner, func(mode string)) {
+	t.Helper()
 	slice := testSlice()
 	if slice == "" {
 		t.Skip("needs a delegated cgroup v2 slice: run under systemd-run --user --scope -p Delegate=yes with RUNTIME_TEST_SLICE=self")
 	}
-	bin, full := t.TempDir(), filepath.Join(t.TempDir(), "full")
-	if err := os.WriteFile(filepath.Join(bin, gpuServerCommand), []byte(strings.ReplaceAll(fakeMPS, "FULL", full)), 0o755); err != nil {
+	bin, mode := t.TempDir(), filepath.Join(t.TempDir(), "mode")
+	if err := os.WriteFile(filepath.Join(bin, gpuServerCommand), []byte(strings.ReplaceAll(fakeMPS, "MODE", mode)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
@@ -41,28 +48,41 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 	if err := r.init(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() { defer close(ended); r.KeepGPUServer(ctx, func() {}) }()
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		<-ended
 		if left, _ := filepath.Glob(filepath.Join(r.host.(linuxHost).slice, gpuServerGroup+"*")); len(left) != 0 {
 			t.Errorf("servers left behind: %q", left)
 		}
-	}()
-	ready := func(want bool) {
-		t.Helper()
-		if !r.gpu.await(t.Context(), func() bool { return r.gpu.kept && !r.gpu.trying && (r.gpu.spare != nil) == want }) {
-			t.Fatal("no server came up")
+	})
+	waitGPUServer(t, r, true)
+	return r, func(to string) {
+		if err := os.WriteFile(mode, []byte(to), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	launch := func(script string) contract.ProcessSpec {
-		s := spec(t, script)
-		s.GPUServer = true
-		return s
+}
+
+func waitGPUServer(t *testing.T, r *Runner, want bool) {
+	t.Helper()
+	if !r.gpu.await(t.Context(), func() bool { return r.gpu.kept && !r.gpu.trying && (r.gpu.spare != nil) == want }) {
+		t.Fatal("no server came up")
 	}
-	ready(true)
+}
+
+func gpuJob(t *testing.T, script string) contract.ProcessSpec {
+	s := spec(t, script)
+	s.GPUServer = true
+	return s
+}
+
+func TestEachGPUJobHasItsOwnServer(t *testing.T) {
+	r, mode := gpuServerRunner(t)
+	ready := func(want bool) { t.Helper(); waitGPUServer(t, r, want) }
+	launch := func(script string) contract.ProcessSpec { return gpuJob(t, script) }
 	a, b := start(t, r, launch("sleep 60")).(*process), start(t, r, launch("sleep 60")).(*process)
 	if a.plan.GPUServer == "" || a.plan.GPUServer == b.plan.GPUServer {
 		t.Fatalf("servers %q and %q, want one each", a.plan.GPUServer, b.plan.GPUServer)
@@ -128,7 +148,7 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 	} {
 		p := start(t, r, launch(tc.script)).(*process)
 		if tc.adopt {
-			q, err := New(Config{Slice: slice}).(*Runner).Adopt(t.Context(), p.Custody(), nil, 0)
+			q, err := New(Config{Slice: testSlice()}).(*Runner).Adopt(t.Context(), p.Custody(), nil, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -143,20 +163,65 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 
 	// With no block of RAM left the last server still serves a job. The next
 	// job is handed back until one starts again.
-	if err := os.WriteFile(full, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mode("full")
 	start(t, r, launch("sleep 60"))
 	ready(false)
 	if _, err := r.Start(t.Context(), launch("true")); !errors.Is(err, contract.ErrNoGPUServer) || !r.GPUServerMissing() {
 		t.Fatalf("start without a server: %v", err)
 	}
-	if err := os.Remove(full); err != nil {
-		t.Fatal(err)
-	}
+	mode("")
 	ready(true)
 	if exit := waitExitOf(t, start(t, r, launch(`[ -e "$CUDA_MPS_PIPE_DIRECTORY/server.log" ]`))); exit.Code != 0 {
 		t.Fatalf("the job was not pointed at its server: %+v", exit)
+	}
+}
+
+// MPS that fails for any reason but a missing block of RAM holds nothing: jobs
+// start without a server until it works again.
+func TestBrokenGPUServerHoldsNoJob(t *testing.T) {
+	r, mode := gpuServerRunner(t)
+	mode("broken")
+	start(t, r, gpuJob(t, "sleep 60")) // takes the last one
+	waitGPUServer(t, r, false)
+	p := start(t, r, gpuJob(t, `[ -z "$CUDA_MPS_PIPE_DIRECTORY" ]`)).(*process)
+	if exit := waitExitOf(t, p); exit.Code != 0 || r.GPUServerMissing() {
+		t.Fatalf("without a server: %+v, missing %t", exit, r.GPUServerMissing())
+	}
+	if err := r.gpu.failed; err == nil || !strings.Contains(err.Error(), "version mismatch") {
+		t.Fatalf("reported as %v", err)
+	}
+	mode("")
+	waitGPUServer(t, r, true)
+	if p := start(t, r, gpuJob(t, "true")).(*process); p.plan.GPUServer == "" {
+		t.Fatal("no server once MPS works again")
+	}
+}
+
+// A machine that loses power takes a job's supervisor and server at once. The
+// next worker can't tell which went first, so it blames neither.
+func TestGPUServerGoneWithItsMachine(t *testing.T) {
+	r, _ := gpuServerRunner(t)
+	p := start(t, r, gpuJob(t, "sleep 60")).(*process)
+	files := map[string][]byte{}
+	for _, f := range []string{filepath.Join(p.plan.GPUServer, gpuServerProcesses), exitPath(p.plan.Dirs.Root)} {
+		files[f], _ = os.ReadFile(f)
+	}
+	if err := p.g.kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, p)
+	os.Mkdir(p.plan.GPUServer, 0o700) // the worker above cleared it; one that died would not have
+	for f, data := range files {
+		if err := os.WriteFile(f, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q, err := New(Config{Slice: testSlice()}).(*Runner).Adopt(t.Context(), p.Custody(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, q); exit.Cause == nil || exit.Cause.Code != contract.CauseExitUnknown {
+		t.Fatalf("cause %+v", exit.Cause)
 	}
 }
 

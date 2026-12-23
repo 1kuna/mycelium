@@ -1398,8 +1398,8 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt && !q.legacyPlacement {
 			outcome = sidecarOutcome(j, a, &r)
 		}
-		if !q.legacyPlacement {
-			outcome = gpuServerOutcome(j, outcome, &r)
+		if outcome == contract.OutcomeHostFault && r.Cause != nil && r.Cause.Code == contract.CauseGPUServerLost {
+			j.GPUServerLosses++
 		}
 		switch {
 		case j.CancelledAt != nil:
@@ -1749,6 +1749,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
