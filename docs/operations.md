@@ -279,7 +279,17 @@ omits. The v7 hotfix tool updates Go services separately.
    that forwards arguments verbatim to that environment's Python. Use `[]`
    only for a gateway with no agent installations. Direct HTTP callers are
    outside this inventory. Protect the file like a service script.
-2. From the staged gateway package, while the previous gateway still serves,
+2. Install the gateway from the full release commit in a new virtual
+   environment. Don't copy source folders or set `PYTHONPATH`, so the running
+   version is always one that shipped.
+
+   ```sh
+   python3.12 -m venv "$GATEWAY_ENV"
+   "$GATEWAY_ENV/bin/pip" install \
+     "mycelium-client[serving,agent] @ git+https://github.com/OWNER/mycelium.git@$RELEASE_SHA#subdirectory=clients/python"
+   ```
+
+   While the previous gateway still serves,
    run the following with the full release commit. Each registered interpreter
    needs pip, Git and the agent extra already installed.
 
@@ -297,6 +307,21 @@ omits. The v7 hotfix tool updates Go services separately.
    before queue recovery or listening. An unreadable inventory, unreachable
    interpreter or incompatible agent blocks startup. Restore the previous
    gateway if the switch fails.
+4. Deploy the same release to the queue, then point the gateway service at
+   the new environment's Python. An older queue refuses the gateway's new
+   load requests. Keep the job files, alias, origin, certificate and state
+   file. New relay scripts change the recipe, so the gateway replaces each
+   engine. The old one serves until its successor is ready, which needs room
+   for both. A [drain](services.md#drain-one-engine) returns HTTP 503 while
+   the successor starts. Wait until `replacement` leaves `GET /v1/deployments`
+   (it is ready) or shows `failed` (no room before `--startup-timeout`). After
+   `failed`, drain the old engine once it is idle. The next request loads the
+   new one, up to 30 seconds after the drain.
+
+   The new gateway ignores any hold a caller saved with the old one, so the
+   model can load at once. A
+   drain that still sends `hold_id` or `hold_until` gets HTTP 400 naming the
+   field, so tell those callers before the switch.
 
 ## Deploy a v7 hotfix
 
@@ -832,8 +857,17 @@ before the first backlog is copied.
 
 #### Restore after losing the queue's disk
 
-Have these ready before you start. Everything except the backup image comes
-from your private configuration inventory:
+A queue that has [moved to a plain database](#move-the-queue-to-a-plain-database)
+restores only from its own `queue-backup.db`, with
+[these steps](#schedule-backups-of-a-plain-queue), plus `file-store.json` and
+`queue-backup.json` as below. Never restore the old queue's `queue-backup.bin`,
+`member.json` or `retired.json` after the move: workers refuse that queue, and
+its jobs may have run since. On an empty disk nothing else stops you, so remove
+those files from the backup directory and the inventory once the new queue has
+a verified backup.
+
+For a queue that hasn't moved, have these ready before you start. Everything
+except the backup image comes from your private configuration inventory:
 
 - `queue-backup.bin`, from the backup directory on the independent mount;
 - `member.json` and `retired.json`, which `restore-backup` needs in the member
@@ -845,8 +879,8 @@ from your private configuration inventory:
 - `queue.db` and `seed.db`, only for an image published before converted
   history was verified.
 
-[Restore the database](#schedule-backups-of-a-terminal-queue) onto an empty
-local store, install the configuration, mount the share, then start the queue.
+Restore the database, [returned](#schedule-backups-of-a-terminal-queue) or
+[plain](#schedule-backups-of-a-plain-queue), onto an empty local store, install the configuration, mount the share, then start the queue.
 Files are served from the share at once. Every copy is read back once, because
 the record of earlier checks was on the lost disk, so `unchecked` starts high
 and falls. Jobs resume from the checkpoint the backup knows, which can be up
@@ -1298,6 +1332,22 @@ case still fails on the affected planner. Commit the reduced case alone.
 `TestReplayRankPreservingFill` enumerates legal assignments for small cases
 independently of the planner's route scoring.
 
+### Compare or switch the planner
+
+Two planners can decide what runs where. The default is unchanged. The new one,
+`pour`, prices every job on every machine and is off unless the queue host's
+`config.json` names it:
+
+- `"shadow": "pour"` lets it decide beside the default without acting. Where it
+  would have started or stopped something else, it adds a line to `shadow.jsonl`
+  beside the queue database. The file keeps at most two 64 MB parts.
+- `"planner": "pour"` puts it in charge. Remove the line to go back; running
+  work and history are the same for both.
+
+Restart the queue role after either change. An unknown name stops it from
+starting. With `pour` in charge, `myce health` does not yet list idle capacity
+in full, and advice on what else a job could run on is incomplete.
+
 ### Schedule backups of a terminal queue
 
 For a paged queue with a signed retirement receipt, create a private directory
@@ -1390,29 +1440,90 @@ retired directory private until the restarted queue and backup are verified.
 The new projection releases surplus free pages a page at a time in the
 background collector.
 
-### Move workers to a plain queue
+### Move the queue to a plain database
 
-Install the release that serves the plain queue on every worker first. An
-older worker keeps its running jobs but can't follow the move. Then start the
-plain queue at the same address, and only then let workers check in: a plain
-queue from an older release stores log chunks from a new worker as empty text.
+`myce queue move` turns a queue that returned from replication into a plain
+database in the same folder. The address, TLS identity, token and
+file store stay as they are, and running jobs keep running.
 
-The new database has its own ID, fixed when it is created. Sign the move for
-that ID. The queue refuses to start if the move is unsigned or was signed for
-another database. The first start with the move also refuses if the import
-lacks the machine session of a running attempt, or the log offset of any
-attempt that hasn't ended. That includes attempts that expired because their
-worker is offline: the worker can return and recover them. Log offsets count
-each attempt's own bytes. Later starts don't repeat this check of the import.
+1. Install this release on the queue and on every worker, including workers
+   that are off. The command refuses while a machine last ran another release;
+   update it, or [remove it for good](#remove-a-worker-for-good). An older
+   worker keeps its running jobs but can't follow the move, and would send log
+   text a plain queue can't read.
+2. Rehearse on a [restored backup](#queue-backup-restore-and-relocation), on a host that no
+   worker can reach. The rehearsal needs the copy's own `return.key`.
+   `myce queue move --check QUEUE_DB` builds the new database, opens it,
+   compares every row of every table and what both queues say about every job
+   and machine, reports the time it took, and removes it again.
+3. Stop the queue service and keep a [sealed copy](#return-to-the-old-queue).
+   Then run `myce queue move --apply QUEUE_DB`. It repeats every check before
+   it ends the old queue, which it can't undo.
+4. Start the service. `myce status --sections alerts` names each machine that
+   was told to move and has not: install the release there, or switch its
+   worker On.
 
-Seal or stop the old queue before the export. Before workers check in, confirm
-that the new queue holds the `queue.move` setting: without it the queue starts
-as an ordinary one, and moved workers stay offline until it is added.
+Until the command says that the old queue has ended, nothing has changed:
+start the service again to carry on with the old queue. If the command is
+interrupted after that, the service refuses to start; run it again and it
+finishes the same move. No release can open the old queue afterwards, and
+`myce queue restore-backup` refuses to restore it beside the new one. If a copy
+of it comes back at the address, workers treat it as an outage and keep their
+jobs, results and logs.
 
-A moved worker accepts answers only from that queue. If the ended queue comes
-back at the address, workers treat it as an outage and keep their jobs,
-results and logs. `myce status --sections alerts` names each machine that was told to move and
-has not: install the release there, or switch its worker On.
+The old records, with the cluster's private keys, stay in `member-ended`.
+Once the new queue has a verified backup, delete that folder, the sealed copy
+and the old queue's `queue-backup.bin`.
+
+### Return to the old queue
+
+This works only before step 4, while the new queue has never served. Its first
+answer tells a worker to follow, and that worker never accepts the old queue
+again. The old queue would also know nothing the new one decided.
+
+Before the move, with the service stopped, copy the old queue's database from
+the folder of `queue.db` to a private folder with room for it:
+
+```sh seal
+set -e
+rm -rf member/moved-back
+rm -f "$SEALED"/projection.db*
+cp member/projection/projection.db* "$SEALED/"
+```
+
+Returning restores exactly this copy. If the old service has run since, seal
+again before the move, or a return loses what the old queue decided meanwhile.
+
+To return, keep the service stopped. If it has started since the move, stay on
+the new queue, even if this prints nothing but `settings`. Anything else it
+prints means that the new queue has accepted work:
+
+```sh
+sqlite3 'file:queue.db?mode=ro' 'SELECT DISTINCT tbl FROM changes'
+```
+
+Then put the old queue back, in this order, and start the service. If this is
+interrupted, run it again. It copies over the existing file, because the queue
+refuses a database that is another file:
+
+```sh return
+set -e
+if [ -d member-ended ]; then mv member-ended member; fi
+rm -f member/moved.json
+rm -f member/projection/projection.db-wal member/projection/projection.db-shm
+cp "$SEALED"/projection.db* member/projection/
+if [ ! -d member/moved-back ]; then
+  mkdir -p member/moving-back
+  for end in '' -wal -shm; do
+    if [ -e "queue.db$end" ]; then mv "queue.db$end" member/moving-back/; fi
+  done
+  mv member/moving-back member/moved-back
+fi
+for end in '' -wal -shm; do
+  if [ -e "member/queue-before.db$end" ]; then mv "member/queue-before.db$end" "queue.db$end"; fi
+done
+sync
+```
 
 ### No release rollback
 

@@ -14,6 +14,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -117,6 +118,7 @@ func TestPlannerLoaderReturnedRelease(t *testing.T) {
 			profile := contract.QueueCluster{Cluster: hex.EncodeToString(root.Cluster[:]), SealKey: pub}
 			g := contract.TerminalGeneration{Cluster: profile.Cluster, Generation: "yield-restart", Term: root.Term, Index: root.Index, Sequence: root.Sequence, Root: root.Digest}
 			terminal := contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(key, g.SigningBytes())}
+			source.cfg.Planner = plan.New()
 			open := func() (*Member, *paged.Store) {
 				limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
 				m, data, err := OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, root, terminal, profile, dir, t.TempDir(), limits, source.cfg, r.alerts, r.install)

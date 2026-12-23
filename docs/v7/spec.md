@@ -446,8 +446,9 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
 
 - `myce status` prints the fleet state, one sentence and the next action;
   `myce status JOB` the job's reason and next action from the plan; `--json`
-  the record; `--history` retained evidence. The web status page shows the
-  same document. MY-52's three numbers are on both.
+  the record; `--history` retained evidence. MY-52's three numbers are in it.
+  The web status page (`GET /`, `myce watch`) draws every machine and job live
+  from `GET /api/watch`, the queue's newest state, without taking its lock.
 - Health alerts come from check-ins, maintenance and attempt outcomes, and are
   delivered to a local hook executable, never with the fleet token.
 - Completion delivery: a job bound at submission or by `notify attach` posts to the
@@ -555,7 +556,7 @@ in [`paths.go`](../../v7/contract/paths.go), with r6.77 methods, bodies,
 status codes and error codes. Specifics a writer can miss:
 
 - Auth: `Authorization: Bearer TOKEN` (and HTTP Basic with the token as the
-  password for the status page). 401 `authentication_required`. Only
+  password for the web page and its data). 401 `authentication_required`. Only
   `POST /api/invites/redeem` is unauthenticated.
 - Errors: `{"error": text, "code": snake_case, "field"?: name}`, with
   `Retry-After` on retryable refusals. Exact bodies:
@@ -886,9 +887,11 @@ launch without a separate round trip.
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
    A refusal to create attempt directories, record custody, or launch the
-   prepared attempt holds that route until the worker reports a new session,
-   release, or inventory fingerprint. The hold names the failed operation and
-   last completed step. Other routes can take the same job.
+   prepared attempt closes that route for a minute, then twice as long after
+   each failure in a row, up to 32 minutes. A launch that works, or a new
+   worker session, release or inventory fingerprint, clears the delay. The
+   hold names the failed operation and last completed step. Other routes can
+   take the same job.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across
@@ -1122,8 +1125,8 @@ response body or log line ever contains the token (the test scans them all);
 `/api/ping` answers while a fake queue blocks every other call; a clean
 handler restart resends no recorded webhook, and a crash between the
 receiver's acknowledgement and its record resends it with the same
-`delivery_id`; the status page renders the
-fixture views with no external fetches.
+`delivery_id`; the status page makes no
+external fetches.
 
 ### P4. Files (writer 4)
 

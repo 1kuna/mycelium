@@ -98,6 +98,12 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
+		if q.cfg.Watch != nil {
+			q.cfg.Watch(snap, p)
+		}
+		if q.cfg.Show != nil {
+			q.cfg.Show(snap, p, q.obs)
+		}
 	}, hints, nil
 }
 
@@ -278,7 +284,11 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
+	for _, source := range a.MemorySources {
+		v.Guessed = v.Guessed || source == contract.MemoryGuess
+	}
 	if a.Stop != nil {
+		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
 		v.StopFor = a.Stop.For
 	} else {
@@ -343,7 +353,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
@@ -408,6 +418,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
+		v.Spare = j.Spec.ReplicaSpare
 	}
 	return v
 }
@@ -476,7 +487,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work = q.work(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.YieldTo = j.YieldTo
+	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
@@ -650,7 +661,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
-	wj.YieldTo = ""
+	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
@@ -708,7 +719,7 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 		return
 	}
 	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {
@@ -948,7 +959,7 @@ func (q *Queue) recipeTiers() map[string]int {
 		if !needsInputs(j.State) {
 			continue
 		}
-		tier := contract.JobTier(j.Spec.Class, j.Priority)
+		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
 		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
 			recordRecipeTier(tiers, key, tier)
 		})

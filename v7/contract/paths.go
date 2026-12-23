@@ -24,6 +24,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this

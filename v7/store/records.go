@@ -39,6 +39,7 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
+	CarryTo         string    `json:"-"` // where its last attempt meant it to carry on, until the next grant
 	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
@@ -226,6 +227,7 @@ type StopOrder struct {
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
 	For          string             `json:"for,omitempty"`
+	To           string             `json:"to,omitempty"` // the machine it is meant to carry on at
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }
@@ -364,6 +366,8 @@ type Machine struct {
 	Preparation    *Preparation       `json:"preparation,omitempty"`
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
+	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
 }
 
 // File is one entry of the file reference index. Seen is the latest time a

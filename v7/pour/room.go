@@ -1,0 +1,611 @@
+package pour
+
+import (
+	"cmp"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// machine is one computer's room during a pass: what is measured free, less
+// what the work already there is still expected to grow into.
+type machine struct {
+	v      *contract.MachineView
+	i      int
+	pools  map[string]*pool
+	cards  []*card
+	cores  float64 // most it lends
+	idle   float64 // cores nothing uses; negative once more is asked than it has
+	slots  int     // plain macOS job accounts left
+	setups int     // launches its worker will still prepare at once
+	disk   disk
+	base   disk // before this pass's starts
+	holds  []*hold
+	claims []*claim
+	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted map[bool]bool          // work waits for it that nobody can say when it fits
+	block  *contract.Reason       // nothing new may start here now
+	build  build
+	empty  int64 // RAM there would be with none of this work there
+	short  bool  // memory is at the reserve
+	tight  bool  // too short of something for any start until work leaves
+	lagged bool  // the reading still includes an attempt that has gone
+}
+
+type pool struct {
+	free, cap int64
+	owner     int64 // part of what it could lend that its owner's programs usually take
+	reclaim   int64 // part of free that has to be reclaimed first (unified CUDA)
+}
+
+type card struct {
+	d    *contract.Device
+	pool *pool // nil when its memory is the machine's RAM
+	off  string
+	full bool // its worker measured that more work adds nothing
+}
+
+// hold is work that takes room: running, started by this pass, or on its way.
+type hold struct {
+	j      *job                     // nil when its job is not in the snapshot
+	a      *contract.RunningAttempt // nil for this pass's starts
+	r      *route                   // nil when its variant is unknown
+	need   map[string]int64
+	cores  float64
+	devs   []string
+	whole  bool // its cards
+	host   bool // the whole machine
+	slot   bool
+	tier   int
+	start  time.Time // when its command started or will
+	end    time.Time // best guess; zero for work that never ends by itself
+	leaves bool      // its stop is under way and on time
+	stuck  bool      // nobody can say when it will be gone
+	over   int64     // RAM used past what it was granted
+	back   bool      // started to be put back when a bigger job is ready
+}
+
+func (h *hold) id() string {
+	switch {
+	case h.a != nil:
+		return h.a.Ref.Job
+	case h.j != nil:
+		return h.j.v.ID
+	}
+	return ""
+}
+
+type gone func(*hold) bool
+
+func by(t time.Time) gone {
+	return func(h *hold) bool { return h.leaves || !h.end.IsZero() && !h.end.After(t) }
+}
+
+func leaving(h *hold) bool { return h.leaves }
+
+// serves says whether someone is waiting on h's work now. A job tried in less
+// room than it is said to need never runs beside it.
+func (h *hold) serves() bool {
+	class := ""
+	switch {
+	case h.a != nil:
+		class = h.a.Class
+	case h.j != nil:
+		class = h.j.v.Class
+	}
+	return class == "production" || class == "interactive"
+}
+
+func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
+
+func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
+	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: float64(v.Inventory.LogicalCPUs)}
+	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
+		m.cores = min(m.cores, v.Inventory.SliceCores)
+	}
+	m.tight = v.Sample.Fill.Verdict == contract.FillLess
+	for _, pl := range v.Sample.Pools {
+		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
+			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
+		m.short = m.short || pl.AtReserve()
+		m.tight = m.tight || pl.BlocksStart()
+	}
+	for i := range v.Inventory.Devices {
+		d := &v.Inventory.Devices[i]
+		if d.Platform == "cpu" {
+			continue
+		}
+		c := &card{d: d, pool: m.pools[d.ID], off: v.DevicesOff[d.ID], full: v.Sample.Fill.Verdict == contract.FillHold && v.Sample.Fill.Limit == d.ID}
+		if c.off == "" && d.Fault != "" {
+			c.off = "device fault: " + d.Fault
+		}
+		m.cards = append(m.cards, c)
+	}
+	slices.SortFunc(m.cards, func(a, b *card) int { return strings.Compare(a.d.ID, b.d.ID) })
+	m.disk = newDisk(v)
+	m.slots = max(0, v.Inventory.DarwinJobSlots-len(v.Sample.DarwinJobsUnavailable))
+	m.setups = contract.SetupLimit(v.SetupPermits)
+	m.build = newBuild(v)
+	if m.build.held {
+		m.setups--
+	}
+	p.account(m)
+	m.empty = m.free("ram", func(*hold) bool { return true })
+	m.base = m.disk
+	m.block = p.blockOf(m)
+	return m
+}
+
+// account charges the work already there. A reading replaces a promise: an
+// attempt holds what it was granted or has used, whichever is more, and one
+// whose size was only a guess holds what it uses plus as much growth again
+// as its rate predicts.
+func (p *pass) account(m *machine) {
+	v := m.v
+	readings := map[contract.AttemptRef]*contract.AttemptReading{}
+	for i := range v.Sample.Attempts {
+		readings[v.Sample.Attempts[i].Ref] = &v.Sample.Attempts[i]
+	}
+	used, unread := 0.0, 0.0
+	total, unlisted := map[string]int64{}, map[string]int64{}
+	for i := range v.Running {
+		a := &v.Running[i]
+		rd := readings[a.Ref]
+		delete(readings, a.Ref)
+		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
+			continue // its processes are gone; only its result is still being settled
+		}
+		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill}
+		ran := p.now.Sub(a.StartedAt)
+		learned := map[string]int64{}
+		if a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
+			if r := p.price(h.j, a.Variant, m); r.never == "" && !r.guessed {
+				learned = r.need(a.Devices) // the guess has been answered since, by a run like it
+			}
+		}
+		for name, e := range a.Expected {
+			if n, ok := learned[name]; ok {
+				e = min(e, uint64(n))
+			}
+			need, held := clamp(e), clamp(e)
+			if rd != nil {
+				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
+				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
+					need = foot + int64(max(0, g)*ran.Seconds())
+				}
+				need = max(need, foot, peak)
+				held = need - foot
+				if name == "ram" {
+					h.over = max(0, peak-clamp(e))
+				}
+			} else {
+				unlisted[name] += need
+			}
+			h.need[name] = need
+			total[name] += need
+			if pl := m.pools[name]; pl != nil {
+				pl.free -= held
+			}
+		}
+		h.cores = a.Cores
+		settled := rd != nil && !a.Launching && ran > v.Allowance
+		switch {
+		case a.Paused:
+			h.cores = 0
+		case settled && rd.Cores > 0:
+			h.cores = rd.Cores
+		case settled && rd.CPUSeconds > 0:
+			h.cores = rd.CPUSeconds / ran.Seconds()
+		case rd == nil && !a.Exited:
+			unread += a.Cores
+		case rd != nil && rd.Cores > 0: // still getting going: part of it is not in the reading yet
+			unread += max(0, a.Cores-rd.Cores)
+		}
+		used += h.cores
+		m.holds = append(m.holds, h)
+		p.describe(m, h)
+	}
+	// Work that has just gone is still in the reading. Its room is on its way.
+	m.lagged = len(readings) > 0
+	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
+		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
+	}) {
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: trialTier, leaves: true, end: p.soon(m)}
+		for name, n := range readings[ref].Footprint {
+			h.need[name] = clamp(n)
+		}
+		m.holds = append(m.holds, h)
+		used += h.cores
+	}
+	if ram := m.pools["ram"]; ram != nil && v.BuildRAM > 0 {
+		total["ram"] += clamp(v.BuildRAM)
+		ram.free -= clamp(v.BuildRAM)
+	}
+	for name, pl := range m.pools {
+		now := pl.free - pl.reclaim
+		pl.free = min(pl.free, pl.cap-total[name])
+		if room, ok := v.Sample.Fill.Room[name]; ok {
+			pl.free = min(pl.free, clamp(room)-unlisted[name])
+		}
+		pl.reclaim = max(0, pl.free-now)
+	}
+	m.idle = min(m.cores-used, v.Sample.FreeCPUs-unread)
+	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
+		m.idle = 1 // one core is never measured wholly free
+	}
+	// Work on its way here holds its place until it lands.
+	for _, o := range p.s.Machines {
+		for i := range o.Running {
+			a := &o.Running[i]
+			if j := p.jobs[a.Ref.Job]; a.StopTo == v.ID && o.ID != v.ID && j != nil {
+				for name, e := range a.Expected {
+					if pl := m.pools[name]; name == "ram" && pl != nil {
+						pl.free -= clamp(e)
+					}
+				}
+				m.idle -= a.Cores
+			}
+		}
+	}
+}
+
+// describe finds what a live attempt is and when it should end.
+func (p *pass) describe(m *machine, h *hold) {
+	a, now := h.a, p.now
+	h.tier = contract.JobTier(a.Class, "")
+	h.stuck = a.UnconfirmedCustody
+	if a.Stopping {
+		by := a.ReleaseBy
+		if by.IsZero() {
+			by = now.Add(p.grace(a, h.j) + m.v.Allowance)
+		}
+		h.leaves, h.stuck = !h.stuck && by.After(now), h.stuck || !by.After(now)
+		h.end = by
+	}
+	if a.Launching && !a.Exited {
+		m.setups--
+	}
+	if h.j != nil {
+		h.tier = h.j.tier
+		h.back = h.back || h.j.v.Spare // an added engine only ever borrows room
+		if r := h.j.v.Running; r != nil && r.Ref == a.Ref {
+			h.j.on = h
+		}
+		if a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
+			h.r = p.price(h.j, a.Variant, m)
+			h.host = h.r.host
+			if !a.Exited {
+				m.disk = m.disk.spend(writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref]))
+			}
+		}
+	}
+	if a.Trial {
+		h.tier = trialTier
+	}
+	h.slot = !a.Exited && (h.r == nil || h.r.slot) && m.v.Inventory.DarwinJobSlots > 0 && !slices.Contains(m.v.Sample.DarwinJobsUnavailable, a.Ref)
+	if h.slot {
+		m.slots--
+	}
+	if h.stuck {
+		h.end = time.Time{}
+		return
+	}
+	if h.leaves {
+		return
+	}
+	h.start = a.StartedAt.Add(-a.RunBeforeReport)
+	if a.Launching {
+		if h.start = a.ForecastStart; h.start.Before(now) {
+			h.start = now
+		}
+	}
+	h.end = p.endOf(h)
+}
+
+// endOf guesses when work ends. With no history, or once it has outlasted
+// its history, the best guess is that it runs as long again as it has.
+func (p *pass) endOf(h *hold) time.Time {
+	ran := max(0, p.now.Sub(h.start))
+	left := max(ran, p.typical.run-ran)
+	if h.j != nil {
+		v := h.j.v
+		if v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0 {
+			return time.Time{} // it serves until told to stop
+		}
+		if h.r != nil && h.r.known && h.r.run > ran {
+			left = h.r.run - ran
+		}
+		if v.WallTime > 0 && !v.Resumable {
+			left = min(left, max(p.typical.beat, v.WallTime-ran))
+		}
+	}
+	return later(p.now, h.start).Add(max(left, p.typical.beat))
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func (m *machine) free(name string, g gone) int64 {
+	pl := m.pools[name]
+	if pl == nil {
+		return 0
+	}
+	n := pl.free
+	if g != nil {
+		for _, h := range m.holds {
+			if g(h) {
+				n += h.need[name]
+			}
+		}
+	}
+	return n
+}
+
+// fit says whether r has room on its machine once the work g marks has left,
+// and on which cards. Memory is a cliff, so it has to fit. Cores are not: see
+// gains.
+func (m *machine) fit(r *route, g gone) ([]string, bool) {
+	ram := m.pools["ram"]
+	if ram == nil || m.free("ram", g) < r.ram || r.guest != "" && m.free(r.guest, g) < r.ram {
+		return nil, false
+	}
+	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
+	for _, h := range m.holds {
+		if g != nil && g(h) {
+			if h.slot {
+				slots++
+			}
+			continue
+		}
+		if h.host || r.host || r.squeezed && h.serves() {
+			return nil, false
+		}
+		crowd++
+		if h.j != nil {
+			if n := h.j.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
+				limit = n
+			}
+		}
+	}
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) {
+		return nil, false
+	}
+	if r.width == 0 {
+		return nil, true
+	}
+	devs := m.chooseCards(r, g)
+	return devs, devs != nil
+}
+
+// gains says whether adding r's use of the processors is worth it. While
+// cores sit unused more work raises the machine's output, up to the point
+// where it would take more from the work already there than it adds. It may
+// never slow work that outranks it. A GPU job is worth its cores: its GPU
+// would otherwise sit still.
+func (m *machine) gains(r *route, g gone) bool {
+	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	want := min(r.cores, m.cores)
+	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
+	if want <= idle+1e-9 {
+		return r.width > 0 || !sated
+	}
+	if outranked {
+		return false
+	}
+	if r.width > 0 {
+		return true
+	}
+	busy := m.cores - idle
+	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+}
+
+// spare is how many cores are unused once the work g marks is gone.
+func (m *machine) spare(g gone) float64 {
+	n := m.idle
+	for _, h := range m.holds {
+		if g != nil && g(h) {
+			n += h.cores
+		}
+	}
+	return n
+}
+
+func (m *machine) sated(limit string) bool {
+	f := m.v.Sample.Fill
+	return f.Verdict == contract.FillHold && f.Limit == limit
+}
+
+// crowdsLaunch protects a CUDA launch on a unified machine: until its command
+// starts, its worker needs RAM that is free at once, not reclaimable.
+func (m *machine) crowdsLaunch(r *route, g gone) bool {
+	ram := m.pools["ram"]
+	if ram.reclaim == 0 || m.free("ram", g)-ram.reclaim >= r.ram {
+		return false
+	}
+	for _, c := range m.cards {
+		if !c.d.UnifiedCUDA() || m.peers(c, g) < 2 {
+			continue
+		}
+		for _, h := range m.holds {
+			if (h.a == nil || h.a.Launching) && slices.Contains(h.devs, c.d.ID) && (g == nil || !g(h)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *machine) peers(c *card, g gone) int {
+	n := 0
+	for _, h := range m.holds {
+		if slices.Contains(h.devs, c.d.ID) && (g == nil || !g(h)) {
+			n++
+		}
+	}
+	return n
+}
+
+// cardFits says whether r can use c beside what stays on it.
+func (m *machine) cardFits(c *card, r *route, g gone) bool {
+	peers, risk, customers := 0, r.run, r.j.v.Class == "production"
+	for _, h := range m.holds {
+		if !slices.Contains(h.devs, c.d.ID) || g != nil && g(h) {
+			continue
+		}
+		risk += max(0, h.end.Sub(h.start))
+		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
+		if peers++; !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
+			return false
+		}
+	}
+	if peers > 0 {
+		if c.d.Platform == "xpu" && r.guessed {
+			return false // one that runs out of memory there can take the card down for all
+		}
+		ram := m.pools["ram"]
+		// A fault takes everything on the card with it, so sharing has to
+		// gain more than that loses. Production shares until a shared run has
+		// faulted more than runs alone do, and then waits for proof.
+		s := r.est.Sharing
+		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
+			return false
+		}
+		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.free("ram", g)-ram.reclaim < r.ram {
+			return false
+		}
+	}
+	if c.pool == nil {
+		return c.d.Unified
+	}
+	free := m.free(c.d.ID, g)
+	if r.rest { // nothing says how much it needs: it gets a card to itself until measured
+		return peers == 0 && free > 0
+	}
+	return free >= r.card
+}
+
+// sharesWell is false once measured runs show that two at a time on one card
+// take longer than one after the other.
+func (r *route) sharesWell() bool {
+	d := r.est.DeviceTiming
+	return d.Solo == 0 || d.Shared == 0 || d.Shared < 2*d.Solo
+}
+
+// chooseCards prefers a card no bigger job is waiting for, then the first to be free, then the least busy, then the tightest that fits.
+func (m *machine) chooseCards(r *route, g gone) []string {
+	type choice struct {
+		id     string
+		wanted bool
+		at     time.Time // when what is there now has gone
+		peers  int
+		free   int64
+	}
+	var fits []choice
+	for _, c := range r.cards {
+		if c.off == "" && m.cardFits(c, r, g) {
+			wanted := slices.ContainsFunc(m.claims, func(cl *claim) bool { return slices.Contains(cl.devs, c.d.ID) })
+			var at time.Time
+			for _, h := range m.holds {
+				if g != nil && g(h) && (h.need[c.d.ID] > 0 || slices.Contains(h.devs, c.d.ID)) {
+					at = later(at, h.end)
+				}
+			}
+			fits = append(fits, choice{c.d.ID, wanted, at, m.peers(c, g), m.free(c.d.ID, g)})
+		}
+	}
+	if len(fits) < r.width {
+		return nil
+	}
+	slices.SortStableFunc(fits, func(a, b choice) int {
+		return cmp.Or(falseFirst(a.wanted, b.wanted), a.at.Compare(b.at), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
+	})
+	set := make([]string, 0, r.width)
+	var walk func(int) []string
+	walk = func(from int) []string {
+		if len(set) == r.width {
+			ids := slices.Sorted(slices.Values(set))
+			if r.allows(ids) {
+				return ids
+			}
+			return nil
+		}
+		for i := from; i <= len(fits)-(r.width-len(set)); i++ {
+			set = append(set, fits[i].id)
+			if ids := walk(i + 1); ids != nil {
+				return ids
+			}
+			set = set[:len(set)-1]
+		}
+		return nil
+	}
+	return walk(0)
+}
+
+func falseFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case b:
+		return -1
+	}
+	return 1
+}
+
+// add charges r on its machine. The returned hold can be dropped again.
+func (m *machine) add(r *route, devs []string, start time.Time) *hold {
+	h := &hold{j: r.j, r: r, need: r.need(devs), cores: min(r.cores, m.cores), devs: devs, whole: r.whole, host: r.host, slot: r.slot, tier: r.j.tier, start: start}
+	m.restore(h)
+	return h
+}
+
+func (m *machine) restore(h *hold) {
+	m.charge(h, 1)
+	m.holds = append(m.holds, h)
+}
+
+func (m *machine) drop(h *hold) {
+	m.charge(h, -1)
+	m.holds = slices.DeleteFunc(m.holds, func(o *hold) bool { return o == h })
+}
+
+func (m *machine) charge(h *hold, sign int64) {
+	for name, n := range h.need {
+		if pl := m.pools[name]; pl != nil {
+			pl.free -= sign * n
+		}
+	}
+	m.idle -= float64(sign) * h.cores
+	if h.slot {
+		m.slots -= int(sign)
+	}
+}
+
+// need is what r reserves in each pool on the cards it gets.
+func (r *route) need(devs []string) map[string]int64 {
+	n := map[string]int64{"ram": r.ram}
+	if r.guest != "" {
+		n[r.guest] = r.ram
+	}
+	for _, c := range r.cards {
+		if c.pool == nil || !slices.Contains(devs, c.d.ID) {
+			continue
+		}
+		switch {
+		case r.whole:
+			n[c.d.ID] = clamp(c.d.MemoryBytes)
+		case r.rest:
+			n[c.d.ID] = max(1, r.m.free(c.d.ID, nil))
+		default:
+			n[c.d.ID] = r.card
+		}
+	}
+	return n
+}

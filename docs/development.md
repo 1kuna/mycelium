@@ -87,7 +87,9 @@ A new package whose tests write files needs the same `TestMain` as its
 neighbours.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
-placement with ordinary commands. Give any ignored evidence folder containing
+placement with ordinary commands. `--fake-cards N` gives each worker more
+cards, and `POST /api/dev/workers/fake-1/lose` ends a worker and its commands
+without telling the queue. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
 skips it.
 

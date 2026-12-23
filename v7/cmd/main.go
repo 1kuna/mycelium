@@ -86,6 +86,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return roleExit(stderr, dev.CompactQueue(ctx, args[2], args[3], pause, stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "move":
+			if len(args) != 4 || args[2] != "--check" && args[2] != "--apply" || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue move --check|--apply QUEUE_DB"))
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, dev.MoveQueue(ctx, args[3], version, args[2] == "--apply", stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {
@@ -239,7 +246,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
+	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, Shadow: n.Shadow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	q, err := dev.NewQueue(cfg)
 	if err != nil {

@@ -39,7 +39,7 @@ func compareDeadlines(a, b *time.Time) int {
 }
 
 func (p *pass) rankOf(jv *contract.JobView) rankKey {
-	return rankKey{tier: contract.JobTier(jv.Class, jv.Priority), usage: p.s.Usage[jv.Project],
+	return rankKey{tier: contract.BuildTier(jv.Spare && jv.Running == nil, jv.Class, jv.Priority), usage: p.s.Usage[jv.Project],
 		project: jv.Project, stage: jv.Stage, deadline: jv.Deadline, queued: jv.Queued, id: jv.ID}
 }
 

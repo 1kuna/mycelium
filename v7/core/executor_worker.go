@@ -1118,7 +1118,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 }
 
 func (s *custodyStep) decide() error {
-	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
+	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, Planner: s.req.places, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
 	q.legacyResume = q.legacyPlacement && s.f.Placement == 0
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
@@ -2291,7 +2291,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 			return after, paged.ErrCorrupt
 		}
 		for _, key := range entry.staging {
-			claim(key, contract.JobTier(src.Class, entry.job.Priority))
+			claim(key, contract.BuildTier(entry.job.Spec.ReplicaSpare, src.Class, entry.job.Priority))
 		}
 		return r.Key, nil
 	}
@@ -2306,7 +2306,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 	if err != nil {
 		return after, err
 	}
-	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.JobTier(class, j.Priority)) })
+	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.BuildTier(j.Spec.ReplicaSpare, class, j.Priority)) })
 	return r.Key, nil
 }
 

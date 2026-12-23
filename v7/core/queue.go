@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -38,6 +39,8 @@ type Config struct {
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
 	Planner     contract.Planner
+	Watch       func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
+	Show        func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
 	Portability contract.JobPortabilityFunc
@@ -225,6 +228,9 @@ func newQueue(cfg Config) (*Queue, error) {
 }
 
 func queueImage(cfg Config) *Queue {
+	if cfg.Planner == nil {
+		cfg.Planner = plan.New()
+	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
@@ -378,7 +384,7 @@ func (q *Queue) load(tx *store.Tx) error {
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			j.YieldTo = yieldedTo(&a)
+			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
 		}
 		var parent *store.Job
 		if j.Parent != "" {
@@ -445,6 +451,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
+		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
 		q.latestExt[e.Name] = e.Digest
 	}); err != nil {

@@ -35,6 +35,14 @@ func yieldedTo(a *store.Attempt) string {
 	return ""
 }
 
+// carriesTo is where an attempt that was moved away meant its work to carry on.
+func carriesTo(a *store.Attempt) string {
+	if a.Outcome == contract.OutcomePlanned && a.Stop != nil {
+		return a.Stop.To
+	}
+	return ""
+}
+
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusal *contract.AttemptReport) {
@@ -182,8 +190,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
 	}
-	// Staging refuses before launch, and nothing the worker reports shows the
-	// input's storage is back. Pace that route instead of offering it again.
+	// Staging refuses before launch.
 	stagingRefused := !q.legacyPlacement && outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
 		cause != nil && cause.Operation == "input_staging"
 	if stagingRefused {
@@ -254,15 +261,20 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
 			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
 		}
-		if stagingRefused {
-			hold.Until = tptr(w.now.Add(contract.EnvironmentRetryDelay))
+		if !q.legacyPlacement {
+			// Nothing the worker reports shows whether the fault has cleared.
+			last := j.LaunchFailures[a.Machine][a.VariantKey]
+			if replicaEngine(j) {
+				last = m.LoadFailures[q.work(j)][a.VariantKey]
+			}
+			hold.RetryAfter(last, w.now)
 		}
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
-		holdRoute(j, a.Machine, a.VariantKey, hold)
+		q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
 		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
@@ -317,6 +329,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
+		j.CarryTo = carriesTo(a)
 		detail := causeText(cause)
 		if cause != nil && cause.Code == contract.CauseContactLost {
 			j.Cause, detail = cause, cmp.Or(cause.Reason, detail)
@@ -346,7 +359,7 @@ func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants
 	m := w.machine(machine)
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
 	for _, key := range variants {
-		holdRoute(j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
+		q.holdRoute(w, j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
 			Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
 	}
 	j.Cause = cause
@@ -381,17 +394,65 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 	return true
 }
 
-func holdRoute(j *store.Job, machine, variant string, hold contract.LaunchFailure) {
-	j.LaunchFailures = maps.Clone(j.LaunchFailures)
-	if j.LaunchFailures == nil {
-		j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
+// replicaEngine reports a model engine. A new job replaces it, so its machine
+// keeps what happened to its recipe.
+func replicaEngine(j *store.Job) bool {
+	return j.Parent != "" && j.Spec.Class == "interactive" && j.Spec.Preemptible
+}
+
+func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold contract.LaunchFailure) {
+	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, &hold)
+	if q.legacyPlacement || !replicaEngine(j) {
+		return
 	}
-	routes := maps.Clone(j.LaunchFailures[machine])
+	m := w.machine(machine)
+	m.LoadFailures = withFailure(m.LoadFailures, q.work(j), variant, &hold)
+	maps.DeleteFunc(m.LoadFailures, func(_ contract.WorkKey, routes map[string]contract.LaunchFailure) bool {
+		for _, f := range routes {
+			if f.Recent(m.Session, m.Version, m.Inventory.Fingerprint, w.now) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// launched forgets the failures before a launch that worked.
+func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
+	if q.legacyPlacement {
+		return
+	}
+	if _, failed := j.LaunchFailures[a.Machine][a.VariantKey]; failed {
+		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
+	}
+	if m := q.machines[a.Machine]; m != nil && replicaEngine(j) {
+		work := q.work(j)
+		if _, failed := m.rec.LoadFailures[work][a.VariantKey]; failed {
+			rec := w.machine(a.Machine)
+			rec.LoadFailures = withFailure(rec.LoadFailures, work, a.VariantKey, nil)
+		}
+	}
+}
+
+// withFailure returns a copy with one route's failure replaced, or removed for nil.
+func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key K, variant string, hold *contract.LaunchFailure) map[K]map[string]contract.LaunchFailure {
+	all = maps.Clone(all)
+	if all == nil {
+		all = map[K]map[string]contract.LaunchFailure{}
+	}
+	routes := maps.Clone(all[key])
 	if routes == nil {
-		routes = make(map[string]contract.LaunchFailure)
+		routes = map[string]contract.LaunchFailure{}
 	}
-	routes[variant] = hold
-	j.LaunchFailures[machine] = routes
+	delete(routes, variant)
+	if hold != nil {
+		routes[variant] = *hold
+	}
+	all[key] = routes
+	if len(routes) == 0 {
+		delete(all, key)
+	}
+	return all
 }
 
 func launchFailureStep(cause *contract.Cause) string {
