@@ -25,6 +25,7 @@ import (
 // A removal cut short by a decision's budget resumes in the next one, and
 // a cancel succeeds between any two decisions.
 func TestCommandRecordRetention(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	// Imported observations are not in time order: a young row leads.
 	young := contract.Observation{Machine: "m2", At: e.clock.Now().Add(RecordRetention + time.Hour), Outcome: contract.OutcomeAccepted, Work: "w", Run: time.Minute}
@@ -135,11 +136,13 @@ func TestCommandRecordRetention(t *testing.T) {
 }
 
 func TestDetachedSharedInput(t *testing.T) {
+	t.Parallel()
 	t.Run("native", func(t *testing.T) { checkDetachedSharedInput(t, false) })
 	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
 }
 
 func TestDetachedNativeFamilyPayloads(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	e, _, _ := migrateCommands(t, env)
 	now := t0
@@ -279,12 +282,13 @@ func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.E
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%d", i)})
 	}
 	files := contract.FileManifest{}
-	entries := 600
-	if imported {
-		entries = 60
-	}
+	// A multi-page manifest makes an accidental payload read observable
+	// in either storage layout.
+	const pathBytes = 8 << 10
+	const entries = 4 * paged.PageSize / pathBytes
+	suffix := strings.Repeat("x", pathBytes)
 	for i := range entries {
-		files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
+		files[fmt.Sprintf("%04d/%s", i, suffix)] = ref(i + 1)
 	}
 	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
 	var live string
@@ -350,6 +354,7 @@ func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.E
 // Exercise every immutable payload namespace, then clear the current
 // pointers. Only the publication index can still find these allocations.
 func TestDetachedOwners(t *testing.T) {
+	t.Parallel()
 	r, _, _ := migrateCommands(t, newEnv(t))
 	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, spec("ledger"), workerChoices(r, 2))
 	var id string
@@ -423,6 +428,7 @@ func TestDetachedOwners(t *testing.T) {
 
 // Restore every committed intermediate state into a new owner.
 func TestDetachedRecovery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("accepted")
 	s.Outputs = map[string]string{"out": "out"}
@@ -587,6 +593,7 @@ func TestDetachedRecovery(t *testing.T) {
 }
 
 func TestDetachedFamilyBatches(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	s := spec("large-family")
 	s.SubmissionKey = "family-key"
@@ -708,6 +715,7 @@ func TestDetachedFamilyBatches(t *testing.T) {
 // Original seed controls omit deletion receipts. A young receipt on a
 // piece protects both the piece and the shared family dictionaries.
 func TestDetachedPieceReceipt(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	split := spec("family")
 	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
@@ -783,6 +791,7 @@ func replayInterruptedDetach(t *testing.T, r *executor, event command.Event) {
 // A new submit may reuse a key immediately, even when the detached job
 // occupied the highest row and its dictionaries have not drained yet.
 func TestDetachedRebind(t *testing.T) {
+	t.Parallel()
 	r, _, _ := migrateCommands(t, newEnv(t))
 	s := spec("again")
 	s.SubmissionKey = "rebind"
@@ -841,6 +850,7 @@ func TestDetachedRebind(t *testing.T) {
 // Keep the input and the retained window constant while the cumulative
 // number of admissions grows. Verify both logical records and SQLite reuse.
 func TestDetachedSpace(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	r, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, r)
@@ -997,6 +1007,7 @@ func readMember(t *testing.T, env *env, e *executor) *Member {
 }
 
 func TestPruneReadOnlyBatches(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	for i := range 3 * pruneDecision {
 		j := env.submit(spec(fmt.Sprint(i)))
@@ -1025,6 +1036,7 @@ func TestPruneReadOnlyBatches(t *testing.T) {
 }
 
 func TestLegacyJobReads(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	s := spec("done")
 	s.Logs = "none"
@@ -1072,6 +1084,7 @@ func TestLegacyJobReads(t *testing.T) {
 }
 
 func TestSupersededCompletionRetryWindow(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	env.cfg.FileRetention = time.Hour
 	env.reopen()
@@ -1104,6 +1117,7 @@ func TestSupersededCompletionRetryWindow(t *testing.T) {
 }
 
 func TestPartialDelivery(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		old := t0.Add(-2 * RecordRetention)
@@ -1169,6 +1183,7 @@ func (o waitSubscription) Leadership(term uint64) (context.Context, error) {
 }
 
 func TestWaitWithBusyWriter(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, waitWithBusyWriter)
 }
 
@@ -1222,6 +1237,7 @@ func waitWithBusyWriter(t *testing.T) {
 }
 
 func TestWaitPieces(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		p := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
@@ -1272,6 +1288,7 @@ func TestWaitPieces(t *testing.T) {
 }
 
 func TestLegacyDeliveryChange(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	specJob := spec("work")
 	const doneJobs, readBudget = 62, 256 << 10
@@ -1329,6 +1346,7 @@ func TestLegacyDeliveryChange(t *testing.T) {
 }
 
 func TestWaitBuildProgress(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	s := spec("build")
 	s.Class = "production"
@@ -1368,6 +1386,7 @@ func TestWaitBuildProgress(t *testing.T) {
 }
 
 func TestStatusRecipe(t *testing.T) {
+	t.Parallel()
 	e, _, _ := migrateCommands(t, newEnv(t))
 	s := spec("./run")
 	s.Files = contract.FileManifest{"run": ref(1), ".myce-source.tar": ref(2), "input": ref(3)}
@@ -1400,6 +1419,7 @@ func TestStatusRecipe(t *testing.T) {
 }
 
 func TestWaitDuringAttemptExpiry(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	old := t0.Add(-2 * RecordRetention)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
@@ -1433,6 +1453,7 @@ func TestWaitDuringAttemptExpiry(t *testing.T) {
 }
 
 func TestStatusPeakExpiry(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	old := t0.Add(-2 * RecordRetention)
 	s := spec("work")
@@ -1472,6 +1493,7 @@ func TestStatusPeakExpiry(t *testing.T) {
 }
 
 func TestPruneSubmissionOwnership(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	hook := contract.Receiver{URL: "https://example.invalid/submitted", Event: contract.EventSubmitted}
 	must(t, env.q.SetReceiver(env.ctx, "p", "hook", hook))

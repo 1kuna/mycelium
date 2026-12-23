@@ -177,4 +177,91 @@ entries:
             - arch: arm64
               os: darwin
               platform: cpu
+    mycelium-core-linux:
+        advanced:
+            keep_on_failure:
+                - gate-failures.txt
+        checks:
+            result:
+                - grep
+                - -qx
+                - 'gate release: exit=0'
+                - gate-result.txt
+        class: test
+        environment:
+            backend: pixi
+            lock_file: env/mycelium-gate/pixi.lock
+        inputs:
+            .mycelium/adapter.yaml: .mycelium/adapter.yaml
+        needs:
+            cpu_cores: 4
+            memory: auto
+            network: true
+            platform: cpu
+        outputs:
+            gate-result.txt: results
+        pieces:
+            - key: core-1
+              args: [--shard, 1/3, ./v7/core]
+            - key: core-2
+              args: [--shard, 2/3, ./v7/core]
+            - key: core-3
+              args: [--shard, 3/3, ./v7/core]
+        run:
+            command:
+                - bash
+                - scripts/gate-profile.sh
+                - release
+            env:
+                CI: "true"
+                GOMAXPROCS: "4"
+        targets:
+            - arch: amd64
+              os: linux
+              platform: cpu
+            - arch: arm64
+              os: linux
+              platform: cpu
+    mycelium-core-darwin:
+        advanced:
+            keep_on_failure:
+                - gate-failures.txt
+        checks:
+            result:
+                - grep
+                - -qx
+                - 'gate release: exit=0'
+                - gate-result.txt
+        class: test
+        environment:
+            backend: pixi
+            lock_file: env/mycelium-gate/pixi.lock
+        inputs:
+            .mycelium/adapter.yaml: .mycelium/adapter.yaml
+        needs:
+            cpu_cores: 4
+            memory: auto
+            network: true
+            platform: cpu
+        outputs:
+            gate-result.txt: results
+        pieces:
+            - key: core-1
+              args: [--shard, 1/3, ./v7/core]
+            - key: core-2
+              args: [--shard, 2/3, ./v7/core]
+            - key: core-3
+              args: [--shard, 3/3, ./v7/core]
+        run:
+            command:
+                - bash
+                - scripts/gate-profile.sh
+                - release
+            env:
+                CI: "true"
+                GOMAXPROCS: "4"
+        targets:
+            - arch: arm64
+              os: darwin
+              platform: cpu
 project: mycelium

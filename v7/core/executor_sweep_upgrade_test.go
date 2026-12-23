@@ -25,6 +25,7 @@ import (
 )
 
 func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	ctx := t.Context()
 	bytes := "replacement contents"
@@ -321,6 +322,7 @@ func (o *observedFileExpiry) Decide(ctx context.Context, term uint64, in command
 }
 
 func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
+	t.Parallel()
 	var smaller fileExpiryTurn
 	if !t.Run("64 pieces", func(t *testing.T) {
 		smaller = measureFileExpiry(t, 64)
@@ -339,7 +341,9 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
 	t.Helper()
 	env := newEnv(t)
-	const outputs = 160
+	// Populate several SQLite pages per piece while keeping both fan-out
+	// sizes and the full comparison of custody visits.
+	const outputs = 64
 	last := ref(finished * outputs)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
@@ -416,6 +420,7 @@ func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
 }
 
 func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	ctx := t.Context()
 	marker := ref(1)
@@ -507,6 +512,7 @@ func (o *interruptedFileExpiry) Decide(ctx context.Context, term uint64, in comm
 }
 
 func TestMemberReclaimsCommittedBatchAfterExpiryFails(t *testing.T) {
+	t.Parallel()
 	m, before := expiryFixture(t, 2*pruneDecision)
 	ctx := t.Context()
 	interrupted := errors.New("interrupted expiry")
@@ -606,6 +612,7 @@ func (c writerWaitContext) Done() <-chan struct{} {
 }
 
 func TestDecisionWriterAdmitsWaitingForegroundFirst(t *testing.T) {
+	t.Parallel()
 	var writer decisionWriter
 	ctx := t.Context()
 	must(t, writer.acquire(ctx, false))
@@ -647,6 +654,7 @@ func (p blockedLegacyProbes) RestoreLegacyReplacement(ctx context.Context, _ con
 }
 
 func TestMemberBoundsLegacyNASProbes(t *testing.T) {
+	t.Parallel()
 	m, _ := expiryFixture(t, 0)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
