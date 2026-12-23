@@ -145,6 +145,7 @@ func TestPlannerLoaderReturnedRelease(t *testing.T) {
 			}
 
 			cold := planCopy(t, m.exec)
+			cold.returned = true // replay under the writer's rules
 			in, err := (command.Event{Op: command.Plan}).Input()
 			must(t, err)
 			f, err := m.choices(root.Term, 0)

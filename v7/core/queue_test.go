@@ -851,13 +851,20 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	s.SubmissionKey = "cancel"
 	j := e.submit(s)
 	r := e.start("m1", "s1")
+	woken := watchHints(t, e.q, contract.Checkin{Machine: "m1", Session: "s1"})
+	e.checkin("m1", "s1", running(r))
+	e.tick()
+	woken(0) // reports and quiet passes order nothing
 	c, err := e.q.Cancel(e.ctx, j.ID[:6])
 	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
 		t.Fatalf("%+v %v", c, err)
 	}
+	woken(1)
 	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
 		t.Fatalf("no cancel stop directive")
 	}
+	e.tick()
+	woken(0) // the same order is not news twice
 	e.reopen()
 	before := e.job(j.ID)
 	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)

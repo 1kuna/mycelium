@@ -264,6 +264,20 @@ approve individual workloads for production or change shared model defaults.
 
 - 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
+### Reliability first
+<a id="my-80"></a>
+
+- Making Mycelium dependable is the top priority. (MY-80)
+- Experimental work is proven before it merges, and the repository is kept clean and organized as the public project it is. (MY-80)
+- A project can run its uncommitted changes. (MY-80)
+- Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
+
+<details><summary>Sources</summary>
+
+- MY-80, 2026-12-22: “primarily just getting it like actually functional because we've been kind of churning on it for a couple months and it's just not that good. not that reliable. And that's the main thing I'm concerned with”; “the way we test experimental stuff, it gets proven in a way before it's merged. And like, we start treating this as a public repo as the public repo that it is. So like making things cleaner, making them more organized”; “mycelium should be able to run everything”, on uncommitted changes.
+
+</details>
+
 ### 7. One runtime; fix forward
 <a id="my-03"></a><a id="my-42"></a>
 

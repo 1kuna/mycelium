@@ -33,6 +33,29 @@ func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
 	}
 }
 
+// workerOrder is what an attempt's worker still has to hear from the queue.
+type workerOrder struct {
+	start, kill bool
+	stop        contract.StopCause
+}
+
+func orderFor(a *store.Attempt) workerOrder {
+	switch {
+	case a == nil || !a.Live() || a.EndedAt != nil:
+		return workerOrder{}
+	case a.Stop != nil:
+		return workerOrder{stop: a.Stop.Cause, kill: a.Stop.Kill}
+	}
+	return workerOrder{start: a.Unsent}
+}
+
+// newOrder reports whether a commit gave the attempt's worker something new
+// to do. Reports, delivery and repeated passes leave the order as it was.
+func newOrder(before, after *store.Attempt) bool {
+	order := orderFor(after)
+	return order != workerOrder{} && order != orderFor(before)
+}
+
 func (h *checkinHints) wake(ids []contract.WorkerSession) {
 	for _, id := range ids {
 		h.WakeCheckin(id)
