@@ -17,22 +17,26 @@ import (
 	"mycelium/v7/store"
 )
 
-// convert writes the paged queue to a plain database, and proves that both
-// say the same about every record.
+// sameQueue writes the paged queue to a plain database, and proves that it
+// says what was says about every record.
+func sameQueue(t *testing.T, ctx context.Context, was contract.Queue, data *paged.Store, cfg Config) string {
+	t.Helper()
+	cfg.DB = filepath.Join(t.TempDir(), "queue.db")
+	must(t, data.Freeze(ctx, func(v *paged.View, _ func() error) error {
+		return ImportPaged(ctx, cfg.DB, cfg.Clock, v)
+	}))
+	q, err := Open(cfg)
+	must(t, err)
+	_, err = SameAnswers(ctx, was, q)
+	must(t, errors.Join(err, q.Close()))
+	return cfg.DB
+}
+
 func (r *rig) convert(t *testing.T, ctx context.Context) string {
 	t.Helper()
 	m := r.Queue.(*Member)
 	must(t, m.SetSetting(ctx, custodyModelVersion, []byte("true"))) // the first conversion wrote it
-	cfg := r.env.cfg
-	cfg.DB = filepath.Join(t.TempDir(), "queue.db")
-	must(t, m.exec.data.Freeze(ctx, func(v *paged.View, _ func() error) error {
-		return ImportPaged(ctx, cfg.DB, r.clock, v)
-	}))
-	q, err := Open(cfg)
-	must(t, err)
-	_, err = SameAnswers(ctx, m, q)
-	must(t, errors.Join(err, q.Close()))
-	return cfg.DB
+	return sameQueue(t, ctx, m, m.exec.data, r.env.cfg)
 }
 
 // move replaces the paged engine with the plain one, as `myce queue move`

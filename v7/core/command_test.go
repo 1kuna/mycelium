@@ -2418,6 +2418,9 @@ func TestCommandDifferential(t *testing.T) {
 				}
 				source.clock.Advance(time.Second)
 			}
+			// Moved to a plain database, it is the queue that ran the same
+			// commands on the plain engine all along.
+			sameQueue(t, ctx, source.q, engine.data, source.cfg)
 			if err := engine.data.Read(ctx, func(v *paged.View) error { return v.Verify() }); err != nil {
 				t.Fatal(err)
 			}

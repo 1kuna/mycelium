@@ -33,7 +33,7 @@ func CheckMovable(v *paged.View, version string) error {
 
 // SameAnswers asks both queues for everything they say about every job and
 // machine, and names the first difference. It returns the number of jobs.
-func SameAnswers(ctx context.Context, was *Member, is *Queue) (int, error) {
+func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error) {
 	var jobs, machines []string
 	settings := []string{}
 	if err := is.db.Read(func(tx *store.Tx) error {
@@ -73,8 +73,9 @@ func SameAnswers(ctx context.Context, was *Member, is *Queue) (int, error) {
 		if err := errors.Join(
 			check("job "+id, func(q contract.Queue) (any, error) {
 				j, err := q.Job(ctx, id)
-				// These come from the current plan, not from records.
-				j.Portability = nil
+				// These come from the current plan and the workers' latest
+				// reports, not from records.
+				j.Portability, j.EnvironmentPreparation = nil, nil
 				if j.State == contract.StateQueued || j.State == contract.StateRunning {
 					j.Reason, j.Hold, j.PieceHolds, j.Next = "", nil, nil, ""
 				}
@@ -90,16 +91,19 @@ func SameAnswers(ctx context.Context, was *Member, is *Queue) (int, error) {
 		// Its whole record: sessions, ledger and inventory have no public answer.
 		if err := check("machine "+id, func(q contract.Queue) (any, error) {
 			m := new(store.Machine) // filled in by the read
-			if q == contract.Queue(is) {
-				return m, is.db.Read(func(tx *store.Tx) error {
+			switch q := q.(type) {
+			case *Member:
+				return m, q.read(ctx, func(v *paged.View) error {
+					_, err := readWorkerRow(v, store.Machines, id, m)
+					return err
+				})
+			case *Queue:
+				return m, q.db.Read(func(tx *store.Tx) error {
 					_, err := tx.Get(store.Machines, id, m)
 					return err
 				})
 			}
-			return m, was.read(ctx, func(v *paged.View) error {
-				_, err := readWorkerRow(v, store.Machines, id, m)
-				return err
-			})
+			return nil, errors.ErrUnsupported
 		}); err != nil {
 			return 0, err
 		}
@@ -115,7 +119,7 @@ func SameAnswers(ctx context.Context, was *Member, is *Queue) (int, error) {
 			return 0, err
 		}
 	}
-	now := was.clock.Now()
+	now := is.clock.Now()
 	return len(jobs), errors.Join(
 		check("the policy", func(q contract.Queue) (any, error) {
 			_, doc, err := q.Policy(ctx)
