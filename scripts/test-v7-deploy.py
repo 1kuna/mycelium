@@ -49,7 +49,7 @@ class ReleaseTests(unittest.TestCase):
                 if "--verify-only" not in args:
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
-                                check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish,
+                                check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
                                 status=status, run=run), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
@@ -83,16 +83,42 @@ class ReleaseTests(unittest.TestCase):
                     deploy.prepare_environments(cfg, root, target)
             self.assertEqual(list(root.glob('.myce-prepare.*')), [])
 
-            cfg.update(ledger=tmp, publisher_url='https://example.test')
-            mac = Mock()
-            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
-            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish, status=DEFAULT, run=DEFAULT,
-                                prepare_environments=Mock(side_effect=ValueError('not built'))) as calls, \
-                    contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaisesRegex(ValueError, 'not built'):
-                    deploy.deploy(cfg, 1)
-                self.assertEqual(calls['run'].call_count, 1)  # verified the release, approved nothing
+    def test_deploy_order_and_stops_before_approval(self):
+        full = ['prove', 'publish', 'prepare', 'prepare', 'approve', 'prepare --adopted']
+        for flags, fails, want in (
+                ({}, None, full),
+                (dict(outage=True), None, full[1:]),
+                (dict(prepare_only=True), None, full[:3]),
+                (dict(prepare_only=True, outage=True), None, full[1:3]),
+                ({}, 'prove', full[:1]),
+                ({}, 'publish', full[:2]),
+                ({}, 'prepare', full[:3]),
+                (dict(outage=True), 'prepare', full[1:3])):
+            with self.subTest(flags=flags, fails=fails), tempfile.TemporaryDirectory() as tmp:
+                order = []
+
+                def step(name):
+                    order.append(name)
+                    if name == fails:
+                        raise ValueError(f'{name} failed')
+
+                def publish(*args):
+                    step('publish')
+                    fake_publish(*args)
+
+                mac = Mock()
+                mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+                with patch.multiple(
+                        deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT, check_ci=DEFAULT,
+                        check_real_mac=DEFAULT, prove=lambda *_: step('prove'), publish=publish,
+                        status=lambda *_: dict(queue_release='old', machines=[]),
+                        prepare_environments=lambda *args: step(' '.join(('prepare', *args[3:]))),
+                        run=lambda *args, **_: '--verify-only' in args or step('approve'),
+                        convergence=lambda *_, **__: dict(all_converged=True, queue=dict(version='new', converged_s=1), machines=[])), \
+                        contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(ValueError, f'{fails} failed') if fails else contextlib.nullcontext():
+                    self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url='https://example.test', prepare=['x']), 1, **flags), 0)
+                self.assertEqual(order, want)
 
     def test_prepares_again_right_before_approval_and_on_resume(self):
         for state, release, want in (
@@ -112,7 +138,7 @@ class ReleaseTests(unittest.TestCase):
                 mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
                 with patch.multiple(
                         deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT, check_ci=DEFAULT,
-                        check_real_mac=DEFAULT, publish=fake_publish, run=DEFAULT,
+                        check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish, run=DEFAULT,
                         status=lambda *_: release and dict(queue_release=release, machines=[]),
                         prepare_environments=lambda *args: order.append(args[3:]),
                         upgrade_queue=lambda *_: order.append('upgrade'),
@@ -213,7 +239,7 @@ subprocess.run = run
             mac = Mock()
             mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
-                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT,
+                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT,
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
                                 run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
@@ -234,7 +260,7 @@ subprocess.run = run
             convergence = Mock(return_value=dict(queue=dict(version='new', converged_s=1), machines=[],
                                                  all_converged=True))
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                check_ci=DEFAULT, check_real_mac=DEFAULT,
+                                check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT,
                                 publish=fake_publish, status=status, upgrade_queue=upgrade,
                                 convergence=convergence, run=Mock()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -376,7 +402,7 @@ esac
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
                 down = Mock(side_effect=AssertionError("queue contacted before publishing"))
-                with patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT,
+                with patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, prove=DEFAULT,
                                     clean_commit=Mock(return_value="commit"), status=down,
                                     run=Mock(side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]),
                                     publish=Mock(side_effect=RuntimeError("published"))), \
@@ -387,6 +413,21 @@ esac
                         deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
                 self.assertEqual(gate.call_args.args[0], ["bash", "scripts/gate.sh", "release-real-mac"])
 
+    def test_release_needs_a_spare_mac_that_passed(self):
+        passed, away = "echo '--- PASS: TestCandidate'", "exit 255"
+        for first, second, error in ((passed, passed, None), (passed, away, None), (away, away, "no spare Mac"),
+                                     (passed, "exit 1", "failed on a spare Mac"), ("true", away, "no spare Mac")):
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                (out / "myce-darwin-arm64").touch()
+                ssh = out / "ssh"
+                ssh.write_text(f'#!/bin/sh\ncat >/dev/null\ncase "$*" in *first*) {first} ;; *) {second} ;; esac\n')
+                ssh.chmod(0o755)
+                path = tmp + os.pathsep + os.environ["PATH"]
+                with patch.object(deploy, "run"), patch.dict(os.environ, PATH=path), \
+                        self.assertRaisesRegex(ValueError, error) if error else contextlib.nullcontext():
+                    deploy.prove(dict(spare_macs=["first", "second"]), out, out / "prove.log")
+
     def test_prepare_publishes_and_verifies_without_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
             mac = Mock()
@@ -394,7 +435,7 @@ esac
             unavailable = Mock(side_effect=AssertionError("contacted queue"))
             verifier = Mock()
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
-                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish,
+                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
                                 status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
                                                1, prepare_only=True), 0)

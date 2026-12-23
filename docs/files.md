@@ -328,13 +328,14 @@ if checkpoint.due():
         save_training_state(folder)
 ```
 
-Saves land on local disk. The worker normally uploads each generation to the
-queue store and mirrors it to the NAS when configured. If the generation
-exceeds the file store's available capacity, a worker with the shared
-checkpoint mount can publish it there directly. The worker acknowledges a
-save only after the queue verifies its durable copy. A later attempt can
-restore from the verified NAS copy, including when the generation bypassed
-the queue store. `due()` uses the measured save time and the host's
+Saves land on local disk. The worker uploads each generation to the queue's
+store and acknowledges a save only after the queue has verified it there. A
+queue with a NAS then copies every file it stores to the NAS, unfinished jobs'
+newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
+A later attempt gets its checkpoint from the queue, which reads whichever copy
+it has. If the queue's disk is lost, the hourly database backup and the NAS
+restore the job and its checkpoint. The backup can be up to an hour old, so
+the job may resume from an earlier save than its newest. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
 the interval. A save never waits for the previous one's upload. The worker
 publishes the newest save, and the folder keeps only the newest save, the
@@ -417,8 +418,8 @@ free a scarce host.
 Use checkpoint paths for job progress. The file store keeps finished checkpoint
 files for 72 hours by default. When a failed job qualifies for same-ID resume
 after an infrastructure failure during preparation, the queue protects its
-checkpoint and job record until resume or cancellation. Workers leave shared
-checkpoint mirror folders in place. Keep project data in its own storage. For project data under the
+checkpoint and job record until resume or cancellation. Keep project data in
+its own storage. For project data under the
 shared checkpoint root, have the storage owner provision `projects/PROJECT/`
 with a retention period.
 
