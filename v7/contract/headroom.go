@@ -15,10 +15,14 @@ var ErrLaunchRAM = &CauseError{Cause: Cause{
 	Reason:     "current RAM readings do not confirm room for the reservation",
 }}
 
+// DetailCacheNotFreed marks a reservation that still lacked RAM after the
+// worker gave back its own file cache for it.
+const DetailCacheNotFreed = "cache_not_freed"
+
 // ReservationSuperseded distinguishes a changed sample from an allocation
-// failure. Only the former can be retried on the very next reading.
+// failure. Only the former can be retried on a new reading.
 func (c *Cause) ReservationSuperseded() bool {
-	return c != nil && c.Code == CauseMemoryHeadroom && c.DetailCode == ErrLaunchRAM.Cause.DetailCode
+	return c != nil && c.Code == CauseMemoryHeadroom && (c.DetailCode == ErrLaunchRAM.Cause.DetailCode || c.DetailCode == DetailCacheNotFreed)
 }
 
 // BuildDiskReservationGrew reports that the worker recorded a larger disk

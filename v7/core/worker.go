@@ -470,6 +470,32 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 }
 
+// withGrowth works out how fast each attempt's memory grew since the reading
+// before, for workers that do not measure it themselves.
+func withGrowth(was, now contract.Sample) contract.Sample {
+	dt := now.At.Sub(was.At).Seconds()
+	before := map[contract.AttemptRef]contract.AttemptReading{}
+	for _, r := range was.Attempts {
+		before[r.Ref] = r
+	}
+	now.Attempts = slices.Clone(now.Attempts)
+	for i := range now.Attempts {
+		r := &now.Attempts[i]
+		old, ok := before[r.Ref]
+		switch {
+		case r.Growth != nil || !ok || dt < 0:
+		case dt == 0: // the same reading again
+			r.Growth = old.Growth
+		default:
+			r.Growth = map[string]float64{}
+			for pool, n := range r.Footprint {
+				r.Growth[pool] = (float64(n) - float64(old.Footprint[pool])) / dt
+			}
+		}
+	}
+	return now
+}
+
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	// Heartbeats can change available memory without a durable commit.
 	q.placementVersion.Add(1)
@@ -501,6 +527,9 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// cadence even when this report itself writes no custody changes.
 	opened := !q.legacyPlacement && m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := !q.legacyPlacement && len(c.Attempts) < m.reported
+	if !q.legacyPlacement {
+		c.Sample = withGrowth(m.sample, c.Sample)
+	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments

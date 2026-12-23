@@ -14,37 +14,40 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v      *contract.MachineView
-	i      int
-	pools  map[string]*pool
-	cards  []*card
-	cores  float64 // most it lends
-	idle   float64 // cores nothing uses; negative once more is asked than it has
-	slots  int     // plain macOS job accounts left
-	setups int     // launches its worker will still prepare at once
-	disk   disk
-	base   disk // before this pass's starts
-	holds  []*hold
-	claims []*claim
-	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted map[bool]bool          // work waits for it that nobody can say when it fits
-	block  *contract.Reason       // nothing new may start here now
-	build  build
-	empty  int64 // RAM there would be with none of this work there
-	short  bool  // memory is at the reserve
-	under  bool  // and below it
-	tight  bool  // too short of something for any start until work leaves
-	coming int64 // RAM kept for work on its way here
-	lagged bool  // the reading still includes an attempt that has gone
-	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
-	agreed bool  // its starts were weighed when they were planned
+	v       *contract.MachineView
+	i       int
+	pools   map[string]*pool
+	cards   []*card
+	cores   float64 // most it lends
+	idle    float64 // cores nothing uses; negative once more is asked than it has
+	slots   int     // plain macOS job accounts left
+	setups  int     // launches its worker will still prepare at once
+	disk    disk
+	base    disk // before this pass's starts
+	holds   []*hold
+	claims  []*claim
+	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
+	block   *contract.Reason       // nothing new may start here now
+	build   build
+	empty   int64 // RAM there would be with none of this work there
+	short   bool  // memory is at the reserve
+	under   bool  // and below it
+	stalled bool  // its memory stalls, though it is not at the reserve
+	tight   bool  // too short of something for any start until work leaves
+	coming  int64 // RAM kept for work on its way here
+	lagged  bool  // the reading still includes an attempt that has gone
+	large   int64 // what a job of unknown size may turn out to take; zero when nothing says
+	seen    int64 // the most RAM a running job of unknown size is on its way to there
+	agreed  bool  // its starts were weighed when they were planned
 }
 
 type pool struct {
 	free, cap int64
 	owner     int64 // part of what it could lend that its owner's programs usually take
 	floor     int64 // what its owner keeps free
-	reclaim   int64 // part of free that has to be reclaimed first (unified CUDA)
+	cache     int64 // part of free that is any file cache (unified CUDA)
+	reclaim   int64 // part of free that is file cache its worker can't free (unified CUDA)
 }
 
 type card struct {
@@ -72,6 +75,9 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	read   bool              // it is measured, and how fast it grows
+	rate   float64           // bytes of RAM it takes each second
+	grows  int64             // RAM it is still expected to take
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
@@ -118,9 +124,10 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()), floor: clamp(pl.AdmissionReserve()),
-			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
+			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.tight = m.tight || pl.BlocksStart()
+		m.stalled = m.stalled || pl.Stalled()
+		m.tight = m.tight || pl.BlocksStart() && !pl.Stalled()
 	}
 	for i := range v.Inventory.Devices {
 		d := &v.Inventory.Devices[i]
@@ -179,14 +186,25 @@ func (p *pass) account(m *machine) {
 			}
 		}
 		for name, e := range a.Expected {
-			if n, ok := h.known[name]; ok {
-				e = min(e, n)
+			n, answered := h.known[name]
+			if answered {
+				e = n
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
 				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-					need = foot + int64(max(0, g)*ran.Seconds())
+					if !answered {
+						// As much again as it has is the most its past can promise.
+						need = foot + min(foot, int64(max(0, g)*ran.Seconds()))
+						if need-foot > foot/2 { // still climbing: it may well take what it was given
+							need = max(need, clamp(e))
+						}
+					}
+					need = max(need, foot)
+					if name == "ram" {
+						h.read, h.rate, h.grows = true, max(0, g), need-foot
+					}
 				}
 				need = max(need, foot, peak)
 				held = need - foot
@@ -201,6 +219,9 @@ func (p *pass) account(m *machine) {
 			if pl := m.pools[name]; pl != nil {
 				pl.free -= held
 			}
+		}
+		if h.read && h.guesses() {
+			m.seen = max(m.seen, h.need["ram"])
 		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
@@ -243,12 +264,12 @@ func (p *pass) account(m *machine) {
 		ram.free -= clamp(v.BuildRAM)
 	}
 	for name, pl := range m.pools {
-		now := pl.free - pl.reclaim
+		now, bare := pl.free-pl.reclaim, pl.free-pl.cache
 		pl.free = min(pl.free, pl.cap-total[name])
 		if room, ok := v.Sample.Fill.Room[name]; ok {
 			pl.free = min(pl.free, clamp(room)-pl.floor-unlisted[name])
 		}
-		pl.reclaim = max(0, pl.free-now)
+		pl.reclaim, pl.cache = max(0, pl.free-now), max(0, pl.free-bare)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
@@ -423,7 +444,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !m.bears(r, g) {
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -459,6 +480,44 @@ func (m *machine) bears(r *route, g gone) bool {
 	}
 	return left >= 0
 }
+
+// widens says whether one more job of unknown size may start where nothing
+// yet says how large such jobs get. The first shows it: once it has levelled
+// off, as many start as fit at that size. While it still climbs another joins
+// only after as long again as it took to add the last, and only if all of
+// them could get as large as the largest is on its way to. Work is never
+// stopped to hurry this along: what g marks still counts.
+func (m *machine) widens(r *route, g gone) bool {
+	if !r.blind {
+		return true
+	}
+	left, level, climbing, unread := m.free("ram", g)-r.ram, 0, 0, 0
+	var first, last time.Time
+	for _, h := range m.holds {
+		switch {
+		case !h.guesses() || urgent(r.j) && !h.serves(): // that one gives way
+		case h.a == nil || !h.read && m.v.Sample.At.Sub(h.start) <= m.v.Allowance: // no news yet
+			unread++
+		case h.climbs():
+			climbing++
+			left -= max(0, m.seen-h.need["ram"])
+			last = later(last, h.start)
+			if first.IsZero() || h.start.Before(first) {
+				first = h.start
+			}
+		default:
+			level++
+		}
+	}
+	if climbing == 0 {
+		return level > 0 || unread == 0
+	}
+	return unread == 0 && left >= 0 && m.v.Sample.At.Sub(last) >= last.Sub(first)
+}
+
+// climbs says whether h, whose size nobody knew, still grows: at its present
+// pace it gains at least half its size again in the time it has run.
+func (h *hold) climbs() bool { return h.read && h.grows > (h.need["ram"]-h.grows)/2 }
 
 // reach is how large a job of unknown size may get there: as large as nearly
 // any, or all that what serves someone leaves.
@@ -520,10 +579,10 @@ func (m *machine) sated(limit string) bool {
 }
 
 // crowdsLaunch protects a CUDA launch on a unified machine: until its command
-// starts, its worker needs RAM that is free at once, not reclaimable.
+// starts, its worker needs RAM that is free at once or that it can free itself.
 func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	ram := m.pools["ram"]
-	if ram.reclaim == 0 || m.free("ram", g)-ram.reclaim >= r.ram {
+	if ram.reclaim == 0 || m.atOnce(g) >= r.ram {
 		return false
 	}
 	for _, c := range m.cards {
@@ -537,6 +596,41 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 		}
 	}
 	return false
+}
+
+// stalls says whether a memory stall there holds r now. It holds what would
+// add to it: work that doesn't fit in RAM that is wholly free, and all work
+// for a unified CUDA card, whose driver has failed to allocate during stalls
+// whatever was free (#3812). A job of unknown size counts at its guess here;
+// bears still keeps what serves someone safe from it turning out large.
+func (m *machine) stalls(r *route) bool {
+	return m.stalled && (r.ram > m.bare() || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
+}
+
+// forBuilds is the RAM a new build may use.
+func (m *machine) forBuilds() int64 {
+	if m.stalled {
+		return m.bare()
+	}
+	return m.free("ram", nil)
+}
+
+// bare is the RAM that is free without freeing any cache.
+func (m *machine) bare() int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return ram.free - ram.cache
+}
+
+// atOnce is the RAM that is free or that the worker can free before a launch.
+func (m *machine) atOnce(g gone) int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return m.free("ram", g) - ram.reclaim
 }
 
 func (m *machine) peers(c *card, g gone) int {
@@ -567,7 +661,6 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		if r.guessed && (c.d.Platform == "xpu" || serves && c.pool != nil) {
 			return false // one that runs out of memory there can take the others with it
 		}
-		ram := m.pools["ram"]
 		// A fault takes everything on the card with it, so sharing has to
 		// gain more than that loses. Production shares until a shared run has
 		// faulted more than runs alone do, and then waits for proof.
@@ -575,7 +668,7 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
 			return false
 		}
-		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.free("ram", g)-ram.reclaim < r.ram {
+		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.atOnce(g) < r.ram {
 			return false
 		}
 	}

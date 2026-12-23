@@ -229,6 +229,12 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 		w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
 		w.Sample.Pools[0].CapacityBytes = 24 << 30
 		w.report(t)
+		exit := 0
+		r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
+		r.plan(t)
+		w.finish(t, contract.AttemptResult{Ref: w.start(t), Released: true, Success: true, ExitCode: &exit, Run: 60e9,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 << 30, Clean: true}}})
+		w.report(t)
 		s := spec("piece")
 		s.Needs.CPUCores = 4
 		s.FanOut = &contract.FanOut{}
@@ -254,7 +260,6 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 			return rs
 		}
 		w.report(t, reports()...)
-		exit := 0
 		w.finish(t, contract.AttemptResult{Ref: live[0], Released: true, Success: true, ExitCode: &exit, Run: 60e9,
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
 		live = live[1:]
@@ -321,6 +326,28 @@ func TestPourRemembersTheSizeOfAJobPutBack(t *testing.T) {
 			t.Fatalf("it reached 11 GiB and starts again expecting %d", expected)
 		}
 	})
+}
+
+// The queue tells the planner how fast each job's memory grows, from two
+// readings of a worker that does not say so itself.
+func TestGrowthComesFromTwoReadings(t *testing.T) {
+	t.Parallel()
+	a, b, c := contract.AttemptRef{Job: "a", Attempt: 1}, contract.AttemptRef{Job: "b", Attempt: 1}, contract.AttemptRef{Job: "c", Attempt: 1}
+	reading := func(at time.Duration, rs ...contract.AttemptReading) contract.Sample {
+		return contract.Sample{At: t0.Add(at), Attempts: rs}
+	}
+	said := map[string]float64{"ram": 7}
+	first := reading(0, contract.AttemptReading{Ref: a, Footprint: map[string]uint64{"ram": 100}}, contract.AttemptReading{Ref: b, Footprint: map[string]uint64{"ram": 100}})
+	next := reading(2*time.Second, contract.AttemptReading{Ref: a, Footprint: map[string]uint64{"ram": 300}},
+		contract.AttemptReading{Ref: b, Footprint: map[string]uint64{"ram": 300}, Growth: said}, contract.AttemptReading{Ref: c, Footprint: map[string]uint64{"ram": 300}})
+	got := withGrowth(first, next)
+	if got.Attempts[0].Growth["ram"] != 100 || got.Attempts[1].Growth["ram"] != 7 || got.Attempts[2].Growth != nil || next.Attempts[0].Growth != nil {
+		t.Fatalf("%+v", got.Attempts)
+	}
+	next.Attempts[1].Growth = nil
+	if again := withGrowth(got, next); again.Attempts[0].Growth["ram"] != 100 || again.Attempts[1].Growth["ram"] != 7 {
+		t.Fatalf("the same reading again: %+v", again.Attempts)
+	}
 }
 
 // A chat model's preview comes from the planner that would place it. Today's

@@ -342,7 +342,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.stalls(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -988,6 +988,43 @@ func (p *pass) relieve() {
 				p.stop(worst, contract.StopMemory, nil, choice{})
 				break
 			}
+		}
+	}
+}
+
+// forestall puts back jobs whose size nobody knew when together they are on
+// their way to more RAM than there is, before the machine starts to swap. The
+// ones that have run least go, and never the last. It acts only once what is
+// free would be gone before another plan could.
+func (p *pass) forestall() {
+	for _, m := range p.machines {
+		ram := m.pools["ram"]
+		if ram == nil || m.lagged || m.v.Silent || !m.v.Fresh || m.v.AwaitingRAM || m.v.Sample.MemoryStale || slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves }) {
+			continue
+		}
+		free, rate, grows := int64(0), 0.0, int64(0)
+		for _, pl := range m.v.Sample.Pools {
+			if pl.Name == "ram" {
+				free = clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve())
+			}
+		}
+		var able []*hold
+		for _, h := range m.holds {
+			rate, grows = rate+h.rate, grows+h.grows
+			if h.climbs() && h.a.Guessed && !h.serves() && !h.stuck && !h.a.Exited && h.over > 0 &&
+				!slices.ContainsFunc(m.cards, func(c *card) bool { return c.d.Platform == "xpu" && slices.Contains(h.devs, c.d.ID) }) {
+				able = append(able, h)
+			}
+		}
+		if grows <= free || rate*(2*m.v.Allowance).Seconds() < float64(free) {
+			continue
+		}
+		slices.SortFunc(able, func(a, b *hold) int { return cmp.Or(b.start.Compare(a.start), strings.Compare(a.id(), b.id())) })
+		for len(able) > 1 && grows > free {
+			h := able[0]
+			able = able[1:]
+			grows, free = grows-h.grows, free+h.need["ram"]-h.grows
+			p.stop(h, contract.StopMemory, nil, choice{})
 		}
 	}
 }

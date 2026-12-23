@@ -36,9 +36,11 @@ type world struct {
 	seen     map[string]contract.Estimate // work + variant + machine
 	peaks    map[string][2]uint64         // work + variant: ram, card
 	usage    map[string]float64
-	fills    bool // workers measure whether more work helps
-	bare     bool // workers do not measure how fast work grows
+	fills    bool   // workers measure whether more work helps
+	bare     bool   // workers do not measure how fast work grows
+	median   uint64 // what a job nobody has sized usually takes, once some have finished
 
+	every                time.Duration // between readings
 	steps, stops, trials int
 	thrown               time.Duration // work lost to stops
 	waited               map[string]time.Duration
@@ -57,6 +59,15 @@ type truth struct {
 	leaves time.Time
 	n      int
 	ended  bool
+	climbs time.Duration // how long it takes to reach ram; zero is at once
+}
+
+// foot is the RAM t holds after running for ran.
+func (t *truth) foot(ran time.Duration) uint64 {
+	if ran >= t.climbs {
+		return t.ram
+	}
+	return uint64(float64(t.ram) * max(0, ran.Seconds()) / t.climbs.Seconds())
 }
 
 func box(id string, cores int, ram uint64, os string, cards ...contract.Device) contract.MachineView {
@@ -136,7 +147,8 @@ func (w *world) snapshot() contract.Snapshot {
 			}
 			a := *t.on
 			m.Running = append(m.Running, a)
-			foot := map[string]uint64{"ram": t.ram}
+			ran := w.now.Sub(a.StartedAt)
+			foot := map[string]uint64{"ram": t.foot(ran)}
 			for _, d := range a.Devices {
 				foot[d] = t.card
 			}
@@ -147,7 +159,7 @@ func (w *world) snapshot() contract.Snapshot {
 			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
 			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
 			if !w.bare {
-				reading.Growth = map[string]float64{"ram": 0}
+				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
 			m.Sample.Attempts = append(m.Sample.Attempts, reading)
 		}
@@ -183,6 +195,8 @@ func (w *world) snapshot() contract.Snapshot {
 				}
 				if pk[0] > 0 {
 					e.PeakHost, e.HostSource = pk[0], contract.MemoryLearned
+				} else if x.FirstRunHost == 0 && w.median > 0 {
+					e.PeakHost, e.HostSource = w.median, contract.MemoryMedian
 				} else if x.FirstRunHost == 0 {
 					e.HostSource = contract.MemoryCapacity
 				}
@@ -548,8 +562,11 @@ func TestRepeatedPassesSettle(t *testing.T) {
 				break
 			}
 			for _, x := range pl.Stops {
+				if x.Cause == contract.StopMemory { // a size was wrong, and now it is known: that is news for every job
+					clear(moved)
+				}
 				if x.Cause == contract.StopMemory || w.bare {
-					continue // a size was wrong, and now it is known; without a growth reading only a stop or an end tells
+					continue // without a growth reading only a stop or an end tells
 				}
 				if moved[x.Ref.Job]++; moved[x.Ref.Job] > 1 {
 					t.Fatalf("seed %d: %s was stopped twice with nothing new in the queue", seed, x.Ref.Job)
@@ -1607,5 +1624,177 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	pl := New().Plan(w.snapshot())
 	if len(pl.Stops) != 0 || len(pl.Starts) != 1 || pl.Starts[0].Job != "prod" {
 		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
+	}
+}
+
+// Ten jobs that each climb to a quarter of the machine say nothing about their
+// size, and what ran before was small or nothing. They must not fill it far
+// past what it has. Small ones must not wait for each other.
+func TestUnknownSizesDoNotOverfill(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name          string
+		history       bool
+		jobs          int
+		ram           uint64 // in tenths of a GiB
+		run, climb    time.Duration
+		alike         bool
+		within, stops int // seconds and stops at most
+	}{
+		{"large, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, true, 100, 0},
+		{"large and all different, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, false, 100, 0},
+		{"large, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, true, 150, 12},
+		{"large and all different, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, false, 150, 20},
+		{"small, nothing has run", false, 40, 3, 10 * time.Second, 2 * time.Second, false, 70, 0},
+		{"small, small ones ran before", true, 40, 3, 10 * time.Second, 2 * time.Second, false, 50, 0},
+	} {
+		w := newWorld(box("a", 10, 16, "darwin"))
+		w.every = 2 * time.Second
+		w.machines[0].Allowance = w.every
+		w.machines[0].Sample.Pools[0].FreeBytes = 13 * gb
+		for i := range c.jobs {
+			j := work(fmt.Sprintf("j%02d", i), c.run, 1, 1, "darwin")
+			j.ram, j.climbs = c.ram*gb/10, c.climb
+			if c.alike {
+				j.v.Work, j.v.MemoryWork = "same", "same"
+			}
+			w.submit(j)
+		}
+		took, most := time.Duration(0), uint64(0)
+		for w.busy() && took < 10*time.Minute {
+			w.median = 0
+			if c.history {
+				w.median = 3 * gb / 10
+			}
+			for _, j := range w.jobs {
+				if j.ended { // the first to finish says what others may need
+					w.median = max(w.median, j.ram)
+				}
+			}
+			w.step(t, w.every)
+			took += w.every
+			all := uint64(0)
+			for _, j := range w.jobs {
+				if j.on != nil {
+					all += j.foot(w.now.Sub(j.on.StartedAt))
+				}
+			}
+			most = max(most, all)
+		}
+		t.Logf("%s: %v, %d stops, at most %.1f GiB of 13", c.name, took, w.stops, float64(most)/float64(gb))
+		if most > 14*gb || took > time.Duration(c.within)*time.Second || w.stops > c.stops {
+			t.Errorf("%s: took %v with %d stops and %.1f GiB at most", c.name, took, w.stops, float64(most)/float64(gb))
+		}
+	}
+}
+
+func (w *world) busy() bool {
+	return slices.ContainsFunc(w.order, func(id string) bool { return !w.jobs[id].ended })
+}
+
+// CUDA has failed to allocate over file cache the kernel counted as free, so
+// jobs share a unified card only within RAM that is free, or that the worker
+// can free before the launch.
+func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes = 4 * gb
+	w := newWorld(m)
+	job := func(id, class string, need uint64) *truth {
+		j := onGPU(work(id, time.Hour, 1, need, "linux"), "cuda", 0)
+		j.v.Class = class
+		j.v.Variants[0].FirstRunHost = need * gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+		return j
+	}
+	service, next := job("service", "interactive", 47), job("next", "experiment", 50)
+	w.submit(service)
+	if pl := w.step(t, time.Minute); len(pl.Starts) != 1 {
+		t.Fatalf("the service did not start: %+v", pl.Reasons)
+	}
+	w.submit(next)
+	// 74 GiB is available beside the service: 13 free, 61 file cache.
+	ram.ReclaimableBytes = 61 * gb
+	pl := New().Plan(w.snapshot())
+	mustHold(t, w.snapshot(), pl)
+	why := pl.Reasons["next"]
+	if len(pl.Starts) != 0 || why.Code != contract.ReasonWaitingForRoom || why.By != nil {
+		t.Fatalf("a service that never ends leaves 9 GiB free at once: starts %+v, reason %+v", pl.Starts, why)
+	}
+	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache", "held by service"} {
+		if !strings.Contains(why.Detail, text) {
+			t.Errorf("%q does not say %q", why.Detail, text)
+		}
+	}
+	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
+		ram.ReleasableBytes = own * gb
+		s := w.snapshot()
+		pl := New().Plan(s)
+		mustHold(t, s, pl)
+		if len(pl.Starts) != starts {
+			t.Errorf("%d GiB of the cache is the worker's own: %d starts, want %d: %+v", own, len(pl.Starts), starts, pl.Reasons)
+		}
+	}
+}
+
+// A memory stall says nothing about how much RAM is free, so work that fits in
+// what nothing uses starts through it. The rest, and all work for a unified
+// CUDA card, waits it out, and a real shortage holds everything.
+func TestStallHoldsOnlyWhatWouldAddToIt(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name        string
+		free, cache uint64 // available, and how much of that is file cache
+		ram         uint64
+		card, sized bool
+		starts      bool
+	}{
+		{"small", 60, 40, 2, false, true, true},
+		{"all of what is wholly free", 60, 40, 16, false, true, true},
+		{"needs cache freed", 60, 40, 17, false, true, false},
+		{"unified CUDA", 60, 40, 2, true, true, false},
+		{"small at the reserve", 4, 3, 1, false, true, false},
+		{"unknown size", 60, 40, 0, false, false, true},
+		{"unknown size, little wholly free", 60, 54, 0, false, false, false},
+		{"nothing says what is wholly free", 60, 0, 2, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 20, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			ram := &m.Sample.Pools[0]
+			ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.Pressure = tc.free*gb, tc.cache*gb, tc.cache*gb, 4*gb, true
+			w := newWorld(m)
+			j := work("next", time.Second, 1, tc.ram, "linux")
+			if tc.card {
+				onGPU(j, "cuda", 0)
+			}
+			if tc.sized {
+				j.v.Variants[0].FirstRunHost = tc.ram * gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{tc.ram * gb, 0}
+			}
+			w.submit(j)
+			for i := range 9 { // jobs that ran before used 10 GiB
+				past := work(fmt.Sprint("past", i), time.Minute, 1, 10, "linux")
+				past.ended = true
+				w.peaks[fmt.Sprint(past.v.Work, "/", contract.VariantKey(past.v.Variants[0]))] = [2]uint64{10 * gb, 0}
+				w.submit(past)
+			}
+			s := w.snapshot()
+			pl := New().Plan(s)
+			mustHold(t, s, pl)
+			if (len(pl.Starts) == 1) != tc.starts {
+				t.Fatalf("%d starts, want it to start: %t; reason %+v", len(pl.Starts), tc.starts, pl.Reasons["next"])
+			}
+			s.Machines[0].Sample.Pools[0].Pressure = false
+			if pl := New().Plan(s); tc.free > 4 && len(pl.Starts) != 1 {
+				t.Fatalf("still held once the stall has passed: %+v", pl.Reasons["next"])
+			}
+		})
 	}
 }

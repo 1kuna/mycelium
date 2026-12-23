@@ -36,18 +36,19 @@ const gib = uint64(1) << 30
 
 // fleet is one queue and its machines.
 type fleet struct {
-	t     *testing.T
-	ctx   context.Context
-	root  string
-	nas   string        // checkpoint mirror root, when set
-	keep  time.Duration // file retention; 0 is the default 72 hours
-	clock *contract.FakeClock
-	node  *dev.QueueNode
-	srv   *httptest.Server
-	c     *client.Client
-	token string
-	m     map[string]*machine
-	order []string
+	planner string // the queue's; "" is the default
+	t       *testing.T
+	ctx     context.Context
+	root    string
+	nas     string        // checkpoint mirror root, when set
+	keep    time.Duration // file retention; 0 is the default 72 hours
+	clock   *contract.FakeClock
+	node    *dev.QueueNode
+	srv     *httptest.Server
+	c       *client.Client
+	token   string
+	m       map[string]*machine
+	order   []string
 }
 
 func newFleet(t *testing.T, kinds ...kind) *fleet {
@@ -63,7 +64,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas}
+	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas, Planner: f.planner}
 	n, err := dev.NewQueue(cfg)
 	if err != nil {
 		f.t.Fatal(err)
@@ -316,6 +317,7 @@ type machine struct {
 	ownerRAM    uint64
 	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
+	othersCache uint64 // file cache the worker can't free
 	ownerCPUs   float64
 	diskFree    uint64
 	ramPressure bool
@@ -389,7 +391,7 @@ func (m *machine) sample() contract.Sample {
 		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
-		ReserveBytes: m.reserve, Pressure: m.ramPressure})
+		ReserveBytes: m.reserve, Pressure: m.ramPressure, ReclaimableBytes: m.othersCache})
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			used := cards[d.ID] + m.deviceUsed[d.ID]
