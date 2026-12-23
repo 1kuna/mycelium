@@ -60,9 +60,13 @@ type Config struct {
 	Stager          contract.Stager
 	Transfer        contract.Transfer
 	Sweeper         contract.Sweeper
-	DiskTrim        <-chan os.Signal                                           // local operator request to reclaim all idle cache
-	Storage         func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
-	Collect         func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
+	DiskTrim        <-chan os.Signal // local operator request to reclaim all idle cache
+	// Off is the owner's switch. The first value ends this machine's work at
+	// once, letting saving jobs save; a later one stops those too. It needs
+	// no answer from the queue.
+	Off     <-chan os.Signal
+	Storage func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
+	Collect func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
@@ -95,7 +99,7 @@ var ErrReleaseRefused = errors.New("release refused")
 // in-place upgrade keeps the approval only while no Local Network alert for
 // the binary's signing identifier is waiting unanswered on the Mac's screen
 // (docs/operations.md#network-and-discovery, #2904).
-const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it or restart the Mac; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
+const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it, or on a headless Mac run killall UserNotificationCenter; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
@@ -138,7 +142,6 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
-	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
 	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
@@ -167,6 +170,8 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
+	diskAt            time.Time // previous host reading, for the disk rate
+	diskBytes         uint64
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
@@ -193,10 +198,9 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
-	custodyProofs     bool      // learned from a successful queue check-in
-	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool      // this session is on disk for the next worker process
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -204,6 +208,7 @@ type worker struct {
 	startMu     sync.Mutex
 	reexec      bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
+	off         bool // the owner switched Off here: nothing starts again in this process
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
@@ -252,6 +257,8 @@ func newWorker(cfg Config) (*worker, error) {
 }
 
 func (w *worker) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	lock, err := lockCustody(w.cfg.Node.StateRoot)
 	if err != nil {
 		return err
@@ -287,8 +294,12 @@ func (w *worker) run(ctx context.Context) error {
 			}
 		}()
 	}
+	if w.cfg.Off != nil {
+		go w.watchOff(ctx)
+	}
 	signals := w.cfg.Prober.Signals()
 	for {
+		idle, confirmed := w.offIdle(), w.lastCheckin
 		w.cycle(ctx)
 		if w.upgraded {
 			w.stopPreparation()
@@ -305,6 +316,14 @@ func (w *worker) run(ctx context.Context) error {
 		if w.left {
 			w.exit()
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
+			return nil
+		}
+		if idle && w.lastCheckin.Equal(confirmed) {
+			// Off, nothing running, and the queue doesn't answer. Custody and
+			// results stay on disk for the next On, as after any restart.
+			log.Printf("worker: %s is off; the queue will hear the rest when it is next on", w.cfg.Node.Host)
+			cancel()
+			w.wg.Wait()
 			return nil
 		}
 		select {
@@ -1192,7 +1211,11 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		w.refusedRelease = contract.ReleaseTarget{}
 		return
 	}
-	if w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+	w.mu.Lock()
+	off := w.off
+	w.mu.Unlock()
+	// The new binary would start On again.
+	if off || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
 		return
 	}
 	w.refusedRelease = contract.ReleaseTarget{}
@@ -1225,8 +1248,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
-	setupRead := w.setupRead
-	began := w.clock.Now()
 	w.memoryProbes++
 	if full {
 		w.hostProbes++
@@ -1281,14 +1302,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
-			w.setupPSIUntil = time.Time{}
-		}
 		w.applyLocked(s, idle && generation == w.owners.generation)
-		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
-			close(setupRead)
-			w.setupRead = nil
-		}
 	}
 	var s contract.Sample
 	var err error
@@ -1378,9 +1392,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
-			if p.Pressure && w.inventory.Kind.OS == "linux" {
-				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
-			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
@@ -1388,14 +1399,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s)
-	// Hold launches and new builds until a paired probe clears the event.
-	if !w.setupPSIUntil.IsZero() {
-		for i := range s.Pools {
-			if s.Pools[i].Name == "ram" {
-				s.Pools[i].Pressure = true
-			}
-		}
-	}
 	if w.memoryRule(s) {
 		w.poke()
 	}
@@ -1450,6 +1453,15 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 // applyHostLocked takes the rest of a full sample. Its memory part was
 // applied when it was read, and newer readings may have followed.
 func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
+	for _, r := range s.Attempts {
+		if a := w.attempts[r.Ref]; a != nil && a.phase == contract.PhaseRunning && !r.Incomplete {
+			a.beside.observe(s, r, w.inventory.LogicalCPUs)
+		}
+	}
+	if dt := s.At.Sub(w.diskAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.diskAt.IsZero() {
+		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
+	}
+	w.diskAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.preparation; p != nil && !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
@@ -1470,7 +1482,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	before := w.phasesLocked()
 	w.ownerRule(s)
 	if !maps.Equal(before, w.phasesLocked()) {
-		w.poke() // report a freeze, thaw or stop now, not at the next period
+		w.poke() // report a stop now, not at the next period
 	}
 }
 
@@ -1850,7 +1862,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		a := w.attempts[d.Ref]
 		switch d.Action {
 		case contract.ActStart:
-			if a == nil && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
+			if a == nil && !w.off && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
 				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}
@@ -1883,13 +1895,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.releaseLocked(a)
 			}
 		default:
-			if d.FallbackAction != contract.ActStop {
-				log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
-				continue
-			}
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
-			}
+			log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
 		}
 	}
 }

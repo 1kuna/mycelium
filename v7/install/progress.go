@@ -10,7 +10,7 @@ import (
 // state and what it is doing now. Apps read one JSON object per stdout line.
 //
 // Steps, in order: find (the fleet on the network or at the code's
-// address), verify (the join code), then on Windows linux (the dedicated
+// address), verify (the join code), then on Windows wsl (WSL2 itself), linux (the dedicated
 // WSL2 distro) and sandbox (its runtime and job sandbox), on a Mac install
 // (the worker), and last register (with the fleet, Off). Qualification
 // checks follow as their own command.

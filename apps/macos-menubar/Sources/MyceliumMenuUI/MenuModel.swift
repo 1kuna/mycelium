@@ -22,6 +22,7 @@ public final class MenuModel {
     public private(set) var fleetNearby: Bool?
     public var location: String { service.location }
     private var pending: LendMode?
+    private var stoppingNow = false
     private let service = WorkerService()
     private var counters: CounterSnapshot?
     private var loop: Task<Void, Never>?
@@ -47,17 +48,18 @@ public final class MenuModel {
     public var phase: Phase { Phase.of(reading, pending: pending) }
 
     public var state: PopoverState {
-        PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, usage: usage, history: history,
+        PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, stoppingNow: stoppingNow, usage: usage, history: history,
                      jobs: jobs, now: .now, statusPage: statusPage, error: error)
     }
 
     public func choose(_ mode: LendMode) {
         guard !settingsBusy, pending == nil, mode.available, mode != phase.mode, phase != .notSetUp else { return }
+        stoppingNow = false
         pending = mode
         error = nil
         let service = self.service
         Task {
-            if let failure = mode == .on ? await service.start() : await service.leave() {
+            if let failure = mode == .on ? await service.start() : await service.off() {
                 pending = nil
                 error = mode == .on ? "Couldn't switch on: \(failure)" : "Couldn't switch off: \(failure)"
             } else if mode == .on, await service.read().worker == nil {
@@ -66,6 +68,25 @@ public final class MenuModel {
                 error = "Mycelium's worker stopped as soon as it started."
             }
             await refresh()
+        }
+    }
+
+    /// Ends jobs that are still saving after Off.
+    public func stopNow() {
+        guard phase == .stopping, !stoppingNow else { return }
+        stoppingNow = true
+        Task {
+            if let failure = await service.off() { error = "Couldn't stop: \(failure)" }
+        }
+    }
+
+    /// Quitting takes the switch away, so it switches Off first.
+    public func quit(then exit: @escaping () -> Void) {
+        Task {
+            while pending == .on { try? await Task.sleep(for: .milliseconds(200)) }
+            choose(.off)
+            while pending == .off { try? await Task.sleep(for: .milliseconds(200)) }
+            if phase == .off || phase == .notSetUp { exit() }
         }
     }
 

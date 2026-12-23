@@ -46,6 +46,8 @@ func readCPU() (uint64, uint64, error) {
 	return total - min(total, ticks(idle)), total, nil
 }
 
+func diskBytes() uint64 { return 0 } // not counted
+
 func osVersion() string {
 	v := windows.RtlGetVersion()
 	return fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
@@ -66,7 +68,7 @@ func ownerSignals() owner { return owner{ac: true, cool: true} }
 type pressureReading struct{}
 
 func openPressure() pressureReading          { return pressureReading{} }
-func (pressureReading) read() bool           { return false }
+func (pressureReading) read(time.Time) bool  { return false }
 func allowSleep()                            {}
 func sleepNotices() <-chan struct{}          { return nil }
 func clocks() (time.Duration, time.Duration) { return 0, 0 }

@@ -20,6 +20,7 @@ type machine struct {
 	live         map[contract.AttemptRef]*holder
 	v            *contract.MachineView
 	pools        map[string]*pool
+	index        int
 	diskCeil     int64 // smallest reservation over its volumes
 	devices      []*device
 	borrower     holder // scratch room charged while checking a fence
@@ -95,20 +96,16 @@ type holder struct {
 // ReservationBlocker returns an empty string if the held grants, including
 // the one about to launch, still fit. An exited peer's bytes still count
 // against measured free until the allocator returns them. The planner's
-// extra wait for a post-release reading applies only to new placements.
+// extra wait for a post-release reading and any OS hold (Pool.Pressure)
+// apply only to new placements.
 func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
 	m := accountMemory(mv)
 	ram := m.pools["ram"]
 	switch {
 	case ram == nil:
 		return "the worker has no host RAM reading"
-	case m.startHeld:
-		for _, p := range mv.Sample.Pools {
-			if p.BlocksStart() && p.FreeBytes <= p.AdmissionReserve() {
-				return "available RAM is at or below the launch reserve"
-			}
-		}
-		return "the operating system reports RAM pressure"
+	case slices.ContainsFunc(mv.Sample.Pools, contract.Pool.AtAdmissionReserve):
+		return "available RAM is at or below the launch reserve"
 	case ram.slack < 0:
 		return "host RAM reservations no longer fit above the launch reserve"
 	case !m.heldCUDAFits(devices):
@@ -118,6 +115,15 @@ func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []str
 		return "the guest RAM reading cannot confirm its reservations"
 	}
 	return ""
+}
+
+// Room is the host RAM left for one more reservation once every held grant
+// has its full commitment. Placement, launches and builds share its sums.
+func Room(mv *contract.MachineView) uint64 {
+	if ram := accountMemory(mv).pools["ram"]; ram != nil {
+		return uint64(max(0, ram.slack))
+	}
+	return 0
 }
 
 // accountMemory charges a single paired reading for placement and release.

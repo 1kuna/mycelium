@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -121,7 +122,7 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 			"future_queue_field":{"enabled":true},
 			"directives":[
 				{"ref":{"id":"job-1","attempt":1},"action":"stop","grace":10000000000,"future_stop_timing":1},
-				{"ref":{"id":"job-2","attempt":1},"action":"future_action","fallback_action":"stop"}
+				{"ref":{"id":"job-2","attempt":1},"action":"future_action"}
 			]
 		}`)
 	})
@@ -137,8 +138,8 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 	if d.Ref != (contract.AttemptRef{Job: "job-1", Attempt: 1}) || d.Action != contract.ActStop || d.Grace != 10*time.Second {
 		t.Fatalf("directive: %+v", d)
 	}
-	if d := reply.Directives[1]; d.Action != "future_action" || d.FallbackAction != contract.ActStop {
-		t.Fatalf("directive with fallback: %+v", d)
+	if d := reply.Directives[1]; d.Action != "future_action" {
+		t.Fatalf("unknown directive: %+v", d)
 	}
 }
 
@@ -557,6 +558,10 @@ func testPutThenGet(t *testing.T, missingStatus int) {
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "verified bytes" {
 		t.Fatalf("got %q", b)
+	}
+	// A shared folder under a worker's data root makes a Mac refuse every job.
+	if info, err := os.Stat(filepath.Dir(dest)); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("download folder is not private: %v, %v", info, err)
 	}
 	blobs[ref.SHA256] = []byte("tampered bytes")
 	if err := c.Get(context.Background(), ref, filepath.Join(dir, "bad")); err == nil {

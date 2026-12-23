@@ -462,37 +462,6 @@ func TestScenarioWorker(t *testing.T) {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
 		}
 	})
-	t.Run("the owner's return freezes the job at once; their leaving thaws it", func(t *testing.T) {
-		l := newLive(t)
-		s, pidfile := l.counter("frozen", 200)
-		j := l.submit(s)
-		l.eventually("it runs", 20*time.Second, func() bool { _, err := os.Stat(pidfile); return err == nil })
-		pid, err := os.ReadFile(pidfile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := l.workers[l.job(j.ID).Machine]
-		here := contract.OwnerPresence{Personal: true, OwnerHere: true}
-		w.prober.Emit(contract.SignalOwnerReturned, here)
-		start := time.Now()
-		l.eventually("frozen", 5*time.Second, func() bool { return strings.HasPrefix(processState(string(pid)), "T") })
-		if took := time.Since(start); took > 2*time.Second {
-			t.Errorf("the owner waited %s for the CPU", took)
-		}
-		w.prober.Emit(contract.SignalOwnerAway, contract.OwnerPresence{Personal: true})
-		l.eventually("thawed", 5*time.Second, func() bool { st := processState(string(pid)); return st != "" && !strings.HasPrefix(st, "T") })
-		if _, err := l.c.Cancel(l.ctx, j.ID); err != nil {
-			t.Fatal(err)
-		}
-		l.eventually("released", 20*time.Second, func() bool { return l.job(j.ID).ReleaseConfirmed })
-		reply, err := l.c.Cancel(l.ctx, j.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if reply.Release == nil || *reply.Release != "confirmed" {
-			t.Fatalf("cancellation after release: %+v", reply)
-		}
-	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)

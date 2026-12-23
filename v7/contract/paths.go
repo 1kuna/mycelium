@@ -42,7 +42,7 @@ const (
 	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
-	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; the zero record asks for one
+	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; without an archive, WantedBy asks for one
 
 	RouteQueueReplicas   = "POST /api/jobs/replicas/queue"        // place interactive copies as room opens
 	RouteWithdrawReplica = "POST /api/jobs/{id}/withdraw-replica" // only before its first grant

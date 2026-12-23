@@ -47,7 +47,7 @@ class SelectorTests(unittest.TestCase):
     def test_quick_checks_edited_tools_and_executable_docs(self):
         for path, suite in (("scripts/dev.py", "@dev"),
                             ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
-                            ("docs/operations.md", "@python-client"),
+                            ("examples/quickstart.yaml", "@python-client"),
                             ("docs/v7/pipelines.md", "v7/author")):
             with self.subTest(path=path):
                 self.assertIn(suite, self.selection([path]))
@@ -78,10 +78,9 @@ class PullRequestSelectorTests(unittest.TestCase):
                          ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
 
     def test_prose_and_executable_documents_have_distinct_consumers(self):
-        self.assertEqual(self.selection("README.md", "docs/assets/how-it-works.svg"), [])
+        self.assertEqual(self.selection("README.md", "docs/operations.md", "docs/assets/how-it-works.svg"), [])
         self.assertEqual(self.selection("docs/v7/pipelines.md"), ["v7/author"])
-        for path in ("docs/operations.md", "examples/quickstart-input/hello.txt"):
-            self.assertEqual(self.selection(path), ["@python-client"])
+        self.assertEqual(self.selection("examples/quickstart-input/hello.txt"), ["@python-client"])
 
     def test_embedded_skill_reaches_go_consumers_and_executable_guides_reach_python(self):
         self.assertEqual(self.selection("skills/mycelium/SKILL.md"),
@@ -121,7 +120,7 @@ class PullRequestSelectorTests(unittest.TestCase):
     def test_diff_status_controls_fallback(self):
         for raw, expected in (
                 (b"", None),
-                (b":100644 100644 a b M\0docs/operations.md\0", ["@python-client"]),
+                (b":100644 100644 a b M\0docs/operations.md\0", []),
                 (b":000000 100644 a b A\0docs/path with spaces\nand newline.md\0", []),
                 (b":100644 000000 a b D\0docs/operations.md\0", None),
                 (b":100644 100755 a b M\0docs/operations.md\0", None),

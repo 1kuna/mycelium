@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
 )
 
 func meminfo() (map[string]uint64, error) {
@@ -76,6 +77,8 @@ func readCPU() (uint64, uint64, error) {
 	busy := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
 	return busy, busy + n[3] + n[4], nil            // + idle iowait
 }
+
+func diskBytes() uint64 { return runtime.HostDiskBytes() }
 
 func osVersion() string {
 	var u unix.Utsname
@@ -329,32 +332,42 @@ func ownerSignals() owner {
 }
 
 type pressureReading struct {
-	file *os.File
+	file  *os.File
+	until time.Time
 }
+
+// The kernel notifies at most once per window, so a stall counts as current
+// until the window after its last notification has passed.
+const (
+	pressureStall  = 50 * time.Millisecond
+	pressureWindow = 2 * time.Second
+)
 
 // Use the kernel's PSI notification for 50 ms of full memory stalls, the
 // full-stall threshold illustrated in the PSI documentation, in its shortest
 // unprivileged window (2 s). The average and total also count brief stalls
-// that occur with ample RAM; those readings repeatedly moved healthy jobs.
+// that occur with ample RAM.
 func openPressure() pressureReading {
 	f, err := os.OpenFile("/proc/pressure/memory", os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return pressureReading{}
 	}
-	if _, err := fmt.Fprintf(f, "full %d %d\n", contract.LinuxPressureStall.Microseconds(), contract.LinuxPressureWindow.Microseconds()); err != nil {
+	if _, err := fmt.Fprintf(f, "full %d %d\n", pressureStall.Microseconds(), pressureWindow.Microseconds()); err != nil {
 		f.Close()
 		return pressureReading{}
 	}
 	return pressureReading{file: f}
 }
 
-func (p *pressureReading) read() bool {
+func (p *pressureReading) read(now time.Time) bool {
 	if p.file == nil {
 		return false
 	}
 	fds := []unix.PollFd{{Fd: int32(p.file.Fd()), Events: unix.POLLPRI}}
-	_, err := unix.Poll(fds, 0)
-	return err == nil && fds[0].Revents&unix.POLLPRI != 0
+	if _, err := unix.Poll(fds, 0); err == nil && fds[0].Revents&unix.POLLPRI != 0 {
+		p.until = now.Add(pressureWindow)
+	}
+	return now.Before(p.until)
 }
 
 // loginIdle is the shortest idle time of an active graphical or terminal

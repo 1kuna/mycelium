@@ -214,10 +214,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
-  source, shared inputs, model snapshots, outputs, checkpoints, scratch,
+  source, shared inputs, private or gated model snapshots, outputs, checkpoints, scratch,
   logs and any attempt-private environment or downloads.
   The worker may reuse a content-addressed environment and package downloads
-  when it verifies a pinned uv lock uses public PyPI or PyTorch packages.
+  when it verifies a pinned uv lock uses public PyPI or PyTorch packages,
+  and a model snapshot the hub offers to anyone.
   The command sees the shared cache read-only. Local dependencies, sources
   whose provenance the worker cannot verify, and extension environments
   that can run setup or checks stay private. The per-attempt
@@ -342,13 +343,14 @@ maintenance:
 - The job keeps its ID and key and spends no retry. A completion seen before
   the stop wins; cancellation wins over both. Capacity is reused only after
   exact release, never after elapsed time.
-- **Personal machine, owner returns** (MY-65): the attempt's process group is
-  frozen at once. If the owner leaves within their usual pause, it thaws and
-  continues. If they stay, a saving job thaws at background priority, saves
-  and moves; a non-saving job stays frozen until the owner leaves. On a sleep
-  announcement, attempts resume elsewhere from their last accepted save at
-  once. MY-72: a machine its owner switched On lends fully, and the owner's
-  own activity doesn't freeze it; Off is the only thing that takes it away.
+- **Personal machine** (MY-72): On lends fully, and Off is the only thing that
+  takes work away. While the owner uses the machine, its jobs keep running at
+  background priority; they get normal priority back when the owner steps
+  away. Off acts in the worker itself, so it needs no answer from the queue: a
+  saving job saves within its allowance, everything else stops, and the
+  worker exits. A second press stops a save too. If the queue is out of reach,
+  results wait on disk for the next On. On a sleep announcement, attempts
+  resume elsewhere from their last accepted save at once.
 
 ### 2.6 Machines
 
@@ -837,11 +839,7 @@ keep reading the previous release's form during the roll. Consumer job specs
 and operator requests, including `/api/workers/{id}/leave`, remain strict.
 
 Use the existing `stop` and `kill` actions for stops whose behavior only
-needs additive fields. If a new action must stop the attempt, send it with
-`fallback_action: "stop"` and the usual `cause`, `save` and `grace` fields.
-A worker that only recognizes the fallback applies its usual stop path,
-including cooperative exit on XPU. Workers that predate fallbacks still
-need the existing action. Any other unsupported action is logged and has
+needs additive fields. An unsupported action is logged and has
 no effect on the attempt.
 
 `contract/worker.go` carries one inventory and its reply. Deploy support
@@ -1193,7 +1191,7 @@ A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
-reading consumes the kernel's pressure event. The slower inventory, disk and
+reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
 While any attempt runs, it also reads memory alone every 200 ms for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
@@ -1205,7 +1203,8 @@ collect outputs, upload, `Complete` → on `release`, clean. The move path
 where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
 complete reading is over their RAM E when RAM is at or below its reserve.
-OS pressure holds new starts. Wall time. On recovery, reconcile durable
+An OS memory warning holds new starts where the probe says it means no room
+([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable
 custody under §4.4 before replaying any pre-start record. Adopt verified
 trees with `Runner.Adopt` and retain unresolved evidence. Clean settled
 attempts and remove unclaimed folders after accounting for custody.

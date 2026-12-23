@@ -23,7 +23,7 @@ type jobAccounting struct {
 	PageFaults, Processes, Active, Terminated uint32
 }
 
-func newJob(name string, memory uint64, cores float64, background bool) (windows.Handle, error) {
+func newJob(name string, memory uint64, cores float64) (windows.Handle, error) {
 	h, err := windows.CreateJobObject(nil, windows.StringToUTF16Ptr(name))
 	if err != nil {
 		if h != 0 {
@@ -32,14 +32,12 @@ func newJob(name string, memory uint64, cores float64, background bool) (windows
 		return 0, err
 	}
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	// A Windows worker is always someone's own PC, so their programs go first.
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_PRIORITY_CLASS
+	limits.BasicLimitInformation.PriorityClass = windows.BELOW_NORMAL_PRIORITY_CLASS
 	if memory != 0 {
 		limits.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_JOB_MEMORY
 		limits.JobMemoryLimit = uintptr(memory)
-	}
-	if background {
-		limits.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_PRIORITY_CLASS
-		limits.BasicLimitInformation.PriorityClass = windows.BELOW_NORMAL_PRIORITY_CLASS
 	}
 	_, err = windows.SetInformationJobObject(h, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
 	if err == nil && cores > 0 {

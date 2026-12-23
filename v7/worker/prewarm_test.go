@@ -2,7 +2,6 @@ package worker
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -596,18 +595,17 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	}
 }
 
-// A pressure event says that something on the host waited for memory, not
-// that the builder took it. #3792 and its successor restarted one build
+// An OS warning holds new starts. It doesn't take back the room a running
+// build was admitted with. #3792 and its successor restarted one build
 // dozens of times, mostly before its installer began, with 50 GiB free.
 func TestPreparationPressure(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
-		name                          string
-		os                            string
-		stale, interactive, forgetful bool
-		charge, peak, free            uint64
-		phase                         string
-		yield                         bool
+		name               string
+		stale              bool
+		charge, peak, free uint64
+		phase              string
+		yield              bool
 	}{
 		{name: "setup", phase: "setup", free: 50 * gib},
 		{name: "install", phase: "install", free: 50 * gib},
@@ -617,20 +615,10 @@ func TestPreparationPressure(t *testing.T) {
 		{name: "at reserve during a launch", stale: true, free: gib, yield: true},
 		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib, yield: true},
 		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib, yield: true},
-		{name: "personal machine", interactive: true, free: 50 * gib, yield: true},
-		{name: "no retained data", forgetful: true, free: 50 * gib, yield: true},
-		{name: "sustained level", os: "darwin", free: 50 * gib, yield: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newHarness(t).w
 			w.cfg.Cluster = "fixture"
-			w.inventory.Kind.OS = cmp.Or(tc.os, "linux")
-			if tc.interactive {
-				w.cfg.Node.Role = "interactive"
-			}
-			if tc.forgetful {
-				w.inventory.StorageRole = contract.NoRetainedData
-			}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 			p := &preparation{ctx: ctx, cancel: cancel, phase: tc.phase, admittedRAM: 52 * gib}
@@ -691,10 +679,8 @@ func TestLateFullSampleKeepsNewerMemory(t *testing.T) {
 				set(50)
 				gate := make(chan struct{})
 				h.prober.hostGate = gate
-				h.prober.pulse = true
 				go w.observe(h.ctx, true)
 				synctest.Wait()
-				h.clock.Advance(contract.LinuxPressureWindow)
 				if moved {
 					w.mu.Lock()
 					w.probeGeneration++
@@ -1002,7 +988,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
 				log.SetOutput(previous)
-				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=%d reserve_bytes=0 pressure=true", reserved, 0)
+				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
 				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
 					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
 				}

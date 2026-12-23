@@ -19,7 +19,16 @@ public enum Words {
         case .off: "Nothing from the fleet runs on this Mac."
         case .starting: "Joining the fleet. Work arrives at the next check-in."
         case .lending: "of this Mac is working for the fleet"
-        case .stopping: "Moving this Mac's work to other machines."
+        case .stopping: "Saving this Mac's jobs so other machines can carry on."
+        }
+    }
+
+    /// Where to get the join code. The word joiners keep --app on one line.
+    public static func nearby(_ fleet: Bool?) -> String {
+        switch fleet {
+        case true?: "Your fleet is on this network. Run myce invite -\u{2060}-\u{2060}app on one of its machines and type the code here."
+        case false?: "No fleet found on this network. Connect to its network, or get a code that includes its address: myce invite -\u{2060}-\u{2060}app --queue HOST."
+        case nil: "Run myce invite -\u{2060}-\u{2060}app on a fleet machine and type the code here. Allow Local Network access if macOS asks."
         }
     }
 
