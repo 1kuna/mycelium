@@ -707,7 +707,9 @@ func TestSidecarNotReadyTriesAgain(t *testing.T) {
 				t.Fatalf("m2 started %+v", ref)
 			}
 			must(t, e.complete("m2", "s-m2", ref, false, contract.OutcomeHostFault, nil))
-			for try := 1; try <= maxSidecarTries; try++ {
+			// It may go straight back to m2, so the new row starts there.
+			fail("m2", detail)
+			for try := 2; try <= maxSidecarTries; try++ {
 				if got := e.job(j.ID); got.State != contract.StateQueued {
 					t.Fatalf("before try %d: %s %s", try, got.State, got.Reason)
 				}
