@@ -376,22 +376,13 @@ Running attempts keep running. The command performs these steps in order.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Qualifies the release without contacting the queue, so a fix can ship
-   while the queue is down. The base is the newest queue release recorded in
-   a deploy receipt; with none, every package is selected. It runs
-   `go vet ./...` and tests the Go packages affected since that base,
-   including embedded skills and schemas. A module change or unknown base
-   selects every package. The signing Mac runs native tests. Linux and
-   Windows evidence comes from the `main-quick` workflow on the main push of
-   this exact commit: its `linux-release` job runs every package's
-   Linux-only tests and must pass for any selected package with them, and
-   its `windows-commands` job must pass when the Windows-only command tests
-   are selected. The deploy waits up to 30 minutes for those jobs to finish.
-   The test log lists packages with no test files. Each selected package
-   with tests must pass with at least one passing test on each selected
-   platform. Missing results, an all-skipped package, a failed check or a
-   change of checkout stops publication. Before approval the queue must
-   run a release whose changes the tests covered.
+3. Requires the `main-quick` results for the main push of this exact commit.
+   It runs no tests itself and doesn't contact the queue, so a fix can ship
+   while the queue is down. The `release` job passes only after every package's
+   native macOS tests, every Linux-only test and the largest supported jobs
+   pass. `windows-commands` runs the Windows command tests. The deploy waits up
+   to 30 minutes for both. A failed or missing job, or a change of checkout,
+   stops publication. Rerun a failed job on GitHub, then rerun the deploy.
 4. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned

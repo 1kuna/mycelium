@@ -17,16 +17,29 @@ import (
 
 const slotName = "mycelium-test-slot"
 
-// Main bounds native test concurrency across worktrees. The release gate
-// owns the exclusive slot and supplies its own Go parallelism.
+// Main bounds native test concurrency across worktrees.
 func Main(m *testing.M) int {
-	if os.Getenv("GATE_DARWIN_TEST_SLOT") == "held" || os.Getenv("CI") == "true" {
+	if os.Getenv("CI") == "true" {
 		return m.Run()
 	}
-	runtime.GOMAXPROCS(1)
 	flag.Parse()
 	filter := strings.Trim(flag.Lookup("test.run").Value.String(), "^$.*")
 	focused := filter != "" && filter != "Test"
+	threads := 1
+	if !focused {
+		// A whole package holds every lane, so it gets a third of the host.
+		threads = max(1, min(runtime.NumCPU()/3, runtime.GOMAXPROCS(0)))
+	}
+	runtime.GOMAXPROCS(threads)
+	parallel := false
+	flag.Visit(func(f *flag.Flag) { parallel = parallel || f.Name == "test.parallel" })
+	if !parallel {
+		// The default was taken from the CPU count before this limit.
+		if err := flag.Set("test.parallel", strconv.Itoa(threads)); err != nil {
+			fmt.Fprintln(os.Stderr, "Mycelium test parallelism:", err)
+			return 1
+		}
+	}
 	files, err := openSlots(focused)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Mycelium test slot:", err)

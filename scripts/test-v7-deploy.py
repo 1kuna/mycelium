@@ -49,8 +49,7 @@ class ReleaseTests(unittest.TestCase):
                 if "--verify-only" not in args:
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
-                                check_release=Mock(return_value=[]), publish=fake_publish,
-                                selection=Mock(return_value=dict(darwin=[],linux={},windows=[])),
+                                check_ci=DEFAULT, publish=fake_publish,
                                 status=status, run=run), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
@@ -158,7 +157,7 @@ subprocess.run = run
             mac = Mock()
             mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
-                                sign=DEFAULT, running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                sign=DEFAULT, check_ci=DEFAULT,
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
                                 run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
@@ -179,7 +178,7 @@ subprocess.run = run
             convergence = Mock(return_value=dict(queue=dict(version='new', converged_s=1), machines=[],
                                                  all_converged=True))
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                check_ci=DEFAULT,
                                 publish=fake_publish, status=status, upgrade_queue=upgrade,
                                 convergence=convergence, run=Mock()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -225,14 +224,13 @@ subprocess.run = run
             self.assertNotEqual((root / "v7.0.1/myce-linux-amd64").read_text(), "different")
             self.assertFalse(list(root.glob(".v7.0.1.*")))
 
-    def test_failed_checks_stop_before_publication(self):
-        for failure in ("vet", "test", "no-tests", "skipped"):
+    def test_release_checks_fail_on_any_missing_pass(self):
+        for failure in ("vet", "test", "no-tests", "skipped", "none"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                tool = root / "go"
+                tool = Path(tmp) / "go"
                 tool.write_text("""#!/bin/sh
 case "$1" in
-    env) echo "$GOCACHE" ;;
+    env) echo "$PWD" ;;
     vet|test)
         echo "go $*"
         if [ "$1" = "$FAIL_STEP" ]; then exit 7; fi
@@ -242,33 +240,45 @@ case "$1" in
                 skipped)
                     echo '{"Action":"skip","Package":"mycelium/v7/plan","Test":"TestOnly"}'
                     echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+                none)
+                    echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
             esac
         fi ;;
     *) exit 2 ;;
 esac
 """)
                 tool.chmod(0o755)
-                env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], GOCACHE=str(root / "cache"),
-                           FAIL_STEP=failure)
-                mac = Mock()
-                mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
-                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=DEFAULT,
-                                      clean_commit=Mock(return_value="123456789"),
-                                      status=Mock(return_value={"queue_release": "old"}), run=DEFAULT)
-                with fake as calls, patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
-                    calls["run"].return_value = json.dumps(
-                        {"darwin": ["./v7/plan"], "linux": {}, "windows": [], "no_tests": []})
-                    with self.assertRaisesRegex(ValueError, "release checks failed"):
-                        deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
-                    calls["publish"].assert_not_called()
-                    self.assertFalse(any("approve" in call.args for call in calls["run"].call_args_list))
-                log = next(root.glob("*/tests.log")).read_text()
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAIL_STEP=failure)
+                gate = subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "./v7/plan"],
+                                      env=env, capture_output=True, text=True)
+                self.assertEqual(gate.returncode == 0, failure == "none", gate.stderr)
                 if failure in ("no-tests", "skipped"):
-                    self.assertIn("requires a passing package", log)
-                elif failure == "test":
-                    self.assertIn("./v7/plan", log)
-                else:
-                    self.assertIn("go vet", log)
+                    self.assertIn("requires a passing package", gate.stderr)
+
+    def test_release_shards_run_every_test_once(self):
+        names = [f"Test{i}" for i in range(7)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tool, ran = Path(tmp) / "go", Path(tmp) / "ran"
+            tool.write_text("""#!/bin/sh
+case "$*" in
+    env*) echo "$PWD" ;;
+    *-list*) printf '%s\\n' $NAMES 'ok mycelium/v7/plan 0.1s' ;;
+    *)
+        while [ "$1" != -run ]; do shift; done
+        echo "$2" >> "$RAN"
+        echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
+        echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+esac
+""")
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], NAMES=" ".join(names), RAN=str(ran))
+            for shard in ("1/3", "2/3", "3/3"):
+                subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "--shard", shard,
+                                "./v7/plan"], env=env, check=True, capture_output=True)
+            shards = [line.removeprefix("^(").removesuffix(")$").split("|") for line in ran.read_text().splitlines()]
+            self.assertEqual([len(shard) for shard in shards], [3, 2, 2])
+            self.assertEqual(sorted(sum(shards, [])), names)
 
     def parse_gate_events(self, events, *args, expected_report=""):
         parser = Path(__file__).with_name("gate-test-output.py")
@@ -302,56 +312,22 @@ esac
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
 
-    def test_release_qualifies_on_test_results_with_the_queue_down(self):
-        selection = {"darwin": ["./v7/plan"], "linux": {"./v7/wsl": ["server_linux_test.go"]},
-                     "windows": [], "no_tests": ["./v7/localfs"]}
-        for linux in ("success", "failure"):
-            with self.subTest(linux=linux), tempfile.TemporaryDirectory() as tmp:
-                ledger = Path(tmp)
-                (ledger / "v7.0.2-gbbb").mkdir()
-                (ledger / "v7.0.2-gbbb" / "receipt.json").write_text('{"queue": {"version": null}}')
-                (ledger / "v7.0.1-gaaa").mkdir()
-                (ledger / "v7.0.1-gaaa" / "receipt.json").write_text('{"queue": {"version": "v7.0.1-gaaa"}}')
-                evidence = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "completed",
-                                                           "conclusion": linux}]}
-                tool = Mock(side_effect=[json.dumps(selection), '[{"databaseId": 7}]', json.dumps(evidence)])
+    def test_release_needs_passing_ci_before_publication(self):
+        for conclusion in ("success", "failure"):
+            with self.subTest(conclusion=conclusion), tempfile.TemporaryDirectory() as tmp:
+                evidence = {"headSha": "commit", "status": "completed", "jobs": [
+                    {"name": name, "status": "completed", "conclusion": conclusion} for name in deploy.RELEASE_JOBS]}
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
-                gate = Mock(return_value=Mock(returncode=0))
                 down = Mock(side_effect=AssertionError("queue contacted before publishing"))
-                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, clean_commit=Mock(return_value="commit"),
-                                      status=down, run=tool,
-                                      publish=Mock(side_effect=RuntimeError("published")))
-                with fake, patch.object(deploy.subprocess, "run", gate), contextlib.redirect_stderr(io.StringIO()):
-                    with self.assertRaisesRegex(RuntimeError if linux == "success" else ValueError,
-                                                "published" if linux == "success" else "no passing linux-release"):
-                        deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
-                self.assertEqual(tool.call_args_list[0].args[-1], "v7.0.1-gaaa")  # the newest release the queue ran
-                self.assertEqual(gate.call_args.args[0], ["bash", "scripts/gate.sh", "release", "./v7/plan"])
-                log = next(ledger.glob("v7.0.2*-gcommit/tests.log")).read_text()
-                self.assertIn("./v7/localfs: no test files", log)
-
-    def test_approval_requires_tests_to_cover_the_running_release(self):
-        tested = {"darwin": ["./v7/plan"], "linux": {}, "windows": [], "no_tests": []}
-        wider = dict(tested, darwin=["./v7/plan", "./v7/core"])
-        for running, extra, approved in (("old", [], True), ("newer", [json.dumps(tested)], True),
-                                         ("older", [json.dumps(wider)], False)):
-            with self.subTest(running=running), tempfile.TemporaryDirectory() as tmp:
-                mac = Mock()
-                mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
-                tool = Mock(side_effect=[json.dumps(tested), "verified", *extra, RuntimeError("approved")])
-                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=fake_publish,
-                                      clean_commit=Mock(return_value="commit"), run=tool,
-                                      running_release=Mock(return_value="old"),
-                                      status=Mock(return_value={"queue_release": running}))
-                with fake, patch.object(deploy.subprocess, "run", Mock(return_value=Mock(returncode=0))), \
+                with patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT,
+                                    clean_commit=Mock(return_value="commit"), status=down,
+                                    run=Mock(side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]),
+                                    publish=Mock(side_effect=RuntimeError("published"))), \
                         contextlib.redirect_stderr(io.StringIO()):
-                    if approved:
-                        with self.assertRaisesRegex(RuntimeError, "approved"):
-                            deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
-                    else:
-                        with self.assertRaisesRegex(ValueError, "covered only changes since old"):
-                            deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+                    with self.assertRaisesRegex(RuntimeError if conclusion == "success" else ValueError,
+                                                "published" if conclusion == "success" else "no passing release"):
+                        deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
 
     def test_prepare_publishes_and_verifies_without_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,7 +336,7 @@ esac
             unavailable = Mock(side_effect=AssertionError("contacted queue"))
             verifier = Mock()
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
-                                sign=DEFAULT, check_release=Mock(return_value=[]), publish=fake_publish,
+                                sign=DEFAULT, check_ci=DEFAULT, publish=fake_publish,
                                 status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
                                                1, prepare_only=True), 0)
@@ -371,22 +347,22 @@ esac
             self.assertNotIn("roster", intent)
 
     def test_ci_evidence_requires_matching_commit_and_passing_jobs(self):
-        jobs = ["linux-release", "windows-commands"]
-        for head, result in (("other", "success"), ("commit", "skipped"), ("commit", "success")):
-            evidence = {"headSha": head, "jobs": [{"name": name, "status": "completed", "conclusion": result}
-                                                  for name in jobs]}
-            with patch.object(deploy, "run", side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]):
-                if head == "commit" and result == "success":
-                    deploy.check_ci("commit", jobs, io.StringIO(), 0)
-                else:
-                    with self.assertRaisesRegex(ValueError, "not for|no passing"):
-                        deploy.check_ci("commit", jobs, io.StringIO(), 0)
-        running = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "in_progress", "conclusion": ""}]}
-        done = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "completed", "conclusion": "success"}]}
-        replies = ["[]", '[{"databaseId": 7}]', json.dumps(running), '[{"databaseId": 7}]', json.dumps(done)]
+        def reply(head="commit", status="completed", conclusion="success", names=deploy.RELEASE_JOBS, run="completed"):
+            return ['[{"databaseId": 7}]', json.dumps({"headSha": head, "status": run, "jobs": [
+                {"name": name, "status": status, "conclusion": conclusion} for name in names]})]
+
+        with patch.object(deploy, "run", side_effect=reply()):
+            deploy.check_ci("commit", io.StringIO(), 0)
+        # A failed need skips the release job; a renamed job never appears.
+        for bad in (reply(head="other"), reply(conclusion="skipped"), reply(names=["windows-commands"])):
+            with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, "not for|no passing"):
+                deploy.check_ci("commit", io.StringIO(), float("inf"))
+        # GitHub lists the release job only once the jobs it needs finish.
+        replies = ["[]", *reply(names=["windows-commands"], run="in_progress"),
+                   *reply(status="in_progress", conclusion="", run="in_progress"), *reply()]
         with patch.object(deploy, "run", side_effect=replies), patch.object(deploy.time, "sleep") as sleep:
-            deploy.check_ci("commit", ["linux-release"], io.StringIO(), float("inf"))
-        self.assertEqual(sleep.call_count, 2)
+            deploy.check_ci("commit", io.StringIO(), float("inf"))
+        self.assertEqual(sleep.call_count, 3)
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

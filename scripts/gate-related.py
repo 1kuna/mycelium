@@ -4,7 +4,6 @@
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 
@@ -42,17 +41,11 @@ def test_files(target):
     return packages
 
 
-def release_packages(version: str):
-    """Run common tests on the signer and Linux-specific tests on Linux."""
+def release_packages():
+    """List common tests for macOS and Linux-specific tests for Linux."""
     darwin, linux = test_files("darwin"), test_files("linux")
-    changed = set(darwin) | set(linux)
-    commit = version.rpartition("-g")[2]
-    if re.fullmatch("[0-9a-f]{7,40}", commit) and subprocess.run(
-            ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode == 0:
-        paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
-        changed = affected_packages(set(paths), changed)
     selected = {"darwin": [], "linux": {}, "windows": [], "no_tests": []}
-    for name in sorted(changed):
+    for name in sorted(set(darwin) | set(linux)):
         local, remote = darwin.get(name, set()), linux.get(name, set())
         if local:
             selected["darwin"].append("./" + name)
@@ -175,6 +168,33 @@ def pr_packages(base):
         return None
 
 
+CORE_SHARDS = 4
+# Packages with slow or subprocess-heavy tests get their own runner.
+INTEGRATION = {"v7/dev", "v7/scenario", "v7/store"}
+# Changes here cannot reach a compiled package except through the suites
+# pr_suites names, so the platform-wide Go jobs have nothing to check.
+WITHOUT_GO = ("clients/python/", "examples/", "docs/")
+
+
+def pr_jobs(base):
+    """Choose a pull request's CI jobs. An unknown change selects all of them."""
+    suites = pr_packages(base)
+    paths = pr_paths(base) or []
+    everything = suites is None or not paths
+    go = everything or any(path.startswith("docs/schemas/") or not path.startswith(WITHOUT_GO) for path in paths)
+    tested = [path.removeprefix("./") for path in release_packages()["darwin"]]
+    selected = [name for name in tested if everything or name in suites]
+    shards = []
+    if "v7/core" in selected:
+        shards += [{"name": f"core-{i}", "packages": f"--shard {i}/{CORE_SHARDS} ./v7/core"}
+                   for i in range(1, CORE_SHARDS + 1)]
+    for name, group in (("integration", [n for n in selected if n in INTEGRATION]),
+                        ("packages", [n for n in selected if n not in INTEGRATION and n != "v7/core"])):
+        if group:
+            shards.append({"name": name, "packages": " ".join("./" + package for package in group)})
+    return {"go": go, "python": everything or "@python-client" in suites, "shards": shards}
+
+
 def select(base):
     ancestor, = output("git", "merge-base", "HEAD", base)
     paths = set(output("git", "diff", "--name-only", "--no-renames", ancestor))
@@ -202,12 +222,13 @@ def select(base):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--release":
-        print(json.dumps(release_packages(sys.argv[2])))
-    elif sys.argv[1] == "--pr":
-        print(json.dumps(pr_packages(sys.argv[2])))
+        print(json.dumps(release_packages()))
+    elif sys.argv[1] == "--pr-jobs":
+        for name, value in pr_jobs(sys.argv[2]).items():
+            print(f"{name}={json.dumps(value)}")
     elif sys.argv[1] == "--linux-only":
         # Every package's Linux-only tests: CI's release evidence for any base.
-        for package, files in release_packages("")["linux"].items():
+        for package, files in release_packages()["linux"].items():
             print(f"{package}\t{','.join(files)}")
     else:
         for package, pattern in select(sys.argv[1]):

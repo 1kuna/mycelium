@@ -4,14 +4,11 @@ set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
 export GOTOOLCHAIN=local GOTELEMETRY=off GOENV=off GOWORK=off
 target=native
-if [[ -z ${MYCE_JOB_ID:-} && ${1:-quick} != release && -e $scripts/../.git ]]; then
+if [[ -z ${MYCE_JOB_ID:-} && -e $scripts/../.git ]]; then
   target=${MYCE_GATE:-$(git -C "$scripts/.." config --local --default native --get mycelium.gate)}
 fi
 case "$target" in
   native)
-    if [[ ${1:-quick} == release && $(uname -s) == Darwin ]]; then
-      exec python3 "$scripts/gate-go-cache.py" --test-slot bash "$scripts/gate-checks.sh" "$@"
-    fi
     exec python3 "$scripts/gate-go-cache.py" bash "$scripts/gate-checks.sh" "$@" ;;
   linux) ;;
   *) echo 'mycelium.gate must be linux or native' >&2; exit 2 ;;

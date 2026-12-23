@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deploy the checked-out v7 commit to the whole fleet in one command.
 
-Build every target in parallel, sign the Mac binary and check the changes
-since the running release. Only then publish, approve and wait for the queue
+Build every target in parallel, sign the Mac binary and require CI's release
+evidence for this commit. Only then publish, approve and wait for the queue
 and workers to converge. See docs/operations.md#deploy-a-v7-hotfix.
 """
 import argparse
@@ -26,7 +26,10 @@ REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.1
                f'exists and identifier "{IDENTIFIER}"')
 TARGETS = [('linux', 'amd64', '0'), ('linux', 'arm64', '0'), ('darwin', 'arm64', '1')]
 POLL = 0.5  # seconds between status reads: the receipt's time resolution
-CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; CI usually finishes before the Mac tests
+CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; CI starts when the commit lands on main
+# main-quick's `release` job passes only after every macOS, Linux and envelope
+# job it needs. windows-commands is one leg of a matrix, so it is named here.
+RELEASE_JOBS = ('release', 'windows-commands')
 WAITING = ('silent', 'unknown')  # machines not checking in now are not waited for
 
 
@@ -124,68 +127,31 @@ def clean_commit() -> str:
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def running_release(ledger: Path):
-    """The queue release the newest receipt in the ledger saw. Reading the
-    ledger, not the queue, lets a deploy qualify while the queue is down."""
-    for receipt in sorted(ledger.glob('*/receipt.json'), reverse=True):
-        if version := json.loads(receipt.read_text())['queue']['version']:
-            return version
-    return 'unknown'  # selects every package
-
-
-def check_ci(commit, jobs, out, deadline):
-    """Require each job to pass in main-quick on the main push of this exact commit."""
+def check_ci(commit, out, deadline):
+    """Require main-quick's release evidence for this exact commit on main.
+    Nothing here talks to the queue being replaced."""
     gh = ['gh', 'run', '--repo', '1kuna/mycelium']
     while True:
         runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
                               '--commit', commit, '--limit', '1', '--json', 'databaseId'))
         if runs:
-            evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,jobs'))
+            number = runs[0]['databaseId']
+            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,jobs'))
             if evidence['headSha'] != commit:
-                raise ValueError(f'main-quick run {runs[0]["databaseId"]} is not for {commit}')
-            states = {job['name']: (job['status'], job['conclusion']) for job in evidence['jobs']}
-            if all(states.get(job, ('', ''))[0] == 'completed' for job in jobs):
-                failed = [job for job in jobs if states[job][1] != 'success']
-                if failed:
-                    raise ValueError(f'no passing {", ".join(failed)} check for {commit}')
-                print(f'ci: {", ".join(jobs)} passed in main-quick run {runs[0]["databaseId"]}', file=out, flush=True)
+                raise ValueError(f'main-quick run {number} is not for {commit}')
+            jobs = {job['name']: job for job in evidence['jobs']}
+            done = [name for name in RELEASE_JOBS if jobs.get(name, {}).get('status') == 'completed']
+            failed = [name for name in done if jobs[name]['conclusion'] != 'success']
+            if evidence['status'] == 'completed':
+                failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed:
+                raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
+            if len(done) == len(RELEASE_JOBS):
+                print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
                 return
         if time.monotonic() > deadline:
-            raise ValueError(f'main-quick {", ".join(jobs)} for {commit} did not finish in time')
+            raise ValueError(f'main-quick for {commit} did not finish in time')
         time.sleep(CI_POLL)
-
-
-def selection(previous):
-    return json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
-
-
-def covered(packages):
-    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
-
-
-def check_release(previous: str, commit: str, log: Path) -> list[str]:
-    """Darwin tests run here; Linux and Windows evidence comes from CI.
-    Nothing here talks to the queue being replaced."""
-    packages = selection(previous)
-    print(f'checking release against {previous} (log: {log})', file=sys.stderr, flush=True)
-    with log.open('w') as out:
-        for package in packages['no_tests']:
-            print(f'{package}: no test files on any platform', file=out, flush=True)
-        print('darwin: ' + ' '.join(packages['darwin']), file=out, flush=True)
-        result = subprocess.run(['bash', 'scripts/gate.sh', 'release', *packages['darwin']], stdout=out,
-                                stderr=subprocess.STDOUT)
-        if result.returncode:
-            raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
-        # CI runs every package's Linux-only tests, which covers any selection.
-        jobs = ['linux-release'] if packages['linux'] else []
-        if packages['windows']:
-            # The commands lane runs the Windows-only tests using an installed runner.
-            if packages['windows'] != ['./v7/cmd']:
-                raise ValueError(f'no Windows check for {packages["windows"]}')
-            jobs.append('windows-commands')
-        if jobs:
-            check_ci(commit, jobs, out, time.monotonic() + CI_TIMEOUT)
-    return covered(packages)
 
 
 def fresh_workers(snapshot):
@@ -337,17 +303,15 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
             # operator CLI is needed to reconcile an interrupted release.
             build(out, version, [spec for spec in TARGETS if spec[0] == 'darwin'])
             sign(out / 'myce-darwin-arm64', version)
-            previous, packages = target['previous'], target['packages']
         else:
             build(out, version)
             t = mark('build', t)
             sign(out / 'myce-darwin-arm64', version)
             t = mark('sign', t)
-            previous = running_release(root)
-            packages = check_release(previous, commit, log)
+            with log.open('w') as evidence:
+                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
             t = mark('tests', t)
-            target.update(previous=previous, packages=packages,
-                          artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
+            target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
             save(intent, target)
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')
@@ -366,15 +330,13 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
         if prepare_only:
-            print(json.dumps(dict(version=version, commit=commit, packages=packages, log=str(log))))
+            print(json.dumps(dict(version=version, commit=commit, log=str(log))))
             return 0
         if 'upgrade_from' not in target:
             before = status(cli, auth)
             if before is None:
                 raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
             running = before.get('queue_release')
-            if running not in (previous, version) and not set(covered(selection(running))) <= set(packages):
-                raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
             if before.get('hyphas') and not before.get('machines'):
                 raise ValueError('queue omitted machine freshness before approval')
             roster = target.setdefault('roster', {})
@@ -410,8 +372,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
         receipt = convergence(cli, auth, version, expected, start, approved + timeout,
                               roster=roster, artifacts=target['artifacts'])
         mark('converge', t)
-        receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', packages=packages,
-                       log=str(log), total_s=round(time.monotonic() - start, 1))
+        receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', log=str(log),
+                       total_s=round(time.monotonic() - start, 1))
         print(f"queue {receipt['queue']['version']} at {receipt['queue']['converged_s']} s", file=sys.stderr)
         for m in receipt['machines']:
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)

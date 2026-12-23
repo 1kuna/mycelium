@@ -68,13 +68,15 @@ build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
-Local macOS runs of core, paged, shared, store, and worker each use one
-Go execution thread. A focused `go test -run '^TestName$'` shares a pool
+Local macOS runs of core, paged, shared, store, and worker share a test slot.
+A focused run uses one Go execution thread: `go test -run '^TestName$'` shares a pool
 across checkouts, with one slot per six logical CPUs, at least one and at
-most three. Whole-package runs and the native release gate run exclusively.
-The release gate uses its own Go parallelism. Replay and crash fixtures
-inherit their parent's locks. A dedicated CI runner with `CI=true` uses the
-regular Go scheduler and package parallelism.
+most three. A whole-package run is exclusive and uses a third of the host's
+CPUs. Replay and crash fixtures inherit their parent's locks. A dedicated CI
+runner with `CI=true` uses the regular Go scheduler and package parallelism.
+
+Core tests run in parallel with `t.Parallel()`. Leave it out of a test that
+asserts a wall-clock limit or starts a child process.
 
 ### Lima gates VM disk
 
@@ -160,7 +162,12 @@ For ad-hoc tests, use
 `build-volume` job runs the FUSE tests on a native Linux runner with
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
-volume. Run the full gate before a release batch. For deployment, use the
+volume. Pull requests split the core suite across four Linux runners. Each push
+to `main` splits every native macOS test across four macOS runners and runs the
+largest supported jobs on Linux. A deploy reads those results instead of
+testing the commit again. To run one shard, use
+`scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
+Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 
 ### Local merge proof

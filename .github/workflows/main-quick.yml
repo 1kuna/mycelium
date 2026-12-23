@@ -11,6 +11,8 @@ on:
       - 'skills/**'
       - 'v7/**'
       - 'apps/windows-tray/**'
+      - 'clients/python/**'
+      - 'examples/**'
       - 'scripts/build-personal-windows.ps1'
       - 'scripts/gate-checks.sh'
       - 'scripts/gate-related.py'
@@ -59,7 +61,8 @@ jobs:
           CHECKS
 
   build-volume:
-    if: github.repository == '1kuna/mycelium'
+    needs: affected
+    if: needs.affected.outputs.go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -72,8 +75,6 @@ jobs:
           go-version-file: go.mod
       - name: Verify command replay, planning and clock use
         run: go test -count=1 ./v7/core -run '^Test(CommandExecutorReplay|CommandPlanning|ClockLint)$'
-      - name: Check retention release envelopes
-        run: go test -count=1 -tags demand_release ./v7/core -run '^TestRemainingReleaseEnvelope$'
       - name: Check offline smoke under the hosted runner's default namespace policy
         run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
       - name: Exercise real bounded build volumes outside restricted jobs
@@ -97,82 +98,138 @@ jobs:
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
+  # A pull request runs only the jobs its files can affect.
+  affected:
+    if: github.repository == '1kuna/mycelium'
+    runs-on: ubuntu-24.04
+    outputs:
+      go: ${{ steps.select.outputs.go || 'true' }}
+      python: ${{ steps.select.outputs.python }}
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - if: github.event_name == 'pull_request'
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - if: github.event_name == 'pull_request'
+        id: select
+        run: |
+          python3 scripts/test-gate-related.py
+          python3 scripts/gate-related.py --pr-jobs HEAD^1 | tee -a "$GITHUB_OUTPUT"
+
   release-package:
     name: release-package-${{ matrix.name }}
-    if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    needs: affected
+    if: github.event_name == 'pull_request' && needs.affected.outputs.shards != '[]'
     strategy:
       fail-fast: false
       matrix:
-        # v7/core tests run sequentially, so a shard costs the sum of its
-        # tests. Splits follow measured CI times: each shard ~200-230s.
-        # Named tests only move between shards; a renamed one falls back to
-        # its prefix shard, and a shard that runs nothing fails.
-        include:
-          - name: core
-            packages: ./v7/core
-            skip: ^Test(Command|Member|ReturnedMemberServesBeforeReadingHistory$)
-          - name: core-members
-            packages: ./v7/core
-            run: ^TestMember
-            skip: ^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$
-          - name: core-commands
-            packages: ./v7/core
-            run: ^Test(Command|MemberDueTimerAfterPlanUsesFinishedIndex$)
-          - name: core-slow
-            packages: ./v7/core
-            run: ^Test(ReturnedMemberServesBeforeReadingHistory|MemberTickControlTurnLatency)$
-          - name: integration
-            packages: ./v7/dev ./v7/scenario ./v7/store
+        include: ${{ fromJSON(needs.affected.outputs.shards || '[{}]') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - if: matrix.name == 'core'
-        run: python3 scripts/test-gate-related.py
-      - name: Check that release parser fixtures leave the outer failure report clean
-        if: matrix.name == 'core'
-        run: |
-          if git diff --quiet HEAD^1 HEAD -- scripts/test-v7-deploy.py scripts/gate-test-output.py scripts/gate-test-names.go; then
-            exit 0
-          fi
-          export GATE_FAILURE_REPORT="$RUNNER_TEMP/parser-fixture-report"
-          : > "$GATE_FAILURE_REPORT"
-          python3 scripts/test-v7-deploy.py ReleaseTests.test_release_requires_each_package_to_pass ReleaseTests.test_common_pass_cannot_substitute_for_linux_test
-          test ! -s "$GATE_FAILURE_REPORT"
-      - name: Run affected packages in this shard
+      - name: Give the tests the confinement tools a Linux worker has
+        if: matrix.name == 'packages'
+        run: &confinement |
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update -qq
+          sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run this shard
         env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          CANDIDATES: ${{ matrix.packages }}
-          RUN_TESTS: ${{ matrix.run }}
-          SKIP_TESTS: ${{ matrix.skip }}
-        run: |
-          affected=null
-          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
-            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
-          fi
-          read -ra candidates <<< "$CANDIDATES"
-          selected=$(jq -nr --argjson affected "$affected" '
-            $ARGS.positional[] | select(. as $path |
-              $affected == null or ($affected | index($path | ltrimstr("./")) != null))
-          ' --args "${candidates[@]}")
-          if [[ -z "$selected" ]]; then
-            echo "No affected packages in this shard"
-            exit 0
-          fi
-          mapfile -t packages <<< "$selected"
-          set -o pipefail
-          go test -json -count=1 -exec "$PWD/scripts/gate-test-io.py" -run "$RUN_TESTS" -skip "$SKIP_TESTS" "${packages[@]}" |
-            python3 scripts/gate-test-output.py "${packages[@]}"
+          PACKAGES: ${{ matrix.packages }}
+        run: bash scripts/gate-checks.sh release $PACKAGES
 
-  # Release evidence: every package's Linux-only tests. v7-deploy reads
-  # this job for the commit it ships instead of testing through the queue.
+  python-client:
+    needs: affected
+    if: needs.affected.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run the Python suite with a real myce binary
+        run: |
+          go build -o "$RUNNER_TEMP/myce" ./v7/cmd
+          pipx install uv==0.9.27
+          cd clients/python
+          uv sync --locked --all-extras --python 3.11
+          MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/src:$PWD/tests" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
+            .venv/bin/python -m unittest discover -s tests
+
+  # Release evidence. v7-deploy reads the `release` job for the commit it
+  # ships, so nothing is tested again on the signing Mac or through the queue.
+  release:
+    if: github.event_name == 'push'
+    needs: [darwin, release-envelopes, linux-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Every macOS, Linux and envelope check passed for $GITHUB_SHA"
+
+  darwin:
+    name: darwin-${{ matrix.name }}
+    if: github.repository == '1kuna/mycelium' && github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: core-1, shard: 1/3}
+          - {name: core-2, shard: 2/3}
+          - {name: core-3, shard: 3/3}
+          - {name: packages}
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run native macOS tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [[ -n "$SHARD" ]]; then
+            bash scripts/gate-checks.sh release --shard "$SHARD" ./v7/core
+          else
+            packages=$(python3 scripts/gate-related.py --release | jq -r '.darwin - ["./v7/core"] | .[]')
+            bash scripts/gate-checks.sh release $packages
+          fi
+
+  # The largest supported jobs. Their limits are the same on every platform.
+  release-envelopes:
+    needs: affected
+    if: needs.affected.outputs.go == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - run: bash scripts/gate-checks.sh release-envelopes
+
   linux-release:
-    if: github.repository == '1kuna/mycelium'
+    needs: affected
+    if: needs.affected.outputs.go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -184,39 +241,9 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Give the tests the confinement tools a Linux worker has
-        run: |
-          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: *confinement
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
-      - name: Run affected common release packages and Python client tests on pull requests
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          affected=null
-          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
-            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
-          fi
-          python3 scripts/gate-related.py --release unknown |
-            jq -r --argjson affected "$affected" '
-              .darwin - ["./v7/core", "./v7/dev", "./v7/scenario", "./v7/store"]
-              | .[]
-              | select(. as $path | $affected == null or ($affected | index($path | ltrimstr("./")) != null))
-            ' > "$RUNNER_TEMP/release-packages"
-          mapfile -t packages < "$RUNNER_TEMP/release-packages"
-          if (( ${#packages[@]} )); then
-            bash scripts/gate-checks.sh release "${packages[@]}"
-          fi
-          if jq -e '. == null or index("@python-client") != null' <<< "$affected" > /dev/null; then
-            go build -o "$RUNNER_TEMP/myce" ./v7/cmd
-            MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/clients/python/src:$PWD/clients/python/tests" \
-              UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
-              python3 -m unittest discover -s clients/python/tests
-          fi
 
   windows:
     name: windows-${{ matrix.check }}
@@ -224,7 +251,8 @@ jobs:
       fail-fast: false
       matrix:
         check: [runtime, commands, storage, msi]
-    if: github.repository == '1kuna/mycelium'
+    needs: affected
+    if: needs.affected.outputs.go == 'true'
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
