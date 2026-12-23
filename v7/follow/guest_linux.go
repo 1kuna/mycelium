@@ -481,6 +481,16 @@ func small(root, p string) []byte {
 	return b
 }
 
+// makesDisks is the program that does, which isn't on every account's PATH.
+func makesDisks() string {
+	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+		if p := filepath.Join(dir, "mkfs.ext4"); body.Lstat(p) != nil {
+			return p
+		}
+	}
+	return ""
+}
+
 // newDisk makes an empty file system for guests in a folder of its own.
 func newDisk(ctx context.Context, state string) ([]extent, error) {
 	if err := os.MkdirAll(state, 0o700); err != nil {
@@ -496,7 +506,7 @@ func newDisk(ctx context.Context, state string) ([]extent, error) {
 		return nil, err
 	}
 	// No journal, spare copies or reserved room: it never outlives one job.
-	mk := exec.CommandContext(ctx, "mkfs.ext4", "-q", "-F", "-m", "0", "-O", "^has_journal,sparse_super2", "-E", "lazy_itable_init=1,nodiscard,num_backup_sb=0,root_owner=0:0", f.Name())
+	mk := exec.CommandContext(ctx, makesDisks(), "-q", "-F", "-m", "0", "-O", "^has_journal,sparse_super2", "-E", "lazy_itable_init=1,nodiscard,num_backup_sb=0,root_owner=0:0", f.Name())
 	mk.Env = []string{"PATH=/usr/sbin:/sbin:/usr/bin:/bin"}
 	if out, err := mk.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("mkfs.ext4: %w: %s", err, out)
