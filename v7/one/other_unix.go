@@ -4,6 +4,8 @@ package one
 
 import "syscall"
 
+const spreads = false
+
 // Guest and Reexec belong to Linux, where children can run elsewhere.
 func Guest()  {}
 func Reexec() {}

@@ -71,6 +71,14 @@ func (s *server) body(w http.ResponseWriter, r *http.Request) {
 		host = own // it is on this machine, and says how others reach it
 	}
 	b.URL = net.JoinHostPort(host, strconv.Itoa(b.Port))
+	if !b.Call && !b.Donor {
+		v, err := s.q.View(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		b.Places = min(b.Places, v.Plan.Spare[b.Machine])
+	}
 	s.bodies.mu.Lock()
 	old, known := s.bodies.seen[b.Machine]
 	s.bodies.seen[b.Machine] = seenBody{b, time.Now()}
@@ -79,7 +87,7 @@ func (s *server) body(w http.ResponseWriter, r *http.Request) {
 		s.bodies.changedLocked()
 	}
 	s.bodies.mu.Unlock()
-	reply(w, struct{}{})
+	reply(w, contract.Lent{Places: b.Places})
 }
 
 func (s *server) bodyGone(w http.ResponseWriter, r *http.Request) {

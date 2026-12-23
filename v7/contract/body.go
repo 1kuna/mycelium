@@ -19,6 +19,11 @@ type Body struct {
 	URL     string `json:"url,omitempty"`   // host:port, set by the queue from where the report came; its own claim counts only on the queue's machine
 }
 
+// Lent is the queue's answer to a body that runs other machines' processes.
+type Lent struct {
+	Places int `json:"places"` // cores that no waiting job wants
+}
+
 // Bodies is the reply of GET /api/bodies.
 type Bodies struct {
 	Bodies []Body `json:"bodies"`

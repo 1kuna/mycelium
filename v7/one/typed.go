@@ -14,8 +14,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,12 +35,16 @@ import (
 // not wait for the room that it holds itself.
 const inside = "MYCE_TYPED"
 
+// spreadName is argument 0 of the process that spreads a command's children.
+const spreadName = "myce-spread"
+
 // onlyOn names the one machine that may take the command, for measuring.
 const onlyOn = "MYCE_ON"
 
 // typed is one command as its person sees it.
 type typed struct {
 	c      *client.Client
+	token  string // from the environment, "" when this machine is attached
 	path   string
 	args   []string
 	host   string
@@ -46,6 +53,8 @@ type typed struct {
 	raw    func() // gives the terminal back
 	start  int64  // where its input stood, -1 when it can't go back
 	on     string // the only machine that may take it, "" for any
+	wide   atomic.Bool
+	stays  atomic.Bool
 }
 
 // Run makes the command one job in the queue and waits for it. It runs on the
@@ -66,7 +75,7 @@ func Run(args []string) (int, error) {
 	if err != nil || os.Getenv(inside) != "" { // nothing is attached, or it is part of a job already
 		return 126, syscall.Exec(path, args, os.Environ())
 	}
-	t := &typed{c: c, path: path, args: args, host: machine(), raw: func() {}, loud: terminal(2), on: os.Getenv(onlyOn)}
+	t := &typed{c: c, token: os.Getenv(contract.EnvToken), path: path, args: args, host: machine(), raw: func() {}, loud: terminal(2), on: os.Getenv(onlyOn)}
 	os.Unsetenv(contract.EnvToken) // no program needs it, and other machines must not see it
 	os.Setenv(inside, "1")
 	return t.run()
@@ -186,7 +195,7 @@ func (t *typed) run() (int, error) {
 				case runtime.GOOS == "darwin":
 					t.say("ran here: no other computer can show it this Mac's files yet")
 				}
-				t.learn()
+				learn(follow.Kind(t.caller.Child), habit{Card: t.caller.Card(), Wide: t.wide.Load(), Stays: t.stays.Load()})
 				t.caller.Told()
 				return e.Code, nil
 			}
@@ -238,7 +247,7 @@ func (t *typed) submit(ctx context.Context, id string) (string, error) {
 		Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}},
 		Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
 		Typed:   &contract.Typed{Call: id, Machine: t.host}}
-	if n := cards()[follow.Kind(t.caller.Child)]; n > 0 { // it used a GPU before, so it waits for room on one
+	if n := habits()[follow.Kind(t.caller.Child)].Card; n > 0 { // it used a GPU before, so it waits for room on one
 		spec.Needs.Platform.Required, spec.Needs.MemoryGB, spec.Targets[0].Platform = []string{"cuda"}, float64(n)/(1<<30), "cuda"
 	}
 	if t.on != "" {
@@ -367,6 +376,17 @@ func (t *typed) away() {
 // here runs the command on this machine, as if typed without myce.
 func (t *typed) here(at func(ram uint64, cpu float64, card uint64)) (func(syscall.Signal), <-chan follow.Ended, error) {
 	cmd := &exec.Cmd{Path: t.path, Args: t.args, Env: os.Environ(), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
+	kind := follow.Kind(t.caller.Child)
+	known := habits()[kind]
+	wide := known.Wide && !known.Stays && t.room()
+	if wide {
+		if exe, err := os.Executable(); err == nil {
+			cmd.Path, cmd.Args = exe, append([]string{spreadName, kind, t.path}, t.args...)
+			cmd.Env = append(cmd.Env, contract.EnvToken+"="+t.token)
+		} else {
+			wide = false
+		}
+	}
 	if t.caller.Printed() {
 		cmd.Stdout, cmd.Stderr = shown{t.caller, 1}, shown{t.caller, 2}
 	}
@@ -374,9 +394,18 @@ func (t *typed) here(at func(ram uint64, cpu float64, card uint64)) (func(syscal
 		return nil, nil, err
 	}
 	done, over := make(chan follow.Ended, 1), make(chan bool)
+	var mu sync.Mutex
+	seen := map[int]float64{}
 	go func() {
 		_ = cmd.Wait()
 		close(over)
+		mu.Lock()
+		for p := range seen {
+			if !wide && p != cmd.Process.Pid && syscall.Kill(p, 0) == nil {
+				t.stays.Store(true)
+			}
+		}
+		mu.Unlock()
 		ws := cmd.ProcessState.Sys().(syscall.WaitStatus)
 		e := follow.Ended{Code: ws.ExitStatus()}
 		if ws.Signaled() {
@@ -390,11 +419,54 @@ func (t *typed) here(at func(ram uint64, cpu float64, card uint64)) (func(syscal
 			case <-over:
 				return
 			case <-time.After(wait):
-				at(uses(cmd.Process.Pid))
+				ram, cpu, card, tree := uses(cmd.Process.Pid)
+				busy := 0
+				for p, c := range tree {
+					if c > seen[p] {
+						busy++
+					}
+					var st syscall.Stat_t
+					if syscall.Stat(fmt.Sprintf("/proc/%d", p), &st) == nil && int(st.Uid) != os.Getuid() {
+						t.stays.Store(true)
+					}
+				}
+				if 4*busy >= 3*runtime.NumCPU() {
+					t.wide.Store(true)
+				}
+				mu.Lock()
+				seen = tree
+				mu.Unlock()
+				at(ram, cpu, card)
 			}
 		}
 	}()
-	return func(s syscall.Signal) { _ = cmd.Process.Signal(s) }, done, nil
+	return func(s syscall.Signal) {
+		if !wide {
+			_ = cmd.Process.Signal(s)
+			return
+		}
+		for p, x := range follow.Processes() { // to the command, not to what spreads it
+			if x.Up == cmd.Process.Pid {
+				_ = syscall.Kill(p, s)
+			}
+		}
+	}, done, nil
+}
+
+// room says whether another machine has cores now that no job wants.
+func (t *typed) room() bool {
+	if !spreads {
+		return false
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	var bs contract.Bodies
+	return t.c.Call(ctx, "GET", "/api/bodies", nil, &bs) == nil && slices.ContainsFunc(bs.Bodies, takes)
+}
+
+// takes says that a body can run this machine's processes now.
+func takes(b contract.Body) bool {
+	return !b.Call && !b.Donor && b.OS == runtime.GOOS && b.Arch == runtime.GOARCH && b.Places > 0
 }
 
 // shown is where a command prints that has printed some of it before.
@@ -408,44 +480,53 @@ func (s shown) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// cards is how much GPU memory commands typed here have used, by kind.
-func cards() map[string]uint64 {
-	out := map[string]uint64{}
-	b, _ := os.ReadFile(cardsFile())
+// habit is what running a command here has shown about its kind.
+type habit struct {
+	Card  uint64 `json:"card,omitempty"`  // GPU memory it used
+	Wide  bool   `json:"wide,omitempty"`  // its processes filled this machine
+	Stays bool   `json:"stays,omitempty"` // it gains privileges or leaves something running, which no traced program can
+}
+
+func habits() map[string]habit {
+	out := map[string]habit{}
+	b, _ := os.ReadFile(habitsFile())
 	_ = json.Unmarshal(b, &out)
 	return out
 }
 
-func cardsFile() string {
+func habitsFile() string {
 	cache, _ := os.UserCacheDir()
-	return filepath.Join(cache, "mycelium", "typed", "cards")
+	return filepath.Join(cache, "mycelium", "typed", "habits")
 }
 
-func (t *typed) learn() {
-	n := t.caller.Card()
-	kind, known := follow.Kind(t.caller.Child), cards()
-	if n <= known[kind] {
+func learn(kind string, h habit) {
+	known := habits()
+	was := known[kind]
+	now := habit{max(was.Card, h.Card), was.Wide || h.Wide, was.Stays || h.Stays}
+	if now == was {
 		return
 	}
-	known[kind] = n
+	known[kind] = now
 	b, _ := json.Marshal(known)
-	tmp := cardsFile() + "." + strconv.Itoa(os.Getpid())
+	tmp := habitsFile() + "." + strconv.Itoa(os.Getpid())
 	if os.WriteFile(tmp, b, 0o600) == nil {
-		_ = os.Rename(tmp, cardsFile())
+		_ = os.Rename(tmp, habitsFile())
 	}
 }
 
 // uses is what a process and all it started use: memory, processor time and
-// the memory of an NVIDIA GPU.
-func uses(root int) (ram uint64, cpu float64, card uint64) {
+// the memory of an NVIDIA GPU. It also returns those processes.
+func uses(root int) (ram uint64, cpu float64, card uint64, tree map[int]float64) {
 	all := follow.Processes()
 	kids := map[int][]int{}
 	for p, x := range all {
 		kids[x.Up] = append(kids[x.Up], p)
 	}
+	tree = map[int]float64{}
 	var add func(int)
 	add = func(p int) {
 		ram, cpu, card = ram+all[p].RAM, cpu+all[p].CPU, card+all[p].Card
+		tree[p] = all[p].CPU
 		for _, k := range kids[p] {
 			add(k)
 		}

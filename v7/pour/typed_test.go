@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -31,5 +32,20 @@ func TestATypedCommandStaysWhileItsMachineHasRoom(t *testing.T) {
 	home.Fresh = false
 	if on := away(home); on != "other" {
 		t.Fatalf("it ran on %q with its own machine gone", on)
+	}
+}
+
+func TestOnlyCoresNoJobWantsAreSpare(t *testing.T) {
+	busy, idle := box("busy", 8, 64, "linux"), box("idle", 8, 64, "linux")
+	w := newWorld(busy, idle)
+	if p := w.step(t, time.Second); p.Spare["busy"] != 8 || p.Spare["idle"] != 8 {
+		t.Fatalf("spare with no jobs: %v", p.Spare)
+	}
+	for _, id := range strings.Split("abcdefgh", "") {
+		w.submit(work(id, time.Hour, 5, 1, "linux"))
+	}
+	w.step(t, time.Second)
+	if p := w.step(t, time.Second); len(p.Spare) != 0 {
+		t.Fatalf("spare while jobs wait: %v", p.Spare)
 	}
 }

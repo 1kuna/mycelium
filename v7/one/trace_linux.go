@@ -67,6 +67,12 @@ func Reexec() {
 		}
 	case armName:
 		arm(os.Args[1:])
+	case spreadName:
+		code, err := spread(os.Args[1], os.Args[2], os.Args[3:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "myce:", err)
+		}
+		os.Exit(code)
 	}
 }
 
@@ -414,7 +420,8 @@ func (t *tracer) gate(tid int) {
 	if st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 && os.Getuid() != 0 {
 		// A traced program can't gain privileges. Saying so beats letting it
 		// fail for a reason nobody would guess.
-		t.h.say("%s needs privileges it can't gain in a command run with myce; run it without myce", path)
+		t.h.say("%s needs privileges it can't gain in a command run with myce; run the same command again and myce will leave it whole", path)
+		learn(t.h.command, habit{Stays: true})
 	}
 	if !t.first {
 		t.first = true // the command itself

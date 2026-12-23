@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/rpc"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -32,6 +32,7 @@ import (
 // elsewhere sees them as they stood when it started, and what it wrote is
 // accepted only if everything it read is still the same when it ends.
 type home struct {
+	command string
 	mu      sync.Mutex
 	commit  sync.Mutex
 	places  int // children that may run here at once
@@ -685,7 +686,7 @@ func (h *home) seek(ctx context.Context, c *client.Client, self string) {
 		mu.Lock()
 		clear(offered)
 		for _, b := range bs.Bodies {
-			if b.OS != "linux" || b.Arch != runtime.GOARCH || b.Places <= 0 || only != nil && !slices.Contains(only, b.Machine) {
+			if !takes(b) || only != nil && !slices.Contains(only, b.Machine) {
 				continue
 			}
 			offered[id(b)] = b
@@ -774,13 +775,12 @@ func names(s string) []string {
 	return strings.Split(s, ",")
 }
 
-// Spread runs a command over all attached computers and returns its exit code.
-// Without any, or with none reachable, it simply runs here.
-func Spread(args []string) (int, error) {
-	path, err := exec.LookPath(args[0])
-	if err != nil {
-		return 127, err
-	}
+const spreads = true
+
+// spread runs a command over the attached computers that have room and
+// returns its exit code. Without any it simply runs here. kind is where what
+// it learns about the command belongs.
+func spread(kind, path string, args []string) (int, error) {
 	c, err := client.New(client.Config{Queue: os.Getenv(contract.EnvQueue), Token: os.Getenv(contract.EnvToken), RetryOutput: io.Discard})
 	if err != nil {
 		c, err = client.Resolve("", client.Config{RetryOutput: io.Discard})
@@ -793,7 +793,7 @@ func Spread(args []string) (int, error) {
 	if err != nil {
 		return 126, err
 	}
-	h := &home{bodies: map[*worker]bool{}, running: map[int64]*child{}, here: map[string]time.Time{}, nhere: map[string]int{},
+	h := &home{command: kind, bodies: map[*worker]bool{}, running: map[int64]*child{}, here: map[string]time.Time{}, nhere: map[string]int{},
 		root: cwd, t0: time.Now(), last: time.Now(), tree: newTree(), places: len(myCPUs())}
 	if fixedPlaces >= 0 {
 		h.places = fixedPlaces
@@ -829,8 +829,28 @@ func Spread(args []string) (int, error) {
 	go h.seek(ctx, c, self)
 	go h.tend()
 	code, err := h.tr.run(path, args)
+	if h.loud {
+		h.where()
+	}
 	h.saveMemory(code)
 	return code, err
+}
+
+// where says where the command's processes ran, if not all here.
+func (h *home) where() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	all, on := 0, map[string]int{}
+	for _, e := range h.log {
+		if e.End == "ok" {
+			if all++; e.Where != "home" {
+				on[e.Where]++
+			}
+		}
+	}
+	for _, m := range slices.Sorted(maps.Keys(on)) {
+		h.say("%d of its %d processes ran on %s", on[m], all, m)
+	}
 }
 
 // wide is how many children whoever starts them should have under way at

@@ -204,6 +204,7 @@ func (p *pass) finish() contract.Plan {
 	}
 	p.prefetch()
 	p.idle()
+	p.spare()
 	p.replicas()
 	return p.out
 }
@@ -270,6 +271,28 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(ks)
 	return ks
+}
+
+// spare is what commands that already run may spread over: whole idle cores
+// of a machine that no waiting job could go to. Jobs always come first.
+func (p *pass) spare() {
+	p.out.Spare = map[string]int{}
+	for _, m := range p.machines {
+		if m.idle < 1 || m.block != nil || slices.ContainsFunc(p.waiting, func(j *job) bool {
+			if j.start != nil || j.v.Reason != nil || !j.v.Ready {
+				return false
+			}
+			for vi := range j.v.Variants {
+				if p.route(j, vi, m).never == "" {
+					return true
+				}
+			}
+			return false
+		}) {
+			continue
+		}
+		p.out.Spare[m.v.ID] = int(m.idle)
+	}
 }
 
 // idle lists each unused GPU, and each machine with a spare core, that a

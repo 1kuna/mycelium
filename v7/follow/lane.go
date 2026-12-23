@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/body"
@@ -219,9 +221,24 @@ func (ls Lanes) of(t contract.ExecutionTarget) *Lane {
 type Prober struct {
 	contract.Prober
 	Lanes  Lanes
+	Lent   *Lent
 	native env.ToolProbe
 	once   sync.Once
 	out    chan contract.HostSignal
+}
+
+// Lent is how many cores this machine's guests use for other machines'
+// commands. They go as soon as a job needs them, so they count as free.
+type Lent struct{ cores atomic.Uint64 }
+
+func (l *Lent) Set(cores float64) { l.cores.Store(math.Float64bits(cores)) }
+
+func (p *Prober) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	s, err := p.Prober.Sample(ctx, attempts, memory)
+	if p.Lent != nil {
+		s.FreeCPUs = min(s.FreeCPUs+math.Float64frombits(p.Lent.cores.Load()), float64(goruntime.NumCPU()))
+	}
+	return s, err
 }
 
 func (p *Prober) Signals() <-chan contract.HostSignal {

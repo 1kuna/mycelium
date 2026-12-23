@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"time"
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
@@ -70,9 +71,36 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		intel := &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Exe: exe, Call: api.Call}
 		intel.Start(ctx)
 		lanes := follow.Lanes{l, intel}
-		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
+		lent := &follow.Lent{}
+		if goruntime.GOARCH == "arm64" {
+			go spread(ctx, body.Lend{Machine: n.Host, Dir: filepath.Join(state, "lend"), Uses: lent.Set,
+				Report: func(ctx context.Context, b contract.Body) (l contract.Lent, err error) {
+					err = api.Call(ctx, "POST", "/api/bodies", b, &l)
+					return
+				}}, filepath.Join(state, body.Kernel))
+		}
+		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes, Lent: lent}
 	}
 	return r, cache, p
+}
+
+// spread lets commands that run elsewhere use what no job wants here, once a
+// donor has brought the guest's kernel.
+func spread(ctx context.Context, l body.Lend, kernel string) {
+	_ = os.MkdirAll(l.Dir, 0o700)
+	_ = os.Symlink(kernel, filepath.Join(l.Dir, body.Kernel))
+	for said := false; ctx.Err() == nil; {
+		if _, err := os.Stat(kernel); err == nil {
+			if err := body.Serve(ctx, l); err != nil && ctx.Err() == nil && !said {
+				said = true
+				log.Printf("worker: not lending to running commands: %v", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // outside drops hidden folders that hold open: what is lent on purpose

@@ -35,7 +35,8 @@ import (
 type Lend struct {
 	Machine string
 	Dir     string // its own folder: the guest's kernel, and homes' programs by digest
-	Report  func(context.Context, contract.Body) error
+	Report  func(context.Context, contract.Body) (contract.Lent, error)
+	Uses    func(cores float64) // hears each second what guests use, which goes when a job needs it
 }
 
 // Kernel is the guest kernel's name in Lend.Dir.
@@ -86,7 +87,8 @@ type host struct {
 	key    string
 	mu     sync.Mutex
 	guests map[string]*running
-	places int
+	places int // that others leave free here
+	lent   int // of which no waiting job wants, as the queue said last
 }
 
 type running struct {
@@ -136,7 +138,13 @@ func (h *host) report(ctx context.Context, b contract.Body) {
 		h.mu.Lock()
 		b.Places = h.places
 		h.mu.Unlock()
-		err := h.Report(ctx, b)
+		lent, err := h.Report(ctx, b)
+		h.mu.Lock()
+		h.lent = lent.Places
+		h.mu.Unlock()
+		if err == nil && lent.Places == 0 {
+			h.closeAll("") // a job wants the room; homes do that work again elsewhere
+		}
 		if err != nil && !failing && ctx.Err() == nil {
 			log.Printf("body: not announced: %v", err) // once per run of failures
 		}
@@ -299,7 +307,7 @@ func (h *host) control(g *running) {
 	r := bufio.NewReader(c)
 	for {
 		h.mu.Lock()
-		n := h.places
+		n := min(h.places, h.lent)
 		h.mu.Unlock()
 		if _, err := fmt.Fprintln(c, n); err != nil {
 			return
@@ -332,12 +340,12 @@ func (h *host) measure(ctx context.Context) {
 		if err != nil || t <= total {
 			continue
 		}
-		used := float64(b-busy) / float64(t-total) * cores
+		used, lent := float64(b-busy)/float64(t-total)*cores, 0.0
 		busy, total = b, t
 		free, _, err := probe.FreeRAM()
 		h.mu.Lock()
 		for id, g := range h.guests {
-			used -= g.busy
+			used, lent = used-g.busy, lent+g.busy
 			if g.users == 0 && !g.last.IsZero() && time.Since(g.last) > idleFor || err == nil && free < 1<<30 {
 				delete(h.guests, id)
 				go func() { <-g.ready; g.g.close() }()
@@ -346,6 +354,9 @@ func (h *host) measure(ctx context.Context) {
 		others += (max(used, 0) - others) / 3
 		h.places = max(int(math.Ceil(cores-others-0.5)), 0)
 		h.mu.Unlock()
+		if h.Uses != nil {
+			h.Uses(lent)
+		}
 	}
 }
 
