@@ -749,3 +749,56 @@ func TestReplicaEvalSharesCardAndKeepsSeparateOutcomes(t *testing.T) {
 		t.Fatalf("eval outcomes: %s, %s (%+v)", ok.State, killed.State, killed.ExecutionCause)
 	}
 }
+
+// Preempted work may never finish, so a job that outgrew its declaration
+// was charged too little on every attempt.
+func TestStoppedRunsRaiseDeclaredMemory(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	batch := xpuJob("batch", "experiment", "xpu:1")
+	batch.Preemptible = true
+	id := f.submit(batch).ID
+	for _, used := range []uint64{12 * gib, gib} {
+		f.until("batch running", m.runsAny(id))
+		m.attempt(id).foot = used
+		f.step()
+		incoming := f.submit(xpuJob("incoming", "production", "xpu:1")).ID
+		f.until("batch gives way", func() bool { return m.stopped(id) != nil })
+		if err := m.exit(id, 143, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("production running", m.runsAny(incoming))
+		if err := m.exit(incoming, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.until("batch running again", m.runsAny(id))
+	if got := m.attempt(id).launch.Expected["ram"]; got != 12*gib {
+		t.Fatalf("interrupted batch charged %d GiB, want its largest measured 12", got/gib)
+	}
+
+	// An engine that became ready, served nothing and was released has not
+	// shown what it needs with its turns running.
+	s := replicaSpec("first")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	s.ReplicaDrainSeconds = 1800
+	first := queueReplica(t, f, s).FanOut.Children[0]
+	f.until("engine starts", m.runsAny(first))
+	declared := m.attempt(first).launch.Expected["ram"]
+	m.attempt(first).foot = declared / 2
+	f.step()
+	if _, err := f.c.Cancel(f.ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	f.until("engine released", func() bool { return m.stopped(first) != nil })
+	if err := m.exit(first, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.SubmissionKey = "second"
+	second := queueReplica(t, f, s).FanOut.Children[0]
+	f.until("engine starts again", m.runsAny(second))
+	if got := m.attempt(second).launch.Expected["ram"]; got != declared {
+		t.Fatalf("engine that served nothing lowered its charge from %d to %d MiB", declared>>20, got>>20)
+	}
+}
