@@ -520,6 +520,11 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 					cache.add(ref.SHA256, cut.finish(ref.SizeBytes))
 					cut = nil
 				}
+				if ref.Executable {
+					if err := os.Chmod(part, 0o700); err != nil {
+						return fail("input_staging", "io_error", "", err)
+					}
+				}
 				return os.Rename(part, dest)
 			}
 			local = true
@@ -892,7 +897,7 @@ func verifyPart(path string, ref contract.FileRef) error {
 	if err != nil {
 		return err
 	}
-	if got != ref {
+	if !got.SameBytes(ref) {
 		return ErrIntegrity
 	}
 	return nil

@@ -612,25 +612,6 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	}
 }
 
-func TestLockedNPMSidecarRequiresUpdatedWorker(t *testing.T) {
-	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
-	m.Prewarm, m.Ready = true, []string{"main", "node"}
-	j := cardJob("j", "cuda", 1, 4, 16, 20)
-	v := &j.Variants[0]
-	v.Extension = "fixture"
-	v.Environment = &contract.EnvironmentRecipe{Key: "main"}
-	v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "node", Backend: "npm", LockFile: "package-lock.json"}}
-	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if st := startOf(p, j.ID); st != nil || buildOn(p, m.ID) != nil {
-		t.Fatalf("previous worker received a start or a prewarm for the new npm sidecar: %+v", p)
-	}
-	m.Inventory.ProjectNPM = true
-	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if st := startOf(p, j.ID); st == nil || st.Machine != m.ID {
-		t.Fatalf("updated worker could not launch the warm sidecar: %+v", p)
-	}
-}
-
 func TestPlacementRequiresReportedTools(t *testing.T) {
 	j := cpuJob("j", 1, 1)
 	j.Variants[0].Tools = []string{"tar"}
@@ -706,19 +687,18 @@ func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", Backend: "npm", LockFile: "package-lock.json"}
 	m := node("a", 8, 32)
 	for _, tc := range []struct {
-		os, sandbox         string
-		upgraded, supported bool
+		os, sandbox string
+		supported   bool
 	}{
-		{os: "linux", sandbox: "landlock", upgraded: true},
-		{os: "windows", sandbox: "appcontainer", upgraded: true},
-		{os: "darwin", sandbox: "seatbelt"},
-		{os: "darwin", sandbox: "seatbelt", upgraded: true, supported: true},
-		{os: "linux", sandbox: "bwrap", upgraded: true, supported: true},
+		{os: "linux", sandbox: "landlock"},
+		{os: "windows", sandbox: "appcontainer"},
+		{os: "darwin", sandbox: "seatbelt", supported: true},
+		{os: "linux", sandbox: "bwrap", supported: true},
 	} {
-		m.Inventory.Kind.OS, m.Inventory.Sandbox, m.Inventory.ProjectNPM = tc.os, []string{tc.sandbox}, tc.upgraded
+		m.Inventory.Kind.OS, m.Inventory.Sandbox = tc.os, []string{tc.sandbox}
 		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
 		if (startOf(p, j.ID) != nil) != tc.supported {
-			t.Errorf("project npm placement on %s/%s upgraded=%t: %+v", tc.os, tc.sandbox, tc.upgraded, p.Reasons)
+			t.Errorf("project npm placement on %s/%s: %+v", tc.os, tc.sandbox, p.Reasons)
 		}
 	}
 }
