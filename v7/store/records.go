@@ -43,7 +43,8 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
+	CarryTo         string    `json:"carry_to,omitempty"` // where its last stop meant it to carry on, until the next grant
+	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
@@ -230,6 +231,7 @@ type StopOrder struct {
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
 	For          string             `json:"for,omitempty"`
+	To           string             `json:"to,omitempty"` // the machine it is meant to carry on at
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }

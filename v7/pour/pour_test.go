@@ -742,8 +742,8 @@ func TestAPinnedJobLeavesOnlyPrivately(t *testing.T) {
 	}
 }
 
-// An unproven form never carries a job's result. It is tried on room nothing
-// else wants, once, and makes way for real work at no cost.
+// An unproven form never carries a job's result. Work that comes back has it
+// tried on room nothing else wants, once, and real work takes that room at once.
 func TestUnprovenFormsAreOnlyTried(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 16)))
@@ -754,6 +754,10 @@ func TestUnprovenFormsAreOnlyTried(t *testing.T) {
 	rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
 	j.v.Variants, j.run = append(j.v.Variants, rebuilt), append(j.run, 2*time.Hour)
 	w.submit(j)
+	if pl := New().Plan(w.snapshot()); len(pl.Trials) != 0 {
+		t.Fatalf("tried a form for work seen once: %+v", pl.Trials)
+	}
+	w.seen[w.key(j, 0, "gpu")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 3, Cores: 2, SaveTime: contract.Unknown}
 	s := w.snapshot()
 	pl := New().Plan(s)
 	if len(pl.Starts) != 1 || pl.Starts[0].Machine != "gpu" || len(pl.Trials) != 1 || pl.Trials[0].Machine != "mac" {

@@ -281,7 +281,11 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
+	for _, source := range a.MemorySources {
+		v.Guessed = v.Guessed || source == contract.MemoryGuess
+	}
 	if a.Stop != nil {
+		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
 		v.StopFor = a.Stop.For
 	} else {
@@ -479,7 +483,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work = q.work(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.YieldTo = j.YieldTo
+	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
@@ -657,7 +661,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
-	wj.YieldTo = ""
+	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
@@ -715,7 +719,10 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 		return
 	}
 	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
+	if sp.To != "" {
+		w.job(j.ID).CarryTo = sp.To
+	}
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {

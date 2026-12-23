@@ -954,7 +954,7 @@ func compareGrants(a, b *store.Attempt) int {
 
 // deliveryRoom builds a single fresh ledger for both start and builder
 // admission. Pending first offers are replayed in durable grant order.
-func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv contract.Inventory, pending map[contract.AttemptRef]bool, heads []string) (*plan.Delivery, []*store.Attempt, map[string][]*store.Attempt, *contract.MachineView) {
+func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv contract.Inventory, pending map[contract.AttemptRef]bool, heads []string) (contract.Delivery, []*store.Attempt, map[string][]*store.Attempt, *contract.MachineView) {
 	sample := c.Sample
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
@@ -1057,7 +1057,12 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
-	room := plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	var room contract.Delivery
+	if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
+		room = own.Delivery(w.now, q.policy, *mv, jobs)
+	} else {
+		room = plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	}
 	for id := range remote {
 		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
 	}
