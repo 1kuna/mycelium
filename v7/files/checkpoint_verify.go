@@ -30,7 +30,7 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 		return false, err
 	}
 	if f != nil {
-		_, err = verifyBlobFile(ctx, f, ref, nil, nil)
+		_, err = verifyBlobFile(ctx, f, ref, nil, nil, nil)
 		f.Close()
 		if !errors.Is(err, ErrIntegrity) {
 			return err == nil, err
@@ -49,7 +49,7 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 			if corrupt {
 				coldErr = s.repairCheckpoint(ctx, ref, cold)
 			} else {
-				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil)
+				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil, nil)
 			}
 			if coldErr == nil {
 				return true, nil

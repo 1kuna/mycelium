@@ -198,7 +198,7 @@ type RecordRetentionHealth struct {
 // copies, on its own disk and the NAS. Counts is absent until the first
 // comparison of both finishes.
 type FileCopiesHealth struct {
-	State      string          `json:"state"` // starting, copying, indexing, ready, waiting or paused
+	State      string          `json:"state"` // starting, copying, indexing, checking, ready, waiting or paused
 	Reason     string          `json:"reason,omitempty"`
 	LastCopied time.Time       `json:"last_copied,omitzero"`
 	Counts     *FileCopyCounts `json:"counts,omitempty"`
@@ -209,7 +209,9 @@ type FileCopyCounts struct {
 	OneCopy            int   `json:"one_copy"`
 	QueueDiskOnly      int   `json:"queue_disk_only"`
 	QueueDiskOnlyBytes int64 `json:"queue_disk_only_bytes"`
-	NASOnly            int   `json:"nas_only"`             // the queue's disk needed the room
+	NASOnly            int   `json:"nas_only"` // the queue's disk needed the room
+	WorkerOnly         int   `json:"worker_only,omitempty"`
+	Unchecked          int   `json:"unchecked,omitempty"`  // found on the NAS and not read back yet
 	NoCopy             int   `json:"no_copy,omitempty"`    // indexed, and found nowhere
 	Unreadable         int   `json:"unreadable,omitempty"` // the queue's disk could not read its copy
 	Unindexed          int   `json:"unindexed,omitempty"`  // on the NAS without an index row, to be given one

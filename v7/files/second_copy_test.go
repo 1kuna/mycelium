@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -113,20 +114,224 @@ func TestEveryFileGetsASecondCopyWithoutDiskPressure(t *testing.T) {
 	}
 }
 
-func TestUnreadableLocalFileDoesNotStopTheBacklog(t *testing.T) {
-	s, c, _, _ := secondCopies(t)
-	bad, good := store(t, s, "rots on disk"), store(t, s, "still fine")
-	writeFile(t, s.blobPath(bad.SHA256), []byte("ROTS on disk"))
-	copyAll(t, c)
-	if n := counts(t, c); n.Unreadable != 1 || n.OneCopy != 1 {
-		t.Fatalf("health hid the damaged file: %+v", n)
+func TestUnreadableLocalFileDoesNotStopTheRest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(t *testing.T, path string)
+	}{
+		{"wrong bytes", func(t *testing.T, path string) { writeFile(t, path, []byte("ROTS on disk")) }},
+		{"open fails", func(t *testing.T, path string) {
+			if err := errors.Join(os.Remove(path), os.Symlink(path, path)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		for _, pressure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, pressure %v", tc.name, pressure), func(t *testing.T) {
+				s, c, _, clock := secondCopies(t)
+				copyAll(t, c)
+				bad, good := store(t, s, "rots on disk"), store(t, s, "still fine")
+				tc.spoil(t, s.blobPath(bad.SHA256))
+				if pressure {
+					forceCold(s)
+				}
+				var tries int
+				disk := c.disk
+				c.disk = func(root *os.Root) (uint64, uint64, error) { tries++; return disk(root) }
+				for range 10 {
+					clock.Advance(time.Minute)
+					copyAll(t, c)
+				}
+				if n := counts(t, c); n.Unreadable != 1 || n.NoCopy != 1 || n.OneCopy != 0 {
+					t.Fatalf("health hid the damaged file: %+v", n)
+				}
+				if _, err := os.Stat(blobPath(c.path, good.SHA256)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(blobPath(c.path, bad.SHA256)); !missing(err) {
+					t.Fatalf("damaged bytes reached the share: %v", err)
+				}
+				if tries > 2 {
+					t.Fatalf("started %d copies of two files in ten minutes", tries)
+				}
+			})
+		}
 	}
-	if _, err := os.Stat(blobPath(c.path, good.SHA256)); err != nil {
+}
+
+func TestFoundCopiesCountOnceReadBack(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	fine, rotten := store(t, s, "fine"), store(t, s, "good bytes")
+	lost := refOf([]byte("only here"))
+	index.coldInventory = append(index.coldInventory, lost)
+	writeFile(t, blobPath(c.path, fine.SHA256), []byte("fine"))
+	writeFile(t, blobPath(c.path, rotten.SHA256), []byte("GOOD bytes"))
+	writeFile(t, blobPath(c.path, lost.SHA256), []byte("ONLY here"))
+	if err := c.scan(t.Context(), noPause); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(blobPath(c.path, bad.SHA256)); !missing(err) {
-		t.Fatalf("damaged bytes reached the share: %v", err)
+	if n := counts(t, c); n.Unchecked != 3 || n.OneCopy != 3 {
+		t.Fatalf("copies counted by name alone: %+v", n)
 	}
+	copyAll(t, c)
+	if n := counts(t, c); n != (contract.FileCopyCounts{Files: 3, NoCopy: 1}) {
+		t.Fatalf("after reading back: %+v", n)
+	}
+	if got, err := os.ReadFile(blobPath(c.path, rotten.SHA256)); err != nil || string(got) != "good bytes" {
+		t.Fatalf("damaged copy was not replaced: %q, %v", got, err)
+	}
+
+	// A restarted queue remembers. One that lost its disk does not.
+	reads := func(s *Store) (n int) {
+		c := s.WithColdTier(c.path, "", 1, index, c.clock, nil)
+		c.disk = func(*os.Root) (uint64, uint64, error) { return 9000, 10000, nil }
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+			n++
+			return verify(root, path, ref, ctx, t)
+		}
+		copyAll(t, c)
+		return n
+	}
+	if n := reads(s); n != 1 { // the bad one, which has no local bytes to replace it
+		t.Errorf("a restart read %d copies back", n)
+	}
+	empty, err := OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty.disk = roomy
+	if n := reads(empty); n != 3 {
+		t.Errorf("a new disk read %d copies back", n)
+	}
+}
+
+// Reading old copies back can take days, so a new file must not wait for
+// even one of them.
+func TestNewFilesGoBeforeReadingOldOnesBack(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
+	old := store(t, s, strings.Repeat("o", 4*mib))
+	writeFile(t, blobPath(c.path, old.SHA256), []byte(strings.Repeat("o", 4*mib)))
+	var fresh contract.FileRef
+	var armed bool
+	c.clock = landingClock{clock, &armed, func() { fresh = store(t, s, "new result") }}
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+		armed = ref == old
+		err := verify(root, path, ref, ctx, turn)
+		if ref != old {
+			return err
+		}
+		if _, missing := os.Stat(blobPath(c.path, fresh.SHA256)); missing != nil {
+			t.Errorf("the new file waited for the whole check: %v", missing)
+		}
+		return err
+	}
+	copyAll(t, c)
+	if n := counts(t, c); fresh == (contract.FileRef{}) || n != (contract.FileCopyCounts{Files: 2}) {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// landingClock calls land once, the first time it is read after arming.
+type landingClock struct {
+	contract.Clock
+	armed *bool
+	land  func()
+}
+
+func (c landingClock) Now() time.Time {
+	if *c.armed {
+		*c.armed = false
+		c.land()
+	}
+	return c.Clock.Now()
+}
+
+func TestReuploadDuringExpiryKeepsItsCopy(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	ref := store(t, s, "stored again")
+	copyAll(t, c)
+	open := c.open
+	c.open = func() (*os.Root, error) {
+		c.open = open
+		store(t, s, "stored again") // after the local unlink, before the share's
+		return open()
+	}
+	if err := s.Remove(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if n := counts(t, c); n.Files != 1 || n.QueueDiskOnly != 1 {
+		t.Fatalf("lost sight of the new upload: %+v", n)
+	}
+	clock.Advance(time.Minute)
+	copyAll(t, c)
+	if _, err := os.Stat(blobPath(c.path, ref.SHA256)); err != nil || counts(t, c).OneCopy != 0 {
+		t.Fatalf("new upload has no second copy: %v, %+v", err, counts(t, c))
+	}
+}
+
+func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	ref := refOf([]byte("wheel"))
+	put := func(s *Store) {
+		t.Helper()
+		if err := s.putProjectWheel(t.Context(), strings.NewReader("wheel"), s.projectWheelPath(wheelScope("p"), ref.SHA256), ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(s)
+	copyAll(t, c)
+	if n := counts(t, c); n != (contract.FileCopyCounts{Files: 1}) {
+		t.Fatalf("after copying: %+v", n)
+	}
+	fresh, err := OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.disk = roomy
+	c = fresh.WithColdTier(c.path, "", 1, index, clock, nil)
+	check := func() {
+		t.Helper()
+		if ok, err := fresh.ProjectWheelPresent("p", ref); !ok || err != nil {
+			t.Fatalf("wheel present = %v, %v", ok, err)
+		}
+		if ok, err := fresh.ProjectWheelPresent("other", ref); ok || err != nil {
+			t.Fatalf("another project sees the wheel: %v, %v", ok, err)
+		}
+	}
+	check() // from the share, at once
+	copyAll(t, c)
+	if n := counts(t, c); n != (contract.FileCopyCounts{Files: 1}) {
+		t.Fatalf("wheel did not return to the queue's disk: %+v", n)
+	}
+	c.open = func() (*os.Root, error) { return nil, unavailable() }
+	if got, err := os.ReadFile(fresh.projectWheelPath(wheelScope("p"), ref.SHA256)); err != nil || string(got) != "wheel" {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
+// An empty disk makes "migrate" import the former release's expiry markers
+// again. Files the index still names must stay readable.
+func TestOldExpiryMarkersDoNotHideIndexedFiles(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	ref := refOf([]byte("still named"))
+	index.coldInventory = append(index.coldInventory, ref)
+	writeFile(t, blobPath(c.path, ref.SHA256), []byte("still named"))
+	writeFile(t, blobPath(c.path, ref.SHA256)+".expired", nil)
+	if err := os.MkdirAll(filepath.Join(c.path, "uploads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RestoreUploads(); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, s, ref, "still named")
+	if err := c.restoreUploads(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, s, ref, "still named")
 }
 
 func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
@@ -136,8 +341,8 @@ func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
 	forceCold(s)
 	clock.Advance(coldMinAge)
 	verify := c.verify
-	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
-		if err := verify(root, path, ref, ctx); err != nil {
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+		if err := verify(root, path, ref, ctx, t); err != nil {
 			return err
 		}
 		// The share goes away after its copy passed every check.

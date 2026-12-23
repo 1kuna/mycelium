@@ -115,9 +115,9 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				verify := c.verify
-				c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
+				c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 					if step == "verified" {
-						if err := verify(root, path, ref, ctx); err != nil {
+						if err := verify(root, path, ref, ctx, t); err != nil {
 							return err
 						}
 					}
@@ -168,10 +168,10 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	verify := c.verify
-	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 		close(entered)
 		<-release
-		return verify(root, path, ref, ctx)
+		return verify(root, path, ref, ctx, t)
 	}
 	finished := make(chan error, 1)
 	go func() {
@@ -205,8 +205,9 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
 	c.flush = func(*os.Root, string) error { return fs.ErrPermission }
-	if n, _, err := c.demote(t.Context(), noPause); n != 0 || !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("read-only demoted %d, %v", n, err)
+	runCold(t, c, 0)
+	if _, counted := c.copies.cold(ref.SHA256); counted {
+		t.Fatal("a copy the share would not flush was counted")
 	}
 	readBlob(t, s, cold, "already in cold storage")
 	assertHot(t, s, ref, true)

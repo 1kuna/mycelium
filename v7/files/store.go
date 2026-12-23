@@ -249,7 +249,7 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 	var hot os.FileInfo
 	f, err := os.Open(path)
 	if err == nil {
-		hot, err = verifyBlobFile(ctx, f, ref, nil, nil)
+		hot, err = verifyBlobFile(ctx, f, ref, nil, nil, nil)
 		err = errors.Join(err, f.Close())
 	}
 	corruptHot := errors.Is(err, ErrIntegrity) && hot != nil && hot.Mode().IsRegular()
@@ -546,7 +546,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) err
 	}
 	s.index.landed(ref)
 	if s.cold != nil {
-		s.cold.copies.landed(ref)
+		s.cold.copies.landed(blobFile(ref))
 	}
 	return nil
 }

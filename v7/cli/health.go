@@ -154,7 +154,7 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 			for _, bad := range []struct {
 				count int
 				what  string
-			}{{n.NoCopy, "have no copy"}, {n.Unreadable, "can't be read on the queue's disk"}, {n.Unindexed, "found on the NAS await an index row"}} {
+			}{{n.Unchecked, "found on the NAS are not checked yet"}, {n.WorkerOnly, "are only on a worker"}, {n.NoCopy, "have no good copy"}, {n.Unreadable, "can't be read on the queue's disk"}, {n.Unindexed, "found on the NAS await an index row"}} {
 				if bad.count > 0 {
 					fmt.Fprintf(&text, ", %d %s", bad.count, bad.what)
 				}

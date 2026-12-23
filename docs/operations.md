@@ -794,27 +794,39 @@ minute while smaller ones are still copied. Other NAS writers can still
 consume free space.
 
 Files are copied in this order: the newest checkpoints of unfinished jobs,
-then files as they land, then older files. Once an hour the queue compares its
-index with the names and sizes on both disks, so a copy that disappears is
-made again.
+then files as they land, then older files. Project wheels are copied the same
+way. Once an hour the queue compares its index with the names and sizes on
+both disks, so a copy that disappears is made again.
+
+A file the queue finds on the share counts as a copy only after the queue has
+read it back once and its SHA-256 matched. A damaged one is made again from
+the local file. This reading comes after all copying, and new files are copied
+in between. The results are kept in `file-store.checked` beside the database,
+so a restart doesn't read everything again. A file that can't be read or
+written is skipped until the next hourly comparison and doesn't hold up the
+others.
 
 `myce health` reports the state on its `File copies` line, and
 `myce health --json` under `file_copies`:
 
-- `one_copy` counts files with only one durable copy. It is the sum of the
-  next two. A file kept by two machines without a NAS isn't counted.
+- `one_copy` counts files with at most one copy known to be good. It is the sum of the
+  next four. A file kept by two machines without a NAS isn't counted.
 - `queue_disk_only` counts files still waiting for their copy. It reaches
   zero when the backlog is done and rises briefly as new files land.
 - `nas_only` counts files whose local copy was removed because the queue's
   disk needed the room. They stay at one copy until they expire.
-- `no_copy` counts files the index names and neither disk has.
+- `unchecked` counts files whose copy on the share was found there and hasn't
+  been read back yet, with or without a local copy.
+- `worker_only` counts files kept only by one worker.
+- `no_copy` counts files the index names that have no good copy anywhere.
 - `unreadable` counts files the queue's disk couldn't read back. They are
   skipped, logged and tried again every hour.
 - `unindexed` counts files on the share that the index doesn't name yet.
 
 Copying runs at idle I/O priority on Linux and rests after each MiB for as
-long as that MiB took, so it slows down when the disk or share is busy. It
-doesn't rest while uploads are waiting for local room. Set
+long as that MiB took to reach the share's storage, so it slows down when the
+disk or share is busy. Only copies that make room for waiting uploads skip the
+rests. Set
 `nas_copy_bytes_per_second` in the same file for a fixed ceiling as well. One
 budget covers these copies, the queue backup and legacy upload recovery. The
 queue reads it at startup, and an omitted or zero value sets no ceiling. Use
@@ -823,11 +835,25 @@ before the first backlog is copied.
 
 #### Restore after losing the queue's disk
 
-[Restore the database](#schedule-backups-of-a-terminal-queue) from
-`queue-backup.bin` onto an empty local store, install the same
-`file-store.json`, mount the share, then start the queue. Files are served
-from the share at once. Jobs resume from the checkpoint the backup knows,
-which can be up to one backup interval old.
+Have these ready before you start. Everything except the backup image comes
+from your private configuration inventory:
+
+- `queue-backup.bin`, from the backup directory on the independent mount;
+- `member.json` and `retired.json`, which `restore-backup` needs in the member
+  directory;
+- `file-store.json`, without `"migrate": true`. That setting belongs to a
+  finished cutover and would import old upload sessions and expiry markers
+  again;
+- `queue-backup.json`, so backups continue;
+- `queue.db` and `seed.db`, only for an image published before converted
+  history was verified.
+
+[Restore the database](#schedule-backups-of-a-terminal-queue) onto an empty
+local store, install the configuration, mount the share, then start the queue.
+Files are served from the share at once. Every copy is read back once, because
+the record of earlier checks was on the lost disk, so `unchecked` starts high
+and falls. Jobs resume from the checkpoint the backup knows, which can be up
+to one backup interval old.
 
 Files stored after the backup are on the share without an index row. The queue
 verifies each one, logs it and gives it a row, so it can be read or named again
