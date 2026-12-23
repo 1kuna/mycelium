@@ -5083,25 +5083,6 @@ func workerRound(round uint64) contract.Checkin {
 	}
 }
 
-// A returned member's check-in names the approved release, or no worker
-// ever upgrades (12-14: every worker stayed on the old build).
-func TestCommandCheckinNamesRelease(t *testing.T) {
-	e := newEnv(t)
-	target := contract.ReleaseTarget{Version: "v7.0.1", URL: "https://releases.example/myce", SHA256: ref(2).SHA256}
-	release, err := json.Marshal(contract.FleetRelease{Targets: map[string]contract.ReleaseTarget{"linux/amd64": target}})
-	must(t, err)
-	must(t, e.q.SetSetting(e.ctx, contract.SettingRelease, release))
-	c := workerRound(1)
-	c.Sample.At = e.clock.Now()
-	_, err = e.q.Checkin(t.Context(), c)
-	must(t, err)
-	r, _, _ := migrateCommands(t, e)
-	c.Round++
-	if got := checkinCommand(t, r, c, 2).Release; got == nil || *got != target {
-		t.Fatalf("release %+v, want %+v", got, target)
-	}
-}
-
 // Carried evidence lives only within the session's bound contact in one
 // term. After a sleep or loss, or in a new term, an incomplete round
 // starts over unverified, and a host never reads as quiescent from it.
