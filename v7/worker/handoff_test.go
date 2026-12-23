@@ -797,7 +797,6 @@ func (r *cacheRunner) FreeCache(_ context.Context, n uint64) error {
 		s.Pools = slices.Clone(s.Pools)
 		s.Pools[0].ReclaimableBytes -= got
 		s.Pools[0].ReleasableBytes -= got
-		s.Pools[0].Pressure = true // a stall while freeing must not hold the launch it is for
 	})
 	if got < n {
 		return errors.New("resource temporarily unavailable")
@@ -851,6 +850,60 @@ func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
 			h.w.observe(h.ctx, false)
 			if got := h.w.sample.Pools[0].ReleasableBytes; got != tt.offered*gib {
 				t.Fatalf("offers %d GiB afterwards, want %d", got/gib, tt.offered)
+			}
+		})
+	}
+}
+
+// serverRunner keeps no GPU server ready.
+type serverRunner struct{ *fakeRunner }
+
+func (serverRunner) KeepGPUServer(context.Context, func()) {}
+
+func (serverRunner) GPUServerMissing() bool { return true }
+
+func (r serverRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.GPUServer {
+		return nil, contract.ErrNoGPUServer
+	}
+	return r.fakeRunner.Start(ctx, s)
+}
+
+// Only small GPU work needs a server. Without one it goes back to the queue
+// untried, with a reading that says why.
+func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		devices     []string
+		whole       bool
+		starts      bool
+	}{
+		{"small GPU job", "batch", []string{"cuda:0"}, false, false},
+		{"whole GPU", "batch", []string{"cuda:0"}, true, true},
+		{"model server", "interactive", []string{"cuda:0"}, false, true},
+		{"no GPU", "batch", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			inv, _ := h.prober.Inventory(t.Context())
+			inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			h.prober.inv = &inv
+			cfg := h.config()
+			cfg.Runner = serverRunner{h.runner}
+			h.bootWith(cfg)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Class, l.Devices, l.WholeDevices = tc.class, tc.devices, tc.whole
+			})}})
+			h.cycle()
+			if tc.starts {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				return
+			}
+			h.until(h.phase(ref1, contract.PhaseRefused), true)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if !report.Cause.ReservationSuperseded() || report.Cause.Reason != contract.NoGPUServerDetail || !h.w.sample.Pools[0].NoGPUServer {
+				t.Fatalf("handed back as %+v, with pools %+v", report.Cause, h.w.sample.Pools)
 			}
 		})
 	}

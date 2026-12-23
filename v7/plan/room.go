@@ -835,6 +835,12 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 	return false
 }
 
+// noServer says whether r would find no GPU server to start on at d.
+func (m *machine) noServer(d *device, r *route) bool {
+	return d.d.UnifiedCUDA() && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.wholeDev) &&
+		slices.ContainsFunc(m.v.Sample.Pools, func(p contract.Pool) bool { return p.NoGPUServer })
+}
+
 // A resend or local launch is already in holders and charged to slack.
 func (m *machine) heldCUDAFits(devices []string) bool {
 	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
@@ -852,6 +858,9 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
+	if m.noServer(d, r) {
+		return false
+	}
 	for _, h := range m.holders {
 		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
 			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {
