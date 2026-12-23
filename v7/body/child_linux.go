@@ -125,6 +125,12 @@ func inside() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE)
 	must("mounts", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	must("proc", unix.Mount("proc", s.Root+"/proc", "proc", unix.MS_NOSUID, ""))
+	var group *os.File
+	if s.Group != "" {
+		var err error
+		group, err = os.Open(s.Group)
+		must("group", err)
+	}
 	must("sys", unix.Mount("/sys", s.Root+"/sys", "", unix.MS_BIND, ""))
 	must("sys", unix.Mount("", s.Root+"/sys", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""))
 	must("dev", devices(s.Root+"/dev"))
@@ -147,6 +153,9 @@ func inside() {
 		gs[i] = uint32(g)
 	}
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID), Groups: gs}}
+	if group != nil { // this process stays outside, to say how it ended
+		c.SysProcAttr.UseCgroupFD, c.SysProcAttr.CgroupFD = true, int(group.Fd())
+	}
 	must("start", c.Start())
 	pr.Close()
 	_, _ = pw.Write(spec)

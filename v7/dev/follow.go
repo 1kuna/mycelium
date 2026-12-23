@@ -33,13 +33,17 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 	state := filepath.Join(n.StateRoot, "follow")
 	switch goruntime.GOOS {
 	case "linux":
+		environments, ok := cache.(*env.Cache)
+		if !ok {
+			return r, cache, p
+		}
 		home, _ := os.UserHomeDir()
 		hidden, credentials := hiddenPaths(home, n)
-		environments := filepath.Join(n.CacheRoot, "environments")
-		open := append(append([]string{environments}, n.ReadRoots...), n.ExecRoots...)
+		tree := filepath.Join(n.CacheRoot, "environments")
+		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
 		go func() {
-			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: cache, Version: cfg.Version,
-				Hidden: append(append(credentials, env.ProjectWheelCache(environments)), outside(hidden, environments)...),
+			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
+				Hidden: append(append(credentials, env.ProjectWheelCache(tree)), outside(hidden, tree)...),
 				Report: func(ctx context.Context, b contract.Body) error {
 					return api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
 				}})

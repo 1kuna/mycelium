@@ -252,7 +252,8 @@ func (r *route) sizeHost() {
 	if minimum > r.est.PeakHost && !r.j.v.LegacyPlan {
 		r.est.HostSource = contract.MemoryMinimum
 	}
-	r.host = clampBytes(max(minimum, r.est.PeakHost))
+	lane, _ := r.m.v.Inventory.Lane(v.Target)
+	r.host = clampBytes(contract.AddBytes(max(minimum, r.est.PeakHost), lane.GuestRAM))
 	r.cores = max(r.est.Cores, float64(v.MinCPUCores))
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
@@ -263,7 +264,6 @@ func (r *route) sizeHost() {
 		r.scratch = clampBytes(r.writes.state)
 	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
-	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
 }
 

@@ -35,8 +35,13 @@ func TestBring(t *testing.T) {
 	if l, err := os.Readlink(back + "/link"); err != nil || l != "/etc/passwd" {
 		t.Errorf("a link must stay one, so the worker refuses it: %q, %v", l, err)
 	}
-	write(t, work+"/Out.txt", "other")
-	if err := bring(work, work, back, []string{"*.txt"}); err == nil {
-		t.Error("two names this disk may not tell apart were brought back as one")
+	write(t, work+"/Out.txt", "other") // this disk tells them apart, so both come
+	if err := bring(work, work, back, []string{"*.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{"/out.txt": "result", "/Out.txt": "other"} {
+		if b, err := os.ReadFile(back + p); err != nil || string(b) != want {
+			t.Errorf("%s: %q, %v", p, b, err)
+		}
 	}
 }

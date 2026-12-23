@@ -75,7 +75,15 @@ func InGuest(c io.ReadWriteCloser) {
 			}
 		}
 	}()
-	end, opened, err := run(home, q, in, say)
+	var end body.Ending
+	var opened []string
+	var err error
+	if q.Limit != 0 {
+		q.Child.Group, err = body.Limit(q.Limit)
+	}
+	if err == nil {
+		end, opened, err = run(home, q, in, say)
+	}
 	if err != nil {
 		end = body.Ending{Why: "guest: " + err.Error()}
 	}
@@ -83,7 +91,7 @@ func InGuest(c io.ReadWriteCloser) {
 	u := measure()
 	say(said{Use: &u})
 	unix.Sync()
-	say(said{End: &end, Opened: opened, OOM: oomKills() > 0})
+	say(said{End: &end, Opened: opened, OOM: oomKills() > 0, Limit: body.Limited(q.Child.Group)})
 }
 
 const disk = body.Room + "/disk"
@@ -111,8 +119,17 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 		}
 		c.Bind = append(c.Bind, [2]string{at, d})
 	}
-	for _, b := range q.Binds {
-		c.Bind = append(c.Bind, [2]string{filepath.Join(shared, b[0]), b[1]})
+	over := make(chan struct{})
+	saved := make(chan error, 1)
+	saved <- nil
+	if q.Saves != "" {
+		s, err := newSaves(disk+"/saves", filepath.Join(shared, q.Theirs), c.UID, c.GID)
+		if err != nil {
+			return end, nil, fmt.Errorf("its earlier save: %w", err)
+		}
+		c.Bind = append(c.Bind, [2]string{disk + "/saves", q.Saves})
+		<-saved
+		go func() { saved <- s.keep(over, v) }()
 	}
 	c.Emit = func(o body.Out) { o.Data = bytes.Clone(o.Data); say(said{Out: &o}) }
 	c.Started = func(send func(syscall.Signal)) {
@@ -151,7 +168,6 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 			notes, at = own, strings.TrimPrefix(q.Notes, o)
 		}
 	}
-	over := make(chan struct{})
 	told := make(chan struct{})
 	go func() {
 		defer close(told)
@@ -172,9 +188,15 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 	close(over)
 	<-told
 	opened, _ = v.Seen()
+	switch err := <-saved; {
+	case errors.Is(err, errNames):
+		return body.Ending{Why: "its save: " + err.Error(), Closed: true}, opened, nil
+	case err != nil && (end.Code != 0 || end.Signal != 0): // it may have ended for the sake of that save
+		return end, opened, fmt.Errorf("its last save: %w", err)
+	}
 	if end.Why == "" {
 		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], shared+"/0", q.Bring)
-		if errors.Is(err, errCase) {
+		if errors.Is(err, errNames) {
 			return body.Ending{Why: err.Error(), Closed: true}, opened, nil
 		}
 		if err != nil {

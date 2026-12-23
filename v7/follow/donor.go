@@ -40,7 +40,10 @@ type Lend struct {
 	State   string   // where its identity and what it learned stay
 	Open    []string // besides the system: environments, and folders its owner opened to jobs
 	Hidden  []string
-	Envs    contract.Environments
+	Envs    interface {
+		contract.Environments
+		Hold(key string) bool // for a use that is already under way
+	}
 	Version string
 	Report  func(context.Context, contract.Body) error
 }
@@ -118,7 +121,7 @@ func Serve(ctx context.Context, l Lend) error {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		m.ServeHTTP(w, r)
+		m.ServeHTTP(&whileHeld{ResponseWriter: w, held: func() bool { return d.holds(r.Header.Get(loansHeader)) }}, r)
 	})}
 	ended := make(chan bool)
 	context.AfterFunc(ctx, func() { // whoever just got an answer should have all of it
@@ -153,6 +156,40 @@ func Serve(ctx context.Context, l Lend) error {
 	}
 	<-ended
 	return nil
+}
+
+// whileHeld answers a job only as long as the environments it uses are held
+// for it. In one that is being cleaned away, every file it needs would look
+// like one that never was.
+type whileHeld struct {
+	http.ResponseWriter
+	held func() bool
+	told bool
+}
+
+func (w *whileHeld) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *whileHeld) Write(b []byte) (int, error) {
+	if !w.held() {
+		if !w.told {
+			w.told = true
+			w.WriteHeader(http.StatusGone)
+		}
+		return 0, errGone
+	}
+	w.told = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (d *donor) holds(names string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for name := range strings.SplitSeq(names, ",") {
+		if _, ok := d.lends[name]; !ok && name != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func ask(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -274,10 +311,7 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		p.Loan = rand.Text()
 		d.mu.Lock()
-		if d.lends == nil {
-			d.lends = map[string]lends{}
-		}
-		d.lends[p.Loan] = lends{act.Key, time.Now()}
+		d.lend(p.Loan, act.Key)
 		d.mu.Unlock()
 	}
 	if err != nil {
@@ -298,8 +332,15 @@ func (d *donor) release(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// returned ends the loans that over picks. One from before this worker started
-// is not among them: another job may hold the same environment now.
+// lend notes a loan of what is held already.
+func (d *donor) lend(name, key string) {
+	if d.lends == nil {
+		d.lends = map[string]lends{}
+	}
+	d.lends[name] = lends{key, time.Now()}
+}
+
+// returned ends the loans that over picks.
 func (d *donor) returned(over func(name string, l lends) bool) {
 	var keys []string
 	d.mu.Lock()
@@ -315,20 +356,24 @@ func (d *donor) returned(over func(name string, l lends) bool) {
 	}
 }
 
+// renew goes on with loans, those this worker doesn't know included: it may
+// have started since. It answers whether all of them are still there to lend.
 func (d *donor) renew(w http.ResponseWriter, r *http.Request) {
-	var names []string
-	if !ask(w, r, &names) {
+	var loans []Loan
+	if !ask(w, r, &loans) {
 		return
 	}
+	all := true
 	d.mu.Lock()
-	for _, n := range names {
-		if l, ok := d.lends[n]; ok {
-			l.at = time.Now()
-			d.lends[n] = l
+	for _, l := range loans {
+		if _, ok := d.lends[l.Name]; ok || d.Envs.Hold(l.Key) {
+			d.lend(l.Name, l.Key)
+		} else {
+			all = false
 		}
 	}
 	d.mu.Unlock()
-	answer(w, true)
+	answer(w, all)
 }
 
 // open reports whether p may be read from elsewhere. Someone on their way to
@@ -547,6 +592,11 @@ func (d *donor) used(w http.ResponseWriter, r *http.Request) {
 	if !ask(w, r, &q) {
 		return
 	}
+	d.learn(q)
+	answer(w, true)
+}
+
+func (d *donor) learn(q usedAsk) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := d.memory(q.Kind)
@@ -563,5 +613,4 @@ func (d *donor) used(w http.ResponseWriter, r *http.Request) {
 			_ = os.Rename(tmp, p)
 		}
 	}
-	answer(w, true)
 }

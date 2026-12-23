@@ -5,6 +5,7 @@ package follow
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -79,6 +80,10 @@ func TestEverythingIsHereFirst(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // the donor can't be asked any more
 	s := newShelf(ctx, d, p)
+	if s.uses, err = opens(p.Cache); err != nil {
+		t.Fatal(err)
+	}
+	defer s.uses.Close()
 	if err := s.remember(p.Known); err != nil {
 		t.Fatal(err)
 	}
@@ -88,10 +93,13 @@ func TestEverythingIsHereFirst(t *testing.T) {
 			t.Fatalf("%s: %v", f, err)
 		}
 		n, err := s.place(root+f, l.Ents[filepath.Base(f)].Sig())
-		got, _ := os.ReadFile(filepath.Join(p.Cache, n))
+		got, _ := os.ReadFile(filepath.Join(s.dir, n))
 		if err != nil || string(got) != want {
 			t.Errorf("%s: %d of %d bytes, %v", f, len(got), len(want), err)
 		}
+	}
+	if n := len(inUse(p.Cache)); n != 5 {
+		t.Errorf("cleaning leaves %d files alone, not the 5 a running job has opened", n)
 	}
 	if es, _ := os.ReadDir(p.Cache); len(es) != 5 {
 		t.Errorf("%d files came, not just the 5 it needs", len(es))
@@ -278,6 +286,7 @@ type lent struct {
 	contract.Environments
 	mu   sync.Mutex
 	held map[string]int
+	gone bool // cleaned away
 }
 
 func (l *lent) uses() int { l.mu.Lock(); defer l.mu.Unlock(); return l.held["env"] }
@@ -287,6 +296,15 @@ func (l *lent) Prepare(context.Context, contract.EnvRequest) (contract.Activatio
 	defer l.mu.Unlock()
 	l.held["env"]++
 	return contract.Activation{Key: "env"}, nil
+}
+
+func (l *lent) Hold(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.gone {
+		l.held[key]++
+	}
+	return !l.gone
 }
 
 func (l *lent) Release(keys ...string) {
@@ -324,6 +342,32 @@ func TestALoanEndsOnce(t *testing.T) {
 	silent.returned(func(_ string, l lends) bool { return time.Since(l.at) > unsaid })
 	if n := is.uses(); n != 0 || len(silent.lends) != 1 {
 		t.Errorf("%d jobs hold it, %d loans", n, len(silent.lends))
+	}
+}
+
+// A donor that restarted holds the environment again as soon as a job asks.
+// Once it is cleaned away, no answer says that a file in it never was.
+func TestARestartedDonorKeepsItsLoans(t *testing.T) {
+	root := t.TempDir()
+	write(t, root+"/a", "a")
+	envs := &lent{held: map[string]int{}}
+	loans := []Loan{{"one", "env"}}
+	d := serve(t, Lend{State: t.TempDir(), Open: []string{root}, Envs: envs}).of(loans)
+	var l body.Listing
+	if err := d.call(t.Context(), routeList, root, &l); err != nil || l.Ents["a"] == nil || envs.uses() != 1 {
+		t.Fatalf("%v, %v, %d uses", err, l.Ents, envs.uses())
+	}
+	giveBack(d.of(nil), loans)
+	envs.gone = true
+	s := newShelf(t.Context(), d, Plan{Cache: t.TempDir()})
+	var lost error
+	s.lost = func(err error) { lost = err }
+	l2, err := s.list(root)
+	if known := (*contract.CauseError)(nil); err == nil || !errors.As(lost, &known) || !strings.Contains(known.Cause.Reason, "cleaned it away") {
+		t.Errorf("%+v, %v, %v", l2, err, lost)
+	}
+	if err := fetch(t.Context(), d, Plan{Kind: "k", Roots: []string{root}, Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known"}); err == nil {
+		t.Error("an environment that is gone was brought")
 	}
 }
 

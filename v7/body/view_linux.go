@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -219,14 +220,19 @@ func (v *View) open(p, sig string) (*os.File, error) {
 	}
 	v.opened[p] = true
 	v.mu.Unlock()
-	for range 3 { // room may be made between placing and opening
-		at, err := v.home.Place(p, sig)
-		if err != nil {
-			return nil, err
-		}
-		if f, err := os.Open(at); !errors.Is(err, os.ErrNotExist) {
-			return f, err
-		}
+	at, err := v.home.Place(p, sig)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("does not stay on the machine underneath: %s", p)
+	f, err := os.Open(at) // what is placed stays while the job runs
+	if err != nil {
+		return nil, err
+	}
+	// The kernel reads the rest without asking here. A file that can't be read
+	// must end the job: some programs would take that for an answer.
+	if _, err := f.ReadAt(make([]byte, 1), 0); err != nil && err != io.EOF {
+		f.Close()
+		return nil, fmt.Errorf("reading %s: %w", p, err)
+	}
+	return f, nil
 }

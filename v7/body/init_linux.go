@@ -25,7 +25,7 @@ func Guest(serve func(io.ReadWriteCloser)) {
 		fmt.Println("root:", err)
 	}
 	for _, m := range [][4]string{{"proc", "/proc", "proc", ""}, {"sys", "/sys", "sysfs", ""}, {"dev", "/dev", "devtmpfs", ""}, {"myce", Room, "tmpfs", "size=70%"},
-		{"shm", "/dev/shm", "tmpfs", "mode=1777"}, {"pts", "/dev/pts", "devpts", ""}} {
+		{"shm", "/dev/shm", "tmpfs", "mode=1777"}, {"pts", "/dev/pts", "devpts", ""}, {"groups", groups, "cgroup2", ""}} {
 		_ = os.MkdirAll(m[1], 0o755)
 		if err := unix.Mount(m[0], m[1], m[2], 0, m[3]); err != nil && err != unix.EBUSY {
 			fmt.Println("mount", m[1], err)
@@ -41,24 +41,42 @@ func Guest(serve func(io.ReadWriteCloser)) {
 	listen(serve)
 }
 
+const groups = Room + "/groups"
+
+// Limit is a group whose processes together get no more memory than limit.
+// The guest's own share isn't in it, as a machine's own isn't in a job's.
+func Limit(limit uint64) (string, error) {
+	const at = groups + "/job"
+	err := errors.Join(os.WriteFile(groups+"/cgroup.subtree_control", []byte("+memory"), 0), os.Mkdir(at, 0o700))
+	if err != nil {
+		return "", err
+	}
+	return at, errors.Join(os.WriteFile(at+"/memory.oom.group", []byte("1"), 0), os.WriteFile(at+"/memory.max", fmt.Append(nil, limit), 0))
+}
+
+// Limited reports whether a process of such a group was killed for its limit.
+func Limited(group string) bool {
+	b, _ := os.ReadFile(group + "/memory.events")
+	for l := range strings.Lines(string(b)) {
+		if n, ok := strings.CutPrefix(l, "oom_kill "); ok {
+			return strings.TrimSpace(n) != "0"
+		}
+	}
+	return false
+}
+
 // lean keeps the guest's own copy of file contents small. Linux fills all the
 // memory it has with them, and what a guest has touched its machine can't
 // take back; the same contents in the machine's cache it can.
 func lean() {
-	const at = Room + "/groups"
 	total, _ := files()
 	keep := max(total/16, 256<<20)
 	_ = os.WriteFile("/proc/sys/vm/dirty_bytes", fmt.Append(nil, keep/2), 0)
 	_ = os.WriteFile("/proc/sys/vm/dirty_background_bytes", fmt.Append(nil, keep/4), 0)
-	_ = os.Mkdir(at, 0o700)
-	if err := unix.Mount("groups", at, "cgroup2", 0, ""); err != nil {
-		fmt.Println("mount groups:", err)
-		return
-	}
 	for ; ; time.Sleep(50 * time.Millisecond) {
 		if _, now := files(); now > keep {
 			// It says so when it finds less than that; the next look asks again.
-			_ = os.WriteFile(at+"/memory.reclaim", fmt.Append(nil, now-keep+keep/4), 0)
+			_ = os.WriteFile(groups+"/memory.reclaim", fmt.Append(nil, now-keep+keep/4), 0)
 		}
 	}
 }

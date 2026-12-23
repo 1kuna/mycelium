@@ -4,6 +4,7 @@ package follow
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,41 +38,42 @@ type Lane struct {
 	mu      sync.Mutex
 	donor   *Donor
 	about   about
-	held    map[string]loan // environments held for jobs here, by key
+	held    map[string]held // environments held for jobs here, by key
 	signals chan contract.HostSignal
 }
 
-// loan is an environment that its machine keeps for jobs here, for as long as
-// it is told now and then that they still need it. A return that is lost, or a
-// Mac that is, holds nothing up for long.
-type loan struct {
+// held is an environment that its machine keeps for jobs here. A return that
+// is lost, or a Mac that is, holds nothing up for long.
+type held struct {
 	Donor contract.Body
 	Dir   string
 	Names []string // one for each time it was borrowed and not yet given back
 }
 
 // holds shows f what is held, which it may change.
-func (l *Lane) holds(f func(held map[string]loan)) {
+func (l *Lane) holds(f func(map[string]held)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.held == nil {
-		l.held = map[string]loan{}
+		l.held = map[string]held{}
 	}
 	f(l.held)
 }
 
 // renew tells every machine that lent something that it is still in use.
 func (l *Lane) renew(ctx context.Context) {
-	names := map[contract.Body][]string{}
-	l.holds(func(held map[string]loan) {
-		for _, h := range held {
-			names[h.Donor] = append(names[h.Donor], h.Names...)
+	loans := map[contract.Body][]Loan{}
+	l.holds(func(all map[string]held) {
+		for k, h := range all {
+			for _, n := range h.Names {
+				loans[h.Donor] = append(loans[h.Donor], Loan{n, k})
+			}
 		}
 	})
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	for d, n := range names {
-		_ = Open(d).call(ctx, routeRenew, n, nil) // the next one is soon
+	for d, n := range loans {
+		_ = Open(d).renew(ctx, n) // the next one is soon
 	}
 }
 
@@ -180,6 +182,10 @@ func (ls Lanes) of(t contract.ExecutionTarget) *Lane {
 
 // --- what this machine can do ---
 
+// guestRAM is what guests were seen to use beside their jobs: the kernel, this
+// program, and the files in memory that body.lean leaves them.
+const guestRAM = 512 << 20
+
 // Prober adds the lanes to the machine's inventory.
 type Prober struct {
 	contract.Prober
@@ -219,7 +225,7 @@ func (p *Prober) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, Tools: inv.Tools, ToolsAsked: inv.ToolsAsked, ToolVersions: inv.ToolVersions, Sandbox: inv.Sandbox}}
 	for _, l := range p.Lanes {
 		if d, _ := l.now(); d != nil {
-			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, Sandbox: []string{contract.SandboxGuest},
+			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, GuestRAM: guestRAM, Sandbox: []string{contract.SandboxGuest},
 				Kind: contract.MachineKind{OS: "linux", Arch: l.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
 		}
 	}
@@ -296,8 +302,8 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		}
 		return contract.Activation{}, errors.New(p.Err)
 	}
-	l.holds(func(held map[string]loan) {
-		held[p.Key] = loan{d.Body, p.Dir, append(held[p.Key].Names, p.Loan)}
+	l.holds(func(all map[string]held) {
+		all[p.Key] = held{d.Body, p.Dir, append(all[p.Key].Names, p.Loan)}
 	})
 	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
 }
@@ -305,19 +311,19 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 func (e *Environments) Release(keys ...string) {
 	var own []string
 	for _, k := range keys {
-		var from loan
+		var from held
 		var name string
 		for _, l := range e.Lanes {
-			l.holds(func(held map[string]loan) {
-				b, ok := held[k]
+			l.holds(func(all map[string]held) {
+				b, ok := all[k]
 				if !ok || name != "" {
 					return
 				}
 				from, name = b, b.Names[0]
 				if b.Names = b.Names[1:]; len(b.Names) > 0 {
-					held[k] = b
+					all[k] = b
 				} else {
-					delete(held, k)
+					delete(all, k)
 				}
 			})
 		}
@@ -325,7 +331,7 @@ func (e *Environments) Release(keys ...string) {
 			own = append(own, k)
 			continue
 		}
-		go func() { _ = Open(from.Donor).call(context.Background(), routeRelease, []string{name}, nil) }()
+		go giveBack(Open(from.Donor), []Loan{{Name: name}})
 	}
 	e.Cache.Release(own...)
 }
@@ -359,10 +365,10 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
 	p.Collect, p.Notes, p.Disk, p.Known = s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk"), beside(s.Dirs, "known")
-	l.holds(func(held map[string]loan) {
-		for _, b := range held {
+	l.holds(func(all map[string]held) {
+		for k, b := range all {
 			if b.Dir != "" && slices.Contains(s.ReadRoots, b.Dir) {
-				p.Roots = append(p.Roots, b.Dir)
+				p.Roots, p.Loans = append(p.Roots, b.Dir), append(p.Loans, Loan{rand.Text(), k})
 			}
 		}
 	})
@@ -370,8 +376,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if o == "" {
 			continue
 		}
-		if o == s.Dirs.Checkpoint && s.Env[contract.EnvCheckpointProt] != "" { // outlives the guest, so it can't be inside
-			p.Shares = append(p.Shares, body.Share{Path: o})
+		if o == s.Dirs.Checkpoint && s.Env[contract.EnvCheckpointProt] != "" {
+			p.Saves = o
 			continue
 		}
 		p.Folders = append(p.Folders, folder{Path: o, Own: true})
@@ -379,8 +385,13 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	for _, in := range s.InputPaths {
 		p.show(in)
 	}
-	// Everything it needs is here before the job counts as begun.
-	if err := fetchAll(ctx, d, p); err != nil {
+	// Everything it needs is here before the job counts as begun. Its loans are
+	// its own from here on: this worker may be another one when it ends.
+	err := d.renew(ctx, p.Loans)
+	if err == nil {
+		err = fetchAll(ctx, d.of(p.Loans), p)
+	}
+	if err != nil {
 		var known *contract.CauseError
 		if errors.As(err, &known) {
 			return nil, err
