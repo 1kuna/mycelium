@@ -100,8 +100,11 @@ wheels, as locks from the PyTorch index do.
 Admission reserves room above the disk floor for the build volume and a
 verified copy of the same size. While the installer runs, the worker
 reserves more for both and gives it to the mounted volume before it fills,
-so the installer continues without a restart. Only the host's room above
-its floor, or its storage reservation, bounds a build.
+so the installer continues without a restart. Growth for a build that no
+production job waits for never evicts files that waiting jobs read. The volume
+can grow to twice its first size, or to 16 GiB if that is more, within the
+host's room above its floor and its storage reservation. A build that needs
+more records its size, and the next try starts there.
 The worker holds that room until the build and its staging cleanup finish,
 so builds and other writers share the same disk budget. The volume refuses
 a write past what its build has reserved.

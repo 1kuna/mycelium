@@ -456,7 +456,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	backing := filepath.Join(stage, buildVolumeBacking)
 	var hold contract.DiskReservation
 	if c.sweep != nil {
-		hold, err = c.sweep.Reserve(c.buildWrite(ctx, r.Key, req.AttemptOnly),
+		write := c.buildWrite(ctx, r.Key, req.AttemptOnly)
+		if req.Spare() {
+			write = files.WithSpare(write)
+		}
+		hold, err = c.sweep.Reserve(write,
 			contract.DiskWrite{Path: backing, Bytes: staging},
 			contract.DiskWrite{Path: publish, Bytes: staging})
 		if err != nil {
@@ -501,7 +505,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}()
 	capacity := staging
 	if c.fixedStaging == 0 {
-		if capacity, err = c.buildCapacity(); err != nil {
+		if capacity, err = c.buildCapacity(staging); err != nil {
 			return marker{}, err
 		}
 	}
@@ -566,13 +570,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// wheels. The volume takes more room from the machine as the installer needs
 	// it, for itself and for the copy it publishes. Near the end of that room,
 	// take what is left.
+	growth := c.buildWrite(ctx, r.Key, req.AttemptOnly)
+	if req.Spare() {
+		growth = files.WithBackground(growth) // it must not evict what waiting jobs read
+	}
 	extend := func(bytes uint64) error {
 		reserve := func(bytes uint64) (uint64, error) {
 			more := mounted.releasable(bytes)
 			if more == 0 {
 				return 0, files.ErrNoRoom
 			}
-			return more, files.Grow(c.buildWrite(ctx, r.Key, req.AttemptOnly), hold, map[string]uint64{backing: more, publish: more})
+			return more, files.Grow(growth, hold, map[string]uint64{backing: more, publish: more})
 		}
 		more, err := reserve(bytes)
 		if errors.Is(err, files.ErrNoRoom) {
@@ -702,7 +710,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	m.Bytes = imageBytes
-	if copyBytes > staging && files.Grow(c.buildWrite(ctx, r.Key, req.AttemptOnly), hold, map[string]uint64{publish: copyBytes - staging}) != nil {
+	if copyBytes > staging && files.Grow(growth, hold, map[string]uint64{publish: copyBytes - staging}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)

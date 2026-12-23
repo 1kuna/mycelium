@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -764,6 +765,62 @@ func TestIsolatedBuildGrowsUnderRunningInstaller(t *testing.T) {
 			}
 			if next := c.measuredBytes(r.Key); next <= first || next > 2*first {
 				t.Fatalf("the next build reserves %d bytes after %d", next, first)
+			}
+		})
+	}
+}
+
+type cachedInput struct {
+	entries atomic.Pointer[[]contract.CacheEntry]
+}
+
+func (c *cachedInput) Entries() []contract.CacheEntry { return *c.entries.Load() }
+func (c *cachedInput) Remove(context.Context, string) error {
+	c.entries.Store(new([]contract.CacheEntry))
+	return nil
+}
+
+// A growing experiment's build evicted what a waiting production job was about
+// to read, even when the growth was then refused.
+func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	first := r.IsolatedStagingBytes(0)
+	for _, class := range []string{"experiment", "production"} {
+		t.Run(class, func(t *testing.T) {
+			root := t.TempDir()
+			input := &cachedInput{}
+			input.entries.Store(&[]contract.CacheEntry{{Key: "input", Bytes: 2 << 30, Volume: root}})
+			sweep := files.NewSweeper(2*first + 2<<30 + 64<<20)
+			sweep.Register(input)
+			sweep.SetNeeded(map[string]string{"input": "production"})
+			var tries int
+			evicted := func() bool { return len(input.Entries()) == 0 }
+			runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
+				if tries++; tries == 1 && evicted() {
+					t.Error("the first reservation evicted the input")
+				}
+				if err := os.WriteFile(filepath.Join(spec.Workdir, "unpacked"), make([]byte, first*3/4), 0600); err != nil {
+					return err
+				}
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && !evicted(); {
+					time.Sleep(50 * time.Millisecond)
+				}
+				return nil
+			}}
+			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
+			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			if evicted() != (class == "production") {
+				t.Errorf("evicted=%t", evicted())
+			}
+			// The next try reserves more from the start.
+			c.recordBytes(r.Key, 2*first)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
+				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
 			}
 		})
 	}

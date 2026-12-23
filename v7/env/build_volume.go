@@ -79,16 +79,24 @@ func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes, capac
 	return v, v.fill(ctx)
 }
 
-// buildCapacity is the most a build's volume can grow to: half the room there
-// is now, because the published copy needs as much again. Don't make it larger.
-// fuse2fs works longer on every file the larger its volume is, and a sparse
-// image on macOS shows no more free space than the disk under it has.
-func (c *Cache) buildCapacity() (uint64, error) {
+// smallCapacity is a volume size that costs fuse2fs little more for each file
+// than a volume of 1 GiB, and which few environments outgrow.
+const smallCapacity = 16 << 30
+
+// buildCapacity is the most a volume that starts at staging can grow to. Don't
+// size it by the machine's room. fuse2fs works on the whole volume's block maps
+// for every file it closes: at 200 GiB, six times as long as at 1 GiB. A build
+// that outgrows it records its size, and the next one starts there.
+//
+// The published copy needs as much again, so half the room there is now also
+// bounds it. A sparse image on macOS shows no more than that anyway.
+func (c *Cache) buildCapacity(staging uint64) (uint64, error) {
 	free, total, err := localfs.Usage(c.root)
 	if err != nil {
 		return 0, err
 	}
-	return (free - min(free, files.Floor(total))) / 2, nil
+	room := (free - min(free, files.Floor(total))) / 2
+	return min(room, max(smallCapacity, contract.AddBytes(staging, staging))), nil
 }
 
 // fill leaves only the granted bytes free. The image's own metadata counts

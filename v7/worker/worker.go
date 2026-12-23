@@ -1679,8 +1679,9 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
-		// Ordinary installers can outgrow their estimate. Isolated installers
-		// write into backing allocated by the sweeper before they run.
+		// Ordinary installers can outgrow their estimate. An isolated one can't
+		// write past what was reserved above the floor, nor reserve more below
+		// it, so something else took this space.
 		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
 	}
 	if publish {

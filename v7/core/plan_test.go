@@ -943,9 +943,12 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 		for _, tc := range []struct {
 			class   string
 			scratch uint64
+			written uint64 // by each build, of the 30 GiB it reserved
 			stops   int
-		}{{"production", 30 * gib, 1}, {"production", 60 * gib, 2}, {"production", 95 * gib, 0}, {"experiment", 30 * gib, 0}} {
-			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib), func(t *testing.T) {
+		}{{"production", 30 * gib, 0, 1}, {"production", 60 * gib, 0, 2}, {"production", 95 * gib, 0, 0}, {"experiment", 30 * gib, 0, 0},
+			// Stopping a build frees what it wrote too.
+			{"production", 30 * gib, 25 * gib, 1}} {
+			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
 				e := newEnv(t)
 				e.cfg.Planner = planner
 				e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
@@ -967,7 +970,8 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 					e.clock.Advance(time.Second)
 					disk := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 200 * gib, FreeBytes: 130 * gib, RoomBytes: 90 * gib, LentBytes: 160 * gib}
 					for key := range building {
-						disk.Writes = append(disk.Writes, contract.PendingWrite{ID: uint64(len(disk.Writes) + 1), Content: "env/" + key, Peak: 30 * gib, Remaining: 30 * gib})
+						disk.Writes = append(disk.Writes, contract.PendingWrite{ID: uint64(len(disk.Writes) + 1), Content: "env/" + key, Peak: 30 * gib, Remaining: 30*gib - tc.written})
+						disk.FreeBytes, disk.RoomBytes = disk.FreeBytes-tc.written, disk.RoomBytes-tc.written
 					}
 					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
 						ParallelBuilds: true, SetupPermits: 6, Environments: building, LedgerComplete: true,
