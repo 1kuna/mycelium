@@ -506,7 +506,7 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	// by the fence, before the first physical cleanup edit.
 	if expiry && control != nil {
 		same := *control
-		same.index = x.seal.Root.Index
+		same.index, same.ordered = x.seal.Root.Index, nil
 		next = &same
 	}
 	var match func(paged.Key) bool
@@ -549,9 +549,9 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	published = true
 	if p := x.request.planning; p != nil && p.refusal == nil {
 		x.owner.wake(p.hints)
-		if p.write != nil {
-			x.owner.wake(p.write.granted)
-		}
+	}
+	if next != nil {
+		x.owner.wake(next.ordered)
 	}
 
 	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
