@@ -11,6 +11,7 @@ import sys
 parser = argparse.ArgumentParser()
 parser.add_argument("packages", nargs="*")
 parser.add_argument("--linux-files")
+parser.add_argument("--expected-skips", help="fail on a skipped test this file does not list for this system")
 args = parser.parse_args()
 linux_tests = None
 if args.linux_files is not None:
@@ -23,7 +24,7 @@ TOP = 10
 failures = {}
 test_seconds, package_seconds, writes = {}, {}, {}
 required = {"mycelium/" + path.removeprefix("./") for path in args.packages}
-tested, passed = set(), set()
+tested, passed, skipped = set(), set(), set()
 for line in sys.stdin:
     try:
         event = json.loads(line)
@@ -42,6 +43,8 @@ for line in sys.stdin:
             package_seconds[event["Package"]] = event["Elapsed"]
         elif "/" not in event["Test"]:
             test_seconds[event["Package"], event["Test"]] = event["Elapsed"]
+    if event.get("Action") == "skip" and event.get("Test"):
+        skipped.add(event["Test"])
     if event.get("Action") == "pass":
         if not event.get("Test"):
             passed.add(event["Package"])
@@ -88,5 +91,13 @@ if report := os.environ.get("GATE_FAILURE_REPORT"):
             names = f" ({', '.join(sorted(tests))})" if tests else ""
             receipt.write(f"{package}: failed{names}\n")
 
-if missing or failures:
+unexpected = set()
+if args.expected_skips:
+    with open(args.expected_skips) as listed:
+        rows = [line.split(maxsplit=2) for line in listed if line.strip() and not line.startswith("#")]
+    unexpected = skipped - {test for system, test, _ in rows if system in (sys.platform, "any")}
+    for test in sorted(unexpected):
+        print(f"{test}: skipped in CI; install what it needs or list it in {args.expected_skips}", file=sys.stderr)
+
+if missing or failures or unexpected:
     sys.exit(1)

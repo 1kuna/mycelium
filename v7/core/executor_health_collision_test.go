@@ -16,6 +16,7 @@ import (
 )
 
 func TestCommandHealthWithRetentionWitnesses(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	e, _, _ := migrateCommands(t, env)
 	ctx := t.Context()
@@ -177,6 +178,7 @@ func TestCommandHealthWithRetentionWitnesses(t *testing.T) {
 }
 
 func TestHealthRejectsMismatchedPersistedKey(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	e, _, _ := migrateCommands(t, env)
 	editRetentionFixture(t, e, func(b *paged.Batch) error {

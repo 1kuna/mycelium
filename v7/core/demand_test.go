@@ -129,16 +129,18 @@ func compareDemand(t *testing.T, e *env, r *executor, round uint64) contract.Che
 var demandLimits = paged.Limits{DiskBytes: 4 << 30, SnapshotBytes: 1 << 30, PinnedBytes: 1 << 30, Lifetime: time.Minute}
 
 func TestDemandEnvelope(t *testing.T) {
+	t.Parallel()
 	// Keep two demand pages and shared-file fan-out here. The release
 	// envelope still covers the largest fan-out and final demand.
-	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {16, 512, 1}, {0, 16, 7}}, true)
+	testDemandEnvelope(t, []bool{true, false}, [][3]int{{1, 0, 1}, {16, 512, 1}, {0, 16, 7}}, true)
 }
 
-func testDemandEnvelope(t *testing.T, sizes [][3]int, compareEachRound bool) {
-	for _, migrated := range []bool{true, false} {
+func testDemandEnvelope(t *testing.T, seeds []bool, sizes [][3]int, compareEachRound bool) {
+	for _, migrated := range seeds {
 		for _, size := range sizes {
 			pieces, files, submissions := size[0], size[1], size[2]
 			t.Run(fmt.Sprintf("seed=%t/%dx%dx%d", migrated, pieces, files, submissions), func(t *testing.T) {
+				t.Parallel()
 				e := demandOracle(t)
 				var r *executor
 				if !migrated {
@@ -231,6 +233,7 @@ variants:
 }
 
 func TestDemandTransitions(t *testing.T) {
+	t.Parallel()
 	for _, migrated := range []bool{true, false} {
 		t.Run(fmt.Sprintf("seed=%t", migrated), func(t *testing.T) {
 			e := demandOracle(t)
@@ -304,6 +307,7 @@ func TestDemandTransitions(t *testing.T) {
 }
 
 func TestDemandProductionImageEviction(t *testing.T) {
+	t.Parallel()
 	for _, migrated := range []bool{true, false} {
 		t.Run(fmt.Sprintf("seed=%t", migrated), func(t *testing.T) {
 			e := demandOracle(t)
@@ -377,6 +381,7 @@ func TestDemandProductionImageEviction(t *testing.T) {
 }
 
 func TestDemandEqualRank(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	e.blobs.add(ref(1))
 	for _, class := range []string{"test", "batch"} {
@@ -403,6 +408,7 @@ func TestDemandEqualRank(t *testing.T) {
 }
 
 func TestDemandWALRecoveryBudget(t *testing.T) {
+	t.Parallel()
 	// Copy the database and WAL before the final connection checkpoints
 	// them. The next process must account for recovery before touching either.
 	source := filepath.Join(t.TempDir(), "demand.db")
@@ -475,6 +481,7 @@ func TestDemandWALRecoveryBudget(t *testing.T) {
 // A partially reduced version must survive a restart. The sealed suffix
 // remains readable across later writes, including a new registration.
 func TestDemandResumeAndConfirm(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	s := demandSpec(0, 513, 0)
 	e.blobs.add(refs(s.Files)...)
@@ -607,6 +614,7 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 }
 
 func TestDemandCompletedOverride(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
 	s := demandSpec(2, 2, 0)
@@ -633,6 +641,7 @@ func TestDemandCompletedOverride(t *testing.T) {
 }
 
 func TestDemandRegisteredVariants(t *testing.T) {
+	t.Parallel()
 	for _, migrated := range []bool{true, false} {
 		t.Run(fmt.Sprintf("seed=%t", migrated), func(t *testing.T) {
 			e := demandOracle(t)
@@ -687,6 +696,7 @@ variants:
 }
 
 func TestDemandContributors(t *testing.T) {
+	t.Parallel()
 	for _, migrated := range []bool{true, false} {
 		t.Run(fmt.Sprintf("seed=%t", migrated), func(t *testing.T) {
 			e := demandOracle(t)

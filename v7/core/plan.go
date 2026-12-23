@@ -628,7 +628,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
 	a.ReadyEnvironment = !w.q.legacyPlacement && !st.Prepare && v.HasEnvironment()
-	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
+	if !w.q.legacyPlacement {
 		a.ForecastStart = st.ForecastStart
 	}
 	// Bind physical identity when granting, before a new inventory can
