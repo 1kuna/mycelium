@@ -692,6 +692,8 @@ func makeHarness(t *testing.T) *harness {
 	h.api = &fakeAPI{ev: h.ev, stale: map[contract.AttemptRef]bool{}}
 	h.runner = &fakeRunner{ev: h.ev, adopt: map[contract.AttemptRef]*fakeProc{}}
 	h.prober = &fakeProber{clock: h.clock}
+	// A queue grants work only to a worker that measured RAM.
+	h.prober.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 48 << 30, ReserveBytes: 1 << 30}}
 	h.xfer = &fakeTransfer{blobs: map[string][]byte{}}
 	return h
 }
