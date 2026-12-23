@@ -580,20 +580,26 @@ func (g *cgroupGroup) thaw(bool) error {
 func (g *cgroupGroup) background(bool) error { return nil }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
-		return nil
+	err := g.write("cgroup.kill", "1")
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
+		return nil // removed already, which the kernel allows only once it is empty
 	}
-	if err := g.write("cgroup.kill", "1"); err != nil {
+	if err != nil {
 		return err
 	}
 	return g.waitKilled(statFields)
 }
 
-// Once the kernel accepts SIGKILL, the same uninterruptible threads in
-// consecutive censuses prove a blocked drain. The watcher still needs the
+// drainPatience is longer than a GPU driver takes to close a killed process's
+// context, which it does in uninterruptible sleep.
+const drainPatience = time.Second
+
+// Once the kernel accepts SIGKILL, threads that stay in uninterruptible sleep
+// for drainPatience prove a blocked drain. The watcher still needs the
 // populated=0 event before it can close Done and release custody.
 func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 	var previous map[int]string
+	var since time.Time
 	return g.waitEvent("populated", 0, func() error {
 		threads, err := g.pids("cgroup.threads")
 		if err != nil {
@@ -611,10 +617,12 @@ func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 			previous = nil
 			return nil
 		}
-		if maps.Equal(previous, blocked) {
+		if !maps.Equal(previous, blocked) {
+			previous, since = blocked, time.Now()
+		}
+		if time.Since(since) >= drainPatience {
 			return errDrainBlocked
 		}
-		previous = blocked
 		return nil
 	})
 }

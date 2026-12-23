@@ -66,19 +66,20 @@ func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 			write(events, "populated 1\n")
 			write(filepath.Join(g.path, "cgroup.threads"), "42\n")
 			var scans int
+			began := time.Now()
 			err := g.waitKilled(func(tid int) ([]string, error) {
 				if tid != 42 {
 					t.Fatalf("unexpected cgroup thread %d", tid)
 				}
 				scans++
-				if scans == 3 {
+				if scans == 3 && state == "R" {
 					write(events, "populated 0\n")
 				}
 				fields := make([]string, 20)
 				fields[0], fields[19] = state, "123"
 				return fields, nil
 			})
-			if state == "D" && (!errors.Is(err, errDrainBlocked) || scans != 2) {
+			if state == "D" && (!errors.Is(err, errDrainBlocked) || time.Since(began) < drainPatience) {
 				t.Fatalf("unchanged blocked threads: %d scans, error %v", scans, err)
 			}
 			if state == "R" && (err != nil || scans != 3) {
