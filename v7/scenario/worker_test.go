@@ -28,6 +28,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -216,7 +217,7 @@ func (l *live) awaitBound(name string) {
 		w.stop()
 		w.stop = nil
 		l.t.Fatalf("worker %s exited before binding: %v", name, err)
-	case <-time.After(20 * time.Second):
+	case <-testhost.LastCall(l.t):
 		l.t.Fatalf("worker %s never bound to the queue", name)
 	}
 }
@@ -251,26 +252,27 @@ func (l *live) job(id string) contract.Job {
 }
 
 // eventually polls the queue until cond holds; the fleet runs on real time.
-func (l *live) eventually(what string, limit time.Duration, cond func() bool) {
+func (l *live) eventually(what string, cond func() bool) {
 	l.t.Helper()
-	deadline := time.Now().Add(limit)
-	for !cond() {
-		if time.Now().After(deadline) {
-			l.t.Fatalf("never within %s: %s", limit, what)
+	for last := testhost.LastCall(l.t); !cond(); {
+		select {
+		case <-last:
+			l.t.Fatalf("never: %s", what)
+		case <-time.After(50 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
 // finishes waits for the job to end and names where it stood if it never does.
-func (l *live) finishes(id string, limit time.Duration) {
+func (l *live) finishes(id string) {
 	l.t.Helper()
-	deadline := time.Now().Add(limit)
+	last := testhost.LastCall(l.t)
 	for j := l.job(id); !j.State.Terminal(); j = l.job(id) {
-		if time.Now().After(deadline) {
-			l.t.Fatalf("never finished within %s: %s attempt %d on %s, reason %q, hold %+v, saved %+v", limit, j.State, j.Attempt, j.Machine, j.Reason, j.Hold, j.ResumeFiles)
+		select {
+		case <-last:
+			l.t.Fatalf("never finished: %s attempt %d on %s, reason %q, hold %+v, saved %+v", j.State, j.Attempt, j.Machine, j.Reason, j.Hold, j.ResumeFiles)
+		case <-time.After(50 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -369,7 +371,7 @@ printf '%s' "$2" > result.txt
 		return string(data)
 	}
 	waitPID := func(name string) string {
-		l.eventually(name+" starts a payload", 15*time.Second, func() bool { return pid(name) != "" })
+		l.eventually(name+" starts a payload", func() bool { return pid(name) != "" })
 		return pid(name)
 	}
 	t.Cleanup(func() {
@@ -377,7 +379,7 @@ printf '%s' "$2" > result.txt
 		for _, name := range names {
 			finish(name)
 		}
-		l.eventually("fixture payloads exit", 5*time.Second, func() bool {
+		l.eventually("fixture payloads exit", func() bool {
 			for _, name := range names {
 				if p := pid(name); p != "" && processState(p) != "" {
 					return false
@@ -399,20 +401,20 @@ printf '%s' "$2" > result.txt
 	peerPID := waitPID("peer")
 	background := l.submit(spec("background", "experiment", "fake:0", 10))
 	production := l.submit(spec("production", "production", "fake:0", 10))
-	l.eventually("the full card holds both queued jobs", 5*time.Second, func() bool {
+	l.eventually("the full card holds both queued jobs", func() bool {
 		return l.job(production.ID).State == contract.StateQueued && l.job(background.ID).State == contract.StateQueued
 	})
 	finish("first")
 	var completedAt time.Time
 	select {
 	case completedAt = <-completing:
-	case <-time.After(5 * time.Second):
+	case <-testhost.LastCall(t):
 		t.Fatal("first worker did not send its completion")
 	}
 	if processState(firstPID) != "" {
 		t.Fatalf("completion was sent before payload %s exited", firstPID)
 	}
-	l.eventually("production starts while the first result is pending", 15*time.Second, func() bool { return pid("production") != "" })
+	l.eventually("production starts while the first result is pending", func() bool { return pid("production") != "" })
 	productionPID := pid("production")
 	if j := l.job(first.ID); j.State.Terminal() || j.ReleaseConfirmed {
 		t.Fatalf("refill depended on accepting the pending result: %+v", j)
@@ -432,7 +434,7 @@ printf '%s' "$2" > result.txt
 	finish("other-card")
 	finish("peer")
 	for _, j := range []contract.Job{first, production, background, resident, other, peer} {
-		l.finishes(j.ID, 10*time.Second)
+		l.finishes(j.ID)
 		got := l.job(j.ID)
 		if got.State != contract.StateSucceeded || got.Starts != 1 || got.Attempt != 1 || l.result(got) != j.Spec.Name {
 			t.Fatalf("%s did not complete exactly once with its output: %+v", j.Spec.Name, got)
@@ -449,14 +451,14 @@ func TestScenarioWorker(t *testing.T) {
 		l := newLive(t)
 		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
-		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
+		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
 		var st contract.HostState
 		if err := l.c.Call(l.ctx, http.MethodPost, "/api/hosts/"+from+"/maintenance", contract.HostOff{Machine: from, Off: true, Stop: true, Reason: "service"}, &st); err != nil {
 			t.Fatal(err)
 		}
-		l.eventually("it moves to the other machine", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.finishes(j.ID, 30*time.Second)
+		l.eventually("it moves to the other machine", func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
+		l.finishes(j.ID)
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
@@ -467,11 +469,11 @@ func TestScenarioWorker(t *testing.T) {
 		l := newLive(t)
 		s, _ := l.counter("sleepy", 6)
 		j := l.submit(s)
-		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
+		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
 		l.workers[from].prober.Emit(contract.SignalSleepSoon, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
-		l.eventually("it moves", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.finishes(j.ID, 30*time.Second)
+		l.eventually("it moves", func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
+		l.finishes(j.ID)
 		l.workers[from].prober.Emit(contract.SignalWoke, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Losses != 0 || l.result(done) != "6" {
 			t.Fatalf("after sleep: %s retries %d losses %d", done.State, done.InfrastructureRetries, done.Losses)
@@ -482,7 +484,7 @@ func TestScenarioWorker(t *testing.T) {
 		s, _ := l.counter("bad-workdir", 3)
 		s.Run.Workdir = "missing-workdir"
 		j := l.submit(s)
-		l.eventually("it fails", 20*time.Second, func() bool {
+		l.eventually("it fails", func() bool {
 			j := l.job(j.ID)
 			return j.State == contract.StateFailed && j.DiagnosticCode == "workdir_invalid"
 		})
@@ -492,7 +494,7 @@ func TestScenarioWorker(t *testing.T) {
 		l := newLive(t)
 		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
-		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
+		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
 		l.stopWorker(on)
 		l.startWorker(on)
@@ -500,7 +502,7 @@ func TestScenarioWorker(t *testing.T) {
 		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		l.finishes(j.ID, 40*time.Second)
+		l.finishes(j.ID)
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
 		}
@@ -525,7 +527,7 @@ data = bytearray(160 << 20)
 time.sleep(20)`, l.marker},
 		}}},
 	})
-	l.eventually("sidecar exit settles", 25*time.Second, func() bool {
+	l.eventually("sidecar exit settles", func() bool {
 		j = l.job(j.ID)
 		return j.State.Terminal() || j.ExecutionCause != nil
 	})
@@ -569,7 +571,7 @@ func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
 		t.Fatalf("register: %+v %v", registered, err)
 	}
 	j := l.submit(contract.Spec{Name: "qualification log", Project: "fixture", Extension: "fixture@1", AllowedMachines: []string{"fake-1"}})
-	l.eventually("the failed qualification reaches the queue", 20*time.Second, func() bool {
+	l.eventually("the failed qualification reaches the queue", func() bool {
 		return l.job(j.ID).ExecutionCause != nil
 	})
 	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
@@ -602,7 +604,7 @@ fi
 	}
 	j := l.submit(contract.Spec{Name: "qualification routes", Project: "fixture",
 		Extension: "fixture@1", WorkerData: contract.WorkerDataEphemeral})
-	l.eventually("the first grant goes to fake-1", 20*time.Second, func() bool {
+	l.eventually("the first grant goes to fake-1", func() bool {
 		current := l.job(j.ID)
 		return current.Attempt == 1 && current.Machine == "fake-1"
 	})
@@ -612,7 +614,7 @@ fi
 	if err := os.WriteFile(gate, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	l.finishes(j.ID, 30*time.Second)
+	l.finishes(j.ID)
 	got := l.job(j.ID)
 	if got.State != contract.StateSucceeded || got.Attempt != 2 || got.Machine != "fake-2" || got.Starts != 1 ||
 		got.Losses != 0 || got.InfrastructureRetries != 0 {
@@ -763,7 +765,7 @@ func testPrivateResult(t *testing.T, shared bool) {
 	})
 	select {
 	case <-transfer:
-	case <-time.After(15 * time.Second):
+	case <-testhost.LastCall(t):
 		t.Fatal("worker never submitted the result")
 	}
 	j = l.job(j.ID)
@@ -782,10 +784,10 @@ func testPrivateResult(t *testing.T, shared bool) {
 		t.Fatalf("job settled before transfer acceptance")
 	}
 	close(accept)
-	l.eventually("result accepted", 15*time.Second, func() bool { return l.job(j.ID).State == contract.StateSucceeded })
+	l.eventually("result accepted", func() bool { return l.job(j.ID).State == contract.StateSucceeded })
 	select {
 	case <-recoveryCheckin:
-	case <-time.After(15 * time.Second):
+	case <-testhost.LastCall(t):
 		t.Fatal("worker never retried the lost Complete reply and checked in")
 	}
 	if _, err := os.Stat(root); err != nil {
@@ -800,7 +802,7 @@ func testPrivateResult(t *testing.T, shared bool) {
 	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
 		t.Fatalf("ephemeral input has a shared cache copy: %v", err)
 	}
-	l.eventually("attempt data deleted", 15*time.Second, func() bool {
+	l.eventually("attempt data deleted", func() bool {
 		_, err := os.Lstat(root)
 		return os.IsNotExist(err)
 	})
@@ -811,14 +813,14 @@ func testPrivateResult(t *testing.T, shared bool) {
 	l.stopWorker(j.Machine)
 	l.startWorker(j.Machine)
 	acceptReceipt.Store(true)
-	l.eventually("receipt accepted", 15*time.Second, func() bool {
+	l.eventually("receipt accepted", func() bool {
 		return l.job(j.ID).WorkerDataDeletions[j.Attempt].Verified
 	})
 	receipt := l.job(j.ID).WorkerDataDeletions[j.Attempt]
 	if receipt.Machine != j.Machine || receipt.At.IsZero() || !slices.Equal(receipt.Removed, []string{"attempt_tree", "custody_payload"}) {
 		t.Fatalf("deletion receipt = %+v", receipt)
 	}
-	l.eventually("custody journal retired", 10*time.Second, func() bool {
+	l.eventually("custody journal retired", func() bool {
 		_, err := os.Lstat(filepath.Join(m.node.StateRoot, "custody", name+".json"))
 		return os.IsNotExist(err)
 	})
@@ -876,12 +878,12 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	for _, name := range []string{"first", "repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("first attempt finishes", time.Minute, func() bool { return l.job(j.ID).State.Terminal() })
+		l.eventually("first attempt finishes", func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
 		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
 		}
-		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
+		l.eventually("deletion receipt accepted", func() bool {
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		receipt := l.job(j.ID).WorkerDataDeletions[1]
@@ -908,7 +910,7 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	for _, name := range []string{"private-first", "private-repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("private release", time.Minute, func() bool {
+		l.eventually("private release", func() bool {
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		j = l.job(j.ID)
@@ -937,7 +939,7 @@ func TestScenarioBrokenUVLockFailsOnce(t *testing.T) {
 			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1'\n"),
 		}},
 	})
-	l.finishes(j.ID, 20*time.Second)
+	l.finishes(j.ID)
 	got := l.job(j.ID)
 	if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
 		got.InfrastructureRetries != 0 || got.Attempt > 1 ||
@@ -987,7 +989,7 @@ func TestAfterReusesProducerOutput(t *testing.T) {
 	consume.Outputs = produce.Outputs
 	child := l.submit(consume)
 	unlock()
-	l.finishes(child.ID, time.Minute)
+	l.finishes(child.ID)
 	child = l.job(child.ID)
 	parent = l.job(parent.ID)
 	if child.State != contract.StateSucceeded || child.Machine != "fake-2" || child.Starts != 1 || parent.Starts != 1 {

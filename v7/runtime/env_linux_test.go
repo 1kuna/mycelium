@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -123,7 +122,7 @@ if (echo changed > "$MYCE_INPUT_DATA/data"); then exit 2; fi
 				s.Env["PATH"] = filepath.Join(tc.prefix, "bin") + ":" + s.Env["PATH"]
 				s.Env["MYCE_INPUT_DATA"] = input
 				s.ReadRoots, s.InputPaths = []string{tc.entry}, []string{input, hiddenFile}
-				if exit := waitExitOf(t, start(t, runner, s), 15*time.Second); exit.Code != 0 || exit.Signaled {
+				if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 || exit.Signaled {
 					t.Fatalf("sandboxed python: %+v\n%s", exit, logs.String())
 				}
 			})
