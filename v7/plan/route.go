@@ -1243,7 +1243,7 @@ func (p *pass) pick(rs []*route) (*route, string) {
 	}
 	left := p.contenders(rs, false)
 	b := slices.MinFunc(left, p.tie)
-	if len(left) == 1 {
+	if len(left) == 1 && len(p.contenders(rs, true)) > 1 {
 		return b, "expected first to an accepted result"
 	}
 	for _, r := range left {
