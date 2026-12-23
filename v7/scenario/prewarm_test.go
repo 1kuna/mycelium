@@ -399,8 +399,11 @@ func TestPreparationFailureSpendsOneRetry(t *testing.T) {
 		State: contract.EnvironmentFailed, PrepareID: receipt, RetryAt: &retry,
 		Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, Class: "host", Operation: "environment"},
 	}}
-	m.checkin()
-	m.checkin()
+	// The queue charges a reported failure in its next planning pass.
+	for range 2 {
+		m.checkin()
+		f.tick()
+	}
 	if got := f.job(j.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 1 || got.Attempt != 0 {
 		t.Fatalf("expected one infrastructure retry from the receipt: state=%s retries=%d attempts=%d",
 			got.State, got.InfrastructureRetries, got.Attempt)

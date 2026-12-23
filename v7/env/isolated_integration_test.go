@@ -548,7 +548,7 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	runner.done <- contract.Exit{Signaled: true}
 	select {
 	case <-pending.Exited:
-	case <-time.After(15 * time.Second):
+	case <-testhost.LastCall(t):
 		t.Fatal("late exit did not settle")
 	}
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
