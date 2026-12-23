@@ -6,9 +6,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +28,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
@@ -254,7 +257,7 @@ func TestPartialWheelResume(t *testing.T) {
 			c := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
 			partial := filepath.Join(c.root, publicWheelDir, wheel.digest+partialWheel)
 			mustWrite(t, partial, tc.partial, 0600)
-			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 			if got, _ := registry.take(); !slices.Equal(got, tc.requests) {
 				t.Errorf("requests %q, want %q", got, tc.requests)
 			}
@@ -284,7 +287,7 @@ func TestPartialWheelResume(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
-			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), true, 0)
+			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), true, nil)
 			done <- err
 		}()
 		<-registry.stalled
@@ -298,7 +301,7 @@ func TestPartialWheelResume(t *testing.T) {
 		registry.stall[name] = false
 		registry.mu.Unlock()
 		scratch := t.TempDir()
-		f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 		if err != nil {
 			t.Fatalf("concurrent download: %v", err)
 		}
@@ -335,7 +338,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", unsized, plan, nil)
+		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -452,7 +455,7 @@ func TestWheelFailureClassification(t *testing.T) {
 	open := func(t *testing.T, c *Cache, transport wheelTransport) error {
 		t.Helper()
 		http.DefaultTransport = transport
-		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 		if err == nil {
 			f.Close()
 			t.Fatal("download succeeded")
@@ -534,7 +537,7 @@ func TestWheelFailureClassification(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		if _, err := newCache(t).fetchWheel(t.Context(), wheel, f, sha256.New(), 0, 0); err == nil || transientWheelFailure(err) {
+		if _, err := newCache(t).fetchWheel(t.Context(), wheel, f, sha256.New(), 0, nil); err == nil || transientWheelFailure(err) {
 			t.Fatalf("failed local write: %v", err)
 		}
 	})
@@ -640,7 +643,7 @@ func pinnedWheelUV(t *testing.T, plan []byte) {
 set -eu
 case "${2:-} ${3:-}" in
 " ") echo 'uv 0.9.27' ;;
-"venv "*)
+"venv "*|"sync --frozen")
 	mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages"
 	printf 'home = %s\n' "$UV_PYTHON_INSTALL_DIR" > "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"
 	printf '#!/bin/sh\nexit 0\n' > "$UV_PROJECT_ENVIRONMENT/bin/python"
@@ -788,6 +791,109 @@ func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
 	c.Release(act.Key)
 	if got, _ := registry.take(); len(got) != 0 {
 		t.Fatalf("the next build downloaded %q again", got)
+	}
+}
+
+// Room for the build is enough. Keeping its archives must not take more, evict
+// more, or leave a larger size behind that fits even less.
+func TestIsolatedInstallNeedsNoRoomBeyondItsReservation(t *testing.T) {
+	requireBuildVolume(t)
+	need(t, "curl")
+	raw := make([]byte, 8<<20)
+	rand.Read(raw)
+	wheels := map[string][]byte{"small-1.0-py3-none-any.whl": fixtureWheel(t, "small"),
+		"large-1.0-py3-none-any.whl": fixtureWheelWithMain(t, "large", "print('"+hex.EncodeToString(raw)+"')")}
+	useRegistry(t, &wheelRegistry{files: wheels})
+	pinnedWheelUV(t, registryPlan(wheels))
+	for name, tc := range map[string]struct {
+		staging, slack uint64
+		inputs         int // of 1 GiB, which waiting experiments read
+		direct         bool
+	}{
+		"tight store":                     {staging: 1 << 30, slack: 4 << 20},
+		"store full of waiting inputs":    {staging: 1 << 30, inputs: 8},
+		"no room to unpack from archives": {staging: 96 << 20, slack: 4 << 20, direct: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sweep := files.NewSweeper(max(2*tc.staging+tc.slack, uint64(tc.inputs)<<30))
+			c := isolatedWheelCache(t, sweep)
+			c.public.fixedStaging, c.project.fixedStaging = tc.staging, tc.staging
+			inputs, needed := &waitingInputs{}, map[string]string{}
+			for i := range tc.inputs {
+				key := fmt.Sprintf("input/%d", i)
+				inputs.entries = append(inputs.entries, contract.CacheEntry{Key: key, Volume: c.root, Bytes: 1 << 30})
+				needed[key] = "experiment"
+			}
+			sweep.Register(inputs)
+			sweep.SetNeeded(needed)
+			recipe := uvLockRecipe(wheels)
+			selectIsolatedRecipe(&recipe, "fixture")
+			recipe = recipe.SelectImage()
+			var logs bytes.Buffer
+			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: &logs})
+			if err != nil {
+				t.Fatalf("%v\n%s", err, logs.String())
+			}
+			c.Release(act.Key)
+			if direct := strings.Contains(logs.String(), "installing directly"); direct != tc.direct {
+				t.Errorf("installed directly = %t\n%s", direct, logs.String())
+			}
+			if left := len(inputs.Entries()); left < tc.inputs-2 {
+				t.Errorf("evicted %d of %d waiting inputs", tc.inputs-left, tc.inputs)
+			}
+			if size := c.project.measuredBytes(recipe.Key); size > tc.staging {
+				t.Errorf("the next build reserves %d MiB", size>>20)
+			}
+		})
+	}
+}
+
+type waitingInputs struct {
+	mu      sync.Mutex
+	entries []contract.CacheEntry
+}
+
+func (w *waitingInputs) Entries() []contract.CacheEntry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.entries)
+}
+
+func (w *waitingInputs) Remove(_ context.Context, key string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.entries = slices.DeleteFunc(w.entries, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
+}
+
+// Bytes uv has written show as used on the disk, so they must not stay pending
+// too. Links from the venv to uv's cache take no room.
+func TestWheelInstallChargesWhatItWrites(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	venv := filepath.Join(work, "venv")
+	if err := os.MkdirAll(venv, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sweep := files.NewSweeper(0)
+	hold, err := sweep.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "publish"), Bytes: 64 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	stop := (&wheelBudget{hold: hold}).charge(work, venv)
+	mustWrite(t, filepath.Join(work, "unpacked"), bytes.Repeat([]byte("x"), 16<<20), 0600)
+	if err := os.Link(filepath.Join(work, "unpacked"), filepath.Join(venv, "unpacked")); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	id, err := localfs.Volume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0].Writes
+	if len(writes) != 1 || writes[0].Peak != 64<<20 || writes[0].Remaining > 48<<20 || writes[0].Remaining < 47<<20 {
+		t.Fatalf("pending writes: %+v", writes)
 	}
 }
 

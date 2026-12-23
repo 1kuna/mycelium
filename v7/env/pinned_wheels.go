@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -31,7 +34,7 @@ type pinnedInstall struct {
 	unsized uint64 // bytes to reserve for a wheel of unknown length
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
-	admit   func(archive *os.File, size int64) error // reserves what a verified archive unpacks to before uv gets it
+	budget  *wheelBudget // reserves an archive, and what it unpacks to before uv gets it
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -43,12 +46,12 @@ type pinnedInstall struct {
 //
 // It reports false with no error when uv should install directly: for a
 // source build, another registry, no room to keep the archives or a wheel
-// the registry refused. The venv is still clean then. With admit, a machine
-// with no room is an error instead.
+// the registry refused. The venv is still clean then. With a budget, a machine
+// with no room for the environment itself is errNoUnpackRoom instead.
 func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pinnedInstall) (bool, error) {
 	r := in.recipe
 	raw := string(r.Files["requirements.txt"])
-	locked := in.admit != nil && len(r.Files["uv.lock"]) != 0
+	locked := in.budget != nil && len(r.Files["uv.lock"]) != 0
 	if !c.keepsWheels(req) || !locked && (len(r.Files) != 1 || !registryRequirements(raw, false)) {
 		return false, nil
 	}
@@ -81,12 +84,17 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	wheels.mu.Unlock()
 	defer wheels.Release(r.Key)
 	fetch := ctx
-	if in.admit == nil || req.Spare() {
+	if in.budget == nil || req.Spare() {
 		// Retaining an archive is work ahead of need. It must not evict
 		// what waiting jobs read.
 		fetch = files.WithBackground(ctx)
 	}
-	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", in.unsized, plan, in.admit)
+	room := wheels.wheelRoom(in.unsized)
+	var admit func(*os.File, int64) error
+	if in.budget != nil {
+		room, admit = in.budget.room, in.budget.admit
+	}
+	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", room, plan, admit)
 	if err != nil {
 		return false, err
 	}
@@ -120,7 +128,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 		return true, nil
 	}
 	failure := server.close()
-	if in.admit != nil && errors.Is(failure, files.ErrNoRoom) {
+	if errors.Is(failure, errNoUnpackRoom) {
 		return false, failure
 	}
 	if failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
@@ -135,19 +143,130 @@ func (c *Cache) keepsWheels(req contract.EnvRequest) bool {
 	return !req.AttemptOnly && c.measurements == nil
 }
 
-// unpackedBytes is the most disk uv can take to install a wheel: the archive,
+var errNoUnpackRoom = errors.New("no room to unpack the environment")
+
+// wheelBudget is the disk reservation of an install on the worker's own disk.
+// Each kept archive takes its part of the reservation along into the cache.
+// The rest covers what uv writes, and grows when an archive needs more.
+type wheelBudget struct {
+	mu      sync.Mutex
+	hold    contract.DiskReservation
+	path    string // of the hold's write that grows
+	write   context.Context
+	grew    func(held uint64)
+	unsized uint64 // for an archive of unknown length
+	held    uint64 // for uv, written or not
+	total   uint64 // the most uv writes for the archives admitted so far
+	least   uint64 // the payload of those archives
+	kept    uint64 // archives, which a build without them could evict
+}
+
+func (b *wheelBudget) cover(ctx context.Context, bytes uint64) error {
+	if b.hold == nil || bytes <= b.held {
+		return nil
+	}
+	if err := files.Grow(ctx, b.hold, map[string]uint64{b.path: bytes - b.held}); err != nil {
+		return err
+	}
+	b.held = bytes
+	return nil
+}
+
+func (b *wheelBudget) room(ctx context.Context, size int64) (contract.DiskReservation, error) {
+	bytes := b.unsized
+	if size > 0 {
+		bytes = uint64(size)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.cover(ctx, contract.AddBytes(b.total, bytes)); err != nil {
+		return nil, err
+	}
+	part, err := files.Carve(ctx, b.hold, bytes)
+	if err == nil && part != nil {
+		b.held -= bytes
+		b.kept += bytes
+	}
+	return part, err
+}
+
+// admit covers the most disk uv can take to install a wheel: the archive,
 // which uv saves first if it can't unpack the stream, and every file in it
 // with allocation and metadata overhead.
-func unpackedBytes(archive *os.File, size int64) (uint64, error) {
+func (b *wheelBudget) admit(archive *os.File, size int64) error {
 	wheel, err := zip.NewReader(archive, size)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	total := uint64(size)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.kept = contract.AddBytes(b.kept, uint64(size))
+	b.total = contract.AddBytes(b.total, uint64(size))
 	for _, file := range wheel.File {
-		total = contract.AddBytes(total, allocationBytes(file.UncompressedSize64))
+		b.total = contract.AddBytes(b.total, allocationBytes(file.UncompressedSize64))
+		b.least = contract.AddBytes(b.least, file.UncompressedSize64)
 	}
-	return total, nil
+	before := b.held
+	err = b.cover(b.write, b.total)
+	if b.held > before {
+		b.grew(b.held)
+	}
+	if !errors.Is(err, files.ErrNoRoom) {
+		return err
+	}
+	// A build volume needs no archives, but it needs the environment twice. If
+	// it might still fit, uv installs there instead.
+	most := contract.AddBytes(b.held, contract.AddBytes(b.kept, files.ReservationRoom(err, 0)))
+	if contract.AddBytes(b.least, b.least) > most {
+		return fmt.Errorf("%w: %w", errNoUnpackRoom, err)
+	}
+	return err
+}
+
+// charge keeps moving what uv has written from the reservation's pending bytes
+// to the disk's used ones, until the returned function stops it. Otherwise
+// every byte would count twice against other work. dir holds all uv writes. It
+// links or clones the files in venv from its cache, so those take no room.
+func (b *wheelBudget) charge(dir, venv string) (stop func()) {
+	if b.hold == nil {
+		return func() {}
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		var charged uint64
+		for last := false; ; {
+			began := time.Now()
+			var written uint64
+			_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+				if err == nil && path == venv {
+					return fs.SkipDir
+				}
+				if err == nil && entry.Type().IsRegular() {
+					if n, err := allocatedBytes(path); err == nil {
+						written += n
+					}
+				}
+				return nil // uv moves files while this looks
+			})
+			if written > charged {
+				files.Charge(b.hold, written-charged)
+				charged = written
+			}
+			if last {
+				return
+			}
+			select {
+			case <-quit:
+				last = true
+			case <-time.After(max(time.Second, 20*time.Since(began))):
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
 }
 
 // readPinnedPlan parses uv's plan and drops every candidate the author's

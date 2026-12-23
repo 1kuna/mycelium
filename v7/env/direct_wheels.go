@@ -66,20 +66,37 @@ type wheelServer struct {
 	wheels   map[string]*servedWheel
 	cache    *Cache
 	project  string
-	unsized  uint64
+	room     wheelRoom
 	admit    func(archive *os.File, size int64) error
 }
 
+// wheelRoom reserves disk for a download of size bytes, or of unknown size
+// when that isn't positive. The reservation it returns may be nil.
+type wheelRoom func(ctx context.Context, size int64) (contract.DiskReservation, error)
+
+// wheelRoom reserves each download's own size, or unsized bytes when the
+// server omits the length.
+func (c *Cache) wheelRoom(unsized uint64) wheelRoom {
+	if unsized == 0 || c.sweep == nil {
+		return nil
+	}
+	return func(ctx context.Context, size int64) (contract.DiskReservation, error) {
+		if size > 0 {
+			return c.sweep.Need(ctx, c.root, uint64(size))
+		}
+		return c.sweep.Need(ctx, c.root, unsized)
+	}
+}
+
 // serveWheels starts a broker for plan. A caller whose disk reservation
-// covers the downloads passes zero for unsized. Otherwise each download
-// reserves its own size, or unsized bytes when the server omits the length.
+// covers the downloads passes no room.
 // The installer gets an archive only once admit accepts it, if there is one.
-func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, unsized uint64, plan wheelPlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
+func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, room wheelRoom, plan wheelPlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
-	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c, project: project, unsized: unsized, admit: admit}
+	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c, project: project, room: room, admit: admit}
 	add := func(wheel directWheel) string {
 		path := "/" + rand.Text() + "/" + wheel.filename
 		w.wheels[path] = &servedWheel{wheel: wheel}
@@ -187,7 +204,7 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 	c.mu.Lock()
 	c.inUse[held]++
 	c.mu.Unlock()
-	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.unsized))
+	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.room))
 	if entry.err == nil && w.admit != nil {
 		if err := w.admit(entry.file, entry.size); err != nil {
 			_ = entry.file.Close()
@@ -271,7 +288,7 @@ func (w *wheelServer) openProjectWheel(ctx context.Context, scratch string, whee
 	return verifyCachedWheel(ctx, dest, wheel)
 }
 
-func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, retain bool, unsized uint64) (*os.File, error) {
+func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, retain bool, room wheelRoom) (*os.File, error) {
 	key := publicWheelDir + "/" + wheel.digest
 	cached := filepath.Join(c.root, key)
 	f, err := c.cachedWheel(ctx, key, cached, scratch, wheel)
@@ -286,7 +303,7 @@ func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch 
 	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
 		return nil, err
 	}
-	return c.downloadDirectWheel(ctx, wheel, cached, scratch, retain, unsized)
+	return c.downloadDirectWheel(ctx, wheel, cached, scratch, retain, room)
 }
 
 // Lock the local digest lookup and quarantine only. Concurrent misses can
@@ -364,7 +381,7 @@ func (r contextReader) Read(b []byte) (int, error) {
 	return r.Reader.Read(b)
 }
 
-func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string, retain bool, unsized uint64) (*os.File, error) {
+func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string, retain bool, room wheelRoom) (*os.File, error) {
 	if publicArtifactURL(wheel.source, false) == nil {
 		return nil, contract.ErrPublicEnvironment
 	}
@@ -379,7 +396,7 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 		return nil, err
 	}
 	for hex.EncodeToString(h.Sum(nil)) != wheel.digest {
-		resumed, err := c.fetchWheel(ctx, wheel, f, h, saved, unsized)
+		resumed, err := c.fetchWheel(ctx, wheel, f, h, saved, room)
 		if err != nil {
 			return nil, err
 		}
@@ -467,7 +484,7 @@ func restartWheel(f *os.File, h stdhash.Hash) error {
 
 // fetchWheel appends the rest of the archive to f and h. It reports whether
 // the result still includes the saved prefix. The caller checks the digest.
-func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h stdhash.Hash, saved int64, unsized uint64) (resumed bool, err error) {
+func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h stdhash.Hash, saved int64, room wheelRoom) (resumed bool, err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stall := time.AfterFunc(wheelReadTimeout, func() { cancel(errWheelStalled) })
@@ -528,19 +545,17 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 		}
 		return false, err
 	}
-	if unsized > 0 && c.sweep != nil {
-		size := unsized
-		if resp.ContentLength > 0 {
-			size = uint64(resp.ContentLength)
-		}
+	if room != nil {
 		if !stall.Stop() { // making room is not the server's delay
 			return resumed, &wheelTransferError{errWheelStalled}
 		}
-		hold, err := c.sweep.Need(files.WithWriteContent(ctx, publicWheelDir+"/"+wheel.digest), c.root, size)
+		hold, err := room(files.WithWriteContent(ctx, publicWheelDir+"/"+wheel.digest), resp.ContentLength)
 		if err != nil {
 			return resumed, err
 		}
-		defer hold.Release()
+		if hold != nil {
+			defer hold.Release()
+		}
 		stall.Reset(wheelReadTimeout)
 	}
 	n, err := io.Copy(io.MultiWriter(f, h), progressReader{contextReader{ctx, resp.Body}, stall})

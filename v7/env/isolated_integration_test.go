@@ -857,13 +857,13 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 				return nil
 			}}
 			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
-			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
 			if evicted() != (class == "production") {
 				t.Errorf("evicted=%t", evicted())
 			}
 			// The next try reserves more from the start.
 			c.recordBytes(r.Key, 2*first)
-			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
 			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
 				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
 			}

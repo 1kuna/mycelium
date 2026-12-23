@@ -91,8 +91,11 @@ during the install, and what it writes is known in advance. The worker
 downloads and verifies each wheel, reserves the room it unpacks to, and only
 then hands it to uv. uv installs in the same sandbox, in a folder on the
 worker's own disk, and the finished image is moved into place without a copy.
-If the machine has no room for a wheel, uv never gets it: the build reports
-`build_disk_limit` and waits for a larger reservation, with its downloads kept.
+Kept downloads take their room from the build's own reservation. When the
+machine has room for the environment but not for the downloads too, the build
+uses a volume like any other and uv downloads directly. When the environment
+itself can't fit, the build reports `build_disk_limit` and waits for a larger
+reservation, with its downloads kept.
 
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only

@@ -461,18 +461,22 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		write = files.WithSpare(write) // it must not evict what production reads
 	}
 	var hold contract.DiskReservation
-	if c.sweep != nil {
-		hold, err = c.sweep.Reserve(write,
-			contract.DiskWrite{Path: backing, Bytes: staging},
-			contract.DiskWrite{Path: publish, Bytes: staging})
-		if err != nil {
-			return marker{}, err
+	reserve := func() (err error) {
+		if c.sweep != nil {
+			hold, err = c.sweep.Reserve(write,
+				contract.DiskWrite{Path: backing, Bytes: staging},
+				contract.DiskWrite{Path: publish, Bytes: staging})
 		}
+		return err
 	}
 	release := func() {
 		if hold != nil {
 			hold.Release()
+			hold = nil
 		}
+	}
+	if err := reserve(); err != nil {
+		return marker{}, err
 	}
 	// Release after staging cleanup. A volume left to a running installer
 	// is sealed first, so it can't write unreserved space.
@@ -640,37 +644,27 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err := prepare(); err != nil {
 			return marker{}, err
 		}
-		total, held := uint64(stagingBase), 2*staging
-		var mu sync.Mutex
-		admit := func(archive *os.File, size int64) error {
-			bytes, err := unpackedBytes(archive, size)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			total = contract.AddBytes(total, bytes)
-			if hold == nil || total <= held {
-				return nil
-			}
-			if err := files.Grow(write, hold, map[string]uint64{publish: total - held}); err != nil {
-				return err
-			}
-			held = total
-			c.recordBytes(sizeKey(r), held/2) // a build stopped from here on starts at this size
-			return nil
-		}
+		budget := &wheelBudget{hold: hold, path: publish, write: write, unsized: staging, held: 2 * staging, total: stagingBase,
+			grew: func(held uint64) { c.recordBytes(sizeKey(r), held/2) }} // a build stopped from here on starts at this size
+		stop := budget.charge(volume, filepath.Join(image, "venv"))
 		if err = step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"]); err == nil {
 			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-				unsized: staging, logs: logs, run: step, admit: admit})
+				logs: logs, run: step, budget: budget})
 		}
-		if errors.Is(err, files.ErrNoRoom) {
+		stop()
+		if errors.Is(err, errNoUnpackRoom) {
 			// The machine had no more room to give. Wait until it does.
-			return marker{}, c.recordDiskOverage(r, staging, max(contract.AddBytes(staging, staging/4), total/2), err)
+			return marker{}, c.recordDiskOverage(r, staging, max(contract.AddBytes(staging, staging/4), budget.total/2), err)
 		}
 		if err == nil && !installed {
 			if err := os.RemoveAll(volume); err != nil {
 				return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+			}
+			// The volume needs the whole first reservation again. It may evict
+			// the archives this try kept.
+			release()
+			if err := reserve(); err != nil {
+				return marker{}, err
 			}
 		}
 	}
