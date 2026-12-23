@@ -57,6 +57,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" && cause.Code == contract.CauseLaunchBusy {
 			launchWait, outcome = true, contract.OutcomePlanned
+		} else if cause.Code == contract.CauseContactLost {
+			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
 	ended := w.now
@@ -316,6 +318,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.YieldTo = yieldedTo(a)
 		}
 		detail := causeText(cause)
+		if cause != nil && cause.Code == contract.CauseContactLost {
+			j.Cause, detail = cause, cmp.Or(cause.Reason, detail)
+		}
 		if !q.legacyPlacement && cause == nil && a.Stop != nil {
 			detail = "stop: " + string(a.Stop.Cause)
 		}

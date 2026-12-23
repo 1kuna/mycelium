@@ -22,8 +22,8 @@ import (
 // that existed when marking began. Pages and objects are immutable and a
 // generation only ever reaches rows its base reached or rows written
 // later, so nothing unmarked below that boundary can become live again.
-// Interning additionally marks any reused object. The state lives in
-// memory; a restart begins a new cycle.
+// Interning and linking additionally mark any object they reuse. The state
+// lives in memory; a restart begins a new cycle.
 type reclaim struct {
 	phase          reclaimPhase
 	dropPending    bool   // another bounded generation drop is needed
@@ -496,8 +496,8 @@ func (s *Store) sweepObjects(tx *sql.Tx, ids []int64, through int64) error {
 	return nil
 }
 
-// keepObject records a value that a later write found by its content
-// rather than through the generation it builds on.
+// keepObject records a value that a later write found by its content or
+// linked from a private traversal row, which marking may not have reached.
 func (s *Store) keepObject(id int64) {
 	if id < s.reclaim.objectLimit {
 		s.reclaim.reused.set(id)
