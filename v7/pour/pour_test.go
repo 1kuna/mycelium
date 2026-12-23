@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -738,6 +739,55 @@ func TestAPinnedJobLeavesOnlyPrivately(t *testing.T) {
 		w.step(t, time.Second)
 		if got := p.on != nil && p.on.Machine == "other"; got != private {
 			t.Fatalf("private %t: on another machine %t", private, got)
+		}
+	}
+}
+
+// A rebuilt form that is slower than the job's own never takes a machine from
+// work made for it, however long the job has queued, and runs there otherwise.
+// No job starts somewhere slow when it is about to have somewhere fast.
+func TestSlowFormsTakeOnlyWhatIsLeft(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		native bool
+		left   time.Duration // the job on its own machine still takes this long
+		starts string
+	}{
+		{"nothing else wants it", false, 9 * time.Hour, "old on mac"},
+		{"made for it", true, 9 * time.Hour, "native on mac"},
+		{"its own machine is nearly free", false, time.Minute, ""},
+	} {
+		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 32)))
+		w.machines[1].Inventory.Forms = []string{contract.FormGPU}
+		seen := func(j *truth, vi int, on string, took time.Duration) {
+			w.seen[w.key(j, vi, on)] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown, Shown: true}
+		}
+		busy := onGPU(work("busy", 10*time.Hour, 2, 4, "linux"), "cuda", 14)
+		seen(busy, 0, "gpu", 10*time.Hour)
+		w.submit(busy)
+		w.step(t, 10*time.Hour-c.left)
+		old := onGPU(work("old", time.Hour, 2, 4, "linux"), "cuda", 14)
+		rebuilt := old.v.Variants[0]
+		rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
+		rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		old.v.Variants, old.run = append(old.v.Variants, rebuilt), append(old.run, 3*time.Hour)
+		seen(old, 0, "gpu", time.Hour)
+		seen(old, 1, "mac", 3*time.Hour)
+		w.submit(old)
+		if c.native {
+			w.now = w.now.Add(time.Second)
+			n := onGPU(work("native", time.Hour, 2, 4, "darwin"), "metal", 14)
+			n.v.Variants[0].Exclusive = true
+			seen(n, 0, "mac", time.Hour)
+			w.submit(n)
+		}
+		var got []string
+		for _, s := range New().Plan(w.snapshot()).Starts {
+			got = append(got, s.Job+" on "+s.Machine)
+		}
+		if strings.Join(got, ", ") != c.starts {
+			t.Errorf("%s: started %q, want %q", c.name, got, c.starts)
 		}
 	}
 }

@@ -35,6 +35,14 @@ func yieldedTo(a *store.Attempt) string {
 	return ""
 }
 
+// carriesTo is where an attempt that was moved away meant its work to carry on.
+func carriesTo(a *store.Attempt) string {
+	if a.Outcome == contract.OutcomePlanned && a.Stop != nil {
+		return a.Stop.To
+	}
+	return ""
+}
+
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusal *contract.AttemptReport) {
@@ -317,6 +325,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
+		j.CarryTo = carriesTo(a)
 		detail := causeText(cause)
 		if cause != nil && cause.Code == contract.CauseContactLost {
 			j.Cause, detail = cause, cmp.Or(cause.Reason, detail)

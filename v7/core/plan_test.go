@@ -11,13 +11,20 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
 func TestPortableReferencePlacement(t *testing.T) {
 	t.Parallel()
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); checkReferencePlacement(t, planner) })
+	}
+}
+
+func checkReferencePlacement(t *testing.T, planner contract.Planner) {
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = planner, learn.Build
 	e.reopen()
 	s := spec("measure", "input")
 	s.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}

@@ -378,7 +378,7 @@ func (q *Queue) load(tx *store.Tx) error {
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			j.YieldTo = yieldedTo(&a)
+			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
 		}
 		var parent *store.Job
 		if j.Parent != "" {

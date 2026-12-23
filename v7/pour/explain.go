@@ -14,6 +14,7 @@ import (
 var says = map[string][2]string{
 	contract.ReasonStarting:            {"the worker reports the attempt started", "nothing: Mycelium launches it"},
 	contract.ReasonWaitingForRoom:      {"enough of the work there finishes or moves", "nothing: Mycelium is gathering the room"},
+	contract.ReasonFasterElsewhere:     {"the faster machine has room", "nothing: it is expected to finish sooner there"},
 	contract.ReasonBehindHigher:        {"the job ahead of it starts", "nothing: it follows in order"},
 	contract.ReasonPreparing:           {"its environment and files are ready", "nothing: Mycelium prepares it"},
 	contract.ReasonReleasing:           {"the stopped work has left", "nothing: Mycelium waits for its exact release"},
@@ -95,6 +96,9 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
+	if r.est.Setup == contract.Unknown {
+		s.ForecastStart = time.Time{} // nobody can say
+	}
 	for name, n := range h.need {
 		s.Expected[name] = uint64(n)
 		source := r.est.CardSource

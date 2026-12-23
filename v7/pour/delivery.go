@@ -17,6 +17,9 @@ type delivery struct {
 }
 
 func (planner) Delivery(now time.Time, policy contract.Policy, m contract.MachineView, jobs []contract.JobView) contract.Delivery {
+	for i := range jobs {
+		jobs[i].VerifiedOnly = false // these views carry no history to verify it with; the plan did
+	}
 	p := newPass(&contract.Snapshot{Now: now, Policy: policy, Machines: []contract.MachineView{m}, Jobs: jobs})
 	return &delivery{p, p.machines[0]}
 }

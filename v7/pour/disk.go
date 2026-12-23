@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 
@@ -141,6 +142,16 @@ func (d disk) fits(w writes, empty bool) bool {
 		}
 	}
 	return len(d.vols) > 0
+}
+
+// short says what w lacks on the first volume it does not fit.
+func (d disk) short(w writes) string {
+	for _, id := range sortedKeys(d.vols) {
+		if v := d.vols[id]; d.added(w, id) > v.free-min(v.free, v.spent) {
+			return fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", d.added(w, id), v.free-min(v.free, v.spent))
+		}
+	}
+	return "waiting for its worker to account for writes under way"
 }
 
 func (d disk) spend(w writes) disk {

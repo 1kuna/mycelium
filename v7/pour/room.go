@@ -25,7 +25,8 @@ type machine struct {
 	base   disk // before this pass's starts
 	holds  []*hold
 	claims []*claim
-	block  *contract.Reason // nothing new may start here now
+	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
+	block  *contract.Reason       // nothing new may start here now
 	build  build
 	empty  int64 // RAM there would be with none of this work there
 	short  bool  // memory is at the reserve
@@ -84,7 +85,7 @@ func leaving(h *hold) bool { return h.leaves }
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, pools: map[string]*pool{}, cores: float64(v.Inventory.LogicalCPUs)}
+	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, cores: float64(v.Inventory.LogicalCPUs)}
 	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
 		m.cores = min(m.cores, v.Inventory.SliceCores)
 	}
