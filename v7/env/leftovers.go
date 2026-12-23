@@ -115,6 +115,33 @@ func (c *Cache) abandonedStages() map[string]func(context.Context) error {
 	return stages
 }
 
+// freeStalled lets go of whatever a stopped build's disk is holding up. The
+// disk is thrown away with the build.
+func freeStalled(stage string) {
+	if err := abortBuildVolume(stage); err != nil {
+		log.Printf("worker: environment build %s: %v", short(filepath.Base(stage)), err)
+	}
+}
+
+// freeOnceCanceled does that for a build of this process that has not ended
+// leftoverRetry after its cancel. The build calls finished when it has.
+func freeOnceCanceled(ctx context.Context, stage string) (finished func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+		}
+		select {
+		case <-done:
+		case <-time.After(leftoverRetry):
+			freeStalled(stage)
+		}
+	}()
+	return func() { close(done) }
+}
+
 // leftoverRetry spaces attempts to clear a folder that nothing announces.
 const leftoverRetry = 5 * time.Second
 
@@ -137,6 +164,7 @@ func (c *Cache) recoverStage(ctx context.Context, stage string, clear func(conte
 			case <-cleared:
 			case <-c.clock.After(leftoverRetry):
 				waiting("its disk has not answered yet")
+				freeStalled(stage)
 			}
 		}()
 		err := clear(ctx)
@@ -159,6 +187,14 @@ func (c *Cache) recoverStage(ctx context.Context, stage string, clear func(conte
 				reason = StuckInstaller
 			}
 			waiting(reason)
+			select {
+			case <-ctx.Done():
+				return false
+			case <-pending.Exited:
+				continue
+			case <-c.clock.After(leftoverRetry):
+				freeStalled(stage)
+			}
 			select {
 			case <-ctx.Done():
 				return false

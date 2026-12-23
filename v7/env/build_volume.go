@@ -198,8 +198,10 @@ func ProbeDevVolume(ctx context.Context, root, uv string, runner contract.Runner
 }
 
 func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer isolatedUVSource, hold contract.DiskReservation) (err error) {
+	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
 		if !errors.Is(err, errBuildStepStillRunning) {
+			defer finished()
 			if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
 				err = errors.Join(err, isolationSetupFailure(contract.BuildDiagnosticStaging, cleanup))
 			}

@@ -462,6 +462,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		// already occupies disk and the installer cannot write outside it.
 		defer hold.Release()
 	}
+	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
 		var pending *BuildCleanupPending
 		if errors.As(err, &pending) {
@@ -475,8 +476,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 				}
 				return err
 			}
-			return
+			return // unfinished: its installer may be waiting on the volume
 		}
+		defer finished()
 		// A fresh, bounded detach can finish cleanup after cancellation
 		// interrupted the publication detach.
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {

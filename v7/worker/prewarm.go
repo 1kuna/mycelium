@@ -394,7 +394,19 @@ func (w *worker) stopPreparation() {
 	w.mu.Unlock()
 	if p != nil {
 		p.cancel(context.Canceled)
-		<-p.done
+		w.leaveAfter(p.done, "an environment build")
+	}
+}
+
+// stopWait is how long a stop or an update waits for a canceled build. One on
+// a stalled disk may never return; the next worker process clears its folder.
+const stopWait = 10 * time.Second
+
+func (w *worker) leaveAfter(done <-chan struct{}, what string) {
+	select {
+	case <-done:
+	case <-w.clock.After(stopWait):
+		log.Printf("worker: stopping without %s that has not stopped in %s; the next start clears it", what, stopWait)
 	}
 }
 

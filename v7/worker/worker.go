@@ -346,8 +346,8 @@ func (w *worker) run(ctx context.Context) error {
 				<-f.done
 			}
 			w.stopPreparation()
-			// Re-exec skips defers. Let the probe finish its mount and
-			// release the staging volume before replacing the worker.
+			// Re-exec skips defers. Give the probe time to finish its mount
+			// and release the staging volume before replacing the worker.
 			if w.stopBuildProbe != nil {
 				w.stopBuildProbe()
 			}
@@ -731,7 +731,7 @@ func (w *worker) start(ctx context.Context) error {
 		done := make(chan struct{})
 		w.stopBuildProbe = func() {
 			cancel()
-			<-done
+			w.leaveAfter(done, "the storage check")
 		}
 		w.wg.Go(func() {
 			defer cancel()
