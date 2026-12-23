@@ -12,9 +12,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// loadMove reads the move that brought this queue its records, and refuses
-// to open if they lack what a running job needs to cross: its worker would
-// repeat log text, skip some, or lose the job.
+// loadMove reads the move that brought this queue its records.
 func (q *Queue) loadMove(tx *store.Tx) error {
 	var move contract.QueueMoveRecord
 	if ok, err := tx.Get(store.Settings, contract.SettingQueueMove, &move); err != nil || !ok {
@@ -26,22 +24,43 @@ func (q *Queue) loadMove(tx *store.Tx) error {
 	if id := contract.QueueID(q.db.ID()); move.Queue != id {
 		return fmt.Errorf("core: this is queue %s, and the cluster's machines moved to queue %s", id, move.Queue)
 	}
-	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
-		a := q.attempts[id]
-		if !a.Executable() {
-			continue
-		}
-		if m := q.machines[a.Machine]; m == nil || m.rec.Session == "" {
-			return fmt.Errorf("core: attempt %s is live, and the import has no session for its machine %q", id, a.Machine)
-		}
-		if last, err := lastLog(tx, a.Ref); err != nil {
-			return err
-		} else if last != nil && last.End == 0 {
-			return fmt.Errorf("core: attempt %s is live, and its last imported log row has no end offset", id)
-		}
-	}
 	q.moved = &move.QueueMove
 	return nil
+}
+
+const importCheckedSetting = "queue.move.checked"
+
+// checkImport refuses to open if the imported records lack what an attempt
+// needs to cross: its worker would repeat log text, skip some, or lose the
+// job. An expired attempt counts until it has ended, because its worker can
+// return and recover it. The check runs until it passes once. After that the
+// records are this queue's own, and it must not refuse to restart.
+func (q *Queue) checkImport() error {
+	if q.moved == nil {
+		return nil
+	}
+	_, err := q.db.Write(func(tx *store.Tx) error {
+		var checked bool
+		if ok, err := tx.Get(store.Settings, importCheckedSetting, &checked); err != nil || ok {
+			return err
+		}
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			a := q.attempts[id]
+			if a.EndedAt != nil {
+				continue
+			}
+			if m := q.machines[a.Machine]; a.Executable() && (m == nil || m.rec.Session == "") {
+				return fmt.Errorf("core: attempt %s is live, and the import has no session for its machine %q", id, a.Machine)
+			}
+			if last, err := lastLog(tx, a.Ref); err != nil {
+				return err
+			} else if last != nil && last.End == 0 {
+				return fmt.Errorf("core: attempt %s has not ended, and its last imported log row has no end offset", id)
+			}
+		}
+		return tx.Put(store.Settings, importCheckedSetting, true)
+	})
+	return err
 }
 
 func lastLog(tx *store.Tx, ref contract.AttemptRef) (last *store.LogRow, err error) {

@@ -253,6 +253,10 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := q.checkImport(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	q.lastSeq = db.Seq()
 	db.SubscribeStream(q.publish)
 	if err := q.resolveOpened(); err != nil {
