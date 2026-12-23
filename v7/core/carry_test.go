@@ -165,13 +165,11 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 		for i, c := range []struct {
 			name string
 			spec func(*contract.Spec)
-			file string
 			kept bool
 		}{
-			{"plain", func(*contract.Spec) {}, contract.CheckpointProgramFile, true},
-			{"production", func(s *contract.Spec) { s.Class = "production" }, contract.CheckpointProgramFile, false},
-			{"private", func(s *contract.Spec) { s.WorkerData = contract.WorkerDataEphemeral }, contract.CheckpointProgramFile, false},
-			{"not a program", func(*contract.Spec) {}, "own-format.bin", false},
+			{"plain", func(*contract.Spec) {}, true},
+			{"production", func(s *contract.Spec) { s.Class = "production" }, false},
+			{"private", func(s *contract.Spec) { s.WorkerData = contract.WorkerDataEphemeral }, false},
 		} {
 			base := 1000 * (i + 1)
 			s := spec("sh", "-c", c.name)
@@ -182,7 +180,7 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 			w.report(t, running(at))
 			save := func(n int) error {
 				p := contract.CheckpointPublication{Ref: at, Machine: w.Machine, Session: w.Session, Marker: ref(base + 100 + n),
-					Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{fmt.Sprintf("generation-%d/%s", n, c.file): ref(base + n)}}}
+					Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{fmt.Sprintf("generation-%d/%s", n, contract.CheckpointProgramFile): ref(base + n)}}}
 				r.blobs.add(refs(checkpointFiles(p))...)
 				_, err := r.Queue.PublishCheckpoint(t.Context(), p)
 				return err

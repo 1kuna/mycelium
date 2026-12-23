@@ -1501,8 +1501,9 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 }
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
-	if s := q.jobs[p.Ref.Job].Spec; !s.Resumable && !(s.SavesWhole() && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)) {
-		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved")
+	program := contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
+	if s := q.jobs[p.Ref.Job].Spec; program && !s.Resumable && !s.SavesWhole() {
+		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
 	}
 	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
@@ -1512,7 +1513,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 			w.dropSave(j.Checkpoint)
 		}
 		j.Checkpoint = &store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
-			Program:     contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files),
+			Program:     program,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		w.see = append(w.see, refs(files)...)
 		return nil
@@ -1751,13 +1752,15 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
 	}
-	l.SavesWhole = s.SavesWhole() && !ephemeral
 	if c := j.Checkpoint; c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
+		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxGuest) {
+			l.SavesWhole = s.SavesWhole() && !ephemeral
+		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target
 		}

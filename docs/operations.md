@@ -636,6 +636,36 @@ turn this off, move that file away and restart the donor's worker.
 - The job's folders are on a scratch disk that disappears with the guest. Only
   declared outputs, `keep_on_failure` files and checkpoints come back.
 
+#### Move jobs while they run
+
+With two more files on the donor, a job can leave a Mac without starting over.
+The queue freezes the whole program, with its memory and files, and it carries
+on in the same kind of guest on another Mac or on the donor. This happens when
+the machine is turned off with `--stop`, or when the planner needs its room for
+work that can't run elsewhere. The program needs no change. The planner can
+also pause a job in its guest and let it run on in place.
+
+Build `criu.cpio` with [this script](../deploy/guest-freezer.sh). Take
+`firecracker` 1.19 for ARM Linux from its
+[releases](https://github.com/firecracker-microvm/firecracker/releases). The
+donor's worker account needs access to `/dev/kvm`. Then restart the worker:
+
+```sh
+install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
+install -m 755 firecracker STATE_ROOT/follow/firecracker
+```
+
+- A job stays where it is when it uses the network, `io_uring` or a GPU, or
+  leaves processes running in the background. If a freeze fails, the job runs
+  on and the queue doesn't ask again.
+- A save holds the program's memory, its environment variables and the files it
+  opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are never
+  saved this way. Mark private work with one of those.
+- The queue keeps only the newest save. The next hourly sweep deletes it after
+  the job ends.
+- If a save can't be used, the job starts from the beginning. If no machine can
+  run it, `myce status` names what it waits for.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU
