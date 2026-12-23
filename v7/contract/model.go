@@ -1096,7 +1096,8 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	Checking map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.

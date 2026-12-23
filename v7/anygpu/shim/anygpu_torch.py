@@ -361,8 +361,9 @@ def install(torch):
             elif attn_mask is not None: w = w.masked_fill(~attn_mask, float("-inf")) if attn_mask.dtype == torch.bool else w + attn_mask
             return F.dropout(w.softmax(-1), dropout_p) @ v
         F.scaled_dot_product_attention = attention
+    if CHECK or away:                       # a check can't see inside compiled code, and what it did not see must not run later
         torch.compile = lambda model=None, **k: model if model is not None else (lambda m: m)
-        note("torch.compile runs uncompiled in a check run")
+        note("torch.compile is ignored: the program runs uncompiled")
     if away:
         away_patches(torch, real, REAL, dev, virt, T_DEVICE)
     atexit.register(report, torch, real)

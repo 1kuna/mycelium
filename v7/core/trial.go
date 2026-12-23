@@ -24,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if q.cfg.NoForms || w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
+	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]
@@ -231,11 +231,19 @@ func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	}
 }
 
+// rebuildFor is the GPU platforms this queue runs rebuilt programs on. Intel
+// waits until they have been seen to work there: its PyTorch lacks parts that
+// programs written for NVIDIA ask for.
+func (q *Queue) rebuildFor() []string {
+	if q.cfg.RebuildFor != nil {
+		return q.cfg.RebuildFor
+	}
+	return []string{"cuda", "metal"}
+}
+
 // asWritten says why a job may run in no rebuilt form; "" means it may.
 func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 	switch {
-	case q.cfg.NoForms:
-		return "rebuilt forms are turned off on this queue"
 	case j.FormFailed != "":
 		return "this job failed in a rebuilt form, so it runs as written"
 	case fed[j.ID] || fed[j.Parent]:
@@ -325,6 +333,9 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 		}
 		q.mu.Lock()
 		err = q.tx(func(w *txn) error {
+			if !slices.ContainsFunc(w.pendingTrials(), func(p store.Trial) bool { return p.Job == t.Job && !p.NeedsNoise }) {
+				return nil // settled or dropped while this was reading
+			}
 			w.setTrials(func(p store.Trial) (store.Trial, bool) {
 				switch {
 				case p.Job == t.Job && noise:

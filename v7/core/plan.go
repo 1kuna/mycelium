@@ -257,7 +257,7 @@ func gatheredOutput(parent, output string) outputSource {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers()}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -783,7 +783,9 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 					}
 					e.FormLeft = max(0, e.FormLeft-others)
 					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
-					e.Refused = cmp.Or(j.AsWritten, e.Refused)
+					if e.Refused = cmp.Or(j.AsWritten, e.Refused); e.Refused == "" && !slices.Contains(s.RebuildFor, v.Target.Platform) {
+						e.Refused = "this queue rebuilds no jobs for this kind of GPU"
+					}
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
@@ -964,7 +966,7 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 	if v.Form == nil || !v.Form.Check {
 		return true
 	}
-	if q.asWritten(j, q.forProduction()) != "" {
+	if !slices.Contains(q.rebuildFor(), v.Target.Platform) || q.asWritten(j, q.forProduction()) != "" {
 		return false
 	}
 	if j.Spec.Extension != "" || q.estimator == nil || m == nil {

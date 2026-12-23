@@ -646,12 +646,12 @@ func TestWorkForProductionRunsAsWritten(t *testing.T) {
 	}
 }
 
-// One setting turns rebuilt forms off, known good or not.
+// A queue rebuilds jobs only for the GPUs its setting names, known good or not.
 func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 2)
 	f.know(t, metalForm, contract.FormResult{Shown: true})
-	f.q.cfg.NoForms = true
+	f.q.cfg.RebuildFor = []string{"cuda"}
 	for range 4 {
 		f.job(t)
 	}
@@ -672,6 +672,59 @@ type brokenBlobs struct{ contentBlobs }
 
 func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return nil, errors.New("the file is gone")
+}
+
+// Intel waits for its own proof that rebuilt programs work there.
+func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	for _, on := range [][]string{nil, {"xpu"}, {}} {
+		e := newEnv(t)
+		e.q.cfg.RebuildFor = on
+		s := contract.Snapshot{RebuildFor: e.q.rebuildFor(), Machines: []contract.MachineView{{ID: "m"}}}
+		for _, platform := range []string{"cuda", "xpu", "metal"} {
+			s.Jobs = []contract.JobView{{ID: "j", Variants: []contract.Variant{{Target: contract.ExecutionTarget{Platform: platform}, Form: &contract.Form{Kind: contract.FormGPU, From: "other", Check: true}}}}}
+			fillEstimates(&s, learn.Build(nil, nil, t0))
+			allowed := s.Jobs[0].Estimates[contract.RouteKey{Machine: "m"}].Refused == ""
+			if want := on == nil && platform != "xpu" || slices.Contains(on, platform); allowed != want {
+				t.Errorf("rebuild_for %v on %s: %t, want %t", on, platform, allowed, want)
+			}
+		}
+	}
+}
+
+// droppingBlobs drops the trial while its results are being read.
+type droppingBlobs struct {
+	contentBlobs
+	q *Queue
+}
+
+func (b droppingBlobs) Open(ctx context.Context, r contract.FileRef) (io.ReadCloser, error) {
+	b.q.mu.Lock()
+	err := b.q.tx(func(w *txn) error { w.trials = []store.Trial{}; return nil })
+	b.q.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return b.contentBlobs.Open(ctx, r)
+}
+
+// A trial counts once, and only if it still stands when its verdict is in.
+func TestADroppedTrialGetsNoVerdict(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	f.job(t)
+	f.job(t)
+	f.round(t)
+	f.succeed(t, f.macs[0])
+	f.succeed(t, f.home)
+	if len(f.q.trials) != 1 {
+		t.Fatalf("setup: %+v", f.q.trials)
+	}
+	f.q.cfg.Blobs = droppingBlobs{f.blobs, f.q}
+	must(t, f.q.judgeTrials(t.Context()))
+	if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil }) {
+		t.Fatal("a dropped trial was counted")
+	}
 }
 
 // A check that can't be finished is dropped and begun again, and costs the

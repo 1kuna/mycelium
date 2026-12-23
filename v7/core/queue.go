@@ -44,7 +44,7 @@ type Config struct {
 	Show        func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
-	NoForms     bool // start nothing in a form rebuilt for another GPU
+	RebuildFor  []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
 	Portability contract.JobPortabilityFunc
 	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as

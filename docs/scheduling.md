@@ -57,7 +57,10 @@ never in another form, and the form is refused if that succeeds. Running out of
 time or memory says nothing about its answers, so then the form only rests for
 a while. Work whose result a production job is waiting for runs as written, and
 is sent back if it had started rebuilt. Services and other work without an end
-get no trials. The queue setting `no_rebuilt_forms` turns all of this off.
+get no trials. The queue setting `rebuild_for`
+says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
+when added. `torch.compile` is ignored in a rebuilt form, in trials and in real
+runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
 kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no

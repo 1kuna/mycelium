@@ -1379,9 +1379,10 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
-`"no_rebuilt_forms": true` keeps the planner but runs every job as written:
-nothing new starts, or is tried, in a [form rebuilt for another GPU](scheduling.md#gpu-forms).
-What already runs in one finishes, and proofs are kept.
+`"rebuild_for"` names the GPU platforms that jobs written for another maker may
+run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
+`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
+written. What already runs in a rebuilt form finishes, and proofs are kept.
 
 Restart the queue role after any of these changes. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
