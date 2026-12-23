@@ -34,6 +34,7 @@ type machine struct {
 	short   bool                  // memory is at the reserve
 	under   bool                  // and below it
 	noSpare bool                  // it has no GPU server ready for the next job
+	failing time.Time             // since when its worker finds none
 	asOf    time.Time             // when a forecast looks at it, if later than now
 	tight   bool                  // too short of something for any start until work leaves
 	coming  int64                 // RAM kept for work on its way here
@@ -127,7 +128,9 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.noSpare = m.noSpare || pl.NoGPUServer
+		if pl.NoGPUServer {
+			m.noSpare, m.failing = true, pl.NoGPUServerSince
+		}
 		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {

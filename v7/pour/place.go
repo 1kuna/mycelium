@@ -11,6 +11,11 @@ import (
 	"mycelium/v7/contract"
 )
 
+// serverTries is how long a machine may find no GPU server before work is
+// stopped for that. Its worker tries at least every ten seconds, and on a real
+// machine without one free block of RAM the longest wait was twenty.
+const serverTries = time.Minute
+
 // claim is room a waiting job will take on one machine once enough of the
 // work there has gone. Others may use it only if they are out by the time it
 // was first due, so work that runs over cannot let more work in behind it.
@@ -524,6 +529,12 @@ type leave struct {
 // clear makes room for j by moving, or putting back, the work that costs
 // least. It only does so when j gains more than that work loses, so every
 // stop pays for itself and none can go back and forth.
+//
+// While a machine finds no GPU server, room there is of no use yet, and what
+// moves into it would be stopped again. That passes in seconds, so nothing
+// stops for it at first. But the work that lacks its memory may be stopped once
+// if it goes on: what ran before may be why no server starts. Whatever started
+// since is not, so it keeps the room until there is a server.
 func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if p.now.Before(j.v.ReplacementUntil) {
 		return false
@@ -547,6 +558,12 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
+		if r.m.noServer(r) {
+			if !urgent(j) || p.now.Sub(r.m.failing) < serverTries {
+				continue
+			}
+			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
+		}
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
@@ -559,12 +576,12 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				return false // j can already share: only cores of its own are worth more
 			}
 			c, ok := p.fits(r, removed)
-			return ok && !c.back && !r.m.noServer(r)
+			return ok && !c.back
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
 		}
-		if !fits() {
+		if !fits() || len(o.out) == 0 && r.m.noServer(r) {
 			continue
 		}
 		// Keep only the ones it really needs.

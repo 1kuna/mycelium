@@ -31,6 +31,7 @@ type gpuServers struct {
 	spare  *gpuServer
 	trying bool
 	failed error         // the last try; only errNoGPUBlock holds jobs, which could not start alone either
+	since  time.Time     // the first of the tries in a row that found no block
 	turned chan struct{} // closed at the next change to any of these
 }
 
@@ -94,6 +95,11 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 		var extra *gpuServer
 		g.set(func() {
 			g.trying, g.failed = false, err
+			if !errors.Is(err, errNoGPUBlock) {
+				g.since = time.Time{}
+			} else if g.since.IsZero() {
+				g.since = time.Now()
+			}
 			if g.spare != nil {
 				extra = s // a launch gave its own back
 			} else {
@@ -101,7 +107,7 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 			}
 		})
 		extra.end()
-		if now := r.GPUServerMissing(); now != missing {
+		if now := !r.GPUServerMissing().IsZero(); now != missing {
 			missing = now
 			changed()
 		}
@@ -177,12 +183,16 @@ func (g *gpuServers) await(ctx context.Context, ready func() bool) bool {
 	}
 }
 
-// GPUServerMissing says whether a GPU job would find no server to start on. It
-// waits for one that is starting, unless the last try found no block of RAM.
-func (r *Runner) GPUServerMissing() bool {
+// GPUServerMissing is since when a GPU job would find no server to start on,
+// zero while it would. It waits for one that is starting, unless the last try
+// found no block of RAM.
+func (r *Runner) GPUServerMissing() time.Time {
 	r.gpu.mu.Lock()
 	defer r.gpu.mu.Unlock()
-	return r.gpu.kept && r.gpu.spare == nil && errors.Is(r.gpu.failed, errNoGPUBlock)
+	if r.gpu.kept && r.gpu.spare == nil {
+		return r.gpu.since
+	}
+	return time.Time{}
 }
 
 // takeGPUServer hands over the server kept ready, waiting for one that is

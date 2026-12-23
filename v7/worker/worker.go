@@ -1644,13 +1644,16 @@ func (w *worker) observe(ctx context.Context, full bool) {
 
 type gpuServerRunner interface {
 	KeepGPUServer(ctx context.Context, changed func())
-	GPUServerMissing() bool
+	GPUServerMissing() time.Time // since when, zero while there is one
 }
 
 func (w *worker) markGPUServer(pools []contract.Pool) {
 	runner, ok := w.cfg.Runner.(gpuServerRunner)
 	for i := range pools {
-		pools[i].NoGPUServer = ok && pools[i].Name == "ram" && runner.GPUServerMissing()
+		if ok && pools[i].Name == "ram" {
+			pools[i].NoGPUServerSince = runner.GPUServerMissing()
+		}
+		pools[i].NoGPUServer = !pools[i].NoGPUServerSince.IsZero()
 	}
 }
 

@@ -179,7 +179,7 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 		mode(full)
 		start(t, r, launch("sleep 60"))
 		ready(false)
-		if _, err := r.Start(t.Context(), launch("true")); !errors.Is(err, contract.ErrNoGPUServer) || !r.GPUServerMissing() {
+		if _, err := r.Start(t.Context(), launch("true")); !errors.Is(err, contract.ErrNoGPUServer) || r.GPUServerMissing().IsZero() {
 			t.Fatalf("%s: start without a server: %v", full, err)
 		}
 		mode("")
@@ -198,8 +198,8 @@ func TestBrokenGPUServerHoldsNoJob(t *testing.T) {
 	start(t, r, gpuJob(t, "sleep 60")) // takes the last one
 	waitGPUServer(t, r, false)
 	p := start(t, r, gpuJob(t, `[ -z "$CUDA_MPS_PIPE_DIRECTORY" ]`)).(*process)
-	if exit := waitExitOf(t, p); exit.Code != 0 || r.GPUServerMissing() {
-		t.Fatalf("without a server: %+v, missing %t", exit, r.GPUServerMissing())
+	if exit := waitExitOf(t, p); exit.Code != 0 || !r.GPUServerMissing().IsZero() {
+		t.Fatalf("without a server: %+v, missing since %v", exit, r.GPUServerMissing())
 	}
 	if err := r.gpu.failed; err == nil || !strings.Contains(err.Error(), "version mismatch") {
 		t.Fatalf("reported as %v", err)

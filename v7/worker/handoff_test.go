@@ -860,7 +860,7 @@ type serverRunner struct{ *fakeRunner }
 
 func (serverRunner) KeepGPUServer(context.Context, func()) {}
 
-func (serverRunner) GPUServerMissing() bool { return true }
+func (serverRunner) GPUServerMissing() time.Time { return time.Unix(1, 0) }
 
 func (r serverRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.GPUServer {

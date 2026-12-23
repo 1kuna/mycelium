@@ -278,6 +278,8 @@ type Pool struct {
 	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
 	// server for the next job that needs one (UsesGPUServer). It keeps trying.
 	NoGPUServer bool `json:"no_gpu_server,omitempty"`
+	// NoGPUServerSince is when its tries began to fail.
+	NoGPUServerSince time.Time `json:"no_gpu_server_since,omitzero"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`

@@ -2847,3 +2847,82 @@ func TestUnsizedProductionStopsOnlyWhatIsInItsWay(t *testing.T) {
 		}
 	}
 }
+
+// A machine that found no GPU server for ten minutes had the same work stopped
+// up to fourteen times, for production that could not start there. Without any
+// stops, production waited four hours behind one low job whose memory it
+// needed. So what ran before may be stopped once.
+func TestNoGPUServerStopsWorkOnce(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name           string
+		machines, lows int
+		stall          time.Duration // zero for as long as what ran before is there
+		first          int           // stops while it lasts
+	}{
+		{"short", 1, 12, 40 * time.Second, 0},
+		{"long", 1, 12, 10 * time.Minute, 4},
+		{"long on two", 2, 20, 10 * time.Minute, 8},
+		{"the low job's doing", 1, 1, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ms []contract.MachineView
+			for i := range tc.machines {
+				m := box(string(rune('a'+i)), 20, 121, "linux", card)
+				m.Inventory.Kind.MemoryLayout = "unified"
+				ms = append(ms, m)
+			}
+			w := newWorld(ms...)
+			job := func(id, class, priority string, need uint64) *truth {
+				j := work(id, 4*time.Hour, 1, need, "linux")
+				j.v.Class, j.v.Priority, j.v.Preemptible, j.v.Variants[0].FirstRunHost = class, priority, true, need*gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+				w.submit(j)
+				return j
+			}
+			for i := range tc.lows {
+				need := uint64(10 + 5*(i%3))
+				if tc.lows == 1 {
+					need = 60
+				}
+				j := job(fmt.Sprint("low", i), "experiment", "low", need)
+				if i < 4*tc.machines {
+					j.n = 1
+					j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: ms[i%tc.machines].ID, Class: "experiment", Cores: 1, Threads: 1,
+						Expected: map[string]uint64{"ram": j.ram}, StartedAt: t0.Add(-time.Minute)}
+				}
+			}
+			big := onGPU(job("big", "production", "urgent", 100), "cuda", 0)
+			stops, during, waited := map[string]int{}, 0, time.Duration(0)
+			for ; big.on == nil && waited < time.Hour; waited += 10 * time.Second {
+				on := waited < tc.stall
+				for _, j := range w.jobs {
+					on = on || tc.stall == 0 && j.on != nil && j.on.StartedAt.Before(t0)
+				}
+				for i := range w.machines {
+					ram := &w.machines[i].Sample.Pools[0]
+					ram.NoGPUServer, ram.NoGPUServerSince = on, t0
+				}
+				for _, x := range w.step(t, 10*time.Second).Stops {
+					if stops[x.Ref.Job]++; on {
+						during++
+					}
+				}
+			}
+			for id, n := range stops {
+				if n > 2 { // for the room, and to give it back
+					t.Errorf("%s was stopped %d times", id, n)
+				}
+			}
+			if during > tc.first || tc.stall == 0 && during == 0 {
+				t.Errorf("%d stops while there was no server, want %d", during, tc.first)
+			}
+			if late := waited - tc.stall; late > 3*time.Minute {
+				t.Errorf("production started %v after there was a server", late)
+			}
+			t.Log(waited, during, stops)
+		})
+	}
+}
