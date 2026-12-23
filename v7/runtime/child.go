@@ -5,10 +5,12 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,6 +46,7 @@ const (
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
 func RunChild() {
+	runBuildPublicationChild()
 	if len(os.Args) >= 4 && os.Args[1] == procenv.BackgroundArg {
 		// Linux nice is per thread. Exec on the same thread that changed
 		// priority, before Go starts any threads in the target program.
@@ -128,14 +131,16 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Eval     *evalProof `json:"eval,omitempty"`
-	Ready    bool       `json:"ready,omitempty"`
-	Started  *time.Time `json:"started,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"` // private diagnostic for the supervisor
-	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
-	Resource string     `json:"resource,omitempty"`
+	Detail   string        `json:"detail,omitempty"`
+	Eval     *evalProof    `json:"eval,omitempty"`
+	Ready    bool          `json:"ready,omitempty"`
+	Started  *time.Time    `json:"started,omitempty"`
+	Code     int           `json:"code"`
+	Signaled bool          `json:"signaled,omitempty"`
+	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
+	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource string        `json:"resource,omitempty"`
+	Errno    syscall.Errno `json:"errno,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -224,7 +229,8 @@ func supervise(path string, disposable bool) int {
 	fault := func(err error) int {
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
 		resource := launchResource(err)
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource, DiskFull: resource == contract.CauseDiskHeadroom})
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource,
+			DiskFull: resource == contract.CauseDiskHeadroom, Errno: launchErrno(err)})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
@@ -241,10 +247,15 @@ func supervise(path string, disposable bool) int {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
 	// Keep worker control, output, diagnostics and exit (0–3), then one
-	// mount and one lease per prepared overlay. Only mounts go to the launcher.
+	// mount and one lease per prepared overlay, and the attempt lease.
+	// Only mounts go to the launcher.
 	first := 4
 	if p.PreparedOverlays {
 		first += 2 * len(p.overlays())
+	}
+	if p.needsAttachment() {
+		syscall.CloseOnExec(first)
+		first++
 	}
 	if err := closeInheritedFiles(first); err != nil {
 		return fault(fmt.Errorf("close inherited supervisor files: %w", err))
@@ -401,7 +412,21 @@ func supervise(path string, disposable bool) int {
 			}()
 		}
 	}
-	if !p.needsAttachment() {
+	var attachPermit <-chan bool
+	if p.needsAttachment() {
+		permit := make(chan bool, 1)
+		attachPermit = permit
+		// The worker may re-exec while confinement is still preparing.
+		// Losing the control pipe before the handoff ends this launch.
+		go func() {
+			line, _ := worker.ReadString('\n')
+			if line != goAhead {
+				ctl.Close()
+				_ = cmd.Process.Kill()
+			}
+			permit <- line == goAhead
+		}()
+	} else {
 		watchHarness()
 	}
 	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
@@ -417,7 +442,7 @@ func supervise(path string, disposable bool) int {
 					ctl.Close()
 					continue
 				}
-				if line, _ := worker.ReadString('\n'); line != goAhead {
+				if !<-attachPermit {
 					ctl.Close()
 					continue
 				}
@@ -451,6 +476,7 @@ func supervise(path string, disposable bool) int {
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
+		rec.Errno, rec.Detail = st.Errno, st.Detail
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if !ready && len(p.Policy.ImageCopies) > 0 {
@@ -560,6 +586,7 @@ type launchMember struct {
 	cmd        *exec.Cmd
 	done       chan struct{}
 	observeErr error
+	checkExit  bool
 	pidfd      int
 }
 
@@ -580,7 +607,26 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
+	if err == syscall.EPERM && r.done != nil && exitingLeader(pgid) {
+		// Finish signalling the other groups before checking the final
+		// state of a leader caught between exit and becoming waitable.
+		r.checkExit = true
+		return nil
+	}
 	return err
+}
+
+func (r *launchMember) confirmSignals() error {
+	if !r.checkExit {
+		return nil
+	}
+	r.checkExit = false
+	// Startup failure and supervisor EOF can skip the normal exit wait.
+	<-r.done
+	if r.observeErr != nil || !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
+		return syscall.EPERM
+	}
+	return nil
 }
 
 // launch runs inside the confinement. Sidecars start in order and must be
@@ -616,9 +662,11 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 	}
 	var started []*launchMember
+	var meter net.Conn
 	var controlErr error
 	report := func(st launchStatus) (int, error) {
 		for _, r := range started {
+			controlErr = errors.Join(controlErr, r.confirmSignals())
 			select {
 			case <-r.done:
 				controlErr = errors.Join(controlErr, r.observeErr)
@@ -628,6 +676,9 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			default:
 			}
 			r.release()
+		}
+		if meter != nil {
+			reportEvalRSS(meter, started)
 		}
 		if controlErr != nil {
 			st = launchStatus{Code: 125, Fault: faultLauncher, Cause: controlErr.Error()}
@@ -649,7 +700,8 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		if p.Eval != nil && len(started) == 0 {
 			proof = p.verifyEval(cmd)
 			if proof != nil {
-				if err := p.evalBarrier(eof, terms); err != nil {
+				meter, err = p.evalBarrier(eof, terms)
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -699,7 +751,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(fault string, err error) (int, error) {
+	fail := func(fault, detail string, err error) (int, error) {
 		endAll()
 		resource := launchResource(err)
 		if resource != "" {
@@ -707,17 +759,17 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			// it reads a new launcher's status and ignores Resource.
 			fault = faultLauncher
 		}
-		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource})
+		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Detail: detail, Resource: resource, Errno: launchErrno(err)})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(faultSidecar, fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
+			return fail(faultSidecar, "sidecar_start_failed", fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, errors.New(cause))
+			if detail, cause := awaitReady(m, r.done, eof, terms); cause != "" {
+				return fail(faultSidecar, detail, errors.New(cause))
 			}
 		}
 	}
@@ -726,7 +778,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(faultCommand, fmt.Errorf("command did not start: %w", err))
+		return fail(faultCommand, "", fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof}); err == nil {
@@ -780,6 +832,12 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			select {
 			case <-r.done:
 			case <-deadline.C:
+				// A forced shutdown is never a clean measurement, even
+				// when the kill races the final wait observation.
+				if meter != nil {
+					meter.Close()
+					meter = nil
+				}
 				break drain
 			}
 		}
@@ -788,6 +846,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	if main.observeErr != nil {
 		return report(launchStatus{Code: 125, Fault: faultLauncher})
 	}
+	controlErr = errors.Join(controlErr, main.confirmSignals())
 	main.cmd.Wait()
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
 	if cause != "" {
@@ -804,28 +863,42 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
-	client := &http.Client{Timeout: time.Second}
-	deadline := time.After(m.ReadyTimeout)
-	for {
-		resp, err := client.Get(m.Ready)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode/100 == 2 {
-				return ""
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
+	ctx, cancel := context.WithTimeout(context.Background(), m.ReadyTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.Ready, nil)
+	if err != nil {
+		return "sidecar_invalid_readiness", "sidecar " + m.Name + " has an invalid readiness URL"
+	}
+	ready := make(chan struct{})
+	go func() {
+		for {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode/100 == 2 {
+					close(ready)
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		select {
-		case <-exited:
-			return "sidecar " + m.Name + " exited before it was ready"
-		case <-eof:
-			return "supervisor gone"
-		case <-terms:
-			return "attempt stopped before its sidecars were ready"
-		case <-deadline:
-			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
-		case <-time.After(100 * time.Millisecond):
-		}
+	}()
+	select {
+	case <-ready:
+		return "", ""
+	case <-exited:
+		return "sidecar_exited_before_ready", "sidecar " + m.Name + " exited before it was ready"
+	case <-eof:
+		return "", "supervisor gone"
+	case <-terms:
+		return "", "attempt stopped before its sidecars were ready"
+	case <-ctx.Done():
+		return "sidecar_readiness_timeout", fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
 	}
 }
 

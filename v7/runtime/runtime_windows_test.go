@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,12 +17,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/winaccount"
 )
+
+func TestWindowsProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
+	for errno, code := range map[error]string{
+		windows.ERROR_MAX_THRDS_REACHED:   contract.CauseProcessCapacity,
+		windows.ERROR_NO_SYSTEM_RESOURCES: contract.CauseProcessCapacity,
+		windows.ERROR_TOO_MANY_OPEN_FILES: contract.CauseDescriptorCapacity,
+		windows.ERROR_SHARING_VIOLATION:   contract.CauseSupervisorExecutableBusy,
+		windows.ERROR_LOGON_FAILURE:       launchUnavailable,
+	} {
+		err := processStartError(fmt.Errorf("start launcher: %w", errno))
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
+			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
+		}
+	}
+}
 
 func TestWindowsLaunchStatus(t *testing.T) {
 	for _, tc := range []struct {
@@ -77,6 +96,172 @@ func TestWindowsLaunchStatus(t *testing.T) {
 			t.Fatalf("empty status changed the command exit: %+v", cause)
 		}
 	})
+}
+
+func TestWindowsLaunchWaitsForConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(process)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sent := make(chan error, 1)
+	go func() {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+		if err != nil {
+			cancel()
+			sent <- err
+			return
+		}
+		defer conn.Close()
+		var launch windowsLaunch
+		err = json.NewDecoder(conn).Decode(&launch)
+		if err == nil && launch.Dir != "fixture" {
+			err = fmt.Errorf("unexpected launch request: %+v", launch)
+		}
+		if err == nil {
+			_, err = conn.Write(append([]byte{windowsLaunchAccepted}, "job output"...))
+		}
+		sent <- err
+	}()
+	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"}, nil)
+	if err != nil {
+		t.Fatalf("send to delayed launcher: %v", err)
+	}
+	defer conn.Close()
+	if output, err := io.ReadAll(conn); err != nil || string(output) != "job output" {
+		t.Fatalf("acknowledgement changed the job output: %q, %v", output, err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
+	test := func(t *testing.T, want string, run func(context.Context) error) {
+		t.Helper()
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		watchdog := time.AfterFunc(2*windowsBootstrapTimeout, cancel)
+		defer watchdog.Stop()
+		err := run(ctx)
+		var refusal *contract.CauseError
+		if !errors.As(err, &refusal) || refusal.Cause.Code != launchUnavailable || refusal.Cause.Reason != want {
+			t.Fatalf("expected a route refusal for the stalled launcher: %v", err)
+		}
+	}
+	t.Run("connect", func(t *testing.T) {
+		test(t, "the Windows launcher did not open its pipe", func(ctx context.Context) error {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(os.Getpid()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(process)
+			conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{}, func() error {
+				t.Error("recorded custody before the launcher connected")
+				return nil
+			})
+			if conn != nil {
+				conn.Close()
+			}
+			return err
+		})
+	})
+	t.Run("write", func(t *testing.T) {
+		test(t, "the Windows launcher did not acknowledge the launch request", func(ctx context.Context) error {
+			worker, launcher := net.Pipe()
+			defer worker.Close()
+			defer launcher.Close()
+			return confirmWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"})
+		})
+	})
+	t.Run("buffered write without acknowledgement", func(t *testing.T) {
+		test(t, "the Windows launcher did not acknowledge the launch request", func(ctx context.Context) error {
+			name := `\\.\pipe\Mycelium.Test.` + rand.Text()
+			listener, err := winio.ListenPipe(name, &winio.PipeConfig{OutputBufferSize: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			var launcher net.Conn
+			var dialErr error
+			dialed := make(chan struct{})
+			go func() {
+				defer close(dialed)
+				launcher, dialErr = winio.DialPipeContext(ctx, name)
+				if dialErr != nil {
+					listener.Close()
+				}
+			}()
+			worker, err := listener.Accept()
+			<-dialed
+			if launcher != nil {
+				defer launcher.Close()
+			}
+			if err != nil {
+				t.Fatal(errors.Join(err, dialErr))
+			}
+			defer worker.Close()
+			pipe := &observedLaunchWrite{Conn: worker}
+			err = confirmWindowsLaunch(ctx, pipe, windowsLaunch{Dir: "fixture"})
+			if !pipe.written {
+				t.Fatal("the fixture must complete the buffered write without the launcher reading")
+			}
+			return err
+		})
+	})
+}
+
+type observedLaunchWrite struct {
+	net.Conn
+	written bool
+}
+
+func (c *observedLaunchWrite) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	c.written = err == nil && n == len(data)
+	return n, err
+}
+
+func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	launcher := exec.Command("cmd.exe", "/d", "/c", "exit /b 23")
+	if err := launcher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer launcher.Wait()
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(launcher.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(process)
+	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{}, func() error {
+		t.Error("recorded custody before the launcher connected")
+		return nil
+	})
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "Windows launcher exited with code 23 before opening its pipe") {
+		t.Fatalf("missing launcher exit evidence: %v", err)
+	}
 }
 
 func TestWindowsAttempt(t *testing.T) {

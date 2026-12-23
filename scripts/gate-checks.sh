@@ -44,10 +44,17 @@ export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HO
 export GORACE=atexit_sleep_ms=0
 export PYTHONDONTWRITEBYTECODE=1
 
+# Linux reports each test binary's disk writes to gate-test-output.py.
+test_io=()
+if [[ -r /proc/self/io ]]; then
+  test_io=(-exec "$repo/scripts/gate-test-io.py")
+fi
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  go test -json -count=1 -p=1 -vet=off "$@"
+  # Core alone takes minutes. Leave room for a busy signing Mac.
+  # A caller's later -timeout wins.
+  go test -json -count=1 -vet=off -timeout=30m ${test_io[@]+"${test_io[@]}"} "$@"
 }
 release_linux_tests() {
   # The signer already ran the common tests, including bulk load checks.
@@ -55,17 +62,17 @@ release_linux_tests() {
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
 }
 if [[ $mode == release ]]; then
   go vet ./...
-  # Keep the non-race latency checks free of competing package suites.
+  # Keep the core envelopes away from other packages.
   # Give each command acceptance suite its own Go package timeout.
   # Require a passing test in each invocation, including the remaining core tests.
   packages=()
   for package in "$@"; do
     if [[ $package == ./v7/core ]]; then
-      release_tests -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
+      release_tests -p=1 -tags=demand_release -parallel=2 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
       suites=(TestCommandJobFanout TestCommandJobHistory TestCommandDifferential)
       for suite in "${suites[@]}"; do
         release_tests -run "^$suite$" "$package" | python3 scripts/gate-test-output.py "$package"
@@ -77,7 +84,7 @@ if [[ $mode == release ]]; then
     fi
   done
   if (( ${#packages[@]} )); then
-    release_tests "${packages[@]}" | python3 scripts/gate-test-output.py "${packages[@]}"
+    release_tests -p=4 "${packages[@]}" | python3 scripts/gate-test-output.py "${packages[@]}"
   fi
   exit 0
 fi
@@ -110,7 +117,29 @@ go_deadcode() {
   python3 scripts/gate-deadcode.py "$scratch/deadcode"
 }
 go_tests() {
-  go test -race -count=1 -timeout=1h -p=1 -json "$@" | python3 "$repo/scripts/gate-test-output.py"
+  go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} "$@" | python3 "$repo/scripts/gate-test-output.py"
+}
+core_tests() {
+  # The combined race run can exhaust Go's package timeout on ARM64.
+  # Keep the same per-process deadline and run every test exactly once.
+  step core-commands go_tests -vet=off -run '^TestCommand' ./v7/core
+  local latency='^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$'
+  step core-latency go_tests -vet=off -run "$latency" ./v7/core
+  step core-members go_tests -vet=off -run '^TestMember' -skip "$latency" ./v7/core
+  # Reading returned-member history alone took 34 minutes under -race.
+  step core-returned go_tests -vet=off -run '^TestReturnedMember' ./v7/core
+  step core-retention go_tests -vet=off -run '^Test(Detached|Retention)' ./v7/core
+  step core-other go_tests -vet=off -skip '^Test(Command|Member|ReturnedMember|Detached|Retention)' ./v7/core
+}
+other_packages() {
+  local packages=() package
+  go list -race ./... > "$scratch/packages" || return
+  while IFS= read -r package; do
+    if [[ $package != mycelium/v7/core ]]; then
+      packages+=("$package")
+    fi
+  done < "$scratch/packages"
+  go_tests -vet=off "${packages[@]}"
 }
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
@@ -139,7 +168,10 @@ fi
 step vet go vet ./...
 step deadcode go_deadcode
 if [[ $mode == full ]]; then
-  step go-tests go_tests -vet=off ./...
+  step dev-regressions python3 scripts/test-dev.py
+  step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
+  core_tests
+  step go-tests other_packages
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
@@ -147,6 +179,12 @@ else
     [[ -n $package ]] || continue
     if [[ $package == @python-client ]]; then
       step python-client python_tests
+    elif [[ $package == @dev ]]; then
+      step dev-regressions python3 scripts/test-dev.py
+    elif [[ $package == @go-cache-seed ]]; then
+      step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
+    elif [[ $package == v7/core && $pattern == . ]]; then
+      core_tests
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

@@ -285,6 +285,9 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 	if _, err := b.sql().ExecContext(b.ctx, "UPDATE indexed SET payload=payload+? WHERE gen=?", delta, b.id); err != nil {
 		return err
 	}
+	if b.compact {
+		return nil // The shadow installs only an independently verified root.
+	}
 	if b.seed != nil {
 		_, err := b.seed.Exec("INSERT OR REPLACE INTO seed_edits VALUES(?,?)", k.bytes(), b.seedSequence)
 		return err
@@ -319,7 +322,7 @@ func (c *checkpoint) verifyEdits(ctx context.Context, work *stepTx) error {
 	v := View{ctx: ctx, gen: generation{id: c.Generation}, step: work}
 	for range 8 {
 		var raw []byte
-		err := work.QueryRowContext(ctx, "SELECT k FROM changed_keys WHERE gen=? ORDER BY k LIMIT 1", c.Generation).Scan(&raw)
+		err := work.QueryRowContext(ctx, "SELECT k FROM changed_keys WHERE gen=? AND k>? ORDER BY k LIMIT 1", c.Generation, c.After.bytes()).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			var pending bool
 			if err := work.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM facts WHERE gen=?)", c.Generation).Scan(&pending); err != nil {
@@ -336,6 +339,7 @@ func (c *checkpoint) verifyEdits(ctx context.Context, work *stepTx) error {
 				return busy("index snapshot space exhausted")
 			}
 			c.Remaining -= payload
+			c.After = Key{}
 			c.Phase = measureRoot
 			return nil
 		}
@@ -373,9 +377,7 @@ func (c *checkpoint) verifyEdits(ctx context.Context, work *stepTx) error {
 				}
 			}
 		}
-		if _, err := work.ExecContext(ctx, "DELETE FROM changed_keys WHERE gen=? AND k=?", c.Generation, raw); err != nil {
-			return err
-		}
+		c.After = k
 	}
 	return nil
 }

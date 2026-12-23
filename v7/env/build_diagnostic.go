@@ -12,7 +12,7 @@ import (
 )
 
 // Keep only a bounded tail for the worker and job logs.
-const installerOutputLimit = 4096
+const installerOutputLimit = contract.PreparationLogTailLimit
 
 type installerOutput struct {
 	tail  []byte
@@ -77,7 +77,7 @@ func logInstallerFailure(key string, err error, output installerOutput) {
 }
 
 func buildResourceRefusal(err error) bool {
-	return contract.HeadroomCode(err) != ""
+	return preparationHeadroom(err) != nil
 }
 
 func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {
@@ -93,6 +93,13 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 	if detail == contract.BuildDiagnosticLockVersion {
 		return lock.failure(version(), err)
 	}
+	if lock.tool == "uv" {
+		if exit, tail := InstallerEvidence(err); exit != "" {
+			if rejection := rejectedUVLock([]byte(tail), err); rejection != nil {
+				return rejection
+			}
+		}
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
 	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {
@@ -104,7 +111,9 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 // Output can select a fixed finding. Only a typed runtime fault can change
 // the worker's capability or the job's retry policy.
 func installerDiagnostic(output []byte, lock installerLock, version func() string) string {
-	text := strings.ToLower(string(output))
+	// uv wraps nested tool errors at display width, sometimes mid-diagnostic.
+	// Match complete phrases while preserving the original tail for evidence.
+	text := strings.Join(strings.Fields(strings.ToLower(string(output))), " ")
 	switch {
 	case lock.rejectedBy(text, version):
 		return contract.BuildDiagnosticLockVersion

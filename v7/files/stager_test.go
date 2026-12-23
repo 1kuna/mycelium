@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -221,29 +223,37 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 	}
 }
 
+func (q *queueSide) uploadedLaunch(t *testing.T, csv []byte) contract.Launch {
+	t.Helper()
+	var src bytes.Buffer
+	tw := tar.NewWriter(&src)
+	if err := tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("print")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return contract.Launch{
+		Source: ptr(q.storeBytes(t, src.Bytes())),
+		Inputs: contract.FileManifest{"data/in.csv": q.storeBytes(t, csv), "cfg.json": q.storeBytes(t, []byte("{}"))},
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
-	put := func(data []byte) contract.FileRef {
-		ref := refOf(data)
-		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
-			t.Fatal(err)
-		}
-		return ref
-	}
-	var src bytes.Buffer
-	tw := tar.NewWriter(&src)
-	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
-	tw.Write([]byte("print"))
-	tw.Close()
-	launch := contract.Launch{
-		Source: ptr(put(src.Bytes())),
-		Inputs: contract.FileManifest{"data/in.csv": put([]byte("a,b\n")), "cfg.json": put([]byte("{}"))},
-	}
+	launch := q.uploadedLaunch(t, []byte("a,b\n"))
 	s := NewStager(t.TempDir(), "", q.t, nil)
+	reserved := contract.Launch{Inputs: contract.FileManifest{".myce-inputs.json": launch.Inputs["cfg.json"]}}
+	if _, err := s.Stage(ctx, reserved, t.TempDir()); err == nil || !strings.Contains(causeCode(t, err).Reason, "inputs.json") {
+		t.Fatalf("reserved manifest needs an actionable name: %v", err)
+	}
 	work := t.TempDir()
-	if _, err := s.Stage(ctx, launch, work); err != nil {
-		t.Fatal(err)
+	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
+		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
@@ -262,13 +272,15 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatal("eviction took a source still held by an attempt")
 	}
 	writeFile(t, work+"/data/out.csv", []byte("result"))
-	out, err := Collect(work, map[string]string{"data/": ""})
+	launch.Outputs = map[string]string{"data/": ""}
+	out, err := Collect(work, launch)
 	if err != nil || len(out) != 1 || out[0] != "data/out.csv" {
 		t.Fatalf("collected %v %v", out, err)
 	}
 
 	t.Run("pinned overrides and dependencies", func(t *testing.T) {
-		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}}
+		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1},
+			Class: "eval", Sidecars: []contract.Sidecar{{Name: "engine"}}}}
 		var records bytes.Buffer
 		add := func(group int, name string, ref contract.FileRef) {
 			if err := desc.Files[group].Add(int64(len(name)), sha256.Sum256([]byte(name)), ref); err != nil {
@@ -281,9 +293,9 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		add(manifest.Shared, contract.SourceBundle, *launch.Source)
 		add(manifest.Shared, "cfg.json", launch.Inputs["cfg.json"])
 		add(manifest.Shared, "data/in.csv", launch.Inputs["data/in.csv"])
-		add(manifest.Overlay, "cfg.json", put([]byte("piece")))
-		add(manifest.Overlay, "data/in.csv", put([]byte("shadow")))
-		add(manifest.Dependency, "data/in.csv", put([]byte("dependency")))
+		add(manifest.Overlay, "cfg.json", q.storeBytes(t, []byte("piece")))
+		add(manifest.Overlay, "data/in.csv", q.storeBytes(t, []byte("shadow")))
+		add(manifest.Dependency, "data/in.csv", q.storeBytes(t, []byte("dependency")))
 		version, header, err := desc.Encode()
 		if err != nil {
 			t.Fatal(err)
@@ -294,8 +306,11 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		l := desc.Launch
 		l.Pin, l.InputFile = &version, file
 		dir := t.TempDir()
-		if _, err := s.Stage(ctx, l, dir); err != nil {
-			t.Fatal(err)
+		staged, err := s.Stage(ctx, l, dir)
+		eval := staged.Eval
+		if err != nil || eval == nil || eval.Source != *launch.Source || eval.LaunchSHA256 != version.Digest ||
+			len(eval.Files) != 2 || eval.Files["cfg.json"] != refOf([]byte("piece")) || eval.Files["data/in.csv"] != refOf([]byte("dependency")) {
+			t.Fatalf("witness did not use the final override and dependency: %+v, err %v", eval, err)
 		}
 		for name, want := range map[string]string{"cfg.json": "piece", "train.py": "print", "data/in.csv": "dependency"} {
 			if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != want {
@@ -303,7 +318,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 			}
 		}
 		writeFile(t, filepath.Join(dir, "data/out.csv"), []byte("result"))
-		if got, err := Collect(dir, map[string]string{"data/": ""}); err != nil || len(got) != 1 || got[0] != "data/out.csv" {
+		l.Outputs = map[string]string{"data/": ""}
+		if got, err := Collect(dir, l); err != nil || len(got) != 1 || got[0] != "data/out.csv" {
 			t.Fatalf("inputs escaped into outputs: %v %v", got, err)
 		}
 		data[len(data)-2] ^= 1
@@ -423,8 +439,14 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
+			dev, err := device(root)
+			if err != nil {
+				t.Fatal(err)
+			}
 			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
+			sweep.disk = func(string) (uint64, uint64, error) {
+				return 40*gib + 3*mib, 1000 * gib, nil
+			}
 			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
 			stager.hub.idle = 250 * time.Millisecond
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -442,15 +464,21 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			case err := <-result:
 				t.Fatalf("download did not reach body: %v", err)
 			}
-			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err == nil {
-				t.Fatal("concurrent build spent the snapshot hold")
+			sweep.spaceMu.Lock()
+			pending := sweep.pendingLocked(dev)
+			sweep.spaceMu.Unlock()
+			want := 3*mib - pending
+			if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
+				t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
 			}
 			if err := <-result; err == nil || ctx.Err() != nil {
 				t.Fatalf("stalled transfer did not cancel independently: %v", err)
 			}
-			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err != nil {
+			hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
+			if err != nil {
 				t.Fatalf("build could not retry after cancellation: %v", err)
 			}
+			hold.Release()
 		})
 	}
 }
@@ -605,27 +633,115 @@ func TestCrashDuringExtraction(t *testing.T) {
 	}
 }
 
+func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(128 << 10)
+	ref := q.storeBytes(t, data)
+	job := contract.Launch{Inputs: contract.FileManifest{"target/weights.gguf": ref}}
+	cache := t.TempDir()
+	s := NewStager(cache, "", q.t, NewSweeper(0))
+	stage := func(want int64) {
+		t.Helper()
+		before := q.store.index.served.Load()
+		var group sync.WaitGroup
+		for range 3 {
+			dir := t.TempDir()
+			group.Go(func() {
+				if _, err := s.Stage(t.Context(), job, dir); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := hashFile(filepath.Join(dir, "target/weights.gguf")); err != nil || got != ref {
+					t.Errorf("wrong staged shard %v, %v", got, err)
+				}
+			})
+		}
+		group.Wait()
+		if got := q.store.index.served.Load() - before; got != want {
+			t.Fatalf("served %d bytes, want %d", got, want)
+		}
+	}
+	stage(ref.SizeBytes)
+	stage(0)
+	path := filepath.Join(cache, contract.FileKey(ref))
+	kept := keptPath(cache, ref.SHA256)
+	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	writeFile(t, path, data)
+	// The queue sees the same paths and lengths even after a restart.
+	s = NewStager(cache, "", q.t, NewSweeper(0))
+	stage(ref.SizeBytes)
+	if got, err := hashFile(kept); !os.IsNotExist(err) && (err != nil || got != ref) {
+		t.Fatalf("corrupt kept link remains %v, %v", got, err)
+	}
+	// A good kept copy can outlive cache eviction. Never discard it
+	// because a launch got the size wrong or a hash was cancelled.
+	if err := os.Link(path, kept); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	wrong := ref
+	wrong.SizeBytes++
+	if _, err := s.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"bad": wrong}}, t.TempDir()); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("inconsistent length: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Stage(cancelled, job, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled stage: %v", err)
+	}
+	if got, err := hashFile(kept); err != nil || got != ref {
+		t.Fatalf("lost good kept copy %v, %v", got, err)
+	}
+	stage(0)
+
+	// On a volume without hard links, keeping the shard moves the
+	// only local copy. It must still stage when the source is offline.
+	cache = t.TempDir()
+	sw := NewSweeper(0).(*sweeper)
+	s = NewStager(cache, "", offlineTransfer{}, sw)
+	s.link = func(string, string) error { return errors.ErrUnsupported }
+	k := s.Keep(lent)
+	data[0] ^= 1
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+	if err := k.fetch(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	disk := sw.disk
+	sw.disk = func(string) (uint64, uint64, error) { return 0, 1000 * gib, nil }
+	_, err := s.Stage(t.Context(), job, t.TempDir())
+	if cause, ok := CauseOf(err); !ok || cause.Class != "storage_full" || len(s.Entries()) != 0 || len(sw.reserved) != 0 {
+		t.Fatalf("unbudgeted local copy or wrong refusal: %v, %v", cause, err)
+	}
+	sw.disk = disk
+	stage(0)
+	if len(k.Entries()) != 1 || len(s.Entries()) != 1 {
+		t.Fatal("separate kept and cache copies must both be charged")
+	}
+}
+
+type offlineTransfer struct{ contract.Transfer }
+
+func (offlineTransfer) Get(context.Context, contract.FileRef, string) error {
+	return errors.New("source is offline")
+}
+
 // The acceptance for #3378: a waiting job's inputs fetched ahead of its
 // start leave it nothing to fetch, and the fetch ahead is not a read.
 func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
-	put := func(data []byte) contract.FileRef {
-		ref := refOf(data)
-		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
-			t.Fatal(err)
-		}
-		return ref
-	}
-	var src bytes.Buffer
-	tw := tar.NewWriter(&src)
-	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
-	tw.Write([]byte("print"))
-	tw.Close()
-	launch := contract.Launch{
-		Source: ptr(put(src.Bytes())),
-		Inputs: contract.FileManifest{"data/in.csv": put(make([]byte, mib)), "cfg.json": put([]byte("{}"))},
-	}
+	launch := q.uploadedLaunch(t, make([]byte, mib))
 	sweep := NewSweeper(0)
 	s := NewStager(t.TempDir(), "", q.t, sweep)
 	if err := s.Prefetch(ctx, launch); err != nil {
@@ -646,5 +762,38 @@ func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
 	}
 	if staged.Bytes != 0 {
 		t.Fatalf("the job fetched %d bytes after its inputs were prefetched", staged.Bytes)
+	}
+}
+
+// An output a waiting job reads is adopted into the producer's cache even
+// on a machine that lends nothing for kept files, and a later attempt there
+// stages it without a fetch (the stager has no transfer at all).
+func TestWantedOutputStagesWithoutFetch(t *testing.T) {
+	s := NewStager(t.TempDir(), "", nil, NewSweeper(0))
+	path := filepath.Join(t.TempDir(), "out.bin")
+	data := pattern(1 << 16)
+	writeFile(t, path, data)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ref := refOf(data)
+	if s.Adopt(t.Context(), f, false).SHA256 != "" || len(s.Cached()) != 0 {
+		t.Fatal("adopted an output nothing reads on a machine that keeps no files")
+	}
+	if s.Adopt(t.Context(), f, true) != ref {
+		t.Fatal("did not adopt an output a waiting job reads")
+	}
+	if got := s.Cached(); len(got) != 1 || got[0] != contract.FileKey(ref) {
+		t.Fatalf("cached %v", got)
+	}
+	child := t.TempDir()
+	st, err := s.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"in.bin": ref}}, child)
+	if err != nil || st.Bytes != 0 {
+		t.Fatalf("staged %d bytes, %v", st.Bytes, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(child, "in.bin")); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("child input: %v", err)
 	}
 }

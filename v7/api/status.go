@@ -21,7 +21,7 @@ import (
 // MY-52's numbers, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
+	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
 	for _, j := range v.Jobs {
 		if j.FanOut != nil && j.FanOut.Replicas {
 			out.Replicas = append(out.Replicas, replicaStatus(v, j)...)
@@ -54,8 +54,9 @@ func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatu
 			}
 		}
 	}
-	sortJobs(out.Jobs)
-	sortJobs(out.Paused)
+	order := jobOrder(v)
+	sortJobs(out.Jobs, order)
+	sortJobs(out.Paused, order)
 	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
 	})
@@ -114,12 +115,28 @@ func countKey(s contract.JobState) string {
 	return string(s)
 }
 
-func sortJobs(js []contract.CompactJob) {
+// Keep the planner's fair-share and dependency tie breakers. A job may
+// have arrived or changed priority since the most recent plan.
+func jobOrder(v contract.View) func(string, string) int {
+	positions := map[string]int{}
+	tiers := map[string]int{}
+	for i, id := range v.Plan.Ranked {
+		positions[id] = i + 1
+	}
+	for _, j := range v.Jobs {
+		tiers[j.ID] = contract.JobTier(class(j.Spec), j.Spec.JobPriority)
+	}
+	return func(a, b string) int {
+		return cmp.Or(cmp.Compare(tiers[a], tiers[b]), cmp.Compare(cmp.Or(positions[a], len(positions)+1), cmp.Or(positions[b], len(positions)+1)), strings.Compare(a, b))
+	}
+}
+
+func sortJobs(js []contract.CompactJob, order func(string, string) int) {
 	slices.SortStableFunc(js, func(a, b contract.CompactJob) int {
 		if c := cmp.Compare(rankState(a.State), rankState(b.State)); c != 0 {
 			return c
 		}
-		return strings.Compare(a.ID, b.ID)
+		return order(a.ID, b.ID)
 	})
 }
 
@@ -130,7 +147,7 @@ func rankState(s contract.JobState) int {
 func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
-		Class: class(j.Spec), State: j.State, Attempt: j.Attempt, Machine: j.Machine,
+		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
 		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds,
 	}
 	switch {
@@ -159,6 +176,7 @@ func class(s contract.Spec) string { return cmp.Or(s.Class, s.Priority) }
 func compactMachine(v contract.View, m contract.MachineView) contract.CompactMachine {
 	k := m.Inventory.Kind
 	c := contract.CompactMachine{ID: m.ID, Kind: k.OS + "/" + k.Arch + "/" + strings.Join(k.Platforms, "+"), Version: m.Version}
+	c.WorkerService = m.Inventory.WorkerService
 	for _, a := range m.Running {
 		switch {
 		case a.Inactive:
@@ -541,18 +559,23 @@ type statusDoc struct {
 }
 
 type idleSection struct {
-	Slots []idleSlot `json:"slots"`
+	Slots   []idleSlot           `json:"slots"`
+	Devices []contract.DeviceFit `json:"devices,omitempty"`
 }
 
 type idleSlot struct {
-	Machine     string    `json:"machine"`
-	Slot        string    `json:"slot"`
-	Job         string    `json:"job"`
-	Code        string    `json:"code"`
-	Legitimate  bool      `json:"legitimate"`
-	Opportunity bool      `json:"opportunity,omitempty"`
-	Since       time.Time `json:"since"`
-	Hours       float64   `json:"hours"`
+	Owner       contract.Owner `json:"owner"`
+	Next        string         `json:"next,omitempty"`
+	Clears      string         `json:"clears,omitempty"`
+	By          *time.Time     `json:"by,omitempty"`
+	Machine     string         `json:"machine"`
+	Slot        string         `json:"slot"`
+	Job         string         `json:"job"`
+	Code        string         `json:"code"`
+	Legitimate  bool           `json:"legitimate"`
+	Opportunity bool           `json:"opportunity,omitempty"`
+	Since       time.Time      `json:"since"`
+	Hours       float64        `json:"hours"`
 }
 
 // jobsPage describes the rows a status read returned (r6.77's
@@ -577,6 +600,9 @@ type planDetail struct {
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
 	doc.Release = s.o.Release
+	if o.project != "" {
+		doc.Pipelines = pipelineStatus(v, o.project)
+	}
 	jobs, paused, page := selectJobs(v, o)
 	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
 		doc.Jobs, doc.Paused = jobs, paused
@@ -617,13 +643,59 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 
 func idleOf(v contract.View) *idleSection {
 	spells := idleSpells(v)
-	out := &idleSection{Slots: []idleSlot{}}
+	out := &idleSection{Slots: []idleSlot{}, Devices: v.Plan.DeviceFits}
+	waiting := map[string]*contract.Job{}
+	for i := range v.Jobs {
+		if j := &v.Jobs[i]; j.State == contract.StateQueued {
+			waiting[j.ID] = j
+		}
+	}
 	for _, s := range v.Plan.Idle {
 		i := slices.IndexFunc(spells, func(p spell) bool { return p.machine == s.Machine && p.slot == s.Slot })
-		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,
-			Legitimate: s.Legitimate, Opportunity: s.Opportunity, Since: spells[i].start, Hours: spells[i].hours})
+		row := idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,
+			Legitimate: s.Legitimate, Opportunity: s.Opportunity, Since: spells[i].start, Hours: spells[i].hours}
+		row.explain(&v, waiting[s.Job])
+		out.Slots = append(out.Slots, row)
 	}
 	return out
+}
+
+// The job's nearest start can be on another machine. Only report a repair
+// for this slot when the plan actually associates it with the same route.
+func (s *idleSlot) explain(v *contract.View, j *contract.Job) {
+	s.Next = "myce status " + s.Job
+	s.Owner, _ = contract.ReasonOwner(s.Code)
+	if s.Opportunity {
+		s.Owner = contract.OwnerYou
+	} else if s.Owner == "" {
+		s.Owner = contract.OwnerMycelium
+	}
+	if j == nil {
+		return
+	}
+	if !s.Opportunity {
+		if h := j.Hold; h != nil && h.Code == s.Code && (h.Scope == "" || h.Scope == s.Machine) {
+			s.Clears, s.By = h.Clears, h.By
+			s.Next = cmp.Or(h.Next, s.Next)
+		}
+		return
+	}
+	if v.Policy.MachineRestriction(j.Spec.Project, j.Spec.EffectiveClass(), s.Machine) != "" {
+		return
+	}
+	available := slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
+		_, off := m.DevicesOff[s.Slot]
+		return m.ID == s.Machine && m.Fresh && !m.Silent && m.Off == "" && !off
+	})
+	if !available {
+		return
+	}
+	for _, a := range v.Plan.Capacity {
+		if a.Job == s.Job && a.Machine == s.Machine && a.Cause == s.Code && slices.Contains(a.Slots, s.Slot) {
+			s.Next = cmp.Or(a.Action, s.Next)
+			return
+		}
+	}
 }
 
 // selectJobs pages the view's jobs for jobs=, project=, since=, limit= and
@@ -639,7 +711,11 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 		picked = append(picked, j)
 	}
 	page.Total = len(picked)
+	order := jobOrder(v)
 	slices.SortStableFunc(picked, func(a, b contract.Job) int {
+		if o.jobs == "active" {
+			return cmp.Or(cmp.Compare(rankState(a.State), rankState(b.State)), order(a.ID, b.ID))
+		}
 		return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
 	})
 	if o.before != "" {

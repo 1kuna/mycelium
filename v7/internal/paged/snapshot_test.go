@@ -2,6 +2,7 @@ package paged
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/binary"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"modernc.org/sqlite"
+
+	"mycelium/v7/internal/testhost"
 )
 
 func TestPagedSnapshot(t *testing.T) {
@@ -137,6 +140,65 @@ func TestPagedSnapshot(t *testing.T) {
 	checkReleased(t, dst)
 }
 
+func TestCompactTailDeletesAndReplaces(t *testing.T) {
+	ctx := t.Context()
+	source := open(t, t.TempDir())
+	key := func(i int) Key { return Key{Space: Fact, Owner: uint64(i * 17)} }
+	update(t, source, func(b *Batch) error {
+		for i := 1; i < 600; i++ {
+			if err := put(b, key(i), "shared"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	var backup bytes.Buffer
+	if err := source.WriteBackup(ctx, func(_ context.Context, _ Root, snapshot func(io.Writer) error) error {
+		return snapshot(&backup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seal := source.Current()
+	shadow, err := OpenCompact(t.TempDir(), cluster, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	commits := 0
+	shadow.SeedCheckpoint = func() { commits++ }
+	if err := shadow.RestoreWriter(ctx, &backup, seal, seal); err != nil {
+		t.Fatal(err)
+	}
+	// One small value and its links each use one slot in a bounded write batch.
+	const batchRecords = StepPages * PageSize / snapshotBatchUnit
+	if want := (599 + batchRecords - 1) / batchRecords; commits != want {
+		t.Fatalf("restore committed %d write batches for 599 records, want %d", commits, want)
+	}
+	update(t, source, func(b *Batch) error {
+		for i := 1; i < 600; i += 13 {
+			if err := b.Delete(key(i)); err != nil {
+				return err
+			}
+		}
+		return put(b, key(403), "replacement")
+	})
+	update(t, source, func(b *Batch) error { return put(b, key(600), "new edge") })
+	if err := source.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.catchUpCompact(ctx, shadow, seal); err != nil {
+		t.Fatal(err)
+	}
+	if shadow.Current() != source.Current() {
+		t.Fatal("compact tail published a different root")
+	}
+	if err := shadow.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, shadow, key(403), "replacement")
+	checkValue(t, shadow, key(600), "new edge")
+}
+
 // Crash inside SQLite statements, including after the switch writes its
 // row but before commit. No Go defers or graceful connection closes run.
 func TestPagedCrash(t *testing.T) {
@@ -157,7 +219,15 @@ func TestPagedCrash(t *testing.T) {
 		}
 		switch point {
 		case "snapshot":
-			trigger(`CREATE TEMP VIEW pages AS SELECT object,n,CASE WHEN n=1 THEN crash_now() ELSE data END AS data FROM main.pages`)
+			// TEMP views are connection-local. Save reads committed pages
+			// from the read-only pool, so use one connection and permit only
+			// the fixture's TEMP schema change before starting the snapshot.
+			s.readers.SetMaxOpenConns(1)
+			if _, err := s.readers.Exec(`PRAGMA query_only=OFF;
+ CREATE TEMP VIEW pages AS SELECT object,n,CASE WHEN n=1 THEN crash_now() ELSE data END AS data FROM main.pages;
+ PRAGMA query_only=ON;`); err != nil {
+				t.Fatal(err)
+			}
 			_, err := s.Save(t.Context(), dir)
 			t.Fatalf("missed snapshot crash: %v", err)
 		case "reclaim":
@@ -213,6 +283,7 @@ func TestPagedCrash(t *testing.T) {
 			}
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPagedCrash$")
 			cmd.Env = append(os.Environ(), "MYCE_PAGED_DIR="+dir, "MYCE_PAGED_CRASH="+point)
+			testhost.InheritSlot(cmd)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != crash {

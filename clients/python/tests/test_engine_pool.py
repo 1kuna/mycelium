@@ -93,10 +93,11 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(pool.admit(second))
         await asyncio.sleep(0)
         task.cancel()
+        # The serving turn can finish before the cancelled waiter resumes.
+        pool.release(first)
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertEqual(list(pool.waiting), [])
-        pool.release(first)
         self.assertEqual(pool.turns, set())
 
     async def test_unlimited_turn_holds_a_whole_window(self):

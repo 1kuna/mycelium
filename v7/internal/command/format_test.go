@@ -36,7 +36,7 @@ func roundTrip(t *testing.T, in Input, raw []byte) []byte {
 }
 
 func TestCommandOrigins(t *testing.T) {
-	for _, op := range []Op{Tick, Plan, LoseMachine, Prune, CondemnFiles, FinishFileSweep,
+	for _, op := range []Op{Tick, Plan, LoseMachine, Prune,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult, UploadProgress, MoveFile,
 		ResolveOpened, MigrateCustody, ReconcileRelease, IssueEpoch, RetireEpoch, PruneReceipts,
 		TermBarrier, Activate, ChangeVersion, ChangeMembership, Seal} {
@@ -66,7 +66,7 @@ func TestCommandOrigins(t *testing.T) {
 	}
 	for _, req := range []Request{
 		{Op: SetSetting, First: "key"},
-		{Op: FileStored}, {Op: FileReused}, {Op: WorkerInventory},
+		{Op: CondemnFiles}, {Op: FinishFileSweep}, {Op: FileStored}, {Op: FileReused}, {Op: WorkerInventory},
 	} {
 		var raw bytes.Buffer
 		req.Body, req.Length = strings.NewReader("data"), 4
@@ -226,6 +226,7 @@ func TestCommandMalformed(t *testing.T) {
 	}
 	for _, mutate := range []func(*descriptor){
 		func(d *descriptor) { d.Facts.Callback = FileReused },
+		func(d *descriptor) { d.Facts.Placement = TestedRestores + 1 },
 		func(d *descriptor) { d.Format++ },
 		func(d *descriptor) { d.Facts.Canonicalizer++ }, func(d *descriptor) { d.Width++ },
 		func(d *descriptor) { d.Chunks = math.MaxUint32 }, func(d *descriptor) { d.Frames++ },

@@ -15,8 +15,11 @@ import (
 )
 
 func TestDemandReleaseEnvelope(t *testing.T) {
+	t.Parallel()
 	t.Run("confirmed churn", testConfirmedChurn)
-	testDemandEnvelope(t, [][3]int{{128, 4096, 1}, {256, 4096, 1}, {0, 4096, 7}})
+	// TestDemandEnvelope checks intermediate generations and a representative
+	// fan-out. Here check the largest fan-out and the final 28,672-key demand.
+	testDemandEnvelope(t, [][3]int{{256, 4096, 1}, {0, 4096, 7}}, false)
 }
 
 type demandCache struct{ entries []contract.CacheEntry }

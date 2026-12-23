@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
-import io
+from collections import deque
 from importlib.metadata import PackageNotFoundError, version
 import tempfile
 import re
@@ -25,19 +25,20 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from .adaptive import RECOVERY_PERIOD, Backoff, Pace, retry_after
-from .transfer import EndpointConnectError, file_opener
+from .transfer import EndpointConnectError, UploadTiming, queue_opener
 
 try:
     CLIENT_VERSION = version("mycelium-client")
 except PackageNotFoundError:
     CLIENT_VERSION = "development"
 USER_AGENT = "mycelium-python/" + CLIENT_VERSION
+_WAIT_BATCH_SIZE = 256  # batch-v1 wire width
 
 TERMINAL = {"succeeded", "failed", "cancelled"}
 # Labels the client's own readers send; any other mapping is labelled python.
@@ -72,7 +73,7 @@ class _QueueRecovery:
             return owner_end
         return self.deadline if owner_end is None else min(self.deadline, owner_end)
 
-    def pause(self, error, owner_end, started, *, waiting=False):
+    def pause(self, error, owner_end, started, *, waiting=False, verbose=True):
         now = self.clock.monotonic()
         if isinstance(error, APIError) and error.status == 429:
             self.pressure.observe(now - started)
@@ -80,7 +81,8 @@ class _QueueRecovery:
         else:
             if self.last_error is None:
                 if waiting:
-                    print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
+                    if verbose:
+                        print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
                 else:
                     self.deadline = now + QUEUE_RETRY_WINDOW
                     print("myce: queue appears to be restarting; retrying", file=sys.stderr)
@@ -186,7 +188,7 @@ class ModelNotLoadedError(APIError):
 
 @dataclass
 class EntryOutcome:
-    """The finished trip of Client.run_entry.
+    """The finished trip of Client.run_entry or Client.run_command.
 
     exit_code matches the CLI: 0 when the job succeeded and its outputs were
     downloaded and verified, the command's own exit status when it failed with
@@ -203,20 +205,20 @@ class EntryOutcome:
 
 
 class EntryPreparationError(RuntimeError):
-    """myce run --entry refused or could not confirm the submission.
+    """myce run refused or could not confirm the submission.
 
     exit_code and reason are the CLI's (64 invalid entry or input, 65 changed
-    intent or rejected, 69 queue unavailable, 75 busy). receipt, when printed,
-    keeps the key: rerunning with the same key resumes without duplicating work.
+    intent or rejected, 69 queue unavailable, 75 busy). receipt holds the
+    printed receipt or the full resolve or qualification report, if available.
     """
 
     def __init__(self, exit_code: int, reason: str, receipt: dict[str, Any] | None):
-        super().__init__(f"myce run --entry exited {exit_code}: {reason}")
+        super().__init__(f"myce run exited {exit_code}: {reason}")
         self.exit_code, self.reason, self.receipt = exit_code, reason, receipt
 
 
 class EntryFailedError(RuntimeError):
-    """A run_entry job ended failed or cancelled; outcome keeps job and exit_code."""
+    """A project job failed or was cancelled. outcome keeps job and exit_code."""
 
     def __init__(self, outcome: EntryOutcome):
         super().__init__(_failure_message(outcome.job))
@@ -229,7 +231,7 @@ class EntryInterrupted(KeyboardInterrupt):
     exit_code = 126
 
     def __init__(self, job_id: str, project: str, key: str):
-        super().__init__(f"detached; job {job_id} continues; re-attach: repeat run_entry with "
+        super().__init__(f"detached; job {job_id} continues; re-attach: repeat the call with "
                          f"the same key={key!r} (project {project!r}); cancel explicitly: myce cancel {job_id}")
         self.job_id, self.project, self.key = job_id, project, key
         self.cancelled = False
@@ -273,8 +275,24 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
-def _wait_notice(job: Mapping[str, Any]) -> str:
+class WaitIntervention(RuntimeError):
+    """The wait ended early so its caller can act. The jobs remain queued or paused."""
+
+    def __init__(self, jobs: list[dict[str, Any]], job_ids: list[str]):
+        self.jobs = jobs
+        self.job_ids = job_ids
+        details = "\n".join(f"{job['id']} {_wait_notice(job, actionable_only=True)}" for job in jobs)
+        super().__init__(f"Action needed. After addressing the hold, repeat the wait with the same IDs.\n{details}")
+
+
+def _wait_notice(job: Mapping[str, Any], *, actionable_only: bool = False) -> str:
     terminal = job["state"] in TERMINAL
+    if terminal and actionable_only:
+        return ""
+
+    def show(hold):
+        return hold.get("code") and (not actionable_only or
+            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere"})
 
     def describe(hold):
         text = f"{hold['code']} (owner {hold['owner']})"
@@ -286,11 +304,12 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
         return text if terminal else f"{text}; next: {hold['next']}"
 
     parts = []
-    if (hold := job.get("hold")) and hold.get("code"):
+    if (hold := job.get("hold")) and show(hold):
         parts.append(describe(hold))
     for group in job.get("piece_holds", []):
-        noun = "piece" if group["count"] == 1 else "pieces"
-        parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
+        if show(group["hold"]):
+            noun = "piece" if group["count"] == 1 else "pieces"
+            parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
     notice = ". ".join(parts)
     if notice and terminal:
         recovery = job.get("next") or f"check myce status {job['id']} for recovery"
@@ -340,6 +359,59 @@ def _local_name(name: str) -> bool:
         part not in {"", ".", ".."} for part in name.split("/"))
 
 
+def environment_files(environment, directory):
+    """Freeze only the lock and its known companions beside a local job file."""
+    if not isinstance(environment, dict) or not environment.get("lock_file") or "files" in environment:
+        return
+    if not isinstance(environment["lock_file"], str):
+        raise ValueError("environment.lock_file must be a relative path")
+    lock = Path(os.path.normpath(environment["lock_file"]))
+    names = {
+        "requirements.txt": ("requirements.txt",),
+        "pylock.toml": ("pylock.toml",),
+        "uv.lock": ("uv.lock", "pyproject.toml"),
+        "pyproject.toml": ("uv.lock", "pyproject.toml"),
+        "pixi.lock": ("pixi.lock", "pixi.toml"),
+        "package-lock.json": ("package-lock.json", "package.json"),
+    }.get(lock.name)
+    if not names or lock.anchor or ".." in lock.parts:
+        raise ValueError("environment.lock_file must name a supported lock inside the job directory")
+    root = directory.resolve(strict=True)
+    folder = (root / lock.parent).resolve(strict=True)
+    if not folder.is_relative_to(root):
+        raise ValueError("environment.lock_file must stay inside the job directory")
+    if lock.name == "package-lock.json" and any((folder / n).exists() for n in ("pixi.lock", "pixi.toml")):
+        names += ("pixi.lock", "pixi.toml")
+    files = {}
+    for name in names:
+        path = (folder / name).resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError(f"environment.lock_file requires a regular {name} inside the job directory")
+        with path.open("rb") as f:
+            data = f.read((1 << 20) + 1)
+        if len(data) > 1 << 20:
+            raise ValueError(f"environment.lock_file {name} exceeds 1 MiB")
+        files[name] = base64.b64encode(data).decode("ascii")
+    environment["files"] = files
+
+
+def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
+    spec = _normalize(job)
+    if type(queue_replicas) is not bool or (queue_replicas and replicas is None):
+        raise ValueError("queue_replicas requires a boolean and a replica count")
+    if replicas is not None:
+        if type(replicas) is not int or not 1 <= replicas <= 256 or not spec.get("submission_key"):
+            raise ValueError("replicas requires an integer from 1 to 256 and a submission_key")
+        if notify is not None or "fan_out" in spec:
+            raise ValueError("replicas cannot be combined with notify or fan_out")
+        spec["fan_out"] = {"pieces": [{"key": str(i)} for i in range(replicas)]}
+    # A mapping built here is labelled python; the client's own YAML and
+    # extension readers keep theirs. A label copied from a Job reply is replaced.
+    if spec.get("authoring_origin") not in _READER_ORIGINS:
+        spec["authoring_origin"] = "python"
+    return spec
+
+
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
@@ -351,6 +423,19 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
     _lower_pin(result)
+    pipeline = result.get("pipeline")
+    if isinstance(pipeline, dict):
+        if result.get("inputs"):
+            raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
+        for stage in pipeline.get("stages", []):
+            if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
+                if job.get("inputs"):
+                    raise ValueError("stage inputs need uploaded file references on tasks or stage files")
+                if job.get("pipeline") is not None:
+                    raise ValueError("a pipeline stage cannot contain a pipeline")
+                if job.get("job_priority"):
+                    raise ValueError("set job_priority on the pipeline")
+                stage["job"] = _normalize(job)
     return result
 
 
@@ -427,7 +512,7 @@ class Client:
         if len(self._origins) > 1 and os.environ.get("MYCE_DEV_SESSION_ROOT"):
             raise ValueError("a queue endpoint list requires explicit fleet credentials outside dev authority")
         self.token = os.environ.get("MYCE_TOKEN", "") if token is None else token
-        # run_entry hands the CLI the same authority without passing the token:
+        # Project commands use the same authority without putting tokens in argv:
         # "environment" (MYCE_TOKEN), ("installed", config) or None (explicit).
         self._authority: Any = "environment" if token is None else None
         if not self.token:
@@ -444,6 +529,7 @@ class Client:
         self._urlopen = urlopen
         # Waits for an in-flight call; tests substitute their clock.
         self._await = lambda event, seconds: event.wait(seconds)
+        self._pin_uploads: dict[tuple[str, str], threading.Event] = {}
         # Tests shorten the file transfer budgets; None uses the defaults.
         self._transfer_idle: float | None = None
 
@@ -459,8 +545,9 @@ class Client:
         Inside `myce dev -- COMMAND`, the dev session's queue outranks the
         installed authority, and no installed file or fleet token is read.
         """
-        if (config is None and os.environ.get("MYCE_DEV_SESSION_ROOT")
-                and os.environ.get("MYCE_QUEUE") and os.environ.get("MYCE_TOKEN")):
+        if config is None and os.environ.get("MYCE_DEV_SESSION_ROOT"):
+            if not os.environ.get("MYCE_QUEUE") or not os.environ.get("MYCE_TOKEN"):
+                raise ValueError("incomplete dev session, run the command inside myce dev")
             return cls(timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)
         if ssl.OPENSSL_VERSION.startswith("LibreSSL"):
             raise UnsupportedTLSRuntimeError(
@@ -473,7 +560,7 @@ class Client:
         address, token, opener = installed_authority(config)
         client = cls(address, token, timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)
         client._urlopen = opener
-        client._authority = ("installed", config)
+        client._authority = ("installed", Path(config).absolute() if config is not None else None)
         return client
 
     @staticmethod
@@ -499,6 +586,10 @@ class Client:
             return False
         if isinstance(error, APIError):
             if policy == "upload":
+                if error.status == 409:
+                    return error.code == "file_upload_offset_mismatch"
+                if error.status == 408 and error.code == "file_upload_interrupted":
+                    return True
                 return error.status in {408, 429, 500, 502, 503, 504} and error.code in {
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
                     "observation_shed_control_pressure"}
@@ -561,12 +652,12 @@ class Client:
                 self._clock.sleep(delay)
 
     def _open_endpoints(self, request: Request, *, timeout: float | None,
-                        opener: Any = None, replay_safe: bool = False) -> Any:
-        opener = opener or self._urlopen
+                        replay_safe: bool = False) -> Any:
+        opener = self._urlopen
+        if opener is urlopen and (len(self._origins) > 1 or getattr(request, "_mycelium_file_transfer", False)):
+            opener = queue_opener()
         if len(self._origins) == 1:
             return opener(request, timeout=timeout)
-        if opener is urlopen:
-            opener = file_opener()  # Never forward fleet credentials via redirects.
         preferred = self._preferred
         end = None if timeout is None else time.monotonic() + timeout
         for offset in range(len(self._origins)):
@@ -595,16 +686,14 @@ class Client:
                     raise
                 if isinstance(error, HTTPError):
                     error.close()
-                if isinstance(request.data, io.BytesIO):
-                    request.data.seek(0)
             else:
                 self._preferred = index
                 return response
 
     def _open_request(self, request: Request, *, timeout: float | None,
-                      opener: Any = None, replay_safe: bool = False) -> Any:
+                      replay_safe: bool = False) -> Any:
         try:
-            return self._open_endpoints(request, timeout=timeout, opener=opener,
+            return self._open_endpoints(request, timeout=timeout,
                                         replay_safe=replay_safe or request.method in {"GET", "HEAD"})
         except HTTPError as error:
             with error:
@@ -725,6 +814,15 @@ class Client:
             wait = max(RECOVERY_PERIOD, min(window / 4, window - quiet))
         return True
 
+    def preview_replicas(self, jobs, *, replicas=1, queue_replicas=False):
+        """Compare alternative replica sets on one snapshot, without binding a key."""
+        if type(replicas) is not int or not 1 <= replicas <= 256:
+            raise ValueError("replicas requires an integer from 1 to 256")
+        pieces = [{"key": str(i)} for i in range(replicas)]
+        sets = [dict(_normalize(job), submission_key="preview", fan_out={"pieces": pieces}) for job in jobs]
+        return self._call("POST", "/api/resolve?replica_preview=1",
+                          dict(sets=sets, queued=queue_replicas), replay_safe=True)
+
     def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None,
                notify: str | None = None, replicas: int | None = None,
                queue_replicas: bool = False) -> dict[str, Any]:
@@ -738,23 +836,14 @@ class Client:
         after={"job": parent_id, "outputs": {local: "KEY/OUTPUT_NAME"}}
         waits for the whole fan-out parent. Set after.piece for early single-piece
         readiness on an ordinary job. fan_out may accompany the whole-parent form.
+
+        A keyed pipeline contains stages and input tasks. The response maps
+        keys to ordinary job IDs in pipeline_tasks[task_key][stage_name].
         """
         if not isinstance(job, Mapping):
             return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,
                                     queue_replicas=queue_replicas)
-        spec = _normalize(job)
-        if type(queue_replicas) is not bool or (queue_replicas and replicas is None):
-            raise ValueError("queue_replicas requires a boolean and a replica count")
-        if replicas is not None:
-            if type(replicas) is not int or not 1 <= replicas <= 256 or not spec.get("submission_key"):
-                raise ValueError("replicas requires an integer from 1 to 256 and a submission_key")
-            if notify is not None or "fan_out" in spec:
-                raise ValueError("replicas cannot be combined with notify or fan_out")
-            spec["fan_out"] = {"pieces": [{"key": str(i)} for i in range(replicas)]}
-        # A mapping built here is labelled python; the client's own YAML and
-        # extension readers keep theirs. A label copied from a Job reply is replaced.
-        if spec.get("authoring_origin") not in _READER_ORIGINS:
-            spec["authoring_origin"] = "python"
+        spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):
@@ -789,7 +878,7 @@ class Client:
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
                     notify: str | None = None, replicas: int | None = None,
                     queue_replicas: bool = False) -> dict[str, Any]:
-        """Load YAML safely. Pass Path for a file, str for YAML text."""
+        """Pass Path to freeze locks next to the job file, or str for self-contained YAML text."""
         try:
             import yaml
         except ImportError:
@@ -798,6 +887,13 @@ class Client:
         job = yaml.safe_load(text)
         if not isinstance(job, Mapping):
             raise ValueError("job YAML must contain one mapping")
+        if isinstance(source, Path):
+            if isinstance(pipeline := job.get("pipeline"), dict):
+                for stage in pipeline.get("stages", []):
+                    if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
+                        environment_files(stage["job"].get("environment"), source.parent)
+            else:
+                environment_files(job.get("environment"), source.parent)
         return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify,
                            replicas=replicas, queue_replicas=queue_replicas)
 
@@ -843,14 +939,85 @@ class Client:
         self.download_results(job, outputs)
         return job
 
+    def run_command(self, args: Sequence[str], *,
+                    mode: Literal["run", "resolve", "verified", "qualify"] = "run",
+                    summary: bool = False, resumable: bool = False, lock: str | None = None,
+                    needs: Mapping[str, Any] | None = None,
+                    inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
+                    references: Mapping[str, str | Path] | None = None,
+                    root: str | Path | None = None, key: str | None = None,
+                    class_: str | None = None, deadline: str | None = None,
+                    priority: Literal["urgent", "normal", "low"] | None = None, preemptible: bool = False,
+                    wait: bool = True, out: str | Path | None = None,
+                    timeout: float | None = None, check: bool = True,
+                    myce: str | Path | None = None) -> EntryOutcome | dict[str, Any]:
+        """Run an argv from a clean Git root with the CLI's portable command rules.
+
+        'resolve' returns discovery and placement without uploading files or
+        submitting. With summary=True, 'resolve' groups equivalent targets
+        and omits file lists and trial keys. 'run' submits once. 'verified'
+        requires prior reference matches. Only 'qualify' permits repeating a safe fixture on untested
+        routes before submitting the verified job. references maps output
+        names to local files and implies those outputs. A failed preview or
+        comparison keeps the report in EntryPreparationError.receipt.
+
+        Set resumable=True only for commands that save and restore local
+        file checkpoints. Reference comparisons need fresh runs. For low
+        priority, allow restart with preemptible=True or use checkpoints.
+        deadline is an RFC3339 job deadline, distinct from the wait timeout.
+
+        The CLI detects the project's lock. Set lock to a lock file in the
+        project root to choose one, or to "none" for the worker's own tools.
+
+        After preparation (including any trials), wait=False returns the job
+        receipt. Otherwise wait for the final job with the given timeout and
+        verify its outputs in out. Recovery and errors match run_entry.
+        """
+        if not args or isinstance(args, (str, bytes)) or not args[0] or isinstance(outputs, (str, bytes)):
+            raise ValueError("run_command needs a nonempty argv and a sequence of output names")
+        if mode not in ("run", "resolve", "verified", "qualify"):
+            raise ValueError("mode must be run, resolve, verified or qualify")
+        if not isinstance(resumable, bool):
+            raise ValueError("resumable needs a boolean")
+        if mode != "resolve" and wait and (outputs or references) and out is None:
+            raise ValueError("run_command needs out=DIR to download outputs when wait=True")
+        flags = ["--portable"]
+        if resumable:
+            flags += ["--resumable"]
+        if lock is not None:
+            flags += ["--lock", lock]
+        if mode == "qualify":
+            flags += ["--qualify"]
+        if mode in ("qualify", "verified"):
+            flags += ["--verified"]
+        if needs is not None:
+            flags += ["--needs", json.dumps(dict(needs), allow_nan=False)]
+        for name in outputs:
+            flags += ["--output", name]
+        for dest, local in (references or {}).items():
+            flags += ["--reference", f"{dest}={local}"]
+        return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 deadline=deadline, priority=priority, preemptible=preemptible,
+                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce,
+                                 resolve=mode == "resolve", summary=summary)
+
     def run_entry(self, name: str | None = None, *, out: str | Path | None = None,
+                  mode: Literal["run", "resolve"] = "run", summary: bool = False,
                   wait: bool = True, args: Sequence[str] = (),
                   inputs: Mapping[str, str | Path] | None = None, key: str | None = None,
-                  class_: str | None = None, root: str | Path | None = None,
+                  class_: str | None = None, deadline: str | None = None,
+                  priority: Literal["urgent", "normal", "low"] | None = None, preemptible: bool = False,
+                  root: str | Path | None = None,
                   adapter: str | Path | None = None, timeout: float | None = None,
                   check: bool = True, myce: str | Path | None = None,
                   notify: str | None = None) -> Any:
         """Run a .mycelium/adapter.yaml entry: submit, wait, download and verify.
+
+        mode="resolve" previews the entry with these inputs and arguments.
+        It returns placement advice without uploading or starting a job.
+        Add summary=True to group identical placement decisions.
+        Use priority to override the entry's level, preemptible=True to
+        allow restarting from scratch, and deadline for an RFC3339 job deadline.
 
         Submission is myce run --entry itself, so source freezing, the key,
         environment locks and the local receipt match the CLI exactly: the same
@@ -867,54 +1034,85 @@ class Client:
         detaches and raises EntryInterrupted (exit_code=126); the job continues.
         The CLI (myce on PATH, or myce=) uses this client's installed or environment authority.
         """
-        if wait and out is None:
+        if mode not in ("run", "resolve"):
+            raise ValueError("mode must be run or resolve")
+        if mode == "run" and wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
-        binary = str(myce) if myce is not None else shutil.which("myce")
-        if not binary:
-            raise FileNotFoundError("run_entry needs the installed myce CLI on PATH (or pass myce=)")
-        if self._authority is None:
-            raise ValueError("run_entry uses installed authority: construct with Client.from_installed() "
-                             "or configure MYCE_TOKEN in the environment")
         root = Path.cwd() if root is None else Path(root).absolute()
         adapter = root / ".mycelium" / "adapter.yaml" if adapter is None else Path(adapter).absolute()
-        command = [binary, "run", "--queue", ",".join(self._origins), "--adapter", str(adapter)]
+        flags = ["--adapter", str(adapter)]
+        if name:
+            flags += ["--entry", name]
+        return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 deadline=deadline, priority=priority, preemptible=preemptible,
+                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce, notify=notify,
+                                 resolve=mode == "resolve", summary=summary)
+
+    def _run_project(self, flags, args, *, root, inputs, key, class_, deadline, priority, preemptible,
+                     wait, out, timeout, check, myce, notify=None, resolve=False, summary=False):
+        if not isinstance(preemptible, bool):
+            raise ValueError("preemptible needs a boolean")
+        if summary and not resolve:
+            raise ValueError("summary is for mode='resolve'")
+        if resolve:
+            flags += ["--resolve"]
+            if summary:
+                flags += ["--summary"]
+        binary = str(myce) if myce is not None else shutil.which("myce")
+        if not binary:
+            raise FileNotFoundError("project commands need the installed myce CLI on PATH (or pass myce=)")
+        if self._authority is None:
+            raise ValueError("project commands use installed authority: construct with Client.from_installed() "
+                             "or configure MYCE_TOKEN in the environment")
+        command = [binary, "run", *flags]
         environment = dict(os.environ)
-        if self._authority != "environment":
-            # Installed authority only: an exported credential must not override it.
+        if self._authority == "environment":
+            if environment.get("MYCE_TOKEN") != self.token:
+                raise ValueError("MYCE_TOKEN changed, construct a new client in the current session")
+            command += ["--queue", ",".join(self._origins)]
+        else:
+            # Let the CLI read the address and its pin together. An explicit
+            # queue would override the installed joining authority.
             for variable in ("MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE"):
                 environment.pop(variable, None)
             if self._authority[1] is not None:
-                command += ["--config", str(Path(self._authority[1]).absolute())]
-        if name:
-            command += ["--entry", name]
+                command += ["--config", str(self._authority[1])]
         if key:
             command += ["--key", key]
         if class_:
             command += ["--class", class_]
+        if deadline is not None:
+            command += ["--deadline", deadline]
+        if priority is not None:
+            command += ["--priority", priority]
+        if preemptible:
+            command += ["--preemptible"]
         if notify is not None:
             command += ["--notify", notify]
+        elif wait or resolve:
+            environment.pop("MYCE_NOTIFY", None)
         for dest, local in (inputs or {}).items():
             command += ["--input", f"{dest}={local}"]
         command += ["--", *map(str, args)]
         prepared = subprocess.run(command, cwd=root, env=environment, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True)
-        lines = [line for line in prepared.stdout.splitlines() if line.strip()]
+        raw = prepared.stdout.strip()
         try:
-            receipt = json.loads(lines[-1]) if lines else None
+            receipt = json.loads(raw if resolve else raw.rsplit("\n", 1)[-1])
         except ValueError:
             receipt = None
-        if prepared.returncode != 0 or not isinstance(receipt, dict) or not receipt.get("job_id"):
+        if prepared.returncode != 0 or not isinstance(receipt, dict) or not (resolve or receipt.get("job_id")):
             reason = (prepared.stderr.strip().splitlines() or ["no receipt printed"])[-1]
             raise EntryPreparationError(prepared.returncode, reason, receipt if isinstance(receipt, dict) else None)
-        if not wait:
+        if resolve or not wait:
             return receipt
         with _entry_signals():
             try:
                 job = self.wait(receipt["job_id"], timeout=timeout)
                 outcome = EntryOutcome(job=job, receipt=receipt, exit_code=_exit_code(job))
-                if outcome.ok:
+                if outcome.ok and out is not None:
                     outcome.files = self.download_results(job, out)
-                elif check:
+                elif not outcome.ok and check:
                     raise EntryFailedError(outcome)
                 return outcome
             except KeyboardInterrupt:
@@ -922,95 +1120,91 @@ class Client:
                 print(str(detached), file=sys.stderr)
                 raise detached from None
 
-    def _file_request(self, method, path, data=None, headers=None, size=0, *,
-                      timing=None, deadline=None, retry=True, headers_timeout=None):
-        end = deadline if deadline is not None else (None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout)
-        def attempt(remaining: float | None) -> Any:
-            started = self._clock.monotonic()
-            try:
-                if timing is None:
-                    if headers_timeout is not None:
-                        return self._file_request_once(method, path, data, headers, size, remaining,
-                                                       headers_timeout=headers_timeout)
-                    return self._file_request_once(method, path, data, headers, size, remaining)
-                response = self._file_request_once(method, path, data, headers, size, remaining, timing)
-            except TransferStalledError:
-                if timing is not None:
-                    timing.abandoned()  # Not a service sample: it never answered.
-                raise
-            except REQUEST_ERRORS as error:
-                if timing is not None and isinstance(error, APIError):
-                    timing.observe(self._clock.monotonic() - started, getattr(error, "retry_after", 0))
-                raise
+    def _file_request(self, method, path, data=None, headers=None, *,
+                      timing=None, deadline=None, headers_timeout=None):
+        remaining = None if deadline is None else deadline - self._clock.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TransferStalledError("file transfer owner timeout")
+        started = self._clock.monotonic()
+        try:
+            response = self._file_request_once(method, path, data, headers, remaining, timing,
+                                               headers_timeout=headers_timeout)
+        except TransferStalledError:
+            if timing is not None:
+                timing.abandoned()  # Not a service sample: it never answered.
+            raise
+        except APIError as error:
+            if timing is not None:
+                timing.observe(self._clock.monotonic() - started, error.retry_after)
+            raise
+        if timing is not None:
             now = self._clock.monotonic()
             timing.observe(now - started, retry_after(response.headers.get("Retry-After"), self._clock.time()))
             if method == "PATCH":
                 timing.accepted(now)
-            return response
-        return self._request(attempt, policy="read" if retry and method in {"GET", "HEAD"} else "none",
-                             end=end, expired=lambda: TransferStalledError("file transfer owner timeout"))
+        return response
 
-    def _file_request_once(self, method: str, path: str, data: bytes | _UploadBody | None = None,
-                           headers: Mapping[str, str] | None = None, size: int = 0,
-                           owner_timeout=None, timing=None, *, headers_timeout=None):
-        """size is the blob the queue may verify before replying; 0 when none."""
-        budget = self._transfer_idle
+    def _file_request_once(self, method: str, path: str, data: bytes | _UploadBody | None,
+                           headers: Mapping[str, str] | None, owner_timeout, timing, *, headers_timeout):
         headers = dict(headers or {})
         if method == "PATCH" and timing is not None:
             headers["X-Myce-Upload-Finalizing"] = "1"
             headers["X-Myce-Upload-Progress"] = f"{timing.window() / 4:.6f}s"
         if isinstance(data, bytes):
             headers["Content-Length"] = str(len(data))
-            data = io.BytesIO(data)
-        # http.client reads the stream a block at a time. The transfer
-        # connection also sends partial blocks separately.
         request = Request(self.url + path, data=data,
                           method=method, headers={"Authorization": "Bearer " + self.token, **headers})
         request._mycelium_file_transfer = True
         request._mycelium_upload_timing = timing if method == "PATCH" else None
+        request._mycelium_transfer_idle = self._transfer_idle
+        now = time.monotonic()
         if owner_timeout is not None:
-            request._mycelium_transfer_deadline = time.monotonic() + owner_timeout
-            budget = owner_timeout if budget is None else min(budget, owner_timeout)
+            request._mycelium_transfer_deadline = now + owner_timeout
         if headers_timeout is not None:
-            request._mycelium_header_deadline = time.monotonic() + headers_timeout
-            budget = headers_timeout if budget is None else min(budget, headers_timeout)
-        opener = self._urlopen
-        if opener is urlopen:
-            from .transfer import file_opener
-            opener = file_opener()
+            request._mycelium_header_deadline = now + headers_timeout
+        budget = min((limit for limit in (self._transfer_idle, owner_timeout, headers_timeout)
+                      if limit is not None), default=None)
         try:
-            response = self._open_request(request, timeout=budget, opener=opener)
-        except (TimeoutError, socket.timeout):
-            raise TransferStalledError("file transfer made no network progress") from None
-        except URLError as error:
-            if isinstance(error.reason, (TimeoutError, socket.timeout)):
+            return self._open_request(request, timeout=budget)
+        except (TimeoutError, URLError) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            if isinstance(cause, TimeoutError):
                 raise TransferStalledError("file transfer made no network progress") from None
             raise
-        return response
 
-    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "") -> dict[str, Any]:
-        """Upload a job input, eligible for retention if never submitted."""
-        from .transfer import UploadTiming
+    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "",
+                    expected_sha256: str | None = None) -> dict[str, Any]:
+        """Upload a job input. Check a supplied content pin before claiming or sending it."""
         timing = UploadTiming()
         last_body_read = 0.0
         end = None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout
         def request(*args, **kwargs):
-            return self._file_request(*args, **kwargs, timing=timing, deadline=end, retry=False)
+            return self._file_request(*args, **kwargs, timing=timing, deadline=end)
         source = Path(source)
         digest = hashlib.sha256()
         size = 0
+
+        def identity(stream):
+            info = os.fstat(stream.fileno())
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
         with source.open("rb") as stream:
+            pinned = identity(stream) if expected_sha256 is not None else None
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
                 size += len(chunk)
+            if pinned and (digest.hexdigest() != expected_sha256 or identity(stream) != pinned):
+                raise ValueError("upload source size or SHA-256 mismatch")
         ref = {"sha256": digest.hexdigest(), "size_bytes": size}
         endpoint = "/api/files/uploads/" + ref["sha256"]
         headers = {"Tus-Resumable": "1.0.0"}
         if project:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
+        if pinned:
+            headers["X-Myce-Join-Upload"] = "1"
         def verified_blob():
-            with request("HEAD", "/api/files/blobs/" + ref["sha256"], headers=headers, size=size) as response:
+            with request("HEAD", "/api/files/blobs/" + ref["sha256"], headers=headers) as response:
                 if (response.headers.get("Content-Length") != str(size) or
                         response.headers.get("ETag") != '"' + ref["sha256"] + '"'):
                     raise ValueError("stored file identity mismatch")
@@ -1022,11 +1216,11 @@ class Client:
             except APIError as error:
                 if error.status not in (404, 410):
                     raise
-            with request("POST", "/api/files/uploads/", b"", size=size, headers={
+            with request("POST", "/api/files/uploads/", b"", headers={
                     **headers, "Upload-Length": str(size),
                     "Upload-Metadata": "sha256 " + base64.b64encode(ref["sha256"].encode()).decode()
-                    + ",purpose " + base64.b64encode(b"job-input").decode()}):
-                pass
+                    + ",purpose " + base64.b64encode(b"job-input").decode()}) as response:
+                join = pinned and response.headers.get("X-Myce-Join-Upload") == "1"
             # A lost final acknowledgement may already have published the blob.
             try:
                 return verified_blob()
@@ -1052,8 +1246,9 @@ class Client:
                 last_body_read = self._clock.monotonic()
             body = _UploadBody(read, length, body_progress)
             with request("PATCH", endpoint, body, {
+                    **({"Expect": "100-continue"} if join and length else {}),
                     **headers, "Content-Type": "application/offset+octet-stream",
-                    "Content-Length": str(length), "Upload-Offset": str(offset)}, size) as response:
+                    "Content-Length": str(length), "Upload-Offset": str(offset)}) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
                     raise ValueError("invalid upload acknowledgement")
                 if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
@@ -1073,12 +1268,22 @@ class Client:
                     if end is not None and self._clock.monotonic() >= end:
                         raise TransferStalledError("file transfer owner timeout")
                     chunk = stream.read(count)
+                    # A pinned path can be replaced between the initial hash
+                    # and a resumed PATCH. Check before handing bytes to HTTP.
+                    if pinned and identity(stream) != pinned:
+                        raise ValueError("upload source size or SHA-256 mismatch")
                     digest.update(chunk)
                     actual_size += len(chunk)
                     short_source = short_source or (len(chunk) < count and actual_size < size)
                     return chunk
 
                 def verify_source():
+                    # A verified HEAD or a competing upload can finish
+                    # without us sending a body. The pin checked all bytes.
+                    if pinned and actual_size == 0 and not short_source:
+                        if identity(stream) != pinned:
+                            raise ValueError("upload source size or SHA-256 mismatch")
+                        return
                     while read(1024 * 1024):
                         pass
                     if short_source or actual_size != size or digest.hexdigest() != ref["sha256"]:
@@ -1102,7 +1307,25 @@ class Client:
                 verify_source()
                 return result
 
-        return self._request(lambda remaining: reconciled_attempt(), policy="upload", end=end,
+        def send(remaining):
+            if expected_sha256 is None:
+                return reconciled_attempt()
+            # Coordinate only overlapping transfers by this client. Each
+            # caller checks its own file, obtains its own claim and verifies
+            # the blob with that claim, even if the first sender failed.
+            key = project, expected_sha256
+            done = threading.Event()
+            while (other := self._pin_uploads.setdefault(key, done)) is not done:
+                if not self._await(other, remaining):
+                    raise TransferStalledError("file transfer owner timeout")
+                remaining = None if end is None else end - self._clock.monotonic()
+            try:
+                return reconciled_attempt()
+            finally:
+                del self._pin_uploads[key]
+                done.set()
+
+        return self._request(send, policy="upload", end=end,
                              expired=lambda: TransferStalledError("file transfer owner timeout"),
                              progress=lambda: max(timing.progress or 0, last_body_read))
 
@@ -1125,8 +1348,9 @@ class Client:
     def download_results(self, job: str | Mapping[str, Any], destination: str | Path) -> dict[str, Path]:
         """Download every accepted output of a succeeded job into a directory.
 
-        job is an ID or a Job reply from get() or wait(). Each file lands at destination/NAME and is
-        checked against its recorded size and SHA-256. Returns {name: path}.
+        job is an ID or a Job reply from get() or wait(). Files land at destination/NAME
+        (destination/PIECE/NAME for a fan-out parent) and are checked against their
+        recorded size and SHA-256. Returns {name: path}.
         Raises APIError (result_expired, request_stale) when the job has no
         accepted result to fetch.
         """
@@ -1136,7 +1360,12 @@ class Client:
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
         if job["state"] != "succeeded":
             raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
-        refs = job.get("output_refs") or {}
+        refs = dict(job.get("output_refs") or {})
+        for key, piece in ((job.get("fan_out") or {}).get("results") or {}).items():
+            for name, ref in (piece.get("output_refs") or {}).items():
+                if not _local_name(key) or not _local_name(name):
+                    raise ValueError("result names must be clean relative paths")
+                refs[f"{key}/{name}"] = ref
         if not all(_local_name(name) for name in refs):
             raise ValueError("result names must be clean relative paths")
         root = Path(destination).absolute()
@@ -1169,8 +1398,8 @@ class Client:
                     path = "/api/files/blobs/" + sha
                     headers = {"Range": f"bytes={received}-"} if received else None
                     try:
-                        response = self._file_request("GET", path, headers=headers, size=size,
-                                                      deadline=end, retry=False, headers_timeout=remaining)
+                        response = self._file_request("GET", path, headers=headers,
+                                                      deadline=end, headers_timeout=remaining)
                     except TransferStalledError as error:
                         raise TimeoutError(str(error)) from error
                     with response:
@@ -1333,6 +1562,10 @@ class Client:
         """Acknowledge no future execution with an idempotent cancellation."""
         return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
 
+    def withdraw_replica(self, job_id: str) -> dict[str, Any]:
+        """Withdraw an exact queued replica only if the queue has never granted it."""
+        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/withdraw-replica", {}, replay_safe=True)
+
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
         return self._call("POST", "/api/jobs/cancel", {
@@ -1363,25 +1596,28 @@ class Client:
             raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply"}')
         return [_job_reply(row) for row in rows]
 
-    def wait(self, job_id: str | list[str], *, timeout: float | None = None):
-        """Wait for one ID, or batch a list of IDs; timeout never cancels work."""
-        if isinstance(job_id, str):
-            return self.wait_many([job_id], timeout=timeout)[0]
-        return self.wait_many(job_id, timeout=timeout)
+    def wait(self, job_id: str | list[str], *, timeout: float | None = None,
+             verbose: bool = False, stop_on_intervention: bool = False):
+        """Wait for one ID or batch a list of IDs. See wait_many for wait behavior."""
+        ids = [job_id] if isinstance(job_id, str) else job_id
+        jobs = self.wait_many(ids, timeout=timeout, verbose=verbose,
+                              stop_on_intervention=stop_on_intervention)
+        return jobs[0] if isinstance(job_id, str) else jobs
 
-    def wait_many(self, job_ids, *, timeout: float | None = None) -> list[dict[str, Any]]:
-        """Wait in one batch, returning full terminal Jobs in input order.
+    def wait_many(self, job_ids, *, timeout: float | None = None, verbose: bool = False,
+                  stop_on_intervention: bool = False) -> list[dict[str, Any]]:
+        """Wait for all named jobs, returning full terminal Jobs in input order.
 
-        Both supported releases provide scalar deadline metadata through the
-        batch endpoint. Fetch full Jobs only when they reach a terminal state.
-        At most 256 distinct IDs fit the batch-v1 protocol. No jobs are cancelled.
+        Ordinary waits and transport recovery are quiet unless verbose=True.
+        Submitter-owned repair holds produce a notice. With stop_on_intervention=True,
+        the holds instead raise WaitIntervention with the affected Jobs and original
+        IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
         """
         ids = list(job_ids)
+        original_ids = ids
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
-        if len(pending) > 256:
-            raise ValueError("wait accepts at most 256 distinct job IDs")
         jobs, results, notices = {}, {}, {}
         owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
@@ -1413,30 +1649,54 @@ class Client:
                 raise timed_out()
             return remaining
 
+        unvisited = deque()
         while pending:
+            if not unvisited:
+                unvisited.extend(pending)
+            batch = []
+            while unvisited and len(batch) < _WAIT_BATCH_SIZE:
+                key = unvisited.popleft()
+                if key in pending:
+                    batch.append(key)
+            if not batch:
+                continue
             remaining = remaining_budget()
-            seconds = math.ceil(min(20, remaining))
+            batches = 1 + (len(pending) - 1) // _WAIT_BATCH_SIZE
+            seconds = math.ceil(min(max(1, 20 // batches), remaining))
             started = self._clock.monotonic()
             failure = None
             try:
-                batch = list(pending)
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
                 observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                interventions = {}
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
-                    notices[row["id"]] = _report_wait(row, notices.get(row["id"]))
+                    action = _wait_notice(row, actionable_only=True)
+                    if stop_on_intervention and action:
+                        interventions[row["id"]] = row
+                        continue
+                    notice = _wait_notice(row) if verbose else action
+                    if notice and notice != notices.get(row["id"]):
+                        print(f"{row['id']} {row['state']}. {notice}", file=sys.stderr)
+                    if verbose or notice:
+                        notices[row["id"]] = notice
+                if interventions:
+                    raise WaitIntervention(list(interventions.values()), list(original_ids))
                 refresh_deadline()
                 for original, row in zip(batch, observations):
                     observed = row
                     if row["state"] in TERMINAL:
                         try:
-                            budget = min(self.timeout or math.inf, remaining_budget())
-                            observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
-                                                      wait=True, deadline=end)
+                            if row["id"] in results:
+                                observed = results[row["id"]]
+                            else:
+                                budget = min(self.timeout or math.inf, remaining_budget())
+                                observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
+                                                          wait=True, deadline=end)
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
@@ -1461,7 +1721,7 @@ class Client:
                 failure = error
             if failure is not None:
                 remaining_budget()
-                recovery.pause(failure, end, started, waiting=True)
+                recovery.pause(failure, end, started, waiting=True, verbose=verbose)
             elif recovery.last_error is not None:
                 recovery = _QueueRecovery(self._clock, self._jitter)
 

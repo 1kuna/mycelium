@@ -2,16 +2,13 @@ package api
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 )
-
-// maxWaitIDs is the batch-v1 wait protocol's ceiling, which the Python
-// client and the CLI both enforce.
-const maxWaitIDs = 256
 
 // wait is POST /api/wait. It reads the jobs at once and answers as soon as
 // any job's revision passes the caller's after value; otherwise it sleeps
@@ -23,7 +20,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if len(req.IDs) == 0 || len(req.IDs) > maxWaitIDs {
+	if len(req.IDs) == 0 || len(req.IDs) > contract.WaitBatchSize {
 		fail(w, refusal(http.StatusRequestEntityTooLarge, "wait_capacity_exceeded"))
 		return
 	}
@@ -39,7 +36,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 		defer leave()
 	}
 	read := contract.WaitRequest{IDs: req.IDs, After: req.After}
-	for last := req.Seconds == 0; ; {
+	for last, resolved := req.Seconds == 0, false; ; {
 		var changed <-chan struct{}
 		if !last {
 			var err error
@@ -59,11 +56,21 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 			reply(w, out)
 			return
 		}
+		// Bind each prefix to the job the first read resolved. Keep req
+		// intact so passed can still match the original revision keys.
+		if !resolved {
+			resolved = true
+			read.IDs = make([]string, len(out.Jobs))
+			for i, job := range out.Jobs {
+				read.IDs[i] = job.ID
+			}
+		}
 		select {
 		case <-changed:
 		case <-deadline.C:
 			last = true
 		case <-ctx.Done():
+			fail(w, ctx.Err())
 			return
 		}
 	}
@@ -135,12 +142,12 @@ func (h *hub) next() (<-chan struct{}, error) {
 	return h.ch, nil
 }
 
-func (h *hub) relay(ctx context.Context, events <-chan contract.Event, gen int) {
+func (h *hub) relay(ctx context.Context, events contract.EventStream, gen int) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case e, ok := <-events:
+		case e, ok := <-events.Events:
 			h.mu.Lock()
 			if gen != h.gen {
 				h.mu.Unlock()
@@ -152,6 +159,9 @@ func (h *hub) relay(ctx context.Context, events <-chan contract.Event, gen int) 
 				close(h.ch)
 				h.running = false
 				h.mu.Unlock()
+				if err := events.Err(); err != nil && ctx.Err() == nil {
+					log.Printf("api: wait event stream: %v", err)
+				}
 				return
 			}
 			if e.Kind == "job" {

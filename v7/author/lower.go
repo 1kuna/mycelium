@@ -16,13 +16,14 @@ import (
 
 func (s spec) contract() contract.Spec {
 	out := contract.Spec{
-		Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey, Supersedes: s.Supersedes,
+		Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey, Supersedes: s.Supersedes,
 		Run: s.Run.contract(), Needs: s.Needs.contract(), Args: s.Args,
 		Environment: contract.Environment{Backend: s.Environment.Backend, Name: s.Environment.Name, LockFile: s.Environment.LockFile,
 			Python: s.Environment.Python, Platforms: s.Environment.Platforms, Files: s.Environment.Files},
 		Targets: targets(s.Targets), Extension: s.Extension, ExtensionDigest: s.ExtensionDigest,
 		Files: s.Files.contract(), Inputs: s.Inputs, Outputs: s.Outputs, Deadline: s.Deadline, Logs: s.Logs,
-		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Preemptible: s.Preemptible, WallTime: s.WallTime,
+		Reference: s.Reference.contract(), VerifiedOnly: s.VerifiedOnly,
+		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Preemptible: s.Preemptible, WallTime: s.WallTime, CheckpointGrace: s.CheckpointGrace,
 		GiveUpAt: s.GiveUpAt, StartBy: s.StartBy, StartWindow: s.StartWindow, ExpectedMinutes: s.ExpectedMinutes,
 		Isolation: s.Isolation, Reason: s.Reason, RequirementReasons: s.RequirementReasons, RequireTarget: s.RequireTarget,
 		AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, SizeHint: contract.SizeHint(s.SizeHint),
@@ -85,7 +86,7 @@ func (s spec) contract() contract.Spec {
 }
 
 func (r runSpec) contract() contract.RunSpec {
-	return contract.RunSpec{Command: r.Command, Workdir: r.Workdir, Env: r.Env, Sidecars: sidecars(r.Sidecars), MemoryGB: r.MemoryGB}
+	return contract.RunSpec{Command: r.Command, Workdir: r.Workdir, Env: r.Env, Sidecars: sidecars(r.Sidecars), MemoryGB: r.MemoryGB, PlatformTools: r.PlatformTools}
 }
 
 func (e execution) contract() contract.ExecutionSpec {
@@ -217,6 +218,7 @@ func LegacySubmissionJSON(s contract.Spec) ([]byte, error) {
 		r.Files = manifest{runOutputManifest: runOutputs(r.Outputs)}
 	}
 	r.SubmissionKey, r.AuthoringOrigin = "", ""
+	r.JobPriority = "" // r6.77 had only the legacy priority class.
 	return json.Marshal(r)
 }
 

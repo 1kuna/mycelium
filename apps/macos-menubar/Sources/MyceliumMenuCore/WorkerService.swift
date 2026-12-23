@@ -1,8 +1,8 @@
 import Foundation
 
-/// This Mac's installed worker, as launchd runs it. On starts it; Off asks it
-/// to leave through `myce leave --now`, which moves work that can save, requeues
-/// the rest, and lets the worker exit. A personal install (`--personal`) never
+/// This Mac's installed worker, as launchd runs it. On starts it. Off signals
+/// it: it stops its jobs, tells the fleet when it can, and exits, so Off works
+/// with the fleet out of reach. A personal install (`--personal`) never
 /// starts at login, so after a restart nothing runs until the owner says so.
 public struct WorkerService: Sendable {
     public static let label = "local.mycelium.worker"
@@ -45,9 +45,11 @@ public struct WorkerService: Sendable {
         return output.status == 0 ? nil : output.message
     }
 
-    /// Asks the worker to leave now; nil on success, else a short reason.
-    public func leave() async -> String? {
-        let output = await cli.run(["leave", "--now", "--config", config], timeout: .seconds(60))
+    /// Presses the worker's own switch: first Off, then Stop now, which also
+    /// ends jobs that are still saving. Nil on success, else a short reason.
+    public func off() async -> String? {
+        let target = "gui/\(getuid())/\(label)"
+        let output = await MyceCLI.run(executable: Self.launchctl, arguments: ["kill", "SIGUSR2", target], timeout: .seconds(20))
         return output.status == 0 ? nil : output.message
     }
 

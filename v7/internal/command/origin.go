@@ -50,6 +50,10 @@ const (
 	RenewResume        Op = 32
 	Preflight          Op = 33
 	ProjectWheel       Op = 34
+	Reprioritize       Op = 35
+	ImportJobHistory   Op = 36
+	AttachNotify       Op = 37
+	WithdrawReplica    Op = 38
 
 	// Fixed-size observations. A delivery or sweep result identifies one
 	// committed obligation. The selected rows and retry state live at base.
@@ -77,6 +81,11 @@ const (
 	ChangeMembership         Op = 61
 	Seal                     Op = 62
 	RestoreUpload            Op = 63
+	RenewFileRetention       Op = 64
+	UpgradeFileSweep         Op = 65
+	SettleLegacyReplacement  Op = 66
+	PipelinePull             Op = 67
+	PipelineSettle           Op = 68
 )
 
 var (
@@ -122,13 +131,13 @@ const (
 // smuggled through the ordinary request path, including during recovery.
 func (op Op) shape() shape {
 	switch op {
-	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
+	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy, PipelinePull, PipelineSettle,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention, CondemnFiles, FinishFileSweep, UpgradeFileSweep, SettleLegacyReplacement:
 		return body
 	case RenewBlob, RenewResume:
 		return first
-	case SubmitNotify, Cancel, Pause, Resume, Leave, SetHostOff, SetSetting:
+	case SubmitNotify, AttachNotify, Cancel, WithdrawReplica, Pause, Resume, Reprioritize, Leave, SetHostOff, SetSetting:
 		return first | body
 	case SetReceiver:
 		return first | second | body
@@ -136,7 +145,7 @@ func (op Op) shape() shape {
 		return first | second
 	case RecordStoreRefusal, ProjectWheel:
 		return first | second | third
-	case Tick, Plan, LoseMachine, Prune, CondemnFiles, FinishFileSweep,
+	case Tick, Plan, LoseMachine, Prune,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult,
 		UploadProgress, MoveFile, ResolveOpened, MigrateCustody, ReconcileRelease,
 		IssueEpoch, RetireEpoch, PruneReceipts, TermBarrier, Activate, ChangeVersion,
@@ -230,8 +239,14 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = QueueReplicas
 	case contract.RouteCancel:
 		req.Op, req.First = Cancel, r.PathValue("id")
+	case contract.RouteWithdrawReplica:
+		req.Op, req.First = WithdrawReplica, r.PathValue("id")
 	case contract.RouteCancelKey:
 		req.Op = CancelKey
+	case contract.RouteAttachNotify:
+		req.Op, req.First = AttachNotify, r.PathValue("id")
+	case contract.RoutePriority:
+		req.Op, req.First = Reprioritize, r.PathValue("id")
 	case contract.RoutePause:
 		req.Op, req.First = Pause, r.PathValue("id")
 	case contract.RouteResume:
@@ -244,6 +259,10 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = Checkin
 	case contract.RouteComplete:
 		req.Op = Complete
+	case contract.RoutePipelinePull:
+		req.Op = PipelinePull
+	case contract.RoutePipelineSettle:
+		req.Op = PipelineSettle
 	case contract.RouteCheckpoint:
 		req.Op = PublishCheckpoint
 	case contract.RouteLogBatch:

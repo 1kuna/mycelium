@@ -6,20 +6,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"math/bits"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 )
 
-const ProductionRetention = 7 * 24 * time.Hour
-
 const (
 	DemandJobs uint64 = iota + 1
 	DemandLatest
-	DemandUse
 )
 
 // DemandSource stores only the identity of an immutable recipe or file
@@ -29,7 +24,7 @@ type DemandSource struct {
 	Manifest, Dependency uint64
 	Members              [33]byte
 	Order                uint64
-	Expiry               int64
+	Reserved             int64 `json:"Expiry"` // retained in the persisted job-demand hash
 }
 
 func (j *PagedJob) ManifestOwner() uint64 {
@@ -55,30 +50,6 @@ func DemandRoot(v *paged.View) ([32]byte, error) {
 	return [32]byte(raw.Bytes()), nil
 }
 
-func expiryKey(at int64, id string) paged.Key {
-	key := demandKey(DemandUse, id)
-	return paged.Key{Space: paged.Expiry, Owner: uint64(at) ^ signBit, Seq: key.Seq, Ordinal: key.Ordinal}
-}
-
-func DemandWindow(v *paged.View, at int64) (last, next int64, err error) {
-	key := paged.Key{Space: paged.Expiry, Owner: uint64(at) ^ signBit, Seq: ^uint64(0), Ordinal: ^uint64(0)}
-	prior, err := v.Predecessor(key)
-	if err != nil && err != io.EOF {
-		return 0, 0, err
-	}
-	if prior.Space == paged.Expiry {
-		last = int64(prior.Owner ^ signBit)
-	}
-	later, err := v.Next(key)
-	if err != nil && err != io.EOF {
-		return 0, 0, err
-	}
-	if later.Space == paged.Expiry {
-		next = int64(later.Owner ^ signBit)
-	}
-	return last, next, nil
-}
-
 func updateDemand(b *paged.Batch, group uint64, src DemandSource, remove bool) error {
 	key := src.key(group)
 	v := b.View()
@@ -89,13 +60,8 @@ func updateDemand(b *paged.Batch, group uint64, src DemandSource, remove bool) e
 		if json.Unmarshal(prior.Bytes(), &old) != nil || old.ID != src.ID || old.key(group) != key {
 			return paged.ErrCorrupt
 		}
-		if !remove && (old == src || group == DemandLatest && old.Order > src.Order || group == DemandUse && old.Expiry >= src.Expiry) {
+		if !remove && (old == src || group == DemandLatest && old.Order > src.Order) {
 			return nil
-		}
-		if group == DemandUse {
-			if err := b.Delete(expiryKey(old.Expiry, src.ID)); err != nil {
-				return err
-			}
 		}
 	} else if !errors.Is(err, paged.ErrMissing) {
 		return err
@@ -131,11 +97,6 @@ func updateDemand(b *paged.Batch, group uint64, src DemandSource, remove bool) e
 		toggle(raw)
 		if err := b.Put(key, 0, int64(len(raw)), bytes.NewReader(raw)); err != nil {
 			return err
-		}
-		if group == DemandUse {
-			if err := b.Link(expiryKey(src.Expiry, src.ID), 0, key); err != nil {
-				return err
-			}
 		}
 	}
 	return b.Put(paged.Key{Space: paged.Demand}, 0, 32, bytes.NewReader(root[:]))
@@ -248,42 +209,4 @@ func LatestRegistration(v *paged.View, name string) (string, error) {
 
 func IndexRegistration(b *paged.Batch, name, digest string, order uint64) error {
 	return updateDemand(b, DemandLatest, DemandSource{ID: name, Digest: digest, Order: order}, false)
-}
-
-func indexUse(b *paged.Batch, digest string, ended time.Time) error {
-	if digest == "" {
-		return nil
-	}
-	return updateDemand(b, DemandUse, DemandSource{ID: digest, Digest: digest, Expiry: ended.Add(ProductionRetention).UnixNano()}, false)
-}
-
-func (t *PagedTx) productionUse(a *PagedAttempt) error {
-	if a.StartedAt == nil || a.EndedAt == nil {
-		return nil
-	}
-	v := t.b.View()
-	k, err := PagedData(v, Jobs, a.Ref.Job)
-	if err != nil {
-		return err
-	}
-	control := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
-	r, err := v.Seek(control)
-	if err != nil && err != io.EOF {
-		return err
-	}
-	if r.Key == control {
-		k = control
-	}
-	var j PagedJob
-	var raw bytes.Buffer
-	if err := v.Copy(k, &raw); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(raw.Bytes(), &j); err != nil {
-		return err
-	}
-	if j.Spec.Class != "production" {
-		return nil
-	}
-	return indexUse(t.b, j.Spec.ExtensionDigest, *a.EndedAt)
 }

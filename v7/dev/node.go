@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
+	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
@@ -34,15 +36,14 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB           string // the queue database
-	FileStore    FileStoreConfig
-	StorageTrial *files.StorageTrial // disposable dev sessions only
-	Clock        contract.Clock
-	Retention    time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
-	NASRoot      string        // accepted checkpoints are mirrored here, when set
-	Hook         string        // health hook executable
-	NotifyAllow  []string      // receivers besides public HTTPS
-	API          api.Options
+	DB          string // the queue database
+	FileStore   FileStoreConfig
+	Clock       contract.Clock
+	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	NASRoot     string        // accepted checkpoints are mirrored here, when set
+	Hook        string        // health hook executable
+	NotifyAllow []string      // receivers besides public HTTPS
+	API         api.Options
 }
 
 type Authority interface {
@@ -67,6 +68,7 @@ type QueueNode struct {
 	Handler  http.Handler
 	cfg      QueueConfig
 	mirror   mirror // nil without a NAS root
+	backup   *queueBackup
 	pressure <-chan struct{}
 	cold     *files.ColdTier
 	store    *files.Store
@@ -120,11 +122,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	openStore := files.OpenStore
-	if cfg.StorageTrial != nil {
-		openStore = cfg.StorageTrial.OpenStore
-	}
-	blobs, err := openStore(root, floor, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := files.OpenStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if _, err := n.publishFile(ctx, fileCall{Method: "refusal", Machine: host, Stage: stage, Remedy: remedy, Bytes: bytes}); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
@@ -133,6 +131,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return err
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.publishFile(ctx, fileCall{Method: "reused", Ref: ref})
+	}), files.OnExpired(func(ctx context.Context, sha string) (bool, error) {
+		if _, ok := n.Queue.(*core.Member); !ok {
+			return false, nil
+		}
+		return n.publishFile(ctx, fileCall{Method: "expired", Ref: contract.FileRef{SHA256: sha}})
 	}))
 	if err != nil {
 		return nil, err
@@ -188,6 +191,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		n.Blobs = remoteBlobs{Blobs: blobs, routes: n.routes}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
+	if n.backup != nil {
+		n.backup.budget = budget
+	}
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
@@ -197,8 +203,19 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 		}
 	}
+	if member, ok := q.(*core.Member); ok {
+		if err := member.UpgradeLegacyFileSweep(ctx); err != nil {
+			return nil, errors.Join(err, n.Close())
+		}
+	}
 	if cfg.NASRoot != "" {
-		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
+		checkpoints := files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
+		if mount := cfg.FileStore.Mount; mount != "" {
+			if rel, err := filepath.Rel(mount, cfg.NASRoot); err == nil && filepath.IsLocal(rel) {
+				n.cold.GuardMirror(checkpoints)
+			}
+		}
+		n.mirror = checkpoints
 	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
@@ -209,22 +226,22 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	if n.backup != nil {
+		o.QueueBackup = n.backup.health
+	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
+		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
+	if n.routes == nil || !n.routes.remoteStore() {
+		o.FeedbackDir = state.InboxDir(n.cfg.DB)
+	}
+	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
+	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)
-	}
-	if trial := n.cfg.StorageTrial; trial != nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Myce-Storage", "simulated domains")
-			if warning := trial.Warning(); warning != "" {
-				w.Header().Set("X-Myce-Storage-Warning", warning)
-			}
-			h.ServeHTTP(w, r)
-		})
 	}
 	return h
 }
@@ -256,6 +273,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		<-done
 		return err
 	}
+	m.StartServing()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)
@@ -291,10 +309,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Shutdown joins delivery and the sweep, never the mirror: a NAS write
-	// can block in the kernel for as long as the mount hangs. Each loop's
-	// result has its own place, so no completion that races cancellation
-	// can be taken for another's.
+	// Shutdown joins delivery and logical retention. Physical cleanup,
+	// legacy repair and the mirror can block in the kernel on a hung mount.
+	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
@@ -311,7 +328,22 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
-	go n.pruneRecords(ctx)
+	if member, ok := delivery.(*core.Member); ok {
+		go n.reclaimFiles(ctx, member)
+		if n.routes == nil {
+			go n.reconcileLegacyReplacements(ctx, member)
+		}
+		joined.Add(1)
+		go func() {
+			defer joined.Done()
+			member.RunFileRetention(ctx)
+		}()
+	}
+	joined.Add(1)
+	go func() {
+		defer joined.Done()
+		n.pruneRecords(ctx)
+	}()
 	if n.routes == nil || !n.routes.remoteStore() {
 		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
 	}
@@ -328,6 +360,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 				failed <- wrapLoop("checkpoint mirror", err)
 			}
 		}()
+	}
+	if n.backup != nil {
+		go n.backup.run(ctx)
 	}
 	clock := n.cfg.Clock
 	for {
@@ -365,8 +400,39 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
-			log.Printf("queue: file retention: %v", err)
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("queue: file retention: %v", err)
+			}
+		}
+	}
+}
+
+// Physical cleanup is independent of logical expiry and the leader's
+// writer. The next pass retries durable obligations left by failed unlinks.
+func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member) {
+	for ctx.Err() == nil {
+		if err := member.ReclaimFiles(ctx, n.removeFenced); err != nil && ctx.Err() == nil {
+			log.Printf("queue: file reclaim: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-member.FileReclaimWake():
+		case <-n.cfg.Clock.After(sweepEvery):
+		}
+	}
+}
+
+func (n *QueueNode) reconcileLegacyReplacements(ctx context.Context, member *core.Member) {
+	for ctx.Err() == nil {
+		if err := member.ReconcileLegacyReplacements(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: legacy file reconciliation deferred: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.cfg.Clock.After(sweepEvery):
 		}
 	}
 }
@@ -424,7 +490,7 @@ func (n *QueueNode) Close() error {
 }
 
 func (n *QueueNode) StartServing() {
-	if q, ok := n.Queue.(*core.Queue); ok {
+	if q, ok := n.Queue.(interface{ StartServing() }); ok {
 		q.StartServing()
 	}
 }
@@ -444,9 +510,13 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
+	Off            <-chan os.Signal        // the owner's switch
 	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
-	Upgrade        func(ctx context.Context, t contract.ReleaseTarget) error
-	Restart        func() error
+
+	BinarySHA256  string
+	WorkerService string
+	Upgrade       func(ctx context.Context, t contract.ReleaseTarget) error
+	Restart       func() error
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -475,6 +545,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
+		if cfg.Installed {
+			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
 	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
@@ -516,7 +589,12 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
-			return probeVolume(ctx, native, uv)
+			return probeVolume(ctx, volumeProbe{Runner: native, UV: uv})
+		}
+		if goruntime.GOOS == "linux" {
+			cache.(*env.Cache).DevViewProbe = func(ctx context.Context, view env.ViewProbe) error {
+				return probeVolume(ctx, volumeProbe{Runner: native, View: &view})
+			}
 		}
 	}
 	wc := worker.Config{
@@ -527,7 +605,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
+		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)
@@ -565,4 +644,4 @@ type imageShare struct {
 	cache *files.Stager
 }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }

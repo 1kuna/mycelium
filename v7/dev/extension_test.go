@@ -37,12 +37,13 @@ entries:
 	var out, errOut bytes.Buffer
 	script := `set -e
 myce portability --entry fixture
+myce portability --all --summary
 myce spec check --resolve --entry fixture
 mv .mycelium/adapter.yaml custom.yaml
 myce spec check --resolve custom.yaml
 myce extension list > registry.json`
 	if code := Session(t.Context(), []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut); code != 0 ||
-		!strings.Contains(out.String(), "checks on first use") || !strings.Contains(out.String(), `"eligible": true`) {
+		!strings.Contains(out.String(), "fake:0 unchecked") || !strings.Contains(out.String(), "synthetic inputs") || !strings.Contains(out.String(), "checks on first use") || !strings.Contains(out.String(), `"eligible": true`) {
 		t.Fatalf("advice exit %d, stdout %s, stderr %s", code, out.String(), errOut.String())
 	}
 	if b, err := os.ReadFile("registry.json"); err != nil || strings.Contains(string(b), "fixture") {
@@ -66,18 +67,27 @@ func TestDevExtensionAddCheckAndSubmitByDigest(t *testing.T) {
 [ "$MYCE_CHECK_WORK" = extension:fixture ] && [ "$MYCE_WORK" = extension:fixture ] && [ "$MYCE_EXTENSION_NAME" = fixture ] || { echo check_environment_invalid >&2; exit 1; }
 cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	script := `set -e
+myce extension check --static fixture
 d=$(myce extension add fixture | cut -d' ' -f3)
+myce extension list | grep -Fq "$d"
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
 myce wait "$id" >/dev/null && echo submitted-by-digest-ok && echo "$id" > job.id
-myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1`
+myce host off fake-1 fake:0 --reason qualification
+printf 'version: 1\nextension_device_holds:\n  - {machine: fake-1, identity: fake-0, digest: %s, qualification_only: true}\n' "$d" > policy.yaml
+myce policy set policy.yaml --if-revision 0
+myce host on fake-1 fake:0
+if myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1; then exit 1; fi
+reserved() { myce extension check --reserve --key new-window --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1; }
+reserved
+if reserved; then exit 1; fi`
 	var out, errOut bytes.Buffer
 	// Before #2909 the first job's check refused to start and the job never
 	// ended: bound the session so that is a failure, not a hang.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
-	for _, want := range []string{"fixture@1 fake extension:fixture: qualified \ncheck ID ", "PASS check fixture@1\n", "submitted-by-digest-ok\n"} {
+	for _, want := range []string{"PASS static fixture@1", "fixture@1 fake extension:fixture: qualified \ncheck ID ", "PASS check fixture@1\n", "submitted-by-digest-ok\n"} {
 		if code != 0 || !strings.Contains(out.String(), want) {
 			t.Fatalf("exit %d, missing %q\nstdout %s\nstderr %s", code, want, out.String(), errOut.String())
 		}
@@ -97,11 +107,18 @@ myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1
 // explicit `myce extension check` still runs it again.
 func TestDevExtensionFailedCheckDecidedOncePerRoute(t *testing.T) {
 	dir := extensionFixture(t, "exit 1")
+	// Exercise both attempt-only storage and a retaining peer.
 	script := `set -e
+myce host off fake-1 --reason fixture
+myce host profile fake-1 --shared=true --interactive-reserve-gb 1
+myce host on fake-1
 d=$(myce extension add fixture | cut -d' ' -f3)
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
-until myce status "$id" > status.log && grep -q 'cant_run_anywhere' status.log; do sleep 0.25; done
+until myce status "$id" > status.log && grep -q 'cant_run_anywhere' status.log; do
+  if [ -f checks.log ] && [ "$(wc -l < checks.log)" -gt 2 ]; then echo repeated-qualification; exit 1; fi
+  sleep 0.25
+done
 cat status.log
 wc -l < checks.log > held.count
 myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1 || true`

@@ -17,9 +17,11 @@ environment: {backend: pixi, lock_file: pixi.lock}                # Pixi (with p
 environment: {backend: npm, lock_file: package-lock.json}         # npm (with package.json)
 ```
 
-The file name must be exactly one of those. A **relative** path, with
-`myce run --entry`, is read from the project root and uploaded
-with its companion. The queue freezes the submitted bytes into the job.
+Use one of these filenames. Entries resolve `lock_file` from the project
+root. For `myce spec check --resolve` and `myce submit`, jobs and pipeline
+stages resolve it from the directory containing the job file. Keep the lock
+and its companions inside that directory. `--files-from` sets the base for
+`inputs` only. The queue freezes the submitted bytes into the job.
 Each file is limited to 1 MiB. Optional
 `platforms: [cpu, cuda]` limits which platforms the environment serves.
 
@@ -87,23 +89,31 @@ production attempt within the last seven days.
 The build can use system tools, read-only build tools, the network and a
 private writable volume. The worker sizes it from the same recipe's last
 measurement when available. Otherwise it uses 512 MiB for Python, tools
-and filesystem overhead plus three times the wheel and source archive
-sizes recorded in `uv.lock`, including wheels for other platforms.
-The factor covers downloading, unpacking and building. Locks without sizes
-start with 1 GiB. Admission reserves room above the disk floor for the build
-volume and a verified copy of the same size. Only the host's room above
-its floor, or its storage reservation, bounds them.
+and filesystem overhead plus three times the source archive sizes and
+the sizes of wheels that could run on the worker's OS and architecture
+when that worker advertises support for the smaller estimate. Other
+workers count every wheel. The estimate includes wheels with unfamiliar
+platform tags. The factor covers downloading, unpacking and building.
+When `uv.lock` supplies no usable sizes, staging starts with 1 GiB.
+Admission reserves room above the disk floor for the build volume and a
+verified copy of the same size. Only the host's room above its floor, or
+its storage reservation, bounds them.
 The worker holds that room until the build and its staging cleanup finish,
 so competing admissions share the same disk budget.
 Status gives the required and available bytes when the build is waiting for
 disk. When a build outgrows its reservation, it reports `build_disk_limit`
-and retries when the worker can increase the reservation. A first complete
+and retries when the worker can increase the reservation. A complete
 image that is too large to publish gives the next build an exact copy
-requirement. If the installer fills the volume before finishing or a later
-measurement outgrows the reservation again, the worker grows the staging
-budget by at least four times. Growth never counts against the build retry
-budget. When the host cannot hold the larger build, the build waits for disk
-like any other write and status says the worker needs more disk space.
+requirement. If the installer fills the volume before finishing, the
+worker normally grows the staging budget fourfold. For a target-specific
+build it tries the all-platform estimate first if smaller, and allows
+both copies to fit within the room observed at admission. If the full
+volume already used that allowance, the worker waits for more space.
+Each retry reserves both copies again. Older workers keep the last
+learned size or use the all-platform estimate for a cold build. Growth never
+counts against the build retry budget. When the host cannot hold the
+larger build, it waits for disk like any other write and status says the
+worker needs more disk space.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
@@ -123,6 +133,27 @@ retry policy. Status and the worker log report a stable code, such as
 repository, background preparation lets uv wait for the checkout lock up to
 the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
+Background preparation holds one setup permit, so uv installs wheels into the
+environment with one thread (`UV_CONCURRENT_INSTALLS=1`) and downloads and
+extracts at most eight at once (`UV_CONCURRENT_DOWNLOADS=8`). Foreground
+installation and recipe build steps keep uv's defaults. These limits reduce
+simultaneous writers, not the amount written.
+If a wheel download stalls past uv's read window during extraction, the worker
+waits and repeats the install with a longer window, keeping finished downloads.
+A corrupt archive or a disk error still fails the build.
+
+Stopping uv discards every wheel it is still downloading or unpacking. For a
+`requirements.txt` made only of exact pins from public registries, shared
+installs and isolated image builds therefore get their wheels through the
+worker. uv still resolves, selects and installs them. The worker keeps each
+verified archive by SHA-256, along with the bytes of unfinished ones, so the
+next install on that worker continues where the last one stopped. An archive
+reaches uv only after its whole digest matches. The archives count against
+the disk floor and are evicted like other cache entries. uv downloads
+directly when a pin needs a source build or another index, or when the
+worker cannot keep the archives, for example with no room or an unwritable
+cache directory. `uv.lock` installs outside verified wheel
+images, and attempts that own their whole cache, also use uv directly.
 
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
@@ -130,7 +161,20 @@ wheel cache. The worker withdraws view support and reports the failure in
 inventory and `myce status`. A worker restart can restore support after a
 fresh view probe succeeds.
 If the copy cannot be attached, the job waits on that worker with
-`environment_not_ready` and keeps its retry budget and qualification record.
+`environment_not_ready` and keeps its loss history and qualification record.
+
+uv and Pixi keep a source package's build directory in their cache, and
+setuptools normally reuses files there by timestamp. A build that was killed
+could therefore pass a truncated file to the next one. Every install, recipe
+build step and extension setup on a worker now runs with a distutils user
+config in its own `HOME` that makes setuptools rewrite those files. The
+user's home and running jobs don't see it. The worker leaves an existing
+`.pydistutils.cfg` in that directory alone. A package whose `setup.cfg` turns
+`force` off keeps its own setting. The setting doesn't reach C libraries
+declared through setuptools' `libraries` option, whose object files are still
+reused by timestamp, or output that CMake, Meson, Cargo or a package's own
+script leaves in its source tree. It also doesn't repair a damaged wheel that
+uv has already cached.
 
 ## Discover CPU targets from locks
 
@@ -185,9 +229,9 @@ Workers keep environments in `--environment-cache` (default
 disk down to the floor, and a build that needs room evicts environments no
 attempt is using right now, those nobody needs first and those production
 needs last. A production-qualified extension (a registered version whose work
-a project approved for production) counts as needed by production. The
-retired `--environment-cache-bytes` is accepted and ignored for one release. Placement prefers machines where the environment (and
-model) is already ready, and estimates build time from measured builds. Idle
+a project approved for production) counts as needed by production.
+Placement prefers machines where the environment and model are already
+ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
 A verified image (a wheel image or an isolated build, with its own Python)

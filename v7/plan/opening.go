@@ -26,7 +26,11 @@ func (p *pass) oneShot(j *job, a *contract.RunningAttempt) bool {
 			}
 		}
 		h := m.live[a.Ref]
-		return h != nil && !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
+		if h == nil {
+			// The tree exited. Its result still holds the logical slot.
+			return a.Exited && !a.HoldExitedCompute
+		}
+		return !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
 			(!h.a.Stopping || !h.releaseBy.IsZero() && p.now.Before(h.releaseBy))
 	}
 	return !a.Stopping || !a.ReleaseBy.IsZero() && p.now.Before(a.ReleaseBy)
@@ -39,13 +43,15 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 		if m != r.m && !limited && r.j.v.GroupLimit == 0 {
 			continue
 		}
-		for _, h := range m.holders {
-			if !p.oneShot(h.job, h.a) || h.stopOverdue {
+		for i := range m.v.Running {
+			a := &m.v.Running[i]
+			j := p.jobs[a.Ref.Job]
+			if !p.oneShot(j, a) {
 				continue
 			}
-			if m == r.m || limited && h.job.v.Project == r.j.v.Project ||
-				r.j.v.GroupLimit > 0 && h.job.v.Group == r.j.v.Group {
-				refs = append(refs, h.a.Ref)
+			if m == r.m || limited && j.v.Project == r.j.v.Project ||
+				r.j.v.GroupLimit > 0 && j.v.Group == r.j.v.Group {
+				refs = append(refs, a.Ref)
 			}
 		}
 	}
@@ -55,9 +61,17 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 	return refs
 }
 
-// fitsOpening checks the head against the recorded exits only. A returned
-// project slot counts once, and only while that exact attempt owns it.
 func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool) {
+	leaving, ok := p.openingReleases(r, refs)
+	if !ok || r.m == nil {
+		return nil, ok // a peer competes only for the shared concurrency slots
+	}
+	return r.m.fit(r, leaving)
+}
+
+// A returned project slot counts once, and only while that exact attempt
+// owns it. Voluntary memory releases cannot change these checks.
+func (p *pass) openingReleases(r *route, refs []contract.AttemptRef) (gone, bool) {
 	leaving := make(map[contract.AttemptRef]bool, len(refs))
 	project, group := p.running[r.j.v.Project], p.group[r.j.v.Group]
 	for _, ref := range refs {
@@ -73,54 +87,30 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 			group--
 		}
 	}
-	if limit, ok := p.s.Policy.Limits[r.j.v.Project]; ok && project >= limit {
+	if p.slotLimit(r.j, project, group) != "" || r.m != nil && r.startDeficit() != "" {
 		return nil, false
 	}
-	if r.j.v.GroupLimit > 0 && group >= r.j.v.GroupLimit {
-		return nil, false
-	}
-	if r.m == nil {
-		return nil, true // a peer competes only for the shared concurrency slots
-	}
-	if !r.diskFits() || r.m.setupFree < 1 {
-		return nil, false
-	}
-	return r.m.fit(r, func(h *holder) bool {
+	return func(h *holder) bool {
 		return h.a != nil && !h.stopOverdue && leaving[h.a.Ref]
-	})
+	}, true
 }
 
 // Probe claims together in rank order. Each earlier virtual placement
 // charges the same pools, cards and slots as a grant. Scratch and setup
 // permits are charged until the temporary placements are unwound.
 func (p *pass) withOpenings(visit func()) *fence {
-	var conflict *fence
-	held := 0
+	var spent []placement
+	defer func() { p.restore(spent...) }()
 	for _, f := range p.claims {
 		if _, ok := p.fitsOpening(f.r, f.opening.Releases); !ok {
-			conflict = f
-			break
+			return f
 		}
-		if f.r.m == nil {
-			p.countRunning(f.head.v, 1)
-		} else {
-			p.chargeStart(f.r, f.opening.Devices)
-		}
-		held++
+		spent = append(spent, p.hold(f.r, f.opening.Devices, &holder{}, true))
 	}
-	if conflict == nil && visit != nil {
+	if visit != nil {
 		visit()
 	}
-	for i := held - 1; i >= 0; i-- {
-		r := p.claims[i].r
-		if r.m == nil {
-			p.countRunning(r.j.v, -1)
-		} else {
-			p.unhold(r, r.m.holders[len(r.m.holders)-1])
-			r.m.setupFree++
-		}
-	}
-	return conflict
+	return nil
 }
 
 func pinnedRoute(r *route, ids []string) *route {
@@ -142,7 +132,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 	var choices []*route
 	candidates := map[*route]*contract.Opening{}
 	for _, r := range routes {
-		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || r.m.setupFree < 1 || !r.diskFits() {
+		if !r.open() || r.prepare || r.missing != nil || r.fence != nil {
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&
@@ -203,6 +193,7 @@ func (p *pass) saveOpening(j *job, routes []*route) bool {
 	if o == nil {
 		return false
 	}
+	p.quote(r)
 	if p.out.Openings == nil {
 		p.out.Openings = map[string]*contract.Opening{}
 	}

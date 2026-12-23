@@ -41,25 +41,30 @@ const (
 	ReasonMemoryReading = "waiting_for_memory_reading" // a fitting route needs a current memory sample. By: control window.
 
 	// Owned by someone else: Next names their action.
-	ReasonDarwinJobCleanup   = "darwin_job_cleanup"
-	ReasonPaused             = "paused"              // you: myce resume
-	ReasonNeedsYou           = "needs_you"           // you: fix spec, inputs, lock or recipe (Detail says which)
-	ReasonCantRunAnywhere    = "cant_run_anywhere"   // you: every machine rules it out; add a variant or relax a requirement
-	ReasonMachineOff         = "machine_off"         // operator: host or device maintenance / off-limits
-	ReasonCustodyUnconfirmed = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
-	ReasonOwnerBusy          = "owner_busy"          // machine_owner: lending off or owner pressure
-	ReasonProjectLimit       = "project_limit"       // policy_owner: project limit or fan-out concurrency
-	ReasonStorageDown        = "storage_unavailable" // operator: a declared NAS root is unreachable
+	ReasonMemoryHeadroom      = "memory_headroom" // operator: a RAM allocation was refused
+	ReasonDiskHeadroom        = "disk_headroom"   // operator: a disk allocation was refused
+	ReasonDarwinJobCleanup    = "darwin_job_cleanup"
+	ReasonPaused              = "paused"            // you: myce resume
+	ReasonNeedsYou            = "needs_you"         // you: fix spec, inputs, lock or recipe (Detail says which)
+	ReasonCantRunAnywhere     = "cant_run_anywhere" // you: every machine rules it out; add a variant or relax a requirement
+	ReasonExtensionDeviceHold = "extension_device_hold"
+	ReasonParityRequired      = "parity_required"
+	ReasonMachineOff          = "machine_off"         // operator: host or device maintenance / off-limits
+	ReasonCustodyUnconfirmed  = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
+	ReasonOwnerBusy           = "owner_busy"          // machine_owner: lending off or owner pressure
+	ReasonProjectLimit        = "project_limit"       // policy_owner: project limit or fan-out concurrency
+	ReasonLaunchFailure       = "launch_failure"      // operator: a launch prerequisite failed on this route
+	ReasonStorageDown         = "storage_unavailable" // operator: a declared NAS root is unreachable
 )
 
 var reasonOwners = map[string]Owner{
-	ReasonDarwinRepair: OwnerMycelium, ReasonDarwinJobCleanup: OwnerOperator,
+	ReasonDarwinRepair: OwnerMycelium, ReasonDarwinJobCleanup: OwnerOperator, ReasonDiskHeadroom: OwnerOperator, ReasonMemoryHeadroom: OwnerOperator,
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
-	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
-	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
-	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator,
+	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou, ReasonParityRequired: OwnerYou,
+	ReasonExtensionDeviceHold: OwnerOperator, ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
+	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator, ReasonLaunchFailure: OwnerOperator,
 }
 
 // ReasonOwner returns the fixed owner of a code, and false for an unknown code.
@@ -136,7 +141,7 @@ func (h Hold) Summary() string {
 	}
 	text += ": " + h.Detail
 	if h.Deadline != nil {
-		text += " by " + h.Deadline.Format(time.RFC3339Nano)
+		text += " (expected to clear by " + h.Deadline.Format(time.RFC3339Nano) + ")"
 	}
 	return text
 }

@@ -18,6 +18,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
@@ -183,7 +184,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
-const parityUsage = "usage: myce parity list --project P | add --project P --work WORK --kind KIND --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
+const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND defaults to the evidence job's OS/architecture/platform. A broader kind can name an OS (linux, mac), architecture (x86, arm) or platform (cuda, xpu, metal, cpu)."
 
 // parity edits a project's production approvals, which name kinds of
 // machine (MY-51).
@@ -203,7 +204,7 @@ func parity(ctx context.Context, s stdio, args []string) error {
 	bad := f.NArg() != 0 || p.Project == ""
 	switch args[0] {
 	case "add":
-		bad = bad || p.Work == ""
+		bad = bad || p.Work == "" || p.Evidence == ""
 	case "remove":
 		bad = bad || p.Work == "" || p.Kind == "" || p.Evidence != ""
 	default:
@@ -239,8 +240,9 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	help := func() {
 		fmt.Fprintln(s.err, specUsage)
 		fmt.Fprintln(s.err, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility checks.")
+		fmt.Fprintln(s.err, "Use --files-from DIR with inputs: {destination: relative/path} to check local files without uploading.")
 		fmt.Fprintln(s.err, "Add --smoke to run an explicit command against a frozen adapter entry locally.")
-		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; with --resolve, at least one eligible target); 1 failed check, failed smoke or no eligible target; 2 usage error.")
+		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; --resolve needs an eligible target for every stage); 1 failed check, failed smoke or no eligible target; 2 usage error.")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		help()
@@ -293,24 +295,40 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	var report struct {
-		Targets []target `json:"targets"`
+	if err := batchInputs(&sub, *filesFrom); err != nil {
+		return err
 	}
-	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: *inspectNAS}
+	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path, nil, false)
+}
+
+func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string, discovery *author.Discovery, summary bool) error {
+	sub.Spec.Inputs = nil // local paths belong only to the submitter
+	var report env.ResolveReport
+	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS, Discovery: discovery, summary: summary}
 	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
-		return fmt.Errorf("%s: no eligible target; see findings", path)
+	if sub.Spec.Pipeline != nil {
+		if len(report.Findings) > 0 {
+			return fmt.Errorf("%s: %s", path, report.Findings[0].Problem)
+		}
+		if len(report.Targets) > 0 && report.Targets[0].Stage == "" {
+			return errors.New("this queue did not check individual pipeline stages, use a v8 queue")
+		}
+	}
+	if !slices.ContainsFunc(report.Targets, func(t env.ResolveTarget) bool { return t.Eligible }) {
+		if h := report.Hold; h != nil && h.Kind == contract.ReasonParityRequired {
+			return fmt.Errorf("%s: %s. %s", path, h.Detail, h.Next)
+		}
+		return fmt.Errorf("%s: no eligible target; check targets[].reason and findings", path)
 	}
 	return nil
 }
 
-type target struct {
-	Eligible bool `json:"eligible"`
-}
-
 type adviceRequest struct {
+	summary    bool
+	Discovery  *author.Discovery   `json:"-"`
+	Coverage   bool                `json:"coverage,omitempty"`
 	Spec       *contract.Spec      `json:"spec,omitempty"`
 	Recipe     *contract.Extension `json:"recipe,omitempty"`
 	InspectNAS bool                `json:"inspect_nas,omitempty"`
@@ -318,8 +336,8 @@ type adviceRequest struct {
 	Project    string              `json:"project,omitempty"`
 }
 
-// advise posts a read-only advice request and prints its report indented.
-func advise(ctx context.Context, s stdio, a *authority, path string, body adviceRequest, report any) error {
+// advise posts a read-only request. Discovery and formatting stay local.
+func advise(ctx context.Context, s stdio, a *authority, path string, body adviceRequest, report *env.ResolveReport) error {
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -328,12 +346,39 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 	if err := c.Call(ctx, http.MethodPost, path, body, &raw); err != nil {
 		return err
 	}
+	if body.Spec != nil && len(body.Spec.Reference) > 0 {
+		var support struct {
+			ReferenceChecked bool `json:"reference_checked"`
+		}
+		if json.Unmarshal(raw, &support) != nil || !support.ReferenceChecked {
+			return errors.New("this queue did not check the reference, use a v8 queue")
+		}
+	}
+	if report != nil {
+		if err := json.Unmarshal(raw, &report); err != nil || report == nil {
+			return errors.New("invalid resolve response")
+		}
+		if body.summary {
+			return printResolveSummary(s, report, body.Discovery)
+		}
+	}
+	if body.Discovery != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return errors.New("invalid resolve response")
+		}
+		fields["discovery"], err = json.Marshal(body.Discovery)
+		if err != nil {
+			return err
+		}
+		raw, err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+	}
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err == nil {
 		_, err = fmt.Fprintf(s.out, "%s\n", out)
-	}
-	if err == nil && report != nil {
-		err = json.Unmarshal(raw, report)
 	}
 	return err
 }
@@ -344,15 +389,20 @@ func portability(ctx context.Context, s stdio, args []string) error {
 	entry := f.String("entry", "", "entry name (default: adapter default)")
 	extension := f.String("extension", "", "registered extension name@version")
 	project := f.String("project", "", "project policy for registered extension admission")
-	f.Bool("json", false, "structured portability report")
+	asJSON := f.Bool("json", false, "structured portability report")
+	all := f.Bool("all", false, "check every adapter entry")
+	summary := f.Bool("summary", false, "group fleet targets and show next actions")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	checkEntry := *adapter != "" || *entry != ""
-	if f.NArg() != 0 || *extension != "" && checkEntry {
-		return errors.New("usage: myce portability [[--adapter FILE] [--entry NAME] | --extension NAME@VERSION] [--json]")
+	if f.NArg() != 0 || *extension != "" && (checkEntry || *all) || *all && *entry != "" || *summary && *asJSON {
+		return errors.New("usage: myce portability [[--adapter FILE] [--entry NAME | --all] | --extension NAME@VERSION] [--json | --summary]")
 	}
 	body := adviceRequest{Extension: *extension, Project: *project}
+	if *all || *summary {
+		return projectPortability(ctx, s, a, body, cmpOr(*adapter, ".mycelium/adapter.yaml"), *entry, *all, *summary)
+	}
 	if checkEntry {
 		sub, err := author.Advice(ctx, cmpOr(*adapter, ".mycelium/adapter.yaml"), *entry, nil)
 		if err != nil {
@@ -373,7 +423,7 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 	o := author.InitOptions{}
 	f.StringVar(&o.Entry, "entry", "test", "entry name")
 	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
-	f.StringVar(&o.Lock, "lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
+	f.StringVar(&o.Lock, "lock", "", "lock file to use, such as requirements.txt or package-lock.json, or none (default: pixi.lock or uv.lock)")
 	f.StringVar(&o.Python, "python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(v string) error {
 		if !cleanName(strings.ReplaceAll(v, "*", "x")) {
@@ -397,8 +447,8 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 	if len(o.Outputs) > 0 {
 		next, ignore = " --out accepted", ignore+" and accepted/"
 	}
-	fmt.Fprintf(s.out, "Created .mycelium/adapter.yaml: entry %s runs %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry %s%s\n",
-		o.Entry, strings.Join(o.Command, " "), ignore, o.Entry, next)
+	fmt.Fprintf(s.out, "Created .mycelium/adapter.yaml: entry %s runs %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run%s\n",
+		o.Entry, strings.Join(o.Command, " "), ignore, next)
 	if o.Resumable {
 		fmt.Fprintln(s.out, "Checkpoint recipes: https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere#checkpoint-recipes")
 	}

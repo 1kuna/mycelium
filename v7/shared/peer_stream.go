@@ -18,34 +18,35 @@ import (
 // Network deadlines use the operating system's clock. The queue's
 // decision clock never participates in connection or bandwidth budgets.
 type peerLimits struct {
-	progress, transfer            time.Duration
+	progress                      time.Duration
 	bytesPerSecond, snapshotBytes int64
 }
 
 func (l peerLimits) valid() bool {
-	return l.progress > 0 && l.transfer >= l.progress && l.bytesPerSecond > 0 && l.snapshotBytes > 0
+	return l.progress > 0 && l.bytesPerSecond > 0 && l.snapshotBytes > 0
 }
+
+const peerPacingChunk = 32 << 10
 
 type peerStream struct {
-	conn     net.Conn
-	limits   peerLimits
-	deadline time.Time
-	buffer   []byte
+	conn   net.Conn
+	limits peerLimits
+	buffer []byte
 }
 
-func (s *peerStream) renew() error {
-	until := time.Now().Add(s.limits.progress)
-	if s.deadline.Before(until) {
-		until = s.deadline
-	}
-	return s.conn.SetDeadline(until)
+func (s *peerStream) renew(pacing time.Duration) error {
+	return s.conn.SetDeadline(time.Now().Add(pacing).Add(s.limits.progress))
+}
+
+func (s *peerStream) pace(bytes int) time.Duration {
+	return time.Duration(int64(bytes) * int64(time.Second) / s.limits.bytesPerSecond)
 }
 
 // Each offset credits one fragment only. Paying before reading the next
 // fragment bounds the sender's lead even if the remote disk stalls.
 func (s *peerStream) sendFile(ctx context.Context, src *os.File, size uint64) error {
 	for offset := uint64(0); offset < size; {
-		if err := s.renew(); err != nil {
+		if err := s.renew(0); err != nil {
 			return err
 		}
 		var credit uint64
@@ -63,15 +64,15 @@ func (s *peerStream) sendFile(ctx context.Context, src *os.File, size uint64) er
 		// bulk frame queued at once can monopolize a wireless uplink.
 		start := time.Now()
 		for pos := 0; pos < len(part); {
-			end := min(pos+32<<10, len(part))
+			end := min(pos+peerPacingChunk, len(part))
+			if err := s.renew(0); err != nil {
+				return err
+			}
 			if _, err := s.conn.Write(part[pos:end]); err != nil {
 				return err
 			}
 			pos = end
-			due := start.Add(time.Duration(int64(pos) * int64(time.Second) / s.limits.bytesPerSecond))
-			if due.After(s.deadline) {
-				return context.DeadlineExceeded
-			}
+			due := start.Add(s.pace(pos))
 			if delay := time.Until(due); delay > 0 {
 				select {
 				case <-ctx.Done():
@@ -86,16 +87,26 @@ func (s *peerStream) sendFile(ctx context.Context, src *os.File, size uint64) er
 }
 
 func (s *peerStream) receiveFile(size uint64, write func(uint64, []byte) error) error {
+	// The sender can still be paying for the preceding chunk when the
+	// receiver grants credit or asks for the next bytes.
+	pacing := s.pace(peerPacingChunk)
 	for offset := uint64(0); offset < size; {
-		if err := s.renew(); err != nil {
+		if err := s.renew(pacing); err != nil {
 			return err
 		}
 		if err := binary.Write(s.conn, binary.BigEndian, offset); err != nil {
 			return err
 		}
 		part := s.buffer[:min(uint64(len(s.buffer)), size-offset)]
-		if _, err := io.ReadFull(s.conn, part); err != nil {
-			return err
+		for pos := 0; pos < len(part); {
+			end := min(pos+peerPacingChunk, len(part))
+			if err := s.renew(pacing); err != nil {
+				return err
+			}
+			if _, err := io.ReadFull(s.conn, part[pos:end]); err != nil {
+				return err
+			}
+			pos = end
 		}
 		if err := write(offset, part); err != nil {
 			return err
@@ -106,8 +117,7 @@ func (s *peerStream) receiveFile(size uint64, write func(uint64, []byte) error) 
 }
 
 func (s *peerStream) send(ctx context.Context, files *segments, p peerPacket) error {
-	s.deadline = p.deadline
-	if err := s.renew(); err != nil {
+	if err := s.renew(0); err != nil {
 		return err
 	}
 	if err := p.write(s.conn); err != nil {
@@ -210,8 +220,6 @@ func (s *peerStream) receive(ctx context.Context, files *segments, cluster [16]b
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithDeadline(ctx, s.deadline)
-	defer cancel()
 	transfer, err := files.receive(ctx, id, m.Entries[0])
 	if err != nil {
 		return err

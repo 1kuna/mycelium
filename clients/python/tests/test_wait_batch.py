@@ -3,10 +3,13 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 
-from mycelium import APIError, Client, QueueStalledError
+from mycelium import APIError, Client, QueueStalledError, WaitIntervention
 from test_adaptive import Clock, Reply
 
 
@@ -63,10 +66,60 @@ class BatchWaitTests(unittest.TestCase):
 
         client._urlopen = respond
         with redirect_stderr(io.StringIO()) as notice:
-            self.assertEqual(client.wait("job", timeout=180), job)
+            self.assertEqual(client.wait("job", timeout=180, verbose=True), job)
         self.assertEqual(reads, ["/api/jobs/job?view=wait"] * 2)
         self.assertEqual(clock.sleeps[:5], [1, 2, 4, 8, 10])
         self.assertEqual(notice.getvalue().count("still waiting"), 1)
+
+    def test_intervention_is_structured_and_reattach_preserves_input_order(self):
+        client = Client(token="fixture")
+        client._clock = Clock()
+        hold = {"owner": "consumer", "code": "needs_you", "detail": "checkpoint",
+                "next": "fix the checkpoint and resume"}
+        retry = {"owner": "mycelium", "code": "retrying", "detail": "worker moved",
+                 "next": "wait"}
+        settled = False
+        reads = []
+        def respond(request, **kwargs):
+            if request.selector == "/api/wait":
+                rows = {job_id: {"id": job_id, "state": state, "revision": 2 if settled else 1}
+                        for job_id, state in (("parent", "succeeded"), ("peer", "cancelled"))}
+                if not settled:
+                    rows["parent"].update(state="queued", piece_holds=[{"count": 2, "hold": hold}])
+                    rows["peer"].update(state="queued", hold=retry)
+                return Reply({"jobs": [rows[job_id] for job_id in json.loads(request.data)["ids"]]})
+            reads.append(request.selector)
+            if request.selector == "/api/jobs/parent?view=wait":
+                return Reply({"id": "parent", "state": "succeeded", "fan_out": {"results": {"a": {}}}})
+            return Reply({"id": "peer", "state": "cancelled", "next": "check cancellation"})
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()) as notice:
+            with self.assertRaises(WaitIntervention) as caught:
+                client.wait_many(["peer", "parent", "parent"], stop_on_intervention=True)
+            self.assertEqual(caught.exception.job_ids, ["peer", "parent", "parent"])
+            self.assertEqual([job["id"] for job in caught.exception.jobs], ["parent"])
+            self.assertIn("2 pieces", str(caught.exception))
+            self.assertIn("fix the checkpoint and resume", str(caught.exception))
+            self.assertEqual(reads, [])
+            settled = True
+            jobs = client.wait(caught.exception.job_ids)
+        self.assertEqual(notice.getvalue(), "")
+        self.assertEqual([job["state"] for job in jobs], ["cancelled", "succeeded", "succeeded"])
+        self.assertEqual(reads, ["/api/jobs/peer?view=wait", "/api/jobs/parent?view=wait"])
+        self.assertIn("fan_out", jobs[1])
+
+    def test_download_results_uses_parent_piece_manifests(self):
+        client = Client(token="fixture")
+        parent = {"id": "parent", "state": "succeeded",
+                  "fan_out": {"results": {"a": {"output_refs": {"a.txt": {"fixture": "a"}}},
+                                          "b": {"output_refs": {"b.txt": {"fixture": "b"}}}}}}
+        with TemporaryDirectory() as dest, patch.object(client, "_download_ref", side_effect=lambda ref, path: path) as transfer:
+            root = Path(dest).absolute()
+            self.assertEqual(client.download_results(parent, dest),
+                             {"a/a.txt": root / "a/a.txt", "b/b.txt": root / "b/b.txt"})
+            self.assertEqual([(call.args[0]["fixture"], call.args[1]) for call in transfer.call_args_list],
+                             [("a", root / "a/a.txt"), ("b", root / "b/b.txt")])
 
     def test_single_and_many_unchanged_jobs_use_one_wait(self):
         for ids in (["job-0"], ["job/one"], [f"job-{n}" for n in range(12)]):
@@ -101,6 +154,29 @@ class BatchWaitTests(unittest.TestCase):
                 self.assertTrue(all(batch["seconds"] == 20 for batch in batches))
                 self.assertEqual(clock.sleeps, [])
                 self.assertEqual(len(batches), 6)
+
+    def test_wait_visits_second_protocol_batch_while_first_is_running(self):
+        ids = [f"job-{n:04}" for n in range(257)]
+        client = Client(token="fixture")
+        client._clock = Clock()
+        batches = []
+
+        def respond(request, **kwargs):
+            if request.selector == "/api/wait":
+                body = json.loads(request.data)
+                batches.append(body)
+                expected = ids[256:] if len(batches) == 2 else ids[:256]
+                self.assertEqual(body["ids"], expected)
+                self.assertEqual(body["after"], dict.fromkeys(expected, 1) if len(batches) == 3 else {})
+                state = "running" if len(batches) == 1 else "succeeded"
+                return Reply({"jobs": [{"id": key, "state": state, "revision": len(batches)} for key in expected]})
+            key = request.selector.split("/api/jobs/")[1].split("?")[0]
+            return Reply({"id": key, "state": "succeeded"})
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual([row["id"] for row in client.wait_many(ids)], ids)
+        self.assertEqual(len(batches), 3)
 
     def test_completed_job_deadline_does_not_bound_peer(self):
         client = Client(token="fixture")

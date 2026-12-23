@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -30,10 +31,11 @@ import (
 // the launch path, the process wait and the finish; the loop changes it only
 // through haltLocked, releaseLocked and abandonLocked.
 type attempt struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	dirs   contract.AttemptDirs
-	xpu    bool // cooperative: never killed for a planned stop, never frozen
+	pipelineFault *contract.Cause // protected by worker.mu
+	ref           contract.AttemptRef
+	launch        contract.Launch
+	dirs          contract.AttemptDirs
+	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
 	ctx        context.Context // ends when the attempt is let go (stale, sleep, release)
 	cancel     context.CancelFunc
@@ -55,22 +57,31 @@ type attempt struct {
 	writing         chan struct{} // non-nil while a replicated record is being synced
 	rec             record
 	phase           contract.AttemptPhase
-	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
+	deviceUse       deviceUse
+	mainAt          *time.Time     // when the command itself began (Process.Started); nil until it has
+	firstRunReport  *time.Duration // command age in this worker's first running report
 	cause           *contract.Cause
+	refusalLog      []byte
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
+	refusedDisk     *contract.DiskRetry
+	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
-	frozenAt        time.Time
+	killing         bool // a stop has an outstanding drain
+	background      bool // the owner is at this machine: the tree yields to them
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
+	saveProgress    contract.SaveProgress
+	saveAdvancedAt  time.Time
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
-	settled         bool      // the queue has the result
-	discard         bool      // the queue explicitly released a refused or abandoned grant
-	cleaning        bool      // end has begun: nothing reads the attempt's files any more
-	letGo           bool      // stale, slept or released while held: clean, then forget
-	keepReport      bool      // report "released" until a check-in acknowledges it
+	cleanupPending  *env.BuildCleanupPending
+	settled         bool // the queue has the result
+	discard         bool // the queue explicitly released a refused or abandoned grant
+	cleaning        bool // end has begun: nothing reads the attempt's files any more
+	letGo           bool // stale, slept or released while held: clean, then forget
+	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -93,7 +104,8 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
+		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -101,11 +113,13 @@ func (a *attempt) report() contract.AttemptReport {
 	}
 	if a.stop != nil {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+		r.SaveProgress = a.saveProgress
 	}
 	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData = a.rec.PrivateData
+	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
 		r.Deletion = a.rec.Deletion
@@ -130,6 +144,90 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// tree is the process tree whose memory a probe charges to the attempt: its
+// command, or the setup step running before it.
+func (a *attempt) tree() contract.Process {
+	if a.live() {
+		return a.proc
+	}
+	return a.supervisor
+}
+
+// deviceUse counts the union of overlapping process lifetimes, excluding
+// staging, result publication and time spent waiting for a launch permit.
+// Changes happen under worker.mu at process start, adoption and exact exit.
+type deviceUse struct {
+	active, observed, uncertain bool
+	peers                       int
+	since                       time.Time
+	overlap                     time.Duration
+}
+
+func (w *worker) beginDeviceUse(a *attempt, observed bool) {
+	if len(a.launch.Devices) == 0 || a.launch.WholeDevices {
+		return
+	}
+	w.retireDeviceUses()
+	_, timed := a.proc.(treeTiming)
+	a.deviceUse = deviceUse{active: true, observed: len(a.launch.Devices) == 1, uncertain: !observed || !timed}
+	w.changeDevicePeers(a, 1, w.clock.Now())
+}
+
+// Only runtimes that expose exit before log drain can establish sharing.
+// An adopted tree can already be gone when its handle is returned.
+type treeTiming interface {
+	TreeExitAt() time.Time
+}
+
+// Retire exits in timestamp order before any new start or settlement.
+// worker.mu serializes these boundaries. A slow log reader can delay Done
+// for several peers, but cannot extend their shared interval.
+func (w *worker) retireDeviceUses() {
+	type ended struct {
+		a  *attempt
+		at time.Time
+	}
+	var exits []ended
+	for _, a := range w.attempts {
+		if proc, ok := a.proc.(treeTiming); ok && a.deviceUse.active {
+			if at := proc.TreeExitAt(); !at.IsZero() {
+				exits = append(exits, ended{a, at})
+			}
+		}
+	}
+	slices.SortFunc(exits, func(a, b ended) int { return a.at.Compare(b.at) })
+	for _, exit := range exits {
+		w.endDeviceUse(exit.a, exit.at)
+	}
+}
+
+func (w *worker) endDeviceUse(a *attempt, at time.Time) {
+	w.changeDevicePeers(a, -1, at)
+	a.deviceUse.active = false
+}
+
+func (w *worker) changeDevicePeers(a *attempt, delta int, now time.Time) {
+	for _, peer := range w.attempts {
+		if peer == a || !peer.deviceUse.active || !slices.ContainsFunc(a.launch.Devices, func(id string) bool {
+			return slices.Contains(peer.launch.Devices, id)
+		}) {
+			continue
+		}
+		if a.deviceUse.uncertain || peer.deviceUse.uncertain {
+			a.deviceUse.observed, peer.deviceUse.observed = false, false
+		}
+		for _, use := range []*deviceUse{&a.deviceUse, &peer.deviceUse} {
+			if use.peers == 0 {
+				use.since = now
+			}
+			use.peers += delta
+			if use.peers == 0 {
+				use.overlap += max(0, now.Sub(use.since))
+			}
+		}
+	}
 }
 
 func privateLaunch(l *contract.Launch) {
@@ -168,6 +266,10 @@ func (w *worker) startLocked(l contract.Launch) {
 		go w.life(a)
 		return
 	}
+	if a.cause.Code == contract.CauseDiskHeadroom {
+		a.refusedDisk = diskRefusal(w.sample)
+		w.requestSample()
+	}
 	a.phase = contract.PhaseRefused
 	go w.awaitAndEnd(a)
 }
@@ -189,7 +291,11 @@ func (w *worker) life(a *attempt) {
 		}
 	}
 	if res == nil && a.proc != nil {
-		exit, ok := w.supervise(a)
+		supervise := w.supervise
+		if a.launch.Pipeline != nil {
+			supervise = w.supervisePipeline
+		}
+		exit, ok := supervise(a)
 		if !ok {
 			return
 		}
@@ -200,6 +306,10 @@ func (w *worker) life(a *attempt) {
 
 func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if res != nil {
+		var receipt string
+		if p, ok := a.proc.(interface{ ExitReceipt() string }); ok {
+			receipt = p.ExitReceipt()
+		}
 		if !w.retryCustody(a, func() error {
 			w.lockRecord(a)
 			defer w.mu.Unlock()
@@ -207,19 +317,29 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 				return nil
 			}
 			rec := a.rec
-			rec.Result = res
+			rec.Result, rec.ExitReceipt = res, receipt
 			if err := w.writeRecordLocked(a, rec); err != nil {
-				if w.cfg.Cluster != "" {
+				if w.cfg.Cluster != "" || receipt != "" {
 					return err
 				}
 				log.Printf("worker: %v: custody record: %v", a.ref, err)
 			}
-			a.rec.Result = res
+			a.rec.Result, a.rec.ExitReceipt = res, receipt
 			return nil
 		}) {
 			return
 		}
 		w.deliver(a, *res)
+		w.mu.Lock()
+		receipt = a.rec.ExitReceipt
+		w.mu.Unlock()
+		if runner, ok := w.cfg.Runner.(interface {
+			AcknowledgeExit(context.Context, string) error
+		}); ok && receipt != "" {
+			if !w.retryCustody(a, func() error { return runner.AcknowledgeExit(w.ctx, receipt) }) {
+				return
+			}
+		}
 	}
 	if w.ctx.Err() != nil {
 		return
@@ -248,9 +368,24 @@ func (w *worker) awaitRelease(a *attempt) {
 
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
-func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ contract.Activation, err error) {
+	defer func() {
+		var pending *env.BuildCleanupPending
+		if errors.As(err, &pending) {
+			w.waitInstallerExit(a, pending)
+		}
+	}()
 	shared := w.sharedHost(a)
 	req.SharedHost = shared
+	w.mu.Lock()
+	ownerHere := w.sample.Owner.Personal && w.sample.Owner.OwnerHere
+	w.mu.Unlock()
+	if ownerHere {
+		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+			spec.Background = true
+			return func() {}
+		}
+	}
 	if shared || w.cfg.Cluster != "" {
 		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
 			if shared {
@@ -259,18 +394,14 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 				spec.Background = true
 				spec.MemoryLimit = a.launch.MemoryLimit
 			}
-			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+			spec.Background = spec.Background || ownerHere
+			spec.Record = func(contract.Custody) error { return w.admitSetup(a.launchCtx, a) }
 			return w.trackSupervisor(a, spec)
 		}
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true
-		act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-		var pending *env.BuildCleanupPending
-		if errors.As(err, &pending) {
-			w.waitPrivateInstaller(a, pending)
-		}
-		return act, err
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
@@ -301,13 +432,14 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
-	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
-		if req.PrivateRoot == "" {
-			return w.cfg.Envs.Prepare(a.launchCtx, req)
+	reason := "the worker data policy uses an ordinary environment"
+	switch {
+	case req.Extension != nil || req.Check || req.Recipe.LockFile == "":
+		reason = ""
+		if req.PrivateRoot != "" {
+			reason = privateInstallReason(a.launch.Variant)
 		}
-		return w.preparePrivately(a, req, privateInstallReason(a.launch.Variant))
-	}
-	if a.rec.PrivateData && !req.ForceImageCopy {
+	case a.rec.PrivateData && !req.ForceImageCopy:
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -336,24 +468,13 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
 		}
-		reason := env.WheelImageReason(err)
+		reason = env.WheelImageReason(err)
 		if reason == "" {
 			return contract.Activation{}, err
 		}
-		return w.preparePrivately(a, req, reason)
 	}
-	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-	act.ViewReason = "the worker data policy uses an ordinary environment"
-	return act, err
-}
-
-// preparePrivately runs the ordinary installer for a reason status reports.
-// An attempt-owned install names it while it runs, not only afterwards.
-func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason string) (contract.Activation, error) {
-	if reason == "" {
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
-	}
-	if req.PrivateRoot != "" {
+	// An attempt-owned install reports the reason while it runs.
+	if req.PrivateRoot != "" && reason != "" {
 		w.lockRecord(a)
 		a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
 		err := w.writeRecordLocked(a, a.rec)
@@ -364,15 +485,18 @@ func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason st
 		w.poke()
 	}
 	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-	act.ViewReason = reason
+	if reason != "" {
+		act.ViewReason = reason
+	}
 	return act, err
 }
 
 // Keep the attempt and its reservation through a delayed installer stop.
 // Shutdown leaves the installer journal for the successor to settle.
-func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPending) {
+func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending) {
 	w.mu.Lock()
-	a.cleanupSince = w.clock.Now()
+	pending.FinishStage(w.ctx, w.clock, w.period)
+	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()
 	w.poke()
 	select {
@@ -380,13 +504,14 @@ func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPendi
 		return
 	case <-pending.KillReturned:
 	}
+	w.poke()
 	select {
 	case <-w.ctx.Done():
 		return
 	case <-pending.Exited:
 	}
 	w.mu.Lock()
-	a.cleanupSince = time.Time{}
+	a.cleanupSince, a.cleanupPending = time.Time{}, nil
 	w.mu.Unlock()
 	w.poke()
 }
@@ -406,7 +531,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	// A replay can encounter a tighter limit than the original grant.
 	w.mu.Lock()
-	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && w.setupFreeLocked() >= 0
+	// The adaptive window controls new custody. A smaller window must
+	// not discard staging already admitted, including recovered attempts.
+	cap := w.cfg.Node.SetupPermits
+	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && (cap == 0 || w.setupUsedLocked() <= cap)
 	w.mu.Unlock()
 	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
@@ -417,6 +545,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+	}
+	if l.Pipeline != nil {
+		if err := os.MkdirAll(filepath.Join(a.dirs.Root, pipelineDir), 0o700); err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+		}
 	}
 	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
@@ -496,8 +629,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
-	attemptEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
+		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
+		w.tools.Activate(job, l.Variant.Tools)
+		return job
 	}
 	// A check that runs before an ordinary job's command keeps that job's
 	// models but never sees its inputs: the verdict is reused for later jobs
@@ -508,7 +643,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
 	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, checkInputs, devices, w.cfg.Node.Host)
+		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
 	var err error
@@ -522,7 +657,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
-			ForceImageCopy: fallbackReason != ""}
+			ForceImageCopy: fallbackReason != "",
+			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -566,10 +702,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
-				return w.checked(a, began, err), nil
+			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
+				if l.CheckOnly {
+					return w.checked(a, began, err), nil
+				}
+				return w.refuse(a, &contract.Cause{Operation: "qualification", Class: "host", Code: contract.CauseQualificationFailed,
+					Reason: "the extension qualification check failed on this route. Fix the extension or the machine, then run myce extension check"}, err), nil
 			}
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
 			return w.refuse(a, environmentFailure(cause, err), err), nil
 		}
 		if l.CheckOnly {
@@ -591,7 +731,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Dirs:            a.dirs,
 		Command:         command,
 		Workdir:         wd,
-		Env:             attemptEnv(act),
+		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
 		Cores:           l.Cores,
@@ -605,6 +745,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
+		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,
@@ -612,14 +753,15 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
 	// before any payload has had a chance to change its files or environment.
-	if l.Class == "eval" && l.Source != nil && len(l.Inputs) > 0 && spec.Isolation == "sandboxed" &&
+	if l.Class == "eval" && st.Eval != nil && spec.Isolation == "sandboxed" &&
 		l.Extension == nil && l.Variant.Environment == nil && len(l.Env) == 0 && wd == a.dirs.Work &&
 		len(sidecars) == 1 && sidecars[0].Readiness != nil && len(sidecars[0].Env) == 0 {
 		w.mu.Lock()
 		inventory, session := w.inventory.Fingerprint, a.rec.Session
 		w.mu.Unlock()
-		spec.Eval = &contract.EvalInputs{Machine: w.cfg.Node.Host, Inventory: inventory,
-			SessionSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(session))), Source: *l.Source, Files: l.Inputs}
+		spec.Eval = st.Eval
+		spec.Eval.Machine, spec.Eval.Inventory = w.cfg.Node.Host, inventory
+		spec.Eval.SessionSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(session)))
 	}
 	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
 		// The overlay's one writable view is mounted over its lower path.
@@ -644,12 +786,21 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}
+	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
+	// to this specific launch without returning the proof to the queue.
+	var launchDigest string
+	if l.Class == "interactive" && len(sidecars) > 0 && l.Env[contract.EnvAttemptProof] == "required" {
+		proof := rand.Text()
+		spec.Env[contract.EnvAttemptProof] = proof
+		launchDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(proof)))
+	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		err := w.writeRecordLocked(a, a.rec)
@@ -657,33 +808,60 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if err != nil {
 			return err
 		}
-		return w.admitStart(a)
+		if err := w.admitStart(a); err != nil {
+			return err
+		}
+		if l.StartBy != nil && !w.clock.Now().Before(*l.StartBy) {
+			return startDeadlineExceeded
+		}
+		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
-	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
-		// A production command never begins after its start window closed;
-		// the queue fails the job on the refusal.
-		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil), nil
+	startCtx := a.launchCtx
+	if l.StartBy != nil {
+		remaining := l.StartBy.Sub(w.clock.Now())
+		if remaining <= 0 {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
+		}
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeoutCause(startCtx, remaining, startDeadlineExceeded)
+		defer cancel()
 	}
-	// The tree must outlive this worker process (MY-55): it never ends with a context.
-	// An upgrade's re-exec waits for a start in flight: one between its
-	// custody record and the go-ahead would leave a supervisor that ran nothing.
-	w.startMu.Lock()
-	if w.reexec {
-		w.startMu.Unlock()
-		return nil, nil // the next process launches it again from its record
+	// An upgrade can proceed while a supervisor prepares. Hold the launch
+	// lock only while recording custody and giving the supervisor authority.
+	spec.AuthorizeStart = func(handoff func() error) error {
+		// Confirm a recent Linux pressure event before serializing custody.
+		// Record still checks the latest reservations after the journal sync.
+		w.mu.Lock()
+		pending := !w.setupPSIUntil.IsZero() && w.checksLaunchRAM(a)
+		w.mu.Unlock()
+		if pending {
+			if err := w.admitSetup(startCtx, a); err != nil {
+				return err
+			}
+		}
+		w.startMu.Lock()
+		defer w.startMu.Unlock()
+		if w.reexec {
+			return errLaunchReexec
+		}
+		if err := context.Cause(startCtx); err != nil {
+			return err
+		}
+		if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+			return startDeadlineExceeded
+		}
+		return handoff()
 	}
-	var untrack func()
-	if w.sharedHost(a) || w.cfg.Cluster != "" {
-		untrack = w.trackSupervisor(a, &spec)
-	}
-	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
-	w.startMu.Unlock()
+	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
-		if untrack != nil {
-			untrack()
+		if errors.Is(err, errLaunchReexec) {
+			return nil, nil // the next process can replay the pre-start record
+		}
+		if errors.Is(err, startDeadlineExceeded) || context.Cause(startCtx) == startDeadlineExceeded {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
 		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
@@ -702,6 +880,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	w.beginDeviceUse(a, true)
 	if untrack != nil {
 		defer untrack()
 	}
@@ -724,6 +903,88 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	return nil, nil
 }
 
+// Try the real process allocation again when the OS reports exhaustion
+// before creating a supervisor. Keep the grant and let its context govern
+// cancellation, including an explicit owner start deadline.
+func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec) (contract.Process, func(), error) {
+	reported := false
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, nil, err
+		}
+		w.startMu.Lock()
+		reexec := w.reexec
+		w.startMu.Unlock()
+		if reexec {
+			return nil, nil, errLaunchReexec
+		}
+		// A compiler or interpreter can change during staging or a long
+		// process-capacity wait. Publish the new inventory before refusing.
+		if l := &a.launch; l.ComparisonFingerprint != "" {
+			w.mu.Lock()
+			inv := w.inventory
+			w.mu.Unlock()
+			if len(l.Variant.Tools) != 0 {
+				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true})
+			}
+			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+					Reason: "the execution target or its tools changed after placement, resolve the command again",
+				}}
+			}
+			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools); name != "" {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "job", Code: "tool_path_conflict",
+					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",
+				}}
+			}
+		}
+		var untrack func()
+		if w.sharedHost(a) || w.cfg.Cluster != "" {
+			untrack = w.trackSupervisor(a, &spec)
+		}
+		proc, err := w.cfg.Runner.Start(ctx, spec)
+		if err == nil {
+			return proc, untrack, nil
+		}
+		if untrack != nil {
+			untrack()
+		}
+		var failure *contract.CauseError
+		if proc != nil || !errors.As(err, &failure) {
+			return proc, nil, err
+		}
+		switch failure.Cause.Code {
+		case contract.CauseProcessCapacity, contract.CauseDescriptorCapacity, contract.CauseSupervisorExecutableBusy:
+		default:
+			return proc, nil, err
+		}
+		w.mu.Lock()
+		recorded := a.rec.Custody != nil
+		w.mu.Unlock()
+		if recorded {
+			return nil, nil, err
+		}
+		if !reported {
+			fmt.Fprintln(a.spool, failure.Cause.Reason)
+			reported = true
+		}
+		select {
+		case <-w.clock.After(firstPeriod):
+		case <-ctx.Done():
+			return nil, nil, context.Cause(ctx)
+		}
+	}
+}
+
+var (
+	errLaunchReexec       = errors.New("worker re-exec has begun")
+	startDeadlineExceeded = &contract.CauseError{Cause: contract.Cause{
+		Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+	}}
+)
+
 func (w *worker) refuseViewFallback(a *attempt, reason string, err error) *contract.AttemptResult {
 	failure := env.LaunchFallbackFailure(err, reason, func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) })
 	return w.refuse(a, causeOf(failure, contract.CauseEnvironmentNotReady), failure)
@@ -743,7 +1004,7 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: "qualification_failed"}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
 		return &res
 	}
 	fmt.Fprintln(a.spool, "extension check passed")
@@ -782,12 +1043,13 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-// refuse ends a launch the worker can't make. The queue settles it using
-// the reported cause. A stop or let-go
-// that cancelled the launch is reported as what it is instead.
-//
-// The queue stops accepting logs when the attempt ends. Flush the public
-// refusal before the report.
+func diskRefusal(sample contract.Sample) *contract.DiskRetry {
+	reading := sample.DiskRetry("")
+	return &reading
+}
+
+// refuse ends a launch using the evidence at refusal. Flush the public reason
+// before reporting the end, since the queue stops accepting logs after that.
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
@@ -796,17 +1058,36 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
-	if !cause.ReservationSuperseded() {
+	var refusedDisk *contract.DiskRetry
+	var refusedRAM *contract.RAMRetry
+	if cause.Code == contract.CauseDiskHeadroom {
+		w.mu.Lock()
+		refusedDisk = diskRefusal(w.sample)
+		w.mu.Unlock()
+		w.requestSample()
+	} else if !cause.ReservationSuperseded() {
+		if cause.Code == contract.CauseMemoryHeadroom {
+			w.mu.Lock()
+			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+			w.mu.Unlock()
+			refusedRAM = &reading
+		}
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.Operation == "environment" {
+		if cause.ReservationSuperseded() {
+			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
+		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
 		} else {
 			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
 		}
 	}
-	if a.spool != nil && a.launch.Logs != "none" {
+	var refusalLog []byte
+	if a.launch.Logs != "none" {
+		refusalLog = env.QualificationOutput(err)
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(refusalLog) == 0 {
 		if err != nil {
 			if _, tail := env.InstallerEvidence(err); tail != "" {
 				fmt.Fprintln(a.spool, tail)
@@ -828,7 +1109,17 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause = contract.PhaseRefused, cause
+	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
+	a.refusedRAM = refusedRAM
+	var miss *env.CacheMiss
+	if errors.As(err, &miss) {
+		// Withdraw the stale publication in the same check-in as its
+		// refusal. A full sample can advertise it again after publication.
+		ready := slices.Clone(w.diskReady)
+		w.diskReady = slices.DeleteFunc(ready, func(key string) bool { return key == miss.Key })
+		w.probeGeneration++
+		w.requestSample()
+	}
 	// Report the lost capability with the refusal so a replan cannot
 	// send this worker the same broken isolated build.
 	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {
@@ -884,33 +1175,105 @@ func (w *worker) sharedHost(a *attempt) bool {
 	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
 }
 
+// Reclaiming file cache stalls tasks while gigabytes stay available, so a
+// Linux pressure event is no verdict on room. It can also postdate the last
+// usable reading. Keep the supervisor suspended for one fresh paired reading
+// and let the normal launch gate decide by the memory it shows.
+func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
+	w.mu.Lock()
+	for _, pool := range w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).Pools {
+		if pool.Name != "ram" || pool.LegacyDiscount || pool.FreeBytes <= pool.AdmissionReserve() {
+			continue
+		}
+		if !pool.Pressure && w.setupPSIUntil.IsZero() {
+			break
+		}
+		if w.setupRead == nil {
+			w.setupRead = make(chan struct{})
+		}
+		reading, period := w.setupRead, w.period
+		w.requestSample()
+		w.mu.Unlock()
+		var confirmed bool
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-reading:
+			confirmed = true
+		case <-w.clock.After(period):
+		}
+		w.mu.Lock()
+		if !confirmed {
+			defer w.mu.Unlock()
+			return w.refuseRAMLocked(a, "timed out waiting for a paired RAM reading after memory pressure")
+		}
+		break
+	}
+	defer w.mu.Unlock()
+	return w.admitStartLocked(a)
+}
+
+// Every launch subject to a final RAM check must also confirm a recent
+// pressure event while its supervisor is still suspended. Caller holds w.mu.
+func (w *worker) checksLaunchRAM(a *attempt) bool {
+	return w.cfg.Cluster != "" || len(w.buildCleanup) != 0 || w.sharedHost(a) || w.sharedCUDA(a)
+}
+
 // Record calls this with custody on disk and the supervisor still suspended.
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
-	if w.cfg.Cluster == "" && !w.sharedHost(a) {
-		return nil
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !w.checksLaunchRAM(a) {
+		return nil
+	}
+	return w.admitStartLocked(a)
+}
+
+func (w *worker) sharedCUDA(a *attempt) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
+	})
+}
+
+func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
+	a.refusedSequence = w.sample.Sequence
+	cause := contract.ErrLaunchRAM.Cause
+	cause.Reason = reason
+	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
+}
+
+func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
 	planned := a.launch.PlannedOn
-	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
+	// A prewarm can enter cleanup without advancing the sample sequence.
+	buildRAM := w.cleanupRAMLocked()
+	if buildRAM == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
 	var running []contract.RunningAttempt
 	for ref, held := range w.attempts {
 		if held.holdsResources() {
-			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected})
+			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected, Devices: held.launch.Devices})
 		}
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	if !plan.ReservationFits(sample, running, lane.RAMPool) {
-		a.refusedSequence = w.sample.Sequence
-		return contract.ErrLaunchRAM
+	if w.inventory.Kind.OS == "linux" {
+		// The grant is already charged here. Only new grants wait out a stall.
+		sample.Pools = slices.Clone(sample.Pools)
+		for i := range sample.Pools {
+			if sample.Pools[i].Name == "ram" {
+				sample.Pools[i].Pressure = false
+			}
+		}
+	}
+	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory, BuildRAM: buildRAM}
+	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
+		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
 }
@@ -935,6 +1298,11 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 		i := slicesIndex(w.inventory.Devices, id)
 		if i < 0 || w.inventory.Devices[i].Fault != "" {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+		}
+		if identities := a.launch.DeviceIdentities; identities != nil {
+			if expected, ok := identities[id]; !ok || expected != w.inventory.Devices[i].Identity {
+				return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+			}
 		}
 		if held[id] {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}
@@ -997,6 +1365,8 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			}
 			if a.pubStop != nil {
 				a.pubStop()
+				// The successor will publish from this same checkpoint directory.
+				<-a.pubDone
 			}
 			return contract.Exit{}, false
 		}
@@ -1007,6 +1377,18 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	w.mu.Lock()
+	end := exit.At
+	if end.IsZero() {
+		end = w.clock.Now()
+	}
+	if a.deviceUse.active {
+		w.retireDeviceUses()
+		if a.deviceUse.active {
+			w.endDeviceUse(a, end)
+		}
+	}
+	w.mu.Unlock()
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -1014,18 +1396,37 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
+	// Sample again with the exited tree out of the process list.
+	w.requestSample()
 	var stop *stopReq
 	if a.stop != nil {
 		copy := *a.stop
 		stop = &copy
 	}
-	reading := a.reading
+	reading, pipelineFault := a.reading, a.pipelineFault
+	var ramAtExit *contract.RAMRetry
+	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
+		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
+		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+		ramAtExit = &snapshot
+	}
 	res := w.baseResult(a)
+	res.RefusedDisk = a.refusedDisk
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
+		res.Run = end.Sub(a.rec.StartedAt)
+		overlap := a.deviceUse.overlap
+		res.DeviceOverlap = &overlap
+	}
 	w.mu.Unlock()
 	w.poke()
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	// Let a fresh sample free the exited tree's compute while item
+	// uploads and deletion receipts still hold result custody.
+	if a.launch.Pipeline != nil {
+		w.cleanExitedPipeline(a)
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
@@ -1044,6 +1445,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
+	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, pipelineFault
+		if pipelineFault.Headroom(nil) != nil {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
@@ -1071,9 +1477,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
+	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
-		outputs, cause, err := w.uploadOutputs(a)
+		outputs, cached, cause, err := w.uploadOutputs(a)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1084,10 +1492,19 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 				res.Outcome = contract.OutcomeHostFault
 			}
 		default:
-			res.Outputs = outputs
+			res.Outputs, res.OutputsCached = outputs, cached
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
+		if !exit.Signaled && a.launch.Logs != "none" {
+			if hint := a.spool.commandHint(a.rec.LogBase); hint != "" {
+				res.Cause.Code = "command_failed"
+				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
+			}
+		}
+	}
+	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
+		res.RefusedRAM = ramAtExit
 	}
 	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
 		return nil
@@ -1177,26 +1594,31 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 // the command's fault: the outputs it left break their contract. Failing to
 // send is Mycelium's: the file store or the way to it refused for good, so
 // the cause is the host's.
-func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
+func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contract.Cause, error) {
 	if len(a.launch.Outputs) == 0 {
-		return nil, nil, nil
+		return nil, false, nil, nil
 	}
-	names, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
+	names, err := w.cfg.Collect(a.dirs.Work, a.launch)
 	if err != nil {
-		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		if cause, ok := files.CauseOf(err); ok && cause.Class == "host" {
+			return nil, false, &cause, err
+		}
+		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}
+	cached := a.launch.CacheOutputs && len(names) > 0
 	for _, name := range names {
-		ref, err := w.putIn(a, a.dirs.Work, name)
+		ref, adopted, err := w.putIn(a, a.dirs.Work, name, a.launch.CacheOutputs)
 		switch {
 		case jobsFile(err):
-			return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 		case err != nil:
-			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}
 		out[name] = ref
+		cached = cached && adopted
 	}
-	return out, nil, nil
+	return out, cached, nil, nil
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath
@@ -1206,7 +1628,7 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cau
 func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 	kept := contract.FileManifest{}
 	for _, k := range a.launch.KeepOnFailure {
-		ref, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path))
+		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
 		if err != nil {
 			if !jobsFile(err) {
 				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
@@ -1223,21 +1645,21 @@ func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
 // retrying the upload as the queue allows.
-func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
+func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileRef, bool, error) {
 	f, err := confine.Open(dir, rel)
 	if err != nil {
-		return contract.FileRef{}, err
+		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
-	var ref contract.FileRef
+	var ref, adopted contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
-		Adopt(context.Context, *os.File)
+		Adopt(context.Context, *os.File, bool) contract.FileRef
 	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
 		// The producer's cache is the cheapest place for a second copy.
-		cache.Adopt(a.ctx, f)
+		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
-	return ref, err
+	return ref, adopted.SHA256 != "" && adopted == ref, err
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the
@@ -1293,7 +1715,7 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
-				if _, _, err := w.uploadOutputs(a); err != nil {
+				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err
 				}
 			}
@@ -1413,16 +1835,26 @@ func privateNPMRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Root, "npm-environment")
 }
 
+func (w *worker) privateReplayGrant(a *attempt) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if a.replay && a.rec.PrivateData && a.rec.Ref == a.ref && a.rec.Custody == nil && a.rec.StartedAt.IsZero() {
+		return a.rec.Granted
+	}
+	return time.Time{}
+}
+
 func (w *worker) settlePrivateInstall(a *attempt) bool {
 	if a.dirs.Root == "" {
 		return true
 	}
+	replayGrant := w.privateReplayGrant(a)
 	return w.retryCustody(a, func() error {
-		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard); err != nil {
+		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant); err != nil {
 			return err
 		}
 		if npmRecipe(&a.launch) != nil {
-			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard)
+			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant)
 		}
 		return nil
 	})
@@ -1596,7 +2028,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.DetailCode == "" {
 		cause.DetailCode = contract.BuildDiagnosticSetup
 	}
-	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
+	if cause.BuildDiskReservationGrew() {
+		cause.Reason = contract.BuildReservationReason
+	} else if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
 	if exit, _ := env.InstallerEvidence(err); exit != "" {

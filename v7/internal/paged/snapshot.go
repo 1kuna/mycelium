@@ -23,8 +23,12 @@ type snapshotRecord struct {
 	Source Key // earlier key holding identical bytes, or zero for inline
 }
 
+// A snapshot can contain millions of tiny records and links. Budget at
+// least 1 KiB per record while keeping the 4 MiB payload budget.
+const snapshotBatchUnit = 1 << 10
+
 type snapshotFile struct {
-	*os.File
+	io.Writer
 	left int64
 }
 
@@ -32,7 +36,7 @@ func (f *snapshotFile) Write(p []byte) (int, error) {
 	if int64(len(p)) > f.left {
 		return 0, busy("snapshot space exhausted")
 	}
-	n, err := f.File.Write(p)
+	n, err := f.Writer.Write(p)
 	f.left -= int64(n)
 	return n, err
 }
@@ -78,7 +82,7 @@ func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) er
 		}
 		defer dir.Remove(pending)
 		defer f.Close()
-		if err := v.snapshot(&snapshotFile{File: f, left: s.limits.SnapshotBytes}); err != nil {
+		if err := v.snapshot(&snapshotFile{Writer: f, left: s.limits.SnapshotBytes}); err != nil {
 			return err
 		}
 		if err := f.Sync(); err != nil {
@@ -136,6 +140,40 @@ func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) er
 	return result, err
 }
 
+// WriteBackup streams a committed root through the bulk pool. Unlike a
+// request, backup has no wall clock deadline. The store can still evict
+// its pin to protect writer headroom.
+func (s *Store) WriteBackup(ctx context.Context, write func(context.Context, Root, func(io.Writer) error) error) error {
+	return s.backupPin(ctx, func(v *View) error {
+		return write(v.ctx, v.Root(), func(out io.Writer) error {
+			return v.snapshot(&snapshotFile{Writer: out, left: s.limits.SnapshotBytes})
+		})
+	})
+}
+
+func (s *Store) backupPin(ctx context.Context, fn func(*View) error) error {
+	if err := s.admit(ctx, true); err != nil {
+		return err
+	}
+	defer s.release(response, streamBytes)
+	return s.pinned(ctx, s.readers, fn)
+}
+
+// SnapshotRoot reads the header only. InstallCommitted verifies the
+// advertised root, payload and trailer before installing it.
+func SnapshotRoot(in io.Reader) (Root, error) {
+	var tag [8]byte
+	var root Root
+	if err := binary.Read(in, binary.BigEndian, &tag); err != nil {
+		return root, err
+	}
+	if tag != magic {
+		return root, ErrCorrupt
+	}
+	err := binary.Read(in, binary.BigEndian, &root)
+	return root, err
+}
+
 func (v *View) snapshot(dst io.Writer) error {
 	h := sha256.New()
 	w := io.MultiWriter(dst, h)
@@ -149,14 +187,14 @@ func (v *View) snapshot(dst io.Writer) error {
 	var count, total int64
 	var logical frontier
 	for {
-		r, obj, err := v.store.next(v.ctx, v.gen.id, cursor)
+		r, obj, err := nextRecord(v.ctx, v.sql(), v.gen.id, cursor)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		source, err := v.store.first(v.ctx, v.gen.id, obj)
+		source, err := firstKey(v.ctx, v.sql(), v.gen.id, obj)
 		if err != nil {
 			return err
 		}
@@ -184,10 +222,6 @@ func (v *View) snapshot(dst io.Writer) error {
 		return ErrCorrupt
 	}
 	return write(dst, h.Sum(nil))
-}
-
-func (s *Store) first(ctx context.Context, gen, obj int64) (Key, error) {
-	return firstKey(ctx, s.db, gen, obj)
 }
 
 func firstKey(ctx context.Context, db statements, gen, obj int64) (Key, error) {
@@ -245,15 +279,8 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 	base := s.Current()
 	h := sha256.New()
 	r := io.TeeReader(src, h)
-	var tag [8]byte
-	var root Root
-	if err := binary.Read(r, binary.BigEndian, &tag); err != nil {
-		return err
-	}
-	if tag != magic {
-		return ErrCorrupt
-	}
-	if err := binary.Read(r, binary.BigEndian, &root); err != nil {
+	root, err := SnapshotRoot(r)
+	if err != nil {
 		return err
 	}
 	if root.Version != Format || root.Cluster != base.Cluster || boundary != nil && *boundary != root {
@@ -262,7 +289,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 	if root.Count < 0 || root.Bytes < 0 {
 		return ErrCorrupt
 	}
-	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
+	decode := func(b *Batch) error {
 		var previous Key
 		left := root.Bytes
 		var logical frontier
@@ -285,6 +312,9 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 				if !row.Source.less(row.Key) {
 					return ErrCorrupt
 				}
+				if err := b.reserveBatch(0); err != nil {
+					return err
+				}
 				if err := b.Link(row.Key, row.Attribute, row.Source); err != nil {
 					return err
 				}
@@ -297,6 +327,9 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 			return ErrCorrupt
 		}
 		return trailer(src, [32]byte(h.Sum(nil)))
+	}
+	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
+		return b.writeBatches(snapshotBatchUnit, decode)
 	}, commitLog)
 }
 

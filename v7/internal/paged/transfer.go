@@ -5,37 +5,102 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
-	"mycelium/v7/internal/quietsql"
 	"net/url"
+	"os"
 	"path/filepath"
+
+	"mycelium/v7/localfs"
 )
 
-// seedDSN names a separate WAL reader. Neither copying the initial file nor
+// Open a separate WAL reader. Neither copying the initial file nor
 // sending a suffix holds the projection writer or the queue connection.
-func seedDSN(dir string) (string, error) {
+func seedReader(dir string, immutable bool) (*sql.DB, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "projection.db"))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	path = filepath.ToSlash(path)
 	if filepath.VolumeName(path) != "" {
 		path = "/" + path
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
-	return uri.String(), nil
+	if immutable {
+		// SQLite skips journal recovery for immutable files. Only a closed,
+		// self-contained backup can be rehearsed this way.
+		for _, suffix := range []string{"-wal", "-journal"} {
+			info, err := os.Stat(filepath.Join(dir, "projection.db"+suffix))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if info.Size() != 0 {
+				return nil, errors.New("queue: rehearsal requires a checkpointed backup")
+			}
+		}
+		uri.RawQuery += "&immutable=1"
+	}
+	return sql.Open("sqlite", uri.String())
+}
+
+// ReadBackup exposes only a view over the closed immutable projection.
+// A checkpointed WAL can be empty while the writer still owns the
+// projection. Hold its existing lock through the last immutable read.
+// A standalone backup contains only projection.db. Never create sidecars.
+func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
+	path := filepath.Join(dir, "projection.lock")
+	lock, err := os.Open(path)
+	if err == nil {
+		defer lock.Close()
+		if err := localfs.TrySharedLock(lock); err != nil {
+			return fmt.Errorf("queue: rehearsal requires a stopped projection: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	db, err := seedReader(dir, true)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var raw []byte
+	var g generation
+	if err := db.QueryRowContext(ctx, "SELECT gen,root FROM active JOIN generations ON id=gen WHERE singleton=1").Scan(&g.id, &raw); err != nil {
+		return err
+	}
+	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format || g.Count < 0 || g.Bytes < 0 {
+		return ErrCorrupt
+	}
+	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
+	v := &View{store: &Store{cold: db}, reader: db, ctx: ctx, gen: g, meter: meter}
+	if g.id < 0 {
+		v.cache = new(leafCache)
+	}
+	err = fn(v)
+	if lock == nil {
+		// Opening a bare copy as a store creates a persistent lock file.
+		// Discard the result if that happened during rehearsal.
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return errors.New("queue: projection lock changed during rehearsal")
+		}
+	}
+	return err
+}
+
+// ConversionPin is read from the projection's migration metadata.
+func (v *View) ConversionPin() (string, error) {
+	var pin string
+	err := v.sql().QueryRowContext(v.ctx, "SELECT pin FROM seed_source WHERE id=1").Scan(&pin)
+	return pin, err
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before
 // asking for changes since its embedded sequence.
 func CopySeed(ctx context.Context, dir, dst string) error {
-	dsn, err := seedDSN(dir)
-	if err != nil {
-		return err
-	}
-	// Cancellation reaches SQLite here on purpose: it ends a long copy,
-	// and the pool closes right after.
-	db, err := sql.Open("sqlite", dsn)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}
@@ -48,11 +113,10 @@ func CopySeed(ctx context.Context, dir, dst string) error {
 // includes deletions and derived keys. A receiver can skip any number
 // of intermediate roots and validates the new root before committing.
 func SendSeed(ctx context.Context, dir string, base Root, out io.Writer) error {
-	dsn, err := seedDSN(dir)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}
-	db := quietsql.Open(dsn)
 	defer db.Close()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

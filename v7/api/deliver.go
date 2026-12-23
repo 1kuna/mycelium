@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -90,7 +91,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			update = true
 		case <-timer.until(clock, next):
 			timer, update = deliveryTimer{}, true
-		case e, open := <-events:
+		case e, open := <-events.Events:
 			// Absorb a burst without starving finished POSTs or timers.
 			for n := 0; open; n++ {
 				seq = max(seq, e.Seq)
@@ -99,13 +100,21 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 					break
 				}
 				select {
-				case e, open = <-events:
+				case e, open = <-events.Events:
 					continue
 				default:
 				}
 				break
 			}
 			if !open && ctx.Err() == nil {
+				if err := events.Err(); err != nil {
+					log.Printf("api: webhook event stream: %v", err)
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-clock.After(retryBase):
+					}
+				}
 				if events, err = q.Events(ctx, seq); err != nil {
 					return err
 				}
@@ -185,10 +194,11 @@ func webhookFailures(ctx context.Context, q contract.Queue, v contract.View) (*c
 	if err != nil {
 		return nil, err
 	}
-	if submissions == 0 && completions == 0 {
+	if len(submissions) == 0 && len(completions) == 0 {
 		return nil, nil
 	}
-	return &contract.WebhookFailures{SubmissionRetrying: submissions, CompletionRetrying: completions}, nil
+	return &contract.WebhookFailures{SubmissionRetrying: submissions.Total(), CompletionRetrying: completions.Total(),
+		SubmissionCauses: submissions, CompletionCauses: completions}, nil
 }
 
 func saveSetting(ctx context.Context, q contract.Queue, key string, value any) error {
@@ -263,15 +273,8 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 	next = earliest(next, retry)
 	hooks := map[receiverKey]webhook{}
 	for _, completion := range completions {
-		job := completion.Job
-		key := receiverKey{job.Spec.Project, job.CompletionTarget}
-		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
-			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
-		if job.State == contract.StateFailed {
-			event.Hold, event.PieceHolds = job.Hold, job.PieceHolds
-			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, job.FailureAction()
-		}
-		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completion.Expires, outcome: completion.Outcome}
+		key := receiverKey{completion.Project, completion.ReceiverName}
+		hooks[key] = webhook{receiverKey: key, id: completion.Payload.JobID, payload: completion.Payload, expires: completion.Expires, outcome: completion.Outcome}
 	}
 	for _, sub := range submissions {
 		p := sub.Payload
@@ -410,15 +413,6 @@ func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
 	}
 }
 
-func mapKeys[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
 // ---- health alerts ------------------------------------------------------
 
 type healthEvent struct {
@@ -434,7 +428,7 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 			delete(d.due, key)
 		}
 	}
-	for _, key := range mapKeys(d.health) {
+	for _, key := range slices.Sorted(maps.Keys(d.health)) {
 		rec := d.health[key]
 		if !rec.Ready(d.clock.Now(), d.due[key]) {
 			continue

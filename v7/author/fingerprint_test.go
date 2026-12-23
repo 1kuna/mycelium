@@ -45,5 +45,9 @@ func TestLegacyFingerprintMatchesR677(t *testing.T) {
 		if got := LegacyFingerprint(s); got != want[b.Name] {
 			t.Errorf("%s: fingerprint %s, r6.77 %s", b.Name, got, want[b.Name])
 		}
+		s.JobPriority = "urgent"
+		if got := LegacyFingerprint(s); got != want[b.Name] {
+			t.Errorf("%s: priority changed the imported submission fingerprint", b.Name)
+		}
 	}
 }

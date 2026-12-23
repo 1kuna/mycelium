@@ -6,12 +6,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +21,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Exit codes under --wait and --out: the command's own code when it failed,
+// Exit codes under --wait, --summary and --out: the command's own code when it failed,
 // 1 for another failed or cancelled job, 125 when Mycelium or the run
 // failed, 126 when the waiter detached and the job continues.
 const (
@@ -34,33 +34,59 @@ const (
 // SourceBundle is the Files name of a frozen source bundle (prepare_source).
 const SourceBundle = ".myce-source.tar"
 
-var targetPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-
 func notifyFlag(f *flag.FlagSet) *string {
-	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion webhook target registered for this project")
+	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion receiver registered for this project (defaults to MYCE_NOTIFY)")
 }
 
 func checkNotify(target string) error {
-	if target != "" && !targetPattern.MatchString(target) {
+	if target != "" && !contract.ValidReceiverName(target) {
 		return fail(exitUsage, "--notify requires a registered target name")
 	}
 	return nil
 }
 
+// Apply scheduling choices after deriving the entry key.
+func applyPriority(spec *contract.Spec, o contract.Overrides) {
+	if o.JobPriority != "" {
+		spec.JobPriority = o.JobPriority
+	}
+	spec.Preemptible = spec.Preemptible || o.Preemptible
+}
+
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
+	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
+	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
+	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
+	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
+	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
+	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
+	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
+	references := map[string]string{}
+	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
+		dest, local, ok := strings.Cut(value, "=")
+		if !ok || !cleanName(dest) || local == "" || references[dest] != "" {
+			return errors.New("expected a unique OUTPUT=FILE")
+		}
+		references[dest] = local
+		return nil
+	})
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
 	project := f.String("project", "default", "project")
+	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
+	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
+	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
+	summary := f.Bool("summary", false, "wait for one outcome without logs, or group placement decisions with --resolve")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
-	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(v string) error {
+	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
 		return nil
 	})
@@ -70,7 +96,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	target := notifyFlag(f)
 	var inputArgs []string
-	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(v string) error {
+	f.Func("input", "per-submission file DEST=PATH (repeatable; adapter entry or portable command)", func(v string) error {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
@@ -87,31 +113,99 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		inputs[dest] = local
 	}
-	waiting := *waitFlag || *outDir != ""
+	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
+	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
+	if *qualify {
+		if len(references) == 0 || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
+			return fail(exitUsage, "--qualify runs repeatable trials and waits for the results, use --reference OUTPUT=FILE with a safe test input")
+		}
+		*target = ""
+	}
+	if *resolve {
+		if waiting || *detach || *idOnly || isSet(f, "notify") || isSet(f, "key") || isSet(f, "supersedes") {
+			return fail(exitUsage, "--resolve checks a project command without submission, completion or recovery options")
+		}
+		if !useEntry {
+			*portable = true
+		}
+		*target = ""
+	}
+	if (waiting || *idOnly) && !isSet(f, "notify") {
+		*target = ""
+	}
+	if *idOnly && (waiting || *target != "") {
+		return fail(exitUsage, "--id-only cannot be combined with --wait, --summary, --out or a completion receiver")
+	}
+	if *idOnly || *summary {
+		a.err = io.Discard
+	}
 	if waiting && (*detach || *target != "") {
-		return fail(exitUsage, "--wait and --out require an attached run without --notify")
+		return fail(exitUsage, "--wait, --summary and --out require an attached run without --notify")
 	}
 	if err := checkNotify(*target); err != nil {
 		return err
 	}
-	o := contract.Overrides{Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
+	if !contract.ValidPriority(*priority) {
+		return fail(exitUsage, "--priority must be urgent, normal or low")
+	}
+	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
-	if *adapter != "" || *entry != "" || f.NArg() == 0 {
+	if isSet(f, "needs") {
+		if strings.TrimSpace(*needs) == "" {
+			return fail(exitUsage, "--needs requires a resource map")
+		}
+		*portable = true
+	}
+	if isSet(f, "lock") {
+		if *lock == "" {
+			return fail(exitUsage, "--lock needs a lock file in the project root, or none")
+		}
+		*portable = true
+	}
+	if len(references) != 0 || *verified {
+		*portable = true
+	}
+	if *resumable && !*portable {
+		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
+	}
+	if *portable && (useEntry || *name != "") {
+		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
+	}
+	if isSet(f, "priority") {
+		o.JobPriority = *priority
+	}
+	// Resolve locally before writing the arguments into a receipt. Preserve
+	// local usage errors when there is no queue configured yet.
+	if f.NArg() > 0 {
+		if c, err := a.client(); err == nil && slices.ContainsFunc(f.Args(), func(arg string) bool { return c.Redact(arg) != arg }) {
+			return fail(exitUsage, "keep the queue credential out of command arguments")
+		}
+	}
+	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach, summary: *summary}
+	if useEntry {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *outDir)
+		if *resolve {
+			sub, err := author.PreviewEntry(ctx, *adapter, *entry, o)
+			if err != nil {
+				return err
+			}
+			applyPriority(&sub.Spec, o)
+			return resolveSubmission(ctx, s, a, sub, false, "project entry", nil, *summary)
+		}
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts)
 	}
 	switch {
 	case isSet(f, "platform"):
 		return errors.New("--platform requires an adapter entry")
-	case len(inputs) > 0:
-		return errors.New("--input requires an adapter entry")
-	case (*outDir == "") != (len(outputs) == 0):
-		return fail(exitUsage, "--out and --output go together: myce run --out DIR --output NAME -- <command>")
+	case len(inputs) > 0 && !*portable:
+		return errors.New("--input requires an adapter entry or --portable")
+	case *outDir != "" && len(outputs) == 0 && len(references) == 0:
+		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
 		return errors.New("cpu must be positive")
 	case *gpu != "" && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):
@@ -122,11 +216,66 @@ func run(ctx context.Context, s stdio, args []string) error {
 			return errors.New("deadline must be RFC3339")
 		}
 	}
+	if *portable {
+		o.Inputs = inputs
+		if !isSet(f, "project") {
+			*project = ""
+		}
+		// With --verified or --out, freeze the final job once. Its trials use
+		// the same bytes and never own the final submission receipt.
+		verifiedRun := *verified || *qualify && *outDir != ""
+		cmd := author.PortableOptions{Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
+			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
+			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
+		var checked contract.WorkKey
+		if *qualify {
+			cmd.BeforePublish = func(sub contract.Submission) error {
+				c, err := a.client()
+				if err != nil {
+					return err
+				}
+				applyPriority(&sub.Spec, o)
+				checked = sub.Spec.ComparisonWork()
+				return opts.qualifyCommand(ctx, s, c, sub, o.Key)
+			}
+		}
+		sub, unlock, err := author.Portable(ctx, cmd, o)
+		if err != nil {
+			return err
+		}
+		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
+			fmt.Fprintln(a.err, "note: "+note)
+		}
+		if *resolve {
+			applyPriority(&sub.Spec, o)
+			label := "portable command"
+			if len(sub.Spec.Targets) == 1 {
+				t := sub.Spec.Targets[0]
+				label += " (" + t.OS + "/" + t.Arch + ")"
+			}
+			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery, *summary)
+		}
+		if *qualify {
+			// Standalone trials and retries using an existing upload pin
+			// don't publish a new stage. Qualify those exact bytes too.
+			if checked == "" {
+				err = cmd.BeforePublish(sub)
+			} else if checked != sub.Spec.ComparisonWork() {
+				err = fail(65, "submission_key_conflict: a concurrent submission froze different source, use a new --key")
+			}
+			if err != nil || cmd.Qualify {
+				unlock()
+				return err
+			}
+		}
+		return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
+	}
 	o.Key = cmpOr(*key, "run-"+rand.Text())
 	spec, err := author.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
 	if err != nil {
 		return err
 	}
+	applyPriority(&spec, o)
 	for _, out := range outputs {
 		if !cleanName(out) {
 			return fail(exitUsage, "--output must be a clean relative path")
@@ -147,12 +296,14 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
-	_ = printPortability(s.err, job.Portability)
-	if *detach || *target != "" {
+	if !*idOnly && !*summary {
+		_ = printPortability(s.err, job.Portability)
+	}
+	if *idOnly || *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *outDir)
+	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *summary, *outDir)
 }
 
 func cleanName(name string) bool {
@@ -173,52 +324,75 @@ type receipt struct {
 	Uploads         map[string]string        `json:"uploads"`
 }
 
-// runEntry uploads an entry's local files, submits it once per checkout at a
-// time, records the receipt, and prints it or follows the job.
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting bool, out string) error {
+type entryOptions struct {
+	target, out              string
+	waiting, idOnly, summary bool
+	uploads                  map[string]string
+}
+
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return err
 	}
+	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
+}
+
+func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), sub contract.Submission, unlock func(), o contract.Overrides, opts entryOptions) error {
 	defer unlock()
-	c, err := a.client()
+	applyPriority(&sub.Spec, o)
+	c, err := getClient()
 	if err != nil {
 		return err
 	}
 	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
-	uploads, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
-	if err != nil {
-		return err
+	uploads := opts.uploads
+	if uploads == nil {
+		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
+		if err != nil {
+			return err
+		}
 	}
-	job, err := c.Submit(ctx, sub.Spec, target)
+	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
 		return detached("", sub.Spec.Project, sub.Spec.SubmissionKey)
 	}
 	if err != nil {
 		return err
 	}
+	sub.Spec.JobPriority = job.Spec.JobPriority
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
-		if err := author.RecordJob(sub.Receipt, job); err != nil {
-			return err
-		}
+		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
-	_ = printPortability(s.err, job.Portability)
-	if !waiting {
+	if opts.idOnly {
+		// Return the accepted ID even if updating the local receipt failed.
+		_, outputErr := fmt.Fprintln(s.out, job.ID)
+		return errors.Join(err, outputErr)
+	}
+	if err != nil {
+		return err
+	}
+	if !opts.summary {
+		_ = printPortability(s.err, job.Portability)
+	}
+	if !opts.waiting {
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
-		if !job.State.Terminal() && target == "" {
+		if !job.State.Terminal() && opts.target == "" {
 			fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
 		}
 		return nil
 	}
-	fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
-	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, out)
+	if !opts.summary {
+		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
+	}
+	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
 }
 
 // upload sends local inputs and the source bundle, naming each in
@@ -272,14 +446,17 @@ func writeJSON(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 
-// follow waits for a job like myce wait, streams its logs to stdout and
-// fetches its outputs. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict bool, out string) error {
+// follow waits for a job and fetches its outputs. Attached runs stream logs
+// unless summary mode is selected. A signal detaches; the job continues.
+func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
 	var cursor int64
 	var last contract.WaitState
-	_, err := waitJobs(ctx, c, []string{id}, func(w contract.WaitState, changed bool) error {
+	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
-		if changed && w.State != contract.StateFailed {
+		if summary {
+			return nil
+		}
+		if changed && !w.State.Terminal() {
 			fmt.Fprintln(s.err, waitLine(w))
 		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
@@ -291,6 +468,17 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return detached(id, project, key)
 	}
 	if err != nil {
+		var action *waitIntervention
+		if errors.As(err, &action) {
+			reattach := "myce wait " + id
+			if out != "" {
+				reattach += " --out DIR"
+			}
+			return fail(exitDetached, "%s\nReattach with %s.", action, reattach)
+		}
+		if summary {
+			return fail(exitInfra, "%s wait: %s; next: retry myce wait %s", id, err, id)
+		}
 		if last.State == contract.StateFailed {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
@@ -304,20 +492,31 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
+		if summary {
+			if last.Next == "" && j.State == contract.StateFailed {
+				last.Next = j.FailureAction()
+			}
+			return fail(commandExit(j), "%s", waitFailure(last))
+		}
 		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j, time.Now())))
 	}
 	if out == "" {
-		return nil
+		line := waitLine(last)
+		if summary {
+			line = id + " succeeded"
+		}
+		_, err := fmt.Fprintln(s.err, line)
+		return err
 	}
 	n, err := fetchResult(ctx, c, id, out, 0, true)
 	if ctx.Err() != nil {
 		return detached(id, project, key)
 	}
 	if err != nil {
-		return fail(exitInfra, "%s", err)
+		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
-	fmt.Fprintf(s.err, "%s outputs verified: %d file(s) in %s\n", id, n, out)
-	return nil
+	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	return err
 }
 
 // commandExit is the command's own exit code when it failed, else 1.

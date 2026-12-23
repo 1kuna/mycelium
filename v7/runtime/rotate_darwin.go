@@ -25,8 +25,6 @@ const (
 	darwinRotationLedgerPath = darwinRootDir + "/job-retirements"
 	darwinRotationStatusPath = darwinRootDir + "/job-retirement-status"
 	darwinSchedulerPolicy    = darwinRootDir + "/job-scheduler-policy"
-	darwinRetirementOpaque   = 1000
-	darwinRetirementBytes    = 1 << 30
 	darwinStagingGroup       = "nobody" // built-in macOS group, GID -2
 	darwinStagingGID         = "-2"     // Directory Service's signed representation
 )
@@ -88,21 +86,6 @@ func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 		}
 	}
 	return status
-}
-
-func (ledger *darwinRotationLedger) reserve(residue []darwinResidue) string {
-	status := ledger.status()
-	for _, dir := range residue {
-		if dir.Bytes > darwinRetirementBytes || status.KnownBytes > darwinRetirementBytes-dir.Bytes {
-			return "macOS job rotation stopped at the 1 GiB retired storage limit"
-		}
-		status.KnownBytes += dir.Bytes
-		status.Unmeasured += dir.Unmeasured
-	}
-	if status.Unmeasured > darwinRetirementOpaque {
-		return "macOS job rotation stopped at the limit of 1,000 unmeasurable entries"
-	}
-	return ""
 }
 
 func runDarwinRotationAction(timeout time.Duration, action func(context.Context) error) error {
@@ -225,8 +208,9 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		if err := checkDarwinSchedulerPolicy(name); err != nil {
 			return err
 		}
-		// statfs already includes every retained directory and vault in
-		// actual free bytes, even when the vault refuses a file-by-file sum.
+		// The disk floor is the only limit on retained data. statfs already
+		// includes every retained directory and vault in actual free bytes,
+		// even when the vault refuses a file-by-file sum.
 		free, total, err := localfs.Usage(darwinUserFolders)
 		if err != nil {
 			return err
@@ -253,9 +237,6 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		})
 		if err != nil {
 			return err
-		}
-		if reason := ledger.reserve(residue); reason != "" {
-			return ledger.block(reason)
 		}
 		// Persist the isolation audit and replacement UID before touching the
 		// old account or the roster. A recovered transaction can finish it.
@@ -341,7 +322,7 @@ func commitDarwinRoster(roster []uint32) error {
 func (ledger *darwinRotationLedger) recordPublishedReplacement() error {
 	ledger.Retired = append(ledger.Retired, *ledger.Pending)
 	ledger.Pending = nil
-	ledger.Fault = ledger.reserve(nil)
+	ledger.Fault = ""
 	if err := ledger.save(); err != nil {
 		return err
 	}
@@ -368,12 +349,7 @@ func (ledger *darwinRotationLedger) refreshResidueAfterBoot() error {
 	if err != nil {
 		return err
 	}
-	previous := ledger.status()
 	ledger.refreshRetiredResidue(roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
-	current := ledger.status()
-	if previous.KnownBytes != current.KnownBytes || previous.Unmeasured != current.Unmeasured {
-		ledger.Fault = ledger.reserve(nil)
-	}
 	ledger.Boot = boot.Sec
 	if err := ledger.save(); err != nil {
 		return err
@@ -460,17 +436,10 @@ func writeDarwinRotationStatus(status contract.DarwinJobRetirement) error {
 }
 
 func commitDarwinPoolFile(path string, data []byte, mode os.FileMode) error {
-	parent := filepath.Dir(path)
-	f, err := os.CreateTemp(parent, ".job-pool-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, writeErr := f.Write(data)
-	if err := errors.Join(writeErr, f.Chmod(mode), f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(f.Name(), path)
+	return localfs.PublishTemp(path, ".job-pool-*", func(f *os.File) error {
+		_, err := f.Write(data)
+		return errors.Join(err, f.Chmod(mode), f.Sync())
+	}, localfs.RenameDurable)
 }
 
 // Two scheduler-denied names per slot let the replacement be staged while

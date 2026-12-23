@@ -21,9 +21,7 @@ import (
 	"io"
 	"log"
 	"maps"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -62,15 +60,23 @@ type Config struct {
 	Stager          contract.Stager
 	Transfer        contract.Transfer
 	Sweeper         contract.Sweeper
-	DiskTrim        <-chan os.Signal                                              // local operator request to reclaim all idle cache
-	Storage         func() (float64, error)                                       // the installed storage reservation in GB, reread each disk pass
-	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
+	DiskTrim        <-chan os.Signal // local operator request to reclaim all idle cache
+	// Off is the owner's switch. The first value ends this machine's work at
+	// once, letting saving jobs save; a later one stops those too. It needs
+	// no answer from the queue.
+	Off     <-chan os.Signal
+	Storage func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
+	Collect func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
 	Clock   contract.Clock
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
+
+	BinarySHA256  string
+	WorkerService string
+
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
@@ -84,6 +90,10 @@ type Config struct {
 // ErrUpgraded: the binary was replaced; restart into it.
 var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
 
+// ErrReleaseRefused marks an incompatible or unverifiable manifest.
+// Retry other failures when the next check-in confirms the desired release.
+var ErrReleaseRefused = errors.New("release refused")
+
 // localNetworkHint explains "no route to host" from a Mac worker that SSH
 // can reach: macOS Local Network privacy blocks the launch agent. An
 // in-place upgrade keeps the approval only while no Local Network alert for
@@ -94,12 +104,6 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
 const firstPeriod = time.Second
-
-// maxCheckinWait bounds a check-in that keeps timing out: the longest the
-// queue waits for an idle machine before calling it silent. A slow check-in
-// that lands widens the queue's allowance to twice the gap; one cancelled
-// every period never lands, and the machine falls silent while the queue is up.
-const maxCheckinWait = contract.SilentPeriods * contract.IdlePeriod
 
 // Run is the worker role. It returns when ctx ends, normally leaving running
 // attempts alive for the next worker process to adopt (MY-55), and with nil
@@ -115,14 +119,15 @@ func Run(ctx context.Context, cfg Config) error {
 
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
+	stopBuildProbe    func()             // cancels and joins the isolated volume probe
 	cfg               Config
 	clock             contract.Clock
 	session           string
 	ledger            string
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
+	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
 	checkinFailures   int
-	checkinWait       time.Duration // owned by the check-in loop; grows while check-ins time out
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
@@ -137,7 +142,9 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
+	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
+	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
 	// bound closes when a check-in from this session has got through, so the
 	// queue holds this machine's attempts under it: the first one rebinds
@@ -150,52 +157,69 @@ type worker struct {
 
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
+	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
 	inventory         contract.Inventory
+	tools             env.ToolProbe
+	toolMu            sync.Mutex
+	toolCheck         chan struct{}
+	toolNames         []string
+	nextTools         time.Time
 	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	isolatesBuilds    bool
 	wheelViewsChecked bool
-	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
 	sample            contract.Sample
 	diskReady         []string
+	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
-	prefetchJob       string            // the waiting job whose inputs this worker last began staging
+	prefetchEvictions uint64
+	prefetchHint      string // coalesce an uninterrupted series of successful hints
+	prefetchActive    string // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
-	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
-	memoryAt          time.Time // when the last memory reading finished on this clock
-	reportFreshMemory bool      // the last check-in carried an old memory reading
-	probeGeneration   uint64    // changes invalidate a probe in flight
-	unpaired          int       // launches awaiting a measurable supervisor
-	refreshRAM        bool      // send the first reading taken after a reservation refusal
+	// memoryRead is held from a memory reading to its application. Reading
+	// consumes the pressure event, so readings apply once and in order.
+	memoryRead        sync.Mutex
+	memoryProbes      int    // a read in progress can supersede the last sample
+	memoryFailed      bool   // the last read did not produce paired evidence
+	memoryGeneration  uint64 // custody paired with the published memory sample
+	diskFailed        bool   // the last full sample failed, so the disk reading predates it
+	hostProbes        int    // full samples in progress, past or before their memory reading
+	awaitingHost      bool   // no full sample has published since this process started
+	reportFreshMemory bool   // the last check-in needs a newer memory reading
+	reportFreshHost   bool   // the last check-in went out during a full sample
+	probeGeneration   uint64 // changes invalidate a probe in flight
+	unpaired          int    // launches awaiting a measurable supervisor
+	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
-	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
+	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
+	custodyProofs     bool      // learned from a successful queue check-in
+	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool      // this session is on disk for the next worker process
+	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
 	reexec      bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
+	off         bool // the owner switched Off here: nothing starts again in this process
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparation  *preparation
-	buildCleanup []*env.BuildCleanupPending
+	buildCleanup []preparationCleanup
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
-	prepFailures map[string]contract.EnvironmentPreparation
+	prepReports  map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
-	cfg.Node.SetupPermits = contract.SetupLimit(cfg.Node.SetupPermits)
-	if cfg.Node.SetupPermits < 1 {
+	if cfg.Node.SetupPermits < 0 {
 		return nil, errors.New("worker: setup_permits must be positive")
 	}
 	if cfg.Node.Host == "" || cfg.Node.StateRoot == "" {
@@ -214,13 +238,16 @@ func newWorker(cfg Config) (*worker, error) {
 		clock:       cfg.Clock,
 		session:     hex.EncodeToString(id[:]),
 		environ:     os.Environ(),
+		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
 		diskWake:    make(chan struct{}, 1),
+		repairWake:  make(chan struct{}, 1),
 		logWake:     make(chan struct{}, 1),
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
+		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
 	}
 	if cfg.Cluster != "" {
@@ -230,6 +257,8 @@ func newWorker(cfg Config) (*worker, error) {
 }
 
 func (w *worker) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	lock, err := lockCustody(w.cfg.Node.StateRoot)
 	if err != nil {
 		return err
@@ -252,15 +281,34 @@ func (w *worker) run(ctx context.Context) error {
 		stopMaintenance()
 		<-maintained
 	}()
-	// Send recovered custody even if the first device memory reading blocks.
-	// The queue withholds new placements until it sees the RAM pool.
+	// Send recovered custody even if the first full sample blocks. The queue
+	// withholds new placements until it sees RAM and disk evidence.
+	w.awaitingHost = true
 	go w.sampleLoop(sampling)
+	if watcher, ok := w.cfg.API.(interface {
+		WatchCheckins(context.Context, contract.WorkerSession, func())
+	}); ok {
+		go func() {
+			if w.awaitBound(sampling) {
+				watcher.WatchCheckins(sampling, contract.WorkerSession{Machine: w.cfg.Node.Host, Session: w.session}, w.poke)
+			}
+		}()
+	}
+	if w.cfg.Off != nil {
+		go w.watchOff(ctx)
+	}
 	signals := w.cfg.Prober.Signals()
 	for {
+		idle, confirmed := w.offIdle(), w.lastCheckin
 		w.cycle(ctx)
 		if w.upgraded {
+			w.stopPreparation()
+			// Re-exec skips defers. Let the probe finish its mount and
+			// release the staging volume before replacing the worker.
+			if w.stopBuildProbe != nil {
+				w.stopBuildProbe()
+			}
 			if w.cfg.Restart != nil {
-				w.stopPreparation()
 				return w.cfg.Restart()
 			}
 			return ErrUpgraded
@@ -268,6 +316,14 @@ func (w *worker) run(ctx context.Context) error {
 		if w.left {
 			w.exit()
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
+			return nil
+		}
+		if idle && w.lastCheckin.Equal(confirmed) {
+			// Off, nothing running, and the queue doesn't answer. Custody and
+			// results stay on disk for the next On, as after any restart.
+			log.Printf("worker: %s is off; the queue will hear the rest when it is next on", w.cfg.Node.Host)
+			cancel()
+			w.wg.Wait()
 			return nil
 		}
 		select {
@@ -283,13 +339,14 @@ func (w *worker) run(ctx context.Context) error {
 	}
 }
 
-func (w *worker) repairDarwinAccounts() {
+func (w *worker) repairDarwinAccounts() time.Duration {
+	started := w.clock.Now()
 	accounts, ok := w.cfg.Runner.(interface {
 		RepairDarwinJobSlots() error
 		DarwinJobSlots() (int, []contract.AttemptRef)
 	})
 	if !ok {
-		return
+		return 0
 	}
 	var operation string
 	if err := accounts.RepairDarwinJobSlots(); err != nil {
@@ -324,6 +381,15 @@ func (w *worker) repairDarwinAccounts() {
 	defer w.mu.Unlock()
 	w.darwinRepair = contract.DarwinRepair{Operation: operation, Repeated: repeated}
 	w.repairAccounts = slices.Clone(withheld)
+	if len(withheld) == 0 {
+		return 0
+	}
+	// Directory Service offers no recovery notification for a failed
+	// deletion. Retry the same repair at the cost of the last pass, at
+	// most once per check-in for fast failures.
+	pace := max(w.period, w.clock.Now().Sub(started))
+	w.darwinRepair.RetryAt = w.clock.Now().Add(pace)
+	return pace
 }
 
 // A full reservation and new demand wake the same sweep used by staging.
@@ -334,15 +400,27 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		return
 	}
 	next := w.clock.After(0)
+	var repair <-chan time.Time
 	for ctx.Err() == nil {
 		var trim, all bool
 		select {
 		case <-ctx.Done():
 			return
+		case <-w.repairWake:
+			if repair == nil {
+				repair = w.clock.After(0)
+			}
+			continue
+		case <-repair:
+			repair = nil
+			if pace := w.repairDarwinAccounts(); pace > 0 {
+				repair = w.clock.After(pace)
+			}
+			w.poke()
+			continue
 		case <-next:
-			w.repairDarwinAccounts()
-			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("worker: retired r6.77 caches: %v", err)
+			if repair == nil {
+				repair = w.clock.After(0)
 			}
 			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 				log.Printf("worker: abandoned staging: %v", err)
@@ -359,14 +437,13 @@ func (w *worker) maintainDisk(ctx context.Context) {
 					}
 				}
 			}
-			next = w.clock.After(contract.DarwinRepairInterval)
-			w.mu.Lock()
-			w.darwinRepair.RetryAt = w.clock.Now().Add(contract.DarwinRepairInterval)
-			w.mu.Unlock()
+			next = w.clock.After(time.Hour)
 			trim = true
 		case <-w.cfg.DiskTrim:
+			w.reclaimPreserved(ctx)
 			trim, all = true, true
 		case <-w.diskWake:
+			trim = true
 		}
 		if w.lend() {
 			trim = true
@@ -424,40 +501,40 @@ func (w *worker) requestSample() {
 // sampleLoop takes a sample every check-in period and on each host signal,
 // apart from the check-ins. A probe can block for as long as its own
 // timeout: nvidia-smi waits on the driver while a large unified-memory
-// model load holds it (#2928). Check-ins meanwhile carry the last finished
-// sample, and the machine stays alive to the queue.
+// model load holds it (#2928), and inventory and disk readings wait on a
+// busy volume. Check-ins meanwhile carry the last finished sample, and the
+// machine stays alive to the queue.
 //
-// While a tree runs, a memory-only sample every MemoryPeriod supplies
-// the high-water marks and the readings for the immediate RAM stop.
+// Full samples run beside the loop, one at a time, so memory readings go on
+// while one is blocked. While a tree runs, a memory-only sample every
+// MemoryPeriod supplies the high-water marks and the readings for the
+// immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context) {
-	full := true
-	var sampled time.Time // when the last full sample finished
+	full, tick := true, false
+	var running chan struct{} // closes when the full sample in progress ends
+	var sampled time.Time     // when the last full sample finished
 	for {
 		w.mu.Lock()
-		asleep, readInv := w.asleep, w.readInv
-		w.readInv = false
+		asleep := w.asleep
 		w.mu.Unlock()
-		if !asleep {
-			began := w.clock.Now()
-			full = full || began.Sub(sampled) >= w.currentPeriod()
-			if readInv {
-				w.refreshInventory(ctx)
-			} else if full {
-				w.refreshWheelViews(ctx)
-			}
-			w.observe(ctx, full)
-			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
-				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
-			}
-			if full {
-				if sampled.IsZero() {
-					w.poke()
-				}
-				sampled = w.clock.Now()
-			}
+		switch period := w.currentPeriod(); {
+		case asleep:
+		case running == nil && (full || w.clock.Now().Sub(sampled) >= period):
 			full = false
+			done := make(chan struct{})
+			running = done
+			go func() {
+				defer close(done)
+				w.sampleHost(ctx)
+			}()
+		case full || tick:
+			w.observe(ctx, false) // a signal during a full sample still needs fresh memory now
 		}
-		wait := w.currentPeriod() - w.clock.Now().Sub(sampled)
+		tick = false
+		wait := w.currentPeriod()
+		if running == nil && !asleep {
+			wait -= w.clock.Now().Sub(sampled)
+		}
 		if w.watchingMemory() {
 			wait = min(wait, contract.MemoryPeriod)
 		}
@@ -466,8 +543,27 @@ func (w *worker) sampleLoop(ctx context.Context) {
 			return
 		case <-w.sampleWake:
 			full = true
+		case <-running:
+			running, sampled = nil, w.clock.Now()
 		case <-w.clock.After(wait):
+			tick = true
 		}
+	}
+}
+
+// sampleHost takes one full sample, after any inventory refresh it needs.
+func (w *worker) sampleHost(ctx context.Context) {
+	began := w.clock.Now()
+	w.mu.Lock()
+	readInv := w.readInv
+	w.readInv = false
+	w.mu.Unlock()
+	if readInv {
+		w.refreshInventory(ctx)
+	}
+	w.observe(ctx, true)
+	if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
+		log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous host reading", took.Round(time.Millisecond), period)
 	}
 }
 
@@ -488,6 +584,7 @@ func (w *worker) watchingMemory() bool {
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
 	if w.cfg.Cluster != "" {
+		w.startDemand()
 		if sweep, ok := w.cfg.Sweeper.(contract.GuardedSweeper); ok {
 			sweep.SetEvictionGuard(w.guardEviction)
 		}
@@ -495,6 +592,7 @@ func (w *worker) start(ctx context.Context) error {
 	if w.cfg.Node.CacheRoot != "" {
 		w.cfg.Sweeper.Register(w.releasedImageCopies())
 	}
+	w.cfg.Sweeper.Register(preservedAttempts{w.cfg.Node.StateRoot})
 	dir := custodyDir(w.cfg.Node.StateRoot)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -515,6 +613,7 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
+	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
 	inv.ProjectNPM = true
 	inv.WheelImages = false
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
@@ -524,8 +623,9 @@ func (w *worker) start(ctx context.Context) error {
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
 	})
+	inv.TargetedIsolatedStaging = probesBuilds
 	if probesBuilds {
-		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
+		inv.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
@@ -535,7 +635,7 @@ func (w *worker) start(ctx context.Context) error {
 	}); ok && support.SupportsWheelImages() {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
-		w.refreshWheelViews(ctx)
+		w.inventory.WheelImageProbePending = true
 	}
 	if err := w.recover(ctx); err != nil {
 		return err
@@ -555,17 +655,26 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
+	if w.wheelViewProbe != nil {
+		w.wg.Go(func() { w.wheelViewLoop(logs) })
+	}
 	if probesBuilds {
-		w.wg.Add(1)
-		go func() {
-			defer w.wg.Done()
-			for logs.Err() == nil {
-				failure := buildProbe.IsolatedBuildStatus(logs)
+		probeCtx, cancel := context.WithCancel(logs)
+		done := make(chan struct{})
+		w.stopBuildProbe = func() {
+			cancel()
+			<-done
+		}
+		w.wg.Go(func() {
+			defer cancel()
+			defer close(done)
+			for probeCtx.Err() == nil {
+				failure := buildProbe.IsolatedBuildStatus(probeCtx)
 				var retry <-chan time.Time
 				if failure != nil && failure.Headroom(nil) != nil {
 					retry = w.clock.After(w.currentPeriod())
 				}
-				reason := "waiting for protected copy-on-write views"
+				reason := contract.IsolatedViewsPending
 				if failure != nil {
 					reason = failure.Reason
 				}
@@ -580,12 +689,12 @@ func (w *worker) start(ctx context.Context) error {
 					return
 				}
 				select {
-				case <-logs.Done():
+				case <-probeCtx.Done():
 					return
 				case <-retry:
 				}
 			}
-		}()
+		})
 	}
 	return nil
 }
@@ -697,24 +806,17 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// The first try leaves room to retry on a fresh connection before the
-	// queue can declare this worker lost. After a timeout the next try waits
-	// longer, so a queue slower than the period still hears from it.
-	wait := max(w.currentPeriod(), w.checkinWait)
-	heartbeat, cancel := context.WithTimeout(ctx, wait)
+	// Each call is one exchange. The worker owns pacing and any durable
+	// round retry so a failed exchange is reported before the next one.
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
-	started := w.clock.Now()
-	reply, err := w.cfg.API.Checkin(heartbeat, c)
-	timedOut := heartbeat.Err() != nil && ctx.Err() == nil
-	cancel()
-	switch {
-	case err == nil:
-		w.checkinWait = 0
-	case timedOut:
-		w.checkinWait = min(2*wait, maxCheckinWait)
+	if c.Round != 0 {
+		w.rounds.delivery++
+		c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
 	}
+	started := w.clock.Now()
+	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
 		w.checkinFailures++
@@ -746,7 +848,11 @@ func (w *worker) cycle(ctx context.Context) {
 			w.mu.Unlock()
 		}
 		if ctx.Err() == nil {
-			log.Printf("worker: check-in: %v", err)
+			last := "none"
+			if !w.lastCheckin.IsZero() {
+				last = w.lastCheckin.UTC().Format(time.RFC3339)
+			}
+			log.Printf("worker: check-in round=%d retry=%t elapsed=%s last_confirmed=%s: %v", c.Round, c.Retry, w.clock.Now().Sub(started), last, err)
 			if !w.blockedSaid && runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
 				w.blockedSaid = true
 				log.Print(localNetworkHint)
@@ -771,6 +877,7 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
 		}
+		w.lastCheckin = w.clock.Now()
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -787,6 +894,8 @@ func (w *worker) cycle(ctx context.Context) {
 				return
 			}
 		}
+	} else {
+		w.lastCheckin = w.clock.Now()
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
@@ -797,9 +906,16 @@ func (w *worker) cycle(ctx context.Context) {
 	if w.prepLog == c.PreparationLog {
 		w.prepLog = nil
 	}
+	for key, r := range c.Environments {
+		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
+			delete(w.prepReports, key)
+		}
+	}
+	w.diskBuilds = nil
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
-		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
+		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
+		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure && sameTools(*c.Inventory, w.inventory) {
 		w.sentInv = true
 	}
 	if !w.saved {
@@ -852,9 +968,16 @@ func (w *worker) cycle(ctx context.Context) {
 	previous := w.noRetainedData
 	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
 	private := w.noRetainedData
+	canPrefetch := !private && reply.Off == "" && !reply.Leaving
+	if !canPrefetch {
+		if w.prefetchStop != nil {
+			w.prefetchStop()
+		}
+		w.prefetchHint, w.prefetchActive, w.prefetchStop = "", "", nil
+	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
-	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale && !w.clock.Now().After(w.rounds.freshUntil) {
+	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
 		w.acceptDemand(c, reply, private)
 		fresh = true
 	}
@@ -876,11 +999,11 @@ func (w *worker) cycle(ctx context.Context) {
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 		w.answerTools(reply.Tools)
 	}
-	if !private {
+	if canPrefetch {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
-	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
+	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 			return d.Action == contract.ActStart
 		})
@@ -915,8 +1038,6 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Unlock()
 }
 
-// requestDisk runs after the queue has supplied current cache custody. A
-// stable shortage does not rescan the caches on every check-in.
 // prefetch stages the inputs of the waiting job the queue expects here
 // next, so it starts with nothing to fetch (#3378). One runs at a time; a
 // different job replaces it, and a job that leaves the plan finishes its
@@ -924,46 +1045,53 @@ func (w *worker) cycle(ctx context.Context) {
 func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
 		Prefetch(context.Context, contract.Launch) error
+		Evictions() uint64
 	})
-	jobs, known := w.cfg.API.(interface {
-		Job(ctx context.Context, id, view string) (contract.Job, error)
-	})
-	if !ok || !known || job == "" {
+	jobs, known := w.cfg.API.(contract.PrefetchSource)
+	if !ok || !known {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if job == w.prefetchJob {
+	if job == "" {
+		w.prefetchHint = ""
+		return
+	}
+	if job == w.prefetchActive {
+		return
+	}
+	evictions := stager.Evictions()
+	if job == w.prefetchHint && evictions == w.prefetchEvictions {
 		return
 	}
 	if w.prefetchStop != nil {
 		w.prefetchStop()
 	}
 	run, stop := context.WithCancel(ctx)
-	w.prefetchJob, w.prefetchStop = job, stop
-	go func() {
+	w.prefetchHint, w.prefetchEvictions = job, evictions
+	w.prefetchActive, w.prefetchStop = job, stop
+	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
+	w.wg.Go(func() {
 		defer stop()
-		j, err := jobs.Job(run, job, "")
+		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(run, prefetchInputs(j.Spec))
+			err = stager.Prefetch(run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
-		if err != nil && run.Err() == nil {
+		w.mu.Lock()
+		// Replacement cancels run under this lock, even if the queue
+		// has since selected the same job again.
+		current := run.Err() == nil
+		if current {
+			w.prefetchActive, w.prefetchStop = "", nil
+			if err != nil {
+				w.prefetchHint = ""
+			}
+		}
+		w.mu.Unlock()
+		if current && err != nil {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
-	}()
-}
-
-// prefetchInputs names a spec's cached inputs as a launch would.
-func prefetchInputs(s contract.Spec) contract.Launch {
-	l := contract.Launch{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, WorkerData: s.WorkerData, Inputs: contract.FileManifest{}}
-	for name, ref := range s.Files {
-		if name == contract.SourceBundle {
-			l.Source = &ref
-			continue
-		}
-		l.Inputs[name] = ref
-	}
-	return l
+	})
 }
 
 // lend applies a changed storage reservation from the installed config
@@ -987,6 +1115,8 @@ func (w *worker) lend() bool {
 	return true
 }
 
+// requestDisk runs after the queue has supplied current cache custody. A
+// stable shortage does not rescan the caches on every check-in.
 func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
 	for _, vol := range volumes {
 		if vol.RoomBytes == 0 {
@@ -1074,21 +1204,25 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names once per version. Running work
+// upgrade applies a release the queue names. Running work
 // keeps running: the restarted worker adopts it.
 func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
-	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || t.Version == w.tried {
+	if t == nil {
+		w.refusedRelease = contract.ReleaseTarget{}
 		return
 	}
-	w.tried = t.Version
+	w.mu.Lock()
+	off := w.off
+	w.mu.Unlock()
+	// The new binary would start On again.
+	if off || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+		return
+	}
+	w.refusedRelease = contract.ReleaseTarget{}
 	if err := w.cfg.Upgrade(ctx, *t); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		// A stalled queue or a dropped connection is retried at the next
-		// check-in that names the release; a refused artifact is not.
-		var api *contract.APIError
-		var nerr net.Error
-		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
-			w.tried = ""
+		if errors.Is(err, ErrReleaseRefused) {
+			w.refusedRelease = *t
 		}
 		return
 	}
@@ -1099,31 +1233,39 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 }
 
 // observe takes one sample, or with full false only the memory reading, and
-// applies the worker's own rules to it: owner freeze and thaw (MY-65,
-// MY-72) on a full sample and memory v2 R4's immediate stop on both.
+// applies the worker's own rules to it: memory v2 R4's immediate stop as soon
+// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
+// MY-72) once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
-	type attemptFiles struct {
-		a          *attempt
-		progress   *contract.ProgressReport
-		checkpoint *contract.FileCheckpoint
-	}
 	if full {
 		w.checkRecoveredExits()
 	}
+	w.memoryRead.Lock()
+	unlock := sync.OnceFunc(w.memoryRead.Unlock)
+	defer unlock()
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
 	inv, retain := w.inventory, !w.noRetainedData
-	var ready, cached []string
+	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
+	setupRead := w.setupRead
+	began := w.clock.Now()
+	w.memoryProbes++
+	if full {
+		w.hostProbes++
+	}
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
-	var read []attemptFiles
+	var live []*attempt
 	for _, a := range w.attempts {
+		tree := a.tree()
+		if tree == nil {
+			continue
+		}
+		procs = append(procs, tree)
 		if a.live() {
-			procs = append(procs, a.proc)
-			read = append(read, attemptFiles{a: a})
-		} else if a.supervisor != nil {
-			procs = append(procs, a.supervisor)
+			live = append(live, a)
+		} else {
 			if steps == nil {
 				steps = make(map[contract.AttemptRef]contract.AttemptRef)
 			}
@@ -1131,7 +1273,24 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 	}
 	w.mu.Unlock()
+	// A reading that straddled a launch cannot pair the host with its
+	// attempts. The caller holds w.mu.
+	pairedLocked := func() bool {
+		if paired && probeGeneration == w.probeGeneration {
+			return true
+		}
+		if w.unpaired == 0 {
+			w.requestSample()
+		}
+		return false
+	}
+	applied := false
 	apply := func(s contract.Sample) {
+		defer unlock()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		applied = true
+		w.memoryProbes--
 		if steps != nil {
 			s.Attempts = slices.Clone(s.Attempts)
 			for i, r := range s.Attempts {
@@ -1140,49 +1299,52 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				}
 			}
 		}
-		// Keep local pressure and owner rules active even when this probe
+		// Keep local pressure and memory rules active even when this probe
 		// straddled a launch and cannot establish room for another grant.
-		if !paired || probeGeneration != w.probeGeneration {
+		if !pairedLocked() {
 			s.MemoryStale = true
-			if w.unpaired == 0 {
-				w.requestSample()
-			}
 		}
-		if full && (w.cfg.Cluster == "" || !s.MemoryStale) {
-			w.diskReady, w.diskCached = ready, cached
+		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
+			w.setupPSIUntil = time.Time{}
 		}
-		w.applyLocked(s, full, idle && generation == w.owners.generation)
+		w.applyLocked(s, idle && generation == w.owners.generation)
+		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
+			close(setupRead)
+			w.setupRead = nil
+		}
+	}
+	var s contract.Sample
+	var err error
+	if full {
+		s, err = w.cfg.Prober.Sample(ctx, procs, apply)
+	} else if s, err = w.cfg.Prober.Memory(ctx, procs); err == nil {
+		apply(s)
+	}
+	if err != nil {
+		w.mu.Lock()
+		if !applied {
+			w.memoryProbes--
+			w.memoryFailed = true
+		}
+		if full {
+			w.hostProbes--
+			w.diskFailed = true
+		}
+		w.mu.Unlock()
+		log.Printf("worker: sample (full %t): %v", full, err)
+		return
 	}
 	if !full {
-		s, err := w.cfg.Prober.Memory(ctx, procs)
-		if err != nil {
-			log.Printf("worker: memory reading: %v", err)
-			return
-		}
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		apply(s)
 		return
 	}
-	// Small local files the job writes, read outside the lock. A file that
-	// vanished because the attempt just ended reads as unknown.
-	for i := range read {
-		a := read[i].a
-		read[i].progress = readProgress(a.dirs, w.clock.Now())
-		if a.launch.Resumable {
-			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
-		}
-	}
-	s, err := w.cfg.Prober.Sample(ctx, procs)
-	if err != nil {
-		log.Printf("worker: sample: %v", err)
-		return
-	}
+	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	if s.HasVolumeLedger() {
 		// Only credit content published before this free-space reading.
 		// Inventory and receipts advance together on a full sample.
 		if retain {
-			ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+			ready, builds = w.readyInventory(inv, recoverBuilds)
+			cached = w.cfg.Stager.Cached()
 		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
@@ -1198,40 +1360,70 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 	}
 	s.LocalProcesses = nil
+	// Small local files the job writes, read outside the lock. A file that
+	// vanished because the attempt just ended reads as unknown.
+	type attemptFiles struct {
+		progress   *contract.ProgressReport
+		checkpoint *contract.FileCheckpoint
+	}
+	read := make([]attemptFiles, len(live))
+	for i, a := range live {
+		read[i].progress = readProgress(a.dirs, w.clock.Now())
+		if a.launch.Resumable {
+			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, f := range read {
-		if f.progress != nil { // a missing or invalid file keeps the last good report
-			f.a.progress = f.progress
+	w.hostProbes--
+	for i, a := range live {
+		if read[i].progress != nil { // a missing or invalid file keeps the last good report
+			a.progress = read[i].progress
 		}
-		f.a.checkpoint = f.checkpoint
+		a.checkpoint = read[i].checkpoint
 	}
-	apply(s)
+	matched := pairedLocked()
+	if matched || w.cfg.Cluster == "" && probeGeneration == w.probeGeneration {
+		w.diskReady, w.diskCached = ready, cached
+		w.diskBuilds = builds
+	}
+	w.applyHostLocked(s, matched || w.cfg.Cluster == "")
 }
 
-// applyLocked takes the sample's attempt readings and applies the owner
-// rule (on a full sample) and the memory rule.
-func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+// applyLocked takes a memory reading's pools and attempts and applies the
+// memory rule. It leaves the last host reading in place.
+func (w *worker) applyLocked(s contract.Sample, idle bool) {
 	paired := w.cfg.Cluster == "" || !s.MemoryStale
-	if paired {
-		w.memoryAt = w.clock.Now()
-	}
+	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
 	for i := range s.Pools {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
+			if p.Pressure && w.inventory.Kind.OS == "linux" {
+				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
+			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
 	if !hasRAM {
 		w.owners.paired = false
 	}
-	w.checkPreparation(s, hasRAM)
+	w.checkPreparation(s)
+	// Hold launches and new builds until a paired probe clears the event.
+	if !w.setupPSIUntil.IsZero() {
+		for i := range s.Pools {
+			if s.Pools[i].Name == "ram" {
+				s.Pools[i].Pressure = true
+			}
+		}
+	}
 	if w.memoryRule(s) {
 		w.poke()
 	}
+	// A relay can still be draining after its supervisor has exited.
+	w.retireDeviceUses()
 	for i, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
 			incomplete := r.Incomplete
@@ -1247,6 +1439,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 					r.HighWater[pool] = max(r.HighWater[pool], peak)
 				}
 			}
+			if a.deviceUse.observed && !a.deviceUse.uncertain {
+				r.DeviceOverlap = a.deviceUse.overlap
+				if a.deviceUse.peers > 0 {
+					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
+				}
+			}
 			a.reading = r
 			if incomplete {
 				// The last good footprint is not paired with today's free
@@ -1257,28 +1455,45 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		}
 	}
 	if paired {
+		w.memoryGeneration = w.probeGeneration
 		if w.cfg.Cluster != "" {
-			s.Sequence = w.sample.Sequence + 1
+			w.sample.Sequence++
 		}
-		if full {
-			w.sample = s
-		} else {
-			w.sample.Sequence = s.Sequence
-			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
-		}
-		if w.refreshRAM || w.reportFreshMemory {
-			// A heartbeat can miss each fresh sample when the two loops run
-			// at the same cadence. Report recovery immediately.
+		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
+		w.sample.MemoryStale = s.MemoryStale
+		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {
+			// A heartbeat can miss each fresh sample when the two loops
+			// run at the same cadence. Send the paired reading promptly.
 			w.refreshRAM, w.reportFreshMemory = false, false
 			w.poke()
 		}
 	}
-	before := w.phasesLocked()
-	if full {
-		w.ownerRule(s)
+}
+
+// applyHostLocked takes the rest of a full sample. Its memory part was
+// applied when it was read, and newer readings may have followed.
+func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
+	if p := w.preparation; p != nil && !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
+	}) {
+		// Ordinary installers can outgrow their estimate. Isolated installers
+		// write into backing allocated by the sweeper before they run.
+		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
 	}
+	if publish {
+		last := w.sample
+		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		w.sample = s
+		w.diskFailed = false
+		if w.awaitingHost || w.reportFreshHost {
+			w.awaitingHost, w.reportFreshHost = false, false
+			w.poke()
+		}
+	}
+	before := w.phasesLocked()
+	w.ownerRule(s)
 	if !maps.Equal(before, w.phasesLocked()) {
-		w.poke() // report a freeze, thaw or stop now, not at the next period
+		w.poke() // report a stop now, not at the next period
 	}
 }
 
@@ -1290,29 +1505,37 @@ func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
 	return out
 }
 
-// Refresh on the sampler so probing a new mount cannot delay check-ins.
+// Mount proofs and cleanup can block on storage. Keep them off both the
+// check-in loop and the sampler that supplies RAM admission evidence.
+func (w *worker) wheelViewLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		w.refreshWheelViews(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.clock.After(w.currentPeriod()):
+		}
+	}
+}
+
 func (w *worker) refreshWheelViews(ctx context.Context) {
 	if w.wheelViewProbe == nil {
 		return
 	}
-	now := w.clock.Now()
 	w.mu.Lock()
-	if w.inventory.WheelImageViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+	if w.inventory.WheelImageViewFailure != "" {
 		w.mu.Unlock()
 		return
 	}
 	logFailure := !w.wheelViewsChecked || w.wheelViewsProven
-	w.wheelViewsChecked = true
 	w.mu.Unlock()
 	err := w.wheelViewProbe(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"), func() {
-		w.setWheelViewsProven(false)
+		w.mu.Lock()
+		w.wheelViewsChecked, w.wheelViewsProven = false, false
+		w.mu.Unlock()
+		w.poke()
 	})
 	w.setWheelViewsProven(err == nil)
-	if err != nil {
-		w.mu.Lock()
-		w.wheelViewFailed = w.clock.Now()
-		w.mu.Unlock()
-	}
 	if err != nil && logFailure {
 		log.Printf("worker: verified wheel image view unavailable: %v", err)
 	}
@@ -1320,8 +1543,8 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 
 func (w *worker) setWheelViewsProven(proven bool) {
 	w.mu.Lock()
-	changed := w.wheelViewsProven != proven
-	w.wheelViewsProven = proven
+	changed := !w.wheelViewsChecked || w.wheelViewsProven != proven
+	w.wheelViewsChecked, w.wheelViewsProven = true, proven
 	w.mu.Unlock()
 	if changed {
 		w.poke()
@@ -1360,13 +1583,15 @@ func (w *worker) wheelImagesReadyLocked() bool {
 }
 
 func (w *worker) checkin() contract.Checkin {
-	permits := w.cfg.Node.SetupPermits
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
+	recoverBuilds := !w.saved && w.prevSession != ""
 	w.mu.Unlock()
 	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	if retain && !pairedDisk {
-		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+		ready, builds = w.readyInventory(inv, recoverBuilds)
+		cached = w.cfg.Stager.Cached()
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
@@ -1387,8 +1612,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if retain && w.sample.HasVolumeLedger() {
-		ready, cached = w.diskReady, w.diskCached
+	if !retain {
+		ready = w.cfg.Envs.AttemptFailures(w.inventory)
+	} else if w.sample.HasVolumeLedger() {
+		ready, cached, builds = w.diskReady, w.diskCached, w.diskBuilds
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
@@ -1396,11 +1623,14 @@ func (w *worker) checkin() contract.Checkin {
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
-	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
-		w.inventory.WheelImages, w.sentInv = ready, false
+	viewsReady := w.wheelImagesReadyLocked()
+	proofPending := w.wheelViewProbe != nil && w.inventory.WheelImageViewFailure == "" &&
+		(!w.wheelViewsChecked || w.wheelViewsProven && !viewsReady)
+	if w.inventory.WheelImages != viewsReady || w.inventory.WheelImageProbePending != proofPending {
+		w.inventory.WheelImages, w.inventory.WheelImageProbePending, w.sentInv = viewsReady, proofPending, false
 	}
 	if w.isolatesBuilds {
-		state := "waiting for protected copy-on-write views"
+		state := contract.IsolatedViewsPending
 		if w.inventory.WheelImageViewFailure != "" {
 			state = w.inventory.WheelImageViewFailure
 		} else if w.inventory.WheelImages {
@@ -1418,7 +1648,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		SetupPermits:       permits,
+		SetupPermits:       w.setupLimitLocked(),
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
@@ -1427,17 +1657,38 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
-	// An installer still exiting holds its permit through cleanup.
-	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
+	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0
-	c.Environments = maps.Clone(w.prepFailures)
+	c.Environments = maps.Clone(w.prepReports)
+	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
+		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
+	})
+	if retain && recoverBuilds && len(builds) != 0 {
+		if c.Environments == nil {
+			c.Environments = make(map[string]contract.EnvironmentPreparation)
+		}
+		maps.Copy(c.Environments, builds)
+	}
+	for _, cleanup := range w.buildCleanup {
+		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
+			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
+	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
+		// An installer publishes the cache marker before returning to
+		// this lock. Keep its final receipt and readiness in one round.
+		if i := slices.Index(ready, prep.key); i >= 0 {
+			c.Ready = slices.Delete(slices.Clone(ready), i, i+1)
+		}
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
+		report.RegistryWait = prep.registryWait
+		if report.RegistryWait {
+			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
+		}
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && !report.RegistryWait && prep.ctx.Err() == nil {
 			report.BuildElapsed = &elapsed
 		}
 		c.Environments[prep.key] = report
@@ -1447,147 +1698,166 @@ func (w *worker) checkin() contract.Checkin {
 		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt
 		if slices.Equal(unavailable, w.repairAccounts) {
 			c.Sample.DarwinRepair = w.darwinRepair
+		} else {
+			select {
+			case w.repairWake <- struct{}{}:
+			default:
+			}
 		}
 	}
-	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
-	// A memory-only update must never renew disk observations. Allow a
-	// complete check-in period plus the same scheduling slack as contact.
-	if !c.Sample.DiskAt.IsZero() && w.clock.Now().Sub(c.Sample.DiskAt) > w.period+w.period/2 {
-		c.Sample.DiskStale = true
-	}
-	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
-	if w.cfg.Cluster != "" {
-		w.rounds.freshUntil = w.memoryAt.Add(w.period)
-	}
+	// Only a paired full sample renews disk evidence. It can take time
+	// for a device probe to finish. Local admission still checks volume
+	// room before staging or reserving bytes for a build.
+	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
+	c.Sample.MemoryStale = w.memoryStaleLocked()
 	w.reportFreshMemory = c.Sample.MemoryStale
+	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory
+		_, inv.ResidentStages = w.cfg.API.(contract.PipelineControl)
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		c.Attempts = append(c.Attempts, a.report())
+		report := a.report()
+		if report.StartedAt != nil && report.Phase == contract.PhaseRunning {
+			// The queue uses only the first report. Advancing the clock here
+			// would invalidate a large evidence upload on every heartbeat.
+			if a.firstRunReport == nil {
+				elapsed := max(0, w.clock.Now().Sub(*report.StartedAt))
+				a.firstRunReport = &elapsed
+			}
+			report.RunBeforeReport = *a.firstRunReport
+		}
+		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
-			if c.Environments == nil {
-				c.Environments = map[string]contract.EnvironmentPreparation{}
-			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
-			key := a.ref.Job
-			if recipe := a.launch.Variant.Environment; recipe != nil {
-				key = recipe.Key
-			}
-			c.Environments[key] = contract.EnvironmentPreparation{
-				State: contract.EnvironmentBuilding, Cause: cause, Detail: cause.Reason,
-				CleanupElapsed: w.clock.Now().Sub(a.cleanupSince), CleanupRAM: a.launch.Expected["ram"],
-			}
+			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
+			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
+				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
+		}
+	}
+	// An exit can race the sampler. Report the next paired reading
+	// promptly so the planner can refill the released room.
+	for _, r := range c.Sample.Attempts {
+		if a := w.attempts[r.Ref]; a != nil && a.phase == contract.PhaseExited {
+			w.reportFreshMemory = true
+			break
 		}
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
 }
 
-// answerTools reports which requested tools were checked and which were found.
-// Missing tools are checked again while jobs request them, so a later install
-// becomes visible. Answers stay in inventory for the worker session.
+func (w *worker) memoryStaleLocked() bool {
+	return w.awaitingHost || w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
+}
+
+// Probe only tools named by jobs. Keep watching those names after a trial
+// ends so a subsequent resolution sees installations and replacements. The
+// initial executable reads and any guest RPC run outside the heartbeat.
 func (w *worker) answerTools(names []string) {
-	if probe, ok := w.cfg.Prober.(interface {
-		LaneTools(context.Context, []string) map[string][]string
-	}); ok {
-		w.answerLaneTools(probe, names)
-		return
-	}
-	w.mu.Lock()
-	var missing []string
-	for _, n := range names {
-		if !slices.Contains(w.inventory.Tools, n) {
-			missing = append(missing, n)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	found := onPath(missing) // file lookups, outside the lock
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, missing, found) {
+	for _, name := range names {
+		if !slices.Contains(w.toolNames, name) {
+			w.toolNames = append(w.toolNames, name)
+		}
+	}
+	if len(w.toolNames) == 0 || w.toolCheck != nil {
+		return
+	}
+	now := w.clock.Now()
+	if len(names) == 0 && now.Before(w.nextTools) {
+		return
+	}
+	w.nextTools = now.Add(w.period)
+	req := env.ToolCheck{Names: slices.Clone(w.toolNames)}
+	w.toolCheck = make(chan struct{})
+	w.wg.Go(func() {
+		w.probeTools(w.ctx, req)
+		w.mu.Lock()
+		close(w.toolCheck)
+		w.toolCheck = nil
+		w.mu.Unlock()
+	})
+}
+
+type laneToolProbe interface {
+	// A lane may be absent if the guest did not answer.
+	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
+}
+
+// Serialize answers with the last check immediately before a process start.
+// Only the inventory swap needs the worker lock.
+func (w *worker) probeTools(ctx context.Context, req env.ToolCheck) contract.Inventory {
+	w.toolMu.Lock()
+	defer w.toolMu.Unlock()
+	if probe, ok := w.cfg.Prober.(laneToolProbe); ok {
+		return w.answerLaneTools(ctx, probe, req)
+	}
+	found := w.tools.Versions(ctx, req)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() == nil && recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, &w.inventory.ToolVersions, req.Names, found) {
 		w.sentInv = false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func (w *worker) answerLaneTools(probe interface {
-	// Only lanes that completed the check appear, even if no tool was found.
-	LaneTools(context.Context, []string) map[string][]string
-}, names []string) {
-	w.mu.Lock()
-	var missing []string
-	for _, name := range names {
-		if slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
-			return !slices.Contains(l.Tools, name)
-		}) {
-			missing = append(missing, name)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(w.ctx, time.Second)
+func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req env.ToolCheck) contract.Inventory {
+	limited, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	found := probe.LaneTools(ctx, missing)
+	found := probe.LaneTools(limited, req)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ctx.Err() != nil {
+		return w.inventory
+	}
 	lanes := slices.Clone(w.inventory.Lanes)
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		if tools, checked := found[l.Kind.OS]; checked {
-			if recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
-				changed = true
-			}
+		tools, checked := found[l.Kind.OS]
+		if l.ToolProbeFailed == checked {
+			l.ToolProbeFailed = !checked
+			changed = true
+		}
+		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, &l.ToolVersions, req.Names, tools) {
+			changed = true
 		}
 	}
 	if changed {
 		w.inventory.Lanes, w.sentInv = lanes, false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func recordToolChecks(asked, found *[]string, checked, present []string) bool {
-	// Replace the slices so a previously prepared check-in keeps its snapshot.
-	merge := func(dst *[]string, names []string) bool {
-		var added []string
-		for _, name := range names {
-			if !slices.Contains(*dst, name) {
-				added = append(added, name)
-			}
-		}
-		if len(added) == 0 {
-			return false
-		}
-		all := append(added, *dst...)
-		slices.Sort(all)
-		*dst = slices.Compact(all)
-		return true
+// Published slices and maps belong to earlier, possibly frozen check-ins.
+// A partial launch check can replace just the tools that launch uses.
+func recordToolChecks(asked, found *[]string, versions *map[string]string, checked []string, present map[string]string) bool {
+	next := slices.Clone(*asked)
+	revisions := make(map[string]string, len(*versions))
+	maps.Copy(revisions, *versions)
+	for _, name := range checked {
+		next = append(next, name)
+		delete(revisions, name)
 	}
-	askedChanged, foundChanged := merge(asked, checked), merge(found, present)
-	return askedChanged || foundChanged
+	maps.Copy(revisions, present)
+	slices.Sort(next)
+	next = slices.Compact(next)
+	if slices.Equal(*asked, next) && maps.Equal(*versions, revisions) {
+		return false
+	}
+	*asked, *found, *versions = next, slices.Sorted(maps.Keys(revisions)), revisions
+	return true
 }
 
-// onPath is the names found as executables on this worker's PATH.
-func onPath(names []string) []string {
-	var out []string
-	for _, n := range names {
-		if strings.ContainsRune(n, filepath.Separator) {
-			continue // a tool is a name on PATH, never a path
-		}
-		if _, err := exec.LookPath(n); err == nil {
-			out = append(out, n)
-		}
-	}
-	slices.Sort(out)
-	return out
+func sameTools(sent, current contract.Inventory) bool {
+	return slices.EqualFunc(sent.ExecutionLanes(), current.ExecutionLanes(), func(a, b contract.ExecutionLane) bool {
+		return a.ToolProbeFailed == b.ToolProbeFailed && slices.Equal(a.ToolsAsked, b.ToolsAsked) && maps.Equal(a.ToolVersions, b.ToolVersions)
+	})
 }
 
 // apply carries out a reply. Every directive is idempotent by Ref.
@@ -1603,8 +1873,8 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		a := w.attempts[d.Ref]
 		switch d.Action {
 		case contract.ActStart:
-			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
-				if d.Permit != nil && (w.clock.Now().After(w.rounds.freshUntil) || d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy)) {
+			if a == nil && !w.off && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
+				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}
 				w.startLocked(*d.Launch)
@@ -1614,13 +1884,23 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
 			}
 		case contract.ActKill:
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+			if a == nil {
+				continue
 			}
+			// An older queue can escalate an existing save order on its
+			// own clock. Once this worker has accepted the save, its timer
+			// owns that escalation. A separate cancellation still wins.
+			if a.stop != nil && a.stop.save && a.stop.cause == d.Cause && d.Cause != contract.StopCancel {
+				continue
+			}
+			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned
-				if d.ResultAccepted && a.rec.PrivateData && a.dirs.Root != "" && (a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused) {
+				// Check-in can confirm the exact transfer before Complete's
+				// response reaches the worker, including after a restart.
+				terminal := a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused
+				if d.ResultAccepted && terminal && a.dirs.Root != "" && (a.rec.PrivateData || a.rec.Result != nil) {
 					a.settled = true
 				}
 				w.releaseLocked(a)
@@ -1656,25 +1936,29 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 }
 
 func (w *worker) refreshInventory(ctx context.Context) {
-	w.refreshWheelViews(ctx)
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
 		return
 	}
 	w.mu.Lock()
-	// This is a probe refresh; discovered tool names remain valid.
+	// PATH checks refresh independently of hardware.
+	inv.ToolVersions = w.inventory.ToolVersions
+	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
+	inv.TargetedIsolatedStaging = w.inventory.TargetedIsolatedStaging
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
+				inv.Lanes[i].ToolVersions, inv.Lanes[i].ToolProbeFailed = old.ToolVersions, old.ToolProbeFailed
 			}
 		}
 	}

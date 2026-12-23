@@ -38,19 +38,15 @@ func saveDecision(path string, value any) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".decision-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	if err = os.Link(f.Name(), path); err != nil {
-		return err
-	}
-	return localfs.SyncParent(path)
+	return localfs.PublishTemp(path, ".decision-", func(f *os.File) error {
+		_, err := f.Write(data)
+		return errors.Join(err, f.Sync())
+	}, func(from, to string) error {
+		if err := os.Link(from, to); err != nil {
+			return err
+		}
+		return localfs.SyncParent(to)
+	})
 }
 
 // ReturnQueue runs with the service stopped. A vote is durable before the

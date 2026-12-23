@@ -31,18 +31,23 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
-	Cluster        *contract.QueueCluster
-	WorkerTransfer contract.WorkerTransfer
-	Token          string
-	Fingerprint    string // pinned joining identity, echoed by /api/ping
-	Resolve        contract.AdviceFunc
-	Portability    contract.AdviceFunc
-	Join           http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet          http.Handler // /api/fleet/* (package install)
-	Dev            http.Handler // /api/dev/* in myce dev only
-	Local          *contract.CompactLocal
-	Release        string   // queue release, shown as queue_release in status
-	NotifyAllow    []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	FeedbackDir     string // private inbox on the storage authority
+	Pipeline        contract.PipelineControl
+	CheckinHints    contract.CheckinHints
+	Cluster         *contract.QueueCluster
+	WorkerTransfer  contract.WorkerTransfer
+	Token           string
+	Fingerprint     string // pinned joining identity, echoed by /api/ping
+	Resolve         contract.AdviceFunc
+	Portability     contract.AdviceFunc
+	Join            http.Handler // /api/invites, /api/invites/redeem (package install)
+	Fleet           http.Handler // /api/fleet/* (package install)
+	Dev             http.Handler // /api/dev/* in myce dev only
+	Local           *contract.CompactLocal
+	Release         string   // queue release, shown as queue_release in status
+	NotifyAllow     []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	RecordRetention func() contract.RecordRetentionHealth
+	QueueBackup     func() contract.QueueBackupHealth
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It
@@ -50,7 +55,7 @@ type Options struct {
 // and environment files above it travel through the file store
 // (files_ref) instead. Streamed bodies (tus PATCH) never pass through it:
 // package files writes them to disk as they arrive.
-const maxBody = 64 << 20
+const maxBody = contract.RequestBodyLimit
 
 // Handler serves every route. q is the queue authority, b the file store.
 func Handler(q contract.Queue, b contract.Blobs, o Options) http.Handler {
@@ -67,13 +72,15 @@ type server struct {
 	hub   *hub
 	dest  destinations
 	prog  progress
+
+	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
 
 // untracked routes make no queue call, or hold a request open for reasons
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RouteDetails, filesPrefix}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
@@ -115,7 +122,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusUpgradeRequired, "worker_protocol_mismatch"))
 		return
 	}
-	if !slices.Contains(untracked, pattern) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
+	if !slices.Contains(untracked, pattern) && !checkingTools(pattern, r) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
 		done := s.prog.begin()
 		defer done()
 	}
@@ -287,6 +294,8 @@ var messages = map[string]string{
 	contract.CodePolicyRevision:     "policy revision changed",
 	"route_unknown":                 "route is unknown",
 	"request_failed":                "request failed",
+	"feedback_invalid":              "provide one short report with outcome, observed behavior and impact; see myce feedback --help",
+	"feedback_unavailable":          "feedback inbox is unavailable; keep the pending report and retry",
 	"status_unavailable":            "queue status could not be read",
 	"worker_protocol_mismatch":      "the v7 worker protocol is required; upgrade the worker to this queue's release",
 	"completion_target_invalid":     "notify requires a registered target name",

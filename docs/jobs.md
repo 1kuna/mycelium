@@ -46,13 +46,14 @@ myce spec check --resolve --entry NAME
 |---|---|---|
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
+| `job_priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
 | `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` is the total device-memory floor |
+| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums. A positive `min_device_memory_gb` requires that much total device memory and excludes CPU even on a mixed platform list. |
 | `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
 | `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
@@ -62,10 +63,13 @@ myce spec check --resolve --entry NAME
 | `targets` | Any | Exact `{os, arch, platform}` alternatives |
 | `inputs`, `shared_inputs`, `model_snapshots` | None | Files the job reads ([files](files.md)) |
 | `outputs` | None | Files, folders or globs to return |
-| `pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
+| `fan_out.pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
+For a registered extension, a job may narrow the allowed platforms and
+raise the recipe's CPU, RAM, device memory and scratch space minimums.
+Only the implementation can declare that it supports sharding.
 Mycelium chooses the smallest card set that fits the model on one host.
 A first run uses its declared device size, or one card's reachable capacity
 when the size is unknown. Clean measurements let matching recipes and
@@ -110,16 +114,16 @@ advanced:
 | `resumable` | `false` | The command implements the [checkpoint contract](files.md#resumable-jobs) |
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
 | `wall_time` | Unlimited | Per-attempt limit (Go duration) |
-| `allow_cpu_fallback` | `false` | GPU work may run on CPU when no GPU fits; it gets `MYCE_DEVICE=cpu` |
+| `allow_cpu_fallback` | `false` | GPU work may run on CPU with `MYCE_DEVICE=cpu` when no GPU fits. Incompatible with a device pin or device memory minimum. |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
-| `start_window` / `start_by` | Production: 150 s | Production must start within this (at most 1 h), or by an absolute time |
+| `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
 | `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
 | `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
-| `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
+| `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
@@ -129,7 +133,7 @@ advanced:
 ### What a job sees
 
 Each attempt gets four sibling folders: `work/` (the working directory, with
-the source, staged inputs and `.myce-inputs.json`; outputs and kept files are
+the source and staged inputs; outputs and kept files are
 read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
 (`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
 environment. r6.77's scratch at `.scratch` inside the work folder under
@@ -148,7 +152,27 @@ frameworks such as Vision can keep their per-user caches there.
 
 ## Plain-command pieces
 
-`pieces:` runs one command over many inputs in one submission:
+For `myce submit job.yaml`, put the pieces under `fan_out`. Each piece
+appends its arguments to the command.
+
+```yaml
+name: labels
+project: example
+submission_key: labels-run-1
+run:
+  command: [sh, -ec, 'printf "%s" "$1" > report.txt', task]
+outputs: {report.txt: results}
+fan_out:
+  max_concurrency: 2
+  pieces:
+    - {key: red, args: [red]}
+    - {key: green, args: [green]}
+```
+
+Repeat the same file and key to recover the parent ID. Give a new run a fresh key.
+
+For `myce run --entry score`, put `pieces` directly on the adapter entry.
+An entry also accepts per-piece input files.
 
 ```yaml
 entries:
@@ -165,13 +189,20 @@ Each piece runs the base command, then CLI arguments, then its `args`; its
 `inputs` reach only that piece. The queue makes one child job per piece and
 places, retries and recovers each. The parent succeeds when every piece
 does; a failed piece doesn't stop the others, and the parent's reason names
-failed keys. `myce result PARENT --out DIR` returns one folder per key.
-Cancelling or pausing the parent covers every unfinished piece. Limits: 1–256
-pieces with unique lowercase keys; not combined with `after:` or `workdir`.
+failed keys. `myce wait --out DIR PARENT` waits once and verifies one folder
+per key on success. Cancelling or pausing the parent covers every unfinished
+piece. Use 1–256 pieces with unique lowercase keys. A fan-out consumer can
+depend on a whole producer by omitting `after.piece`.
 
 ## Start a consumer when one piece is accepted
 
-Submit the producer, then each later stage with `after:`. The queue starts a
+Submit the producer, then each later stage in the same project with `after:`.
+When a dependent stage is waiting before the producer gets a grant, a
+worker with room can cache the outputs locally. For a whole fan-out, only
+pieces named by the output mapping receive that request. The queue still publishes
+the files and weighs saved transfer time against other eligible workers’
+predicted finish times. Ephemeral jobs use private staging.
+Use the full producer job ID. The queue starts a
 stage when its inputs are accepted, even after the submitter exits:
 
 ```yaml
@@ -187,9 +218,9 @@ after:
 `outputs` maps the consumer's input name to the producer's output name. Omit
 `piece` to wait for every piece and map `KEY/OUTPUT` names; for an ordinary
 producer, map its output names directly. Status shows `dependency.state`
-(`blocked`, then `ready`). A failed or cancelled producer cancels its
-dependents (`upstream_cancelled`); expired producer outputs give
-`result_expired`.
+(`blocked`, then `ready`). A failed producer fails waiting consumers
+(`upstream_failed`). Cancelling the producer cancels waiting consumers
+(`upstream_cancelled`). Expired producer outputs give `result_expired`.
 
 ## Keyed submission and cancellation
 
@@ -239,8 +270,8 @@ remain terminal.
 
 ## Production start deadline
 
-Production must start within `start_window` (default 150 s, at most 1 h) or
-by `start_by`. Waiting for a parent (`after:`), a pause, or an active
+Production that sets `start_window` or `start_by` must start within it.
+Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or an active
 shared GPU environment build before the grant doesn't use the relative
 window. The window also pauses while waiting for busy capacity or for a
 host or card an operator turned off, including a withdrawn offer's release.

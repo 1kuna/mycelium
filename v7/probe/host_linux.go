@@ -44,16 +44,19 @@ func totalRAM() (uint64, error) {
 	return m["MemTotal"], err
 }
 
-func hostMemory() (uint64, uint64, error) {
+func hostMemory() (contract.Pool, error) {
 	m, err := meminfo()
 	if err != nil {
-		return 0, 0, err
+		return contract.Pool{}, err
 	}
 	avail, ok := m["MemAvailable"]
 	if !ok {
-		return 0, 0, errors.New("probe: /proc/meminfo has no MemAvailable")
+		return contract.Pool{}, errors.New("probe: /proc/meminfo has no MemAvailable")
 	}
-	return m["MemTotal"], avail, nil
+	// MemAvailable includes cache the CUDA allocator may not be able
+	// to reclaim. Keep both readings from the same /proc snapshot.
+	return contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
+		ReclaimableBytes: avail - min(avail, m["MemFree"])}, nil
 }
 
 func readCPU() (uint64, uint64, error) {
@@ -338,7 +341,7 @@ func openPressure() pressureReading {
 	if err != nil {
 		return pressureReading{}
 	}
-	if _, err := f.WriteString("full 50000 2000000\n"); err != nil {
+	if _, err := fmt.Fprintf(f, "full %d %d\n", contract.LinuxPressureStall.Microseconds(), contract.LinuxPressureWindow.Microseconds()); err != nil {
 		f.Close()
 		return pressureReading{}
 	}

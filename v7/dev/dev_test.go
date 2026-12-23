@@ -23,6 +23,7 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/cli"
 	"mycelium/v7/contract"
+	"mycelium/v7/contract/pinned"
 	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
@@ -174,10 +175,21 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("V7DEV_AS_MYCE", "1")
 	t.Setenv(contract.EnvJoin, "/nonexistent/ambient-joining-file") // must not reach the child
+	t.Setenv("MYCE_DEV_SESSION_ROOT", "/nonexistent/outer-session")
 	t.Chdir(t.TempDir())
 	var out, errOut bytes.Buffer
-	code := Session(context.Background(), []string{"--", "sh", "-c", `myce run --out o --output r.txt -- sh -c "echo hi > r.txt" && cat o/r.txt`}, strings.NewReader(""), &out, &errOut)
-	want := "Mycelium dev: temporary local queue · 2 fake workers · stops when the command exits\nhi\n"
+	code := Session(t.Context(), []string{"--", "sh", "-ec", `
+test -d "$MYCE_DEV_SESSION_ROOT"
+if MYCE_TOKEN= myce status >incomplete 2>&1; then exit 1; fi
+grep -q 'incomplete dev session' incomplete
+MYCE_NOTIFY=unregistered myce run --out o --output r.txt -- sh -ec 'test -z "$MYCE_DEV_SESSION_ROOT"; echo hi > r.txt'
+cat o/r.txt
+job=$(myce run --detach --output r.txt -- sh -c "echo later > r.txt")
+myce wait "$job" --timeout 30s >/dev/null
+myce result "$job" --out detached
+cat detached/r.txt
+`}, strings.NewReader(""), &out, &errOut)
+	want := "Mycelium dev: temporary local queue · 2 fake workers · stops when the command exits\nhi\nlater\n"
 	if code != 0 || out.String() != want {
 		t.Fatalf("exit %d\nstdout %q\nstderr %s", code, out.String(), errOut.String())
 	}
@@ -186,7 +198,7 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	code = Session(t.Context(), []string{"--workers", "1", "--storage", "single", "--", "sh", "-ec", `
+	code = Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
 mkdir input
 cat > adapter.yaml <<'YAML'
 project: example
@@ -201,12 +213,37 @@ myce run --adapter adapter.yaml --entry storage > receipt.json
 job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
 myce status "$job" --json >/dev/null
 myce wait "$job" --timeout 30s
+myce status "$job" --json > finished.json
 myce result "$job" --out verified
 cat verified/r.txt
 `}, nil, &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "Simulated storage domains · single") ||
-		!strings.Contains(out.String(), "kept\n") || strings.Count(errOut.String(), "One copy · no failover") < 3 {
-		t.Fatalf("single-copy run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "kept\n") {
+		t.Fatalf("adapter run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
+	}
+	body, err := os.ReadFile("finished.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Check(pinned.Job, body); err != nil {
+		t.Fatal(err)
+	}
+	incomplete := bytes.Replace(body, []byte(`"preparation_seconds"`), []byte(`"other_seconds"`), 1)
+	if pinned.Check(pinned.Job, incomplete) == nil {
+		t.Fatal("job schema accepted incomplete worker setup")
+	}
+	badStart := bytes.Replace(body, []byte(`"worker_started_at":`), []byte(`"worker_started_at":42,"unused":`), 1)
+	if pinned.Check(pinned.Job, badStart) == nil {
+		t.Fatal("job schema accepted a numeric worker start")
+	}
+	var finished contract.Job
+	if err := json.Unmarshal(body, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if finished.WorkerStartedAt == nil || finished.StartedAt == nil {
+		t.Fatal("missing worker command start or queue receipt")
+	}
+	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 {
+		t.Fatalf("missing worker timing in finished status: %+v", setup)
 	}
 }
 
@@ -318,6 +355,7 @@ func crashDevHarness(t *testing.T, ctx context.Context, exe, script, cause strin
 	// the command runs. Check the actual mount path before and after.
 	cache := filepath.Join(filepath.Dir(states[0]), "cache", "environments")
 	probeDirs := filepath.Join(env.ProjectWheelCache(cache), "builds", "*", "work")
+	viewProbes := filepath.Join(states[0], "attempts", ".view-probe-*")
 	for _, path := range mustGlob(t, probeDirs) {
 		volume, volumeErr := localfs.Device(path)
 		parent, parentErr := localfs.Device(filepath.Dir(path))
@@ -352,7 +390,7 @@ func crashDevHarness(t *testing.T, ctx context.Context, exe, script, cause strin
 	for time.Now().Before(deadline) {
 		if gone, err := worker.AttemptTreesExited(states[0], runner); err != nil {
 			t.Fatal(err)
-		} else if gone && len(mustGlob(t, probeDirs)) == 0 {
+		} else if gone && len(mustGlob(t, probeDirs)) == 0 && len(mustGlob(t, viewProbes)) == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

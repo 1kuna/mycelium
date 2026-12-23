@@ -184,8 +184,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		j.Ready = r.IntN(10) > 0
 		j.Resumable = r.IntN(3) == 0
 		j.Preemptible = r.IntN(6) == 0
-		j.PlannedStops = r.IntN(3)
-		j.Stage, j.Front = r.IntN(2), r.IntN(2)
+		j.Stage = r.IntN(2)
 		switch r.IntN(20) {
 		case 0:
 			j.State = contract.StatePaused
@@ -231,8 +230,13 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 	for _, p := range []string{"p0", "p1", "p2"} {
 		s.Usage[p] = float64(r.IntN(3) * 3600)
 	}
-	if r.IntN(3) == 0 {
-		s.Policy.Weights = map[string]float64{"p0": 2}
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		if r.IntN(3) == 0 {
+			j.Priority = "urgent"
+		} else if j.Resumable || j.Preemptible {
+			j.Priority = "low"
+		}
 	}
 	if r.IntN(4) == 0 {
 		s.Policy.Limits = map[string]int{"p1": r.IntN(3)}
@@ -303,11 +307,11 @@ func TestYieldFencePassCost(t *testing.T) {
 	}
 }
 
-// One pass over 500 queued jobs and 12 machines takes under 20 ms.
-func TestPassSpeed(t *testing.T) {
+// Bound allocations for full planner passes independently of runner speed.
+func TestPassAllocations(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	s := randomSnapshot(r, 12, 640)
-	t.Run("ordinary", func(t *testing.T) { checkPassSpeed(t, s) })
+	t.Run("ordinary", func(t *testing.T) { checkMixedPassAllocations(t, s) })
 	t.Run("replica sets", func(t *testing.T) {
 		for i := range 20 {
 			j := cardJob(fmt.Sprintf("replica%d", i), cardPlatforms[i/2%2], 1, 1, 4, 16)
@@ -318,11 +322,70 @@ func TestPassSpeed(t *testing.T) {
 		if len(New().Plan(s).ReplicaReasons) == 0 {
 			t.Fatal("no replica devices measured")
 		}
-		checkPassSpeed(t, s)
+		checkMixedPassAllocations(t, s)
 	})
+	// The indexed portable pass uses up to about 185 allocations per CPU
+	// job and 440 per accelerator job on these shapes.
+	for _, n := range []int{500, 1000} {
+		t.Run(fmt.Sprintf("portable/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, false)
+			if got := len(New().Plan(s).Starts); got != 24 {
+				t.Fatalf("placed %d jobs, want 24 starts", got)
+			}
+			checkPassAllocations(t, s, 225)
+		})
+		t.Run(fmt.Sprintf("portable accelerators/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, true)
+			p := New().Plan(s)
+			if len(p.Starts) != 12 || startOf(p, "job-0001") == nil {
+				t.Fatalf("scarce job or available accelerator left idle: %+v", p.Starts)
+			}
+			checkPassAllocations(t, s, 550)
+		})
+	}
 }
 
-func checkPassSpeed(t *testing.T, s contract.Snapshot) {
+func portableSnapshot(n int, accelerator bool) contract.Snapshot {
+	var machines []contract.MachineView
+	for i := range 12 {
+		id := fmt.Sprintf("worker-%02d", i)
+		switch {
+		case !accelerator:
+			machines = append(machines, node(id, 32, 64))
+		case i == 0:
+			machines = append(machines, node(id, 32, 64, card{"cuda:0", "cuda", 16}))
+		default:
+			machines = append(machines, node(id, 32, 64, card{"xpu:0", "xpu", 16}))
+		}
+	}
+	var jobs []contract.JobView
+	for i := range n {
+		id := fmt.Sprintf("job-%04d", i)
+		j := cpuJob(id, 1, 2)
+		if accelerator {
+			j = cardJob(id, "cuda", 1, 1, 2, 16)
+			if i != 1 {
+				xpu := j.Variants[0]
+				xpu.Target.Platform = "xpu"
+				j.Variants = append(j.Variants, xpu)
+			}
+		}
+		jobs = append(jobs, j)
+	}
+	return snapshot(machines, jobs...)
+}
+
+func checkPassAllocations(t *testing.T, s contract.Snapshot, limit float64) {
+	t.Helper()
+	allocs := testing.AllocsPerRun(3, func() { New().Plan(s) })
+	perJob := allocs / float64(len(s.Jobs))
+	if perJob > limit {
+		t.Fatalf("%.1f allocations per job, want at most %.0f", perJob, limit)
+	}
+	t.Logf("%.1f allocations per job", perJob)
+}
+
+func checkMixedPassAllocations(t *testing.T, s contract.Snapshot) {
 	t.Helper()
 	queued := 0
 	for _, j := range s.Jobs {
@@ -333,19 +396,7 @@ func checkPassSpeed(t *testing.T, s contract.Snapshot) {
 	if queued < 500 {
 		t.Fatalf("only %d queued jobs", queued)
 	}
-	res := testing.Benchmark(func(b *testing.B) {
-		for range b.N {
-			New().Plan(s)
-		}
-	})
-	limit := 20 * time.Millisecond
-	if raceEnabled {
-		limit *= 20 // the race detector slows this pure loop by about an order of magnitude
-	}
-	if per := time.Duration(res.NsPerOp()); per > limit {
-		t.Fatalf("%d queued jobs on 12 machines: %v per pass, want under %v", queued, per, limit)
-	} else {
-		t.Logf("%d queued jobs on 12 machines: %v, %d allocations, %d bytes per pass",
-			queued, per, res.AllocsPerOp(), res.AllocedBytesPerOp())
-	}
+	// Both mixed snapshots use about 90 allocations per job. Leave headroom
+	// for allocator variation while detecting extra placement work.
+	checkPassAllocations(t, s, 110)
 }

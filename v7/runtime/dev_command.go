@@ -66,6 +66,7 @@ func (member *launchMember) waitDevCommand(lost <-chan struct{}) (int, error) {
 	}
 	stopErr := member.signal(syscall.SIGKILL)
 	<-member.done
+	stopErr = errors.Join(stopErr, member.confirmSignals())
 	waitErr := member.cmd.Wait()
 	if err := errors.Join(member.observeErr, stopErr); err != nil {
 		return 1, err

@@ -38,27 +38,53 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 		if err := r.start(); err != nil {
 			t.Fatal(err)
 		}
+		r.observeAsync()
 		t.Cleanup(func() {
 			stdin.Close()
+			<-r.done
+			if r.observeErr != nil {
+				t.Error(r.observeErr)
+			}
 			cmd.Wait()
 		})
-		return r, func() {
-			stdin.Close()
-			if err := r.observe(); err != nil {
-				t.Fatal(err)
-			}
-		}
+		return r, func() { stdin.Close() }
 	}
 	leader, exitLeader := startCat(0)
 	pgid := leader.cmd.Process.Pid
-	_, exitPeer := startCat(pgid)
+	if exitingLeader(pgid) {
+		t.Fatal("signal denial on a live leader must fail immediately")
+	}
+	peer, exitPeer := startCat(pgid)
 	exitLeader()
-	if launchGroupGone(pgid, syscall.EPERM) {
+	<-leader.done
+	if exitingLeader(pgid) || launchGroupGone(pgid, syscall.EPERM) {
 		t.Fatal("ignored a permission failure with a live group member")
 	}
+	leader.checkExit = true
+	if !errors.Is(leader.confirmSignals(), syscall.EPERM) {
+		t.Fatal("a deferred denial needs proof that every member exited")
+	}
 	exitPeer()
+	<-peer.done
+	leader.checkExit = true
+	if err := leader.confirmSignals(); err != nil {
+		t.Fatalf("zombie-only group failed deferred confirmation: %v", err)
+	}
 	if err := leader.signal(0); err != nil {
 		t.Fatalf("zombie-only group failed the final signal check: %v", err)
+	}
+
+	// Early teardown can reach final confirmation before the observer.
+	last, exitLast := startCat(0)
+	last.checkExit = true
+	exitLast()
+	if err := last.confirmSignals(); err != nil {
+		t.Fatalf("confirmed before the leader became waitable: %v", err)
+	}
+	select {
+	case <-last.done:
+	default:
+		t.Fatal("confirmation returned before the exit observer")
 	}
 }
 
@@ -969,9 +995,19 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
 			got.ExecutionCause == nil || *got.ExecutionCause != refusal.Cause || got.Hold == nil ||
-			got.Hold.Scope != "m1" || got.Hold.By == nil || !got.Hold.By.Equal(clock.Now().Add(contract.EnvironmentRetryDelay)) {
+			got.Hold.Code != contract.ReasonLaunchFailure || got.Hold.Owner != contract.OwnerOperator ||
+			got.Hold.Scope != "m1" || got.Hold.By != nil || got.Hold.Clears == "" || got.Hold.Next == "" {
 			t.Fatalf("layout refusal did not settle as a machine wait: state=%s retries=%d losses=%d cause=%+v hold=%+v",
 				got.State, got.InfrastructureRetries, got.Losses, got.ExecutionCause, got.Hold)
+		}
+		// Elapsed time alone cannot repair a protected-storage overlap.
+		clock.Advance(contract.EnvironmentRetryDelay)
+		checkin("m1")
+		tick()
+		for _, directive := range checkin("m1") {
+			if directive.Action == contract.ActStart && directive.Ref.Job == job.ID {
+				t.Fatalf("unchanged layout was re-offered after the old retry delay: %+v", directive.Ref)
+			}
 		}
 		checkin("m2")
 		tick()
@@ -1041,8 +1077,18 @@ func TestDarwinSearchGrantsWithPrivateACL(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err := darwinCheckSearchGrants(grants, []string{private})
-		wantRefused := acl == "group:everyone allow search"
+		info, err := os.Stat(private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allows := acl == "group:everyone allow search"
+		if darwinACLCannotGrant(private, info) == allows {
+			t.Fatalf("unexpected effective grant for ACL %q", acl)
+		}
+		// Inside a fleet job the directory itself belongs to a job
+		// account. Even an owner-only directory cannot protect it.
+		err = darwinCheckSearchGrants(grants, []string{private})
+		wantRefused := allows || os.Geteuid() >= 1<<30
 		if (err != nil) != wantRefused {
 			t.Fatalf("private directory with ACL entry %q: %v", acl, err)
 		}

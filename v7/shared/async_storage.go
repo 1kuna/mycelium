@@ -77,6 +77,7 @@ func (l *diskLane) push(job diskRequest) error {
 }
 
 type asyncStorage struct {
+	appliedAt             time.Time
 	owner                 *commandOwner
 	index                 *raftIndex
 	disk                  *logStore
@@ -214,6 +215,7 @@ func (s *asyncStorage) submitDurable() error {
 				return err
 			}
 		}
+		s.appliedAt = time.Now()
 		if err := s.applyLane.push(job); err != nil {
 			return err
 		}
@@ -335,7 +337,7 @@ func (s *asyncStorage) arm() {
 }
 
 func openAsync(ctx context.Context, cfg Config, disk *logStore, m *preparedMember, send func(pb.Message) error) (*asyncStorage, error) {
-	if cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 || send == nil || disk.segments == nil || m.files != disk.segments || m.replay == nil {
+	if cfg.Clock == nil || cfg.Disconnect == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 || send == nil || disk.segments == nil || m.files != disk.segments || m.replay == nil {
 		return nil, ErrInvalidBootstrap
 	}
 	if err := disk.recoverApplied(ctx, m.data); err != nil {

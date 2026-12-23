@@ -11,6 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
+	Pipeline      *PipelineMember              `json:"pipeline,omitempty"`
+	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+
 	Opening              *contract.Opening `json:"opening,omitempty"`
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
@@ -23,6 +26,7 @@ type Job struct {
 	Revision     uint64            `json:"revision"`
 	Queued       time.Time         `json:"queued"`
 	WaitingSince time.Time         `json:"waiting_since"`
+	Priority     string            `json:"priority,omitempty"`
 	Front        int               `json:"front,omitempty"`
 	Fingerprint  string            `json:"fingerprint,omitempty"`
 	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
@@ -38,11 +42,10 @@ type Job struct {
 	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
-	Refused map[string]int `json:"refused,omitempty"`
-	// Preparation and launch share one retry deadline per worker. Older
-	// headroom waits have the deadline alone.
-	EnvironmentHeadroomUntil map[string]time.Time `json:"environment_headroom_until,omitempty"`
-	RetryReasons             map[string]string    `json:"retry_reasons,omitempty"`
+	Refused        map[string]int                               `json:"refused,omitempty"`
+	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
+	RAMRetries     map[string]contract.RAMRetry                 `json:"ram_retries,omitempty"`
+	DiskRetries    map[string]contract.DiskRetry                `json:"disk_retries,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
@@ -51,9 +54,8 @@ type Job struct {
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
 	// StartWait pauses the relative production window for capacity or a build.
-	StartWait           *time.Time           `json:"start_wait,omitempty"`
-	StartBuildWait      *BuildWait           `json:"start_build_wait,omitempty"`
-	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"` // queue cutoff for each required recipe, across receipts
+	StartWait      *time.Time `json:"start_wait,omitempty"`
+	StartBuildWait *BuildWait `json:"start_build_wait,omitempty"`
 
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
@@ -81,6 +83,15 @@ type Job struct {
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
 	PiecesRan  bool                      `json:"pieces_ran,omitempty"` // a finished fan-out: some piece ever started
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
+}
+
+// PipelineMember links a stage's ordinary resident jobs and logical item jobs.
+type PipelineMember struct {
+	contract.PipelineJob
+	Index  int                      `json:"index"`
+	Units  int                      `json:"units,omitempty"`
+	Inputs []string                 `json:"inputs,omitempty"`
+	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
@@ -120,6 +131,18 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
+	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
+	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
+	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`
+	CacheOutputs          bool              `json:"cache_outputs,omitempty"`
+	DeviceIdentities      map[string]string `json:"device_identities,omitempty"`
+	PipelineFingerprints  map[string]string `json:"pipeline_fingerprints,omitempty"`
+
+	PipelineParent     string     `json:"pipeline_parent,omitempty"`
+	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
+	PipelineDispatched bool       `json:"pipeline_dispatched,omitempty"`
+
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
@@ -146,7 +169,10 @@ type Attempt struct {
 	Resumable     bool                             `json:"resumable,omitempty"`
 
 	GrantedAt         time.Time                    `json:"granted_at"`
+	ForecastStart     time.Time                    `json:"forecast_start,omitzero"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
+	WorkerStartedAt   *time.Time                   `json:"worker_started_at,omitempty"`
+	RunBeforeReport   time.Duration                `json:"run_before_report,omitempty"`
 	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
 	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
@@ -162,6 +188,7 @@ type Attempt struct {
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
+	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
@@ -170,7 +197,10 @@ type Attempt struct {
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
 	WorkerStopAt      time.Time                    `json:"worker_stop_at,omitzero"` // first queue observation of a worker-local stop
 	WorkerStopGrace   time.Duration                `json:"worker_stop_grace,omitempty"`
-	Replacement       *ReplacementStop             `json:"replacement,omitempty"` // placement hold survives changes to Stop
+
+	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
+
+	Replacement *ReplacementStop `json:"replacement,omitempty"` // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -219,7 +249,7 @@ type Submission struct {
 // without its key and authoring origin. An identical repeat under the same
 // key returns the bound job; a different fingerprint is a conflict.
 func Fingerprint(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin = "", ""
+	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -231,13 +261,15 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	DiskBytes     uint64      `json:"disk_bytes,omitempty"`
-	ID            string      `json:"id"`
-	Key           string      `json:"key"`
-	Deadline      time.Time   `json:"deadline"`                // fixed when the queue issues the receipt
-	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
-	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool        `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint   string        `json:"fingerprint,omitempty"`
+	BuildElapsed  time.Duration `json:"build_elapsed,omitempty"`
+	DiskBytes     uint64        `json:"disk_bytes,omitempty"`
+	ID            string        `json:"id"`
+	Key           string        `json:"key"`
+	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
+	Recovering    bool          `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
+	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
 
 // End stops the build's progress now. The receipt stays until the next plan
@@ -247,6 +279,7 @@ func (p Preparation) End(now time.Time) *Preparation {
 		p.ProgressUntil = now
 	}
 	p.Ended = true
+	p.Recovering = false
 	return &p
 }
 
@@ -264,13 +297,10 @@ type BuildWait struct {
 }
 
 // BuildProgress is the last instant covered by this exact preparation
-// receipt. Expiry of either progress evidence or the recipe ends the wait.
+// receipt. Expiry of progress evidence ends the wait.
 func (j *Job) BuildProgress(p *Preparation) *time.Time {
 	if p == nil || j.StartBuildWait == nil || p.ID != j.StartBuildWait.Receipt {
 		return nil
-	}
-	if until, ok := j.BuildPauseDeadlines[p.Key]; ok && until.Before(p.ProgressUntil) {
-		return &until
 	}
 	return &p.ProgressUntil
 }
@@ -295,41 +325,19 @@ func (t *Tx) ExtensionsInRegistrationOrder(fn func(contract.Extension)) error {
 	})
 }
 
-// ProductionExtensionUses reads past runs for live or recently finished
-// jobs. The finish and live indexes bound the job scan at queue startup.
-func (t *Tx) ProductionExtensionUses(since time.Time, fn func(string, time.Time)) error {
-	rows, err := t.tx.Query(`
-		SELECT json_extract(j.data, '$.spec.extension_digest'), json_extract(a.data, '$.ended_at')
-		FROM jobs j JOIN attempts a ON a.job = j.id
-		WHERE (j.finished > ? OR j.live = 1)
-		  AND json_extract(j.data, '$.spec.class') = 'production'
-		  AND json_extract(j.data, '$.spec.extension_digest') <> ''
-		  AND json_extract(a.data, '$.started_at') IS NOT NULL
-		  AND json_extract(a.data, '$.ended_at') IS NOT NULL`, since.UnixNano())
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var digest, ended string
-		if err := rows.Scan(&digest, &ended); err != nil {
-			return err
-		}
-		at, err := time.Parse(time.RFC3339Nano, ended)
-		if err != nil {
-			return err
-		}
-		if at.After(since) {
-			fn(digest, at)
-		}
-	}
-	return rows.Err()
+// CachedResult identifies an accepted execution and, for a gather, the
+// piece whose outputs are addressed through the logical parent.
+type CachedResult struct {
+	contract.AttemptRef
+	Parent string `json:"parent,omitempty"`
+	Piece  string `json:"piece,omitempty"`
 }
 
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
+	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`

@@ -122,6 +122,13 @@ func completionLane(target string, supersedesCutoff time.Time) webhookLane {
 const completionNotSuperseded = `NOT EXISTS (SELECT 1 FROM jobs
 	WHERE ` + supersedesJob + ` = +completion_deliveries.id AND (live = 1 OR finished >= :supersedes_cutoff))`
 
+// CompletionSuperseded uses the same indexed replacement lookup as delivery.
+func (t *Tx) CompletionSuperseded(id string, cutoff time.Time) (bool, error) {
+	var found bool
+	err := t.tx.QueryRow("SELECT EXISTS (SELECT 1 FROM jobs WHERE "+supersedesJob+" = ? AND (live = 1 OR finished >= ?))", id, cutoff.UnixNano()).Scan(&found)
+	return found, err
+}
+
 type CompletionHead struct {
 	Job     Job
 	Outcome contract.WebhookOutcome
@@ -184,13 +191,20 @@ func (t *Tx) CompletionHeads(now time.Time, retention time.Duration) ([]Completi
 	return heads, next, rows.Err()
 }
 
-func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (int, error) {
-	var count int
-	err := t.tx.QueryRow("SELECT count(*) FROM "+CompletionDeliveries+" WHERE "+completionPending+
-		" AND "+completionFailed+" AND finished > :cutoff AND "+completionNotSuperseded,
+func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (contract.WebhookRetries, error) {
+	return t.retryCauses("SELECT coalesce(json_extract(data, '$.error'), ''), count(*) FROM "+CompletionDeliveries+" WHERE "+completionPending+
+		" AND "+completionFailed+" AND finished > :cutoff AND "+completionNotSuperseded+" GROUP BY 1",
 		sql.Named("cutoff", webhookTimeKey(now.Add(-min(retention, contract.WebhookRetention)))),
-		sql.Named("supersedes_cutoff", now.Add(-retention).UnixNano())).Scan(&count)
-	return count, err
+		sql.Named("supersedes_cutoff", now.Add(-max(retention, contract.WebhookRetention)).UnixNano()))
+}
+
+// RetainsCompletion protects receipts for reopened jobs and completions
+// still within the webhook window.
+func (t *Tx) RetainsCompletion(id string, cutoff time.Time) (bool, error) {
+	var retained bool
+	err := t.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM completion_deliveries
+		WHERE id=? AND (finished IS NULL OR finished>?))`, id, webhookTimeKey(cutoff)).Scan(&retained)
+	return retained, err
 }
 
 // ExpireCompletions prunes the durable receipts after the full webhook

@@ -3,7 +3,9 @@ package runtime
 /*
 #include <libproc.h>
 #include <sys/acl.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -85,6 +87,32 @@ import (
 )
 
 const sandboxExec = "/usr/bin/sandbox-exec"
+const workingOnExit = C.P_WEXIT
+
+// NOTE_EXIT can arrive while Darwin is still making the child waitable.
+// Keep the leader unreaped to reserve its PID through the last group signal.
+func (r *launchMember) observe() error {
+	var info C.siginfo_t
+	for {
+		result, err := C.waitid(C.P_PID, C.id_t(r.cmd.Process.Pid), &info, C.WEXITED|C.WNOWAIT)
+		if result == 0 {
+			switch info.si_code {
+			case C.CLD_EXITED, C.CLD_KILLED, C.CLD_DUMPED:
+				return nil
+			}
+			// Darwin can report CLD_STOPPED even with only WEXITED set.
+			// WNOWAIT preserves that event. Block on NOTE_EXIT before
+			// confirming waitability, so a frozen job stays frozen.
+			if err := waitExit(r.cmd.Process.Pid, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
 
 func darwinProcessPath(pid int) string {
 	var name [C.PROC_PIDPATHINFO_MAXSIZE]C.char

@@ -51,12 +51,22 @@ const WaitSeconds = 25
 
 // Wait long-polls for any listed job's revision to pass its After value.
 func (c *Client) Wait(ctx context.Context, w contract.WaitRequest) (contract.WaitReply, error) {
+	return c.wait(ctx, w, false)
+}
+
+// WaitSnapshot reads current job states once. A supplementary read must
+// not delay an already actionable result through a queue outage.
+func (c *Client) WaitSnapshot(ctx context.Context, ids []string) (contract.WaitReply, error) {
+	return c.wait(ctx, contract.WaitRequest{IDs: ids}, true)
+}
+
+func (c *Client) wait(ctx context.Context, w contract.WaitRequest, once bool) (contract.WaitReply, error) {
 	var reply contract.WaitReply
 	body, err := json.Marshal(w)
 	if err != nil {
 		return reply, err
 	}
-	r := request{method: http.MethodPost, path: "/api/wait", body: body, replay: true, hold: time.Duration(w.Seconds) * time.Second}
+	r := request{method: http.MethodPost, path: "/api/wait", body: body, replay: true, singleAttempt: once, hold: time.Duration(w.Seconds) * time.Second}
 	return reply, c.do(ctx, r, &reply)
 }
 
@@ -64,6 +74,12 @@ func (c *Client) Wait(ctx context.Context, w contract.WaitRequest) (contract.Wai
 func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	var ack contract.Cancellation
 	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
+}
+
+// WithdrawReplica releases an ungranted replica, leaving a racing grant intact.
+func (c *Client) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	var ack contract.Cancellation
+	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/withdraw-replica"), replay: true}, &ack)
 }
 
 func (c *Client) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
@@ -119,11 +135,36 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 		return reply, err
 	}
 	// Only the worker can mark a retried inventory stale, including after a 429.
-	var header http.Header
+	header := make(http.Header)
 	if in.TerminalGeneration != "" {
-		header = http.Header{contract.TerminalGenerationHeader: []string{in.TerminalGeneration}}
+		header.Set(contract.TerminalGenerationHeader, in.TerminalGeneration)
 	}
-	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: in.Round != 0}, &reply)
+	if in.DeliveryNumber != 0 {
+		header.Set(contract.CheckinDeliveryHeader, in.DeliverySession+"/"+strconv.FormatUint(in.DeliveryNumber, 10))
+	}
+	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: true}, &reply)
+}
+
+// WatchCheckins runs independently of the worker's control exchanges.
+// A queue without hints, or a lost connection, leaves the timer in charge.
+func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, wake func()) {
+	body, _ := json.Marshal(id)
+	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait}
+	for ctx.Err() == nil {
+		var early bool
+		if err := c.do(ctx, r, &early); err != nil {
+			if !r.queueUnavailable(err) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+		} else if early {
+			wake()
+		}
+	}
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {
@@ -141,4 +182,14 @@ func (c *Client) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 
 func (c *Client) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	return c.worker(ctx, "/api/workers/sleep", n, nil)
+}
+
+func (c *Client) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
+	var out contract.PipelineLeases
+	err := c.worker(ctx, "/api/workers/pipeline/pull", r, &out)
+	return out, err
+}
+
+func (c *Client) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
+	return c.worker(ctx, "/api/workers/pipeline/settle", r, nil)
 }

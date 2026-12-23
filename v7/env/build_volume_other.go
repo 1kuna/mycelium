@@ -5,6 +5,7 @@ package env
 import (
 	"context"
 	"errors"
+	"os/exec"
 
 	"mycelium/v7/contract"
 )
@@ -15,7 +16,7 @@ const buildVolumeBacking = "staging"
 
 func buildVolumeDependencyProblem() string { return errBuildVolumeUnsupported.Error() }
 
-func createBuildVolume(context.Context, string, string, uint64, contract.DiskReservation) error {
+func createBuildVolume(context.Context, string, string, uint64, contract.DiskReservation, func(*exec.Cmd) error) error {
 	return errBuildVolumeUnsupported
 }
 

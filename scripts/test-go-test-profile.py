@@ -1,7 +1,9 @@
 """The profile supplies a timeout, permits overrides and preserves Go's exit.
-Gate and test runs keep the shared Go build cache bounded (#2655)."""
+Gate and test runs keep the shared Go build cache bounded (#2655) and report
+test cost: slowest tests and, on Linux, each package's disk writes (#3352)."""
 import fcntl
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -121,7 +123,7 @@ esac
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for tool in ('git', 'uv'):
+            for tool in ('git', 'uv', 'python3.11'):
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
@@ -153,6 +155,12 @@ esac
             self.assertEqual(run.returncode, 7, run.stderr)
             self.assertFalse((root / 'gate-result.txt').exists())
             self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full execution: exit 7\n')
+            (root / 'python3.11').write_text('#!/bin/sh\nexit 9\n')
+            run = subprocess.run(['bash', str(script)], cwd=root,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 9, run.stderr)
+            self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full setup: exit 9\n')
 
     def test_missing_tools_are_reported_before_go_runs(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
@@ -274,6 +282,23 @@ esac
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("absolute scratch directory", run.stderr)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin release slot')
+    def test_worker_release_uses_scratch_for_sandbox_slot(self):
+        runner = Path(__file__).resolve().with_name('gate-go-cache.py')
+        sandbox = """
+import pwd, runpy, sys, types
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir='/var/empty')
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, MYCE_JOB_ID='fixture', MYCE_SCRATCH_DIR=folder)
+            env.pop('GATE_DARWIN_SLOT_DIR', None)
+            command = [sys.executable, '-c', sandbox, runner, '--test-slot', 'true']
+            run = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue((Path(folder) / 'test-slots/mycelium-test-slot').is_file())
+
     def test_next_gate_trims_after_sigterm(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')
         with tempfile.TemporaryDirectory() as folder:
@@ -307,6 +332,7 @@ signal.pause()
             env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
             use_selected = r"""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -336,6 +362,87 @@ subprocess.run([exe], check=True)
                     output, _ = owner.communicate('x', timeout=30)
             self.assertEqual(owner.returncode, 0, output)
             self.assertFalse(selected.exists(), output)
+
+
+FIXTURE = {
+    'go.mod': 'module mycelium\n\ngo 1.25\n',
+    'disk/disk_test.go': '''package disk
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWrites(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.Write(make([]byte, 8<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFails(t *testing.T) { t.Fatal("named failure") }
+''',
+    'slow/slow_test.go': '''package slow
+
+import (
+	"testing"
+	"time"
+)
+
+func TestSlow(t *testing.T) { time.Sleep(300 * time.Millisecond) }
+''',
+}
+
+
+class GateTestCostTests(unittest.TestCase):
+    def test_real_go_run_reports_slowest_tests_and_package_writes(self):
+        scripts = Path(__file__).resolve().parent
+        linux = Path('/proc/self/io').exists()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, text in FIXTURE.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            report, step = root / 'failures.txt', root / 'step.md'
+            wrapper = ['-exec', str(scripts / 'gate-test-io.py')] if linux else []
+            go = subprocess.Popen(['go', 'test', '-json', '-count=1', *wrapper, './disk', './slow'],
+                                  cwd=root, stdout=subprocess.PIPE)
+            env = dict(os.environ, GATE_FAILURE_REPORT=str(report), GITHUB_STEP_SUMMARY=str(step))
+            proof = subprocess.run([sys.executable, scripts / 'gate-test-output.py', './disk', './slow'],
+                                   stdin=go.stdout, env=env, capture_output=True, text=True, timeout=300)
+            go.stdout.close()
+            self.assertEqual(go.wait(timeout=60), 1)
+            self.assertEqual(proof.returncode, 1, proof.stderr)
+            self.assertEqual(report.read_text(), 'mycelium/disk: failed (TestFails)\n')
+            self.assertNotIn('gate-test-io:', proof.stdout)
+            summary = proof.stdout.split('\n== test cost ==\n')[1].splitlines()
+            self.assertEqual(step.read_text(), '```\n' + '\n'.join(summary) + '\n```\n')
+            self.assertEqual(summary[0], 'slowest 3 of 3 top-level tests (wall seconds; parallel tests overlap):')
+            # Under contention file.Sync can take longer than the deliberate sleep.
+            times = {}
+            for row in summary[1:4]:
+                self.assertRegex(row, r'^ *\d+\.\d{2}s  \S+ \S+$')
+                seconds, name = row.strip().split('s  ', 1)
+                times[name] = float(seconds)
+            self.assertEqual(set(times), {'mycelium/slow TestSlow', 'mycelium/disk TestWrites', 'mycelium/disk TestFails'})
+            self.assertGreaterEqual(times['mycelium/slow TestSlow'], 0.3)
+            self.assertEqual(list(times.values()), sorted(times.values(), reverse=True))
+            if not linux:
+                self.assertEqual(len(summary), 4, proof.stdout)
+                return
+            self.assertIn('largest disk writes for 2 of 2 packages', summary[4])
+            disk, slow = summary[5:]
+            written = re.match(r' *([\d.]+) MiB written, .* mycelium/disk$', disk)
+            self.assertTrue(written and float(written[1]) >= 8, disk)
+            self.assertRegex(slow, r' 0\.\d MiB written, .* mycelium/slow$')
 
 
 if __name__ == '__main__':

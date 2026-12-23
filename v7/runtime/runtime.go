@@ -35,7 +35,10 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -133,6 +136,14 @@ func busyResource(err error) bool {
 		errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
 }
 
+func descriptorCapacityError(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
+
+func executableSharingError(err error) bool {
+	return errors.Is(err, syscall.ETXTBSY)
+}
+
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, launchError(err, launchUnavailable)
@@ -169,6 +180,20 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
+	if p.needsAttachment() {
+		// Keep the attempt tree and all its views pinned even if this
+		// worker re-execs before the supervisor can record normal custody.
+		lease, err := os.Open(s.Dirs.Root)
+		if err != nil {
+			return nil, err
+		}
+		defer lease.Close()
+		if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			return nil, fmt.Errorf("lease environment attachment: %w", err)
+		}
+		leases = append(leases, lease)
+	}
+
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
 		return nil, err
@@ -181,7 +206,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	data, err := json.Marshal(p)
 	if err == nil {
-		err = writeFileAtomic(planPath(s.Dirs.Root), data)
+		err = localfs.WriteDurable(planPath(s.Dirs.Root), data)
 	}
 	if err == nil && p.Policy.JobUser != "" {
 		err = grantLaunchPlan(p)
@@ -222,32 +247,10 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		// installer output and the public exit cause.
 		cmd.Stderr = os.Stderr
 	}
-	out, err := cmd.StdoutPipe()
+	out, hold, exitR, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
 		return nil, err
-	}
-	// The supervisor waits for durable custody before allowing any payload
-	// to run. Attach environment mounts first so setup can refuse safely.
-	hold, err := cmd.StdinPipe()
-	if err != nil {
-		g.close()
-		return nil, err
-	}
-	// The supervisor sends this process the exit on its own pipe, so a disk
-	// too full for its record file never hides the command's exit from us.
-	exitR, exitW, err := os.Pipe()
-	if err != nil {
-		g.close()
-		return nil, err
-	}
-	cmd.ExtraFiles = append(append([]*os.File{exitW}, mounts...), leases...)
-	err = cmd.Start()
-	exitW.Close()
-	if err != nil {
-		exitR.Close()
-		g.close()
-		return nil, launchError(fmt.Errorf("runtime: start supervisor: %w", err), launchUnavailable)
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
@@ -255,6 +258,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
+		defer out.Close()
 		relay(out, s.Logs)
 	}()
 	abort := func(err error) (contract.Process, error) {
@@ -287,7 +291,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
-	var exits io.ReadCloser = exitR
+	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
+	proc.exits = exitR
+	if s.Observe != nil {
+		s.Observe(proc)
+	}
 	if p.needsAttachment() {
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
@@ -296,47 +304,111 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if err != nil {
 			return abort(err)
 		}
-		exits = stream
+		proc.exits = stream
 	}
-	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
-	proc.exits = exits
-	if s.Observe != nil {
-		s.Observe(proc)
+	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
+		_, err := io.WriteString(hold, goAhead)
+		return err
+	}); err != nil {
+		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))
 	}
-	if s.Record != nil {
-		if err := s.Record(proc.Custody()); err != nil {
-			return abort(fmt.Errorf("runtime: record custody: %w", err))
-		}
-	}
-	if _, err := io.WriteString(hold, goAhead); err != nil {
-		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
-	}
-	// For a disposable attempt Cmd.Wait owns the write end until exit.
+	// A disposable attempt keeps the write end until exit.
 	// A crash closes it in the kernel, even if no cleanup code runs.
 	if !r.cfg.Disposable {
 		hold.Close()
 	}
+	// The relay owns its pipe independently of cmd.Wait. Publish tree exit
+	// as soon as cleanup completes, but keep Done behind the last log byte.
+	proc.drained = relayed
 	go proc.watch(func() error {
-		<-relayed // Wait closes the pipe: read it to the end first
+		if r.cfg.Disposable {
+			defer hold.Close()
+		}
 		return cmd.Wait()
 	})
 	return proc, nil
 }
 
+// The supervisor receives the authorization on stdin and sends the exit on
+// a separate pipe. Own all ends until Start so a partial allocation can be
+// unwound immediately, without waiting for the file finalizers to free capacity.
+func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit *os.File, err error) {
+	var pipes [3][2]*os.File
+	for i := range pipes {
+		r, w, err := openPipe()
+		if err != nil {
+			for _, earlier := range pipes[:i] {
+				earlier[0].Close()
+				earlier[1].Close()
+			}
+			return nil, nil, nil, supervisorDescriptorError(err)
+		}
+		pipes[i] = [2]*os.File{r, w}
+	}
+	out, stdout := pipes[0][0], pipes[0][1]
+	stdin, hold := pipes[1][0], pipes[1][1]
+	exit, exitChild := pipes[2][0], pipes[2][1]
+	cmd.Stdout, cmd.Stdin = stdout, stdin
+	cmd.ExtraFiles = append(append([]*os.File{exitChild}, mounts...), leases...)
+	err = cmd.Start()
+	stdout.Close()
+	stdin.Close()
+	exitChild.Close()
+	if err != nil {
+		out.Close()
+		hold.Close()
+		exit.Close()
+		return nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
+	}
+	return out, hold, exit, nil
+}
+
+// OverlayViewsIdle checks for mount creators or supervisors in the handoff
+// window before a preparation or main process has journaled its custody.
+func (r *Runner) OverlayViewsIdle(root string) error {
+	dir, err := os.Open(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("environment views may still be attached: %w", err)
+	}
+	return nil
+}
+
 // The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
-func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser, error) {
+func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
+	io.ReadCloser
+	SetReadDeadline(time.Time) error
+}) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pipe.SetReadDeadline(time.Now()) })
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = pipe.SetReadDeadline(time.Now())
+		close(cancelled)
+	})
 	reader := bufio.NewReader(pipe)
 	line, err := reader.ReadSlice('\n')
-	stop()
+	if !stop() {
+		<-cancelled
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: "launch_unavailable",
+				Reason: "the supervisor did not finish attaching the environment",
+			}, Err: err}
+		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
 	if string(line) != attachmentReady {

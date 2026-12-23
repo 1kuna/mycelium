@@ -14,12 +14,12 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// untarFile unpacks a tar (gzip when gz) into dest, writing at most limit
+// UntarFile unpacks a tar (gzip when gz) into dest, writing at most limit
 // bytes of file content. Every write goes through an os.Root, so no entry
 // can land outside dest, even through a symlink an earlier entry made;
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
-func untarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
+func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
 	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
 		return err

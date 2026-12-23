@@ -19,7 +19,7 @@ type NASCopyBudget struct {
 	chunk int
 }
 
-// NewNASCopyBudget returns a shared budget, or nil when pacing is disabled.
+// NewNASCopyBudget paces background copies. A nonpositive rate disables pacing.
 func NewNASCopyBudget(bytesPerSecond int64, clock contract.Clock) *NASCopyBudget {
 	if bytesPerSecond <= 0 {
 		return nil
@@ -36,6 +36,34 @@ func (b *NASCopyBudget) reader(ctx context.Context, src io.Reader) io.Reader {
 		return r
 	}
 	return budgetReader{budget: b, src: r}
+}
+
+// PaceWrite shares the background copy allowance with a producer that
+// streams verified pages into a destination.
+func (b *NASCopyBudget) PaceWrite(ctx context.Context, dst io.Writer, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if b == nil {
+		return dst.Write(p)
+	}
+	var written int
+	for len(p) != 0 {
+		size := min(len(p), b.chunk)
+		if err := b.permit(ctx, size); err != nil {
+			return written, err
+		}
+		n, err := dst.Write(p[:size])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		if n != size {
+			return written, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return written, nil
 }
 
 type budgetReader struct {

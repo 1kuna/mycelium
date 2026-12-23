@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
+	"time"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
@@ -15,11 +17,19 @@ import (
 // Only the command executor can create a candidate. Receipt refers to
 // the private generation until this exact entry is committed and applied.
 type Candidate struct {
+	Timing    DecisionTiming
 	Facts     command.Facts
 	Seal      paged.Seal
 	Receipt   paged.Key
 	Duplicate bool
 	Result    json.RawMessage
+}
+
+// DecisionTiming is local evidence only. Cleanup is concurrent work that
+// finished during the call. Agreement runs from local confirmation until
+// application starts, including quorum and log persistence.
+type DecisionTiming struct {
+	Wait, Prepare, Agreement, Apply, Sync, Cleanup time.Duration
 }
 
 type CommandProgram struct {
@@ -29,6 +39,18 @@ type CommandProgram struct {
 }
 
 type stepObserver struct{}
+
+type checkinSpillCapability struct{}
+
+// RequireCheckinSpill checks all authenticated peers before a replicated
+// leader can spill a new round. Standalone execution has no peer gate,
+// and committed commands replay independently of the current connections.
+func RequireCheckinSpill(ctx context.Context) error {
+	if ready, ok := ctx.Value(checkinSpillCapability{}).(func() bool); ok && !ready() {
+		return fmt.Errorf("%w: check-in spill requires all peers to support it", ErrUnavailable)
+	}
+	return nil
+}
 
 // StepCompleted reports a durable checkpoint. Peer traffic, retries and
 // scheduling a new goroutine are not evidence of executor progress.

@@ -25,6 +25,9 @@ var idleWords = map[contract.JobState]string{
 
 // jobReason is the job's one current reason and its owner's next action.
 func jobReason(j contract.Job) (reason, next string) {
+	if c := j.ExecutionCause; j.State == contract.StateFailed && c != nil && c.Operation == "sidecar" && c.DetailCode != "" {
+		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
+	}
 	if h := j.Hold; h != nil {
 		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
 		if j.State.Terminal() {
@@ -66,7 +69,14 @@ func statusLine(j contract.Job) string {
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
 		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
-		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
+		if j.State == contract.StateQueued && c.BuildDiskReservationGrew() {
+			environment = clauses(". ", environment, fmt.Sprintf("Build reservation adjusted%s (%s). %s", c.BuildTiming(), c.DetailCode, contract.BuildReservationReason))
+		} else {
+			environment = clauses(". ", environment, fmt.Sprintf("Environment failure%s (%s): %s", c.BuildTiming(), c.DetailCode, oneLine(c.Reason)))
+		}
+	}
+	if j.Spec.JobPriority != "" {
+		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	for _, group := range j.PieceHolds {
@@ -82,7 +92,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
+	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
@@ -173,7 +183,8 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	for _, h := range slices.Sorted(maps.Keys(s.Hosts)) {
-		attention("host "+h+" is "+s.Hosts[h], "myce host status "+h)
+		host, _, _ := strings.Cut(h, "/")
+		attention("host "+h+" is "+s.Hosts[h], "myce host status "+host)
 	}
 	if d := s.Numbers.IdleWhileWaitingDefectSlotHours; d > 0 {
 		attention(fmt.Sprintf("idle while waiting: %.1f device or CPU pool hours with no legitimate reason", d), "myce status --sections idle")

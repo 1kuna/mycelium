@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -11,6 +12,10 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func processCapacityError(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EPROCLIM)
+}
 
 // Ask the kernel for this process's CodeDirectory hash. An upgrade can
 // replace the executable at its installed path while we are running.
@@ -181,9 +186,19 @@ func sameProcess(pid int, birth string) (bool, error) {
 // ReapInheritedChildren is currently only needed on Linux.
 func ReapInheritedChildren() error { return nil }
 
-func (r *launchMember) start() error   { return r.cmd.Start() }
-func (r *launchMember) observe() error { return waitExit(r.cmd.Process.Pid, "") }
-func (r *launchMember) release()       {}
+func (r *launchMember) start() error { return r.cmd.Start() }
+func (r *launchMember) release()     {}
+
+// Darwin can refuse a signal while the last process is already exiting.
+// Only defer the decision for the launcher's own, still-reserved leader.
+func exitingLeader(pgid int) bool {
+	k, err := unix.SysctlKinfoProc("kern.proc.pid", pgid)
+	if err != nil || k.Eproc.Pgid != int32(pgid) || k.Proc.P_flag&workingOnExit == 0 {
+		return false
+	}
+	pids, err := listPids(procPgrpOnly, uint32(pgid))
+	return err == nil && len(pids) == 1 && pids[0] == pgid
+}
 
 // Darwin's killpg1 skips zombies and returns EPERM when it finds no
 // signalable member. Keep the leader waitable to reserve the PGID and

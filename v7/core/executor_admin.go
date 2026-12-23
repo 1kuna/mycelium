@@ -54,6 +54,11 @@ func (a *adminInput) retryID() []byte {
 }
 
 type adminCommand struct {
+	returned               bool
+	importedRecipes        map[contract.AttemptRef]observationRecipes
+	importedRecipesPending bool
+
+	control              *plannerState
 	op                   command.Op
 	key                  string
 	literal, projectJSON string
@@ -68,10 +73,14 @@ type adminCommand struct {
 	files                []contract.FileRef
 	outputs, kept        []string
 	checkpoint           []string
+	dependencies         map[uint64]contract.FileManifest // selected during this execution
 	event                command.Event
 	custodyBase          *custodyBase
+	pipelineJobs         []pipelineDefinition
+	pipelineEdits        []byte
+	pipelineCascade      bool
+	pipelineOutputs      contract.FileManifest
 	planning             *planExecution
-	held                 map[string]bool
 	finished             *finishedJobs // finished-job index at base
 	base                 uint64
 }
@@ -148,22 +157,47 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		if in.Op == command.Prune {
 			want.Phase, want.Ordinal = in.Event.Phase, in.Event.Ordinal
+			if want.Phase == pruneCheckpointPayloads {
+				want.Digest = in.Event.Digest
+				if want.Ordinal == 0 || want.Cutoff != 0 || want.Digest == [32]byte{} {
+					return nil, command.ErrFormat
+				}
+			}
 		}
-		if in.Event != want || want.Phase >= prunePhases {
+		if in.Event != want || in.Op == command.Prune && !validPrunePhase(want.Phase) {
 			return nil, command.ErrFormat
 		}
 		method, canonical = "maintenance", in.Event
+	case command.RenewFileRetention:
+		var batch fileRenewalBatch
+		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "renew-file-retention", batch, batch
+	case command.UpgradeFileSweep:
+		var upgrade legacySweepUpgrade
+		if err := decode(&upgrade); err != nil || in.Epoch != 0 || !upgrade.valid() {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "upgrade-file-sweep", upgrade, upgrade
+	case command.SettleLegacyReplacement:
+		var result legacyReplacementResult
+		if err := decode(&result); err != nil || in.Epoch != 0 || !contract.ValidSHA(result.SHA) || result.Generation == removedGeneration {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "settle-legacy-replacement", result, result
 	case command.CondemnFiles:
-		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff}) || in.Event.Cutoff == 0 {
+		var expiry fileExpiry
+		if err := decode(&expiry); err != nil || in.Epoch != 0 || !expiry.valid() {
 			return nil, command.ErrFormat
 		}
-		method, canonical = "condemn", in.Event
+		method, canonical, a.value = "condemn-files", expiry, expiry
 	case command.FinishFileSweep:
-		r := in.Event
-		if r.Revision == 0 || r.Ordinal == 0 || r.Phase > 1 || r.Attempt != 0 || r.Cutoff != 0 || r.Phase == 1 && (r.Success != 0 || r.Digest != [32]byte{}) {
+		var batch reclaimedFiles
+		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
 			return nil, command.ErrFormat
 		}
-		method, canonical = "unlink", r
+		method, canonical, a.value = "unlink", batch, batch
 	case command.FileStored, command.FileReused:
 		var ref contract.FileRef
 		if err := decode(&ref); err != nil || !ref.Valid() {
@@ -274,6 +308,18 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		a.value = report
 		a.semantic = roundFence{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Round: report.Round}.semantic()
 		return a, nil
+	case command.PipelinePull:
+		var report contract.PipelinePull
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-pull", report, report
+	case command.PipelineSettle:
+		var report contract.PipelineSettlement
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-settle", report, report
 	case command.Complete:
 		var result contract.AttemptResult
 		if err := decode(&result); err != nil {
@@ -292,6 +338,9 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 	case command.Cancel:
 		a.key = first
 		method, canonical = "cancel", first
+	case command.WithdrawReplica:
+		a.key = first
+		method, canonical = "withdraw-replica", first
 	case command.CancelKey:
 		var key struct {
 			Project string `json:"project"`
@@ -300,7 +349,7 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		if err := decode(&key); err != nil {
 			return nil, err
 		}
-		if key.Project == "" || !keyPattern.MatchString(key.Key) {
+		if key.Project == "" || !contract.ValidSubmissionKey(key.Key) {
 			return nil, command.ErrFormat
 		}
 		a.value = store.Submission{Project: key.Project, Key: key.Key}
@@ -358,18 +407,51 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		a.key, a.value, a.semantic = first, r, [32]byte(h.Sum(nil))
 		return a, nil
-	case command.Resume:
-		var r contract.ResumeJobRequest
+	case command.AttachNotify:
+		var r attachNotifyInput
 		if err := decode(&r); err != nil {
 			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "attach-notify", struct {
+			ID      string
+			Request attachNotifyInput
+		}{first, r}
+	case command.Reprioritize:
+		var r contract.PriorityRequest
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "priority", struct {
+			ID      string
+			Request contract.PriorityRequest
+		}{first, r}
+	case command.Resume:
+		var r resumeInput
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		if r.JobDigest == [32]byte{} && r.ExpiryRevision != 0 {
+			return nil, command.ErrFormat
 		}
 		a.key, a.value = first, r
 		method, canonical = "resume", struct {
 			ID      string
 			Request contract.ResumeJobRequest
-		}{first, r}
+		}{first, r.ResumeJobRequest}
 	case command.ResolveOpened:
 		method, canonical = "resolve", in.Event
+	case command.ImportJobHistory:
+		var batch retentionImport
+		if err := decode(&batch); err != nil {
+			return nil, err
+		}
+		if !batch.valid() {
+			return nil, command.ErrFormat
+		}
+		a.value = batch
+		method, canonical = "import-expiry-evidence", batch
 	case command.SetSetting:
 		if _, err := settingChange(first, body); err != nil {
 			return nil, err
@@ -616,6 +698,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.write(t, c, store.Settings, a.value)
 	case command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume, command.ProjectWheel, command.Preflight, command.UploadProgress, command.MoveFile, command.RestoreUpload:
 		return a.applyFile(t, f)
+	case command.PipelinePull, command.PipelineSettle:
+		return a.applyPipeline(v, t, c, f)
 	case command.Tick:
 		return a.tick(t, c, f)
 	case command.MigrateCustody:
@@ -628,10 +712,18 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.epoch(t, c, f)
 	case command.Prune:
 		return a.prune(v, t, c, f)
+	case command.ImportJobHistory:
+		return a.value.(retentionImport).apply(v, t, c, f)
+	case command.UpgradeFileSweep:
+		return a.value.(legacySweepUpgrade).apply(t, c, f)
+	case command.SettleLegacyReplacement:
+		return a.value.(legacyReplacementResult).apply(t, f)
 	case command.CondemnFiles:
-		return a.condemn(t, c, f)
+		return a.value.(fileExpiry).apply(t, c, f)
+	case command.RenewFileRetention:
+		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:
-		return a.finishSweep(t, c, f.Sequence+1)
+		return a.value.(reclaimedFiles).apply(t, c)
 	case command.RecordStoreRefusal:
 		m := a.value.(contract.CapacityMiss)
 		m.At = time.Unix(0, f.Clock).UTC()
@@ -668,12 +760,16 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.custody(v, t, c, f)
 	case command.Plan:
 		return a.planning.apply(t, c, f)
-	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
+	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.AttachNotify, command.Reprioritize, command.Cancel, command.CancelKey, command.WithdrawReplica, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)
 	case command.SetParity, command.RemoveParity:
-		return a.write(t, c, store.Parity, a.value)
+		done, err := a.write(t, c, store.Parity, a.value)
+		if done && err == nil && a.returned && a.op == command.RemoveParity {
+			err = putJSON(t.Batch(), parityGenerationKey, f.Sequence+1)
+		}
+		return done, err
 	case command.SetPolicy:
 		if c.Phase >= stageKey {
 			return a.write(t, c, store.Policies, a.value)
@@ -756,7 +852,7 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		if ref.SHA256 == "" {
 			return false, nil
 		}
-		if err := checkFileFence(v, ref.SHA256); err != nil {
+		if err := requireUnexpiredFile(v, ref.SHA256); err != nil {
 			return false, err
 		}
 		var file store.File
@@ -882,9 +978,9 @@ func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor
 	}
 	var failure string
 	if event.Success == 0 {
-		failure, err = deliveryFailure(event.Phase)
-		if err != nil {
-			return false, err
+		failure = contract.DeliveryFailure(event.Phase)
+		if failure == "" {
+			return false, command.ErrFormat
 		}
 		if outcome.Receiver == digest && outcome.Failures >= math.MaxInt32 {
 			return false, command.ErrLimit
@@ -911,23 +1007,6 @@ func deliveryBinding(id, data, target, finished, receiver string) [32]byte {
 		io.WriteString(h, field)
 	}
 	return [32]byte(h.Sum(nil))
-}
-
-func deliveryFailure(phase uint64) (string, error) {
-	switch phase {
-	case 1:
-		return "receiver_not_registered", nil
-	case 2:
-		return "receiver_unreachable", nil
-	case 3:
-		return "webhook_payload_invalid", nil
-	case 4:
-		return "receiver_destination_denied", nil
-	}
-	if phase >= 100 && phase <= 999 {
-		return fmt.Sprintf("receiver_http_%d", phase), nil
-	}
-	return "", command.ErrFormat
 }
 
 func readReceiver(v *paged.View, c *paged.Cursor, key paged.Key) (contract.Receiver, string, bool, error) {

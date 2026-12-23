@@ -18,6 +18,26 @@ import (
 	"mycelium/v7/store"
 )
 
+// Raft messages and bulk chunks share the peer frame size. The decision
+// budget also bounds the encoded history fetched by the Raft owner.
+const (
+	maxAppendFrame   = 1 << 20
+	maxDecisionBytes = 4 << 20
+)
+
+var (
+	ErrUnavailable   = errors.New("shared: no ready leader for that term")
+	ErrWithdrawn     = errors.New("shared: member withdrawn")
+	ErrFrameTooLarge = errors.New("shared: oversized peer frame")
+)
+
+type Config struct {
+	store.ReplicaID
+	Clock                       contract.Clock
+	Disconnect                  func()
+	LocalTimeout, CommitTimeout time.Duration
+}
+
 type Peer struct {
 	Member          uint64
 	Certificate     *x509.Certificate
@@ -47,7 +67,7 @@ type Member struct {
 }
 
 func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram) (*Member, error) {
-	if cfg.Clock == nil || cfg.Tick <= 0 || program.Data == nil || len(cfg.Peers) != 2 {
+	if cfg.Clock == nil || cfg.Tick <= 0 || program.Data == nil || program.Prepare == nil || len(cfg.Peers) != 2 {
 		return nil, ErrInvalidBootstrap
 	}
 	current := program.Data.Current()
@@ -104,17 +124,23 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		}
 		endpoints = append(endpoints, peerEndpoint{p.Member, p.Certificate, listener, p.Address})
 	}
-	limits := peerLimits{cfg.LocalTimeout, max(cfg.CommitTimeout, 2*time.Minute), cfg.BulkBytesPerSecond, cfg.SnapshotBytes}
+	limits := peerLimits{cfg.LocalTimeout, cfg.BulkBytesPerSecond, cfg.SnapshotBytes}
 	network, err := newPeerNetwork(ctx, program.Data.Current().Cluster, cfg.Member, cfg.Identity, endpoints, limits)
 	if err != nil {
 		return nil, err
 	}
-	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Transport: network, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
+	prepare := program.Prepare
+	program.Prepare = func(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts) (Candidate, error) {
+		ctx = context.WithValue(ctx, checkinSpillCapability{}, network.checkinSpillReady)
+		return prepare(ctx, in, src, f)
+	}
+	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Disconnect: network.disconnect, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
 	d, err := newAsyncDriver(ctx, conf, disk, program, window, network.send, network.prepare, network.reply)
 	if err != nil {
 		return nil, err
 	}
 	network.start(d)
+	d.workers.Go(func() { program.Data.RunCollection(network.ctx) })
 	d.workers.Go(func() {
 		for {
 			select {
@@ -168,14 +194,15 @@ func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src 
 	if src == nil {
 		return Candidate{}, paged.Root{}, command.ErrFormat
 	}
-	reply := m.submit(&decisionCall{ctx: ctx, term: term, input: in, src: src, choices: f, fence: fence}, background)
+	reply := m.submit(&decisionCall{queued: time.Now(), ctx: ctx, term: term, input: in, src: src, choices: f, fence: fence}, background)
 	return reply.candidate, reply.root, reply.err
 }
 
 func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 	d := m.driver
-	if call.term == 0 || call.term != d.term.Load() {
-		return decisionReply{err: ErrUnavailable}
+	leadership, err := m.Leadership(call.term)
+	if err != nil {
+		return decisionReply{err: err}
 	}
 	ch := d.commands
 	if background {
@@ -188,7 +215,7 @@ func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 		return decisionReply{err: call.ctx.Err()}
 	case <-d.done:
 		return decisionReply{err: ErrWithdrawn}
-	default:
+	case <-leadership.Done():
 		return decisionReply{err: ErrUnavailable}
 	}
 	// Wait until the owner releases the spool, even after cancellation.

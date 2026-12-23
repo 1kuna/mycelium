@@ -2,15 +2,18 @@ package wsl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/rpc"
 	"net/rpc/jsonrpc"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -90,8 +93,9 @@ func connectBridge(t *testing.T, server *rpc.Server) guestCall {
 
 type guestRunner struct {
 	contract.Runner
-	call            guestCall
-	stopAfterCommit context.CancelFunc
+	call          guestCall
+	stopAfterWait context.CancelFunc
+	collected     context.CancelFunc
 }
 
 func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (contract.Process, error) {
@@ -102,10 +106,14 @@ func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (con
 	if err != nil {
 		return nil, err
 	}
-	if r.stopAfterCommit != nil {
-		r.stopAfterCommit()
+	if r.stopAfterWait != nil {
+		p := newProcess(ctx, r.call, contract.SystemClock{}, "attempt", c)
+		p.watch(nil, 0)
+		r.stopAfterWait()
 	}
-	return &testProcess{custody: c}, nil // worker exits without collecting the guest result
+	// The worker stops after the watch has observed the refusal but before
+	// the worker's attempt goroutine can journal it.
+	return &testProcess{custody: c}, nil
 }
 
 func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
@@ -115,25 +123,32 @@ func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer,
 	if err := r.call(ctx, "Adopt", Resume{"restart", guest}, new(bool)); err != nil {
 		return nil, err
 	}
-	var exit contract.Exit
-	if err := r.call(ctx, "Wait", "restart", &exit); err != nil {
-		return nil, err
-	}
-	p := &testProcess{custody: c, done: make(chan contract.Exit, 1)}
-	p.done <- exit
+	p := newProcess(ctx, r.call, contract.SystemClock{}, "restart", c)
+	p.watch(nil, 0)
 	return p, nil
+}
+
+func (r guestRunner) AcknowledgeExit(ctx context.Context, id string) error {
+	err := r.call(ctx, "Forget", id, new(bool))
+	if err == nil && r.collected != nil {
+		r.collected()
+	}
+	return err
 }
 
 type settlement struct {
 	contract.Queue
-	released chan contract.AttemptReport
-	settled  context.CancelFunc
+	released  chan contract.AttemptReport
+	completed chan contract.AttemptResult
 }
 
 func (s settlement) Complete(ctx context.Context, res contract.AttemptResult) error {
 	err := s.Queue.Complete(ctx, res)
-	if err == nil && s.settled != nil {
-		s.settled()
+	if err == nil && s.completed != nil {
+		select {
+		case s.completed <- res:
+		case <-ctx.Done():
+		}
 	}
 	return err
 }
@@ -232,8 +247,11 @@ func (p guestProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
 	return inv, err
 }
 
-func (p guestProbe) Sample(ctx context.Context, procs []contract.Process) (contract.Sample, error) {
-	s, err := p.Prober.Sample(ctx, procs)
+func (p guestProbe) Sample(ctx context.Context, procs []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.Prober.Sample(ctx, procs, func(s contract.Sample) { memory(p.withGuest(s, procs)) })
+}
+
+func (p guestProbe) withGuest(s contract.Sample, procs []contract.Process) contract.Sample {
 	s.Pools = append(s.Pools, contract.Pool{Name: RAMPool, CapacityBytes: 4 << 30, FreeBytes: 4 << 30})
 	if len(procs) > 0 {
 		for i, pool := range s.Pools {
@@ -242,7 +260,7 @@ func (p guestProbe) Sample(ctx context.Context, procs []contract.Process) (contr
 			}
 		}
 	}
-	return s, err
+	return s
 }
 
 type guestAdmission struct {
@@ -292,7 +310,7 @@ func TestGuestReservationDuringPrepare(t *testing.T) {
 			defer cancel()
 			server := &testRunner{}
 			api := &guestAdmission{paired: make(chan struct{}), cancel: cancel}
-			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterCommit: cancel}, paired: api.paired, ctx: ctx}
+			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterWait: cancel}, paired: api.paired, ctx: ctx}
 			sweep := files.NewSweeper(0)
 			transfer := files.NewTransfer("", "", nil)
 			cache := t.TempDir()
@@ -415,7 +433,7 @@ func TestWorkerRestartBeforeGuestFailureCollection(t *testing.T) {
 	cfg := dev.WorkerConfig{
 		Node:  contract.NodeConfig{Host: "worker", StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
 		Clock: clock, Prober: probe.Fake(4, 8, nil), Transfer: files.NewTransfer("", "", nil),
-		API: node.Queue, Runner: guestRunner{call: connectBridge(t, server), stopAfterCommit: stop},
+		API: node.Queue, Runner: guestRunner{call: connectBridge(t, server), stopAfterWait: stop},
 		Bound: func() {
 			if err := node.Queue.Tick(ctx); err != nil {
 				t.Error(err)
@@ -427,15 +445,43 @@ func TestWorkerRestartBeforeGuestFailureCollection(t *testing.T) {
 	}
 	restarted, settled := context.WithCancel(ctx)
 	defer settled()
-	cfg.API = settlement{Queue: node.Queue, settled: settled}
-	cfg.Runner = guestRunner{call: connectBridge(t, server)}
+	restartCall := connectBridge(t, server)
+	checkJournal := func(ctx context.Context, method string, in, out any) error {
+		if method == "Forget" {
+			data, err := os.ReadFile(filepath.Join(cfg.Node.StateRoot, "custody", job.ID+"-1.json"))
+			if err != nil {
+				return err
+			}
+			var journal struct {
+				Result      *contract.AttemptResult `json:"result"`
+				ExitReceipt string                  `json:"exit_receipt"`
+			}
+			if err := json.Unmarshal(data, &journal); err != nil {
+				return err
+			}
+			if journal.ExitReceipt != in || journal.Result == nil || journal.Result.Cause == nil || *journal.Result.Cause != want {
+				return errors.New("bridge collection preceded the exact durable refusal")
+			}
+		}
+		return restartCall(ctx, method, in, out)
+	}
+	completed := make(chan contract.AttemptResult, 1)
+	cfg.API = settlement{Queue: node.Queue, completed: completed}
+	cfg.Runner = guestRunner{call: checkJournal, collected: settled}
 	cfg.Bound = nil
 	if err := dev.RunWorker(restarted, cfg); err != nil {
 		t.Fatal(err)
 	}
-	got, err := node.Queue.Job(ctx, job.ID)
-	if err != nil || got.ExecutionCause == nil || *got.ExecutionCause != want || got.Losses != 0 || got.State != contract.StateQueued {
-		t.Fatalf("settlement after restart: %s, cause %+v, losses %d, err %v", got.State, got.ExecutionCause, got.Losses, err)
+	select {
+	case res := <-completed:
+		if res.Ref.Job != job.ID || res.Cause == nil || *res.Cause != want || res.StartedAt != nil {
+			t.Fatalf("settlement after restart: %+v, cause %+v", res, res.Cause)
+		}
+	default:
+		t.Fatal("the queue did not settle the recovered refusal")
+	}
+	if err := restartCall(ctx, "Wait", "restart", new(contract.Exit)); err == nil {
+		t.Fatal("the guest retained the journaled refusal")
 	}
 }
 
@@ -467,5 +513,67 @@ func TestConfirmReplayRetainsExactProcess(t *testing.T) {
 	}
 	if _, err := b.process("aborted"); err == nil || r.starts != 1 {
 		t.Fatalf("aborted start changed custody: starts=%d, err=%v", r.starts, err)
+	}
+}
+
+func TestMissingGuestConfirmRetainsExactExit(t *testing.T) {
+	for _, ownerDeadline := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owner_deadline=%t", ownerDeadline), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				want := "launch_unavailable"
+				if ownerDeadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Minute/2)
+					defer cancel()
+					want = "start_deadline_exceeded"
+				}
+				r := &testRunner{}
+				b := &Server{runner: r, decisions: map[string]*decision{}, processes: map[string]contract.Process{}}
+				req := Begin{ID: "start", Spec: contract.ProcessSpec{
+					Ref: contract.AttemptRef{Job: "job", Attempt: 1}, Dirs: contract.AttemptDirs{Root: Mount + "/attempts/job-1"},
+				}}
+				call := func(ctx context.Context, method string, in, out any) error {
+					switch method {
+					case "Begin":
+						return b.Begin(in.(Begin), out.(*Prepared))
+					case "Confirm":
+						// The bridge reconnects after the owner's deadline, or
+						// the host loses the pipe. Neither Confirm is delivered.
+						if ownerDeadline {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return io.EOF
+					default:
+						t.Fatalf("unexpected call: %s", method)
+						return nil
+					}
+				}
+				var recorded contract.Custody
+				local := contract.ProcessSpec{Record: func(c contract.Custody) error { recorded = c; return nil }}
+				c, err := startGuest(ctx, call, req, local)
+				if err != nil || c != recorded || c.Ref != req.Spec.Ref {
+					t.Fatalf("lost local custody: %+v, %v", c, err)
+				}
+				var first, adopted contract.Exit
+				if err := b.Wait(req.ID, &first); err != nil || first.Cause == nil || first.Cause.Code != want || r.starts != 0 {
+					t.Fatalf("missing guest refusal %s: %+v, %v, starts=%d", want, first, err, r.starts)
+				}
+				c.Dirs, c.Group = req.Spec.Dirs, strings.TrimPrefix(c.Group, groupPrefix)
+				if err := b.Adopt(Resume{"restart", c}, new(bool)); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Wait("restart", &adopted); err != nil || adopted != first {
+					t.Fatalf("restart lost the exact guest exit: %+v, %v", adopted, err)
+				}
+				if err := b.Forget("restart", new(bool)); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Wait("restart", new(contract.Exit)); err == nil {
+					t.Fatal("collected guest exit is still retained")
+				}
+			})
+		})
 	}
 }

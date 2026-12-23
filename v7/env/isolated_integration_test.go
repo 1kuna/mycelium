@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -44,18 +46,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 		PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root),
 		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
 	})
-	c := NewWithProjectWheels(root, nil, run, nil, nil).(*Cache)
-	c.project.fixedStaging = 768 << 20
+	c := NewWithProjectWheels(root, files.NewSweeper(0), run, nil, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash"} {
+	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
-			if kind == "bad hash" {
+			if kind == "bad hash" || kind == "multi-platform" {
 				fixture = "registry"
 			}
 			r := sourceLockFixture(t, fixture)
+			c.project.fixedStaging = 768 << 20
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
 				if !bytes.Contains(r.Files["uv.lock"], digest) {
@@ -63,10 +65,17 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				}
 				r.Files["uv.lock"] = bytes.ReplaceAll(r.Files["uv.lock"], digest, []byte(strings.Repeat("0", 64)))
 			}
-			r.ImageKey = isolatedImageKey(r, "fixture")
-			r.Key = r.ImageKey
-			if r.Key == "" {
+			if kind == "multi-platform" {
+				c.project.fixedStaging = 0
+				addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 6442450944"),
+					sourceLockWheel("win_arm64", ", size = 2147483648"))
+			}
+			r = nativeIsolatedSourceRecipe(t, r)
+			if !r.IsolatedImage() {
 				t.Fatal("frozen lock did not select an isolated image")
+			}
+			if kind == "multi-platform" && r.IsolatedStagingBytes(0) != 513<<20 {
+				t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", r.IsolatedStagingBytes(0))
 			}
 			built, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 4 << 30, OOMScoreAdj: 1000})
 			var cause *contract.CauseError
@@ -85,6 +94,15 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.Release(built.Key)
+			if kind == "multi-platform" {
+				all := r
+				selectIsolatedRecipe(&all, "fixture")
+				if _, err := os.Stat(filepath.Join(c.project.root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("build left its stage: %v", err)
+				}
+				t.Logf("all-platform estimate %d bytes, native staging and publication %d bytes each, learned %d bytes",
+					all.IsolatedStagingBytes(0), r.IsolatedStagingBytes(0), c.project.measuredBytes(r.Key))
+			}
 			// A grant for a published image can activate it after the
 			// staging tools disappear. Only cold builds need those tools.
 			t.Setenv("PATH", t.TempDir())
@@ -99,6 +117,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			}
 		})
 	}
+}
+
+func nativeIsolatedSourceRecipe(t *testing.T, r contract.EnvironmentRecipe) contract.EnvironmentRecipe {
+	t.Helper()
+	variants, err := Variants(contract.Spec{Project: "fixture",
+		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("compile native build variant: %v, %v", variants, err)
+	}
+	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true,
+		Kind: contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platforms: []string{"cpu"}}}
+	return *variants[0].ForInventory(inv).Environment
 }
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
@@ -240,7 +270,7 @@ type probeAdmission struct {
 
 func (s *probeAdmission) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	s.writes = append(s.writes, writes...)
-	if len(s.writes) == 2 {
+	if len(s.writes) == 1 {
 		return nil, &contract.CauseError{
 			Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
 			Err:   files.ErrNoRoom,
@@ -254,9 +284,8 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	sweep := &probeAdmission{}
 	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	err := c.probeBuildVolume(t.Context())
-	if len(sweep.writes) != 2 || !sweep.writes[0].NoEvict || !sweep.writes[1].NoEvict ||
-		!strings.Contains(sweep.writes[1].Path, "/tools/uv-") {
-		t.Fatalf("expected probe and installer reservations, got %+v, err %v", sweep.writes, err)
+	if len(sweep.writes) != 1 || !sweep.writes[0].NoEvict || !strings.Contains(sweep.writes[0].Path, "/tools/uv-") {
+		t.Fatalf("expected only the refused installer reservation, got %+v, err %v", sweep.writes, err)
 	}
 	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("installer reservation classified as %+v, err %v", cause, err)
@@ -266,12 +295,208 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	}
 }
 
+// Only the host's room bounds a build volume. A host without room for the
+// measured size refuses the reservation as a disk headroom wait, never as a
+// build disk limit.
+func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	recipe := sourceLockFixture(t, "registry")
+	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
+	recipe.Files["uv.lock"] = []byte(strings.Replace(string(recipe.Files["uv.lock"]), "\n\n[[package]]\nname = \"environment-fixture\"", "\n"+wheel+"\n\n[[package]]\nname = \"environment-fixture\"", 1))
+	selectIsolatedRecipe(&recipe, "fixture")
+	recipe = recipe.SelectImage()
+	if want := uint64(512<<20 + 3*(25901+1048576)); !recipe.IsolatedImage() || recipe.StagingEstimate != want {
+		t.Fatalf("lock estimate = %d, want %d", recipe.StagingEstimate, want)
+	}
+	req := contract.EnvRequest{Recipe: recipe}
+	full := newCacheAt(t.TempDir(), files.NewSweeper(1), nil, nil)
+	_, err := full.preparePublic(t.Context(), req)
+	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil ||
+		cause.Code != contract.CauseDiskHeadroom || files.ReservationRoom(err, 2) > 1 {
+		t.Fatalf("pinned tool reservation did not return the sweeper's disk refusal: %v (%+v)", err, cause)
+	}
+
+	sweep := &buildAdmission{}
+	c := newCacheAt(t.TempDir(), sweep, nil, nil)
+	if _, err := c.isolatedUV(t.Context(), false); err != nil {
+		t.Fatalf("install fixture tool: %v", err)
+	}
+	sweep.err = &contract.CauseError{
+		Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
+		Err:   files.ErrNoRoom,
+	}
+	check := func(want uint64) {
+		t.Helper()
+		_, err := c.preparePublic(t.Context(), req)
+		cause := preparationHeadroom(err)
+		if !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom || sweep.want != want {
+			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
+		}
+	}
+	check(2 * (516 << 20))
+	if err := c.recordBytes(recipe.Key, 3<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(6 << 30)
+	if err := c.recordBytes(recipe.Key, 64<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(128 << 30)
+}
+
+type probeReservation struct {
+	contract.Sweeper
+	ctx context.Context
+}
+
+func (*probeReservation) Register(contract.Evictable) {}
+
+func (s *probeReservation) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
+	if filepath.Base(writes[0].Path) != buildVolumeBacking {
+		return fakeDiskReservation{}, nil
+	}
+	s.ctx = ctx
+	return nil, syscall.ENOSPC
+}
+
+func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
+	sweep := &probeReservation{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
+	ctx := t.Context()
+	got := probeFailure(ctx, c.probeBuildVolume(ctx))
+	if sweep.ctx != ctx || got == nil || got.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("probe should use the caller's context and report the actual disk refusal: %+v", got)
+	}
+}
+
+type slowProbeBacking struct{ fakeDiskReservation }
+
+func (slowProbeBacking) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	time.Sleep(9 * time.Second)
+	return allocate()
+}
+
+// Exercise the actual volume and probe script even where the build-volume
+// CI job cannot start a bubblewrap sandbox.
+type buildVolumeProbeRunner struct{ execRunner }
+
+func (r *buildVolumeProbeRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if err := os.MkdirAll(spec.Workdir, 0700); err != nil {
+		return nil, err
+	}
+	return r.execRunner.Start(ctx, spec)
+}
+
+func TestIsolatedBuildProbeWaitsForSlowMount(t *testing.T) {
+	requireBuildVolume(t)
+	root := t.TempDir()
+	uv := []byte("#!/bin/sh\necho 'uv fixture'\n")
+	path := filepath.Join(root, "uv")
+	if err := os.WriteFile(path, uv, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(uv)
+	installer := isolatedUVSource{path, fmt.Sprintf("%x", sum)}
+	stage := filepath.Join(root, "stage")
+	synctest.Test(t, func(t *testing.T) {
+		c := Cache{run: &buildVolumeProbeRunner{}}
+		if err := c.testBuildVolume(t.Context(), stage, installer, slowProbeBacking{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after completion: %v", err)
+	}
+}
+
+type cancelProbeBacking struct {
+	fakeDiskReservation
+	cancel context.CancelFunc
+}
+
+func (r cancelProbeBacking) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	ok, err := allocate()
+	r.cancel()
+	return ok, err
+}
+
+func TestIsolatedBuildProbeCleansUpWhenCanceledBeforeAttach(t *testing.T) {
+	requireBuildVolume(t)
+	stage := filepath.Join(t.TempDir(), "stage")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := Cache{}
+	// Cancel after the backing file is allocated, just before the mount.
+	// Cancellation must reach the caller only after mounting and detaching.
+	err := c.testBuildVolume(ctx, stage, isolatedUVSource{}, cancelProbeBacking{cancel: cancel})
+	if err != context.Canceled {
+		t.Fatalf("probe did not finish the mount and report cancellation: %v", err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after cancellation: %v", err)
+	}
+}
+
 func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
 	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason == nil || reason.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Fatalf("wanted a sandbox refusal in inventory, got %+v", reason)
+	}
+	if _, err := os.Stat(filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after sandbox launch failure: %v", err)
+	}
+}
+
+func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: errors.New("stop failed")}
+	c := newCacheAt(t.TempDir(), nil, runner, nil)
+	c.fixedStaging = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	t.Cleanup(func() {
+		if err := removeBuildStage(context.Background(), stage); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, err := c.acquirePublic(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+		if running {
+			cancel()
+		}
+	}}, io.Discard)
+	var pending *BuildCleanupPending
+	if !errors.As(err, &pending) || pending.Settled() {
+		t.Fatalf("expected pending stop, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, stepFile)); err != nil {
+		t.Error(err)
+	}
+	if unlock, ok := c.tryLockKey(r.Key); ok {
+		unlock()
+		t.Error("released the recipe before its installer exited")
+	}
+	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+	runner.done <- contract.Exit{Signaled: true}
+	select {
+	case <-pending.Exited:
+	case <-time.After(15 * time.Second):
+		t.Fatal("late exit did not settle")
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging volume remains after exit: %v", err)
+	}
+	if unlock, ok := c.tryLockKey(r.Key); !ok {
+		t.Fatal("recipe still held after cleanup")
+	} else {
+		unlock()
 	}
 }
 
@@ -324,14 +549,19 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			r.Key = isolatedImageKey(r, "fixture")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			var phase string
 			c.publish = func(_ context.Context, _ string, rename func() error) error {
+				if phase != "publish" {
+					t.Errorf("installer reported phase %q at publication", phase)
+				}
 				cancel()
 				if tc.publish {
 					return rename()
 				}
 				return errors.New("signal: killed")
 			}
-			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r}, io.Discard)
+			req := contract.EnvRequest{Recipe: r, BuildPhase: func(name string) { phase = name }}
+			_, err := c.buildIsolated(ctx, req, io.Discard)
 			if ctx.Err() == nil || err != context.Canceled {
 				t.Errorf("publication did not return cancellation: %v (context: %v)", err, ctx.Err())
 			}
@@ -357,6 +587,10 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	// copy requires room for its full logical size on the worker volume.
 	const payloadBytes = 520 << 20
 	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		// The sandbox replaces HOME with the build's temporary directory.
+		if config, err := os.ReadFile(filepath.Join(spec.Dirs.Tmp, ".pydistutils.cfg")); err != nil || string(config) != forceSourceBuilds {
+			t.Fatalf("isolated install can reuse partial build output: %q, %v", config, err)
+		}
 		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
 		if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
 			return err
@@ -385,8 +619,12 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	root := t.TempDir()
 	c := newCacheAt(root, nil, runner, contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
-	selectIsolatedRecipe(&r, "fixture")
-	r = r.SelectImage()
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 6442450944"),
+		sourceLockWheel("win_arm64", ", size = 2147483648"))
+	r = nativeIsolatedSourceRecipe(t, r)
+	if cold := r.IsolatedStagingBytes(0); cold != 513<<20 {
+		t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", cold)
+	}
 	req := contract.EnvRequest{Recipe: r}
 	_, err := c.preparePublic(t.Context(), req)
 	var failure *contract.CauseError
@@ -418,23 +656,34 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	if err != nil || p.Size() != payloadBytes {
 		t.Fatalf("retry did not publish full payload: %v, %v", p, err)
 	}
+	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful retry left its stage: %v", err)
+	}
+	t.Logf("cold staging %d bytes, retry staging %d bytes, retry total reservation %d bytes",
+		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
 }
 
-func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
-	requireBuildVolume(t)
-	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+// Both payloads exceed the 513 MiB cold volume. Leave room for filesystem
+// metadata on the successful path: fuse2fs can exhaust a 768 MiB backing
+// file before writing 700 MiB, and a 1172 MiB file before writing 1100 MiB.
+const (
+	narrowLoanScratch  = 640 << 20
+	allPlatformScratch = 896 << 20
+)
+
+func stagingFillRunner(scratch int64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
 		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
 		if err != nil {
 			return err
 		}
-		_, err = io.CopyN(f, zeroes{}, 1100<<20)
+		_, err = io.CopyN(f, zeroes{}, scratch)
 		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
 			// uv removes its partial extraction before exiting, so the
 			// volume looks nearly empty afterwards.
 			runner.fail = true
-			fmt.Fprintln(spec.Logs, "No space left on device")
+			fmt.Fprintln(spec.Logs, "Git operation failed\nfatal: cannot create directory: No\n      space left on device")
 			return os.Remove(f.Name())
 		}
 		if err != nil {
@@ -447,7 +696,13 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 	}
-	c := newCacheAt(t.TempDir(), nil, runner, contract.SystemClock{})
+	return runner
+}
+
+func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	c := newCacheAt(t.TempDir(), nil, stagingFillRunner(1100<<20), contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -467,6 +722,152 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 	if want := 4 * r.IsolatedStagingBytes(0); got != want {
 		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, want)
 	}
+}
+
+func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 894758000"))
+	r = nativeIsolatedSourceRecipe(t, r)
+	root := t.TempDir()
+	const lent = 1536 << 20
+	cache := func() *Cache {
+		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(narrowLoanScratch), contract.SystemClock{})
+	}
+	req := contract.EnvRequest{Recipe: r}
+	_, err := cache().preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+		t.Fatalf("expected installer overflow, got %v", err)
+	}
+	// A previous worker reads sizes.json directly by image key.
+	raw, err := os.ReadFile(filepath.Join(root, "sizes.json"))
+	var legacy map[string]uint64
+	if err != nil || json.Unmarshal(raw, &legacy) != nil || legacy[r.Key] != 0 {
+		t.Errorf("old worker inherited provisional budget %d, read error %v", legacy[r.Key], err)
+	}
+	c := cache()
+	if got := c.IsolatedStaging()[r.Key]; got != lent/2 {
+		t.Fatalf("retry needs %d MiB per copy, want 768", got>>20)
+	}
+	act, err := c.preparePublic(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(act.Key)
+	sizes, err := c.readStoredSizes()
+	if err != nil || sizes[r.Key] == 0 || sizes[stagingRetryPrefix+r.Key] != 0 {
+		t.Fatalf("successful publication did not replace provisional sizing: %v, %v", sizes, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left a stage: %v", err)
+	}
+}
+
+func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 230660819"))
+	all := r
+	selectIsolatedRecipe(&all, "fixture")
+	all = all.SelectImage()
+	r = nativeIsolatedSourceRecipe(t, r)
+	const lent = 3 << 30
+	if all.Key != r.Key || all.IsolatedStagingBytes(0) != 1172<<20 || r.IsolatedStagingBytes(0) != 513<<20 {
+		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
+	}
+	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
+	if err != nil {
+		t.Fatalf("the all-platform build must fit the reservation: %v", err)
+	}
+	baseline.Release(act.Key)
+	root := t.TempDir()
+	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	req := contract.EnvRequest{Recipe: r}
+	_, err = c.preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
+		failure.Cause.Class != contract.BuildReservationGrew {
+		t.Fatalf("filled staging should request a larger reservation: %v", err)
+	}
+	stage := filepath.Join(root, publicBuilds, r.Key)
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("overflow left its stage: %v", err)
+	}
+	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
+	act, err = c.preparePublic(t.Context(), req)
+	if err != nil || act.Key != r.Key {
+		t.Fatalf("retry with %d MiB staging and %d MiB total against a %d MiB loan: %v",
+			corrected>>20, (2*corrected)>>20, lent>>20, err)
+	}
+	c.Release(act.Key)
+	if corrected != 1172<<20 {
+		t.Fatalf("retry used %d bytes, want the 1172 MiB all-platform staging budget", corrected)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left its stage: %v", err)
+	}
+	t.Logf("native overflow grew from 513 MiB to %d MiB staging and publication each within a 3 GiB loan", corrected>>20)
+}
+
+func TestIsolatedBuildUsesExactCopyAfterInstallerGrowth(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	r.Files["uv.lock"] = bytes.Replace(r.Files["uv.lock"], []byte("size = 25901"), []byte("size = 178956970"), 1)
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 357913941"))
+	r = nativeIsolatedSourceRecipe(t, r)
+	if first := r.IsolatedStagingBytes(0); first != 1<<30 {
+		t.Fatalf("cold staging = %d bytes, want 1 GiB", first)
+	}
+	root := t.TempDir()
+	runner := stagingFillRunner(1100 << 20)
+	install := runner.install
+	const mib = 1 << 20
+	var payload int64
+	runner.install = func(spec contract.ProcessSpec) error {
+		if err := install(spec); err != nil || runner.fail {
+			return err
+		}
+		file := filepath.Join(spec.Env["UV_PROJECT_ENVIRONMENT"], "payload")
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			return err
+		}
+		return os.Truncate(file, payload)
+	}
+	req := contract.EnvRequest{Recipe: r}
+	// The first attempt genuinely fills the installer volume. The next two
+	// complete with sparse outputs whose verified copies need more space.
+	for _, mibNeeded := range []uint64{2048, 2304, 2432} {
+		payload = int64(mibNeeded*mib) - mib/2
+		c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
+		_, err := c.preparePublic(t.Context(), req)
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+			t.Fatalf("underestimate did not request a retry at %d MiB: %v", mibNeeded, err)
+		}
+		if got := r.IsolatedStagingBytes(c.measuredBytes(r.Key)); got != mibNeeded*mib {
+			t.Fatalf("retry charges %d MiB per copy (%d MiB total), want %d MiB per copy", got/mib, 2*got/mib, mibNeeded)
+		}
+		if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed build left a stage: %v", err)
+		}
+	}
+	c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
+	act, err := c.preparePublic(t.Context(), req)
+	if err != nil || act.Key != r.Key {
+		t.Fatalf("correctly sized retry failed: %+v, %v", act, err)
+	}
+	c.Release(act.Key)
+	info, err := os.Stat(filepath.Join(c.envDir(r.Key), "venv", "payload"))
+	if err != nil || info.Size() != payload {
+		t.Fatalf("retry did not publish the verified payload: %v, %v", info, err)
+	}
+	t.Log("installer recovery reserved 2 GiB per copy; verified copies reserved 2304 MiB and 2432 MiB per copy")
 }
 
 type zeroes struct{}
@@ -579,13 +980,11 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 }
 
 func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
 	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
+	sweep := &probeAdmission{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
@@ -604,6 +1003,9 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	case err := <-fetching:
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("installer download held a staging directory: %v", err)
+		}
+		if len(sweep.writes) != 0 {
+			t.Errorf("installer download held disk room: %+v", sweep.writes)
 		}
 	case reason := <-result:
 		t.Fatalf("probe exited before fetching the installer: %s", reason)

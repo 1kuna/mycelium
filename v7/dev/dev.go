@@ -44,7 +44,6 @@ type Options struct {
 	Token    string
 	Clock    *Clock
 	Workers  int
-	Storage  string  // optional simulated storage topology
 	MemoryGB float64 // per fake worker
 	Unified  bool    // fake unified memory on one worker
 	Dev      http.Handler
@@ -65,22 +64,9 @@ func start(o Options) (Running, error) {
 	options := api.Options{Token: o.Token, Dev: o.Dev, Release: Version, Fingerprint: o.Joining}
 	cfg := QueueConfig{DB: filepath.Join(o.Root, "queue", "queue.db"), Clock: o.Clock, Retention: core.DefaultFileRetention,
 		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: options}
-	closeTrial := func() error { return nil }
-	if o.Storage != "" {
-		var hosts []string
-		for i := range o.Workers {
-			hosts = append(hosts, fmt.Sprintf("fake-%d", i+1))
-		}
-		trial, err := files.NewStorageTrial(filepath.Join(o.Root, "bases"), o.Storage, hosts)
-		if err != nil {
-			return Running{}, err
-		}
-		cfg.StorageTrial, closeTrial = trial, trial.Close
-		cfg.FileStore.Root = filepath.Join(o.Root, "staging")
-	}
 	n, err := NewQueue(cfg)
 	if err != nil {
-		return Running{}, errors.Join(err, closeTrial())
+		return Running{}, err
 	}
 	if o.Joining != "" {
 		options.Join, options.Fleet = install.Handlers(n.Queue, o.Joining, o.Token, nil)
@@ -116,7 +102,7 @@ func start(o Options) (Running, error) {
 	}
 	closeAll := func() error {
 		stop()
-		return errors.Join(<-ran, n.Close(), closeTrial())
+		return errors.Join(<-ran, n.Close())
 	}
 	return Running{Handler: n.Handler, Workers: workers, Close: closeAll}, nil
 }
@@ -135,12 +121,11 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	const usage = "usage: myce dev [--workers N] [--storage single|three|nas|part-time] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
+	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o := Options{Clock: &Clock{}}
 	f.IntVar(&o.Workers, "workers", 2, "fake workers")
-	f.StringVar(&o.Storage, "storage", "", "simulate storage domains: single, three, nas or part-time")
 	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker in GiB")
 	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
 	withJoining := f.Bool("joining", false, "serve pinned TLS invites for testing the personal app")
@@ -202,10 +187,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
 	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
-	if o.Storage != "" {
-		fmt.Fprintf(stdout, "Simulated storage domains · %s\n", o.Storage)
-	}
-	return runChild(ctx, cmdArgs, queue, o.Token, joining, stdin, stdout, stderr)
+	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
 }
 
 // ready waits until every fake worker has checked in.
@@ -233,9 +215,8 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 }
 
 // runChild runs the command in its own process group, in the terminal's
-// foreground when it has one, with no ambient MYCE_* variables except the
-// dev queue's address and token.
-func runChild(ctx context.Context, args []string, queue, token, joining string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+// foreground when it has one. Only this dev session supplies MYCE_* variables.
+func runChild(ctx context.Context, args []string, queue, joining string, o Options, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd, err := runtime.DevCommand(args)
 	if err != nil {
 		return 127, err
@@ -246,7 +227,7 @@ func runChild(ctx context.Context, args []string, queue, token, joining string, 
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+token)
+	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+o.Token, contract.EnvDevSessionRoot+"="+o.Root)
 	if joining != "" {
 		cmd.Env = append(cmd.Env, "MYCE_DEV_JOINING="+joining)
 	}

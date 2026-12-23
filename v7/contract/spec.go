@@ -1,6 +1,9 @@
 package contract
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path"
 	"slices"
@@ -8,6 +11,13 @@ import (
 )
 
 const WorkerDataEphemeral = "ephemeral"
+
+// TrialIdentity lets a retry find a pending or failed qualification.
+// Neither value is evidence about what the worker actually ran.
+type TrialIdentity struct {
+	Scope    string `json:"scope"`    // invocation, route and implementation
+	Revision string `json:"revision"` // changes on requalification after rollback
+}
 
 // Spec is the job submission body of POST /api/jobs, field for field the
 // r6.77 wire form. The queue decodes it with unknown fields refused
@@ -20,6 +30,7 @@ const WorkerDataEphemeral = "ephemeral"
 type Spec struct {
 	Name          string `json:"name" yaml:"name"`
 	Project       string `json:"project" yaml:"project"`
+	JobPriority   string `json:"job_priority,omitempty" yaml:"job_priority,omitempty"`
 	Priority      string `json:"priority" yaml:"priority"`
 	Class         string `json:"class,omitempty" yaml:"class,omitempty"`
 	SubmissionKey string `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
@@ -37,14 +48,20 @@ type Spec struct {
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
 	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
 
-	Files          FileManifest             `json:"files,omitempty" yaml:"files,omitempty"`
-	Inputs         map[string]string        `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	Outputs        map[string]string        `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
+	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	// Reference names the expected results of this exact invocation. Only
+	// their identities travel. Reference bytes are never staged or retained.
+	Reference      FileManifest             `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly   bool                     `json:"verified_only,omitempty" yaml:"-"`
+	Trial          *TrialIdentity           `json:"trial,omitempty" yaml:"-"`
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
-	FanOut *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
-	After  *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
+	Pipeline *PipelineSpec    `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
+	FanOut   *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
+	After    *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
 
 	Deadline *time.Time `json:"deadline,omitempty" yaml:"deadline,omitempty"`
 	Logs     string     `json:"logs,omitempty" yaml:"logs,omitempty"`
@@ -55,6 +72,7 @@ type Spec struct {
 	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
 	StartWindow         string               `json:"start_window,omitempty" yaml:"start_window,omitempty"`
@@ -76,14 +94,74 @@ type Spec struct {
 	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
 
 	// Client-set.
-	AuthoringOrigin     string `json:"authoring_origin,omitempty" yaml:"-"`
-	ReplicaDrainSeconds int    `json:"replica_drain_seconds,omitempty" yaml:"-"`
-	PrepareSource       bool   `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory       string `json:"profile_memory,omitempty" yaml:"-"`
+	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
+	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
+	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
+	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
 	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+// PlacementCost estimates service after setup. A resident may live long
+// past the request being priced, so this never supplies a wall time.
+// Version 1 is advisory. Version 2 binds one exclusive card and covers each
+// allowed number of other host holders, starting at zero in ascending order.
+type PlacementCost struct {
+	Version int             `json:"version"`
+	Rows    []PlacementTime `json:"rows"`
+}
+
+// HostLimit includes the resident itself. Zero leaves sharing unrestricted.
+func (c *PlacementCost) HostLimit() int {
+	if c != nil && c.Version == 2 {
+		return len(c.Rows)
+	}
+	return 0
+}
+
+// HostPeers counts other holders on the machine, including DevicePeers.
+// A CPU route leaves Device and Fingerprint empty.
+type PlacementTime struct {
+	Machine     string `json:"machine"`
+	Inventory   string `json:"inventory"`
+	Variant     int    `json:"variant"`
+	Device      string `json:"device,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	HostPeers   int    `json:"host_peers"`
+	DevicePeers int    `json:"device_peers"`
+	LowUS       int64  `json:"low_us"`
+	HighUS      int64  `json:"high_us"`
+}
+
+// ComparisonWork binds the result policy to the complete frozen invocation.
+// The scheduler adds the concrete execution target and the worker identity.
+// A new key, priority or narrower list of backends can reuse the same proof.
+func (s Spec) ComparisonWork() WorkKey {
+	data, _ := json.Marshal(struct {
+		Project, Isolation, WorkerData string
+		PrepareSource                  bool
+		Run                            RunSpec
+		Environment                    Environment
+		Files, Reference               FileManifest
+		Outputs                        map[string]string
+		Tools                          []string
+		Cores                          int
+		Network                        bool
+	}{s.Project, s.Isolation, s.WorkerData, s.PrepareSource, s.Run, s.Environment,
+		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+	sum := sha256.Sum256(data)
+	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
+}
+
+// ColdRAMLimit is the explicit cap eligible for first-run admission.
+func (s *Spec) ColdRAMLimit() uint64 {
+	if limit := s.MemoryLimitGB; limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
+		return uint64(*limit * (1 << 30))
+	}
+	return 0
 }
 
 // public keeps the spec fields r6.77's status projection kept: identity,
@@ -92,7 +170,7 @@ type Spec struct {
 // required keys, work and directory, with directory always "" (its value
 // is private, as r6.77's projection left it).
 func (s Spec) public() Spec {
-	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey,
+	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey,
 		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines,
 		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData}
@@ -109,13 +187,27 @@ func (s Spec) public() Spec {
 	return p
 }
 
+// CheckIdentity binds a reserved check to the physical device seen at resolution.
+func (s Spec) CheckIdentity() string {
+	if len(s.ExtensionCheck) == 0 {
+		return ""
+	}
+	var check struct {
+		Identity string `json:"device_identity"`
+	}
+	if json.Unmarshal(s.ExtensionCheck, &check) != nil {
+		return ""
+	}
+	return check.Identity
+}
+
 // SpecOmitted is every spec path a reply never carries (public), sorted.
 var SpecOmitted = []string{
-	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_policy", "diagnostics", "disk", "environment",
+	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "wall_time",
+	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
 type RunSpec struct {
@@ -124,6 +216,9 @@ type RunSpec struct {
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []Sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
 	MemoryGB float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+
+	// PlatformTools augments the common tools for each native build route.
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type Sidecar struct {
@@ -168,6 +263,12 @@ type ResourceNeeds struct {
 	GPU               *GPUSelection `json:"gpu,omitempty" yaml:"gpu,omitempty"`
 	Tools             []string      `json:"tools,omitempty" yaml:"tools,omitempty"`
 	Network           bool          `json:"network,omitempty" yaml:"network,omitempty"`
+}
+
+// RequiresDevice distinguishes a hard requirement from a list of supported
+// platforms. Explicit CPU fallback can relax a selector, never a pin or minimum.
+func (n ResourceNeeds) RequiresDevice(allowCPUFallback bool) bool {
+	return n.MinDeviceMemoryGB > 0 || n.GPU != nil && (!allowCPUFallback || len(n.GPU.Devices) > 0)
 }
 
 // Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in
@@ -322,6 +423,7 @@ type Advanced struct {
 	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
@@ -412,6 +514,15 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+
+	TargetStaging              map[ExecutionTarget]uint64 `json:"-" yaml:"-"`                                       // derived estimates keyed by OS and architecture
+	StagingHint                *TargetStagingEstimate     `json:"staging_hint,omitempty" yaml:"-"`                  // worker-specific estimate in a persisted prewarm plan
+	AllPlatformStagingEstimate uint64                     `json:"all_platform_staging_estimate,omitempty" yaml:"-"` // recovery budget on a selected image
+}
+
+type TargetStagingEstimate struct {
+	Target ExecutionTarget `json:"target"`
+	Bytes  uint64          `json:"bytes"`
 }
 
 func (r *EnvironmentRecipe) LockedWheels() bool {
@@ -481,3 +592,8 @@ type EnvironmentImage struct {
 }
 
 func (i EnvironmentImage) Published() bool { return i.Archive.SizeBytes > 0 }
+
+// EffectiveClass resolves the legacy class alias and the submission default.
+func (s Spec) EffectiveClass() string {
+	return cmp.Or(s.Class, s.Priority, "experiment")
+}

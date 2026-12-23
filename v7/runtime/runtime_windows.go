@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -55,6 +57,18 @@ var protectWindowsWorker = sync.OnceValue(localfs.ProtectWindowsProcess)
 func busyResource(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_BUSY) ||
 		errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES)
+}
+
+func processCapacityError(err error) bool {
+	return errors.Is(err, windows.ERROR_MAX_THRDS_REACHED) || errors.Is(err, windows.ERROR_NO_SYSTEM_RESOURCES)
+}
+
+func descriptorCapacityError(err error) bool {
+	return errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES)
+}
+
+func executableSharingError(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -131,7 +145,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores, s.Background)
+	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores)
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}
@@ -139,7 +153,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	proc, err := startWindowsLauncher(launcher, pipe, creds)
 	if err != nil {
 		windows.CloseHandle(job)
-		return nil, launchError(err, launchUnavailable)
+		return nil, processStartError(err)
 	}
 	defer windows.CloseHandle(proc.Thread)
 	abort := func(err error) (contract.Process, error) {
@@ -187,32 +201,31 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if s.Observe != nil {
 		s.Observe(p)
 	}
-	if s.Record != nil {
-		if err := s.Record(p.custody); err != nil {
-			return abort(fmt.Errorf("record Windows custody: %w", err))
-		}
-	}
 	status, writer, err := launchStatusPipe(proc.Process)
 	if err != nil {
 		return abort(fmt.Errorf("create Windows launch status pipe: %w", err))
-	}
-	p.started = time.Now()
-	if _, err := windows.ResumeThread(proc.Thread); err != nil {
-		status.Close()
-		return abort(fmt.Errorf("resume Windows launcher: %w", err))
 	}
 	var vars []string
 	for key, value := range env {
 		vars = append(vars, key+"="+value)
 	}
 	slices.Sort(vars)
-	output, err := sendWindowsLaunch(ctx, listener, windowsLaunch{
+	if _, err := windows.ResumeThread(proc.Thread); err != nil {
+		status.Close()
+		return abort(fmt.Errorf("resume Windows launcher: %w", err))
+	}
+	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
 		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+	}, func() error {
+		return s.ReleaseSupervisor(p.custody, nil)
 	})
 	if err != nil {
 		status.Close()
 		return abort(err)
 	}
+	p.mu.Lock()
+	p.started = time.Now()
+	p.mu.Unlock()
 	go p.watch(proc.Process, output, status, s.Logs)
 	return p, nil
 }
@@ -319,9 +332,13 @@ type windowsProcess struct {
 	last contract.AttemptReading
 }
 
-func (p *windowsProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
-func (p *windowsProcess) Custody() contract.Custody  { return p.custody }
-func (p *windowsProcess) Started() (time.Time, bool) { return p.started, !p.started.IsZero() }
+func (p *windowsProcess) Ref() contract.AttemptRef  { return p.custody.Ref }
+func (p *windowsProcess) Custody() contract.Custody { return p.custody }
+func (p *windowsProcess) Started() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started, !p.started.IsZero()
+}
 func (p *windowsProcess) LiveTree() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -364,7 +381,7 @@ func (p *windowsProcess) Kill() error {
 }
 
 func (p *windowsProcess) Freeze() error   { return windows.ERROR_NOT_SUPPORTED }
-func (p *windowsProcess) Thaw(bool) error { return windows.ERROR_NOT_SUPPORTED }
+func (p *windowsProcess) Thaw(bool) error { return nil } // every job already runs below normal priority
 
 func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	p.mu.Lock()
@@ -391,7 +408,14 @@ func windowsStartCause(status *os.File) *contract.Cause {
 	if err != nil {
 		return nil
 	}
-	return launchCause(string(code))
+	resource, raw, _ := strings.Cut(string(code), "\n")
+	cause := launchCause(resource)
+	if cause != nil && raw != "" {
+		if errno, err := strconv.ParseUint(raw, 10, 32); err == nil {
+			annotateLaunchBusy(cause, syscall.Errno(errno))
+		}
+	}
+	return cause
 }
 
 func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, status *os.File, logs io.Writer) {

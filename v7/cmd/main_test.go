@@ -2,12 +2,38 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 )
+
+func TestQueueListenerWaitsOnlyForAddressAssignment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		bind := func(network, address string) (net.Listener, error) {
+			attempts++
+			if attempts < 8 {
+				return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRNOTAVAIL}
+			}
+			return nil, syscall.EADDRINUSE
+		}
+		if _, err := listenQueue(t.Context(), "192.0.2.1:1", bind); !errors.Is(err, syscall.EADDRINUSE) || attempts != 8 {
+			t.Fatalf("bind after delayed address assignment: %d attempts, %v", attempts, err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		attempts = 0
+		stop()
+		if _, err := listenQueue(ctx, "192.0.2.1:1", bind); !errors.Is(err, context.Canceled) || attempts != 1 {
+			t.Fatalf("shutdown during bind: %d attempts, %v", attempts, err)
+		}
+	})
+}
 
 func TestQueueCheckFileStoreUsesStartupValidation(t *testing.T) {
 	for _, tc := range []struct {
@@ -54,5 +80,17 @@ func TestQueueCheckStorageExcludesHostsBeforeProbing(t *testing.T) {
 		if code == 0 || out.Len() != 0 || !strings.Contains(errOut.String(), "no retained data") {
 			t.Fatalf("exit %d: %q %q", code, out.String(), errOut.String())
 		}
+	}
+}
+
+func TestQueueUpgradeDryRun(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	if code := run([]string{"queue", "upgrade", "--dry-run", dir}, nil, &out, &out); code == 0 {
+		t.Fatal("accepted missing backup")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("rehearsal wrote to source: %v %v", files, err)
 	}
 }

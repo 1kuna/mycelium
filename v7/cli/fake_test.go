@@ -26,6 +26,7 @@ type fakeAPI struct {
 	keys            map[string]string
 	logs            map[string][]contract.Log
 	blobs           map[string][]byte
+	uploadSizes     map[string]int64
 	finish          func(j *contract.Job)
 	interruptUpload bool
 	resolveEligible bool
@@ -35,11 +36,13 @@ type fakeAPI struct {
 	health          contract.HealthReport
 	requests        []string
 	bodies          map[string]string
+
+	resolveReferenceChecked bool
 }
 
 func newFake(t *testing.T) (*fakeAPI, string) {
 	f := &fakeAPI{jobs: map[string]*contract.Job{}, keys: map[string]string{}, logs: map[string][]contract.Log{},
-		blobs: map[string][]byte{}, bodies: map[string]string{}}
+		blobs: map[string][]byte{}, uploadSizes: map[string]int64{}, bodies: map[string]string{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return f, srv.URL
@@ -156,6 +159,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 		w.Write(b)
 	case r.Method == "POST" && r.URL.Path == "/api/files/uploads/":
+		ref, ok := contract.DeclaredUpload(r.Header.Get("Upload-Metadata"), r.Header.Get("Upload-Length"))
+		if !ok {
+			refuse(w, http.StatusBadRequest, "file_upload_invalid")
+			return
+		}
+		f.uploadSizes[ref.SHA256] = ref.SizeBytes
 		w.WriteHeader(201)
 	case len(parts) == 4 && parts[2] == "uploads" && r.Method == "HEAD":
 		if _, done := f.blobs[parts[3]]; done {
@@ -163,12 +172,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Upload-Offset", "0")
+		w.Header().Set("Upload-Length", strconv.FormatInt(f.uploadSizes[parts[3]], 10))
 	case len(parts) == 4 && parts[2] == "uploads" && r.Method == "PATCH":
 		if f.interruptUpload {
 			refuse(w, http.StatusConflict, "file_upload_interrupted")
 			return
 		}
 		f.blobs[parts[3]] = body
+		w.Header().Set("X-Myce-Verified-Upload", parts[3])
 		w.WriteHeader(204)
 	case parts[1] == "hosts" && r.Method == "GET":
 		send(w, contract.HostState{Machine: parts[2], Quiescent: true})
@@ -179,9 +190,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /api/extensions/fixture@1":
 		send(w, contract.Extension{Name: "fixture", Version: "1", Digest: strings.Repeat("a", 64)})
 	case route == "POST /api/resolve":
-		send(w, map[string]any{"targets": []map[string]any{{
-			"machine": "m1", "eligible": f.resolveEligible, "target": contract.ExecutionTarget{Platform: "cpu"},
-		}}})
+		send(w, map[string]any{
+			"reference_checked": f.resolveReferenceChecked,
+			"targets": []map[string]any{{
+				"machine": "m1", "eligible": f.resolveEligible, "target": contract.ExecutionTarget{Platform: "cpu"},
+			}},
+		})
 	default: // host maintenance, parity, policy set, receivers, portability: echo
 		send(w, map[string]any{"route": route, "body": json.RawMessage(body)})
 	}

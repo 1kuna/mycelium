@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -97,7 +98,6 @@ type fakeBlobs struct {
 	gone        map[string]bool
 	block       chan struct{}
 	statEntered chan struct{}
-	stats       int
 }
 
 func (b *fakeBlobs) add(refs ...contract.FileRef) {
@@ -132,7 +132,6 @@ func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error
 		close(b.statEntered)
 		b.statEntered = nil
 	}
-	b.stats++
 	b.mu.Unlock()
 	if block != nil {
 		<-block
@@ -140,6 +139,9 @@ func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.have[ref.SHA256], nil
+}
+func (b *fakeBlobs) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (bool, error) {
+	return b.Stat(ctx, ref)
 }
 func (b *fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return nil, errors.New("not used")
@@ -160,8 +162,13 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return envFromDB(t, filepath.Join(t.TempDir(), "queue.db"))
+}
+
+func envFromDB(t *testing.T, path string) *env {
+	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
-	e.cfg = Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
+	e.cfg = Config{DB: path, Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
 		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention}
 	e.open()
 	return e
@@ -225,7 +232,11 @@ func (e *env) checkin(machine, session string, reports ...contract.AttemptReport
 // which may be earlier than its arrival.
 func (e *env) checkinAt(at time.Time, machine, session string, reports ...contract.AttemptReport) contract.CheckinReply {
 	e.t.Helper()
-	inv := inventory
+	return e.checkinInventory(at, machine, session, inventory, reports...)
+}
+
+func (e *env) checkinInventory(at time.Time, machine, session string, inv contract.Inventory, reports ...contract.AttemptReport) contract.CheckinReply {
+	e.t.Helper()
 	r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: session, Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
 		Sample: contract.Sample{At: at, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
 	if err != nil {
@@ -271,7 +282,7 @@ func (e *env) complete(m, session string, ref contract.AttemptRef, ok bool, outc
 
 func ref(n int) contract.FileRef {
 	h := "0000000000000000000000000000000000000000000000000000000000000000"
-	s := itoa(n)
+	s := strconv.Itoa(n)
 	return contract.FileRef{SHA256: h[:64-len(s)] + s, SizeBytes: int64(n)}
 }
 

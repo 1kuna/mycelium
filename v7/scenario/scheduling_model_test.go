@@ -23,7 +23,7 @@ func TestColdGPUCardReach(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFleet(t, xpuHost)
 			m := f.machine("xpu-a")
-			m.deviceUsed = map[string]uint64{"xpu:0": driverBytes}
+			m.deviceUsed = map[string]uint64{"xpu:0": driverBytes, "xpu:1": 3 * driverBytes}
 			xpu := func(name string, gb float64) contract.Spec {
 				spec := sized(gpu(name, gb), 4)
 				spec.Needs.Platform.Required = []string{"xpu"}
@@ -70,7 +70,9 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	m := f.machine("xpu-a")
 	m.reserve = 4 * gib
 	hung := f.submit(xpuJob("memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(hung.ID) && m.runs(other.ID) })
 	m.ownerRAM = 61*gib - m.attempt(hung.ID).foot - m.attempt(other.ID).foot
 	f.until("RAM reserve orders a stop", func() bool { return m.stopped(hung.ID) != nil })
@@ -117,7 +119,9 @@ func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	original := f.submit(xpuJob("local-memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(original.ID) && m.runs(other.ID) })
 	f.step() // report the starts
 	f.step() // return to the idle check-in period before observing the stop
@@ -247,7 +251,9 @@ func TestProductionReplacementStop(t *testing.T) {
 			f := newFleet(t, three)
 			m := f.machine("xpu-a")
 			m.reserve = 4 * gib
-			third := f.submit(xpuJob("third", "deadline", "xpu:2"))
+			thirdSpec := xpuJob("third", "experiment", "xpu:2")
+			thirdSpec.JobPriority = "urgent"
+			third := f.submit(thirdSpec)
 			replacement := f.submit(xpuJob("replacement", "experiment", "xpu:1"))
 			f.until("alternate cards are occupied", func() bool { return m.runs(replacement.ID) && m.runs(third.ID) })
 			original := f.submit(xpuJob("original", "experiment", "xpu:0"))
@@ -517,7 +523,8 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("blocker runs", m.runsAny(blocker.ID))
 
 		// Big head needs 110 GiB -> fences the host until t0 + 2h.
-		headSpec := sized(class(gpu("big-head", 106), "deadline"), 4)
+		headSpec := sized(gpu("big-head", 106), 4)
+		headSpec.JobPriority = "urgent"
 		head := f.submit(headSpec)
 		f.until("head fences the host", func() bool { return f.reason(head.ID) == contract.ReasonWaitingForRoom })
 
@@ -556,9 +563,9 @@ func TestSchedulingModel(t *testing.T) {
 		})
 	})
 
-	// 3. Single-card packing beats sharding whenever a model fits one card;
+	// 3. A model that fits one card never shards, even with a second card idle;
 	// an oversized model shards evenly across cards without whole-card hoarding.
-	t.Run("model fitting one card packs instead of sharding while oversized model shards", func(t *testing.T) {
+	t.Run("model fitting one card stays whole while oversized model shards", func(t *testing.T) {
 		f := newFleet(t, twoGPU) // two 24 GiB discrete CUDA cards
 		m := f.machine("two-gpu-a")
 
@@ -570,15 +577,14 @@ func TestSchedulingModel(t *testing.T) {
 			t.Fatalf("10 GiB shardable model used %v, want 1 card", devs)
 		}
 
-		// A second 10 GiB shardable model must PACK onto the same occupied card
-		// (leaving card 1 completely empty), never shard and never spread.
+		// A second 10 GiB shardable model takes the idle card whole.
 		second := sized(gpu("second-10g", 10), 4)
 		second.Needs.GPU = &contract.GPUSelection{Shardable: true}
 		j2 := f.submit(second)
-		f.until("second model packs onto the same occupied card", m.runsAny(j2.ID))
+		f.until("second model starts on the idle card", m.runsAny(j2.ID))
 		d1, d2 := m.attempt(j1.ID).launch.Devices, m.attempt(j2.ID).launch.Devices
-		if len(d2) != 1 || d2[0] != d1[0] {
-			t.Fatalf("second 10 GiB model took %v while first was on %v; want packed onto one card", d2, d1)
+		if len(d2) != 1 || d2[0] == d1[0] {
+			t.Fatalf("second 10 GiB model took %v while first was on %v; want the idle card", d2, d1)
 		}
 
 		// Clear both and submit a 30 GiB shardable model (> 24 GiB single card):
@@ -634,6 +640,10 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("small batch jobs run beside resident interactive server", func() bool {
 			return m.runs(small1.ID) && m.runs(small2.ID)
 		})
+		// The last start arrived in a check-in reply. Report it running and
+		// replan before asking which resident holds the experiment's RAM.
+		m.checkin()
+		f.tick()
 		if h := f.job(exp.ID).Hold; h == nil || !strings.Contains(h.Detail, srv.ID) {
 			t.Fatalf("waiting big experiment hold %+v should name interactive resident %s", h, srv.ID)
 		}
@@ -736,6 +746,9 @@ func TestSchedulingModel(t *testing.T) {
 		ar := m.attempt(res.ID)
 		dev := ar.launch.Devices[0]
 
+		other := f.submit(sized(gpu("other-card", 20), 4))
+		f.until("other card is full", m.runsAny(other.ID))
+
 		pend := f.submit(sized(gpu("card-pending", 10), 4))
 		f.tick() // grants card-pending onto the same occupied card (8 + 10 <= 24)
 		if j := f.job(pend.ID); j.Attempt != 1 || j.StartedAt != nil {
@@ -748,9 +761,11 @@ func TestSchedulingModel(t *testing.T) {
 		if m.attempt(pend.ID) != nil {
 			t.Fatal("pending discrete-card grant launched after resident grew past card room")
 		}
-		// The queue can already have replanned on the spare card.
 		if j := f.job(pend.ID); j.Losses != 0 || j.InfrastructureRetries != 0 || j.Starts != 0 {
 			t.Fatalf("grant withdrawal: %s losses %d retries %d", j.State, j.Losses, j.InfrastructureRetries)
+		}
+		if err := m.exit(other.ID, 0, nil); err != nil {
+			t.Fatal(err)
 		}
 		f.until("replacement uses the spare card", m.runsAny(pend.ID))
 		if slices.Contains(m.attempt(pend.ID).launch.Devices, dev) {

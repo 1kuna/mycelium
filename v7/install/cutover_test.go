@@ -2,9 +2,7 @@ package install
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,246 +12,120 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/cutover"
 )
 
-// r677 writes an r6.77 install of role at the layout: its config (r6.77's
-// keys), its state folder with its database, and its credential.
-func r677(t *testing.T, l Layout, extra map[string]any) {
-	t.Helper()
-	base := filepath.Dir(l.Config())
-	cfg := map[string]any{"role": l.Role, "host_id": "custom-id", "name": "custom-id", "state_dir": filepath.Join(base, "state"),
-		"db": filepath.Join(base, "state", "myce.db"), "credentials": filepath.Join(base, "credentials.json"), "slice": "myce.slice"}
-	for k, v := range extra {
-		cfg[k] = v
+func TestInstallRefusesLegacyStateWithoutWrites(t *testing.T) {
+	for _, role := range []string{"queue", "worker"} {
+		t.Run(role, func(t *testing.T) {
+			root := t.TempDir()
+			l, _ := localLayout(root, role)
+			old := filepath.Join(filepath.Dir(l.Config()), "state", "myce.db")
+			cfg, err := json.Marshal(map[string]string{"state_dir": filepath.Dir(old), "db": old})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, data := range map[string][]byte{l.Config(): cfg, old: []byte("retired database")} {
+				if err := writeFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"install", role, "--root", root}
+			if role == "queue" {
+				args = append(args, "--db", filepath.Join(root, "staged", "queue.db"))
+			}
+			var out, stderr bytes.Buffer
+			if Main(args, &out, &stderr) == 0 || !strings.Contains(stderr.String(), "legacy_state_present") {
+				t.Fatalf("legacy install: %s%s", &out, &stderr)
+			}
+			for path, want := range map[string][]byte{l.Config(): cfg, old: []byte("retired database")} {
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("existing file changed: %s: %v", path, err)
+				}
+			}
+			for _, path := range []string{l.State(), l.Unit(), l.Binary(), l.Credentials(), filepath.Join(root, "staged")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("unexpected file at %s: %v", path, err)
+				}
+			}
+		})
 	}
-	data, _ := json.Marshal(cfg)
-	os.MkdirAll(filepath.Join(base, "state"), 0o700)
-	os.WriteFile(l.Config(), data, 0o600)
-	os.WriteFile(filepath.Join(base, "state", "myce.db"), []byte("r6.77 database"), 0o600)
 }
 
-// pinnedQueue serves the queue's host maintenance read over a pinned TLS
-// identity, answering with role for every machine it knows (known).
-func pinnedQueue(t *testing.T, role string, known ...string) (address, pin string) {
-	t.Helper()
-	cert, pin, err := testIdentity(filepath.Join(t.TempDir(), "identity.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/hosts/{id}/maintenance", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+fleetToken || !slices.Contains(known, r.PathValue("id")) {
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(contract.APIError{Code: "machine_unknown"})
-			return
-		}
-		st := contract.HostState{Machine: r.PathValue("id"), Role: role}
-		if role == "interactive" {
-			st.SliceGB, st.SliceCores = 6, 3
-		}
-		json.NewEncoder(w).Encode(st)
-	})
-	srv := httptest.NewUnstartedServer(mux)
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return srv.URL, pin
-}
-
-// An r6.77 worker that joined through the pinned endpoint swaps in place
-// with no flags and no MYCE_TOKEN: it keeps its host ID, its queue address
-// and its joining file byte for byte, and v7's state never lands in r6.77's.
-// It keeps the settings its carried jobs and placement depend on: the NAS
-// root, the owner's reserve, native roots, and the role and shared-host
-// allowances r6.77's queue held.
-func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
+func TestReinstallKeepsPinnedWorkerSettings(t *testing.T) {
 	noService(t)
+	t.Setenv(contract.EnvQueue, "")
 	t.Setenv(contract.EnvToken, "")
 	root := t.TempDir()
 	l, _ := localLayout(root, "worker")
-	address, pin := pinnedQueue(t, "interactive", "custom-id")
-	joining := []byte(`{"nas_identity":{"x":1},"version":1,"fingerprint":"` + pin + `","token":"` + fleetToken + `","address":"` + address + `"}`)
-	os.MkdirAll(filepath.Dir(l.Config()), 0o700)
-	os.WriteFile(l.JoiningFile(), joining, 0o600)
-	r677(t, l, map[string]any{"queue": address, "joining_file": l.JoiningFile(), "path": "/opt/tools/bin:/usr/bin:/bin", "nas": "/mnt/fleet",
-		"reserve_host_memory_gb": 4, "native_read_roots": []string{"/data"}, "native_execute_roots": []string{"/opt/tools"}})
-
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"install", "worker", "--root", root}, &out, &errOut); code != 0 {
-		t.Fatalf("exit %d: %s", code, errOut.String())
+	queue, pin := "https://queue.example", strings.Repeat("ab", 32)
+	cfg := contract.NodeConfig{
+		Host: "saved-worker", JoiningFile: l.JoiningFile(), Queue: queue, PersonalApp: true,
+		Path: "/tools/bin", NASRoot: "/shared", ReserveGB: 4, Role: "interactive",
+		ReadRoots: []string{"/data"}, ExecRoots: []string{"/tools"}, SliceGB: 6,
+		SliceCores: 3, Hidden: []string{"/credentials/old"},
 	}
-	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Host != "custom-id" || cfg.Queue != address || cfg.JoiningFile != l.JoiningFile() || cfg.Credentials != "" || cfg.Path != "/opt/tools/bin:/usr/bin:/bin" {
-		t.Fatalf("config %+v %v", cfg, err)
+	if err := writeJSON(l.Config(), cfg); err != nil {
+		t.Fatal(err)
 	}
-	if cfg.NASRoot != "/mnt/fleet" || cfg.ReserveGB != 4 || cfg.Role != "interactive" || !slices.Equal(cfg.ReadRoots, []string{"/data"}) || !slices.Equal(cfg.ExecRoots, []string{"/opt/tools"}) {
-		t.Fatalf("settings not carried: nas %q reserve %v role %q read %v exec %v", cfg.NASRoot, cfg.ReserveGB, cfg.Role, cfg.ReadRoots, cfg.ExecRoots)
+	joining := []byte(`{"version":1,"fingerprint":"` + pin + `","token":"` + fleetToken + `","address":"` + queue + `"}`)
+	if err := writeFile(l.JoiningFile(), joining, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if cfg.SliceGB != 6 || cfg.SliceCores != 3 {
-		t.Fatalf("shared host allowances not carried: %v GB, %v cores", cfg.SliceGB, cfg.SliceCores)
+	var out, stderr bytes.Buffer
+	if Main([]string{"install", "worker", "--root", root, "--reserve-host-memory-gb", "6"}, &out, &stderr) != 0 {
+		t.Fatal(stderr.String())
 	}
-	// A reinstall keeps what the first install wrote; flags still win.
-	if code := Main([]string{"install", "worker", "--root", root, "--reserve-host-memory-gb", "6", "--storage-role", contract.NoRetainedData}, &out, &errOut); code != 0 {
-		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
+	got, err := client.ReadInstalled(l.Config())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code := Main([]string{"install", "worker", "--root", root}, &out, &errOut); code != 0 {
-		t.Fatalf("carry storage role: %s", errOut.String())
+	if got.Host != cfg.Host || got.Queue != queue || !got.PersonalApp || got.Path != cfg.Path ||
+		got.NASRoot != cfg.NASRoot || got.ReserveGB != 6 || got.Role != cfg.Role ||
+		got.SliceGB != cfg.SliceGB || got.SliceCores != cfg.SliceCores ||
+		!slices.Equal(got.ReadRoots, cfg.ReadRoots) || !slices.Equal(got.ExecRoots, cfg.ExecRoots) ||
+		!slices.Contains(got.Hidden, cfg.Hidden[0]) {
+		t.Fatalf("reinstalled worker settings: %+v", got)
 	}
-	if again, err := client.ReadInstalled(l.Config()); err != nil || again.StorageRole != contract.NoRetainedData {
-		t.Fatalf("storage role lost across reinstall: %q %v", again.StorageRole, err)
+	if token, gotPin, err := client.Authority(got); err != nil || token != fleetToken || gotPin != pin {
+		t.Fatalf("reinstalled worker authority: pin %q, error %v", gotPin, err)
 	}
-	if again, _ := client.ReadInstalled(l.Config()); again.NASRoot != "/mnt/fleet" || again.Role != "interactive" || again.ReserveGB != 6 || again.Slice != cfg.Slice || again.SliceGB != 6 || again.SliceCores != 3 {
-		t.Fatalf("reinstall: nas %q role %q reserve %v slice %q", again.NASRoot, again.Role, again.ReserveGB, again.Slice)
-	}
-	if token, got, err := client.Authority(cfg); err != nil || token != fleetToken || got != pin {
-		t.Fatalf("authority: pin %q %v", got, err)
-	}
-	if got, _ := os.ReadFile(l.JoiningFile()); !bytes.Equal(got, joining) {
-		t.Fatalf("joining file rewritten: %s", got)
-	}
-	if cfg.StateRoot == filepath.Join(filepath.Dir(l.Config()), "state") {
-		t.Fatal("v7 state shares r6.77's state folder")
-	}
-	if strings.Contains(out.String()+errOut.String(), fleetToken) {
-		t.Fatal("install printed the token")
+	if raw, err := os.ReadFile(l.JoiningFile()); err != nil || !bytes.Equal(raw, joining) {
+		t.Fatalf("joining file changed: %v", err)
 	}
 }
 
-// An r6.77 queue swaps only onto the staged import of its state, under the
-// configured database name, and keeps its joining identity so existing pins
-// still match, and the health hook and completion receiver allow-list its
-// unit's drop-ins named.
-func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
+func TestReinstallKeepsQueueDatabaseAndIdentity(t *testing.T) {
 	noService(t)
-	t.Setenv(contract.EnvToken, "")
 	root := t.TempDir()
+	t.Setenv(contract.EnvToken, fleetToken)
 	l, _ := localLayout(root, "queue")
-	base := filepath.Dir(l.Config())
-	r677(t, l, map[string]any{"queue": "http://127.0.0.1:7331", "listen": "127.0.0.1:7341", "discovery_listen": "0.0.0.0:47213"})
-	os.WriteFile(filepath.Join(base, "credentials.json"), client.CredentialsText(fleetToken, "http://127.0.0.1:7331"), 0o600)
-	legacyIdentity := filepath.Join(base, "state", "myce.db.joining", "identity.json")
-	os.MkdirAll(filepath.Dir(legacyIdentity), 0o700)
-	_, legacyPin, err := testIdentity(legacyIdentity) // r6.77's format
+	db := filepath.Join(root, "custom", "queue.db")
+	var out, stderr bytes.Buffer
+	if Main([]string{"install", "queue", "--root", root, "--db", db, "--listen", "127.0.0.1:0",
+		"--joining-listen", ":0", "--health-hook", "/tools/notify", "--notify-allow", "receiver.example"}, &out, &stderr) != 0 {
+		t.Fatal(stderr.String())
+	}
+	_, pin, err := LoadIdentity(IdentityPath(filepath.Dir(db)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.MkdirAll(l.DropIns(), 0o700)
-	os.WriteFile(filepath.Join(l.DropIns(), "10-old.conf"), []byte("[Service]\nEnvironment=MYCE_HEALTH_NOTIFY=/opt/old-hook\n"), 0o600)
-	os.WriteFile(filepath.Join(l.DropIns(), "20-env.conf"), []byte("[Service]\nEnvironment=\"MYCE_TOKEN=drop-in-secret\" 'MYCE_HEALTH_NOTIFY=/opt/fleet hooks/notify' OTHER=x\nEnvironment=MYCE_NOTIFY_ALLOW=10.0.0.0/8,receiver.lan\n"), 0o600)
-
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "import") {
-		t.Fatalf("installed over an r6.77 queue with nothing imported: exit %d %s", code, errOut.String())
-	}
-	// A database file alone is no import: an empty or half-finished one,
-	// or one changed after the import sealed it, is refused.
-	staged := filepath.Join(root, "staged", "imported.db")
-	os.MkdirAll(filepath.Dir(staged), 0o700)
-	os.WriteFile(staged, nil, 0o600)
-	errOut.Reset()
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "sealed import") {
-		t.Fatalf("installed onto a zero-byte database: exit %d %s", code, errOut.String())
-	}
-	os.Remove(staged)
-	rep, err := cutover.Import("../cutover/testdata/r677.jsonl", staged, contract.NewFakeClock(time.Now()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cutover.Seal(rep, staged); err == nil {
-		t.Fatal("sealed an import whose files were never copied")
-	}
-	// One file the import holds is in r6.77's store; the seal names it. So
-	// is the paused production job's checkpoint, which the seal requires.
-	from := t.TempDir()
-	os.MkdirAll(filepath.Join(from, "blobs"), 0o700)
-	blobSum := sha256.Sum256([]byte("blob"))
-	blob := contract.FileRef{SHA256: hex.EncodeToString(blobSum[:]), SizeBytes: 4}
-	for _, data := range []string{"blob", "ckpt!", "gen"} {
-		s := sha256.Sum256([]byte(data))
-		os.WriteFile(filepath.Join(from, "blobs", hex.EncodeToString(s[:])), []byte(data), 0o600)
-	}
-	rep.Files = append(rep.Files, blob)
-	if err := cutover.CopyBlobs(&rep, from, filepath.Dir(staged)); err != nil {
-		t.Fatal(err)
-	}
-	if err := cutover.Seal(rep, staged); err != nil {
-		t.Fatal(err)
-	}
-	// A copied file removed after sealing invalidates the seal.
-	copied := filepath.Join(filepath.Dir(staged), "blobs", blob.SHA256[:2], blob.SHA256)
-	os.Rename(copied, copied+".gone")
-	errOut.Reset()
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), blob.SHA256) {
-		t.Fatalf("installed onto an import missing a sealed file: exit %d %s", code, errOut.String())
-	}
-	os.Rename(copied+".gone", copied)
-	// So does a copied file damaged in place at the same size. The copy is a
-	// hard link to r6.77's store, so the damage is written to a fresh inode.
-	os.Remove(copied)
-	os.WriteFile(copied, []byte("blub"), 0o600)
-	errOut.Reset()
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), blob.SHA256) {
-		t.Fatalf("installed onto an import whose sealed file changed at the same size: exit %d %s", code, errOut.String())
-	}
-	os.Remove(copied)
-	os.WriteFile(copied, []byte("blob"), 0o600)
-	sealed, _ := os.ReadFile(staged)
-	os.WriteFile(staged, append(append([]byte{}, sealed...), 0), 0o600)
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 {
-		t.Fatal("installed onto a database changed after its import was sealed")
-	}
-	os.WriteFile(staged, sealed, 0o600)
-	// An install that fails carrying the identity leaves the role r6.77's,
-	// so the rerun the runbook prescribes carries it again; the pin holds.
-	joining := filepath.Dir(IdentityPath(filepath.Dir(staged)))
-	os.MkdirAll(joining, 0o500)
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 && os.Geteuid() != 0 {
-		t.Fatal("installed with the identity copy failing")
-	}
-	if !readPrevious(l.Config()).legacy {
-		t.Fatal("a failed identity carry left a v7 config behind")
-	}
-	os.Chmod(joining, 0o700)
-	errOut.Reset()
-	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code != 0 {
-		t.Fatalf("exit %d: %s", code, errOut.String())
+	t.Setenv(contract.EnvToken, "")
+	if Main([]string{"install", "queue", "--root", root}, &out, &stderr) != 0 {
+		t.Fatal(stderr.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.DB != staged || cfg.Host != "custom-id" {
-		t.Fatalf("config %+v %v", cfg, err)
+	if err != nil || cfg.DB != db || cfg.Listen != "127.0.0.1:0" || cfg.JoiningListen != ":0" ||
+		cfg.HealthHook != "/tools/notify" || !slices.Equal(cfg.NotifyAllow, []string{"receiver.example"}) {
+		t.Fatalf("reinstalled queue settings: %+v, %v", cfg, err)
 	}
-	// Pinned clients keep reaching the binds r6.77 saved, its automatic
-	// joining port included.
-	if cfg.Listen != "127.0.0.1:7341" || cfg.JoiningListen != "0.0.0.0:47213" || cfg.Queue != "http://127.0.0.1:7341" {
-		t.Fatalf("binds not carried: listen %q joining %q queue %q", cfg.Listen, cfg.JoiningListen, cfg.Queue)
+	if _, got, err := LoadIdentity(IdentityPath(filepath.Dir(db))); err != nil || got != pin {
+		t.Fatalf("joining identity changed: %v", err)
 	}
-	if raw, _ := os.ReadFile(l.Config()); cfg.HealthHook != "/opt/fleet hooks/notify" || strings.Contains(string(raw), "drop-in-secret") {
-		t.Fatalf("health hook not carried from the drop-ins (or more than its path was): %q %s", cfg.HealthHook, raw)
-	}
-	if !slices.Equal(cfg.NotifyAllow, []string{"10.0.0.0/8", "receiver.lan"}) {
-		t.Fatalf("receiver allow-list not carried from the drop-ins: %q", cfg.NotifyAllow)
-	}
-	if _, pin, err := LoadIdentity(IdentityPath(filepath.Dir(staged))); err != nil || pin != legacyPin {
-		t.Fatalf("identity not carried over: %v", err)
-	}
-	// The queue never makes an identity of its own.
-	if _, _, err := LoadIdentity(IdentityPath(t.TempDir())); err == nil {
-		t.Fatal("the queue made a joining identity of its own")
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(staged), ".myce-format")); err == nil {
-		t.Fatal("the installer claimed the queue's state root; the queue's own guard must")
-	}
-	os.RemoveAll(l.DropIns()) // a v7 reinstall keeps its own config's hook
-	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code != 0 {
-		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
-	}
-	if cfg, _ := client.ReadInstalled(l.Config()); cfg.DB != staged || cfg.HealthHook != "/opt/fleet hooks/notify" || len(cfg.NotifyAllow) != 2 {
-		t.Fatalf("a reinstall moved the queue to %s or dropped its hook %q or allow-list %q", cfg.DB, cfg.HealthHook, cfg.NotifyAllow)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(db), ".myce-format")); !os.IsNotExist(err) {
+		t.Fatalf("installer claimed queue state: %v", err)
 	}
 }
 
@@ -284,7 +156,10 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	r677(t, l, map[string]any{"queue": srv.URL})
+	old := filepath.Join(filepath.Dir(l.Config()), "state", "myce.db")
+	if err := writeFile(old, []byte("r6.77 database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(contract.EnvToken, fleetToken)
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"install", "worker", "--root", root, "--queue", srv.URL, "--role", "node"}, &out, &errOut); code != 0 {
@@ -301,7 +176,7 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 			t.Errorf("%s left behind", gone)
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(filepath.Dir(l.Config()), "state", "myce.db")); err != nil || string(b) != "r6.77 database" {
+	if b, err := os.ReadFile(old); err != nil || string(b) != "r6.77 database" {
 		t.Fatalf("r6.77 state removed: %v", err)
 	}
 }
@@ -340,7 +215,7 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 	linux := Setup{Layout: Layout{Home: "/home/u", OS: "linux", Role: "worker"},
 		Node: contract.NodeConfig{Path: "/home/u/.local/bin:/usr/bin", UnitEnv: "/home/u/gpu.env"}}
 	unit := linux.UnitText()
-	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu", "Restart=on-failure",
+	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu io", "Restart=on-failure",
 		`Environment="PATH=/home/u/.local/bin:/usr/bin"`, "EnvironmentFile=/home/u/gpu.env"} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("linux unit lacks %s:\n%s", want, unit)

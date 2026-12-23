@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"slices"
 
 	"go.etcd.io/raft/v3"
 
@@ -114,6 +113,7 @@ func (s *logStore) applyMetadata(ctx context.Context, data *paged.Store, entry p
 		if len(entry.Data) != 0 {
 			return paged.ErrBase
 		}
+		return data.ApplyBarrier(ctx, base, next)
 	case pb.EntryConfChangeV2:
 		var change pb.ConfChangeV2
 		if err := change.Unmarshal(entry.Data); err != nil {
@@ -132,18 +132,12 @@ func (s *logStore) applyMetadata(ctx context.Context, data *paged.Store, entry p
 		return paged.ErrBase
 	}
 	if err := data.Update(ctx, base, next, func(b *paged.Batch) error {
-		if raw == nil {
-			return nil
-		}
 		return b.Put(membershipKey, 0, int64(len(raw)), bytes.NewReader(raw))
 	}); err != nil {
 		return err
 	}
 	s.conf = conf
-	if raw != nil {
-		return s.bindMembership(data.Current())
-	}
-	return nil
+	return s.bindMembership(data.Current())
 }
 
 func (s *logStore) bindMembership(root paged.Root) error {
@@ -192,44 +186,4 @@ func (s *logStore) membershipAt(v *paged.View) (pb.ConfState, error) {
 		return conf, err
 	}
 	return conf, verifyMembership(conf, v.Root().Index)
-}
-
-// A caught-up Raft log alone does not prove a replacement voter can
-// serve the prefix. Require its independently verified applied root too.
-func (o *commandOwner) checkChange(change pb.ConfChangeV2, base paged.Root, verified map[uint64]paged.Root) error {
-	if change.Size() > maxConfigBytes {
-		return ErrInvalidBootstrap
-	}
-	current := o.log.conf
-	changer := confchange.Changer{Tracker: tracker.MakeProgressTracker(16, maxDecisionBytes), LastIndex: base.Index}
-	cfg, progress, err := confchange.Restore(changer, current)
-	if err != nil {
-		return err
-	}
-	changer.Tracker.Config, changer.Tracker.Progress = cfg, progress
-	for _, step := range change.Changes {
-		if step.NodeID == 0 || raft.IsLocalMsgTarget(step.NodeID) {
-			return ErrInvalidBootstrap
-		}
-		if step.Type == pb.ConfChangeAddNode {
-			if !slices.Contains(current.Learners, step.NodeID) || verified[step.NodeID] != base || o.raw.Status().Progress[step.NodeID].Match < base.Index {
-				return ErrUnavailable
-			}
-		}
-	}
-	switch {
-	case change.LeaveJoint():
-		cfg, progress, err = changer.LeaveJoint()
-	case change.Transition == pb.ConfChangeTransitionJointExplicit:
-		cfg, progress, err = changer.EnterJoint(false, change.Changes...)
-	case change.Transition == pb.ConfChangeTransitionAuto && len(change.Changes) == 1:
-		cfg, progress, err = changer.Simple(change.Changes...)
-	default:
-		return ErrInvalidBootstrap
-	}
-	if err != nil {
-		return err
-	}
-	changer.Tracker.Config, changer.Tracker.Progress = cfg, progress
-	return verifyMembership(changer.Tracker.ConfState(), base.Index+1)
 }

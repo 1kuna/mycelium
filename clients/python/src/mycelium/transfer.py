@@ -1,12 +1,17 @@
-"""urllib connections that renew the upload budget after each partial send."""
-import http.client
+"""Queue HTTP connections with progress-based transfer timeouts."""
 import functools
+import hashlib
+import http.client
+import io
+import selectors
 import socket
-import select
 import ssl
 import time
-from .adaptive import MAX_RETRANSMISSION_PERIOD, Progress, RECOVERY_PERIOD
 from urllib.request import HTTPHandler, HTTPSHandler, HTTPRedirectHandler, build_opener
+
+from .adaptive import MAX_RETRANSMISSION_PERIOD, Progress, RECOVERY_PERIOD
+
+_Poll = getattr(selectors, "PollSelector", selectors.SelectSelector)
 
 
 class UploadTiming:
@@ -49,253 +54,228 @@ class UploadTiming:
         return max(window, min(backoff, MAX_RETRANSMISSION_PERIOD))
 
 
-class _ProgressSocket:
-    def __init__(self, sock, adaptive=False, deadline=None, timing=None):
-        self._socket = sock
-        self._adaptive = adaptive
-        self._deadline = deadline
-        self._timing = timing
-        self._read_progress, self._write_progress = Progress(), Progress()
-        self._io_refs = 0
-        self._closed = False
+class _ProgressReader(io.RawIOBase):
+    def __init__(self, transfer, source):
+        self.transfer = transfer
+        self.source = source
 
-    def _set_timeout(self, budget):
-        if self._timing is not None:
-            budget = max(budget or 0, self._timing.window())
-        if self._deadline is not None:
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("file transfer owner timeout")
-            budget = remaining if budget is None else min(budget, remaining)
-        self._socket.settimeout(budget)
+    def readable(self):
+        return True
 
-    def _buffered(self, write):
-        try:
-            if not write and getattr(self._socket, "pending", lambda: 0)():
-                return True
-            ready = select.select([] if write else [self._socket], [self._socket] if write else [], [], 0)
-            return bool(ready[1] if write else ready[0])
-        except (TypeError, ValueError, AttributeError):
-            return True  # Opaque hooks cannot establish wire service time.
-
-    def _operation(self, operation, data, progress, *args):
-        if self._adaptive and hasattr(self._socket, "settimeout"):
-            self._set_timeout(progress.window(len(data)))
-        waited = not self._buffered(progress is self._write_progress)
-        started = time.monotonic()
-        count = operation(data, *args)
-        if self._adaptive:
-            now = time.monotonic()
-            progress.record(now, now - started, count if isinstance(count, int) else len(count), waited)
-        return count
-
-    def send(self, data, flags=0):
-        return self._operation(self._socket.send, data, self._write_progress, flags)
-
-    def recv(self, count, flags=0):
-        # Avoid allocating count bytes just to describe the sample size.
-        if self._adaptive:
-            self._set_timeout(self._read_progress.window(count))
-        waited = not self._buffered(False)
-        started = time.monotonic()
-        data = self._socket.recv(count, flags)
-        if self._adaptive:
-            now = time.monotonic()
-            self._read_progress.record(now, now - started, len(data), waited)
-        return data
-
-    def recv_into(self, buffer, nbytes=0, flags=0):
-        return self._operation(self._socket.recv_into, buffer, self._read_progress, nbytes, flags)
-
-    makefile = socket.socket.makefile
-
-    def _decref_socketios(self):
-        self._io_refs -= 1
-        if self._closed:
-            self.close()
+    def readinto(self, buffer):
+        return self.transfer.read(self.source.readinto, buffer)
 
     def close(self):
-        self._closed = True
-        if not self._io_refs:
-            self._socket.close()
+        self.source.close()
+        super().close()
 
-    def __getattr__(self, name):
-        return getattr(self._socket, name)
 
-    def sendall(self, data, flags=0):
-        # socket.sendall's timeout is cumulative, even while bytes progress.
-        # send returns partial progress and starts a fresh socket-operation
-        # timeout on the next call. TLS uses MemoryBIO below, so encrypted
-        # output reaches this loop without a cumulative SSLSocket.write.
+class _ProgressSocket:
+    def __init__(self, sock, idle=None, deadline=None, timing=None):
+        self.sock = sock
+        self.sock.setblocking(False)
+        self.idle = idle
+        self.deadline = deadline
+        self.timing = timing
+        self.read_progress, self.write_progress = Progress(), Progress()
+
+    def _budget(self, progress, size):
+        budget = self.idle
+        if budget is None:
+            budget = progress.window(size)
+            if self.timing is not None:
+                budget = max(budget or 0, self.timing.window())
+            if budget is None:
+                budget = MAX_RETRANSMISSION_PERIOD
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("file transfer owner timeout")
+            budget = min(budget, remaining)
+        return budget
+
+    def _operation(self, operation, data, progress, *, writing):
+        started = time.monotonic()
+        waited = False
+        while True:
+            budget = self._budget(progress, len(data))
+            write = writing
+            try:
+                count = operation(data)
+                if count is not None:
+                    now = time.monotonic()
+                    progress.record(now, now - started, count, waited)
+                    return count
+            except ssl.SSLWantReadError:
+                write = False
+            except ssl.SSLWantWriteError:
+                write = True
+            except BlockingIOError:
+                pass
+            # OpenSSL may need several readiness events to finish a TLS record.
+            # Renew the idle window on readiness, keeping the owner deadline.
+            if not self._ready(write, budget):
+                raise TimeoutError("file transfer made no network progress")
+            waited = True
+
+    def _ready(self, write, budget):
+        with _Poll() as selector:
+            selector.register(self.sock, selectors.EVENT_WRITE if write else selectors.EVENT_READ)
+            return bool(selector.select(budget))
+
+    def read(self, readinto, buffer):
+        return self._operation(readinto, buffer, self.read_progress, writing=False)
+
+    def sendall(self, data):
         remaining = memoryview(data)
         while remaining:
-            sent = self.send(remaining, flags)
-            if sent == 0:
+            sent = self._operation(self.sock.send, remaining[:16384], self.write_progress, writing=True)
+            if not sent:
                 raise ConnectionError("file transfer connection closed during upload")
             remaining = remaining[sent:]
 
-
-class _ProgressTLS:
-    """Standard TLS engine with separately observable encrypted socket I/O."""
-
-    def __init__(self, sock, context, server_hostname, adaptive=False, deadline=None, timing=None):
-        self._raw = sock
-        self._sender = _ProgressSocket(sock, adaptive, deadline, timing)
-        self._incoming = ssl.MemoryBIO()
-        self._outgoing = ssl.MemoryBIO()
-        self._ssl = context.wrap_bio(self._incoming, self._outgoing, server_hostname=server_hostname)
-        self._io_refs = 0
-        self._closed = False
-        self._call(self._ssl.do_handshake)
-        self._sender._read_progress, self._sender._write_progress = Progress(), Progress()
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-    def _flush(self):
-        while self._outgoing.pending:
-            self._sender.sendall(self._outgoing.read())
-
-    def _call(self, operation, *args):
-        while True:
-            try:
-                result = operation(*args)
-                self._flush()
-                return result
-            except ssl.SSLWantWriteError:
-                self._flush()
-            except ssl.SSLWantReadError:
-                self._flush()
-                data = self._sender.recv(64 * 1024)
-                if data:
-                    self._incoming.write(data)
-                else:
-                    self._incoming.write_eof()
-
-    def pending(self):
-        return self._ssl.pending()
-
-    def send(self, data, flags=0):
-        if flags:
-            raise ValueError("nonzero TLS send flags are unsupported")
-        # One TLS record bounds buffered ciphertext independently of body size.
-        return self._call(self._ssl.write, memoryview(data)[:16384])
-
-    def sendall(self, data, flags=0):
-        remaining = memoryview(data)
-        while remaining:
-            remaining = remaining[self.send(remaining, flags):]
-
-    def recv_into(self, buffer, nbytes=0, flags=0):
-        if flags:
-            raise ValueError("nonzero TLS receive flags are unsupported")
-        try:
-            return self._call(self._ssl.read, nbytes or len(buffer), buffer)
-        except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
-            return 0  # Match SSLSocket's default suppress_ragged_eofs behavior.
-
-    # urllib closes the connection after headers, while HTTPResponse keeps its
-    # socket file alive. Reuse standard SocketIO and its reference-count policy.
-    makefile = socket.socket.makefile
-
-    def _decref_socketios(self):
-        self._io_refs -= 1
-        if self._closed:
-            self.close()
+    def makefile(self, mode):
+        # SocketIO keeps the descriptor alive after urllib closes the connection.
+        return io.BufferedReader(_ProgressReader(self, self.sock.makefile(mode, buffering=0)))
 
     def close(self):
-        self._closed = True
-        if not self._io_refs:
-            self._raw.close()
-
-    def getpeercert(self, binary_form=False):
-        return self._ssl.getpeercert(binary_form)
-
-
-class _TLSContext:
-    def __init__(self, context, adaptive=False, deadline=None, timing=None):
-        self._context = context
-        self._timing = timing
-        self._adaptive = adaptive
-        self._deadline = deadline
-
-    def wrap_socket(self, sock, *, server_hostname):
-        return _ProgressTLS(sock, self._context, server_hostname, self._adaptive, self._deadline, self._timing)
+        self.sock.close()
 
 
 class _UploadResponse(http.client.HTTPResponse):
+    def __init__(self, *args, send_body=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._send_body = send_body
+
     def _read_status(self):
-        # HTTPResponse.begin skips 100 itself. Consume the complete 102
-        # header block here so a publication heartbeat cannot become the
-        # PATCH acknowledgement. Each read still uses the transfer budget.
+        # The store can answer before reading a byte when another sender
+        # won. Only 100 (never a 102 progress update) requests our body.
         while True:
             status = super()._read_status()
-            if status[1] != http.client.PROCESSING:
+            if status[1] not in (http.client.CONTINUE, http.client.PROCESSING):
                 return status
             http.client.parse_headers(self.fp)
+            if status[1] == http.client.CONTINUE and self._send_body:
+                send, self._send_body = self._send_body, None
+                send()
 
 
-class ProgressConnection:
-    def __init__(self, *args, progress_deadline=None, header_deadline=None, upload_timing=None, **kwargs):
-        self._body_deadline = progress_deadline
-        if header_deadline is not None:
-            progress_deadline = header_deadline if progress_deadline is None else min(progress_deadline, header_deadline)
-        self._progress_deadline = progress_deadline
-        self._upload_timing = upload_timing
-        if upload_timing is not None:
-            self.response_class = _UploadResponse
+class _HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, request, **kwargs):
+        self._file = getattr(request, "_mycelium_file_transfer", False)
+        self._timing = getattr(request, "_mycelium_upload_timing", None)
+        self._expect = self._timing is not None and request.get_header("Expect") == "100-continue"
+        if self._file and kwargs["timeout"] is None:
+            kwargs["timeout"] = self._timing.window() if self._timing else MAX_RETRANSMISSION_PERIOD
         super().__init__(*args, **kwargs)
+        self._body_deadline = getattr(request, "_mycelium_transfer_deadline", None)
+        header_deadline = getattr(request, "_mycelium_header_deadline", None)
+        self._header_deadline = min((d for d in (self._body_deadline, header_deadline)
+                                     if d is not None), default=None)
+        self._idle = getattr(request, "_mycelium_transfer_idle", None)
+        self._connect_timeout = getattr(request, "_mycelium_connect_timeout", None)
+        if self._timing is not None:
+            self.response_class = _UploadResponse
+        if self._connect_timeout is not None or self._header_deadline is not None:
+            self._create_connection = self._dial
+
+    def endheaders(self, message_body=None, *, encode_chunked=False):
+        if self._expect:
+            # urllib sends the fixed-length body immediately even with
+            # Expect. Defer its first read until the store owns the offset.
+            body = functools.partial(self.send, message_body)
+            self.response_class = functools.partial(_UploadResponse, send_body=body)
+            message_body = None
+        super().endheaders(message_body, encode_chunked=encode_chunked)
+
+    def _header_budget(self, timeout):
+        if self._header_deadline is None:
+            return timeout
+        remaining = self._header_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("file transfer owner timeout")
+        return remaining if timeout is None else min(timeout, remaining)
+
+    def _dial(self, address, timeout, source):
+        bound = min((limit for limit in (self._header_budget(timeout), self._connect_timeout)
+                     if limit is not None), default=None)
+        try:
+            sock = socket.create_connection(address, bound, source)
+        except OSError as error:
+            if self._connect_timeout is not None:
+                raise EndpointConnectError(str(error)) from error
+            raise
+        try:
+            sock.settimeout(self._header_budget(timeout))
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def _connect(self):
+        super().connect()
+
+    def connect(self):
+        self._connect()
+        if self._file:
+            self.sock = _ProgressSocket(self.sock, self._idle, self._header_deadline, self._timing)
 
     def getresponse(self):
-        # Upload rate cannot predict queue hashing/verification before headers.
-        # Reset phase evidence; the owner bounds a server that never responds.
         sock = self.sock
-        raw = getattr(sock, "_sender", sock)
-        raw = getattr(raw, "_socket", raw)
-        if isinstance(raw, _ProgressTLS):
-            raw = raw._sender
-        elif isinstance(sock, _ProgressSocket):
-            raw = sock
-        if isinstance(raw, _ProgressSocket) and raw._adaptive:
-            raw._read_progress = Progress()
-            raw._set_timeout(None)
         response = super().getresponse()
-        if isinstance(raw, _ProgressSocket) and 200 <= response.status < 300:
-            # After reconnection the owner and wire progress bound the transfer.
-            raw._deadline = self._body_deadline
+        if self._file and 200 <= response.status < 300:
+            sock.deadline = self._body_deadline
         return response
 
-    def _transfer_context(self, context):
-        return context if isinstance(context, _TLSContext) else _TLSContext(context, self._progress_deadline is not None or self.timeout is None, self._progress_deadline, self._upload_timing)
 
-    def connect(self):
-        super().connect()
-        self.sock = _ProgressSocket(self.sock, not isinstance(self.sock, _ProgressTLS) and (self.timeout is None or self._progress_deadline is not None), self._progress_deadline, self._upload_timing)
+class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
+    def __init__(self, *args, pin, **kwargs):
+        self._pin = pin
+        super().__init__(*args, **kwargs)
 
+    def _connect(self):
+        if self._pin is not None:
+            # Learn the leaf without sending HTTP, then recheck the pin on
+            # a second handshake that verifies certificate validity.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            self._context = context
+            super()._connect()
+            try:
+                cert = self._verified_pin()
+            finally:
+                self.sock.close()
+                self.sock = None  # Keep HTTPConnection's in-flight request state.
+            self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            self._context.check_hostname = False
+            self._context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(cert))
+            # The exact leaf is the trust anchor even when it was issued
+            # by an intermediate. Still check validity and pin both handshakes.
+            self._context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+        super()._connect()
+        if self._pin is not None:
+            self._verified_pin()
 
-class _HTTPConnection(ProgressConnection, http.client.HTTPConnection):
-    pass
-
-
-class _HTTPSConnection(ProgressConnection, http.client.HTTPSConnection):
-    def connect(self):
-        self._context = self._transfer_context(self._context)
-        super().connect()
+    def _verified_pin(self):
+        cert = self.sock.getpeercert(binary_form=True)
+        if hashlib.sha256(cert).hexdigest() != self._pin:
+            raise ssl.SSLError("queue identity does not match installed authority")
+        return cert
 
 
 class _HTTPHandler(HTTPHandler):
     def http_open(self, req):
-        connection = _HTTPConnection if getattr(req, "_mycelium_file_transfer", False) else http.client.HTTPConnection
-        return self.do_open(file_connection(connection, req), req)
+        return self.do_open(functools.partial(_HTTPConnection, request=req), req)
 
 
 class _HTTPSHandler(HTTPSHandler):
+    def __init__(self, pin):
+        super().__init__()
+        self._pin = pin
+
     def https_open(self, req):
-        options = {"context": self._context}
-        if hasattr(self, "_check_hostname"):  # Python 3.10/3.11
-            options["check_hostname"] = self._check_hostname
-        connection = _HTTPSConnection if getattr(req, "_mycelium_file_transfer", False) else http.client.HTTPSConnection
-        return self.do_open(file_connection(connection, req), req, **options)
+        return self.do_open(functools.partial(_HTTPSConnection, request=req, pin=self._pin), req)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -307,38 +287,5 @@ class EndpointConnectError(ConnectionError):
     """The connection failed before any HTTP request could be sent."""
 
 
-def file_handlers():
-    return _HTTPHandler(), _HTTPSHandler()
-
-
-def file_opener():
-    return build_opener(*file_handlers(), _NoRedirect()).open
-
-
-def file_connection(connection, request):
-    options = {}
-    if getattr(request, "_mycelium_file_transfer", False):
-        options.update(progress_deadline=getattr(request, "_mycelium_transfer_deadline", None),
-                       header_deadline=getattr(request, "_mycelium_header_deadline", None),
-                       upload_timing=getattr(request, "_mycelium_upload_timing", None))
-    connect_timeout = getattr(request, "_mycelium_connect_timeout", None)
-    if connect_timeout is None:
-        return functools.partial(connection, **options) if options else connection
-
-    def bounded_connection(*args, **kwargs):
-        conn = connection(*args, **kwargs, **options)
-
-        def dial(address, timeout, source):
-            # Keep the caller's original timeout for request and response I/O.
-            bound = min(timeout, connect_timeout) if timeout is not None else connect_timeout
-            try:
-                sock = socket.create_connection(address, bound, source)
-            except OSError as error:
-                raise EndpointConnectError(str(error)) from error
-            sock.settimeout(timeout)
-            return sock
-
-        conn._create_connection = dial
-        return conn
-
-    return bounded_connection
+def queue_opener(pin=None):
+    return build_opener(_HTTPHandler(), _HTTPSHandler(pin), _NoRedirect()).open

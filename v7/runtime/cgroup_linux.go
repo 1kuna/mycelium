@@ -3,15 +3,21 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -19,7 +25,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-const cgroupRoot = "/sys/fs/cgroup"
+const (
+	cgroupRoot = "/sys/fs/cgroup"
+	workerLeaf = "worker"
+)
 
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
@@ -54,18 +63,59 @@ func setupSlice(slice string) (string, error) {
 		return "", err
 	}
 	if self == slice {
-		leaf := filepath.Join(slice, "worker")
-		if err := os.MkdirAll(leaf, 0o755); err != nil {
+		self = filepath.Join(slice, workerLeaf)
+		if err := os.MkdirAll(self, 0o755); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+		if err := os.WriteFile(filepath.Join(self, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
 			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+cpu +memory"), 0); err != nil {
-		return "", fmt.Errorf("runtime: enable cpu and memory controllers in %s: %w", slice, err)
+	controllers := "+cpu +memory"
+	if available, err := os.ReadFile(filepath.Join(slice, "cgroup.controllers")); err == nil && slices.Contains(strings.Fields(string(available)), "io") {
+		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
 	}
+	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
+		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
+	}
+	setWorkerDiskWeight(slice, self)
 	return slice, nil
+}
+
+func setWorkerDiskWeight(slice, self string) {
+	if self == filepath.Join(slice, workerLeaf) {
+		if err := setDiskWeight(self, contract.ControlDiskWeight); err != nil {
+			log.Printf("worker: set control I/O weight: %v", err)
+		}
+	}
+}
+
+// PreferQueueIO applies the installed queue's weight even when its unit
+// predates IOWeight. A standalone queue keeps the weight of its caller.
+func PreferQueueIO(unit string) error {
+	self, err := ownCgroup()
+	if err != nil {
+		return nil
+	}
+	return setQueueDiskWeight(self, unit)
+}
+
+func setQueueDiskWeight(self, unit string) error {
+	if filepath.Base(self) != unit {
+		return nil
+	}
+	path := filepath.Join(self, "io.weight")
+	current, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: read %s: %w", path, err)
+	}
+	if first, _, _ := strings.Cut(string(current), "\n"); first != "default 100" {
+		return nil // the service manager set a weight
+	}
+	return setDiskWeight(self, contract.ControlDiskWeight)
 }
 
 func ownCgroup() (string, error) {
@@ -94,6 +144,10 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		weight = 1
 	}
 	if err := g.configure(weight, p.MemoryLimit); err != nil {
+		g.close()
+		return nil, err
+	}
+	if err := g.setDiskWeight(max(1, p.DiskWeight)); err != nil {
 		g.close()
 		return nil, err
 	}
@@ -136,6 +190,81 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 	return g.write("memory.swap.max", "0")
 }
 
+// Set the share on the attempt's outer group, a sibling of other attempts.
+// The file is absent where the I/O controller is unavailable.
+func (g *cgroupGroup) setDiskWeight(weight int) error {
+	return setDiskWeight(g.attemptPath(), weight)
+}
+
+func setDiskWeight(group string, weight int) error {
+	path := filepath.Join(group, "io.weight")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: open %s: %w", path, err)
+	}
+	_, err = f.WriteString("default " + strconv.Itoa(weight))
+	return errors.Join(err, f.Close())
+}
+
+// RunBuildVolumeCommand puts the formatter and FUSE server in the build's
+// I/O class before either can touch the backing image. The FUSE server
+// stays there after it daemonizes. Helpers of the same weight share a group
+// for the lifetime of the delegated worker unit.
+func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
+	fd, err := r.configureBuildIO(cmd, weight)
+	if err != nil {
+		return err
+	}
+	if fd != nil {
+		defer fd.Close()
+	}
+	return cmd.Run()
+}
+
+func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
+	if err := r.init(); err != nil {
+		return nil, err
+	}
+	slice := r.host.(linuxHost).slice
+	if slice == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	weight = max(1, weight)
+	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(weight))
+	if err := os.MkdirAll(group, 0755); err != nil {
+		return nil, err
+	}
+	if err := setDiskWeight(group, weight); err != nil {
+		return nil, err
+	}
+	fd, err := os.Open(group)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.UseCgroupFD = true
+	cmd.SysProcAttr.CgroupFD = int(fd.Fd())
+	return fd, nil
+}
+
+// SetDiskWeight also covers adopted trees created before io was delegated.
+func (p *process) SetDiskWeight(weight int) error {
+	if g, ok := p.g.(*cgroupGroup); ok {
+		return g.setDiskWeight(weight)
+	}
+	return nil
+}
+
 func attemptCgroup(ref contract.AttemptRef) string {
 	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
 }
@@ -165,6 +294,92 @@ func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) boo
 	groups := map[string]bool{group: true}
 	_, err = scanLegacyCgroups(ctx, cgroupRoot, groups)
 	return err == nil && groups[group]
+}
+
+// PriorBootBuildExited verifies an operator's independent reboot evidence for
+// a torn private journal. An installer can write its own working directory,
+// so neither the plan nor file timestamps establish exit on their own.
+func (r *Runner) PriorBootBuildExited(ctx context.Context, step string, grant time.Time) bool {
+	var info unix.Sysinfo_t
+	if !r.cfg.Installed || os.Geteuid() == 0 || r.checkManagedCgroup() != nil || unix.Sysinfo(&info) != nil || info.Uptime <= 0 {
+		return false
+	}
+	// Non-isolated installers can share the worker UID. Only the host
+	// administrator can publish this evidence in the root-owned run directory.
+	const proof = "/run/myce-verified-installer-exit"
+	var st unix.Stat_t
+	if unix.Lstat(proof, &st) != nil || !operatorProof(st) {
+		return false
+	}
+	raw, err := os.ReadFile(proof)
+	if err != nil {
+		return false
+	}
+	boot := time.Now().Add(-time.Duration(info.Uptime+1) * time.Second)
+	return r.priorBuildExited(ctx, cgroupRoot, step, grant, boot, raw)
+}
+
+func operatorProof(st unix.Stat_t) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == 0 && st.Gid == uint32(os.Getegid()) &&
+		st.Mode&0o777 == 0o640 && st.Nlink == 1
+}
+
+func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, grant, boot time.Time, raw []byte) bool {
+	var evidence struct {
+		BootID string    `json:"boot_id"`
+		Step   string    `json:"step"`
+		Grant  time.Time `json:"granted"`
+		Plan   string    `json:"plan_sha256"`
+	}
+	if json.Unmarshal(raw, &evidence) != nil || evidence.Step != step || !evidence.Grant.Equal(grant) {
+		return false
+	}
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || evidence.BootID == "" || strings.TrimSpace(string(id)) != evidence.BootID {
+		return false
+	}
+	root := filepath.Dir(step)
+	if path, err := filepath.EvalSymlinks(root); err != nil || path != root || grant.IsZero() || !grant.Before(boot) {
+		return false
+	}
+	for _, path := range []string{step, planPath(root)} {
+		var st unix.Stat_t
+		if unix.Lstat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG ||
+			st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&0o022 != 0 || path == step && st.Size != 0 {
+			return false
+		}
+		changed := time.Unix(st.Ctim.Unix())
+		if changed.Before(grant) || !changed.Before(boot) {
+			return false
+		}
+	}
+	data, err := os.ReadFile(planPath(root))
+	var p plan
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != evidence.Plan ||
+		json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
+		p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
+		return false
+	}
+	work := p.Dirs.Work
+	if p.Policy.IsolatedBuild {
+		if work != filepath.Join(root, "work", "build") {
+			return false
+		}
+	} else if work != root {
+		// Extension setup journals at the cache or view root and runs
+		// inside its extension cache. The attested plan binds both paths.
+		if !within(root, work) || canonical(work) != work || len(p.Members) != 1 ||
+			p.Members[0].Dir != work || !slices.Contains(p.Members[0].Env, contract.EnvExtensionCache+"="+work) {
+			return false
+		}
+	}
+	if err := r.OverlayViewsIdle(root); err != nil {
+		return false
+	}
+	group := attemptCgroup(p.Ref)
+	groups := map[string]bool{group: true}
+	unknown, err := scanLegacyCgroups(ctx, groupsRoot, groups)
+	return err == nil && !unknown && groups[group]
 }
 
 func (r *Runner) checkManagedCgroup() error {
@@ -280,7 +495,11 @@ func (g *cgroupGroup) started(int, string) {
 func (g *cgroupGroup) contained() bool { return true }
 
 func (g *cgroupGroup) members() ([]int, error) {
-	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	return g.pids("cgroup.procs")
+}
+
+func (g *cgroupGroup) pids(file string) ([]int, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, file))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -298,7 +517,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 // waitEvent waits until cgroup.events shows key at want. The kernel updates
 // it asynchronously after freeze and kill requests.
-func (g *cgroupGroup) waitEvent(key string, want uint64) error {
+func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) error {
 	pause := time.Millisecond
 	for {
 		ev, err := g.keyed("cgroup.events")
@@ -308,8 +527,17 @@ func (g *cgroupGroup) waitEvent(key string, want uint64) error {
 		if err != nil {
 			return err
 		}
-		if ev[key] == want {
+		value, ok := ev[key]
+		if !ok {
+			return fmt.Errorf("runtime: cgroup.events has no %s counter", key)
+		}
+		if value == want {
 			return nil
+		}
+		if stalled != nil {
+			if err := stalled(); err != nil {
+				return err
+			}
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -320,7 +548,7 @@ func (g *cgroupGroup) freeze() error {
 	if err := g.write("cgroup.freeze", "1"); err != nil {
 		return err
 	}
-	return g.waitEvent("frozen", 1)
+	return g.waitEvent("frozen", 1, nil)
 }
 
 func (g *cgroupGroup) thaw(background bool) error {
@@ -341,7 +569,37 @@ func (g *cgroupGroup) kill() error {
 	if err := g.write("cgroup.kill", "1"); err != nil {
 		return err
 	}
-	return g.waitEvent("populated", 0)
+	return g.waitKilled(statFields)
+}
+
+// Once the kernel accepts SIGKILL, the same uninterruptible threads in
+// consecutive censuses prove a blocked drain. The watcher still needs the
+// populated=0 event before it can close Done and release custody.
+func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
+	var previous map[int]string
+	return g.waitEvent("populated", 0, func() error {
+		threads, err := g.pids("cgroup.threads")
+		if err != nil {
+			return err
+		}
+		blocked := make(map[int]string, len(threads))
+		for _, tid := range threads {
+			fields, err := stat(tid)
+			if err != nil || fields[0] != "D" {
+				continue
+			}
+			blocked[tid] = fields[19]
+		}
+		if len(blocked) == 0 || len(blocked) != len(threads) {
+			previous = nil
+			return nil
+		}
+		if maps.Equal(previous, blocked) {
+			return errDrainBlocked
+		}
+		previous = blocked
+		return nil
+	})
 }
 
 // memory is the counting rule's anon + shmem + kernel, excluding page cache.

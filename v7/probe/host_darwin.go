@@ -13,7 +13,10 @@ package probe
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
-// Available memory as vm_stat counts it: free plus inactive pages.
+// Memory no program holds: free pages plus the file cache. The inactive list
+// mixes idle application pages with file cache, and more cache sits on the
+// active list, so free plus inactive can be gigabytes off in either
+// direction. free_count and external_page_count both include speculative pages.
 static int myce_memory(unsigned long long *avail) {
 	mach_port_t host = mach_host_self();
 	vm_size_t page = 0;
@@ -23,7 +26,7 @@ static int myce_memory(unsigned long long *avail) {
 	if (r == KERN_SUCCESS) r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
 	mach_port_deallocate(mach_task_self(), host);
 	if (r != KERN_SUCCESS) return -1;
-	*avail = ((unsigned long long)vm.free_count + vm.inactive_count) * page;
+	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
 	return 0;
 }
 
@@ -154,16 +157,16 @@ import (
 
 func totalRAM() (uint64, error) { return unix.SysctlUint64("hw.memsize") }
 
-func hostMemory() (uint64, uint64, error) {
+func hostMemory() (contract.Pool, error) {
 	total, err := totalRAM()
 	if err != nil {
-		return 0, 0, err
+		return contract.Pool{}, err
 	}
 	var avail C.ulonglong
 	if C.myce_memory(&avail) != 0 {
-		return 0, 0, errors.New("probe: host_statistics64 failed")
+		return contract.Pool{}, errors.New("probe: host_statistics64 failed")
 	}
-	return total, uint64(avail), nil
+	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail)}, nil
 }
 
 func readCPU() (uint64, uint64, error) {

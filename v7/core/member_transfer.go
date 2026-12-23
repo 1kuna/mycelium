@@ -3,11 +3,14 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
+	"mycelium/v7/store"
 )
 
 var _ contract.WorkerTransfer = (*Member)(nil)
@@ -61,4 +64,57 @@ func (m *Member) ConfirmDemand(ctx context.Context, r contract.DemandRequest) (c
 	term := m.LeaderTerm()
 	reply, err := m.demand.confirm(ctx, r)
 	return reply, m.transferResult(term, err)
+}
+
+// FetchPrefetch reads the exact worker plan and its authorization in one
+// committed generation. The manifest stays outside the control exchange.
+func (m *Member) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	var inputs contract.PrefetchInputs
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		var h planHistory
+		if err := readWorkerJSON(v, workerKey(workerPlan, r.Machine), &h); err != nil {
+			if errors.Is(err, paged.ErrMissing) {
+				return contract.ErrStale
+			}
+			return err
+		}
+		generation, err := readParityGeneration(v)
+		if err != nil {
+			return err
+		}
+		if h.Term != v.Root().Term || h.ParityGeneration != generation {
+			return contract.ErrStale
+		}
+		var host store.Machine
+		found, err := readWorkerRow(v, store.Machines, r.Machine, &host)
+		if err != nil {
+			return err
+		}
+		q := Queue{plan: h.Plan, planPolicyRevision: h.PolicyRevision}
+		if err := readPolicy(v, &q); err != nil {
+			return err
+		}
+		if !found || !q.prefetchAllowed(r, &host) {
+			return contract.ErrStale
+		}
+		j, err := loadJob(v, r.Job)
+		if err != nil {
+			return err
+		}
+		if !q.prefetchable(&j.Job, r.Machine) {
+			return contract.ErrStale
+		}
+		if j.SpecRef != 0 {
+			j.Spec.Files, err = planManifests{}.files(v, j)
+			if err != nil {
+				return err
+			}
+		}
+		inputs = launchInputs(j.Spec, j.Dependency)
+		return nil
+	})
+	if err != nil {
+		return contract.PrefetchInputs{}, err
+	}
+	return inputs, nil
 }

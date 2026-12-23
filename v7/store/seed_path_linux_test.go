@@ -34,7 +34,7 @@ func TestSeedWALDescriptorReuse(t *testing.T) {
 	if err := j.bindFixture(seedPaths(a), replicaID()); err != nil {
 		t.Fatal(err)
 	}
-	replicaA, _, err := OpenReplica(a, replicaID(), contract.NewFakeClock(now))
+	replicaA, _, err := openReplica(a, replicaID(), contract.NewFakeClock(now))
 	if err != nil {
 		t.Fatal(err)
 	}

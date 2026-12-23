@@ -1,6 +1,7 @@
 package paged
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +56,7 @@ func TestPagedLogWire(t *testing.T) {
 			t.Fatalf("changed log wire after %d: %d vs %d", after, wire.Len(), expected.Len())
 		}
 		var row strings.Builder
-		cursor, err := ConsumeLogs(&wire, int64(after), func(seq, attempt int64, text string, last bool) error {
+		cursor, err := consumeLogs(&wire, int64(after), func(seq, attempt int64, text string, last bool) error {
 			row.WriteString(text)
 			if last {
 				encoded, _ := json.Marshal(texts[seq-1])
@@ -165,4 +167,67 @@ func TestPagedLogErrorCodes(t *testing.T) {
 	}
 	leader.Close()
 	check(peer, "0", 503, "status_unavailable")
+}
+
+// Exercise the wire format across short reads and interrupted responses.
+// Text fragments are provisional until complete. On a broken
+// stream discard the unfinished row and request after the returned cursor.
+func consumeLogs(src io.Reader, after int64, emit func(seq, attempt int64, text string, complete bool) error) (int64, error) {
+	reader := bufio.NewReaderSize(src, PageSize/2)
+	if !take(reader, "[") {
+		return after, ErrCorrupt
+	}
+	for count := 0; ; count++ {
+		next, err := reader.Peek(1)
+		if err != nil {
+			return after, io.ErrUnexpectedEOF
+		}
+		if next[0] == ']' {
+			if !take(reader, "]\n") {
+				return after, ErrCorrupt
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				return after, ErrCorrupt
+			}
+			return after, nil
+		}
+		if count >= 1000 || count != 0 && !take(reader, ",") {
+			return after, ErrCorrupt
+		}
+		seq, err := number(reader, `{"seq":`)
+		if err != nil || seq <= after {
+			return after, ErrCorrupt
+		}
+		attempt, err := number(reader, `"attempt":`)
+		if err != nil || attempt < 0 || !take(reader, `"text":"`) {
+			return after, ErrCorrupt
+		}
+		for {
+			text, last, err := fragment(reader)
+			if err != nil {
+				return after, err
+			}
+			if last && !take(reader, `"}`) {
+				return after, io.ErrUnexpectedEOF
+			}
+			if err := emit(seq, attempt, text, last); err != nil {
+				return after, err
+			}
+			if last {
+				break
+			}
+		}
+		after = seq
+	}
+}
+
+func number(r *bufio.Reader, prefix string) (int64, error) {
+	if !take(r, prefix) {
+		return 0, ErrCorrupt
+	}
+	digits, err := r.ReadSlice(',')
+	if err != nil || len(digits) > 20 {
+		return 0, ErrCorrupt
+	}
+	return strconv.ParseInt(string(digits[:len(digits)-1]), 10, 64)
 }

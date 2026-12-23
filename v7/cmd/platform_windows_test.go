@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -17,6 +18,19 @@ import (
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
 )
+
+func TestWindowsServiceOnlyRequiresSupportedServiceManager(t *testing.T) {
+	for _, args := range [][]string{
+		{"install", "worker", "--service-only"},
+		{"install", "worker", "--service-only", "--dry-run"},
+	} {
+		var out, errOut bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &errOut)
+		if code != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "only Linux systemd user units and macOS launchd are supported") {
+			t.Fatalf("%v exit %d, stdout %q, stderr %q", args, code, &out, &errOut)
+		}
+	}
+}
 
 func TestWindowsPlainCommands(t *testing.T) {
 	c, _ := startWindowsTrial(t, nil)
@@ -165,10 +179,17 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	if err := worker.CheckStorageIdle(trial.root); err != nil {
 		t.Fatal(err)
 	}
-	j, err = c.Job(ctx, j.ID, "")
+	jobID := j.ID
+	j, err = c.Job(ctx, jobID, "")
 	if err != nil || !j.ReleaseConfirmed || j.State != contract.StateQueued || j.Progress != 1 {
-		t.Fatalf("Off did not confirm release and requeue from the saved checkpoint: %s (release: %v, progress: %d) %v",
-			j.State, j.ReleaseConfirmed, j.Progress, err)
+		diagnose, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		logs, logErr := c.Logs(diagnose, jobID, 0)
+		for _, line := range logs {
+			t.Log(line.Text)
+		}
+		t.Fatalf("Off did not confirm release and requeue from the saved checkpoint: %s (release: %v, progress: %d), job error %v, log error %v",
+			j.State, j.ReleaseConfirmed, j.Progress, err, logErr)
 	}
 }
 
@@ -178,6 +199,9 @@ $ErrorActionPreference = 'Stop'
 while (!(Test-Path -LiteralPath $env:MYCE_CHECKPOINT_REQUEST_FILE)) {
     Start-Sleep -Milliseconds 50
 }
+Write-Output 'checkpoint request observed'
+# Model reaching a safe point after the old three-period inactivity window.
+Start-Sleep -Seconds 6
 $generation = Join-Path $env:MYCE_CHECKPOINT_DIR 'generation-1'
 New-Item -ItemType Directory -Path $generation | Out-Null
 $file = Join-Path $generation 'state.txt'
@@ -194,6 +218,7 @@ $marker = @{
 $temp = Join-Path $env:MYCE_CHECKPOINT_DIR 'generation.tmp'
 [IO.File]::WriteAllText($temp, $marker)
 [IO.File]::Move($temp, (Join-Path $env:MYCE_CHECKPOINT_DIR 'generation.json'))
+Write-Output 'checkpoint generation published'
 `
 
 func stageWindowsTrialFiles(t *testing.T, ctx context.Context, c *client.Client, s *contract.Spec, files map[string]string) {
@@ -232,9 +257,16 @@ func (c *windowsTrialClient) Checkin(ctx context.Context, in contract.Checkin) (
 		in.LedgerComplete, in.Sample.MemoryStale, len(in.Sample.Pools), reply.Period, err)
 	for _, d := range reply.Directives {
 		fmt.Fprintf(&trace, ", directive %s/%d=%s", d.Ref.Job, d.Ref.Attempt, d.Action)
+		if d.Action == contract.ActStop {
+			fmt.Fprintf(&trace, " save=%t grace=%s", d.Save, d.Grace)
+		}
 	}
 	for _, a := range in.Attempts {
 		fmt.Fprintf(&trace, ", attempt %s/%d=%s started=%t", a.Ref.Job, a.Ref.Attempt, a.Phase, a.Started)
+		if a.Phase == contract.PhaseSaving {
+			fmt.Fprintf(&trace, " generation=%d written=%d hashed=%d",
+				a.SaveProgress.Generation, a.SaveProgress.Written, a.SaveProgress.Hashed)
+		}
 		if a.Cause != nil {
 			fmt.Fprintf(&trace, " cause=%s", a.Cause.Code)
 		}
@@ -275,7 +307,7 @@ func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTr
 	cfg.Bound = func() { close(bound) }
 	if tray != nil {
 		cfg.API = &windowsTrialClient{Client: c, t: t}
-		go watchWindowsSwitch(run, cfg, bound, tray, io.Discard)
+		cfg.Off = windowsSwitch(tray)
 	}
 	w := &windowsTrialWorker{root: node.StateRoot, exited: make(chan struct{})}
 	go func() {

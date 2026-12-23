@@ -42,11 +42,11 @@ func (d *Delivery) ReservePeer(st contract.Start) {
 		return
 	}
 	r := grantRoute(m, j, &st)
-	d.p.chargeStart(r, st.Devices)
+	d.p.hold(r, st.Devices, &holder{}, true)
 }
 
 func grantRoute(m *machine, j *job, st *contract.Start) *route {
-	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	v := j.v.VariantForInventory(j.v.Variants[st.Variant], m.v.Inventory)
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
 	r.sizeHost()
@@ -58,11 +58,20 @@ func grantRoute(m *machine, j *job, st *contract.Start) *route {
 // at the point its builder would be delivered.
 func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	m := d.m.v
-	if m.Sample.DiskStale || m.Sample.DiskFull() {
+	if m.Sample.DiskStale {
+		return false
+	}
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+		return false
+	}
+	if retry, ok := j.RAMRetries[m.ID]; ok && retry.Waiting(m.Sample) {
 		return false
 	}
 	for _, variant := range j.Variants {
-		v := variant.ForInventory(m.Inventory)
+		v := j.VariantForInventory(variant, m.Inventory)
+		if launchFailure(&j, m, v) != "" {
+			continue
+		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
 			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
 			return true
@@ -76,17 +85,45 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admit(builder(d.m, key, disk), true).deficit == ""
+	return d.p.admitPreparation(d.m, key, disk, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
 // grant in the same transaction, leaving its room for the next grant.
+// The deficit goes into job history. Keep free-form worker diagnostics
+// out of that entry, including text retained from an earlier refusal.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
+	if detail := launchFailure(j.v, m.v, v); detail != "" {
+		return contract.ReasonLaunchFailure, false
+	}
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
+	}
+	// A first offer can outlive a queue upgrade. Replan if its saved
+	// reservation falls short, even when the hardware itself is big enough.
+	var cardMinimum uint64
+	if !j.v.LegacyPlan {
+		if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
+			return "grant below CPU or RAM minimum", false
+		}
+		if v.MinDeviceBytes > 0 && r.width > 0 {
+			cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
+		}
+	}
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		if j.v.LegacyPlan {
+			return retry.Reason, true
+		}
+		return contract.CauseDiskHeadroom, true
+	}
+	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		if j.v.LegacyPlan {
+			return retry.Reason, false
+		}
+		return contract.CauseMemoryHeadroom, false
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.
@@ -96,9 +133,27 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			r.card = clampBytes(1 + (need-1)/uint64(r.width))
 		}
 	}
+	r.loadFailedSets()
+	if r.failedSet(st.Devices) {
+		return contract.CauseQualificationFailed, false
+	}
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	for _, dev := range m.devices {
 		if dev.off == "" && lane.DeviceFor(v, *dev.d, j.v.PinDevice) && slices.Contains(st.Devices, dev.d.ID) {
+			reserved := st.Expected[dev.d.ID]
+			if st.Whole && len(st.WholePeaks) != 0 {
+				// Expected holds the entire card, but admission checks its peak.
+				reserved = min(reserved, st.WholePeaks[dev.d.ID])
+			}
+			if dev.d.MemoryBytes < cardMinimum || !m.unified && reserved < cardMinimum {
+				return "grant below device memory minimum", false
+			}
+			if r.width == 1 && j.v.FailedDevice(v, m.v.Ready, dev.d.ID) {
+				return contract.CauseQualificationFailed, false
+			}
+			if d.p.s.Policy.DeviceHeld(m.v.ID, *dev.d, j.v, &v) {
+				return contract.ReasonExtensionDeviceHold, false
+			}
 			r.cands = append(r.cands, dev)
 		}
 	}
@@ -106,16 +161,16 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 		return "execution lane changed", false
 	}
 	d.restoreOpenings(st.AfterOpenings)
-	result := d.p.admit(admission{m: m, start: r}, true)
+	deficit = d.p.admitStart(r)
 	d.p.claims = nil
-	return result.deficit, result.deficit == diskDeficit
+	return deficit, deficit == diskDeficit
 }
 
 // Resends already own their room. Recheck their pool readings without
 // subtracting another copy of the grant or requiring a second free slot.
 func (d *Delivery) ResendFits(expected map[string]uint64, whole bool, devices []string) bool {
 	m := d.m
-	if m.startHeld || m.released || m.pools["ram"] == nil {
+	if m.startHeld || m.released || m.pools["ram"] == nil || !m.heldCUDAFits(devices) {
 		return false
 	}
 	for name := range expected {

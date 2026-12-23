@@ -169,3 +169,52 @@ func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
 		t.Fatal("a refused generation was deleted")
 	}
 }
+
+// A poll whose save the queue accepted, on a disk too full for the record,
+// never sends that save again: not on the next poll, not after exit. Older
+// generations stay until a later poll has room to write the record.
+func TestPublisherSendsAnAcceptedSaveOnceOnAFullDisk(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	writeFile(t, dir+"/generation-1/a", []byte("old"))
+	writeFile(t, dir+"/generation-2/a", []byte("new"))
+	data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
+		"generation": 2, "files": map[string]contract.FileRef{"generation-2/a": refOf([]byte("new"))}}})
+	writeFile(t, dir+"/generation.json", data)
+	// A folder in the record's place refuses its write.
+	record := filepath.Join(dir, contract.CheckpointAccepted)
+	writeFile(t, record+"/x", nil)
+
+	for range 2 {
+		if err := pub.publish(t.Context(), false); err != nil {
+			t.Errorf("poll: %v", err)
+		}
+	}
+	if err := pub.Final(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if api.sent != 1 || api.generation() != 2 {
+		t.Fatalf("sent %d times, queue at generation %d", api.sent, api.generation())
+	}
+	if _, err := os.Stat(dir + "/generation-1/a"); err != nil {
+		t.Fatalf("an older generation was retired before the record was written: %v", err)
+	}
+
+	if err := os.RemoveAll(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.publish(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	var ack acceptedRecord
+	raw, _ := os.ReadFile(record)
+	if json.Unmarshal(raw, &ack) != nil || ack.Generation != 2 || ack.Marker != refOf(data) || api.sent != 1 {
+		t.Fatalf("record %s after %d publications", raw, api.sent)
+	}
+	if _, err := os.Stat(dir + "/generation-1"); !os.IsNotExist(err) {
+		t.Fatal("the superseded generation stayed after the record was written")
+	}
+}

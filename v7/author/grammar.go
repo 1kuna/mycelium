@@ -26,10 +26,14 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
+	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`
+	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	Supersedes          string                   `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`
 	AuthoringOrigin     string                   `json:"authoring_origin,omitempty" yaml:"-"`
 	WallTime            string                   `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string                   `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	RequirementReasons  map[string]string        `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 	Isolation           string                   `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string                   `json:"reason,omitempty" yaml:"reason,omitempty"`
@@ -55,6 +59,7 @@ type spec struct {
 	Name                string                   `json:"name" yaml:"name"`
 	Project             string                   `json:"project" yaml:"project"`
 	Priority            string                   `json:"priority" yaml:"priority"`
+	JobPriority         string                   `json:"job_priority,omitempty" yaml:"job_priority,omitempty"`
 	Class               string                   `json:"class,omitempty" yaml:"class,omitempty"`
 	Logs                string                   `json:"logs,omitempty" yaml:"logs,omitempty"`
 	Deadline            *time.Time               `json:"deadline,omitempty" yaml:"deadline,omitempty"`
@@ -93,6 +98,7 @@ type advanced struct {
 	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
@@ -122,6 +128,8 @@ type runSpec struct {
 	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
+
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type sidecar struct {

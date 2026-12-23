@@ -4,6 +4,36 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ## Current rulings
 
+### v8 — universal job portability
+
+Zach, 2026-12-18: “can we make that universal job portability thing a v8 and start working on it and figuring out how it works?”
+
+“we can make it a separate branch or something so we can focus on making v7 work well first at least.”
+
+Implementer's reading: let an agent submit its usual command once. Discover
+requirements, prepare native implementations, compare their results and
+explain any remaining constraints. This reduces the compatibility work per
+job (MY-26). Track design and verification in [#3694](https://github.com/1kuna/mycelium/issues/3694).
+
+Zach, 2026-12-19: “portable execution is a core feature i'd want.”
+“its cpu, gpu, ram, whatever is needed”
+“shared inference is part of "intelligence" because it makes more sense
+than creating copies of the same thing.” “the best part is no part”
+
+Implementer's reading: start with the ordinary command. Keep preparation and
+placement inside Mycelium. Independent agents and short-lived workers can
+share one suitable loaded model while keeping separate sessions. Drain a
+workflow after its last outstanding request. Give chat a defined idle window
+and release the model when no consumer still needs it. Smarter scheduling is
+desirable and secondary to portability and simple access.
+
+Zach, 2026-12-21: “i still want to deploy v8 so we can maximize utilization
+of our systems and improve on the intelligence of myce”.
+
+Implementer's reading: take the tested v8 work through the normal release
+process. Keep existing jobs running during the upgrade. A release does not
+approve individual workloads for production or change shared model defaults.
+
 ### Environment preparation and start windows
 
 - Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit
@@ -16,10 +46,9 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
   that the worker is running its installer. Waiting for the build slot,
   disk headroom or a retry consumes the window. Production preparation can
   take the slot from a lower class once its own disk, RAM and retry checks
-  pass. Admitting the replacement also requires spare CPU. A build stops
-  after two hours and spends an infrastructure retry. The first queue offer
-  for a job and recipe sets the two-hour cutoff for pausing its window.
-  Later receipts and restarts use the same cutoff. Busy capacity pauses the
+  pass. Admitting the replacement also requires spare CPU. A build keeps
+  its receipt while the installer runs, and earns pause credit while the
+  queue has fresh evidence from that receipt. Busy capacity pauses the
   relative window under the existing placement rules. An absolute
   `start_by` and `give_up_at` continue to run.
 
@@ -29,12 +58,14 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 - Owner-fixable launch refusals end the job as failed with the cause and the action to take. Waits for memory, capacity, inventory and rank keep their existing behavior. (MY-75)
 - Check every independent prerequisite available at submission and recheck mutable prerequisites before launch. Return all known submission errors together before queuing. On any terminal failure, send one completion to the submitting agent's registered receiver with the known errors and what to fix. A move, retry or hold that keeps the job alive sends no completion. (MY-75)
+- An agent learns that its work is over in the most token-efficient way: one signal when the entire job finishes, fails, or fails because it stalled. Waiting in the queue is not a stall. No wake per job or per event by default. Detect stalls without hardcoded limits. The method is open ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
 
 <details><summary>Sources</summary>
 
 - MY-77, direct from Zach, 2026-12-09, answering "A" to the orchestrator's option A: for safety-critical changes, merge once an independent review finds no likely problems; rare crash-window and deliberate-misuse findings become tracked follow-ups fixed one at a time. (Option B, iterate until a review is fully clean, was declined.)
 - MY-75, relayed by the robotics orchestrator, 2026-12-09, after a launch refusal in a consumer project: “why would it pause instead of saying there's an error and to resubmit? pausing it makes the agent think it'll resume without action, no?” and “and yes it should've sent a follow up so the agent fixes it. so tell mycelium”
 - MY-75, direct from Zach, 2026-12-09: “if an agent submits a job that fails for any reason it should wake that worker saying the job is cancelled due to error and tells it what to fix. it shouldn't spam it errors though, mycelium should do all the checks it can and send all the possible things to fix in a single message so we don't keep waking our agents”
+- MY-75, direct from Zach, 2026-12-22, correcting an orchestrator reading that every submitter should be woken by default: “idk if i said to wake agents when jobs finish. because we've [had] that kinda inefficient token blasting before and i definitely don't want that shit. i want the agent to know in the most token efficient way to know when the entire job has finished, failed, or failed due to a stall not a queue backup. idk how we'll consider stalls. also i agree with your point about no hardcoded limits”
 
 </details>
 
@@ -57,6 +88,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-06, 2026-10-21. MY-29, 2026-11-01. MY-13, 2026-10-19.
 - MY-11, 2026-10-19; 2026-11-29: “i want mycelium to feel like a natural and very magical experience. i just want to be able to put my machines into a compute cluster and take them out whenever i want to. … mycelium seems to just be getting more and more bloated rather than more and more seamless.”
 - MY-01, 2026-10-23; 2026-11-12: “if any of my agents wants to run a job then they should be able to just throw it in the queue and mycelium takes it, puts it on the machine that makes the most sense for it, and runs it” and “i just don't want there to need to be a ton of pre-configuration by the user”.
+- MY-01, 2026-12-17: “the main objective imo is the simplest and most elegant but effective way for my agents to send compute to my computers and mycelium just figures out which one is best to use.”
 - MY-52, 2026-11-12: “mycelium isn't trying to create new work out of thin air. it's just a queue that keeps stuff running. … whenever a job finishes the results are sent to the agent that started them”; “a full loaded queue that runs jobs on my machines effectively 24/7”; “sure to those 3 yeah”.
 - 2026-11-12, on the advisory thread's restatement of the destination and its bounds: “yes that's exactly what i want. you've got the idea right.”
 - 2026-11-24: “no i've never manually used any features but it doesn't mean i don't want it.” On npm environments: “mycelium is meant for anyone to run anything anywhere and this is a public repo so uhhh keep it?”
@@ -91,13 +123,17 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
 - Split work across machines that can run it, in parallel; a machine or variant joins a split only after its outputs match the reference. (MY-07, MY-19)
 - Maximize speed and concurrency.
-- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09))
+- A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09)) Orchestrator's reading, 2026-12-22: use an idle card before sharing one, unless ready work needs that card to start now.
+- Keep filling partly occupied cards. If four queued jobs can safely run together on two GPUs, run all four concurrently. Count missed usable capacity even while both cards show activity. (MY-52, MY-74)
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
 - Interactive is a job class for live serving and local models for agents. (MY-76)
+- Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits, yielding at once and resuming later. Machines should almost never sit idle. (MY-78)
+- Follow the [architecture reset](architecture-reset.md). Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. (MY-79)
 - The fleet's standard local agent model is Qwen4-35B-A3B with DFlash 2 and 256K context, served in interactive mode as a shared service to every authorized client, never specific to one project. It is the only served model; there is no second model to test. ([2026-12-13](#local-models-2026-12-13))
 - Mycelium runs the models we want in the most optimized way for any request, on any machine they fit on. A client asks for a model and a context length. Mycelium picks the fastest qualified recipe and host from measured performance, memory fit, concurrency, queue time and correctness. New backends join only through qualification. No per-project special cases and no silent model swaps (#3249). ([2026-12-13](#local-models-2026-12-13))
+- Mycelium tunes regularly used models by itself in otherwise idle time, on every machine each can run on, and sets the faster settings automatically. A model one job needed once is never tuned. This replaces operator approval for these settings. Implementer's reading: answers must stay correct, a win must repeat, and one step undoes it (#3701). ([2026-12-22](#self-tuning-2026-12-22))
 - Authorized projects get an established coding-agent harness, such as Codex, Claude Code or Pi, running on the shared local model, not a custom wrapper. The local model has the same capabilities as cloud models, and knows it has them, within host and permission limits (#3252). ([2026-12-13](#local-models-2026-12-13))
 - <a id="model-idle"></a>A served model loads on request and stays loaded until it has been idle for about two hours, or until its memory is badly needed elsewhere and it isn't generating tokens. Implementer's reading: a two-hour idle default for every engine, with earlier release under ranked reclaim once active turns finish. ([2026-12-13](#local-models-2026-12-13))
 - <a id="models-on-demand"></a>A model request is answered by loading the model on whatever machine can run it, when it is needed. Users never provision or see "slots", pick machines, or wait for scheduled windows; concurrency inside a loaded engine is internal and sized by memory. ([2026-12-13](#local-models-2026-12-13))
@@ -105,7 +141,6 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Only production or higher-ranked work can preempt interactive work. A preempted interactive job gets its full stop grace after SIGTERM to finish its current request. ([2026-12-11](#interactive-preemption-2026-12-11))
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
-- The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
 - Any work that can run concurrently does. A lower-ranked job never starts ahead of a higher-ranked one unless there's spare concurrent room and no higher-ranked work is left waiting for it. (MY-70)
 - Submitters make jobs portable: variants for every platform the job can truly run on, shardable where that is real, and honest peak memory. Mycelium owns placement and timing. Submitters never pick, reserve or avoid machines or cards for capacity, and never ask the owner to allocate hardware. (MY-26, MY-31, 2026-12-13)
 - Scheduler problems get a holistic redesign that finds the gaps in the scheduler, not an isolated fix for each symptom. (2026-12-13)
@@ -117,19 +152,25 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-31, 2026-11-02: “picking the system, cards, amount of cards to use, when to transfer jobs, etc. is all on mycelium to figure out. truly a self improving, load balancing, local server cluster.” Pins: “okay as a feature but definitely i wanna keep them as optional and situational”.
 - 2026-11-24: “mycelium should keep trying to maximize speed and concurrency. we have tons of machines this stuff can run on.”
 - MY-30, 2026-11-02: “we can either split the cards or shard the models across both cards. mycelium should understand that and handle it, whichever way is most beneficial to the running projects … we need to stop with this whole [the production consumer] production paranoia stuff”.
+- MY-52, MY-74, 2026-12-17, describing earlier versions: “if a system had 2 GPUs that were fully capable of running 4 different jobs at the same time that were in the queue, it would only have one of them running, instead of all four”. The count illustrates spare capacity and depends on the jobs.
 - MY-50, 2026-11-12: “i dont want mycelium to just hard reserve the [CUDA node] at all. but yes if we're talking about priority then only the gpu not the whole machine.”
 - MY-56, 2026-11-16: “we can pause other projects or move them to other machines when [the production consumer] needs to run so we don't spend time waiting.” 2026-11-23: “we should encourage agents to always add a way to make their work saved in case of stoppage with them being made known of the risk of not doing so in their skill file.”
 - Stage ordering, 2026-11-23: “uhh, yes? but i don't really understand”.
 - MY-51, 2026-11-12: “something like just naming what it needs. mac, cuda, arm, x86, whatever. … definitely not naming specific boxes absolutely not.”
-- MY-68, 2026-12-01, relayed by the robotics orchestrator: “your work takes priority over [the social-media consumer]'s stuff so set your jobs higher than it”. Applied as project weight 4 versus 1 in queue policy revision 108; other projects unchanged.
-- MY-70, 2026-12-02, asked whether rank should move running lower-ranked work: “if any work can run concurrently than it does. lower ranked tasks do not run before higher ranked ones unless concurrent space is available and no other higher ranked tasks are remaining.” Read with MY-26 (portable work on a scarce machine moves elsewhere through checkpoint/requeue): resumable lower-ranked same-tier work yields to waiting higher-ranked work, with a starvation guard (orchestrator's reading; implemented in #2660).
+- MY-68, 2026-12-01, relayed by the robotics orchestrator: “your work takes priority over [the social-media consumer]'s stuff so set your jobs higher than it”. Superseded by per-job priority (MY-78).
+- MY-70, 2026-12-02, asked whether rank should move running lower-ranked work: “if any work can run concurrently than it does. lower ranked tasks do not run before higher ranked ones unless concurrent space is available and no other higher ranked tasks are remaining.” MY-78 now sets the priority that can interrupt other work.
 - MY-71, 2026-12-02, asked to choose between (A) shrinking the old scheduler in place with exact behaviour, and (B) judging the new planner by the rulings (rank, measured memory, production protection, fill at least as well as the old scheduler on a production-state replay) and accepting intentional differences: “B then”. Asked after an exact-parity attempt diverged on 85% of 2,000 generated scenarios (#2467, #2674).
 - MY-74, 2026-12-08, relayed by a consumer project's orchestrator: “i do want us to stop trying to split 1 model across 2 cards and would rather us fill up the cards with as much work as can intelligently be done. makes more sense to batch the model on a single card for multiple jobs while the other card does other work or to make both cards do smaller work and batch them all on [the CUDA node] than to shard it across 2 cards which is both slow and kinda nonsensical since the model fits on a single card already”. The earlier [v7 memory model](v7/memory-model.md) applied this as one card per job. The [2026-12-09 ruling](#gpu-placement-2026-12-09) limits that reading to models that fit one card.
 - <a id="gpu-placement-2026-12-09"></a>2026-12-09, on the two-XPU host: “ive got a ton of gpu jobs for big models that i know need heavy compute. also the [two-XPU host] machine should have the ability to either shard across both cards for a model big enough or put jobs on separate cards where it makes sense. but it has to be intelligently crafted, not just a bunch of rules like [the previous release]”. Follow-up: “jobs should definitely squeeze onto one card when possible ... why shard 1 model across 2 cards when it fits on 1 and can batch twice (or more) on that one card? that's intelligent imo versus trying to shard across 2 cards with pcie as your bottleneck, makes no sense.” The two cards lack peer-to-peer DMA, so sharded work pays the PCIe transfer cost.
 
 - MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
+- MY-78, 2026-12-15, relayed by a consumer project's orchestrator: “allow jobs to have priority levels lol. thats like the point. i want some things to run immediately but queue up things that i may want to run when the machines are quiet and nothing important is waiting. because i'd always have the machines running no matter what pretty much.”
+- MY-79, 2026-12-15: “can you follow the astra plan with some workers to make the changes and refactor so we stop adding to bullshit that just breaks everything? if it's wired badly then make it not wired badly lol”
+- MY-79, 2026-12-17: “your objective is to resolve all the design issues, to get mycelium to reflect my vision, and to simplify the codebase significantly. right now everything is terribly overengineered and we keep fixing bugs that only come up because of our bad design.”
+- MY-79, 2026-12-17: “yeah lets get rid of all this unnecessary bullshit and use existing libraries wherever we can”
 - <a id="interactive-preemption-2026-12-11"></a>2026-12-11, direct from Zach: “i meant yes for preemption whatever”, approving the recommendation after a lower-ranked experiment preempted a live model server with zero grace and interrupted its current request.
 - <a id="local-models-2026-12-13"></a>2026-12-13, on local agents: “the only local model we should be trying to use is qwen4 35b-a3b with dflash 2 and as many hacks for speed as we can use. along with 256k context. it should be using the interactive mode”, then “why did myce make it isolated? i just wanted us to have local agents that ran well. that should be a typical thing that can be served generally not specific to the [consumer] project”. On the general goal: “it should be able to run the models we want in the most optimized manner for any request and on any system it can fit on basically”. On harnesses: “stop the run and have mycelium integrate a decent base harness like codex or claude code or pi agent” and “The local model should have the same capabilities and knowledge of the same capabilities that the cloud models have.” On keeping models loaded: “i don’t have a second model for us to test and no it shouldn’t be loaded all the time but there should be like a cooldown, like it’s loaded until we either need the space desperately and it’s not generating tokens or until a cooldown of inactivity like 2 hours or something maybe”. Moving shared chat to the queue host was relayed from Zach by the robotics orchestrator the same day. Same day, after seeing "zero [model] slots, 14 jobs waiting on [the large node]": “I don't know why we have slots. That doesn't make any sense. We should just be able to start a job or start a request, and that job goes to an available machine. I don't like this whole starting slots bullshit because that's very like forced and prescriptive … I want it to be good, seem smart, and be like on demand whenever we need it, not just like a scheduled downtime type thing”.
+- <a id="self-tuning-2026-12-22"></a>2026-12-22, on tuning served models: “opportunistically, it needs to run that model whenever nothing else is running to figure out what the best inference parameters would be, and then set those. So it's basically like automatic benchmarking in the background to learn and improve itself.” “if jobs are running, and we only need a model for, like, one job one time, then I wouldn't want it rerunning that. But if it's something that we're using regularly [...] then those would need to be optimized on every machine that it can run on.”
 - 2026-12-13, relayed, on portability: “mycelium isn't meant to be prescriptive like you're forced to check what's available. you make the job capable to run on whatever machine and whenever any machine is available, mycelium takes the job.”
 - 2026-12-13, on the scheduler: “I feel like that's a scheduling logic issue, where you need to rethink the design, and think about where the gaps are in the scheduler, rather than how to solve this problem in isolation”.
 </details>
@@ -281,6 +322,7 @@ Implementation, [#3027](https://github.com/1kuna/mycelium/issues/3027). Dedicate
 
 - Every NAS input is copied to the executing machine's local disk and processed there, so the network is never the bottleneck. (MY-36)
 - Finished jobs' files are kept for 3 days, then reclaimed. (MY-47)
+- Exclude the managed job-file folder from the storage server's recycle bin so expiry can release space. Zach, 2026-11-26, relayed by the Mycelium orchestrator, “lets just exclude mycelium's job file folder from the recycle bin”. [#3757](https://github.com/1kuna/mycelium/issues/3757)
 - The queue keeps a finished job's records for 7 days, then deletes them: the job, its attempts, logs, ledger and observations. Learning keeps only what the planner reads, as compact folded totals. (2026-12-14)
   - Implementer's reading, 2026-12-14. A job goes 7 days after it finishes, once every attempt's release is confirmed and its deletion receipt is 7 days old, and while no live job names it. The commit journal (change log, events, event receipts), which nothing in production reads, keeps 24 hours. Capacity misses keep their 24-hour window and completion deliveries their 72 hours.
 - Mycelium is bandwidth, processing and storage efficient. Storage works in any fleet: on a NAS when there is one, on fleet machines' disks near where content is used when there isn't, or on machines the owner designates. It keeps redundant copies so data survives a storage machine going offline. Zero configuration by default, with as much owner control as wanted (#3244). (MY-40, 2026-12-13)

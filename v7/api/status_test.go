@@ -48,6 +48,21 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 	}
 }
 
+func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
+	v := statusFixture()
+	v.Machines[1].Version = "v7.0.1"
+	v.Machines[1].Inventory.WorkerService = "pending: Delegate=memory cpu -> Delegate=memory cpu io"
+	for _, m := range Status(v, nil).Machines {
+		if m.ID == v.Machines[1].ID {
+			if m.State != "silent" || m.Version != v.Machines[1].Version || m.WorkerService != v.Machines[1].Inventory.WorkerService {
+				t.Fatalf("lost the last report: %+v", m)
+			}
+			return
+		}
+	}
+	t.Fatal("silent worker was omitted")
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;
@@ -102,6 +117,23 @@ func statusFixture() contract.View {
 	return v
 }
 
+func TestJobPriorityVisibleOrder(t *testing.T) {
+	v := contract.View{At: t0, Plan: contract.Plan{Ranked: []string{"z", "y", "a"}}}
+	for _, id := range []string{"a", "y", "z"} {
+		level := "urgent"
+		if id == "a" {
+			level = "low"
+		}
+		v.Jobs = append(v.Jobs, contract.Job{ID: id, State: contract.StateQueued, Spec: contract.Spec{Class: "test", JobPriority: level}, Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom}})
+	}
+	status, health := Status(v, nil), healthOf(v, "")
+	for i, id := range v.Plan.Ranked {
+		if status.Jobs[i].ID != id || health.Waiting[i].ID != id || health.Waiting[i].Priority != status.Jobs[i].Priority {
+			t.Fatalf("rank %d: %+v %+v", i, status.Jobs, health.Waiting)
+		}
+	}
+}
+
 func TestStatusDocument(t *testing.T) {
 	s := Status(statusFixture(), &contract.CompactLocal{Queue: "http://127.0.0.1:7331"})
 	if s.Counts["running"] != 1 || s.Counts["waiting"] != 3 || s.Counts["paused"] != 1 || s.Counts["available"] != 1 {
@@ -151,7 +183,7 @@ func TestStatusDocument(t *testing.T) {
 			room = j
 		}
 	}
-	if !strings.HasPrefix(room.Reason, "waiting_for_room (owner mycelium) on m1: room frees by ") || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
 	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
@@ -230,11 +262,42 @@ func TestStatusQueries(t *testing.T) {
 	if jobsOnly["jobs"] == nil || jobsOnly["hyphas"] != nil || jobsOnly["alert_groups"] != nil || jobsOnly["counts"] != nil {
 		t.Errorf("sections=jobs = %v", jobsOnly)
 	}
+	f.view.Plan.Capacity = []contract.CapacityAction{
+		{Machine: "m2", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cpu"}, Action: "other host"},
+		{Machine: "m1", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cuda:0"}, Action: "other card"},
+		{Machine: "m1", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cpu"}, Action: "Add and test a variant targeting cpu"},
+	}
 	idle := get("?sections=idle")
 	slots := idle["idle"].(map[string]any)["slots"].([]any)
 	if len(slots) != 3 || slots[0].(map[string]any)["hours"] != float64(3) || slots[2].(map[string]any)["opportunity"] != true {
 		t.Errorf("idle slots = %v", slots)
 	}
+	room := slots[0].(map[string]any)
+	storage := slots[1].(map[string]any)
+	variant := slots[2].(map[string]any)
+	if room["owner"] != "mycelium" || room["by"] == nil || room["clears"] != "room frees" ||
+		storage["owner"] != "operator" || storage["next"] != "reconnect the NAS" ||
+		variant["owner"] != "consumer" || variant["next"] != "Add and test a variant targeting cpu" || variant["by"] != nil {
+		t.Fatalf("idle actions = %v", slots)
+	}
+	f.view.Policy.Allow = map[string][]string{"a": {"m2"}}
+	restricted := get("?sections=idle")["idle"].(map[string]any)["slots"].([]any)
+	if restricted[2].(map[string]any)["next"] != "myce status wait-room" {
+		t.Fatalf("suggested a variant after policy excluded the machine: %v", restricted)
+	}
+	f.view.Policy.Allow = nil
+	f.view.Plan.Idle[1].Machine = "m1"
+	f.view.Plan.Idle[2].Slot = "cuda:1"
+	for i := range f.view.Jobs {
+		if f.view.Jobs[i].ID == "wait-nas" {
+			f.view.Jobs[i].Hold.Scope = "m2"
+		}
+	}
+	other := get("?sections=idle")["idle"].(map[string]any)["slots"].([]any)
+	if other[1].(map[string]any)["next"] != "myce status wait-nas" || other[2].(map[string]any)["next"] != "myce status wait-room" {
+		t.Fatalf("borrowed advice from another route: %v", other)
+	}
+	f.view = statusFixture()
 	rows := func(m map[string]any) int {
 		a, _ := m["jobs"].([]any)
 		b, _ := m["paused"].([]any)
@@ -322,7 +385,7 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 				Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 24 << 30}, {ID: "xpu:1", Platform: "xpu", MemoryBytes: 24 << 30}}},
 				Sample:       contract.Sample{At: t0.Add(-time.Second)},
 				BuildCleanup: &contract.BuildCleanupHold{Cause: contract.Cause{Code: contract.CauseBuildCleanup}, Owner: contract.OwnerOperator, Next: "inspect worker logs"},
-				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "check_failed:d2/linux/amd64/xpu/1"}},
+				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "qualified:d1/linux/amd64/xpu/1/xpu:1", "qualified:d2/linux/amd64/xpu/1/xpu:0", "check_failed:d2/linux/amd64/xpu/1/xpu:0"}},
 			{ID: "phantom", Silent: true, Inventory: contract.Inventory{Kind: contract.MachineKind{Platforms: []string{"cpu"}}}},
 		},
 		Extensions: []contract.Extension{
@@ -361,7 +424,7 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		}
 		got[r.Device+" "+r.Digest] = state
 	}
-	want := map[string]string{" d1": reasonUnchecked, "xpu:0 d1": "qualified", "xpu:1 d1": "qualified", "xpu:0 d2": "failed", "xpu:1 d2": "failed"}
+	want := map[string]string{" d1": reasonUnchecked, "xpu:0 d1": reasonUnchecked, "xpu:1 d1": "qualified", "xpu:0 d2": "failed", "xpu:1 d2": reasonUnchecked}
 	if len(got) != len(want) {
 		t.Errorf("host extension_reports %v, want %v", got, want)
 	}

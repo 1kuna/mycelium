@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"sync"
 	"sync/atomic"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -19,21 +19,31 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
-	data         *paged.Store
-	scratch      string
-	planning     sync.Mutex
-	observations atomic.Pointer[observationPrefix]
-	finished     finishedJobs
-	extensions   extensionRows
-	live         liveJobs
-	alerts       func(contract.View) []contract.Alert
-	install      orderedInstaller
+	checkinHints
+	data            *paged.Store
+	scratch         string
+	retentionSource store.ReplicaID
+
+	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
+	returned        bool
+	startupEdits    map[paged.Key]bool // held by the returned member's writer
+	observations    atomic.Pointer[observationPrefix]
+	finished        finishedJobs
+	waitPlan        waitPlanCache
+	deliveries      deliveryIndex
+	statusPeaks     statusPeakIndex
+	extensions      extensionRows
+	live            liveJobs
+	retention       retentionImage
+	health          *paged.KeySelection
+	alerts          func(contract.View) []contract.Alert
+	install         orderedInstaller
 }
 
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
 
 func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
-	return &executor{data: data, scratch: scratch, alerts: alerts, install: install}
+	return &executor{data: data, scratch: scratch, health: newHealthSelection(), alerts: alerts, install: install}
 }
 
 type execution struct {
@@ -63,6 +73,7 @@ const (
 )
 
 var readinessKey = paged.Key{Space: paged.Configuration, Owner: 1}
+var decisionClock = paged.Key{Space: paged.Configuration, Owner: 2}
 
 func receiptKey(in command.Input, id []byte, seq uint64) paged.Key {
 	if in.Epoch == 0 {
@@ -92,6 +103,10 @@ func putJSON(b *paged.Batch, k paged.Key, value any) error {
 // requires the same verified command from the pinned spool. The transport
 // digest covers even trailing JSON padding omitted from decoder scratch.
 func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool) (*execution, *decisionReceipt, error) {
+	return e.beginPrepared(ctx, in, src, f, replay, nil)
+}
+
+func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool, prune any) (*execution, *decisionReceipt, error) {
 	base := e.data.Current()
 	if f.Verdict != 1 || f.Term == 0 || f.Term < base.Term ||
 		f.BaseRoot != base.Digest || f.BaseIndex != base.Index || f.BaseTerm != base.Term ||
@@ -101,16 +116,18 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err := e.data.PrepareIndex(ctx); err != nil {
 		return nil, nil, err
 	}
-	// Advance the finished-job index from the committed base; the job walk
-	// below reads it instead of every finished row. Members build it in the
-	// background at open; until then the walk reads every row.
-	if err := e.data.ReadControl(ctx, func(v *paged.View) error {
-		if v.Root() != base {
-			return nil
+	// A timer decision can enter the custody cascade, which needs the
+	// finished-job index at this exact base. Placement with a control
+	// image has its own live rows and never enters that cascade.
+	if e.planner() == nil || in.Op != command.Plan {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return nil
+			}
+			return e.finished.advanceBuilt(v)
+		}); err != nil {
+			return nil, nil, err
 		}
-		return e.finished.advanceBuilt(v)
-	}); err != nil {
-		return nil, nil, err
 	}
 	data := &adminInput{in: in}
 	var body *io.SectionReader
@@ -145,7 +162,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		err = e.data.Ingress(func() error {
 			return e.data.InputStep(ctx, base, func(v *paged.View) error {
 				var err error
-				prior, err = workerPrior(v, key, id, round)
+				prior, err = workerPrior(v, key, id, round, time.Unix(0, f.Clock))
 				return err
 			})
 		})
@@ -153,7 +170,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	} else if in.Epoch != 0 {
-		err := e.data.Read(ctx, func(v *paged.View) error {
+		err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -203,6 +220,14 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
+	a.returned = e.returned
+	if recipes := e.importedRecipes.Load(); recipes != nil {
+		a.importedRecipes = *recipes
+	}
+	a.importedRecipesPending = e.returned && a.importedRecipes == nil
+	if control := e.planner(); control != nil && control.index == base.Index && control.term == f.Term {
+		a.control = control
+	}
 	keep := false
 	defer func() {
 		if !keep {
@@ -219,11 +244,14 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrIntegrity
 	}
 	if input, ok := a.value.(*submissionInput); ok {
-		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
-			return input.bindRegistration(v)
+			if input.submitted.Pipeline != nil && e.returned {
+				return e.preparePipelineSubmission(v, a, input, f)
+			}
+			return input.bindRegistration(v, &e.extensions)
 		}); err != nil {
 			return nil, nil, err
 		}
@@ -233,7 +261,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		if e.install == nil {
 			return nil, nil, command.ErrFormat
 		}
-		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -245,19 +273,63 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if a.op == command.Prune {
-		if err := a.preparePrune(ctx, e, base); err != nil {
+	if a.op == command.ImportJobHistory {
+		if err := a.value.(retentionImport).bind(e.retentionSource, f.Sequence); err != nil {
 			return nil, nil, err
 		}
 	}
-	if a.workerCommand() && a.op != command.Tick {
+	if a.op == command.Prune {
+		if prune != nil {
+			a.value = prune
+		} else if err := a.preparePrune(ctx, e, base); err != nil {
+			return nil, nil, err
+		}
+	}
+	if a.op == command.PipelinePull || a.op == command.PipelineSettle {
+		if !e.returned {
+			return nil, nil, command.ErrFormat
+		}
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return e.preparePipelineControl(v, a, f)
+		}); err != nil {
+			return nil, nil, err
+		}
+	} else if a.workerCommand() && a.op != command.Tick {
 		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base, f) })
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
-		if err := e.preparePlan(ctx, base, a, f); err != nil {
+	if resume, ok := a.value.(resumeInput); ok && resume.JobDigest != [32]byte{} {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return resume.check(v, a.key)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if expiry, ok := a.value.(fileExpiry); ok {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return expiry.check(v)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.HealthPass {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return e.preparePlan(v, a, f)
+		}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -291,7 +363,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
-		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+		if err := putJSON(b, decisionClock, x.facts.Clock); err != nil {
 			return false, err
 		}
 		if old != want {
@@ -302,7 +374,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	if c.Phase == receiptBody || c.Phase == receiptJob {
 		envelope := x.receipt
 		if envelope.Round != nil {
-			version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+			version, err := demandVersion(b.View(), x.binding.Base.Cluster)
 			if err != nil {
 				return false, err
 			}
@@ -361,7 +433,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 		return false, nil
 	}
 	if x.receipt.Round != nil {
-		version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+		version, err := demandVersion(b.View(), x.binding.Base.Cluster)
 		if err != nil {
 			return false, err
 		}
@@ -408,7 +480,7 @@ func (x *execution) checkpoint(s paged.Seal, done bool, err error) (command.Fact
 	return got, true, nil
 }
 
-func (x *execution) publish(ctx context.Context, input command.Input, committed command.Facts) error {
+func (x *execution) commit(ctx context.Context, input command.Input, committed command.Facts) error {
 	if x.seal.Steps == 0 {
 		return command.ErrFormat
 	}
@@ -417,11 +489,74 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	if input != x.input || want != committed {
 		return command.ErrIntegrity
 	}
-	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
+	var next *plannerState
+	var updateRetention func()
+	var changed []paged.Key
+	control := x.owner.planner()
+	if control != nil && control.term != x.facts.Term {
+		control = nil
+	}
+	opening := x.owner.startupEdits != nil
+	retention, building := x.owner.retention.beginPublication()
+	published := false
+	defer func() { x.owner.retention.endPublication(changed, x.seal.Root, updateRetention, published) }()
+	expiry := x.request.op == command.Prune && x.request.event.Phase == pruneDetached
+	// Expiry cannot change the planning image's live jobs or attempts.
+	// Terminal membership belongs to the retention image and is removed
+	// by the fence, before the first physical cleanup edit.
+	if expiry && control != nil {
+		same := *control
+		same.index = x.seal.Root.Index
+		next = &same
+	}
+	var match func(paged.Key) bool
+	var prepare func(*paged.View, []paged.Key) error
+	detach, _ := x.request.value.(*jobExpiry)
+	fence := expiry && len(detach.family) != 0
+	if opening || building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
+		match = controlChange
+		if !opening && (expiry || control == nil) {
+			match = retentionChange
+		}
+		prepare = func(v *paged.View, keys []paged.Key) error {
+			if building || opening {
+				changed = keys
+			}
+			var err error
+			if !expiry && control != nil {
+				next, err = control.advance(v, keys, x.facts.Term, false, x.request)
+				if err != nil {
+					return err
+				}
+			}
+			if retention != nil && (!expiry || fence) {
+				updateRetention, err = retention.changes(v, keys)
+			}
+			return err
+		}
+	}
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare, func() any { return next }); err != nil {
 		return err
 	}
-	if x.receipt.Result != nil {
-		return nil
+	if fence {
+		x.owner.finished.detach(detach.family, detach.root.ID)
 	}
-	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+	if opening {
+		for _, key := range changed {
+			x.owner.startupEdits[key] = true
+		}
+	}
+	published = true
+	if p := x.request.planning; p != nil && p.refusal == nil {
+		x.owner.wake(p.hints)
+		if p.write != nil {
+			x.owner.wake(p.write.granted)
+		}
+	}
+
+	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
+		x.owner.foldObservationPrefix(x.binding, fold.rows)
+	}
+
+	return nil
 }

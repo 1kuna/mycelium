@@ -193,6 +193,11 @@ func TestSandboxExitBeforeOverlayReadiness(t *testing.T) {
 		t.Fatal("recorded custody before attachment")
 		return nil
 	}
+	s.Observe = func(contract.Process) {
+		if err := r.OverlayViewsIdle(s.Dirs.Root); err == nil {
+			t.Error("the unrecorded attachment did not hold a lease on its attempt tree")
+		}
+	}
 	// The sandbox exits before consuming the mount or lease descriptors.
 	view := &contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
 	t.Cleanup(func() { view.Close() })
@@ -206,6 +211,9 @@ func TestSandboxExitBeforeOverlayReadiness(t *testing.T) {
 	}
 	s.EnvOverlay = view
 	_, err = r.Start(t.Context(), s)
+	if err := r.OverlayViewsIdle(s.Dirs.Root); err != nil {
+		t.Fatalf("the failed attachment left the attempt leased: %v", err)
+	}
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.Operation != "launch" || failure.Cause.Class != "host" ||
 		failure.Cause.Code != faultLauncher || errors.Is(err, contract.ErrPublicViewUnavailable) {
@@ -351,8 +359,8 @@ func TestEnvironmentOverlayTeardownAfterWorkerRestart(t *testing.T) {
 set -eu
 test "$(cat "$IMAGE/package")" = lower
 printf upper > "$IMAGE/package"
-touch ready
 trap 'exit 9' TERM
+touch ready
 while true; do sleep 0.05; done
 `)
 			s.Env["IMAGE"] = image

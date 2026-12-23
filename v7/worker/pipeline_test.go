@@ -1,0 +1,166 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
+)
+
+type pipelineReceiver struct {
+	contract.PipelineControl
+	got contract.PipelineSettlement
+}
+
+func (p *pipelineReceiver) SettlePipeline(_ context.Context, r contract.PipelineSettlement) error {
+	p.got = r
+	if r.Session == "original" {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestPipelineRestartAfterItemDeletion(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ref := contract.AttemptRef{Job: "item", Attempt: 1}
+	name, _ := attemptName(ref)
+	path := pipelineDir + "/" + name
+	if err := root.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	replica := &attempt{ref: contract.AttemptRef{Job: "resident", Attempt: 1}, dirs: contract.AttemptDirs{Root: dir}}
+	api := new(pipelineReceiver)
+	finish := func(session string) error {
+		w := &worker{session: session, clock: contract.NewFakeClock(time.Unix(100, 0))}
+		_, _, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+		return err
+	}
+	// A directory of small files can have more than a checkpoint marker's worth of references.
+	outputs := contract.FileManifest{}
+	for i := range 11000 {
+		outputs[fmt.Sprintf("parts/%05d", i)] = contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 10}
+	}
+	journal := pipelineItemJournal{Ref: ref, Settlement: &contract.PipelineSettlement{Ref: ref, Outputs: outputs}}
+	if err := pipelineWrite(root, pipelineJournal+name, journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish("original"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost acknowledgement: %v", err)
+	}
+	if _, err := root.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected deleted item before restart: %v", err)
+	}
+	if err := finish("successor"); err != nil {
+		t.Fatal(err)
+	}
+	if api.got.Session != "successor" || api.got.Ref != ref || api.got.Replica != replica.ref || api.got.DeletedAt.IsZero() || !maps.Equal(outputs, api.got.Outputs) {
+		t.Fatal("successor did not recover the exact settlement")
+	}
+	if _, err := root.Lstat(pipelineJournal + name); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after acknowledgement: %v", err)
+	}
+}
+
+type pipelineDiskFull struct{ fakeSweeper }
+
+func (s pipelineDiskFull) Need(ctx context.Context, path string, size uint64) (contract.DiskReservation, error) {
+	if size > 0 {
+		return nil, files.ErrNoRoom
+	}
+	return s.fakeSweeper.Need(ctx, path, size)
+}
+
+type stalledSettlement struct {
+	*fakeAPI
+	received chan contract.PipelineSettlement
+	resume   chan struct{}
+}
+
+func (s *stalledSettlement) PullPipeline(context.Context, contract.PipelinePull) (contract.PipelineLeases, error) {
+	return contract.PipelineLeases{Tasks: []contract.PipelineLease{{
+		Ref: contract.AttemptRef{Job: "item", Attempt: 1}, Key: "item",
+		Inputs: contract.FileManifest{"data": {SizeBytes: 10}}, Names: []string{"data"},
+	}}}, nil
+}
+
+func (s *stalledSettlement) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
+	select {
+	case s.received <- r:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-s.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
+	h := makeHarness(t)
+	api := &stalledSettlement{fakeAPI: h.api, received: make(chan contract.PipelineSettlement, 1), resume: make(chan struct{})}
+	cfg := h.config()
+	cfg.API, cfg.Sweeper = api, pipelineDiskFull{}
+	h.bootWith(cfg)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Pipeline = &contract.PipelineLaunch{} })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	proc := h.runner.proc(0)
+	root, err := os.OpenRoot(proc.dirs.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := pipelineWrite(root, pipelineDir+"/ready.json", contract.PipelineReady{Protocol: 1, MaxItems: 1}); err != nil {
+		t.Fatal(err)
+	}
+	h.until(func() bool { terminated, _, _, _ := proc.state(); return terminated > 0 }, true)
+	// Model a partial download and a volume unable to create another
+	// journal. The initial lease record is already durable.
+	if err := root.MkdirAll(pipelineStage+"item-1/inputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(pipelineStage+"item-1/inputs/data.myce-part", []byte("part"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(pipelineJournal+"item-1.tmp/occupied", 0700); err != nil {
+		t.Fatal(err)
+	}
+	proc.exit(contract.Exit{Signaled: true})
+	select {
+	case receipt := <-api.received:
+		if !receipt.Abandoned || receipt.DeletedAt.IsZero() {
+			t.Fatalf("expected abandoned item with cleanup: %+v", receipt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing settlement")
+	}
+	if _, err := root.Lstat(pipelineStage + "item-1"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("partial input survived deletion acknowledgement: %v", err)
+	}
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Phase != contract.PhaseExited || report.RefusedDisk == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
+		t.Errorf("missing exit or disk hold during blocked settlement: %+v", report)
+	}
+	close(api.resume)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	result, _ := h.api.result()
+	if result.Outcome != contract.OutcomeHostFault || result.Cause == nil || result.Cause.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("disk pressure should retry on fresh capacity: %+v", result)
+	}
+}

@@ -73,9 +73,12 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/ledger?after=2&limit=5"}, status: 200},
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=x"}, status: 400, code: "job_logs_invalid_cursor"},
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=4"}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/notify", body: `{"project":"p","target":"agent-1"}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/notify", body: `{"project":"p","target":"x/y"}`}, status: 400, code: "completion_target_invalid"},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/pause", body: `{"reason":"later"}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/resume", body: `{"if_revision":3}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/cancel"}, status: 200, example: "cancel-queued.json"},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/withdraw-replica"}, status: 200, example: "cancel-queued.json"},
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":"example-key"}`}, status: 200, example: "cancel-absent.json"},
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
@@ -148,6 +151,98 @@ func TestWorkerReportDecoding(t *testing.T) {
 		if w.Code != tc.status {
 			t.Errorf("%s with %s: status %d, want %d: %s", tc.path, tc.body, w.Code, tc.status, w.Body)
 		}
+	}
+}
+
+type checkinRecorder struct {
+	*fakeQueue
+	received contract.Checkin
+}
+
+func (q *checkinRecorder) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	q.received = c
+	return q.fakeQueue.Checkin(ctx, c)
+}
+
+func TestCheckinDeliveryHeader(t *testing.T) {
+	q := &checkinRecorder{fakeQueue: fixtureQueue()}
+	h := Handler(q, fakeBlobs{}, Options{Token: token})
+	w := serve(h, call{
+		method: "POST", path: "/api/workers/checkin",
+		body:   `{"session":"original","round":1,"retry":true}`,
+		header: map[string]string{contract.CheckinDeliveryHeader: "successor/2"},
+	})
+	if w.Code != 200 || q.received.Session != "original" || q.received.DeliverySession != "successor" || q.received.DeliveryNumber != 2 {
+		t.Fatalf("check-in delivery lost at HTTP boundary: status %d, report %+v", w.Code, q.received)
+	}
+}
+
+func TestPreflightToolsStayWithinWorkerReply(t *testing.T) {
+	s := &server{}
+	first, second := make(chan struct{}, 1), make(chan struct{}, 1)
+	s.probes.Store(first, map[string][]string{"one": {"cc", "sh"}})
+	s.probes.Store(second, map[string][]string{"one": {"cc"}, "two": {"icpx"}})
+	reply := contract.CheckinReply{Tools: []string{"sh"}, Binding: &contract.CheckinBinding{Replayed: true}}
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"sh"}) || len(first) != 0 {
+		t.Fatal("preflight modified a replayed check-in")
+	}
+	reply.Binding.Replayed = false
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"cc", "sh"}) || len(first) != 1 || len(second) != 1 {
+		t.Fatalf("overlapping preflights: %+v", reply)
+	}
+	s.probes.Delete(first)
+	s.probes.Store(second, map[string][]string{"one": {strings.Repeat("x", contract.ControlBytes)}})
+	s.checkTools("one", &reply)
+	if !reply.FitsControl() || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("preflight displaced the committed tool list")
+	}
+	s.probes.Store(first, map[string][]string{"three": nil})
+	<-first
+	s.checkTools("three", &reply)
+	if len(first) != 1 || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("worker inventory alone must wake preflight without requesting an executable")
+	}
+}
+
+func TestParityBindsEvidenceToGrantedKind(t *testing.T) {
+	f := newFake()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	j := contract.Job{ID: "proof123", State: contract.StateSucceeded, Spec: contract.Spec{Project: "p"},
+		ExecutionTarget: &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+		Extension:       &contract.ExtensionSelection{Name: "demo"}}
+	f.put(j)
+	add := func(kind string, status int) {
+		t.Helper()
+		body, _ := json.Marshal(contract.ParityApproval{Project: "p", Work: "extension:demo", Evidence: "proof", Kind: kind})
+		w := serve(h, call{method: "POST", path: "/api/parity", body: string(body)})
+		if w.Code != status {
+			t.Fatalf("kind %q: %d %s", kind, w.Code, w.Body)
+		}
+	}
+	add("", 200)
+	if len(f.parity) != 1 || f.parity[0].Kind != "linux/amd64/cuda" || f.parity[0].Evidence != j.ID {
+		t.Fatalf("approval lost the actual kind or full ID: %+v", f.parity)
+	}
+	add("linux,x86", 200)
+	add("*/amd64/cuda", 200)
+	add("metal", 400)
+	j.State = contract.StateFailed
+	f.put(j)
+	add("cuda", 400)
+	j.State, j.Spec.Project = contract.StateSucceeded, "other"
+	f.put(j)
+	add("", 400)
+	j.Spec.Project = contract.ExtensionCheckProject
+	j.Spec.ExtensionCheck = json.RawMessage(`{"work":"extension:demo"}`)
+	f.put(j)
+	add("cuda", 200)
+	j.Extension.Name = "other"
+	f.put(j)
+	add("", 400)
+	if len(f.parity) != 4 {
+		t.Fatal("refused evidence changed the registry")
 	}
 }
 
@@ -245,11 +340,12 @@ func allRoutes() []string {
 	out := []string{}
 	for _, r := range []string{
 		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
-		contract.RouteJobLogs, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
+		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
-		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
-		contract.RouteEvidence, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
+		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
+		contract.RoutePipelinePull, contract.RoutePipelineSettle,
+		contract.RouteEvidence, contract.RoutePrefetch, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
 		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteClaim, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,
@@ -488,16 +584,21 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 }
 
 // A job reply with every field set, nested ones included, satisfies the
-// job schemas pinned clients validate against (package pinned). A field
+// published job reply schema. A field
 // added to contract.Job must be set here, so its shape is checked too.
-func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
+func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	at := t0
+	buildSeconds := 2.5
 	code, gen := 3, int64(2)
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 	release, key, id := "pending", "k", "full-job-id"
 	whole := true
 	hold := contract.Reason{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Machine: "m1"}.Hold()
 	j := contract.Job{
+		PipelineTasks: map[string]map[string]string{"task": {"stage": "job-id"}},
+		Pipeline: &contract.PipelineJob{Pipeline: "pipeline-id", Stage: "stage", Task: "task", TaskID: "task-id", ReadyAt: &at,
+			Attempts: []contract.PipelineTaskAttempt{{Replica: contract.AttemptRef{Job: "resident", Attempt: 1},
+				Machine: "m1", LeasedAt: at, DeletedAt: &at, Timing: contract.PipelineTiming{InputReadyAt: &at, StartedAt: &at, FinishedAt: &at}}}},
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
 		EnvironmentPreparation: &contract.EnvironmentPreparation{Machine: "m1", State: contract.EnvironmentFailed, Detail: "build failed", RetryAt: &at},
 		VariantAdvice:          []string{"test another variant"},
@@ -507,30 +608,37 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		}},
 		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold, Next: "resolve the blockers before retrying",
 		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
-		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
+		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, WorkerStartedAt: &at, FinishedAt: &at, CancelledAt: &at,
+		ExecutionTarget:     &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
-		ExecutionCause:  &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},
+		ExecutionCause:  &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticBackend, BuildSeconds: &buildSeconds, ExitCode: &code},
+		WorkerSetup:     &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
 		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
 		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
 		Checkpoint:  "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
-		Copies:              []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
-		Dependency:          &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
-		FanOut:              &contract.FanOutState{Next: 1, Children: []string{"c1"}},
-		Batch:               &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
-		Cancellation:        &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
-		CancellationScope:   &contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}},
-		PriorityPolicy:      &contract.PriorityPolicyRef{Tier: "rest", Index: 1, Selector: "*/*", Revision: 2},
-		MemoryAttempts:      []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: &contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
-		KeptFiles:           map[int]contract.FileManifest{1: {"kept/log": ref}},
-		WorkerDataDeletions: map[int]contract.DeletionReceipt{2: {Machine: "m1", At: at, Verified: true, Removed: []string{"attempt_tree", "custody_payload"}}},
-		WorkerDataPending:   map[int]string{1: "m0"},
-		SpecProjection:      &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
-		CompletionTarget:    "receiver",
-		Spec: contract.Spec{Name: "n", Project: "p", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
+		Copies:            []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
+		Dependency:        &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", ReadyAt: &at, Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
+		FanOut:            &contract.FanOutState{Next: 1, Children: []string{"c1"}},
+		Batch:             &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
+		Cancellation:      &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
+		CancellationScope: &contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}},
+		MemoryAttempts:    []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: &contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
+		KeptFiles:         map[int]contract.FileManifest{1: {"kept/log": ref}},
+		WorkerDataDeletions: map[int]contract.DeletionReceipt{
+			2: {Machine: "m1", At: at, Verified: true, Removed: []string{"attempt_tree", "custody_payload"}},
+			3: {Machine: "m0", At: at, Verified: true, NothingHeld: true, Removed: []string{}},
+		},
+		WorkerDataPending: map[int]string{1: "m0"},
+		ReleasedAttempts:  map[int]string{2: "m1", 3: "m0"},
+		SpecProjection:    &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
+		ReplicaHostLimit:  2,
+		CompletionTarget:  "receiver",
+		Spec: contract.Spec{Name: "n", Project: "p", JobPriority: "urgent", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
+			PlacementCost:  &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}, {HostPeers: 1}}},
 			Needs:          contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1},
 			ExtensionCheck: json.RawMessage(`{"work":"extension:x","directory":"private/dir","timeout":"1h"}`)},
 	}

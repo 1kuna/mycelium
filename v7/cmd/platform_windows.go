@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"mycelium/v7/dev"
@@ -60,7 +62,7 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	if lending.Node.Host != n.Host || lending.Node.StateRoot != n.StateRoot || lending.Node.WSLDistro != n.WSLDistro {
 		return errors.New("worker settings changed before starting; switch On again")
 	}
-	defer func() { err = errors.Join(err, lending.Finish()) }()
+	defer func() { err = errors.Join(err, lending.Finish(err)) }()
 	if err := os.MkdirAll(n.StateRoot, 0o700); err != nil {
 		return err
 	}
@@ -86,12 +88,8 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	defer guest.Close()
 	cfg.Upgrade = nil // Windows binaries are upgraded by the installer while Off.
 	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest, Clock: cfg.Clock}
-	cfg.Prober = wsl.Probe{Prober: cfg.Prober, Guest: guest}
-	bound := make(chan struct{})
-	cfg.Bound = func() { close(bound) }
-	stop, cancelStop := context.WithCancel(ctx)
-	defer cancelStop()
-	go watchWindowsSwitch(stop, cfg, bound, os.Stdin, os.Stdout)
+	cfg.Prober = &wsl.Probe{Prober: cfg.Prober, Guest: guest}
+	cfg.Bound = func() { fmt.Println("ready") }
 	return dev.RunWorker(ctx, cfg)
 }
 
@@ -103,39 +101,21 @@ func refreshWindowsGuest(ctx context.Context, distro string) error {
 	return wsl.RefreshRuntime(ctx, distro, filepath.Join(filepath.Dir(exe), "myce-linux-amd64"))
 }
 
-func watchWindowsSwitch(ctx context.Context, cfg dev.WorkerConfig, bound <-chan struct{}, in io.Reader, out io.Writer) {
-	input := make(chan struct{})
+func ownerSwitch() <-chan os.Signal { return windowsSwitch(os.Stdin) }
+
+// windowsSwitch reads the tray app's pipe. Each line is one press of its
+// switch: Off, then Stop now. A tray that quits or crashes closes the pipe,
+// which is Off too.
+func windowsSwitch(in io.Reader) <-chan os.Signal {
+	off := make(chan os.Signal, 2)
 	go func() {
-		// The app requests Off by closing its input pipe. A tray process
-		// crash closes the same pipe and uses the same safe departure path.
-		_, _ = io.Copy(io.Discard, in)
-		close(input)
+		pressed := false
+		for lines := bufio.NewScanner(in); lines.Scan(); pressed = true {
+			off <- syscall.SIGTERM
+		}
+		if !pressed {
+			off <- syscall.SIGTERM
+		}
 	}()
-	select {
-	case <-ctx.Done():
-		return
-	case <-bound:
-		fmt.Fprintln(out, "ready")
-	}
-	select {
-	case <-ctx.Done():
-		return
-	case <-input:
-	}
-	api := cfg.API.(interface {
-		Leave(context.Context, string, bool) (bool, error)
-	})
-	for ctx.Err() == nil {
-		call, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err := api.Leave(call, cfg.Node.Host, true)
-		cancel()
-		if err == nil {
-			return
-		}
-		fmt.Fprintln(os.Stderr, "waiting for the queue to accept Off")
-		select {
-		case <-ctx.Done():
-		case <-time.After(5 * time.Second):
-		}
-	}
+	return off
 }

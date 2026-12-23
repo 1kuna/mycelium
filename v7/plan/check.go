@@ -22,8 +22,9 @@ import (
 //     unless it waits for a clearly faster route, its project's limit or a
 //     preparable route with fewer host refusals, so
 //     no lower-ranked start takes room a higher-ranked job can use (MY-70);
-//   - a job with no history starts on the tie order's first route;
-//   - production is never stopped for non-production;
+//   - a job with no history starts on the tie order's first route unless
+//     a measured service range favors a different placement;
+//   - production is never stopped to make room for another job;
 //   - the fences are the heads' rooms and the idle slots are listed and
 //     classified.
 func Check(s contract.Snapshot, pl contract.Plan) []error {
@@ -59,8 +60,16 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			fail("stop of %v names no running attempt", st.Ref)
 			continue
 		}
-		if f := p.jobs[st.For]; f != nil && h.a.Class == "production" && f.v.Class != "production" {
-			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
+		if st.For != "" && h.a.Class == "production" {
+			fail("production attempt %v stopped for %s", st.Ref, st.For)
+		}
+		if f := p.jobs[st.For]; f != nil {
+			if f.rank.tier > h.tier || f.rank.tier == h.tier && st.Cause != contract.StopYield {
+				fail("attempt %v interrupted without priority or a route swap for %s", st.Ref, st.For)
+			}
+			if h.a.Class == "interactive" && h.job != nil && st.Grace < p.grace(h.a, h.job.v) {
+				fail("interactive attempt %v lost its stop grace", st.Ref)
+			}
 		}
 		if st.For == "" {
 			h.stopping = true
@@ -83,7 +92,8 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
 	}
 	p.out.Reasons = maps.Clone(pl.Reasons)
-	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
+	want, _ := p.idle(p.advise())
+	if !slices.Equal(want, pl.Idle) {
 		fail("idle slots %v, want %v", pl.Idle, want)
 	}
 	return errs
@@ -106,13 +116,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	if _, all := ruledEverywhere(routes); all != (rsn.Code == contract.ReasonCantRunAnywhere) && !started {
 		fail("job %s: cant_run_anywhere is %v but every machine ruling it out is %v", id, rsn.Code == contract.ReasonCantRunAnywhere, all)
 	}
-	p.blockedHere(j, routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	if started {
 		var r *route
 		for _, x := range open {
-			if x.m.v.ID == st.Machine && x.vi == st.Variant {
+			if x.m.v.ID == st.Machine && x.vi == st.Variant && slices.Equal(x.devices, st.Devices) {
 				r = x
 			}
 		}
@@ -135,7 +144,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 					first = x
 				}
 			}
-			if first != r {
+			if j.v.Replica && j.v.PlacementCost != nil {
+				now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
+				if best, _ := p.best(now); best != r {
+					fail("replica %s starts on %s %v, want %s %v after service costs", id, r.m.v.ID, r.devices, best.m.v.ID, best.devices)
+				}
+			} else if first != r {
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
@@ -155,8 +169,8 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
 			for _, r := range routes {
 				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
-					if result := p.admit(builder(m, recipe.Key, r.preparationDisk()), true); result.deficit != "" {
-						fail("prewarm on %s failed admission: %s", m.v.ID, result.deficit)
+					if deficit := p.admitPreparation(m, recipe.Key, r.preparationDisk(), true); deficit != "" {
+						fail("prewarm on %s failed admission: %s", m.v.ID, deficit)
 					}
 					break
 				}
@@ -168,16 +182,21 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]
 		offer := pl.Prewarm[prep.Machine]
-		cold := slices.ContainsFunc(routes, func(r *route) bool {
+		var preparing []*route
+		for _, r := range routes {
 			if r.m.v.ID != prep.Machine || r.missing == nil || !p.canPrepare(r) {
-				return false
+				continue
 			}
 			key := r.missing.Key
-			return r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
-				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id)
-		})
+			if r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
+				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id) {
+				preparing = append(preparing, r)
+			}
+		}
 		for _, r := range open {
-			if r.startable() && (!cold || j.v.Refused[r.m.v.ID] <= j.v.Refused[prep.Machine]) {
+			if r.startable() && !slices.ContainsFunc(preparing, func(candidate *route) bool {
+				return j.v.Refused[r.m.v.ID] > j.v.Refused[prep.Machine] || p.fasterPreparation(candidate, r)
+			}) {
 				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
 				break
 			}

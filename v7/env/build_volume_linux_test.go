@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,6 +36,28 @@ func TestIsolatedBuildRejectsLinksOutsideWheelCache(t *testing.T) {
 	}
 }
 
+// The kernel charges the image's writeback to whichever cgroup dirtied it
+// first, so a helper in the build's disk group must create it.
+func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	image := filepath.Join(stage, buildVolumeBacking)
+	stop := errors.New("stop after the first helper")
+	err := createBuildVolume(t.Context(), stage, "", 1<<20, nil, func(cmd *exec.Cmd) error {
+		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the worker created the image before %v: %v", cmd.Args, err)
+		}
+		if err := cmd.Run(); err != nil {
+			return err
+		}
+		_, err := os.Stat(image)
+		return errors.Join(err, stop)
+	})
+	if !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("first helper did not create the image: %v", err)
+	}
+}
+
 func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 	requireBuildVolume(t)
 	run := runtime.New(runtime.Config{}).(*runtime.Runner)
@@ -50,7 +73,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	volume, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +94,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 	work := filepath.Join(volume, "build")
 	c := &Cache{run: run}
 	_, err = c.runIsolatedBuildStep(t.Context(), stage, work, "/bin/sh", []string{"/bin/sh", "-c", script},
-		buildEnv(work, work, 0), contract.EnvRequest{}, installerLock{})
+		buildEnv(work, work), contract.EnvRequest{}, installerLock{})
 	if err != nil {
 		t.Fatalf("Git cache lock did not exclude a second open: %v", err)
 	}
@@ -79,15 +102,40 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 
 func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 	requireBuildVolume(t)
+	c := &Cache{}
+	var group string
+	if os.Getenv("RUNTIME_TEST_SLICE") == "self" {
+		data, err := os.ReadFile("/proc/self/cgroup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		slice := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(strings.TrimSpace(string(data)), "0::"))
+		c.run = runtime.New(runtime.Config{Slice: slice})
+		group = filepath.Join(slice, "env-volume-io-2")
+	}
 	stage := t.TempDir()
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
 		}
 	})
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
+	work, err := c.mountBuildVolume(t.Context(), stage, 96<<20, nil, contract.DiskWeight("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if group != "" {
+		data, err := os.ReadFile(filepath.Join(group, "io.weight"))
+		if first, _, _ := strings.Cut(string(data), "\n"); err != nil || first != "default 2" {
+			t.Fatalf("FUSE cgroup io.weight = %q, %v", data, err)
+		}
+		data, err = os.ReadFile(filepath.Join(group, "cgroup.procs"))
+		if err != nil || len(strings.Fields(string(data))) != 1 {
+			t.Fatalf("FUSE cgroup must hold the daemon: %q, %v", data, err)
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", strings.TrimSpace(string(data)), "comm"))
+		if err != nil || strings.TrimSpace(string(comm)) != "fuse2fs" {
+			t.Fatalf("FUSE cgroup member = %q, %v", comm, err)
+		}
 	}
 	name := filepath.Join(work, "tmp_pack")
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0444)

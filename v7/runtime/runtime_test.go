@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -40,6 +43,19 @@ func TestMain(m *testing.M) {
 	}
 	switch os.Getenv("RUNTIME_TEST_ROLE") {
 	case "serve":
+		if os.Getenv("RUNTIME_TEST_TRANSIENT") != "" {
+			// This allocation disappears before the first readiness probe.
+			b, err := unix.Mmap(-1, 0, 32<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+			if err != nil {
+				panic(err)
+			}
+			for i := 0; i < len(b); i += 4096 {
+				b[i] = 1
+			}
+			if err := unix.Munmap(b); err != nil {
+				panic(err)
+			}
+		}
 		if d, err := time.ParseDuration(os.Getenv("RUNTIME_TEST_DELAY")); err == nil {
 			time.Sleep(d) // not ready until then
 		}
@@ -254,7 +270,18 @@ func waitExitOf(t *testing.T, proc contract.Process, within time.Duration) contr
 	case e := <-proc.Done():
 		return e
 	case <-time.After(within):
-		t.Fatalf("attempt still running after %s", within)
+		if p, ok := proc.(*process); ok {
+			if p.TreeExitAt().IsZero() {
+				t.Fatalf("tree exit unconfirmed after %s (supervisor live: %t)", within, p.LiveTree())
+			}
+			select {
+			case <-p.finished:
+				t.Fatalf("exit delivery pending after %s", within)
+			default:
+				t.Fatalf("tree exited, log drain pending after %s", within)
+			}
+		}
+		t.Fatalf("attempt exit unconfirmed after %s", within)
 	}
 	return contract.Exit{}
 }
@@ -300,6 +327,35 @@ func TestExitCodeAndLogs(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(logPath(s.Dirs.Root)); !strings.Contains(string(data), want) {
 		t.Fatalf("log file %q", data)
+	}
+}
+
+func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	s := spec(t, "echo finished")
+	s.Logs = writer
+	proc := start(t, New(Config{}), s).(*process)
+	select {
+	case <-proc.gone:
+		if proc.TreeExitAt().IsZero() {
+			t.Fatal("missing exit time")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked log relay hid process exit")
+	}
+	select {
+	case <-proc.finished:
+		t.Fatal("reported completion before draining logs")
+	default:
+	}
+	buf := make([]byte, len("finished\n"))
+	if _, err := io.ReadFull(reader, buf); err != nil || string(buf) != "finished\n" {
+		t.Fatalf("relay returned %q: %v", buf, err)
+	}
+	if exit := waitExitOf(t, proc, 10*time.Second); !exit.At.Equal(proc.TreeExitAt()) {
+		t.Fatalf("exit time changed during log drain: %v", exit.At)
 	}
 }
 
@@ -358,7 +414,7 @@ func TestKillDuringForks(t *testing.T) {
 		proc := start(t, New(Config{}), s)
 		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
 		if err := proc.Kill(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("round %d: kill during fork: %v (cause: %v)", i, err, errors.Unwrap(err))
 		}
 		waitExitOf(t, proc, 10*time.Second)
 		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
@@ -684,6 +740,12 @@ func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 // It must be able to exit normally after the stale tree has been drained.
 func unrelatedSession(t *testing.T) int {
 	t.Helper()
+	pid, _ := sessionLeader(t)
+	return pid
+}
+
+func sessionLeader(t *testing.T) (int, func()) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "cat")
@@ -695,13 +757,47 @@ func unrelatedSession(t *testing.T) int {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	finish := sync.OnceFunc(func() {
 		input.Close()
 		if err := cmd.Wait(); err != nil {
 			t.Errorf("unrelated session interrupted: %v", err)
 		}
 	})
-	return cmd.Process.Pid
+	t.Cleanup(finish)
+	return cmd.Process.Pid, finish
+}
+
+func TestSessionLeaderExitsDuringScan(t *testing.T) {
+	for _, survivor := range []bool{false, true} {
+		pid, finish := sessionLeader(t)
+		birth, err := birthOf(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mark lookups happen after enumeration and before the final
+		// leader check. Reap the real leader in that exact interval.
+		g := newSessionGroup(pid, func(int) (bool, bool) {
+			finish()
+			return false, true
+		})
+		g.birth = birth
+		if survivor {
+			child := unrelatedSession(t)
+			b, err := birthOf(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.known[child] = b
+		}
+		members, err := g.members()
+		if survivor {
+			if !errors.Is(err, errUnprovenSession) {
+				t.Fatalf("lost custody of a surviving member: %v, %v", members, err)
+			}
+		} else if err != nil || len(members) != 0 {
+			t.Fatalf("leader exited during enumeration: %v, %v", members, err)
+		}
+	}
 }
 
 func TestSessionSignalRechecksScannedBirth(t *testing.T) {
@@ -809,6 +905,61 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	}
 }
 
+func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		go func() {
+			defer supervisor.Close()
+			time.Sleep(overlaySetupTimeout - time.Second)
+			_, _ = io.WriteString(supervisor, attachmentReady)
+			time.Sleep(overlaySetupTimeout + time.Second)
+			_, _ = io.WriteString(supervisor, "exit record\n")
+		}()
+		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		exit, err := io.ReadAll(stream)
+		if err != nil || string(exit) != "exit record\n" {
+			t.Fatalf("lost exit after readiness: %q, %v", exit, err)
+		}
+	})
+}
+
+func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		var refusal *contract.CauseError
+		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
+			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
+		}
+	})
+}
+
+func TestEnvironmentAttachmentHonorsLaunchCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			_, err := waitForEnvironmentAttachment(ctx, exits)
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("attachment did not return the launch cancellation: %v", err)
+		}
+	})
+}
+
 func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 	for _, diskFull := range []bool{true, false} {
 		t.Run(strconv.FormatBool(diskFull), func(t *testing.T) {
@@ -834,6 +985,52 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 				t.Fatalf("adopted supervisor exit: %+v", got)
 			}
 		})
+	}
+}
+
+func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
+	for errno, code := range map[syscall.Errno]string{
+		syscall.EAGAIN:  contract.CauseProcessCapacity,
+		syscall.EMFILE:  contract.CauseDescriptorCapacity,
+		syscall.ENFILE:  contract.CauseDescriptorCapacity,
+		syscall.ETXTBSY: contract.CauseSupervisorExecutableBusy,
+		syscall.ENOENT:  launchUnavailable,
+	} {
+		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
+			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
+		}
+	}
+}
+
+func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
+	var opened []*os.File
+	openPipe := func() (*os.File, *os.File, error) {
+		if len(opened) == 4 {
+			return nil, nil, syscall.EMFILE
+		}
+		r, w, err := os.Pipe()
+		if err == nil {
+			opened = append(opened, r, w)
+		}
+		return r, w, err
+	}
+	cmd := &exec.Cmd{}
+	out, hold, exit, err := startSupervisorCommand(cmd, nil, nil, openPipe)
+	var failure *contract.CauseError
+	if out != nil || hold != nil || exit != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
+		!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDescriptorCapacity {
+		t.Fatalf("partial pipe allocation was not a pre-start descriptor wait: %v", err)
+	}
+	if len(opened) != 4 {
+		t.Fatalf("opened %d file handles before exhaustion, want 4", len(opened))
+	}
+	for _, f := range opened {
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			f.Close()
+			t.Errorf("partially allocated file handle remained open: %v", err)
+		}
 	}
 }
 
@@ -985,12 +1182,63 @@ func TestSidecarReadiness(t *testing.T) {
 	}
 }
 
-func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
-	s := spec(t, `sleep 30`)
-	zero := 0
-	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
-		t.Fatalf("exit %+v", e)
+func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
+	for _, tc := range []struct{ command, timeout, detail string }{
+		{"exit 1", "10s", "sidecar_exited_before_ready"},
+		{"sleep 30", "500ms", "sidecar_readiness_timeout"},
+	} {
+		t.Run(tc.detail, func(t *testing.T) {
+			s := spec(t, "exit 0")
+			zero := 0
+			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
+			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
+				t.Fatalf("exit %+v cause %+v", e, e.Cause)
+			}
+		})
+	}
+}
+
+func TestSidecarSlowReadinessResponse(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) != 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(1100 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
+	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
+	started, canceled := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer server.Close()
+	terms := make(chan struct{})
+	result := make(chan string, 1)
+	go func() {
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		result <- cause
+	}()
+	<-started
+	close(terms)
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopping the attempt did not cancel its readiness request")
+	}
+	if cause := <-result; cause != "attempt stopped before its sidecars were ready" {
+		t.Fatal(cause)
 	}
 }
 
@@ -999,12 +1247,12 @@ func TestSidecarEvalReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary, err := os.ReadFile(exe)
+	server, err := os.ReadFile(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
 	shard := []byte("verified input")
-	for _, mode := range []string{"ready", "changed input", "main failed to start"} {
+	for _, mode := range []string{"ready", "measure", "changed input", "main failed to start"} {
 		t.Run(mode, func(t *testing.T) {
 			s := spec(t, "exit 0")
 			s.Isolation, s.Network = "sandboxed", true
@@ -1018,7 +1266,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(s.Dirs.Work, "bin"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "bin/server"), binary, 0700); err != nil {
+			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "bin/server"), server, 0700); err != nil {
 				t.Fatal(err)
 			}
 			input := shard
@@ -1032,7 +1280,10 @@ func TestSidecarEvalReceipt(t *testing.T) {
 				s.Command = []string{"./absent"}
 			}
 			var barrier *net.TCPListener
-			if mode == "ready" {
+			if mode == "measure" {
+				s.Sidecars[0].Env["RUNTIME_TEST_TRANSIENT"] = "1"
+			}
+			if mode == "ready" || mode == "measure" {
 				barrier, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if err != nil {
 					t.Fatal(err)
@@ -1055,8 +1306,22 @@ func TestSidecarEvalReceipt(t *testing.T) {
 					t.Fatalf("gate: %v %v", b, err)
 				}
 				release = time.Now().UnixMicro()
-				if _, err = conn.Write([]byte("1")); err != nil {
+				if mode == "measure" {
+					_, err = conn.Write([]byte("M"))
+				} else {
+					_, err = conn.Write([]byte("1"))
+				}
+				if err != nil {
 					t.Fatal(err)
+				}
+				if mode == "measure" {
+					if _, err := io.ReadFull(conn, b[:]); err != nil || b[0] != 'M' {
+						t.Fatalf("missing measurement acknowledgement: %v, %v", b, err)
+					}
+					var resident uint64
+					if err := binary.Read(conn, binary.BigEndian, &resident); err != nil || resident < 32<<20 || resident > 1<<40 {
+						t.Fatalf("missing transient sidecar RSS in bytes: %d, %v", resident, err)
+					}
 				}
 			}
 			exit := waitExitOf(t, proc, 20*time.Second)
@@ -1064,7 +1329,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 				t.Fatalf("unexpected exit %+v", exit)
 			}
 			data, err := os.ReadFile(evalPath(s.Dirs.Root))
-			if mode != "ready" {
+			if barrier == nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("unexpected receipt %s (%v)", data, err)
 				}
@@ -1074,7 +1339,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 			if err != nil || json.Unmarshal(data, &got) != nil || !proc.Custody().Eval ||
 				got.ExecUS < release || got.ReadyUS <= got.ExecUS ||
 				got.Ref != s.Ref || got.Leader != proc.Custody().Leader || got.Files["part"] != s.Eval.Files["part"] ||
-				got.Binary != fmt.Sprintf("%x", sha256.Sum256(binary)) || got.Port <= 0 ||
+				got.Binary != fmt.Sprintf("%x", sha256.Sum256(server)) || got.Port <= 0 ||
 				!slices.Equal(got.Argv, []string{"bin/server", "--port", strconv.Itoa(got.Port)}) {
 				t.Fatalf("wrong receipt %s (%v)", data, err)
 			}

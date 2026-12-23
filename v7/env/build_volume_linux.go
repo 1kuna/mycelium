@@ -31,10 +31,16 @@ func buildVolumeDependencyProblem() string {
 	return ""
 }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation) error {
+func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation, run func(*exec.Cmd) error) error {
 	image := filepath.Join(stage, buildVolumeBacking)
+	// Linux charges a file's writeback to the cgroup that first dirtied it.
+	// Created here, the image would carry the build's writes at the worker's
+	// own disk weight, ahead of every running job.
+	if err := run(procenv.CommandContext(ctx, "touch", image)); err != nil {
+		return buildVolumeError("create backing file", err)
+	}
 	if err := allocateBuildBacking(hold, image, bytes, func() (bool, error) {
-		file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		file, err := os.OpenFile(image, os.O_RDWR, 0)
 		if err != nil {
 			return false, err
 		}
@@ -45,14 +51,14 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, ho
 	}
 	// Discard would punch holes in the already reserved backing file.
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if err := procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
+	if err := run(procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image)); err != nil {
 		return buildVolumeError("format backing file", err)
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just
 	// created. Git creates pack files read-only while writing through the
 	// creating descriptor. Let the kernel enforce normal open permissions
 	// on this private mount, and keep device nodes and set-ID disabled.
-	if err := procenv.CommandContext(ctx, "fuse2fs", "-o", "fakeroot,default_permissions,nodev,nosuid", image, work).Run(); err != nil {
+	if err := run(procenv.CommandContext(ctx, "fuse2fs", "-o", "fakeroot,default_permissions,nodev,nosuid", image, work)); err != nil {
 		return buildVolumeError("mount backing file", err)
 	}
 	return nil

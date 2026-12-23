@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -17,10 +18,21 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/winaccount"
 )
 
-const childMarker = "_windows-attempt"
+// The worker and launcher come from the same installed executable. Reject
+// an older bootstrap before it can accept this protocol's launch request.
+const childMarker = "_windows-attempt-ack"
+const windowsLaunchAccepted = '\x06'
+const windowsBootstrapTimeout = 10 * time.Second
+
+func windowsBootstrapContext(ctx context.Context, reason string) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, windowsBootstrapTimeout, &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: launchUnavailable, Reason: reason,
+	}})
+}
 
 var createWithLogon = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithLogonW")
 var waitNamedPipe = kernel.NewProc("WaitNamedPipeW")
@@ -108,27 +120,93 @@ func startLaunchPipe(name string, owner, logon *windows.SID) (net.Listener, erro
 	})
 }
 
-func sendWindowsLaunch(ctx context.Context, listener net.Listener, launch windowsLaunch) (net.Conn, error) {
-	// Local setup normally takes milliseconds. Bound a failed bootstrap even
-	// when the process never connects to the pipe.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+// Closing the listener unblocks Accept if the launcher exits before opening
+// the pipe. After it connects, the pipe itself reports peer closure.
+func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener net.Listener) (net.Conn, error) {
+	done, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create Windows launcher wait event: %w", err)
+	}
+	defer windows.CloseHandle(done)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		wait, err := windows.WaitForMultipleObjects([]windows.Handle{done, process}, false, windows.INFINITE)
+		if err != nil {
+			cancel(fmt.Errorf("wait for Windows launcher: %w", err))
+		} else if wait == windows.WAIT_OBJECT_0+1 {
+			var code uint32
+			if err := windows.GetExitCodeProcess(process, &code); err != nil {
+				cancel(fmt.Errorf("read Windows launcher exit code: %w", err))
+			} else {
+				cancel(fmt.Errorf("Windows launcher exited with code %d before opening its pipe", code))
+			}
+		}
+	}()
+	defer func() {
+		_ = windows.SetEvent(done)
+		<-stopped
+	}()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	conn, err := listener.Accept()
 	if err != nil {
-		return nil, fmt.Errorf("connect to the Windows runner launcher: %w", err)
+		return nil, fmt.Errorf("connect to the Windows runner launcher: %w", errors.Join(err, context.Cause(ctx)))
 	}
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetWriteDeadline(deadline); err != nil {
-		conn.Close()
+	return conn, nil
+}
+
+func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, record func() error) (net.Conn, error) {
+	connect, cancel := windowsBootstrapContext(ctx, "the Windows launcher did not open its pipe")
+	conn, err := waitWindowsLauncher(connect, process, listener)
+	cancel()
+	if err != nil {
 		return nil, err
 	}
-	if err := json.NewEncoder(conn).Encode(launch); err != nil {
+	if record != nil {
+		if err := record(); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	if err := confirmWindowsLaunch(ctx, conn, launch); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
+}
+
+func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	const missingAck = "the Windows launcher did not acknowledge the launch request"
+	handoff, cancel := windowsBootstrapContext(ctx, missingAck)
+	defer cancel()
+	stop := context.AfterFunc(handoff, func() { conn.Close() })
+	err := json.NewEncoder(conn).Encode(launch)
+	if err == nil {
+		// A successful Write may only have filled the kernel's pipe buffer.
+		// Read exactly the acknowledgement so subsequent bytes remain job logs.
+		var ack [1]byte
+		_, err = io.ReadFull(conn, ack[:])
+		if err == nil && ack[0] != windowsLaunchAccepted {
+			err = errors.New("invalid Windows launcher acknowledgement")
+		}
+	}
+	stop()
+	if cause := context.Cause(handoff); cause != nil {
+		return errors.Join(err, cause)
+	}
+	if err != nil {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: launchUnavailable,
+			Reason: missingAck,
+		}, Err: err}
+	}
+	return nil
 }
 
 // RunChild dispatches the trusted bootstrap in the dedicated account. Any
@@ -145,7 +223,7 @@ func runWindowsChild(pipe string) int {
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
 		windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 	if errors.Is(err, windows.ERROR_PIPE_BUSY) {
-		if ready, _, _ := waitNamedPipe.Call(uintptr(unsafe.Pointer(name)), 10000); ready == 0 {
+		if ready, _, _ := waitNamedPipe.Call(uintptr(unsafe.Pointer(name)), uintptr(windows.INFINITE)); ready == 0 {
 			return 1
 		}
 		handle, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
@@ -171,6 +249,9 @@ func runWindowsChild(pipe string) int {
 	cmd.Env, cmd.Dir = launch.Env, launch.Dir
 	cmd.Stdout, cmd.Stderr = conn, conn
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if _, err := conn.Write([]byte{windowsLaunchAccepted}); err != nil {
+		return 1
+	}
 	return runWindowsCommand(cmd, launch.Status, (*exec.Cmd).Start)
 }
 
@@ -178,6 +259,9 @@ func runWindowsCommand(cmd *exec.Cmd, status windows.Handle, start func(*exec.Cm
 	err := start(cmd)
 	if status != 0 { // an older worker supplies only the log pipe
 		if code := launchResource(err); code != "" {
+			if errno := launchErrno(err); errno != 0 {
+				code += "\n" + strconv.FormatUint(uint64(errno), 10)
+			}
 			var written uint32
 			_ = windows.WriteFile(status, []byte(code), &written, nil)
 		}

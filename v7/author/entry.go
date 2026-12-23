@@ -1,16 +1,19 @@
 package author
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -19,8 +22,6 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
-
-var keyRule = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
@@ -67,94 +68,374 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	return p, root, nil
 }
 
-// Entry lowers one adapter entry to a frozen submission: the wire spec with
-// its content-derived key, the source bundle and inputs staged under
-// .mycelium/receipts, and the receipt that records the job once accepted.
-// A repeat with the same code, arguments and inputs returns the same key
-// and receipt, so the queue returns the same job.
-func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
-	sub, unlock, err := LockEntry(ctx, adapterPath, entry, o)
-	if err == nil {
-		unlock()
-	}
-	return sub, err
-}
-
-// LockEntry keeps preparation and submission under the same checkout lock.
-// The caller releases it after recording the accepted job or abandoning the attempt.
+// LockEntry freezes source and inputs privately, then adopts or publishes
+// a receipt under the checkout lock. The upload pin protects those bytes
+// until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
 	p, root, err := readEntry(adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	return lockSelected(ctx, root, p, o, nil)
+}
+
+// PreviewEntry applies the same per-run arguments and inputs without
+// publishing a receipt or pinning the source for upload.
+func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
+	p, root, err := readEntry(adapterPath, entry, o.Platform)
+	if err != nil {
+		return contract.Submission{}, err
+	}
+	return preview(ctx, root, p, o)
+}
+
+type PortableOptions struct {
+	References          map[string]string
+	VerifiedOnly        bool
+	Resumable           bool
+	Qualify             bool
+	BeforePublish       func(contract.Submission) error
+	Command, Outputs    []string
+	Lock                string // a root lock file, "none", or empty to detect
+	Project, GPU, Needs string
+	CPU                 int
+	Resolve             bool
+	Discovery           *Discovery
+}
+
+// Portable freezes an ordinary command as an in-memory project entry.
+// Never widen a project's declared source or ignore its placement policy.
+func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (contract.Submission, func(), error) {
+	command := cmd.Command
+	if len(command) == 0 {
+		return contract.Submission{}, nil, refusal(64, "--portable requires a command")
+	}
+	if cmd.Resumable && len(cmd.References) != 0 {
+		return contract.Submission{}, nil, refusal(64, "--reference needs a fresh run on each target. Use a separate non-resumable fixture for comparison")
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	prefix, err := git(ctx, root, "rev-parse", "--show-prefix").Output()
+	if err != nil || strings.TrimRight(string(prefix), "\r\n") != "" {
+		return contract.Submission{}, nil, refusal(64, "--portable requires the root of a Git checkout")
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
+		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
+	}
+	o.Inputs = maps.Clone(o.Inputs)
+	if err := checkPortableArgs(command, o.Inputs); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	tool := commandTool(ctx, root, command[0])
+	_, python := commandRuntime(path.Base(tool))
+	lock, unused := cmd.Lock, []string(nil)
+	if lock == "" {
+		if lock, unused, err = commandLock(ctx, root, tool); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+		}
+	}
+	const without = ", or add --lock none before -- to use the worker's own tools"
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
+		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
+	if errors.Is(err, errPythonVersion) {
+		return contract.Submission{}, nil, refusal(64, fmt.Sprintf("portable command: cannot tell the Python version for %s, commit a .python-version file such as 3.12, set requires-python in pyproject.toml, start the command with python3.X", lock)+without)
+	}
+	if err != nil {
+		reason := strings.TrimPrefix(err.Error(), "init: ")
+		if cmd.Lock == "" && lock != "" {
+			reason += without
+		}
+		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
+	}
+	if err := e.fold(); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	if cmd.Project == "" {
+		cmd.Project = inferred
+	}
+	if cmd.Discovery == nil {
+		cmd.Discovery = &Discovery{}
+	}
+	if err := cmd.applyNeeds(&e); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	cmd.Discovery.tool = tool
+	cmd.Discovery.detectedLock = ""
+	if cmd.Lock == "" {
+		cmd.Discovery.detectedLock = e.Environment.LockFile
+	}
+	cmd.Discovery.Observed.UnusedLocks = unused
+	if cmd.VerifiedOnly && len(cmd.References) == 0 {
+		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
+	}
+	if len(cmd.References) > 0 {
+		e.Reference, e.VerifiedOnly = manifest{}, cmd.VerifiedOnly
+		if e.Outputs == nil {
+			e.Outputs = map[string]string{}
+		}
+		for dest, file := range cmd.References {
+			if !inputName(dest) || strings.ContainsAny(dest, "*?[") || credentialFile(filepath.ToSlash(file)) {
+				return contract.Submission{}, nil, refusal(64, "--reference requires a single result name and a local reference file")
+			}
+			local := under(root, file)
+			if err := cmd.Discovery.keepLocal(root, local, dest, o.Inputs); err != nil {
+				return contract.Submission{}, nil, refusal(64, "--reference: "+err.Error())
+			}
+			ref, err := identifyFile(ctx, local)
+			if err != nil {
+				return contract.Submission{}, nil, refusal(64, "--reference: cannot read the reference for "+dest)
+			}
+			e.Reference[dest], e.Outputs[dest] = ref, "results"
+		}
+	}
+	if lock := e.Environment.LockFile; lock != "" {
+		files, err := LockFiles(e.Environment.Backend, lock)
+		if err != nil {
+			return contract.Submission{}, nil, err
+		}
+		if e.Environment.Backend == "npm" {
+			for _, file := range []string{"pixi.lock", "pixi.toml"} {
+				if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+					files = append(files, file)
+				}
+			}
+		}
+		for _, name := range files {
+			info, err := os.Lstat(name)
+			if err != nil || !info.Mode().IsRegular() {
+				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name+without)
+			}
+		}
+		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", ")+without)
+		}
+	}
+	if !strings.ContainsAny(command[0], "/\\") {
+		locked := e.Environment
+		if err := attachLock(&locked, root); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
+		}
+		if !provided(locked, command[0]) {
+			requireTool(&e.spec, command[0])
+		}
+	}
+	if err := e.validate(); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	a := adapterFile{Project: cmd.Project, Entries: map[string]entry{"command": e}}
+	p, err := a.selectEntry("command", "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	p.discovery = cmd.Discovery
+	if cmd.Resolve {
+		sub, err := preview(ctx, root, p, o)
+		return sub, nil, err
+	}
+	if cmd.Qualify {
+		return trialInputs(ctx, root, p, o)
+	}
+	return lockSelected(ctx, root, p, o, cmd.BeforePublish)
+}
+
+// Trials share one frozen snapshot and have independent queue keys. They
+// have no single job ID to record against the ordinary command's receipt.
+func trialInputs(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {
+	if o.Key != "" && !contract.ValidSubmissionKey(o.Key) {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
+	}
+	pl, err := newPlan(ctx, root, p, o)
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	key, err := pl.identify(ctx, "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	dir, err := os.MkdirTemp("", "myce-trials-")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	release := func() { os.RemoveAll(dir) }
+	f, err := pl.freeze(ctx, dir, key)
+	if err != nil {
+		release()
+		return contract.Submission{}, nil, err
+	}
+	sub, err := stagedSubmission(dir, receipt{Spec: f.spec.contract(), Uploads: f.uploads})
+	if err != nil {
+		release()
+		return contract.Submission{}, nil, err
+	}
+	sub.Receipt = ""
+	return sub, release, nil
+}
+
+func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
 	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
 	key := o.Key
-	if key != "" && !keyRule.MatchString(key) {
+	if key != "" && !contract.ValidSubmissionKey(key) {
 		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	if err = os.MkdirAll(receipts, 0700); err != nil {
 		return contract.Submission{}, nil, err
 	}
-	unlock, err := lockCheckout(ctx, filepath.Join(receipts, "submit.lock"), pl.Deadline, pl.Name, key)
+	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	sub, err := pl.stageEntry(ctx, receipts, key)
+	sub, err := stagedSubmission(dir, r)
 	if err != nil {
-		unlock()
+		release()
 		return contract.Submission{}, nil, err
 	}
-	return sub, unlock, nil
+	return sub, release, nil
 }
 
-func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.Submission, error) {
-	var err error
-	stale, _ := filepath.Glob(filepath.Join(receipts, ".prepare-*"))
-	for _, s := range stale {
-		if err = os.RemoveAll(s); err != nil {
-			return contract.Submission{}, err
-		}
-	}
+func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 	var r receipt
-	var dir string
+	err := readJSON(filepath.Join(dir, "receipt.json"), &r)
+	if os.IsNotExist(err) {
+		return receipt{}, false, nil
+	}
+	if err != nil {
+		return receipt{}, false, err
+	}
+	if r.Key != key || r.Project != pl.Project {
+		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
+	}
+	if r.Intent != pl.intent {
+		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
+		if r.Spec.Supersedes != "" {
+			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
+		} else if pl.Supersedes != "" {
+			msg += " without --supersedes, as in the saved receipt"
+		}
+		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
+	}
+	return r, r.JobID == "" || uploading(dir), nil
+}
+
+func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
+	lockPath := filepath.Join(receipts, "submit.lock")
+	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
+	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
+	// An explicit retry of pending custody keeps its original bytes even
+	// when the checkout has moved since the first invocation.
 	if key != "" {
-		dir = filepath.Join(receipts, digest([]string{pl.Project, key}))
-		err = readJSON(filepath.Join(dir, "receipt.json"), &r)
-		if err == nil && r.Intent != pl.intent {
-			msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
-			if r.Spec.Supersedes != "" {
-				msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
-			} else if pl.Supersedes != "" {
-				msg += " without --supersedes, as in the saved receipt"
+		unlock, err := lock()
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		dir := dirFor(key)
+		r, ready, err := pl.existingStage(dir, key)
+		if err != nil || ready {
+			defer unlock()
+			if err != nil {
+				return "", receipt{}, nil, err
 			}
-			return contract.Submission{}, refusal(65, msg+"; use a new --key to create another job")
+			return pinSubmission(lockPath, dir, r)
 		}
-		if err != nil && !os.IsNotExist(err) {
-			return contract.Submission{}, err
+		unlock()
+	}
+
+	key, err := pl.identify(ctx, key)
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	dir := dirFor(key)
+	unlock, err := lock()
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	r, ready, err := pl.existingStage(dir, key)
+	if err != nil || ready {
+		defer unlock()
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		return pinSubmission(lockPath, dir, r)
+	}
+	stage, guard, err := beginFreeze(receipts)
+	unlock()
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	defer os.RemoveAll(stage)
+	defer guard.Close()
+	r, err = pl.prepare(ctx, stage, key)
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	// Run trials from the guarded private freeze, outside the checkout
+	// lock. A failed comparison leaves any prior receipt intact.
+	if beforePublish != nil {
+		sub, err := stagedSubmission(stage, r)
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		if err := beforePublish(sub); err != nil {
+			return "", receipt{}, nil, err
 		}
 	}
-	// A receipt holds the frozen bytes only until the queue accepts them;
-	// then it is a record of the job, not a submission. An accepted key is
-	// frozen again from the checkout: a queue that knows the key answers it
-	// before checking files, and one that does not gets the bytes it needs.
-	if r.Key == "" || r.JobID != "" {
-		if key, err = pl.identify(ctx, key); err != nil {
-			return contract.Submission{}, err
-		}
-		dir, r = filepath.Join(receipts, digest([]string{pl.Project, key})), receipt{}
-		if err = readJSON(filepath.Join(dir, "receipt.json"), &r); err != nil && !os.IsNotExist(err) {
-			return contract.Submission{}, err
-		}
+
+	unlock, err = lock()
+	if err != nil {
+		return "", receipt{}, nil, err
 	}
-	if r.Key == "" || r.JobID != "" {
-		if r, err = pl.prepare(ctx, receipts, dir, key); err != nil {
-			return contract.Submission{}, err
-		}
+	defer unlock()
+	current, ready, err := pl.existingStage(dir, key)
+	if err != nil {
+		return "", receipt{}, nil, err
 	}
+	if ready {
+		return pinSubmission(lockPath, dir, current)
+	}
+	if err := guard.Close(); err != nil {
+		return "", receipt{}, nil, err
+	}
+	if err := os.Remove(filepath.Join(stage, "prepare.lock")); err != nil {
+		return "", receipt{}, nil, err
+	}
+	if err := publishStage(stage, dir, current.Key != ""); err != nil {
+		return "", receipt{}, nil, err
+	}
+	return pinSubmission(lockPath, dir, r)
+}
+
+func pinSubmission(lockPath, dir string, r receipt) (string, receipt, func(), error) {
+	pin, err := os.OpenFile(filepath.Join(dir, "upload.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	if err := localfs.TrySharedLock(pin); err != nil {
+		pin.Close()
+		return "", receipt{}, nil, err
+	}
+	release := sync.OnceFunc(func() {
+		// A crash releases the shared lock too. Cleanup can then reclaim
+		// the frozen bytes from an accepted submission.
+		pin.Close()
+		unlock, err := lockCheckout(context.Background(), lockPath, nil, "", r.Key)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		var current receipt
+		if readJSON(filepath.Join(dir, "receipt.json"), &current) == nil && current.JobID != "" {
+			_ = removeStagedFiles(dir, current.Uploads)
+		}
+	})
+	return dir, r, release, nil
+}
+
+func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 	sub := contract.Submission{Spec: r.Spec, LocalInputs: map[string]string{}, Receipt: filepath.Join(dir, "receipt.json")}
 	// A variant entry's extension is frozen beside its receipt; the CLI
 	// registers it before the submit names its digest.
@@ -174,6 +455,19 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.
 	return sub, nil
 }
 
+// AdapterEntries lists entries in stable order without requiring a default.
+func AdapterEntries(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	a, err := decodeAdapter(data)
+	if err != nil {
+		return nil, refusal(64, "adapter_invalid: "+err.Error())
+	}
+	return slices.Sorted(maps.Keys(a.Entries)), nil
+}
+
 // Advice freezes a job for read-only checks. Variant entries need their
 // local recipe even before the first submission registers that digest.
 func Advice(ctx context.Context, path, entry string, platform *string) (sub contract.Submission, err error) {
@@ -182,13 +476,17 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 		return sub, err
 	}
 	if !adapter {
-		return decodeBatch(data)
+		return decodeBatch(data, path)
 	}
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
 		return sub, err
 	}
-	pl, err := newPlan(ctx, root, p, contract.Overrides{Platform: platform})
+	return preview(ctx, root, p, contract.Overrides{Platform: platform})
+}
+
+func preview(ctx context.Context, root string, p selected, o contract.Overrides) (sub contract.Submission, err error) {
+	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return sub, err
 	}
@@ -227,14 +525,25 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	return sub, nil
 }
 
-// prepare freezes into a private stage and publishes it with its receipt
-// in one rename.
-func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt, error) {
-	stage, err := os.MkdirTemp(receipts, ".prepare-")
+// The checkout lock protects creation until the private stage has its
+// own lock. Cleanup can then distinguish live work from an abandoned stage.
+func beginFreeze(receipts string) (string, *os.File, error) {
+	stage, err := os.MkdirTemp(receipts, ".freeze-")
 	if err != nil {
-		return receipt{}, err
+		return "", nil, err
 	}
-	defer os.RemoveAll(stage)
+	guard, err := os.OpenFile(filepath.Join(stage, "prepare.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err == nil {
+		if err = localfs.TryLock(guard); err == nil {
+			return stage, guard, nil
+		}
+		guard.Close()
+	}
+	os.RemoveAll(stage)
+	return "", nil, err
+}
+
+func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
@@ -248,18 +557,34 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
-	if err = os.RemoveAll(dir); err != nil { // an accepted receipt this run replaces
-		return receipt{}, err
-	}
-	if err = localfs.RenameDurable(stage, dir); err != nil {
-		return receipt{}, err
-	}
 	return r, nil
 }
 
-// lockWait bounds a wait behind another local preparation, so a hung holder
-// ends in submission_busy rather than an endless wait.
-const lockWait = 30 * time.Minute
+func publishStage(stage, dir string, replacing bool) error {
+	if !replacing {
+		return localfs.RenameDurable(stage, dir)
+	}
+	// The old receipt has acknowledged custody and nobody can still
+	// upload from it. Retain the acknowledgement through any interrupted
+	// rename. Only publish the new intent after every input is durable.
+	files, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		name := file.Name()
+		if name != "receipt.json" {
+			if err := os.Rename(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	target := filepath.Join(dir, "receipt.json")
+	if err := localfs.SyncParent(target); err != nil {
+		return err
+	}
+	return localfs.RenameDurable(filepath.Join(stage, "receipt.json"), target)
+}
 
 func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, key string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -275,11 +600,8 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 	case key != "":
 		holder += " (key " + key + ")"
 	}
-	bound := time.Now().Add(lockWait)
-	if d, ok := ctx.Deadline(); ok && d.Before(bound) {
-		bound = d
-	}
-	if deadline != nil && deadline.Before(bound) {
+	bound, _ := ctx.Deadline()
+	if deadline != nil && (bound.IsZero() || deadline.Before(bound)) {
 		bound = *deadline
 	}
 	busy := func() error {
@@ -303,7 +625,10 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 			f.Close()
 			return nil, err
 		}
-		remaining := time.Until(bound)
+		remaining := 50 * time.Millisecond
+		if !bound.IsZero() {
+			remaining = time.Until(bound)
+		}
 		if remaining <= 0 {
 			f.Close()
 			return nil, busy()
@@ -330,10 +655,10 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	return decodeBatch(data)
+	return decodeBatch(data, path)
 }
 
-func decodeBatch(data []byte) (contract.Submission, error) {
+func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
@@ -341,8 +666,20 @@ func decodeBatch(data []byte) (contract.Submission, error) {
 	if err := s.fold(); err != nil {
 		return contract.Submission{}, err
 	}
+	if s.Pipeline == nil {
+		if err := attachLock(&s.Environment, filepath.Dir(path)); err != nil {
+			return contract.Submission{}, refusal(64, "job_environment_invalid: "+err.Error())
+		}
+	} else if len(s.Inputs) != 0 {
+		return contract.Submission{}, refusal(64, pipelineInputs)
+	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
+	if s.Pipeline != nil {
+		var err error
+		out.Spec.Pipeline, err = s.Pipeline.lower(path)
+		return out, err
+	}
 	return out, nil
 }
 
@@ -424,6 +761,6 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data)
+	_, err = decodeBatch(data, path)
 	return err
 }

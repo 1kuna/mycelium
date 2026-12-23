@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +52,7 @@ type publisher struct {
 
 	mu          sync.Mutex // one publication at a time: Run's and Final's
 	accepted    int64      // newest generation the queue accepted
+	unrecorded  []byte     // accepted's record while the disk can't take it; written on a later poll
 	pruneBefore int64      // durable local acknowledgement; retry incomplete retirement
 	refused     int64      // newest generation found invalid; never retried
 	seen        os.FileInfo
@@ -152,7 +155,7 @@ func (p *publisher) Final(ctx context.Context) error {
 func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.retireSuperseded()
+	p.recordAccepted() // what an earlier poll had no room for
 	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -218,15 +221,11 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	if !ack.Accepted && ack.Generation < gen {
 		return errors.New("the queue did not accept the checkpoint")
 	}
-	if err := p.acknowledge(gen, markerRef); err != nil {
-		if !final {
-			return err // the running helper waits for the record: write it next poll
-		}
-		// The queue holds the save. The record is for a running helper, and
-		// none runs after exit: a disk too full for it costs nothing.
-		p.accepted = gen
-	}
+	// The queue holds the save, so it is never sent again. A disk too full
+	// for the record keeps only a running helper waiting: the next poll
+	// writes it, and after exit nobody needs it.
 	p.seen = info
+	p.acknowledge(gen, markerRef)
 	return nil
 }
 
@@ -240,15 +239,22 @@ func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, err
 	return p.t.Put(ctx, f)
 }
 
-// acknowledge records generation gen as accepted and retires the
-// generations below it.
+// acknowledge takes generation gen as accepted, whether or not the disk has
+// room for its record.
 func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
-	data := acceptedMarker(gen, markerRef)
-	if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointAccepted), data, time.Time{}, checkpointStatusMode); err != nil {
-		return err
+	p.accepted, p.unrecorded = gen, acceptedMarker(gen, markerRef)
+	return p.recordAccepted()
+}
+
+// recordAccepted writes the accepted generation's record if it is still
+// owed, and only then retires the generations below it.
+func (p *publisher) recordAccepted() error {
+	if p.unrecorded != nil {
+		if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointAccepted), p.unrecorded, time.Time{}, checkpointStatusMode); err != nil {
+			return err
+		}
+		p.unrecorded, p.pruneBefore = nil, p.accepted
 	}
-	p.accepted = gen
-	p.pruneBefore = gen
 	p.retireSuperseded()
 	return nil
 }
@@ -343,7 +349,7 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	cp := *l.Resume
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
 	var findings []error
-	for _, name := range sortedKeys(cp.Files) {
+	for _, name := range slices.Sorted(maps.Keys(cp.Files)) {
 		ref := cp.Files[name]
 		subject := fmt.Sprintf("checkpoint generation %d, file %q (%s)", cp.Generation, name, ref.SHA256)
 		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {

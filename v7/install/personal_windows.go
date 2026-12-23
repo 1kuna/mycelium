@@ -203,7 +203,7 @@ func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfi
 		return err
 	}
 	err = runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
-		return worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+		return worker.RegisterOff(ctx, c, &wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
 	})
 	return errors.Join(err, guest.Close(), wsl.Terminate(ctx, n.WSLDistro))
 }
@@ -279,9 +279,14 @@ func OpenWindowsLending() (*WindowsLending, error) {
 
 func (l *WindowsLending) Close() { _ = l.lock.Close() }
 
-func (l *WindowsLending) Finish() error {
-	if err := worker.CheckStorageIdle(l.Node.StateRoot); err != nil {
-		return err
+// Finish shuts the WSL2 guest down, which returns its memory to the owner. A
+// worker that ended normally left no job running, though a result can still
+// wait on disk for the queue. After a failure a job may still run there.
+func (l *WindowsLending) Finish(failed error) error {
+	if failed != nil {
+		if err := worker.CheckStorageIdle(l.Node.StateRoot); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

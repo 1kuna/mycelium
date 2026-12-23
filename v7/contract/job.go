@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -10,8 +11,8 @@ import (
 
 // FileRef identifies immutable bytes. Names live in a FileManifest.
 type FileRef struct {
-	SHA256    string `json:"sha256"`
-	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256" yaml:"sha256"`
+	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
 }
 
 // FileManifest maps a clean relative name to its bytes.
@@ -40,20 +41,27 @@ func (s JobState) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCancelled
 }
 
-// Job is the reply of GET /api/jobs/{id} and of a submit. It carries the
-// fields consumers read today (Python client, CLI, skill references, the
-// docs/schemas/examples), and every field, nested ones included, that the
-// job schemas pinned clients validate against require (package pinned:
-// r6.77's and r6.10's job-v1), with r6.77's meaning. Everything here is computed from stored facts and
-// the latest plan when asked; none of it is stored as derived state.
+// WorkerSetup splits the worker's local interval from grant receipt to
+// recording process custody. It excludes queue delivery and sidecar readiness.
+type WorkerSetup struct {
+	StagingSeconds     float64 `json:"staging_seconds"`
+	PreparationSeconds float64 `json:"preparation_seconds"`
+	StagedBytes        uint64  `json:"staged_bytes"`
+}
+
+// Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
+// lives in docs/schemas/job-v2.schema.json. The queue computes the reply from
+// stored facts and the latest plan when asked.
 //
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
 type Job struct {
-	ID       string   `json:"id"`
-	State    JobState `json:"state"`
-	Spec     Spec     `json:"spec"`
-	Revision uint64   `json:"revision"`
+	Pipeline      *PipelineJob                 `json:"pipeline,omitempty"`
+	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+	ID            string                       `json:"id"`
+	State         JobState                     `json:"state"`
+	Spec          Spec                         `json:"spec"`
+	Revision      uint64                       `json:"revision"`
 
 	Reason         string          `json:"reason,omitempty"`
 	VariantAdvice  []string        `json:"variant_advice,omitempty"`
@@ -73,9 +81,10 @@ type Job struct {
 	InfrastructureRetries int `json:"infrastructure_retries"`
 	PreemptionCount       int `json:"preemption_count"`
 
-	Machine          string   `json:"machine,omitempty"`
-	Session          string   `json:"session,omitempty"`
-	AllocatedDevices []string `json:"allocated_devices,omitempty"`
+	Machine          string           `json:"machine,omitempty"`
+	Session          string           `json:"session,omitempty"`
+	AllocatedDevices []string         `json:"allocated_devices,omitempty"`
+	ExecutionTarget  *ExecutionTarget `json:"execution_target,omitempty"` // concrete lane of this attempt, including guest OS
 	// DeviceExclusive is v7's own field (r6.77's job reply had none): true
 	// when the current attempt was granted allocated_devices whole, so no
 	// other attempt shared them while it held them (contract.SharesDevice);
@@ -83,6 +92,7 @@ type Job struct {
 	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
 	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
+	WorkerStartedAt *time.Time `json:"worker_started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
 
@@ -94,6 +104,7 @@ type Job struct {
 
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
+	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
 	FilesExpired    bool             `json:"files_expired,omitempty"`
@@ -109,13 +120,14 @@ type Job struct {
 	Batch               *BatchState             `json:"batch,omitempty"`
 	Cancellation        *Cancellation           `json:"cancellation,omitempty"`
 	CancellationScope   *CancellationScope      `json:"cancellation_scope,omitempty"`
-	PriorityPolicy      *PriorityPolicyRef      `json:"priority_policy,omitempty"`
 	MemoryAttempts      []AttemptMemory         `json:"memory_attempts,omitempty"`
 	WorkerDataDeletions map[int]DeletionReceipt `json:"worker_data_deletions,omitempty"`
 	WorkerDataPending   map[int]string          `json:"worker_data_pending,omitempty"` // ended ephemeral attempt -> host that still owes its deletion receipt
+	ReleasedAttempts    map[int]string          `json:"released_attempts,omitempty"`   // settled and released attempt -> custodial machine
 	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"`          // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
-	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
+	SpecProjection   *SpecProjection `json:"spec_projection,omitempty"`    // set by Public
+	ReplicaHostLimit int             `json:"replica_host_limit,omitempty"` // includes this replica, without revealing its timings
 
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
 
@@ -165,6 +177,7 @@ type SpecProjection struct {
 // carries the command, arguments, environment values, sidecars, files or
 // inputs that were submitted.
 func (j Job) Public() Job {
+	j.ReplicaHostLimit = j.Spec.PlacementCost.HostLimit()
 	j.Spec = j.Spec.public()
 	j.SpecProjection = &SpecProjection{Projected: true, Omitted: slices.Clone(SpecOmitted)}
 	return j
@@ -193,13 +206,27 @@ type Hold struct {
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
 type Cause struct {
-	Operation    string `json:"operation"`
-	Class        string `json:"class"`
-	Code         string `json:"code,omitempty"`
-	DetailCode   string `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
-	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
-	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
-	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	Operation    string   `json:"operation"`
+	Class        string   `json:"class"`
+	Code         string   `json:"code,omitempty"`
+	DetailCode   string   `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
+	ExitCode     *int     `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
+	Reason       string   `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	RAMAtReserve bool     `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	BuildSeconds *float64 `json:"build_seconds,omitempty"`  // worker elapsed time on a failed prewarm receipt
+	BuildRepair  bool     `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+}
+
+// BuildTiming qualifies a failed preparation only when its worker reported a duration.
+func (c *Cause) BuildTiming() string {
+	if c.BuildSeconds == nil {
+		return ""
+	}
+	elapsed := time.Duration(*c.BuildSeconds * float64(time.Second))
+	if elapsed >= time.Millisecond {
+		elapsed = elapsed.Round(time.Millisecond)
+	}
+	return " after " + elapsed.String()
 }
 
 // LaunchFaultCode identifies a refusal that another route cannot repair.
@@ -245,13 +272,14 @@ type AttemptCopy struct {
 }
 
 // DependencyState is an `after:` job's binding to its producer. The queue
-// stores State, Execution and Files; a reply adds Job and Piece, the
+// stores State, ReadyAt, Execution and Files; a reply adds Job and Piece, the
 // producer the spec names (r6.77's PieceBinding), since spec.after itself
 // is never in a reply.
 type DependencyState struct {
 	Job       string       `json:"job"`
 	Piece     string       `json:"piece"`
-	State     string       `json:"state"` // blocked | ready
+	State     string       `json:"state"`              // blocked | ready
+	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
 }
@@ -315,13 +343,6 @@ type CancellationMember struct {
 	Release    string `json:"release"`
 }
 
-type PriorityPolicyRef struct {
-	Tier     string `json:"tier"`
-	Index    int    `json:"index"`
-	Selector string `json:"selector"`
-	Revision uint64 `json:"revision"`
-}
-
 type AttemptMemory struct {
 	Attempt        int             `json:"attempt"`
 	Machine        string          `json:"machine"`
@@ -375,8 +396,22 @@ type PauseJobRequest struct {
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
 }
 
+type PriorityRequest struct {
+	Project  string `json:"project"`
+	Priority string `json:"priority"`
+}
+
 type ResumeJobRequest struct {
 	IfRevision uint64 `json:"if_revision"`
+}
+
+var receiverName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func ValidReceiverName(name string) bool { return receiverName.MatchString(name) }
+
+type AttachNotifyRequest struct {
+	Project string `json:"project"`
+	Target  string `json:"target"`
 }
 
 // SubmitRequest is a decoded POST /api/jobs (or /api/jobs/notify, whose
@@ -388,7 +423,10 @@ type SubmitRequest struct {
 	QueueReplicas bool // commit the replica set for normal ranked placement
 }
 
-// WaitRequest is POST /api/wait: up to 256 IDs, long-polled up to Seconds.
+// WaitBatchSize is the batch-v1 wire width. Waiters rotate through batches.
+const WaitBatchSize = 256
+
+// WaitRequest is one POST /api/wait batch, long-polled up to Seconds.
 // After maps an ID to the revision the caller already saw.
 type WaitRequest struct {
 	IDs     []string          `json:"ids"`
@@ -401,6 +439,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	Priority      string      `json:"priority,omitempty"`
 	Next          string      `json:"next,omitempty"`
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
@@ -481,18 +520,19 @@ type LedgerEntry struct {
 // The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
 // local.{queue,host}; keep those names.
 type CompactStatus struct {
-	Replicas []ReplicaDevice   `json:"replicas,omitempty"`
-	Now      time.Time         `json:"now"`
-	Release  string            `json:"queue_release"`
-	Counts   map[string]int    `json:"counts"`
-	Numbers  FleetNumbers      `json:"numbers"`
-	Alerts   []Alert           `json:"alert_groups,omitempty"`
-	Machines []CompactMachine  `json:"hyphas"`
-	Jobs     []CompactJob      `json:"jobs,omitempty"`
-	Paused   []CompactJob      `json:"paused,omitempty"`
-	Detail   string            `json:"detail"`
-	Local    *CompactLocal     `json:"local,omitempty"`
-	Hosts    map[string]string `json:"host_states,omitempty"`
+	Pipelines []PipelineStageStatus `json:"pipelines,omitempty"`
+	Replicas  []ReplicaDevice       `json:"replicas,omitempty"`
+	Now       time.Time             `json:"now"`
+	Release   string                `json:"queue_release"`
+	Counts    map[string]int        `json:"counts"`
+	Numbers   FleetNumbers          `json:"numbers"`
+	Alerts    []Alert               `json:"alert_groups,omitempty"`
+	Machines  []CompactMachine      `json:"hyphas"`
+	Jobs      []CompactJob          `json:"jobs,omitempty"`
+	Paused    []CompactJob          `json:"paused,omitempty"`
+	Detail    string                `json:"detail"`
+	Local     *CompactLocal         `json:"local,omitempty"`
+	Hosts     map[string]string     `json:"host_states,omitempty"`
 }
 
 // ReplicaDevice counts process grants. The service checks connection readiness.
@@ -517,6 +557,7 @@ type FleetNumbers struct {
 }
 
 type CompactJob struct {
+	Priority      string      `json:"priority,omitempty"`
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
 	ID            string      `json:"id"`
@@ -539,6 +580,7 @@ type CompactMachine struct {
 	Kind                  string `json:"kind"`
 	State                 string `json:"state"`
 	Version               string `json:"version,omitempty"`
+	WorkerService         string `json:"worker_service,omitempty"`
 	Running               int    `json:"running"`
 	ReleasePending        int    `json:"release_pending,omitempty"`
 	Detail                string `json:"detail,omitempty"`
@@ -550,12 +592,32 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 
+const (
+	AlertCheckpointMirrorStuck       = "checkpoint_mirror_stuck"
+	AlertCheckpointMirrorFailing     = "checkpoint_mirror_failing"
+	AlertCheckpointMirrorHeldByFloor = "checkpoint_mirror_held_by_floor"
+)
+
+type VolumeFloor struct {
+	FreeBytes     uint64                 `json:"free_bytes"`
+	FloorBytes    uint64                 `json:"floor_bytes"`
+	HeldCount     uint64                 `json:"held_count,omitempty"`
+	RequiredBytes uint64                 `json:"required_bytes,omitempty"`
+	HeldJobs      []CheckpointMirrorHold `json:"held_jobs,omitempty"`
+}
+
+type CheckpointMirrorHold struct {
+	Job           string `json:"job"`
+	RequiredBytes uint64 `json:"required_bytes"`
+}
+
 type Alert struct {
-	Code    string    `json:"code"`
-	Owner   Owner     `json:"owner"`
-	Machine string    `json:"machine,omitempty"`
-	Since   time.Time `json:"since"`
-	Text    string    `json:"text"`
+	Code        string       `json:"code"`
+	Owner       Owner        `json:"owner"`
+	Machine     string       `json:"machine,omitempty"`
+	Since       time.Time    `json:"since"`
+	Text        string       `json:"text"`
+	VolumeFloor *VolumeFloor `json:"volume_floor,omitempty"`
 }
 
 // APIError is every error body: {"error": text, "code": code, "field"?}.
@@ -662,3 +724,7 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
+const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"
+
+// CodeFileReconciliationPending means a verified upload can restore a quarantined digest.
+const CodeFileReconciliationPending = "file_reconciliation_pending"

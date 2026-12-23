@@ -420,8 +420,8 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		valid      bool
 	}{
 		{"direct pin", "fixture @ " + source + "#sha256=" + digest, true},
+		{"different direct hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
 		{"registry pin", "fixture==1.0 --hash=sha256:" + digest, true},
-		{"different hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
 		{"broker supplies missing hash", "fixture==1.0", true},
 		{"different version", "fixture==2.0", false},
 		{"unresolved registry pin", "missing==1.0", false},
@@ -432,7 +432,11 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stage := t.TempDir()
-			uvRun := func(_ bool, args ...string) error {
+			uvRun := func(network bool, args ...string) error {
+				direct := strings.Contains(tt.line, " @ ")
+				if network != direct || slices.Contains(args, "--offline") == direct {
+					t.Fatal("only direct URL pin verification needs the local broker")
+				}
 				cmd := exec.CommandContext(t.Context(), uv, append([]string{"--no-config"}, args...)...)
 				cmd.Dir = stage
 				cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "UV_CACHE_DIR=" + filepath.Join(stage, "uv-cache")}
@@ -544,7 +548,7 @@ func TestPublicBuildCanRetryUVFailuresWithCleanPinInterpreter(t *testing.T) {
 func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	req := uvRecipe(t)
 	runner := &stepRunner{}
-	cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	cache := NewWithProjectWheels(t.TempDir(), nil, runner, nil, nil).(*Cache)
 	req.ViewRoot = filepath.Join(t.TempDir(), "view")
 	called := false
 	req.RecordPublicEnvironment = func(string) error {
@@ -572,6 +576,25 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(req.ViewRoot))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("clone probe left attempt files: %v, %v", entries, err)
+	}
+
+	// Cold builds must use the disposable helper too, on the actual
+	// attempt storage and lease, before recording or installing anything.
+	req.ViewLeaseRoot, req.Isolation = filepath.Dir(req.ViewRoot), "ci"
+	var probes []ViewProbe
+	cache.DevViewProbe = func(_ context.Context, p ViewProbe) error {
+		probes = append(probes, p)
+		return contract.ErrPublicViewUnavailable
+	}
+	for _, scope := range []*Cache{cache.public, cache.project, cache.attemptCache(t.TempDir()).public} {
+		probes = nil
+		if _, err := scope.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+			t.Fatalf("disposable probe lost fallback: %v", err)
+		}
+		want := ViewProbe{scope.root, req.ViewRoot, req.ViewLeaseRoot, req.Isolation}
+		if len(probes) != 1 || probes[0] != want || called || len(runner.record()) != 0 {
+			t.Fatalf("want only probe %+v, got %+v, journal=%t runs=%v", want, probes, called, runner.record())
+		}
 	}
 }
 
@@ -630,13 +653,16 @@ func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
 			cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
 			runner.install = func(s contract.ProcessSpec) error {
 				if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
+					if !slices.Equal(need.needs, []uint64{123}) {
+						t.Errorf("public installer disk admission = %v, want [123]", need.needs)
+					}
 					return errors.New("public installer refused the recipe")
 				}
 				return nil
 			}
 			req.RecordPublicEnvironment = func(string) error {
-				if scope != "shared-cold" || !slices.Equal(need.needs, []uint64{123}) {
-					t.Errorf("unexpected public build in %s with disk admission %v", scope, need.needs)
+				if scope != "shared-cold" {
+					t.Errorf("unexpected public build in %s", scope)
 				}
 				return nil
 			}
@@ -871,11 +897,9 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 		return ""
 	}
 	req.CacheOnly = true
-	unlock := cache.public.lockKey(req.Recipe.Key)
 	_, err := cache.public.preparePublic(t.Context(), req)
-	unlock()
 	if err == nil || len(events) != 0 {
-		t.Fatalf("busy image lock produced events %v and error %v", events, err)
+		t.Fatalf("missing cache-only image produced events %v and error %v", events, err)
 	}
 	req.CacheOnly, buildError = false, installerError
 	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, installerError) ||
@@ -892,6 +916,32 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 	if err != nil || !slices.Equal(artifacts, []string{"environment:sha256:" + act.Key}) {
 		t.Fatalf("published image retention evidence = %v, %v", artifacts, err)
 	}
+	synctest.Test(t, func(t *testing.T) {
+		req := contract.EnvRequest{Recipe: req.Recipe, CacheOnly: true}
+		// Open the published cache in the bubble so the key gate belongs
+		// to the same scheduler as the waiter.
+		warmCache := newCacheAt(cache.public.root, nil, nil, contract.SystemClock{})
+		unlock := warmCache.lockKey(req.Recipe.Key)
+		result := make(chan error, 1)
+		go func() {
+			warm, err := warmCache.preparePublic(t.Context(), req)
+			if err == nil {
+				warmCache.Release(warm.Key)
+			}
+			result <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			unlock()
+			t.Fatalf("required cache-only image returned before lock release: %v", err)
+		default:
+		}
+		unlock()
+		if err := <-result; err != nil {
+			t.Fatalf("required image unavailable after lock release: %v", err)
+		}
+	})
 }
 
 func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {

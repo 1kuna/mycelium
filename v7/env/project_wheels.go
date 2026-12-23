@@ -61,11 +61,9 @@ func ProjectWheelFiles(lock string, files map[string][]byte) ([]contract.FileRef
 		return nil, invalid("job_environment_invalid", err.Error())
 	}
 	var refs []contract.FileRef
-	for _, pkg := range plan.packages {
-		for _, candidate := range wheelCandidates(pkg) {
-			if wheel, err := reportedWheel(candidate); err == nil && wheel.size > 0 {
-				refs = append(refs, contract.FileRef{SHA256: wheel.digest, SizeBytes: wheel.size})
-			}
+	for _, item := range plan.wheels {
+		if wheel := item.wheel; wheel.size > 0 {
+			refs = append(refs, contract.FileRef{SHA256: wheel.digest, SizeBytes: wheel.size})
 		}
 	}
 	return refs, nil

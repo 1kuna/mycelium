@@ -141,12 +141,23 @@ func (f *fakeQueue) Cancel(ctx context.Context, id string) (contract.Cancellatio
 	return contract.Cancellation{JobID: &j.ID, Project: j.Spec.Project, SubmissionKey: &j.Spec.SubmissionKey, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
 }
 
+func (f *fakeQueue) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	return f.Cancel(ctx, id)
+}
+
 func (f *fakeQueue) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	if err := f.enter("CancelKey"); err != nil {
 		return contract.Cancellation{}, err
 	}
 	release, at := "not_applicable", ackAt
 	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
+}
+
+func (f *fakeQueue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	return contract.CompletionID(id), nil
+}
+func (f *fakeQueue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
+	return f.find(id)
 }
 
 func (f *fakeQueue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
@@ -179,7 +190,11 @@ func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, lim
 	return contract.LedgerPage{HighWater: highWater}, err
 }
 
-func (f *fakeQueue) IdleRelease([]contract.IdleEngine) contract.IdleRelease {
+func (f *fakeQueue) PreviewReplicas(context.Context, contract.ReplicaPreviewRequest) (contract.ReplicaPreview, error) {
+	return contract.ReplicaPreview{}, nil
+}
+
+func (f *fakeQueue) IdleRelease(context.Context, []contract.IdleEngine) contract.IdleRelease {
 	return contract.IdleRelease{}
 }
 
@@ -288,19 +303,23 @@ func (f *fakeQueue) FinishFileSweep(context.Context, []contract.FileRef) error {
 	return f.enter("FinishFileSweep")
 }
 
-func (f *fakeQueue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+func (f *fakeQueue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
 	if err := f.enter("Events"); err != nil {
-		return nil, err
+		return contract.EventStream{}, err
 	}
 	ch := make(chan contract.Event, 64)
 	f.mu.Lock()
 	f.subs = append(f.subs, ch)
 	f.after = append(f.after, after)
 	f.mu.Unlock()
-	return ch, nil
+	return contract.EventStream{Events: ch}, nil
 }
 
 func (f *fakeQueue) Tick(ctx context.Context) error { return f.enter("Tick") }
+
+func (f *fakeQueue) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	return contract.PrefetchInputs{}, f.enter("FetchPrefetch")
+}
 
 func (f *fakeQueue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	return contract.CheckinReply{Period: time.Second}, f.enter("Checkin")
@@ -359,8 +378,8 @@ func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contrac
 			next = earliest(next, *outcome.RetryAt)
 			continue
 		}
-		if old, ok := heads[target]; !ok || j.ID < old.Job.ID {
-			heads[target] = contract.CompletionDelivery{Job: j, Outcome: outcome}
+		if old, ok := heads[target]; !ok || j.ID < old.Payload.JobID {
+			heads[target] = j.Completion(outcome, time.Time{})
 		}
 	}
 	var result []contract.CompletionDelivery
@@ -370,8 +389,8 @@ func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contrac
 	return result, next, nil
 }
 
-func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (int, error) {
-	return 0, f.enter("FailedCompletions")
+func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedCompletions")
 }
 
 func (f *fakeQueue) RecordCompletionDelivery(_ context.Context, id string, outcome contract.WebhookOutcome) error {
@@ -394,8 +413,8 @@ func (f *fakeQueue) SubmissionHeads(context.Context, time.Time) ([]contract.Subm
 	return nil, nil, time.Time{}, f.enter("SubmissionHeads")
 }
 
-func (f *fakeQueue) FailedSubmissions(context.Context) (int, error) {
-	return 0, f.enter("FailedSubmissions")
+func (f *fakeQueue) FailedSubmissions(context.Context) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedSubmissions")
 }
 
 func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {
@@ -406,6 +425,9 @@ func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.W
 type fakeBlobs struct{}
 
 func (fakeBlobs) Stat(context.Context, contract.FileRef) (bool, error) { return true, nil }
+func (fakeBlobs) VerifyCheckpoint(context.Context, contract.FileRef) (bool, error) {
+	return true, nil
+}
 func (fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("")), nil
 }

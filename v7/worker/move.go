@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"slices"
@@ -9,39 +10,24 @@ import (
 	"mycelium/v7/contract"
 )
 
-// The one move path (spec §2.5): owner return, sleep, leave, preemption,
+// The one move path (spec §2.5): the owner's Off, sleep, leave, preemption,
 // rank, scarce-host yield, shared-host pressure, memory stops, upgrade
 // drains and maintenance all stop an attempt here, and a tree the queue
 // let go (stale, released, slept) ends through the same stopTreeLocked. A saving job gets
-// SIGTERM and its save grace. Other planned moves can also allow time to
-// exit after SIGTERM. The worker kills the tree at the end of its grace
+// SIGTERM and can continue while its checkpoint advances. Other planned
+// moves can also allow time to exit after SIGTERM. The worker can kill a tree
 // except on XPU, where it waits for cooperative exit. The job keeps its ID
 // and key and spends no retry: the queue reads that from the planned outcome.
-
-// firstSaveWindow is the grace before a job's first measured save. A first
-// save has no timing evidence: at 100 MB/s a 41 GiB save takes about seven
-// minutes, and reaching a safe point can take as long again (#2653). Then
-// the tree is killed and the last accepted save stays the resume point.
-const firstSaveWindow = 15 * time.Minute
 
 type stopReq struct {
 	cause        contract.StopCause
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
-	grace        time.Duration // time to exit after SIGTERM; zero uses saveGrace only if saving
+	grace        time.Duration // stop allowance from SIGTERM or the last observed save progress
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
-}
-
-// saveGrace is the measured save time plus one control window, the time to
-// reach the job's next safe point, which the measured save also bounds.
-func saveGrace(l *contract.Launch) time.Duration {
-	if l.SaveTime <= 0 {
-		return firstSaveWindow
-	}
-	return 2 * l.SaveTime
 }
 
 // outcome attributes an attempt that ended after a stop. Cancellation wins
@@ -85,7 +71,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 				a.stop.reading = r.reading
 			}
 			if a.proc != nil && !a.xpu {
-				killTree(a)
+				w.killTreeLocked(a)
 			}
 		}
 		return
@@ -102,22 +88,13 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 }
 
 // stopTreeLocked is the one way the worker ends a running tree, for a stop
-// the queue ordered and for a tree it let go: SIGTERM, then a kill after
-// the grace (at once without one). An XPU tree is cooperative: a kernel
+// the queue ordered and for a tree it let go. A saving tree can exit
+// cooperatively while its checkpoint advances. On XPU, a kernel
 // has no safe point we can prove, and a kill while one runs can wedge the
 // driver, so it gets SIGTERM and is waited for, even on a kill request.
 func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
-	if a.phase == contract.PhaseFrozen {
-		// A frozen tree can't reach a save point. A saving job thaws at
-		// background priority while the owner is still here (MY-65).
-		if err := a.proc.Thaw(r.save); err != nil {
-			log.Printf("worker: %v: thaw: %v", a.ref, err)
-		}
-		a.frozenAt = time.Time{}
-		a.phase = contract.PhaseRunning
-	}
 	if r.kill && !a.xpu {
-		killTree(a)
+		w.killTreeLocked(a)
 		return
 	}
 	if err := a.proc.Terminate(); err != nil {
@@ -127,32 +104,97 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		return
 	}
 	grace := r.grace
-	if r.save && grace <= 0 {
-		grace = saveGrace(&a.launch)
+	var saveCap time.Time
+	now := w.clock.Now()
+	if r.save {
+		if grace <= 0 {
+			grace = contract.FirstSaveGrace
+			if a.launch.SaveTime > 0 {
+				grace = 2 * a.launch.SaveTime
+			}
+		}
+		if a.launch.CheckpointGrace > 0 {
+			saveCap = now.Add(a.launch.CheckpointGrace)
+		}
+		go w.watchSaving(a)
 	}
 	if grace <= 0 {
-		killTree(a)
+		w.killTreeLocked(a)
 		return
 	}
-	due := w.clock.After(grace) // registered now, so a clock advance can't miss it
+	due := w.clock.After(stopDeadline(now.Add(grace), saveCap).Sub(now))
 	cancelled := a.ctx.Done()
 	if w.cfg.Disposable {
-		// Session cancellation starts teardown. Only the actual exit
-		// retires its grace timer, even when the command ignores TERM.
+		// Session cancellation starts teardown. Only exact exit retires
+		// the stop timer, even when the command ignores TERM.
 		cancelled = nil
 	}
 	go func() {
-		select {
-		case <-due:
-			w.mu.Lock()
-			if a.live() {
-				killTree(a)
+		for {
+			select {
+			case <-due:
+				w.mu.Lock()
+				if !a.live() || a.killing {
+					w.mu.Unlock()
+					return
+				}
+				if r.save && !a.saveAdvancedAt.IsZero() {
+					next := stopDeadline(a.saveAdvancedAt.Add(grace), saveCap)
+					if wait := next.Sub(w.clock.Now()); wait > 0 {
+						due = w.clock.After(wait)
+						w.mu.Unlock()
+						continue
+					}
+				}
+				w.killTreeLocked(a)
+				w.mu.Unlock()
+				return
+			case <-a.exited:
+				return
+			case <-cancelled: // let go: abandonLocked ended the tree
+				return
 			}
-			w.mu.Unlock()
-		case <-a.exited:
-		case <-cancelled: // let go: abandonLocked ended the tree
 		}
 	}()
+}
+
+// stopDeadline applies an explicit job cap to the save's current deadline.
+func stopDeadline(deadline, cap time.Time) time.Time {
+	if !cap.IsZero() && cap.Before(deadline) {
+		return cap
+	}
+	return deadline
+}
+
+// watchSaving uses the first complete sample as a baseline. Existing files
+// and markers, failed reads, and training activity do not renew the save's
+// allowance. The stop timer can act independently of a blocked file read.
+func (w *worker) watchSaving(a *attempt) {
+	var last contract.SaveProgress
+	haveBaseline := false
+	for {
+		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
+		w.mu.Lock()
+		if !a.live() || a.killing || a.phase != contract.PhaseSaving {
+			w.mu.Unlock()
+			return
+		}
+		period := w.period
+		if err == nil {
+			advanced := haveBaseline && next.Advanced(last)
+			last, haveBaseline = last.Merge(next), true
+			if advanced {
+				a.saveProgress = last
+				a.saveAdvancedAt = w.clock.Now()
+			}
+		}
+		w.mu.Unlock()
+		select {
+		case <-w.clock.After(period):
+		case <-a.exited:
+			return
+		}
+	}
 }
 
 // releaseLocked: the queue settled the attempt. Clean it and report it
@@ -182,43 +224,101 @@ func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	}
 }
 
-func killTree(a *attempt) {
-	if err := a.proc.Kill(); err != nil {
-		log.Printf("worker: %v: kill: %v", a.ref, err)
+func (w *worker) killTreeLocked(a *attempt) {
+	if a.killing {
+		return
+	}
+	a.killing = true
+	proc := a.proc
+	// A session drain can wait for a process-table scan or a departing
+	// child. The normal exit path keeps custody while check-in continues.
+	go func() {
+		if err := proc.Kill(); err != nil {
+			log.Printf("worker: %v: kill: %v", a.ref, err)
+			w.mu.Lock()
+			a.killing = false
+			w.mu.Unlock()
+		}
+	}()
+}
+
+// ownerRule keeps lent work out of the owner's way (MY-72). A personal
+// machine that is On keeps lending while its owner uses it, at background
+// priority. The work gets normal priority back when they step away.
+func (w *worker) ownerRule(s contract.Sample) {
+	here := s.Owner.Personal && s.Owner.OwnerHere
+	for _, a := range w.attempts {
+		if !a.live() || a.background == here {
+			continue
+		}
+		a.background = here
+		if err := a.proc.Thaw(here); err != nil {
+			log.Printf("worker: %v: priority: %v", a.ref, err)
+		}
 	}
 }
 
-// ownerRule applies MY-65 and MY-72 to one sample. A personal machine its
-// owner switched On lends fully: the owner's own activity freezes nothing.
-// Otherwise the owner's return freezes every running attempt's tree at once;
-// if the owner leaves within their usual pause it thaws and continues. If
-// they stay a full pause, a saving job thaws at background priority, saves
-// and moves; a job that can't save stays frozen until they leave.
-func (w *worker) ownerRule(s contract.Sample) {
-	pause := s.Owner.Pause
-	here := s.Owner.Personal && !s.Owner.LendingOn && s.Owner.OwnerHere
-	now := w.clock.Now()
-	for _, a := range w.attempts {
-		if !a.live() || a.stop != nil {
-			continue
+// watchOff applies the owner's switch.
+func (w *worker) watchOff(ctx context.Context) {
+	for first := true; ; first = false {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.cfg.Off:
 		}
-		switch {
-		case a.phase == contract.PhaseRunning && here && !a.xpu:
-			if err := a.proc.Freeze(); err != nil {
-				log.Printf("worker: %v: freeze: %v", a.ref, err)
-				continue
+		w.mu.Lock()
+		w.off = true
+		for _, a := range w.attempts {
+			r := stopReq{cause: contract.StopLeave, kill: !first}
+			if r.save = first && a.launch.Resumable; !r.save {
+				r.grace = w.period // time to exit after SIGTERM
 			}
-			a.phase, a.frozenAt = contract.PhaseFrozen, now
-		case a.phase == contract.PhaseFrozen && !here:
-			if err := a.proc.Thaw(false); err != nil {
-				log.Printf("worker: %v: thaw: %v", a.ref, err)
-				continue
-			}
-			a.phase, a.frozenAt = contract.PhaseRunning, time.Time{}
-		case a.phase == contract.PhaseFrozen && a.launch.Resumable && pause > 0 && now.Sub(a.frozenAt) >= pause:
-			w.haltLocked(a, stopReq{cause: contract.StopOwner, save: true})
+			w.haltLocked(a, r)
+		}
+		w.mu.Unlock()
+		if first {
+			go w.tellOff(ctx)
+		}
+		w.poke()
+	}
+}
+
+// tellOff repeats until the queue has the news, so it stops counting on
+// this machine and moves the jobs.
+func (w *worker) tellOff(ctx context.Context) {
+	api := w.cfg.API.(interface {
+		Leave(context.Context, string, bool) (bool, error)
+	})
+	for {
+		_, err := api.Leave(ctx, w.cfg.Node.Host, true)
+		if err == nil {
+			w.poke()
+			return
+		}
+		log.Printf("worker: tell the queue this machine is off: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
+}
+
+// offIdle reports that the owner switched Off and no job runs here any more.
+func (w *worker) offIdle() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.off {
+		return false
+	}
+	for _, a := range w.attempts {
+		switch a.phase {
+		case contract.PhaseExited, contract.PhaseReleased, contract.PhaseRefused:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // memoryRule applies R4 to complete paired readings at the RAM reserve.

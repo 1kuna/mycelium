@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -55,7 +56,8 @@ func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contrac
 	p := &execProcess{ref: s.Ref, cmd: c, done: make(chan contract.Exit, 1)}
 	go func() {
 		_ = c.Wait()
-		p.done <- contract.Exit{Code: c.ProcessState.ExitCode(), At: time.Now()}
+		code := c.ProcessState.ExitCode()
+		p.done <- contract.Exit{Code: code, Signaled: code < 0, At: time.Now()}
 	}()
 	return p, nil
 }
@@ -130,6 +132,51 @@ func run(t *testing.T, dir string, argv ...string) string {
 
 // A uv lock builds once from its exact bytes, offline-capable, and is reused
 // until evicted; eviction makes the next use a rebuild.
+func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recipe := contract.EnvironmentRecipe{Key: "shared", Build: []string{exe}}
+		old := filepath.Join(cache.envDir(recipe.Key), markerFile)
+		mustWrite(t, old, []byte(`{"key":"shared","backend":"pixi"}`), 0600)
+		first := sync.OnceFunc(cache.HoldRecovered())
+		last := sync.OnceFunc(cache.HoldRecovered())
+		defer first()
+		defer last()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			act, err := cache.acquire(ctx, recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		first()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the last holder released custody: %v", err)
+		default:
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || m.Backend != "pixi" {
+			t.Fatalf("replaced the in-use marker: %+v, %v", m, err)
+		}
+		last()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after release: %v", err)
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || !m.matches(recipe) {
+			t.Fatalf("replacement marker did not match the recipe: %+v, %v", m, err)
+		}
+	})
+}
+
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
@@ -149,6 +196,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	key := RecipeKey(req.Recipe)
 	warm := req
 	warm.BackgroundRAM = 2 << 30
+	warm.BuildReceipt = func() string { return "prewarm" }
 	launch := req
 	launch.CacheOnly = true
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != 0 {
@@ -165,9 +213,48 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if slices.Contains(c.Ready(contract.Inventory{}), key) {
 		t.Fatal("relocated cache was advertised ready")
 	}
-	act, err := c.Prepare(t.Context(), warm)
-	if err != nil {
-		t.Fatal(err, req.Logs)
+	// Hold the prewarm at the installer so the foreground can ask for
+	// the same recipe while its cache key is owned.
+	installing, resume := make(chan struct{}), make(chan struct{})
+	resumeBuild := sync.OnceFunc(func() { close(resume) })
+	defer resumeBuild()
+	firstStep := sync.OnceFunc(func() {
+		close(installing)
+		<-resume
+	})
+	warm.BuildRunning = func(running bool) {
+		if running {
+			firstStep()
+		}
+	}
+	type prepared struct {
+		act contract.Activation
+		err error
+	}
+	prewarmed, launched := make(chan prepared, 1), make(chan prepared, 1)
+	go func() {
+		act, err := c.Prepare(t.Context(), warm)
+		prewarmed <- prepared{act, err}
+	}()
+	select {
+	case <-installing:
+	case result := <-prewarmed:
+		t.Fatalf("prewarm stopped before installing: %v", result.err)
+	}
+	waitCtx, stopWait := context.WithCancel(t.Context())
+	stopWait()
+	if _, err := c.Prepare(waitCtx, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled consumer of a busy recipe: %v", err)
+	}
+	go func() {
+		act, err := c.Prepare(t.Context(), req)
+		launched <- prepared{act, err}
+	}()
+	resumeBuild()
+	cold, foreground := <-prewarmed, <-launched
+	act := cold.act
+	if cold.err != nil || foreground.err != nil || foreground.act.Dir != act.Dir {
+		t.Fatalf("prewarm and launch did not share an install: %v, %v", cold.err, foreground.err)
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
@@ -185,10 +272,25 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	builds := len(r.started())
 	c.Release(act.Key)
-	if again, err := c.Prepare(t.Context(), launch); err != nil || again.Dir != act.Dir || len(r.started()) != builds {
-		t.Fatalf("present environment rebuilt: %v", err)
+	if err := c.Remove(t.Context(), act.Key); err == nil {
+		t.Fatal("released the foreground consumer's hold with the prewarm")
 	}
-	c.Release(act.Key)
+	c.Release(foreground.act.Key)
+
+	restarted := newCacheWithClock(c.root, nil, r, contract.SystemClock{})
+	receipts := map[string]contract.EnvironmentPreparation{}
+	restarted.ReadyWithBuilds(contract.Inventory{}, receipts)
+	if got := receipts[act.Key]; len(receipts) != 1 || got.PrepareID != "prewarm" || got.BuildElapsed == nil || *got.BuildElapsed != act.Build {
+		t.Fatalf("lost the original install duration after restart: %+v", got)
+	}
+	again, err := restarted.Prepare(t.Context(), launch)
+	if err != nil || again.Dir != act.Dir || len(r.started()) != builds {
+		t.Fatalf("published environment rebuilt after restart: %v", err)
+	}
+	if got := run(t, src, filepath.Join(again.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("warm entry point after restart = %q, want 42", got)
+	}
+	restarted.Release(again.Key)
 	if !slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("built environment not ready")
 	}
@@ -209,7 +311,8 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(legacy, markerFile)); err != nil {
 		t.Fatalf("legacy environment was touched: %v", err)
 	}
-	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
+	clear(receipts)
+	if slices.Contains(c.ReadyWithBuilds(contract.Inventory{}, receipts), act.Key) || len(receipts) != 0 {
 		t.Fatal("evicted environment still ready")
 	}
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != builds {
@@ -424,6 +527,12 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, markerFile), stale, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The published tree carries its read-only ACL on macOS, and files
+	// created beneath it inherit entries chmod refuses to extend.
+	leftover := filepath.Join(dir, ".myce-exit.json")
+	if err := os.WriteFile(leftover, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatal("an environment without Pixi's activation was offered as ready")
 	}
@@ -443,6 +552,9 @@ esac
 	if err != nil || strings.TrimSpace(string(out)) != "tool "+filepath.Join(act.Dir, ".pixi", "envs", "default", "lib", "tool") ||
 		act.Env["TOOL_NOLOGO"] != "1" || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatalf("job did not get Pixi's activation: %v %q %+v", err, out, act.Env)
+	}
+	if exists(leftover) {
+		t.Fatal("a stale published environment was rebuilt in place")
 	}
 }
 
@@ -557,7 +669,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	x := fixtureExtension(t, `test -z "${MYCE_TOKEN:-}" && test "$MYCE_JOB_ID" = job-1 && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, r, _ := newCache(t)
-	card := contract.Device{ID: "fake:1", Platform: "fake", Fingerprint: "driver-a"}
+	card := contract.Device{ID: "fake:1", Identity: "pci-b", Platform: "fake", Fingerprint: "driver-a"}
 	inv := contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Platform: "fake", Fingerprint: "driver-a"}, card}}
 	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card},
 		JobEnv: attemptEnv(t, x), QualificationRoot: filepath.Join(t.TempDir(), "qualification")}
@@ -576,15 +688,34 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 		}
 		return n
 	}
-	qualified := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	base := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	qualified := base + "/fake:1"
+	req.Check = false // A stale host-wide warm hint must never skip the card check.
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("first prepare: %v, %d checks", err, checks())
 	}
 	if !slices.Contains(c.Ready(inv), qualified) {
 		t.Fatalf("not qualified: %v", c.Ready(inv))
 	}
+	if slices.Contains(c.Ready(inv), base) {
+		t.Fatal("one card qualified the entire host")
+	}
+	inv.Devices[1].Identity = "pci-c"
+	if slices.Contains(c.Ready(inv), qualified) || QualifiedExtensions(c.root, "fake", card.ID, inv)[x.Digest] {
+		t.Fatal("another physical card inherited a check at the same ordinal")
+	}
+	inv.Devices[1] = card
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("a qualified variant was checked again: %v", err)
+	}
+	withoutCheck := req
+	withoutCheck.Recheck = true
+	missing := *x
+	missing.Variants = slices.Clone(x.Variants)
+	missing.Variants[0].Check = nil
+	withoutCheck.Extension = &missing
+	if err := c.qualify(t.Context(), c, withoutCheck, contract.Activation{}, io.Discard); err == nil {
+		t.Fatal("explicit check passed without a qualification command")
 	}
 	// An extension check job (Recheck) runs the check again all the same.
 	recheck := req
@@ -684,6 +815,112 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	}
 }
 
+func TestNativeToolsWithoutInstallation(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	v := x.Variants[0]
+	req := contract.EnvRequest{Target: v.Target, Extension: x, JobEnv: attemptEnv(t, x)}
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("missing named environment treated as native tools")
+	}
+	// An installed tool or a bundled script needs no package manager.
+	x.Variants[0].Execution.Main.Environment = ""
+	x.Variants[0].Environments = nil
+	var first string
+	for i := range 3 {
+		if i == 2 {
+			x.Digest = "changed"
+		}
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Release(act.Key)
+		if i == 0 {
+			first = act.Key
+		}
+		if act.Key == "" || (act.Key == first) != (i < 2) || act.Env[contract.EnvExtensionCache] == "" {
+			t.Fatalf("extension cache lost its identity: %+v", act)
+		}
+	}
+	if cmd := runner.started(); len(cmd) != 2 || len(cmd[0].Command) != 2 || !strings.HasSuffix(cmd[0].Command[1], "check.sh") {
+		t.Fatalf("expected one check per digest and no install: %v", cmd)
+	}
+}
+
+func TestNumericBaseline(t *testing.T) {
+	for _, c := range []struct {
+		actual, expected string
+		abs, rel         float64
+		pass             bool
+	}{
+		{"[null]", "[0]", 0, 0, false},
+		{"[0]", "[null]", 0, 0, false},
+		{`["0"]`, "[0]", 1, 1, false},
+		{"[1,2]", "[1]", 0, 0, false},
+		{"[]", "[]", 0, 0, false},
+		{"[0] []", "[0]", 0, 0, false},
+		{"[1e-999999999]", "[0]", 0, 0, false},
+		{"[9007199254740993]", "[9007199254740992]", 0, 0, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 1.5, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 2, true},
+		{"[1,-0,3e-1]", "[1.0,0,0.3]", 0, 0, true},
+		{"[-100.11]", "[-100]", 0.01, 0.001, true},
+		{"[-100.110000000000001]", "[-100]", 0.01, 0.001, false},
+	} {
+		b := contract.ExtensionBaseline{Measure: "numeric", Absolute: c.abs, Relative: c.rel}
+		if err := compareOutput([]byte(c.actual), []byte(c.expected), b); (err == nil) != c.pass {
+			t.Errorf("compare %+v: %v", c, err)
+		}
+	}
+}
+
+func TestQualificationRechecksOldPass(t *testing.T) {
+	x := fixtureExtension(t, `echo "$NUMBERS" > "$MYCE_CHECK_OUTPUT"`)
+	yaml := bytes.Replace(x.Files["extension.yaml"], []byte("platform: fake"), []byte("platform: cpu"), 1)
+	x.Files["extension.yaml"] = bytes.Replace(yaml, []byte("measure: exact"), []byte("measure: numeric"), 1)
+	x.Files["out.txt"] = []byte("[0]")
+	ext, err := Register(*x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := ext.Variants[0]
+	c, _, _ := newCache(t)
+	env := attemptEnv(t, &ext)
+	numbers := "[0.0]"
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: &ext, Check: true,
+		JobEnv: func(a contract.Activation) map[string]string {
+			e := env(a)
+			e["NUMBERS"] = numbers
+			return e
+		}}
+	pass, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(pass.Key)
+	ready := func() bool { return QualifiedExtensions(c.root, "cpu", "", contract.Inventory{})[ext.Digest] }
+	numbers, req.Check = "[null]", false // a warm launch must verify its own receipt
+	if _, err = c.Prepare(t.Context(), req); err != nil || !ready() {
+		t.Fatalf("current pass not reused: %v", err)
+	}
+	c.Release(pass.Key)
+	// Old receipts did not record the comparison revision.
+	key := contract.VariantKey(contract.Variant{Target: v.Target})
+	devices := map[string]string{}
+	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
+	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	if err = os.WriteFile(file, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ready() {
+		t.Error("old pass advertised as qualified")
+	}
+	if _, err = c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) || ready() {
+		t.Fatalf("accepted null as zero after upgrade: %v", err)
+	}
+}
+
 func TestFailedCheckDoesNotQualify(t *testing.T) {
 	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
@@ -698,6 +935,150 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
+	}
+}
+
+// A second activation can fail the automatic check while the explicit
+// check's original environment still has its own pass.
+func TestQualificationAcrossActivations(t *testing.T) {
+	x := fixtureExtension(t, `test -z "$FAIL_CHECK" && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	v := x.Variants[0]
+	c, runner, _ := newCache(t)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	peer := contract.Device{ID: "fake:1", Identity: "right", Platform: "fake"}
+	inv := contract.Inventory{Devices: []contract.Device{card, peer}}
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, JobEnv: attemptEnv(t, x)}
+	for _, d := range []contract.Device{peer, card} {
+		req.Devices = []contract.Device{d}
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Release(act.Key)
+	}
+	other := req
+	other.JobEnv = func(act contract.Activation) map[string]string {
+		env := req.JobEnv(act)
+		env["FAIL_CHECK"] = "1"
+		return env
+	}
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("private check: %v", err)
+	}
+	variant := contract.Variant{Extension: x.Digest, Target: v.Target, Cards: 1}
+	base := contract.ReadyKey(variant)
+	verify := func(pass bool) {
+		t.Helper()
+		ready := c.Ready(inv)
+		if slices.Contains(ready, base) != pass || slices.Contains(ready, base+"/"+card.ID) != pass ||
+			slices.Contains(ready, contract.FailedKey(variant)+"/"+card.ID) == pass ||
+			!slices.Contains(ready, base+"/"+peer.ID) || QualifiedExtensions(c.root, "fake", card.ID, inv)[x.Digest] != pass {
+			t.Fatalf("want first card pass=%t and healthy sibling, got %v", pass, ready)
+		}
+	}
+	verify(false)
+	// A fresh cache object must reach the same decision after restart.
+	c = New(c.root, nil, runner).(*Cache)
+	verify(false)
+	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) {
+		t.Fatalf("old cache bypassed failed check: %v", err)
+	}
+	private := req
+	private.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), private); !errors.Is(err, ErrQualification) {
+		t.Fatalf("private cache bypassed failed check: %v", err)
+	}
+	recheck := req
+	recheck.Recheck = true
+	c.run = refusedCheck{runner, contract.ErrLaunchRAM}
+	if _, err := c.Prepare(t.Context(), recheck); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("expected RAM refusal: %v", err)
+	}
+	verify(false)
+	c.run = runner
+	recheck.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), recheck); err != nil {
+		t.Fatal(err)
+	}
+	// The private pass clears the failure. The refused host recheck
+	// removed its own pass, so that activation must check again.
+	ready := c.Ready(inv)
+	if slices.Contains(ready, contract.FailedKey(variant)+"/"+card.ID) || slices.Contains(ready, base+"/"+card.ID) {
+		t.Fatalf("private pass should leave host unchecked: %v", ready)
+	}
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(act.Key)
+	verify(true)
+	other.AttemptOnly = true
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("attempt-only check: %v", err)
+	}
+	verify(true)
+
+	if err := os.RemoveAll(other.PrivateRoot); err != nil {
+		t.Fatal(err)
+	}
+	wantFailure := contract.FailedKey(variant) + "/" + card.ID
+	if got := c.AttemptFailures(inv); !slices.Equal(got, []string{wantFailure}) {
+		t.Fatalf("after attempt cleanup: %v", got)
+	}
+	replacement := card
+	replacement.Identity = "replacement"
+	if got := c.AttemptFailures(contract.Inventory{Devices: []contract.Device{replacement}}); len(got) != 0 {
+		t.Fatalf("replacement inherited a failure: %v", got)
+	}
+	if got := New(c.root, nil, runner).AttemptFailures(inv); len(got) != 0 {
+		t.Fatalf("attempt-only failure survived worker restart: %v", got)
+	}
+	retry := req
+	retry.AttemptOnly, retry.PrivateRoot = true, t.TempDir()
+	if _, err := c.Prepare(t.Context(), retry); !errors.Is(err, ErrQualification) {
+		t.Fatalf("stale offer bypassed failure: %v", err)
+	}
+	retry.Recheck, retry.PrivateRoot = true, t.TempDir()
+	if _, err := c.Prepare(t.Context(), retry); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.AttemptFailures(inv); len(got) != 0 {
+		t.Fatalf("successful recheck left a failure: %v", got)
+	}
+	// A successful explicit check allows the next job to check for itself.
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("attempt reused another attempt's pass: %v", err)
+	}
+	verify(true)
+
+	other.Devices, other.PrivateRoot = []contract.Device{peer, card}, t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("collective check: %v", err)
+	}
+	collective := variant
+	collective.Cards = 2
+	wantPair := contract.FailedKey(collective) + `/["fake:0","fake:1"]`
+	if got := c.AttemptFailures(inv); !slices.Equal(got, []string{wantFailure, wantPair}) {
+		t.Fatalf("single and collective failures: %v", got)
+	}
+
+	// Concurrent first uses of another activation share a single verdict.
+	before := len(runner.started())
+	activation := contract.Activation{Dir: t.TempDir()}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- c.qualify(t.Context(), c, req, activation, io.Discard) }()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if calls := len(runner.started()) - before; calls != 1 {
+		t.Fatalf("ran %d checks for one activation", calls)
 	}
 }
 
@@ -840,6 +1221,25 @@ func TestOrdinaryBuildReportsNewerUVLock(t *testing.T) {
 	}
 }
 
+func TestSlowInstallerVersionPreservesLockFinding(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+			time.Sleep(5 * time.Second)
+			_, err := io.WriteString(spec.Logs, "uv 0.9.14\n")
+			return err
+		}}
+		cache := newCacheAt(dir, nil, runner, contract.SystemClock{})
+		lock := installerLock{tool: "uv", filename: "uv.lock", format: 1, rollingCutoffs: true}
+		_, err := cache.preflightInstaller(t.Context(), "uv", dir, nil, contract.EnvRequest{}, lock)
+		var finding *contract.CauseError
+		if !errors.As(err, &finding) || finding.Cause.DetailCode != contract.BuildDiagnosticLockVersion ||
+			!strings.Contains(finding.Cause.Reason, "0.9.14") {
+			t.Fatalf("slow installer version lost the lock finding: %v", err)
+		}
+	})
+}
+
 func TestPackageManagerLockPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		tool, version, lock, data, want string
@@ -866,6 +1266,31 @@ func TestPackageManagerLockPreflight(t *testing.T) {
 				t.Fatalf("preflight failed to report the lock version: %+v, %v", failure, err)
 			}
 		})
+	}
+}
+
+func TestOrdinaryBuildReportsSemanticUVLockRejection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake installer uses sh")
+	}
+	const output = "error: Failed to parse `uv.lock`\n  Caused by: TOML parse error at line 4, column 11\n  |\n4 | package = true\n  |           ^^^^\ninvalid type: boolean `true`, expected a sequence\n"
+	bin := t.TempDir()
+	mustWrite(t, filepath.Join(bin, "uv"), []byte("#!/bin/sh\ncat >&2 <<'EOF'\n"+output+"EOF\nexit 2\n"), 0700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache, runner, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+		"uv.lock":        []byte("version = 1\nrevision = 3\nrequires-python = \">=3.9\"\npackage = true\n"),
+		"pyproject.toml": []byte("[project]\nname = \"fixture\"\nversion = \"1.0\"\nrequires-python = \">=3.9\"\n"),
+	}}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1 << 30})
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" ||
+		typed.Cause.Reason != "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock" ||
+		len(runner.started()) != 1 {
+		t.Fatalf("semantic rejection did not settle the install once: %v (%+v)", err, typed)
+	}
+	if _, tail := InstallerEvidence(err); tail != output {
+		t.Fatalf("lost private installer evidence: %q", tail)
 	}
 }
 
@@ -919,7 +1344,7 @@ func (s *privateWrites) Need(_ context.Context, root string, bytes uint64) (cont
 }
 
 func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
-	for _, mode := range []string{"refused", "installed", "broken", "cancelled"} {
+	for _, mode := range []string{"refused", "installed", "mixed image extension", "broken", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -931,6 +1356,9 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 				r.Files = nil
 			}
 			req := contract.EnvRequest{Recipe: r, PrivateRoot: root}
+			if mode == "mixed image extension" {
+				req.SidecarRecipes = []contract.EnvironmentRecipe{{ImageKey: "isolated-sidecar"}}
+			}
 			if mode == "cancelled" {
 				req.BackgroundRAM = 1
 			}
@@ -942,7 +1370,7 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 				if !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("refusal: %v", err)
 				}
-			case "installed":
+			case "installed", "mixed image extension":
 				if err != nil || act.Key != r.Key {
 					t.Fatalf("install: %v %v", act.Key, err)
 				}
@@ -960,4 +1388,46 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBackgroundPreparationWaitsForCacheKeyRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+		recipe := contract.EnvironmentRecipe{Key: "shared"}
+		dir := cache.envDir(recipe.Key)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, markerFile), []byte(`{"key":"shared"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		unlock := sync.OnceFunc(cache.lockKey(recipe.Key))
+		defer unlock()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			req := contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1, BuildRunning: func(running bool) {
+				if running {
+					t.Error("reported installer progress while waiting for the cache")
+				}
+			}}
+			act, err := cache.acquire(ctx, recipe, req, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the cache lock was released: %v", err)
+		default:
+		}
+		unlock()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after the cache lock was released: %v", err)
+		}
+	})
 }

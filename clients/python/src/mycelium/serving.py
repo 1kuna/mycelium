@@ -1,7 +1,6 @@
 """Project-owned HTTPS endpoint for on-demand chat."""
 import argparse
 import asyncio
-import base64
 import contextlib
 import hashlib
 import hmac
@@ -9,8 +8,10 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -19,15 +20,21 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
+from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline, timeout
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
 # An agent between turns is still using its engine: tool calls and review
 # leave gaps of minutes. Queue handoff waits at least this long after a turn.
 ACTIVE_SECONDS = 10 * 60
-# Covers the relay's total HTTP deadline, including prefill.
+# Legacy request budget and worker stop grace. Qualified turns use measured timings.
 REQUEST_SECONDS = 1800
+WORKFLOW_LEASE_SECONDS = 120
+TUNING_SECONDS = 30  # how often to look for a finished trial
+WORKFLOW_HEADER = "X-Mycelium-Workflow"
+ADMISSION_HEADER = "X-Mycelium-Admission"
+COMPLETION_TOKENS = web.ResponseKey("completion_tokens", int) if hasattr(web, "ResponseKey") else "completion_tokens"
 
 
 def unavailable(code="not_ready"):
@@ -69,9 +76,15 @@ class PoolState:
         self.deployment = None
         self.high_water = {}
         self.activity = {}
+        self.activity_pending = False
+        self.chatting = {}
+        self.workflow_only = set()
+        self.workflow_leases = {}
         self.reload_ms = {}
+        self.usage = {}  # day -> [turns, request bytes], kept only while tuning needs it
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
+        self.pending_releases = set()
         self.holds = {}
         self.persistent = False
         self.slots = None
@@ -81,10 +94,19 @@ class PoolState:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
+            self.chatting = saved.get("chatting", {})
+            self.workflow_only = set(saved.get("workflow_only", ()))
+            self.workflow_leases = saved.get("workflow_leases", {})
+            # Earlier journals recorded one binding for the entire model.
+            for lease in self.workflow_leases.values():
+                if lease["used"] and saved.get("workflow_child"):
+                    lease.setdefault("child", saved["workflow_child"])
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
+            self.usage = saved.get("usage", {})
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
+            self.pending_releases = set(saved.get("pending_releases", ()))
             self.recipe = saved["recipe"]
             self.relay_key = saved["relay_key"]
             self.deployment = saved.get("deployment")
@@ -102,51 +124,242 @@ class PoolState:
             self.recipe = None
             self.relay_key = secrets.token_hex(32)
 
-    def save(self):
-        _atomic_local(self.path, json.dumps({
+    def save(self, **changes):
+        """Publish staged changes in memory only after the journal commits."""
+        record = {
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
-            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
-            "slots": self.slots,
-        }).encode())
+            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
+            "retiring": self.retiring, "pending_releases": self.pending_releases, "holds": self.holds,
+            "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
+            "slots": self.slots, "chatting": self.chatting, "usage": self.usage,
+        }
+        record.update(changes)
+        for name in ("workflow_only", "retiring", "pending_releases"):
+            record[name] = sorted(record[name])
+        _atomic_local(self.path, json.dumps(record).encode())
+        vars(self).update(changes)
+        self.activity_pending = False
 
-    def forget(self, key):
-        del self.keys[key]
-        self.save()
-
-    def commit_replacement(self, keys, recipe, slots):
-        previous = self.keys, self.recipe, self.slots, self.high_water
-        self.keys, self.recipe, self.slots, self.high_water = keys, recipe, slots, {}
-        try:
+    def record_idle(self, children, now):
+        # A completed turn can't be repeated. Preserve its reply and retry
+        # the timestamp on the next journal write or maintenance pass.
+        self.activity.update(dict.fromkeys(children, now))
+        self.activity_pending = True
+        with contextlib.suppress(OSError):
             self.save()
-        except OSError:
-            self.keys, self.recipe, self.slots, self.high_water = previous
-            raise
 
-    def drop(self, child):
-        for key, children in list(self.keys.items()):
-            if children and child in children:
-                children.remove(child)
-                if not children:
-                    del self.keys[key]
-        self.activity.pop(child, None)
-        self.reload_ms.pop(child, None)
-        self.retiring.discard(child)
-        self.save()
+    def forget(self, key=None, *, children=(), pending=()):
+        # A cancellation can succeed just before a disk error. Keep its fence
+        # and every sibling until the acknowledgement is durable.
+        removed = set(children)
+        keys = self.keys.copy()
+        if key is not None:
+            removed.update(keys.pop(key, None) or ())
+        for name, members in self.keys.items():
+            if name != key and members and removed.intersection(members):
+                kept = [child for child in members if child not in removed]
+                if kept:
+                    keys[name] = kept
+                else:
+                    del keys[name]
+        self.save(keys=keys, retiring=self.retiring - removed, workflow_only=self.workflow_only - removed,
+                  pending_releases=self.pending_releases.union(pending),
+                  activity={k: v for k, v in self.activity.items() if k not in removed},
+                  chatting={k: v for k, v in self.chatting.items() if k not in removed},
+                  reload_ms={k: v for k, v in self.reload_ms.items() if k not in removed})
 
     def recover(self, client):
+        pending = outstanding(client, self.pending_releases)
+        if pending != self.pending_releases:
+            self.save(pending_releases=pending)
         for child in list(self.retiring):
-            client.cancel(child)
-            self.drop(child)
+            self.forget(children=[child], pending=cancel_child(client, child))
         # None means the submit may have committed, or a release was in
         # progress. Cancellation by key also fences a late submit.
         for key, children in list(self.keys.items()):
             if children:
                 continue
-            client.cancel_submission(self.owner[1], key)
-            self.forget(key)
+            ack = client.cancel_submission(self.owner[1], key)
+            self.forget(key, pending=pending_release(ack))
+
+
+def pending_release(ack):
+    """Cancel stops future execution. The same ACK can still owe physical release."""
+    if isinstance(ack, dict) and ack.get("will_not_run") is True:
+        if ack.get("release") in ("confirmed", "not_applicable"):
+            return ()
+        if ack.get("release") == "pending" and ack.get("job_id"):
+            return (ack["job_id"],)
+    raise ConnectionError("unconfirmed engine cancellation")
+
+
+def cancel_child(client, child):
+    try:
+        return pending_release(client.cancel(child))
+    except APIError as exc:
+        if exc.status != 404:
+            raise
+        return ()
+
+
+def released(job, current):
+    if current is None:  # expired
+        return True
+    if current.get("id") != job:
+        return False
+    if ack := current.get("cancellation"):
+        # The queue aggregates all attempts, including any replica children.
+        return ack.get("job_id") == job and not pending_release(ack)
+    # An engine can exit without receiving a cancellation. Terminal state
+    # ends admission, but the last attempt and every copy must let go.
+    return (current.get("state") in TERMINAL and not current.get("fan_out")
+            and (current.get("attempt") == 0 or current.get("release_confirmed") is True)
+            and all(c.get("release_confirmed") is True for c in current.get("copies") or ()))
+
+
+def outstanding(client, jobs):
+    pending = set()
+    for job in jobs:
+        current = current_job(client, job)
+        if released(job, current):
+            continue
+        # Cancelling an already terminal parent can return pending without
+        # adding a cancellation field to its subsequent public projection.
+        children = (current.get("fan_out") or {}).get("children")
+        if (current.get("id") == job and current.get("state") in TERMINAL
+                and not current.get("cancellation") and children
+                and all(released(child, current_job(client, child)) for child in children)):
+            continue
+        pending.add(job)
+    return pending
+
+
+def current_job(client, job):
+    """A long outage can outlast retention. Only an explicit 404 proves absence."""
+    try:
+        return client.get(job)
+    except APIError as exc:
+        if exc.status != 404:
+            raise
+        return None
+
+
+def check_cutover(base, client, project, *, qualified):
+    """Under the origin lock, leave the other launcher's journals intact for rollback."""
+    previous = "legacy" if qualified else "qualified"
+    directory = Path(str(base) + (".models" if qualified else ".qualified"))
+    try:
+        paths = [p for p in directory.iterdir() if p.suffix == ".json"]
+    except FileNotFoundError:
+        paths = []
+    if qualified:
+        paths.extend(p for p in base.parent.iterdir()
+                     if p == base or re.fullmatch(re.escape(base.name) + r"\.extra[0-9]*", p.name))
+    now = time.time()
+    for path in paths:
+        state = PoolState(path, client, project)
+        if (state.keys or state.retiring or outstanding(client, state.pending_releases)
+                or any(t > now for t in state.holds.values())
+                or any(lease["until"] > now for lease in state.workflow_leases.values())
+                or (state.deployment or {}).get("handoff", {}).get("until", 0) > now):
+            raise ValueError(f"drain the {previous} gateway and finish pending releases, leases and holds before switching")
+
+
+class WorkflowDemand:
+    """Renewable demand shared by the compatible backends of one alias."""
+
+    def __init__(self, state, model, clock):
+        self.state = state
+        self.model = model
+        self.clock = clock
+        self.loading = None
+
+    def lease(self, key):
+        lease = self.state.workflow_leases.get(key)
+        if lease and lease["model"] == self.model and lease["until"] > self.clock():
+            return lease
+        return None
+
+    def users(self, *, excluding=None):
+        now = self.clock()
+        return (lease for key, lease in self.state.workflow_leases.items()
+                if key != excluding and lease["model"] == self.model and lease["used"] and lease["until"] > now)
+
+    def active(self):
+        return any(self.users())
+
+    def keeps(self, pool, child, *, excluding=None):
+        return any(lease.get("child") == child or ("child" not in lease and child in pool.state.workflow_only)
+                   for lease in self.users(excluding=excluding))
+
+    def update(self, key, lease):
+        leases = self.state.workflow_leases.copy()
+        if lease is None:
+            leases.pop(key, None)
+        else:
+            leases[key] = lease
+        self.state.save(workflow_leases=leases)
+
+    def expire(self):
+        now = self.clock()
+        leases = {key: lease for key, lease in self.state.workflow_leases.items() if lease["until"] > now}
+        if len(leases) != len(self.state.workflow_leases):
+            self.state.save(workflow_leases=leases)
+
+    def child(self, key):
+        return (self.lease(key) or {}).get("child")
+
+    def bind(self, key, child):
+        lease = self.lease(key)
+        if lease and child and lease.get("child") != child:
+            self.update(key, dict(lease, child=child))
+
+    def move(self, old, new, *, joining=()):
+        leases = self.state.workflow_leases
+        moved = {key: dict(lease, child=new) for key, lease in leases.items()
+                 if (key in joining or old is not None and lease.get("child") == old)
+                 and lease["model"] == self.model and lease["used"] and lease["until"] > self.clock()}
+        if moved:
+            self.state.save(workflow_leases={**leases, **moved})
+
+
+def expired_workflow():
+    return error(409, "open a new workflow scope before retrying", code="workflow_expired")
+
+
+def workflow_control(request, pool):
+    return control_workflow(request, pool.workflows, pool.wake, pool.closing)
+
+
+def control_workflow(request, demand, wake, closing):
+    key = request.match_info.get("workflow")
+    if request.method == "DELETE":
+        lease = demand.state.workflow_leases.get(key)
+        if lease and lease["model"] == demand.model:
+            demand.update(key, None)
+            wake.set()
+        return web.Response(status=204)
+    if closing:
+        return unavailable()
+    if request.method == "POST":
+        key = secrets.token_hex(16)
+        lease = dict(model=demand.model, used=False)
+    else:
+        lease = demand.lease(key)
+        if not lease:
+            return expired_workflow()
+    demand.update(key, dict(lease, until=demand.clock() + WORKFLOW_LEASE_SECONDS))
+    return web.json_response(dict(id=key, expires_in=WORKFLOW_LEASE_SECONDS))
+
+
+def workflow_routes(app, handler):
+    app.router.add_post("/v1/workflows", handler)
+    path = "/v1/workflows/{workflow:[0-9a-f]{32}}"
+    app.router.add_put(path, handler)
+    app.router.add_delete(path, handler)
 
 
 async def admit(client, job, replicas, deadline):
@@ -187,6 +400,80 @@ def public_events(buffer, engine, alias):
 
 
 REASONING_BUDGETS = ("reasoning_budget_tokens", "thinking_budget_tokens")
+EVENT_END = re.compile(rb"\r?\n\r?\n")
+
+
+class InvalidEngineResponse(ValueError):
+    pass
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise InvalidEngineResponse()
+    return fields
+
+
+class QualifiedEvents:
+    def __init__(self, model):
+        self.model = model
+        self.buffer = bytearray()
+        self.identified = False
+        self.generated = False
+        self.done = False
+        self.stopped = False
+        self.tokens = None
+
+    def observe(self, payload):
+        try:
+            value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            raise InvalidEngineResponse() from None
+        if (not isinstance(value, dict) or "error" in value
+                or ((not self.identified or "model" in value) and value.get("model") != self.model)):
+            raise InvalidEngineResponse()
+        self.identified = True
+        # Streaming engines can send usage separately after the final choice.
+        choices = value.get("choices")
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            self.stopped = choices[0].get("finish_reason") in ("stop", "tool_calls")
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                self.generated |= any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))
+        usage = value.get("usage")
+        if isinstance(usage, dict):
+            self.tokens = usage.get("completion_tokens")
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        while end := EVENT_END.search(self.buffer):
+            event = bytes(self.buffer[:end.start()])
+            del self.buffer[:end.end()]
+            lines = event.split(b"\n")
+            data = []
+            for line in lines:
+                line = line.removesuffix(b"\r")
+                if line.startswith(b"data:"):
+                    data.append(line[5:].removeprefix(b" "))
+                elif line and not line.startswith(b":"):
+                    raise InvalidEngineResponse()
+            if not data:
+                continue
+            if self.done:
+                raise InvalidEngineResponse()
+            payload = b"\n".join(data).strip()
+            if payload == b"[DONE]":
+                if not self.identified:
+                    raise InvalidEngineResponse()
+                self.done = True
+                continue
+            self.observe(payload)
+            yield b"\n".join(b"data: " + line for line in data) + b"\n\n"
+
+    def finish(self):
+        if self.buffer or not self.done:
+            raise InvalidEngineResponse()
+        return b"data: [DONE]\n\n"
 
 
 class Replica:
@@ -203,6 +490,7 @@ class Replica:
         self.idle = asyncio.Event()
         self.idle.set()
         self.pending = {}
+        self.cancelling = {}
         self.drain_started = asyncio.Event()
         self.load = None  # the relay's admitted and queued turns, when it sizes them
 
@@ -235,16 +523,41 @@ class Replica:
                         self.load = data["load"]
                         continue
                     key = data["id"]
+                    if data.get("cancelled"):
+                        if confirmed := self.cancelling.pop(key, None):
+                            confirmed.set()
+                        continue
                 else:
                     break
                 self.deliver(key, data)
         finally:
+            self.drain_started.set()
+            for confirmed in self.cancelling.values():
+                confirmed.set()
             for key in list(self.pending):
                 self.deliver(key, {"error": True})
 
-    async def answer(self, request, body):
+    async def cancel_turn(self, key, qualified):
+        if not qualified:
+            await self.ws.send_json({"id": key, "cancel": True})
+            return
+        confirmed = self.cancelling[key] = asyncio.Event()
+        try:
+            async with timeout(REQUEST_SECONDS):
+                await self.ws.send_json({"id": key, "cancel": True})
+                await confirmed.wait()
+        finally:
+            # A failed send or a lost acknowledgement leaves occupancy
+            # uncertain. Let sibling turns finish before reconnecting.
+            if self.cancelling.pop(key, None):
+                self.drain_started.set()
+
+    async def answer(self, request, body, *, context=None, budget=None, response_headers=None):
         alias = body.get("model")
-        translate = self.engine_model and alias and alias != self.engine_model
+        qualified = context is not None
+        if qualified and not self.available:
+            raise ConnectionError("engine lost")
+        translate = not qualified and self.engine_model and alias and alias != self.engine_model
         self.idle.clear()
         task = asyncio.current_task()
         self.clients[task] = request.transport
@@ -256,16 +569,37 @@ class Replica:
         status = None
         streaming = False
         finished = False
+        limit = None
         try:
-            # Reasoning is never budgeted here; the caller's context limit bounds a turn.
-            body = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
-            if translate:
-                body["model"] = self.engine_model
-            await self.ws.send_json({"id": key, "body": body})
+            relay_request = {"id": key, "body": body}
+            if qualified:
+                deadline = TurnDeadline(budget)
+                relay_request.update(context=context, budget=budget)
+            else:
+                # Legacy engines ignore explicit reasoning budgets.
+                relay_request["body"] = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
+                if translate:
+                    relay_request["body"]["model"] = self.engine_model
+            async with timeout(deadline.remaining() if qualified else None):
+                await self.ws.send_json(relay_request)
             chunks = bytearray()
+            events = QualifiedEvents(alias) if qualified else None
             while True:
-                frame = await asyncio.wait_for(queue.get(), timeout=REQUEST_SECONDS)
+                async with timeout(deadline.remaining() if qualified else REQUEST_SECONDS):
+                    frame = await queue.get()
                 if isinstance(frame, bytes):
+                    if qualified and streaming:
+                        for event in events.feed(frame):
+                            if limit is not None and events.generated:
+                                deadline.allow_output(limit, streaming=True)
+                                limit = None
+                            async with timeout(deadline.remaining()):
+                                if stream is None:
+                                    stream = web.StreamResponse(status=status, headers={
+                                        **(response_headers or {}), "Content-Type": "text/event-stream"})
+                                    await stream.prepare(request)
+                                await stream.write(event)
+                        continue
                     if streaming and stream is None:
                         stream = web.StreamResponse(status=status, headers={"Content-Type": "text/event-stream"})
                         await stream.prepare(request)
@@ -282,26 +616,78 @@ class Replica:
                     continue
                 elif frame.get("error"):
                     raise ConnectionError("engine lost")
+                elif qualified and "limit" in frame:
+                    if (status is not None or limit is not None or type(frame["limit"]) is not int
+                            or not 0 < frame["limit"] < context):
+                        raise InvalidEngineResponse()
+                    limit = frame["limit"]
+                    if not is_stream:
+                        deadline.allow_output(limit)
+                elif qualified and "refusal" in frame:
+                    if stream is not None:
+                        raise ConnectionError("engine rejected the request")
+                    refusal = frame["refusal"]
+                    if not isinstance(refusal, str) or refusal not in TURN_REFUSALS:
+                        raise ConnectionError("unknown engine refusal")
+                    code, message = TURN_REFUSALS[refusal]
+                    finished = True
+                    details = {"max_context": context} if code == "context_overflow" else {}
+                    return error(422, message, code=code, **details)
                 elif frame.get("done"):
                     if status is None:
                         raise ConnectionError("missing response headers")
                     finished = True
                     if stream is not None:
-                        if translate and chunks:
-                            for line in public_events(chunks + b"\n", self.engine_model, alias):
-                                await stream.write(line)
-                        await stream.write_eof()
-                        return stream
-                    if translate and status == 200:
+                        async with timeout(deadline.remaining() if qualified else None):
+                            if qualified:
+                                await stream.write(events.finish())
+                            elif translate and chunks:
+                                for line in public_events(chunks + b"\n", self.engine_model, alias):
+                                    await stream.write(line)
+                            await stream.write_eof()
+                    elif qualified:
+                        if streaming:
+                            raise InvalidEngineResponse()
+                        events.observe(chunks)
+                    elif translate and status == 200:
                         chunks = public_model(chunks, self.engine_model, alias)
-                    return web.Response(body=bytes(chunks), status=status, content_type="application/json")
+                    if stream is None:
+                        stream = web.Response(body=bytes(chunks), status=status, content_type="application/json",
+                                              headers=response_headers)
+                    if qualified and events.stopped and type(events.tokens) is int and 0 < events.tokens < context:
+                        stream[COMPLETION_TOKENS] = events.tokens
+                    return stream
                 else:
                     status = frame["status"]
                     streaming = frame["stream"]
+                    if qualified and status != 200:
+                        raise ConnectionError("engine rejected the request")
+                    if qualified and (limit is None or streaming is not is_stream):
+                        raise InvalidEngineResponse()
                     if streaming and not is_stream:
                         is_stream = True
                         self.streams += 1
-        except (ConnectionError, asyncio.TimeoutError):
+        except InvalidEngineResponse:
+            # Stop admitting turns before closing the multiplexed connection.
+            self.drain_started.set()
+            if stream is not None and request.transport:
+                request.transport.abort()
+            with contextlib.suppress(asyncio.TimeoutError):
+                async with timeout(deadline.grace):
+                    await self.ws.close(code=MODEL_MISMATCH_CLOSE)
+            if stream is None:
+                raise ConnectionError("qualified engine response contract failed") from None
+            return stream
+        except (ConnectionError, asyncio.TimeoutError) as exc:
+            if qualified and not finished and isinstance(exc, asyncio.TimeoutError):
+                # The caller's clock has expired. Fence the uncertain engine
+                # immediately and let its relay finish any sibling requests.
+                self.drain_started.set()
+                finished = True
+                if not self.ws.closed:
+                    with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
+                        async with timeout(deadline.grace):
+                            await self.ws.send_json({"id": key, "cancel": True, "expired": True})
             if stream is None:
                 raise
             # A visible stream cannot switch generations. Signal truncation.
@@ -312,13 +698,17 @@ class Replica:
             try:
                 self.pending.pop(key, None)
                 if not finished and not self.ws.closed:
-                    with contextlib.suppress(ConnectionError):
-                        await self.ws.send_json({"id": key, "cancel": True})
+                    with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
+                        await self.cancel_turn(key, qualified)
             finally:
                 del self.clients[task]
                 self.streams -= int(is_stream)
                 if not self.active:
                     self.idle.set()
+                    if qualified and self.draining and not self.ws.closed:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            async with timeout(deadline.grace):
+                                await self.ws.close()
 
     @property
     def active(self):
@@ -339,6 +729,7 @@ class Gateway:
         self.job = job
         self.model = model
         self.engine_model = None
+        self.tuner = None
         self.token = token
         self.state = state
         self.slots = slots
@@ -352,6 +743,8 @@ class Gateway:
             for child in children:
                 state.activity.setdefault(child, clock())
         self.admission = asyncio.Lock()
+        self.workflows = WorkflowDemand(state, model, clock)
+        self.wake = asyncio.Event()
         self.loading = {}
         self.submitted = asyncio.Event()
         self.submitted.set()
@@ -359,6 +752,12 @@ class Gateway:
         self.releasing = set()
         self.closing = False
         self.published = {job for children in self.sets.values() for job in children}
+        if state.chatting:
+            # A lost completion time should cost at most one idle window.
+            # Consume the marker so another restart cannot extend it.
+            recovered = state.chatting.keys() & self.published
+            state.chatting.clear()
+            state.record_idle(recovered, clock())
         self.connected = {}
         self.changed = asyncio.Event()
 
@@ -371,6 +770,7 @@ class Gateway:
         app.router.add_post("/v1/resume", self.drain)
         app.cleanup_ctx.append(self.maintenance)
         app.router.add_post("/v1/chat/completions", self.chat)
+        workflow_routes(app, self.workflow)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
         app.on_startup.append(self.start_replacement)
         app.on_shutdown.append(self.shutdown)
@@ -384,14 +784,15 @@ class Gateway:
 
     async def drain(self, request):
         body = await self.read(request)
-        if body.get("only_if_idle") and self.admission.locked():
-            return error(409, "capacity change in progress", code="capacity_changing")
-        async with self.admission:
-            return await drain_engines([self], body, resume=request.path == "/v1/resume")
+        return await drain_engines(self.admission, lambda: [self], body, resume=request.path == "/v1/resume")
 
     async def maintenance(self, app):
-        async with maintain(self.admission, lambda: [self]):
+        async with maintain(self.admission, lambda: [self], self.wake):
             yield
+
+    async def workflow(self, request):
+        await self.read(request)
+        return workflow_control(request, self)
 
     async def models(self, request):
         authorize(request, self.token)
@@ -408,7 +809,10 @@ class Gateway:
             raise web.HTTPBadRequest(text="unknown model")
         return body
 
-    async def connect(self, request):
+    def notify_change(self):
+        self.changed.set()
+
+    async def connect(self, request, *, verify=None):
         authorize(request, self.state.relay_key)
         job = request.match_info["job"]
         attempt = int(request.match_info["attempt"])
@@ -425,11 +829,23 @@ class Gateway:
             if (current["id"] != job or spec["class"] != "interactive"
                     or spec["name"] != self.job["name"] or not current.get("machine")):
                 raise web.HTTPConflict()
-        ws = web.WebSocketResponse(heartbeat=15)
+        confirm = await verify(job, attempt, current) if verify else None
+        protocols = (QUALIFIED_TURN_PROTOCOL,) if verify else ()
+        ws = web.WebSocketResponse(heartbeat=15, protocols=protocols)
+        if verify and ws.can_prepare(request).protocol != QUALIFIED_TURN_PROTOCOL:
+            # An already staged relay must prove it will enforce the budget
+            # before this gateway can send it a qualified turn.
+            raise web.HTTPGone()
         await ws.prepare(request)
         if not any(job in children for children in self.sets.values()):
             await ws.close()
             return ws
+        if confirm:
+            try:
+                confirm()
+            except Refusal:
+                await ws.close()
+                return ws
         previous = self.connected.get(job)
         if previous and (previous.attempt > attempt or previous.active):
             await ws.close()
@@ -443,7 +859,7 @@ class Gateway:
             self.state.activity[job] = self.clock()
             self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
-        self.changed.set()
+        self.notify_change()
         try:
             if previous:
                 await previous.ws.close()
@@ -451,7 +867,7 @@ class Gateway:
         finally:
             if self.connected.get(job) is replica:
                 del self.connected[job]
-                self.changed.set()
+                self.notify_change()
         return ws
 
     async def ready(self):
@@ -479,11 +895,10 @@ class Gateway:
         children = self.sets.get(key, ())
         self.published.difference_update(children)
         try:
-            await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            ack = await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            self.state.forget(key, children=children, pending=pending_release(ack))
             for child in children:
                 self.loading.pop(child, None)
-                self.state.reload_ms.pop(child, None)
-            self.state.forget(key)
             self.sets.pop(key, None)
             self.releasing.remove(key)
         except (OSError, RuntimeError):
@@ -493,7 +908,7 @@ class Gateway:
                 replica = self.connected.pop(job, None)
                 if replica:
                     await replica.ws.close()
-            self.changed.set()
+            self.notify_change()
 
     async def release(self):
         await self.cancel_replacement()
@@ -509,6 +924,7 @@ class Gateway:
         await self.drain_children(self.published | self.state.retiring)
         self.releasing.update(keys)
         self.state.activity.clear()
+        self.state.workflow_only.clear()
         self.state.retiring.clear()
         self.state.persistent = False
         self.state.keys = dict.fromkeys(keys)
@@ -530,7 +946,8 @@ class Gateway:
             for replica in replicas:
                 replica.drain_started.set()
             try:
-                await asyncio.wait_for(wait_idle(replicas), timeout=REQUEST_SECONDS)
+                async with timeout(REQUEST_SECONDS):
+                    await wait_idle(replicas)
             except asyncio.TimeoutError:
                 # A blocked HTTP write can outlive generation even after the
                 # relay sent its final frame. Drop only the remaining turns.
@@ -548,49 +965,58 @@ class Gateway:
     async def remove_finished(self):
         # A disconnected running attempt can reconnect and a preempted piece
         # can restart. Replace only pieces the queue confirms have finished.
-        missing = self.published - self.live().keys()
+        missing = list(self.published - self.live().keys())
         if not missing:
             return
-        jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, job) for job in missing))
-        finished = {job["id"] for job in jobs if job["state"] in TERMINAL} - self.live().keys()
+        jobs = await asyncio.gather(*(asyncio.to_thread(current_job, self.client, job) for job in missing))
+        finished = {key for key, job in zip(missing, jobs)
+                    if job is None or (job["id"] == key and job["state"] in TERMINAL)} - self.live().keys()
         if not finished:
             return
+        pending = {key for key, job in zip(missing, jobs) if key in finished and not released(key, job)}
+        self.state.forget(children=finished, pending=pending)
         self.published.difference_update(finished)
         for child in finished:
-            self.state.activity.pop(child, None)
-            self.state.reload_ms.pop(child, None)
             self.loading.pop(child, None)
         for key, children in list(self.sets.items()):
-            if key in self.releasing:
+            if key in self.releasing or not finished.intersection(children):
                 continue
-            kept = [child for child in children if child not in finished]
-            if kept:
-                self.sets[key] = self.state.keys[key] = kept
+            if key in self.state.keys:
+                self.sets[key] = list(self.state.keys[key])
             else:
                 del self.sets[key]
-                del self.state.keys[key]
-        self.state.save()
+
+    def submit_intent(self, spec, count, queue):
+        self.state.save(keys={**self.state.keys, spec["submission_key"]: None})
+
+    def accepted_children(self, key, parent):
+        return parent["fan_out"]["children"]
 
     async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
-        self.state.keys[key] = None
-        self.state.save()
+        if self.tuner:
+            job = await asyncio.to_thread(self.tuner.configure, self.job, job)
+        spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
+        self.submit_intent(spec, count, queue)
         self.submitted.clear()
         started = time.monotonic()
         try:
-            spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
             if queue:
                 parent = await asyncio.to_thread(self.client.submit, spec, replicas=count, queue_replicas=True)
             else:
                 parent = await admit(self.client, spec, count, deadline or 0)
-            self.sets[key] = parent["fan_out"]["children"]
+            self.sets[key] = self.accepted_children(key, parent)
             self.loading.update(dict.fromkeys(self.sets[key], started))
             return key
         except APIError as exc:
             if exc.status >= 500:
                 await self.stop(key)
             else:
+                # A rejected submit can still leave its intent on disk. If
+                # the write fails, maintenance retries it just like recovery.
+                self.releasing.add(key)
                 self.state.forget(key)
+                self.releasing.remove(key)
             raise
         except (asyncio.CancelledError, OSError, RuntimeError):
             # Key cancellation fences the submit even if its thread is still running.
@@ -599,7 +1025,7 @@ class Gateway:
         finally:
             self.submitted.set()
 
-    async def reserve(self, count, job):
+    async def reserve(self, count, job, *, chat=True, queue=True):
         # Fan-out children have independent custody. Keep ready children in
         # place and remove each surplus child only after its cancellation ACK.
         delta = count - self.requested
@@ -609,15 +1035,20 @@ class Gateway:
                              key=lambda child: child in live)
             for child in members[:self.requested - count]:
                 await self.retire(child)
-        new = await self.submit_set(job, delta, queue=True) if delta > 0 else None
-        self.state.persistent = True
-        if new:
-            self.publish(new)
-        else:
-            self.state.save()
+        if delta <= 0:
+            self.state.save(persistent=True)
+            return
+        key = await self.submit_set(job, delta, queue=queue)
+        try:
+            self.publish(key, chat=chat)
+        except (OSError, RuntimeError):
+            await self.stop(key)
+            raise
 
     async def restore_sets(self):
-        await self.expire()
+        # Other backends share the primary journal's demand, attached by
+        # Deployments after all pools are restored.
+        await self.expire(restoring=True)
         current = recipe(self.job, self.engine_model or self.model, self.slots)
         if current != self.state.recipe and self.requested:
             self.slots = self.state.slots or self.slots
@@ -632,6 +1063,10 @@ class Gateway:
         # restore() runs before the HTTPS listener exists. Relays must be
         # able to reconnect to the old set while its successor starts.
         if self.replacement == "starting":
+            if self.published <= self.state.workflow_only and not self.workflows.active():
+                self.replacement = "failed"
+                self.wake.set()
+                return
             if self.reload_held():
                 self.replacement = "failed"
                 return
@@ -650,18 +1085,19 @@ class Gateway:
         try:
             key = await self.submit_set(self.job, 1, queue=True)
             children = set(self.sets[key])
-            deadline = asyncio.get_running_loop().time() + self.startup
-            while not children <= self.live().keys():
-                self.changed.clear()
-                await asyncio.wait_for(self.changed.wait(), deadline - asyncio.get_running_loop().time())
+            async with timeout(self.startup):
+                while not children <= self.live().keys():
+                    self.changed.clear()
+                    await self.changed.wait()
             # Until this atomic save, crash recovery cancels only the
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
             updated[key] = self.sets[key]
-            self.state.commit_replacement(updated, recipe(self.job, self.engine_model or self.model, self.configured_slots),
-                                          self.configured_slots)
+            workflow_only = children if self.published <= self.state.workflow_only else set()
+            self.state.save(keys=updated, recipe=recipe(self.job, self.engine_model or self.model, self.configured_slots),
+                            slots=self.configured_slots, high_water={}, activity=dict.fromkeys(children, self.clock()),
+                            workflow_only=workflow_only)
             self.slots = self.configured_slots
-            self.state.activity = dict.fromkeys(children, self.clock())
             self.published = children
             try:
                 await wait_idle([r for job, r in self.connected.items() if job not in children])
@@ -677,14 +1113,40 @@ class Gateway:
                 if key is not None:
                     with contextlib.suppress(web.HTTPServiceUnavailable):
                         await self.stop(key)
-            self.changed.set()
+            self.notify_change()
+            self.wake.set()
 
-    def publish(self, key):
-        self.state.keys[key] = list(self.sets[key])
-        for child in self.sets[key]:
-            self.state.activity[child] = self.clock()
-        self.state.save()
-        self.published.update(self.sets[key])
+    def publish(self, key, *, chat=True):
+        children = list(self.sets[key])
+        self.state.save(keys={**self.state.keys, key: children}, persistent=True,
+                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())},
+                        workflow_only=self.state.workflow_only.union(() if chat else children))
+        self.published.update(children)
+        if not chat:
+            self.wake.set()
+
+    def keep_warm(self, children, **changes):
+        # Only a durable transition can turn workflow demand into chat.
+        self.state.save(workflow_only=self.state.workflow_only - children,
+                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())}, **changes)
+
+    def begin_chat(self, child):
+        if child in self.state.chatting:
+            self.state.chatting[child] += 1
+        else:
+            self.keep_warm({child}, chatting={**self.state.chatting, child: 1})
+
+    def end_chat(self, child):
+        if child not in self.state.chatting:
+            return
+        self.state.chatting[child] -= 1
+        if self.state.chatting[child]:
+            return
+        del self.state.chatting[child]
+        if child in self.published:
+            self.state.record_idle((child,), self.clock())
+        elif child in self.state.retiring:
+            self.wake.set()
 
     async def chat(self, request):
         body = await self.read(request)
@@ -693,6 +1155,9 @@ class Gateway:
     def reload_held(self):
         now = self.clock()
         return any(until > now for until in self.state.holds.values())
+
+    def hold_for_queue(self, advice, until):
+        self.state.holds["queue-" + advice["head"]] = until
 
     def fence(self, children):
         # Admission and counters are owned by one event loop. Fence the
@@ -710,33 +1175,77 @@ class Gateway:
 
     async def retire(self, child):
         await self.drain_children([child])
-        await asyncio.to_thread(self.client.cancel, child)
+        pending = await asyncio.to_thread(cancel_child, self.client, child)
+        await self.forget_child(child, pending=pending)
+
+    async def withdraw(self, child):
+        # Do not journal a retirement before this conditional decision.
+        # Recovery would otherwise cancel even if a concurrent grant won.
+        if child not in self.published or child in self.connected:
+            return False
+        try:
+            receipt = await asyncio.to_thread(self.client.withdraw_replica, child)
+        except APIError as exc:
+            if exc.code == "replica_not_queued" or exc.status in (404, 405):
+                return False
+            raise
+        if (receipt.get("job_id") != child or receipt.get("state") != "cancelled"
+                or receipt.get("will_not_run") is not True or receipt.get("release") != "not_applicable"):
+            raise RuntimeError("unconfirmed replica withdrawal")
+        await self.forget_child(child)
+        return True
+
+    async def forget_child(self, child, *, pending=()):
+        self.state.forget(children=[child], pending=pending)
+        self.published.discard(child)
         self.loading.pop(child, None)
-        self.state.drop(child)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
         replica = self.connected.pop(child, None)
         if replica:
             await replica.ws.close()
-        self.changed.set()
+        self.notify_change()
 
-    async def expire(self):
+    async def expire(self, *, restoring=False):
         if self.replacement == "starting":
+            if not restoring:
+                await self.expire_idle()
             return
-        expired = [key for key, until in self.state.holds.items() if until <= self.clock()]
-        if expired:
-            for key in expired:
-                del self.state.holds[key]
-            self.state.save()
+        now = self.clock()
+        holds = {key: until for key, until in self.state.holds.items() if until > now}
+        if len(holds) != len(self.state.holds):
+            self.state.save(holds=holds)
         for key in list(self.releasing):
             await self.stop(key)
         for child in list(self.state.retiring):
-            await self.retire(child)
+            replica = self.connected.get(child)
+            # Leave a draining turn for a later pass. This holds the lock.
+            if not replica or not replica.active:
+                await self.retire(child)
+        checking = self.state.pending_releases
+        if checking:
+            settled = checking - await asyncio.to_thread(outstanding, self.client, checking)
+            if settled:
+                self.state.save(pending_releases=self.state.pending_releases - settled)
         await self.remove_finished()
+        if not restoring:
+            if self.state.workflow_leases:
+                self.workflows.expire()
+            await self.expire_idle()
+            if self.state.activity_pending:
+                self.state.save()
+
+    async def expire_idle(self):
+        if self.replacement == "starting":
+            if self.published - self.state.workflow_only or self.workflows.active():
+                return
+            await self.cancel_replacement()
+            if self.replacement == "starting":
+                self.replacement = "failed"
         for child in list(self.published):
             replica = self.connected.get(child)
-            if replica and (replica.active or replica.draining):
+            if self.workflows.keeps(self, child) or (replica and (replica.active or replica.pending or replica.draining)):
                 continue
-            if self.clock() - self.state.activity[child] >= self.idle:
+            if child in self.state.workflow_only or self.clock() - self.state.activity[child] >= self.idle:
                 await self.retire(child)
         if not self.requested and self.replacement == "failed":
             await self.release()
@@ -749,6 +1258,7 @@ async def handoff(pools):
                 for pool in pools if not (pool.replacement or pool.releasing or pool.closing)
                 for job, replica in pool.live().items()
                 if job in pool.published and job in pool.state.reload_ms
+                and not pool.workflows.keeps(pool, job)
                 and not (replica.active or replica.pending or replica.streams)
                 and pool.clock() - pool.state.activity.get(job, 0)
                 >= max(ACTIVE_SECONDS, pool.state.reload_ms[job] / 1000)}
@@ -774,29 +1284,64 @@ async def handoff(pools):
         selected.setdefault(pool, []).append(job)
     # No await between the last identity/turn check and fencing the set.
     for pool, jobs in selected.items():
-        pool.state.holds["queue-" + advice["head"]] = pool.clock() + 120
+        pool.hold_for_queue(advice, pool.clock() + 120)
         pool.fence(jobs)
     for pool, jobs in selected.items():
         for job in jobs:
             await pool.retire(job)
 
 
+def idle_delays(pools):
+    for pool in pools:
+        now = pool.clock()
+        for child in pool.published - pool.state.workflow_only:
+            yield pool.idle - (now - pool.state.activity[child])
+    # Backends for one alias share demand, including across engine changes.
+    for demand in {pool.workflows for pool in pools}:
+        now = demand.clock()
+        for lease in demand.users():
+            yield lease["until"] - now
+
+
 @contextlib.asynccontextmanager
-async def maintain(lock, pools):
+async def maintain(lock, pools, wake, *, interval=None, refresh=None):
     async def run():
+        loop = asyncio.get_running_loop()
+        period = min(30, pools()[0].idle) if interval is None else interval
+        next_check = next_idle = loop.time() + period
         while True:
-            await asyncio.sleep(min(30, pools()[0].idle))
+            with contextlib.suppress(asyncio.TimeoutError):
+                # On Python 3.10/3.11 wait_for can swallow shutdown when the
+                # inner wait finishes concurrently. Keep the wait in this task.
+                async with timeout(max(0, min(next_check, next_idle) - loop.time())):
+                    await wake.wait()
+            wake.clear()
             async with lock:
-                for pool in pools():
+                periodic = loop.time() >= next_check
+                current = pools()
+                # A deadline can pass during a slow queue call. Take the next
+                # timer before this pass and recheck custody at every wake.
+                # Already due but busy engines must not spin the event loop.
+                delays = (delay for delay in idle_delays(current) if delay > 0)
+                next_idle = loop.time() + min(delays, default=period)
+                for pool in current:
                     try:
-                        await pool.expire()
+                        if periodic:
+                            await pool.expire()
+                        else:
+                            await pool.expire_idle()
                     except (OSError, RuntimeError, web.HTTPServiceUnavailable):
                         # Retiring children stay fenced until the next pass.
                         continue
-                with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
-                    await handoff(pools())
+                if periodic:
+                    with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
+                        await handoff(pools())
+                    if refresh:
+                        refresh()
+                    next_check = loop.time() + period
 
     task = asyncio.create_task(run())
+    wake.set()  # Recover orphaned workflow-only children immediately.
     try:
         yield
     finally:
@@ -811,15 +1356,38 @@ async def wait_idle(replicas):
             await replica.idle.wait()
 
 
-async def drain_engines(pools, body, *, resume=False):
+async def drain_engines(lock, pools, body, *, resume=False):
+    if body.get("only_if_idle") and lock.locked():
+        return error(409, "capacity change in progress", code="capacity_changing")
+    async with lock:
+        started = begin_drain(pools(), body, resume=resume)
+    if isinstance(started, web.Response):
+        return started
+    pool, engine, replicas = started
+    # Admission is closed and journaled. Turns can take minutes, so other
+    # models, status and shutdown must be able to take the lock meanwhile.
+    await wait_idle(replicas)
+    async with lock:
+        # Maintenance, shutdown or another drain can release it first.
+        if engine in pool.state.retiring:
+            try:
+                await pool.retire(engine)
+            except REQUEST_ERRORS:
+                return unavailable("release_pending")
+        elif engine in pool.draining_children():
+            return unavailable("release_pending")
+    return web.json_response(dict(model=pool.model, engine=engine, state="drained", in_flight=0, streams=0))
+
+
+def begin_drain(pools, body, *, resume):
+    """Check and fence one engine without yielding, or answer the request."""
     hold = body.get("hold_id")
     if resume:
         if set(body) != {"model", "hold_id"} or not isinstance(hold, str) or not hold:
             return error(400, "supply a model and hold ID", code="invalid_hold")
         for pool in pools:
             if hold in pool.state.holds:
-                del pool.state.holds[hold]
-                pool.state.save()
+                pool.state.save(holds={key: until for key, until in pool.state.holds.items() if key != hold})
         return web.json_response({"model": body["model"], "reload_held": any(p.reload_held() for p in pools)})
 
     engine = body.get("engine")
@@ -833,8 +1401,10 @@ async def drain_engines(pools, body, *, resume=False):
         return error(404, "unknown engine", code="unknown_engine")
     if any(p.replacement == "starting" for p in pools):
         return unavailable()
+    if conditional and engine in pool.state.retiring:
+        return error(409, "another load or drain is in progress", code="capacity_changing")
     replica = pool.live().get(engine)
-    if conditional and (not replica or replica.active):
+    if conditional and (not replica or replica.active or replica.pending or pool.workflows.keeps(pool, engine)):
         return error(409, "engine is busy or unavailable", code="engine_not_idle")
     if "hold_id" in body or "hold_until" in body:
         if not isinstance(hold, str) or not hold or type(until) is not int or until <= pool.clock():
@@ -843,11 +1413,7 @@ async def drain_engines(pools, body, *, resume=False):
             return error(409, "another load or drain is in progress", code="capacity_changing")
         # The fence saves the hold and retirement together before queue I/O.
         pool.state.holds[hold] = until
-    try:
-        await pool.retire(engine)
-    except REQUEST_ERRORS:
-        return unavailable("release_pending")
-    return web.json_response(dict(model=pool.model, engine=engine, state="drained", in_flight=0, streams=0))
+    return pool, engine, pool.fence([engine])
 
 
 def targets(pools):
@@ -873,8 +1439,9 @@ async def reconcile_status(pools, lock):
                     await pool.remove_finished()
 
 
-def residency(pools, resident_only=False):
-    ready = targets(pools)
+def residency(pools, resident_only=False, *, ready=None):
+    ready = targets(pools) if ready is None else ready
+    ready_ids = {child for _, child, _ in ready}
     requested = sum(pool.requested for pool in pools)
     engines = []
     waiting = 0
@@ -884,7 +1451,7 @@ def residency(pools, resident_only=False):
             replica = pool.connected.get(job)
             if job in retiring or (replica and replica.draining):
                 phase = "draining"
-            elif replica and replica.available:
+            elif job in ready_ids:
                 phase = "loaded"
             else:
                 phase = "loading"
@@ -913,16 +1480,16 @@ def residency(pools, resident_only=False):
     return row
 
 
-async def request_capacity(pools, load):
+async def request_capacity(pools, load, *, chat=True):
     # Another request may have started a load while we waited for admission.
     for pool in pools:
         await pool.remove_finished()
     if targets(pools):
         return
-    for pool in pools:
-        if pool.published:
-            pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-            pool.state.save()
+    if chat:
+        for pool in pools:
+            if pool.published:
+                pool.keep_warm(pool.published)
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
         return
     requested = sum(pool.requested for pool in pools)
@@ -931,15 +1498,37 @@ async def request_capacity(pools, load):
             await load(reconsider=True)
         return
     if load:
-        await load()
+        await load(chat=chat)
     else:
-        await pools[0].reserve(1, pools[0].job)
+        await pools[0].reserve(1, pools[0].job, chat=chat)
+
+
+async def request_turn_capacity(pools, lock, load, workflow):
+    async with lock:
+        if any(pool.closing for pool in pools) or (workflow is not None and not pools[0].workflows.lease(workflow)):
+            return
+        await request_capacity(pools, load, chat=workflow is None)
+        # Every backend in a fixed deployment offers the same context.
+        # Include workflows that arrived while a chat request held the lock.
+        demand = pools[0].workflows
+        children = [child for pool in pools for child in sorted(pool.published)]
+        if children:
+            joining = {key for key, lease in demand.state.workflow_leases.items() if lease.get("child") not in children}
+            demand.move(None, children[0], joining=joining)
 
 
 async def serve(request, body, pools, lock, load=None):
     if any(pool.closing for pool in pools):
         return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
+    workflows = request.headers.getall(WORKFLOW_HEADER, [])
+    if len(workflows) > 1:
+        return error(400, "supply one workflow ID", code="invalid_workflow")
+    workflow = workflows[0] if workflows else None
+    demand = pools[0].workflows
+    lease = demand.lease(workflow)
+    if workflow is not None and not lease:
+        return expired_workflow()
     ready = targets(pools)
     draining = any(pool.state.retiring or any(r.draining for r in pool.connected.values())
                    for pool in pools)
@@ -948,28 +1537,121 @@ async def serve(request, body, pools, lock, load=None):
     if pins:
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
-        ready = ready[:1]
-    elif not ready and not lock.locked():
+    if workflow is not None:
+        if not lease["used"]:
+            demand.update(workflow, dict(lease, used=True))
+        if not ready and demand.child(workflow) not in {child for pool in pools for child in pool.published}:
+            # A pending chat load can also serve this workflow once ready.
+            child = next((child for pool in pools for child in sorted(pool.published)), None)
+            demand.bind(workflow, child)
+    if not pins and not ready and not lock.locked():
         try:
-            async with lock:
-                await request_capacity(pools, load)
+            if workflow is None:
+                await request_turn_capacity(pools, lock, load, workflow)
+            elif demand.loading is None or demand.loading.done():
+                # Once admitted, the load belongs to the workflow lease. A
+                # lost turn connection must not cancel the shared submission.
+                demand.loading = asyncio.create_task(request_turn_capacity(pools, lock, load, workflow))
+                demand.loading.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+                await asyncio.shield(demand.loading)
         except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
             if isinstance(exc, APIError) and 400 <= exc.status < 500:
                 return error(exc.status, "queue rejected model load", code=exc.code)
             return unavailable("queue_unavailable")
         ready = targets(pools)
+    if workflow is not None:
+        if not demand.lease(workflow):
+            return expired_workflow()
+        ready.sort(key=lambda item: item[1] != demand.child(workflow))
+    if pins or workflow is not None:
+        ready = ready[:1]
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
             continue
         try:
-            return await replica.answer(request, body)
+            return await answer_turn(request, body, pool, child, replica, workflow)
         except (ConnectionError, asyncio.TimeoutError):
             continue
-        finally:
-            if child in pool.published:
-                pool.state.activity[child] = pool.clock()
-                pool.state.save()
     return unavailable()
+
+
+async def answer_turn(request, body, pool, child, replica, workflow, *, context=None):
+    demand = pool.workflows
+    if pool.tuner:
+        # The next journal write saves it. Losing a few counts is harmless.
+        pool.tuner.observe(pool.state.usage, request.content_length or 0)
+    if workflow is not None:
+        demand.bind(workflow, child)
+    else:
+        pool.begin_chat(child)
+    try:
+        if context is None:
+            return await replica.answer(request, body)
+        headers = {
+            "X-Mycelium-Context": str(context),
+            "X-Mycelium-Target": pool.route["target"],
+            "X-Mycelium-Recipe": pool.route["recipe"],
+        }
+        return await replica.answer(request, body, context=context, budget=pool.route["cost"]["turn_budget"],
+                                    response_headers=headers)
+    finally:
+        if workflow is not None:
+            # Another workflow can still need the same model on a peer.
+            if not demand.keeps(pool, child):
+                pool.wake.set()
+        else:
+            pool.end_chat(child)
+
+
+def tune(app, gateway, args, client, token):
+    """Queue background trials for the pools this gateway serves, and report them."""
+    from .tuning import Tuner
+
+    def pools():
+        return [p for group in gateway.aliases.values() for p in group.pools] if hasattr(gateway, "aliases") else [gateway]
+
+    tuner = gateway.tuner = Tuner(client, pools, Path(str(args.state_file) + ".tuning"))
+    for pool in pools():
+        pool.tuner = tuner
+
+    async def run():
+        while True:
+            try:
+                await asyncio.to_thread(tuner.step)
+            except Exception as exc:
+                # Chat never depends on this. The next pass starts from the same journal.
+                print(f"tuning: {type(exc).__name__}: {exc}", file=sys.stderr)
+            await asyncio.sleep(TUNING_SECONDS)
+
+    async def background(app):
+        task = asyncio.create_task(run())
+        yield
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def status(request):
+        authorize(request, token)
+        return web.json_response({"data": await asyncio.to_thread(tuner.status)})
+
+    async def undo(request):
+        authorize(request, token)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or not isinstance(body.get("model"), str) or body.keys() - {"model", "machine"}
+                or not isinstance(body.get("machine", ""), str)):
+            return error(400, "supply a model and optionally a machine", code="invalid_tuning")
+        undone = await asyncio.to_thread(tuner.undo, body["model"], body.get("machine"))
+        if not undone:
+            return error(404, "no tuned settings to undo", code="not_tuned")
+        return web.json_response({"undone": undone, "applies": "next_load"})
+
+    app.cleanup_ctx.append(background)
+    app.router.add_get("/v1/tuning", status)
+    app.router.add_post("/v1/tuning/undo", undo)
+    return tuner
 
 
 def prepare(client, path, origin, cert, relay_key):
@@ -977,20 +1659,7 @@ def prepare(client, path, origin, cert, relay_key):
     return stage(client, job, path.parent, origin, cert, relay_key)
 
 
-def environment_files(environment, directory):
-    if environment.get("lock_file") and "files" not in environment:
-        lock = directory / environment["lock_file"]
-        names = {
-            "uv.lock": ("uv.lock", "pyproject.toml"),
-            "pyproject.toml": ("uv.lock", "pyproject.toml"),
-            "pixi.lock": ("pixi.lock", "pixi.toml"),
-        }.get(lock.name, (lock.name,))
-        environment["files"] = {
-            name: base64.b64encode((lock.parent / name).read_bytes()).decode() for name in names
-        }
-
-
-def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
+def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualified=False):
     if b"PRIVATE KEY" in cert.read_bytes():
         raise ValueError("supply the public certificate chain separately from the key")
     run = job["run"]
@@ -1004,20 +1673,30 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
         secret.write_text(relay_key)
         inputs["relay.key"] = secret
         if relay:
-            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert,
-                           "engine_pool.py": Path(__file__).with_name("engine_pool.py")})
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
+            if not qualified:
+                inputs["engine_pool.py"] = Path(__file__).with_name("engine_pool.py")
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
     job["preemptible"] = True
     job.setdefault("needs", {})["network"] = True
     if relay:
-        run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
-        # engine_pool.py sizes the shared KV pool to the engine's device grant.
-        if "memory_gb" in job["needs"]:
-            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
-            engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
+        configure_relay(job, origin, qualified)
     return job
+
+
+def configure_relay(job, origin, qualified):
+    run = job["run"]
+    run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+    engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+    if qualified:
+        run.setdefault("env", {})["MYCE_ATTEMPT_PROOF"] = "required"
+        engine["command"] = [*run["command"], "launch", *engine["command"]]
+        run["command"].append("qualified")
+    elif "memory_gb" in job["needs"]:
+        # engine_pool.py sizes the shared KV pool to the engine's device grant.
+        engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
 
 
 def recipe(job, model, slots):
@@ -1058,14 +1737,53 @@ async def restore(client, args, token):
             delay = min(10, delay * 2)
 
 
-def main():
+@contextlib.contextmanager
+def gateway_state(url, job, requested):
+    """Keep one recovery path per HTTPS origin, including switches between launchers."""
     import fcntl
+
+    root = (Path.home() / ".local/state/mycelium/serving").resolve()
+    origin = f"{url.hostname.rstrip('.')}:{url.port or 443}"
+    binding = root / "origins" / hashlib.sha256(origin.encode()).hexdigest()
+
+    @contextlib.contextmanager
+    def locked(path):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.with_name(path.name + ".lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("another gateway owns this origin or state file") from None
+            yield
+
+    with locked(binding):
+        if binding.exists():
+            path = Path(os.fsdecode(binding.read_bytes()))
+            if not path.is_absolute() or (requested and requested.resolve() != path):
+                raise ValueError("use the same --state-file previously registered for this origin")
+        elif requested:
+            path = requested.resolve()
+        elif job:
+            # Preserve the exact legacy default. A qualified config alone
+            # cannot identify a pre-upgrade job file or its outstanding keys.
+            path = root / (hashlib.sha256(os.fsencode(job.resolve())).hexdigest() + ".json")
+        else:
+            raise ValueError("supply --state-file on first qualified startup, using the prior gateway's recovery path")
+        with locked(path):
+            if not binding.exists():
+                _atomic_local(binding, os.fsencode(path))
+            yield path
+
+
+def main():
     from .agent_clients import check_clients
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent-clients", type=Path, required=True, help="private agent interpreter inventory")
-    parser.add_argument("--job", type=Path, required=True)
-    parser.add_argument("--model", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--job", type=Path)
+    mode.add_argument("--qualified-config", type=Path, help="private approved-serving configuration")
+    parser.add_argument("--model")
     parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
     parser.add_argument("--extra-job", type=Path, action="append", help="additional qualified backend for the same alias")
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS,
@@ -1076,8 +1794,16 @@ def main():
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--state-file", type=Path, help="private local engine recovery file")
+    parser.add_argument("--tune", action="store_true",
+                        help="benchmark and apply faster engine settings with low-priority jobs")
     parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
+    if args.job and not args.model:
+        parser.error("use --model with --job")
+    if args.qualified_config and (args.model or args.deploy_context or args.extra_job or args.engine_model):
+        parser.error("qualified serving uses its own configuration and requires no static model options")
+    if args.tune and args.qualified_config:
+        parser.error("--tune needs --job; qualified serving already chooses among measured recipes")
     if args.engine_model and not args.deploy_context:
         parser.error("use --engine-model with --deploy-context")
     if args.extra_job and not args.deploy_context:
@@ -1100,21 +1826,25 @@ def main():
     if not token:
         parser.error("empty access token")
     client = Client(timeout=60) if os.environ.get("MYCE_QUEUE") else Client.from_installed(timeout=60)
-    if args.state_file is None:
-        name = hashlib.sha256(os.fsencode(args.job.resolve())).hexdigest()
-        args.state_file = Path.home() / ".local/state/mycelium/serving" / (name + ".json")
-    args.state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with args.state_file.with_name(args.state_file.name + ".lock").open("a+b") as lock:
+    with contextlib.ExitStack() as locks:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error("another gateway owns this state file")
-        if args.deploy_context:
-            from .deployments import restore_deployments
-            gateway = asyncio.run(restore_deployments(client, args, token))
+            args.state_file = locks.enter_context(gateway_state(url, args.job, args.state_file))
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.qualified_config:
+            from .qualified_gateway import QualifiedGateway
+            gateway = QualifiedGateway(client, args, token)
         else:
-            gateway = asyncio.run(restore(client, args, token))
-        web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
+            check_cutover(args.state_file, client, json.loads(args.job.read_bytes())["project"], qualified=False)
+            if args.deploy_context:
+                from .deployments import restore_deployments
+                gateway = asyncio.run(restore_deployments(client, args, token))
+            else:
+                gateway = asyncio.run(restore(client, args, token))
+        app = gateway.app()
+        if args.tune:
+            tune(app, gateway, args, client, token)
+        web.run_app(app, host=url.hostname, port=url.port or 443, ssl_context=tls,
                     access_log=None, handler_cancellation=True)
 
 

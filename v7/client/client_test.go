@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -52,16 +54,60 @@ func TestReplicatedRoundRateLimit(t *testing.T) {
 	}
 }
 
+func TestCheckinReturnsControlBeforeRetry(t *testing.T) {
+	for _, round := range []uint64{0, 1} {
+		t.Run(fmt.Sprint(round), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var calls, releases atomic.Uint64
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"queue_progress":{"releases":%d,"waiting":3}}`, releases.Add(1))
+			})
+			mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				switch calls.Add(1) {
+				case 1:
+					<-r.Context().Done() // check-in wedged while other calls finish
+				case 2:
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"code":"too_busy"}`)
+				default:
+					fmt.Fprint(w, `{}`)
+				}
+			})
+			c := testClient(t, mux)
+			report := contract.Checkin{Machine: "m", Session: "s", Round: round}
+			_, err := c.Checkin(ctx, report)
+			var api *contract.APIError
+			if !errors.As(err, &api) || api.Code != contract.CodeQueueStalled || calls.Load() != 1 {
+				t.Fatalf("blocked exchange was not reported: %v, %d calls", err, calls.Load())
+			}
+			report.Retry = round != 0
+			_, err = c.Checkin(ctx, report)
+			if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests || calls.Load() != 2 {
+				t.Fatalf("refused exchange was not reported: %v, %d calls", err, calls.Load())
+			}
+			if _, err := c.Checkin(ctx, report); err != nil || calls.Load() != 3 {
+				t.Fatalf("next worker exchange did not recover: %v, %d calls", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestFrozenCheckin(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(contract.CheckinDeliveryHeader); got != "sender/9" {
+			t.Errorf("check-in delivery header = %q", got)
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil || string(body) != `{"round":8,"sample":{"old_field":1e6},"retry":true}` {
 			t.Errorf("lost original check-in on retry: %s, %v", body, err)
 		}
 		fmt.Fprint(w, `{}`)
 	})
-	c := contract.Checkin{Round: 8, Retry: true, Frozen: json.RawMessage(`{"round":8,"sample":{"old_field":1e6}}`)}
+	c := contract.Checkin{Round: 8, Retry: true, DeliverySession: "sender", DeliveryNumber: 9, Frozen: json.RawMessage(`{"round":8,"sample":{"old_field":1e6}}`)}
 	if _, err := testClient(t, mux).Checkin(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +184,7 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 }
 
 // A live queue that stops committing trips the progress watch. Wait must
-// keep the same revisions through recovery, even past a normal call's limit.
+// keep the same revisions through recovery.
 func TestWaitRecoversAfterStall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -167,7 +213,7 @@ func TestWaitRecoversAfterStall(t *testing.T) {
 	})
 	c := testClient(t, mux)
 	var notice bytes.Buffer
-	c.retryOutput, c.retryWindow = &notice, time.Millisecond
+	c.retryOutput = &notice
 	reply, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"job"}, After: map[string]uint64{"job": 7}})
 	if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded || reply.Jobs[0].Revision != 8 {
 		t.Fatalf("wait after stall: %+v, %v", reply, err)
@@ -208,29 +254,20 @@ func TestWaitHTTPFailures(t *testing.T) {
 	}
 }
 
-func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
+func TestUnreachableQueueHonorsCallerDeadline(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
 	c, _ := New(Config{Queue: url})
 	c.period = 10 * time.Millisecond
-	c.retryWindow = 80 * time.Millisecond
-	started := time.Now()
-	_, err := c.Job(t.Context(), "x", "")
-	if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 80ms of retries") {
-		t.Fatalf("got %v", err)
-	}
-	if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
-		t.Fatalf("retry took %s", elapsed)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*c.retryWindow)
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
 	defer cancel()
-	if _, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"x"}}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("wait should stop at the caller's deadline: %v", err)
+	if _, err := c.Job(ctx, "x", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read should stop at the caller's deadline: %v", err)
 	}
 }
 
-func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
+func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 	for _, status := range []int{502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var calls atomic.Int64
@@ -247,20 +284,18 @@ func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
 				w.Write([]byte("abc"))
 			}))
 			var notice bytes.Buffer
-			c.retryOutput, c.retryWindow = &notice, 100*time.Millisecond
+			c.retryOutput = &notice
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "result")
 			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			started := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
 			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
-			err := c.Get(t.Context(), ref, dest)
-			if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 100ms of retries") || calls.Load() < 2 {
+			err := c.Get(ctx, ref, dest)
+			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
 				t.Fatalf("download error = %v after %d calls", err, calls.Load())
-			}
-			if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
-				t.Fatalf("retry took %s", elapsed)
 			}
 			got, err := os.ReadFile(dest)
 			entries, dirErr := os.ReadDir(dir)
@@ -274,38 +309,107 @@ func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
 	}
 }
 
-func TestRecoveredDownloadCanFinishAfterRetryWindow(t *testing.T) {
-	var calls atomic.Int64
-	body := []byte("abcdef")
-	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/ping" {
-			fmt.Fprint(w, "{}")
-			return
+type recoveryTransport func(*http.Request) (*http.Response, error)
+
+func (f recoveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCheckinHintsAfterReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := contract.WorkerSession{Machine: "m", Session: "worker"}
+		start := time.Now()
+		var calls, wakes int
+		send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/ping" {
+				return nil, io.EOF // unanswered progress check while waiting for a hint
+			}
+			var got contract.WorkerSession
+			if r.Method+" "+r.URL.Path != contract.RouteCheckinHint || r.Header.Get(contract.WorkerProtocolHeader) != contract.WorkerProtocol ||
+				json.NewDecoder(r.Body).Decode(&got) != nil || got != id {
+				t.Fatal("expected one worker session and no control data")
+			}
+			calls++
+			status, body := http.StatusOK, "false"
+			switch calls {
+			case 1:
+				return nil, io.ErrUnexpectedEOF
+			case 2:
+				if time.Since(start) < contract.IdlePeriod {
+					t.Fatal("retried a lost hint without backoff")
+				}
+				<-time.After(contract.CheckinHintWait)
+			case 3:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case 4:
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"20"}},
+					Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			case 5:
+				if time.Since(start) < 2*contract.CheckinHintWait+contract.IdlePeriod+20*time.Second {
+					t.Fatal("ignored request backoff")
+				}
+				body = "true"
+			case 6:
+				status, body = http.StatusNotFound, "{}" // older queue
+			default:
+				t.Fatal("kept trying after a downgrade")
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: send}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if calls.Add(1) == 1 {
-			w.Header().Set("Content-Length", "6")
-			w.Write(body[:3])
-			return
+		c.WatchCheckins(t.Context(), id, func() { wakes++ })
+		if calls != 6 || wakes != 1 {
+			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
 		}
-		w.Header().Set("Content-Length", "3")
-		w.Header().Set("Content-Range", "bytes 3-5/6")
-		w.WriteHeader(http.StatusPartialContent)
-		w.(http.Flusher).Flush()
-		select {
-		case <-r.Context().Done():
-		case <-time.After(150 * time.Millisecond):
-			w.Write(body[3:])
+	})
+}
+
+func TestInterruptedDownloadRecoversAfterLongQueueRestart(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		started := time.Now()
+		firstDownload := true
+		transport := recoveryTransport(func(req *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+			body := "{}"
+			switch {
+			case req.URL.Path == "/api/ping":
+			case firstDownload:
+				firstDownload = false
+				resp.ContentLength = 6
+				resp.Body = io.NopCloser(io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+				return resp, nil
+			case time.Since(started) <= 2*time.Minute:
+				resp.StatusCode = http.StatusServiceUnavailable
+			default:
+				if got := req.Header.Get("Range"); got != "bytes=3-" {
+					t.Errorf("resume range: %q", got)
+				}
+				resp.StatusCode = http.StatusPartialContent
+				resp.Header.Set("Content-Range", "bytes 3-5/6")
+				resp.ContentLength = 3
+				body = "def"
+			}
+			resp.Body = io.NopCloser(strings.NewReader(body))
+			return resp, nil
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}))
-	c.retryWindow = 100 * time.Millisecond
-	dest := filepath.Join(t.TempDir(), "result")
-	ref := contract.FileRef{SizeBytes: int64(len(body)), SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
-	if err := c.Get(t.Context(), ref, dest); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, body) {
-		t.Fatalf("download = %q, %v", got, err)
-	}
+		dest := filepath.Join(dir, "recovered")
+		ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+		if err := c.Get(ctx, ref, dest); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dest); err != nil || string(got) != "abcdef" {
+			t.Fatalf("download = %q, %v", got, err)
+		}
+	})
 }
 
 // A keyed submit whose reply is lost is replayed; the queue answers the
@@ -366,6 +470,7 @@ func TestErrorEnvelopeAndRetryAfter(t *testing.T) {
 // fakeStore is a minimal tus and blob server.
 func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]byte) {
 	blobs, partial := map[string][]byte{}, map[string][]byte{}
+	lengths := map[string]int64{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) })
 	blob := func(w http.ResponseWriter, r *http.Request) {
@@ -398,13 +503,22 @@ func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]
 	}
 	mux.HandleFunc("GET /api/files/blobs/{h}", blob)
 	mux.HandleFunc("HEAD /api/files/blobs/{h}", blob)
-	mux.HandleFunc("POST /api/files/uploads/", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(201) })
+	mux.HandleFunc("POST /api/files/uploads/", func(w http.ResponseWriter, r *http.Request) {
+		ref, ok := contract.DeclaredUpload(r.Header.Get("Upload-Metadata"), r.Header.Get("Upload-Length"))
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		lengths[ref.SHA256] = ref.SizeBytes
+		w.WriteHeader(http.StatusCreated)
+	})
 	mux.HandleFunc("HEAD /api/files/uploads/{h}", func(w http.ResponseWriter, r *http.Request) {
 		if _, done := blobs[r.PathValue("h")]; done {
 			w.WriteHeader(404)
 			return
 		}
 		w.Header().Set("Upload-Offset", strconv.Itoa(len(partial[r.PathValue("h")])))
+		w.Header().Set("Upload-Length", strconv.FormatInt(lengths[r.PathValue("h")], 10))
 	})
 	mux.HandleFunc("PATCH /api/files/uploads/{h}", func(w http.ResponseWriter, r *http.Request) {
 		h := r.PathValue("h")
@@ -413,6 +527,7 @@ func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]
 		partial[h] = append(partial[h], buf...)
 		if sum := sha256.Sum256(partial[h]); hex.EncodeToString(sum[:]) == h {
 			blobs[h] = partial[h]
+			w.Header().Set("X-Myce-Verified-Upload", h)
 		}
 		w.WriteHeader(204)
 	})
@@ -476,6 +591,17 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		err = c.Call(context.Background(), http.MethodGet, "/api/status", nil, nil)
 		if (err == nil) != ok || !ok && !errors.Is(err, contract.ErrIdentity) {
 			t.Errorf("pin %s: err %v", pin, err)
+		}
+		// The Python client can read an installation that keeps the
+		// address only in its joining file. Its CLI must use the same pin.
+		config := filepath.Join(t.TempDir(), "config.json")
+		data, _ := json.Marshal(contract.NodeConfig{JoiningFile: path})
+		if err := os.WriteFile(config, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err = FromInstalled(config)
+		if err != nil || c.base.String() != srv.URL || c.pin != pin || c.token != "fleet-token" {
+			t.Fatalf("installed joining authority: %v", err)
 		}
 	}
 }

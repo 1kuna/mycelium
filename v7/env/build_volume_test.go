@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -74,7 +76,7 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
+	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
@@ -103,6 +105,50 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	}
 }
 
+func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
+	t.Cleanup(func() {
+		if err := removeBuildStage(t.Context(), stage); err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		err := detachBuildVolume(ctx, stage, func(context.Context, string) error {
+			return syscall.EBUSY
+		})
+		if !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("persistent busy detach returned %v", err)
+		}
+		if mounted, err := mountedBuildVolume(stage, work); err != nil || !mounted {
+			t.Fatalf("busy stage did not stay mounted: mounted %v, err %v", mounted, err)
+		}
+		calls := 0
+		if err := detachBuildVolume(ctx, stage, func(ctx context.Context, path string) error {
+			calls++
+			if calls == 1 {
+				cancel()
+				return buildVolumeError("detach backing file", syscall.EBUSY)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("detach retried with a canceled context: %v", ctx.Err())
+			}
+			time.Sleep(31 * time.Second)
+			return unmountBuildVolume(ctx, path)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
+		t.Fatalf("detach returned before unmount: mounted %v, err %v", mounted, err)
+	}
+}
+
 func TestIsolatedPublishChargesSparseFilesAtLogicalSize(t *testing.T) {
 	image := t.TempDir()
 	name := filepath.Join(image, "sparse")
@@ -114,7 +160,15 @@ func TestIsolatedPublishChargesSparseFilesAtLogicalSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The copy writes every byte, so admission must charge the logical size.
-	if n, err := isolatedPublishBytes(t.Context(), image, nil); err != nil || n < logical {
-		t.Fatalf("sparse copy measured %d bytes, error %v", n, err)
+	reservation, payload, err := isolatedPublishBytes(t.Context(), image, nil)
+	if err != nil || reservation < logical || payload != logical {
+		t.Fatalf("sparse copy reserved %d for %d bytes, error %v", reservation, payload, err)
+	}
+	// The marker counts only file contents, while the reservation includes
+	// metadata and rounds the final relocated file up to a block.
+	changes := map[string][]byte{"sparse": []byte("new")}
+	resized, payload, err := isolatedPublishBytes(t.Context(), image, changes)
+	if err != nil || resized != reservation-logical+(16<<10) || payload != 3 {
+		t.Fatalf("relocated copy reserved %d for %d bytes, error %v", resized, payload, err)
 	}
 }

@@ -45,7 +45,7 @@ func (r *registryRunner) Start(ctx context.Context, spec contract.ProcessSpec) (
 		return nil, err
 	}
 	p := &scriptedProc{done: make(chan contract.Exit, 1)}
-	p.end(0)
+	p.end(contract.Exit{})
 	return p, nil
 }
 
@@ -191,7 +191,7 @@ wheels = [
 			// A restored selection must not replace an image still serving
 			// another attempt. Its original verified wheel is cached too.
 			runner.plan = firstPlan
-			cache.public.holdPublic(firstKey)
+			cache.public.hold(firstKey)
 			restored, err := cache.Prepare(t.Context(), req)
 			cache.public.Release(firstKey)
 			if err != nil || restored.Key != firstKey || retained != firstKey {
@@ -235,7 +235,9 @@ func TestNativeRegistryWheelSelection(t *testing.T) {
 	}
 	root := t.TempDir()
 	recipe := pythonRequirements("cryptography==45.0.7\n")
-	recipe.Python = run(t, root, "python3", "-c", "import platform; print(platform.python_version())")
+	// The withdrawal test needs both the cp37 and cp311 ABI3 wheels.
+	// An older system Python can select only the first one.
+	recipe.Python = "3.12"
 	recipe.Key = publicRecipeKey(recipe)
 	sweep := &sweeper{}
 	prepare := func(runner contract.Runner) marker {

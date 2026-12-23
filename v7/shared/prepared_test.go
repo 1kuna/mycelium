@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/confchange"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
@@ -59,15 +61,20 @@ func (m *rehearsalMember) reopen(t *testing.T) {
 
 func newRehearsalMember(t *testing.T, id uint64) *rehearsalMember {
 	t.Helper()
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
+	path := filepath.Join(t.TempDir(), "raft.db")
+	if err := bootstrapLog(logPaths(path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}); err != nil {
+		t.Fatal(err)
+	}
+	return openRehearsalMember(t, path, id)
+}
+
+func openRehearsalMember(t *testing.T, path string, id uint64) *rehearsalMember {
+	t.Helper()
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &rehearsalMember{root: root, member: id, projection: t.TempDir(), path: filepath.Join(dir, "raft.db"), preparedMember: &preparedMember{}}
-	if err := bootstrapLog(logPaths(m.path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}); err != nil {
-		t.Fatal(err)
-	}
+	m := &rehearsalMember{root: root, member: id, projection: t.TempDir(), path: path, preparedMember: &preparedMember{}}
 	m.reopen(t)
 	m.replay = m.executeFixture
 	t.Cleanup(func() {
@@ -93,8 +100,11 @@ func (m *rehearsalMember) executeFixture(ctx context.Context, in command.Input, 
 }
 
 func (m *rehearsalMember) stage(ctx context.Context, b paged.Binding, input *io.SectionReader, steps uint64) (paged.Seal, error) {
+	if err := m.data.PrepareIndex(ctx); err != nil {
+		return paged.Seal{}, err
+	}
 	for {
-		seal, done, err := m.data.Step(ctx, b, steps, func(batch *paged.Batch, c *paged.Cursor) (bool, error) {
+		seal, done, err := m.data.StepIndexed(ctx, b, steps, func(batch *paged.Batch, c *paged.Cursor) (bool, error) {
 			return true, batch.Put(paged.Key{Space: paged.Receipt, Seq: b.Next.Sequence}, 0, input.Size(), input)
 		})
 		if err != nil || done {
@@ -548,6 +558,10 @@ func TestCheckpointInterruption(t *testing.T) {
 	if err := a.applyCommitted(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
+	// Applying a command must never run local collection.
+	if n := a.data.Stats().Reclaims; n != 0 {
+		t.Fatalf("applied command ran %d pieces of collection", n)
+	}
 	// The file reached disk, but compaction did not commit.
 	if _, err := a.data.SaveAt(ctx, a.root); err != nil {
 		t.Fatal(err)
@@ -662,4 +676,179 @@ func TestPreparationAbandonedOnElection(t *testing.T) {
 	if err := b.log.compact(t.Context(), b.data); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The rehearsal drives Ready and Advance synchronously so tests can stop
+// between durability steps. Serving members use asyncStorage.
+func newCommandOwner(ctx context.Context, id uint64, log *logStore, m *preparedMember) (*commandOwner, error) {
+	if log.segments == nil || m.files != log.segments || m.replay == nil {
+		return nil, ErrInvalidBootstrap
+	}
+	if err := log.recoverApplied(ctx, m.data); err != nil {
+		return nil, err
+	}
+	return makeCommandOwner(id, log, m, log, false)
+}
+
+func (o *commandOwner) order(fence func() error) error {
+	r := o.pending
+	status := o.raw.BasicStatus()
+	if r == nil || status.RaftState != raft.StateLeader || status.Commit != o.log.last {
+		return ErrUnavailable
+	}
+	if r.resolved {
+		return ErrUnavailable
+	}
+	pin, err := o.member.files.pin(r.descriptor)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	return o.orderPinned(pin, fence)
+}
+
+func (o *commandOwner) change(change pb.ConfChangeV2, verified map[uint64]paged.Root) error {
+	root := o.member.data.Current()
+	status := o.raw.BasicStatus()
+	if o.pending != nil || status.RaftState != raft.StateLeader || root.Term != status.Term || root.Index != status.Commit || status.Commit != o.log.last {
+		return ErrUnavailable
+	}
+	if err := o.checkChange(change, root, verified); err != nil {
+		return err
+	}
+	return o.raw.ProposeConfChange(change)
+}
+
+// A caught-up Raft log alone does not prove a replacement voter can
+// serve the prefix. Require its independently verified applied root too.
+func (o *commandOwner) checkChange(change pb.ConfChangeV2, base paged.Root, verified map[uint64]paged.Root) error {
+	if change.Size() > maxConfigBytes {
+		return ErrInvalidBootstrap
+	}
+	current := o.log.conf
+	changer := confchange.Changer{Tracker: tracker.MakeProgressTracker(16, maxDecisionBytes), LastIndex: base.Index}
+	cfg, progress, err := confchange.Restore(changer, current)
+	if err != nil {
+		return err
+	}
+	changer.Tracker.Config, changer.Tracker.Progress = cfg, progress
+	for _, step := range change.Changes {
+		if step.NodeID == 0 || raft.IsLocalMsgTarget(step.NodeID) {
+			return ErrInvalidBootstrap
+		}
+		if step.Type == pb.ConfChangeAddNode {
+			if !slices.Contains(current.Learners, step.NodeID) || verified[step.NodeID] != base || o.raw.Status().Progress[step.NodeID].Match < base.Index {
+				return ErrUnavailable
+			}
+		}
+	}
+	switch {
+	case change.LeaveJoint():
+		cfg, progress, err = changer.LeaveJoint()
+	case change.Transition == pb.ConfChangeTransitionJointExplicit:
+		cfg, progress, err = changer.EnterJoint(false, change.Changes...)
+	case change.Transition == pb.ConfChangeTransitionAuto && len(change.Changes) == 1:
+		cfg, progress, err = changer.Simple(change.Changes...)
+	default:
+		return ErrInvalidBootstrap
+	}
+	if err != nil {
+		return err
+	}
+	changer.Tracker.Config, changer.Tracker.Progress = cfg, progress
+	return verifyMembership(changer.Tracker.ConfState(), base.Index+1)
+}
+
+func (o *commandOwner) apply(ctx context.Context, e pb.Entry) error {
+	base := o.member.data.Current()
+	if e.Index != base.Index+1 || e.Index > o.log.hard.Commit {
+		return paged.ErrBase
+	}
+	var err error
+	if e.Type == pb.EntryNormal && len(e.Data) > 0 {
+		err = o.member.applyCommitted(ctx, e)
+	} else {
+		err = o.log.applyMetadata(ctx, o.member.data, e, o.raw.ApplyConfChange)
+	}
+	if err != nil {
+		return err
+	}
+	if r := o.pending; r != nil && e.Index >= r.want.Index {
+		o.pending = nil
+	}
+	return nil
+}
+
+// The owner fences the recipient for snapshot admission. Consume this
+// Ready before stepping another message, so a later append cannot share
+// the snapshot's durability acknowledgement. The authenticated metadata
+// and bulk reader come from separate lanes.
+func (o *commandOwner) acceptSnapshot(ctx context.Context, msg pb.Message, src io.Reader, send func(pb.Message) error) error {
+	status := o.raw.BasicStatus()
+	if msg.Type != pb.MsgSnap || msg.Snapshot == nil || msg.To != status.ID || msg.From == 0 || msg.Term < status.Term || o.raw.HasReady() {
+		return ErrUnavailable
+	}
+	boundary, err := checkpointRoot(*msg.Snapshot)
+	if err != nil || boundary.Cluster != o.member.data.Current().Cluster || boundary.Term > msg.Term {
+		return errors.Join(err, paged.ErrBase)
+	}
+	if err := o.raw.Step(msg); err != nil {
+		return err
+	}
+	if !o.raw.HasReady() {
+		return nil
+	}
+	rd := o.raw.Ready()
+	if raft.IsEmptySnap(rd.Snapshot) {
+		// A matching suffix or a redundant snapshot can advance commit
+		// without installing a new generation.
+		if err := o.log.persist(rd); err != nil {
+			return err
+		}
+	} else {
+		if err := o.log.installCheckpoint(ctx, o.member.data, rd, boundary, src); err != nil {
+			return err
+		}
+		o.log.conf = rd.Snapshot.Metadata.ConfState
+		o.pending = nil
+	}
+	for _, entry := range rd.CommittedEntries {
+		if err := o.apply(ctx, entry); err != nil {
+			return err
+		}
+	}
+	for _, response := range rd.Messages {
+		if err := send(response); err != nil {
+			return err
+		}
+	}
+	o.raw.Advance(rd)
+	return nil
+}
+
+// Save verifies and syncs the file before returning. Pin that exact
+// generation by name before the prefix can disappear from the log.
+func (s *logStore) compact(ctx context.Context, data *paged.Store) error {
+	snap, err := s.saveCheckpoint(ctx, data)
+	if err != nil {
+		return err
+	}
+	return s.recordCheckpoint(snap, s.hard, false)
+}
+
+// repairCommitted runs only with the owner stopped. Raft ignores a
+// MsgSnap at or below commit. Verify the peer's image against the
+// recipient's own committed prefix and preserve its vote and log.
+func (s *logStore) repairCommitted(ctx context.Context, data *paged.Store, snap pb.Snapshot, src io.Reader) error {
+	expected, err := checkpointRoot(snap)
+	if err != nil {
+		return err
+	}
+	if err := s.conf.Equivalent(snap.Metadata.ConfState); err != nil {
+		return err
+	}
+	if err := s.matchCommitted(expected); err != nil {
+		return err
+	}
+	return data.InstallCommitted(ctx, src, expected)
 }

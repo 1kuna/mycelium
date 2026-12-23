@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -32,16 +33,15 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	RemoveFenced func(context.Context, SweepTarget) error
-	DB           string // SQLite path
-	Clock        contract.Clock
-	Blobs        contract.Blobs                               // Stat outside the lock only
-	CheckInputs  func(context.Context, contract.Spec) []error // outside the lock only
-	Planner      contract.Planner
-	Learn        func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
-	Variants     contract.VariantCompiler
-	Portability  contract.JobPortabilityFunc
-	Register     func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	DB          string // SQLite path
+	Clock       contract.Clock
+	Blobs       contract.Blobs                               // Stat outside the lock only
+	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
+	Planner     contract.Planner
+	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
+	Variants    contract.VariantCompiler
+	Portability contract.JobPortabilityFunc
+	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
 	// submitted; keyed bindings imported from r6.77 are matched by it.
 	LegacyFingerprint func(contract.Spec) string
@@ -57,22 +57,26 @@ const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
 type Queue struct {
-	liveDemand map[string]string // pinned live column on a private command image
-	cfg        Config
-	db         *store.DB
-	clock      contract.Clock
+	checkinHints
+	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
+	legacyResume    bool           // only unversioned replicated grants and delivery
+	buildTiers      map[string]int // current competing recipes on a private check-in image
+	cfg             Config
+	db              *store.DB
+	clock           contract.Clock
 
 	mu           queueLock
 	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
+	planInputs   map[string]*liveJob
 	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
 	specRefusals map[string]*contract.APIError // job -> why the variant compiler refuses its spec
 	attempts     map[string]*store.Attempt     // attempts not yet proven released
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
-	extensionUse map[string]time.Time          // digest -> last completed production attempt
+	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
@@ -90,6 +94,9 @@ type Queue struct {
 	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep        sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore  time.Time         // index cutoff of the active sweep
+
+	planPolicyRevision uint64
+	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
 
@@ -182,7 +189,8 @@ type machine struct {
 	gaps     []time.Duration
 	ready    []string
 	cached   []string
-	reported int // attempts listed by the last check-in
+	round    uint64 // committed worker receipt
+	reported int    // attempts listed by the last check-in
 	lost     bool
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
@@ -215,7 +223,7 @@ func queueImage(cfg Config) *Queue {
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
-		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
+		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
@@ -324,7 +332,7 @@ func claimStateRoot(dir, dbName string) error {
 
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
-		j.MemoryRecipe = memoryRecipe(j.Spec)
+		j.MemoryRecipe = j.Spec.MemoryRecipe()
 		q.jobs[j.ID] = j
 		return nil
 	}); err != nil {
@@ -412,9 +420,7 @@ func (q *Queue) load(tx *store.Tx) error {
 	}); err != nil {
 		return err
 	}
-	if err := tx.ProductionExtensionUses(q.clock.Now().Add(-extensionProductionRetention), q.recordExtensionUse); err != nil {
-		return err
-	}
+
 	if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
 		var u store.Use
 		err := json.Unmarshal(data, &u)
@@ -429,6 +435,11 @@ func (q *Queue) load(tx *store.Tx) error {
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
+	approvals, err := loadApprovals(tx)
+	if err != nil {
+		return err
+	}
+	q.approvals = approvals
 	var doc store.PolicyDoc
 	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 		return err
@@ -443,7 +454,9 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	for id, j := range q.jobs {
-		q.compile(id, j.Spec)
+		if !pipelineTask(j) {
+			q.compile(id, j.Spec)
+		}
 	}
 	return nil
 }
@@ -452,7 +465,10 @@ func (q *Queue) load(tx *store.Tx) error {
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
-	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	v, err := q.compileVariants(s, q.extensionFor(s))
+	if s.AuthoringOrigin == "pipeline_replica" {
+		v = contract.ResidentVariants(v)
+	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
@@ -463,6 +479,16 @@ func (q *Queue) compile(id string, s contract.Spec) {
 		}
 		q.specRefusals[id] = e
 	}
+}
+
+// Committed quorum decisions used only the extension's own minimums.
+// Current placement also enforces the minimums on the submitted job.
+func (q *Queue) compileVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+	if q.legacyPlacement && x != nil {
+		s.Needs.MinCPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB = 0, 0, 0
+		s.Disk = nil
+	}
+	return q.cfg.Variants(s, x)
 }
 
 func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
@@ -517,6 +543,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	granted         []contract.WorkerSession // notify only after publication
 	frontier        *[]jobTask
 	family          *familyFold
 	q               *Queue
@@ -529,6 +556,7 @@ type txn struct {
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
+	observed        []contract.AttemptRef
 	see             []contract.FileRef
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
@@ -536,9 +564,9 @@ type txn struct {
 	custody         *custodyEffects       // detached, paged transaction
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
-	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
-	reportFence     string    // a check-in, sleep or removal also changes volatile state for this machine
-	replanRAM       string    // machine that retired a superseded grant in this transaction
+	checkinEvidence contract.Sample // incoming sample, still unpublished during reconciliation
+	reportFence     string          // a check-in, sleep or removal also changes volatile state for this machine
+	replanRAM       string          // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
 }
@@ -549,8 +577,9 @@ type txn struct {
 type queueView struct {
 	pin *paged.View
 	*Queue
-	read     func(func(*store.Tx) error) error
-	finished *finishedJobs // terminal job index of a pinned member view
+	read        func(func(*store.Tx) error) error
+	finished    *finishedJobs // terminal job index of a pinned member view
+	statusPeaks *statusPeakIndex
 }
 
 // decision uses the same policy with immediate standalone commits or
@@ -583,6 +612,7 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.install()
+	q.wake(w.granted)
 	return nil
 }
 
@@ -844,18 +874,13 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !ok || w.before[id].State == "" {
+			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id].State == "") {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j
 		}
 	}
 	for id, a := range w.attempts {
-		if a.StartedAt != nil && a.EndedAt != nil {
-			if j := w.view(a.Ref.Job); j != nil && j.Spec.Class == "production" {
-				q.recordExtensionUse(j.Spec.ExtensionDigest, *a.EndedAt)
-			}
-		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {
@@ -921,6 +946,7 @@ func (q *Queue) publish(c store.Commit) {
 			}
 		}
 	}
+	q.placementVersion.Add(1)
 	q.lastSeq = c.Seq
 	for s := range q.subs {
 		if s.lagging {
@@ -945,19 +971,21 @@ func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
 // queue closes.
-func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
 	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
-		return nil, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
+		return contract.EventStream{}, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
 	upTo := q.lastSeq
 	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
+	ended := make(chan error, 1)
 	go func() {
 		defer close(out)
+		defer close(ended)
 		defer func() {
 			q.evmu.Lock()
 			delete(q.subs, s)
@@ -978,6 +1006,9 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 			// What live didn't carry, up to upTo, is in the change log.
 			if after < upTo {
 				if err := q.db.VisitChanges(ctx, after, upTo, send); err != nil {
+					if ctx.Err() == nil {
+						ended <- err
+					}
 					return
 				}
 				after = upTo
@@ -1012,7 +1043,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 			}
 		}
 	}()
-	return out, nil
+	return contract.EventStream{Events: out, Errors: ended}, nil
 }
 
 // events maps one commit to the public event stream.

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -20,7 +21,6 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
-	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/store"
 )
 
@@ -38,28 +38,12 @@ type submissionInput struct {
 
 // Bind once to the exact base. A replayed submission key takes precedence
 // over registration and compilation failures, just as in Queue.Submit.
-func (s *submissionInput) bindRegistration(v *paged.View) error {
+func (s *submissionInput) bindRegistration(v *paged.View, registered *extensionRows) error {
 	ext, err := resolveExtension(&s.spec, func(name, version string) (string, error) {
 		if version == "" {
 			return store.LatestRegistration(v, name)
 		}
-		var c paged.Cursor
-		var digest bytes.Buffer
-		for {
-			var more bool
-			err := v.ReadStep(func(step *paged.View) error {
-				var mask uint8
-				var err error
-				mask, more, err = store.MatchNext(step, store.Extensions, &c, [2]string{"name", name}, [2]string{"version", version})
-				if err != nil || mask != 3 {
-					return err
-				}
-				return store.CopyColumn(step, store.Extensions, store.RowNumber(c.After), "id", &digest)
-			})
-			if err != nil || !more || digest.Len() != 0 {
-				return digest.String(), err
-			}
-		}
+		return registered.digest(v, name, version)
 	}, func(digest string) (*contract.Extension, error) { return demandExtension(v, digest) })
 	if errors.Is(err, paged.ErrMissing) {
 		err = unknownExtension(s.spec)
@@ -91,7 +75,10 @@ func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source
 		return err
 	}
 	if s.files == nil {
-		s.files = quietsql.Open("")
+		s.files, err = sql.Open("sqlite", "")
+		if err != nil {
+			return err
+		}
 		s.files.SetMaxOpenConns(1)
 		if _, err := s.files.ExecContext(ctx, "PRAGMA cache_size=-2048; PRAGMA max_page_count=65536; CREATE TABLE files(g INTEGER, name BLOB, ref BLOB NOT NULL, PRIMARY KEY(g,name)) WITHOUT ROWID"); err != nil {
 			return err
@@ -436,7 +423,7 @@ func (s *submissionInput) identities(ctx context.Context, r contract.SubmitReque
 		}
 		s.legacy = hex.EncodeToString(sum[:])
 	}
-	folded.SubmissionKey, folded.AuthoringOrigin = "", ""
+	folded.SubmissionKey, folded.AuthoringOrigin, folded.JobPriority = "", "", ""
 	raw, err := json.Marshal(folded)
 	if err != nil {
 		return [32]byte{}, err
@@ -462,12 +449,52 @@ func pieceNumber(f *contract.FanOut, key string) uint64 {
 	return 0
 }
 
+// submissionReader collapses runs of formatting whitespace before the
+// decoder charges its window. Keep one separator so invalid tokens like
+// 1 2 cannot turn into 12. Quoted values pass through byte for byte.
+type submissionReader struct {
+	src                    io.Reader
+	quoted, escaped, space bool
+}
+
+func (r *submissionReader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.src.Read(p)
+		kept := 0
+		for _, ch := range p[:n] {
+			if r.quoted {
+				switch {
+				case r.escaped:
+					r.escaped = false
+				case ch == '\\':
+					r.escaped = true
+				case ch == '"':
+					r.quoted = false
+				}
+			} else {
+				space := ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t'
+				if space && r.space {
+					continue
+				}
+				r.space = space
+				r.quoted = ch == '"'
+			}
+			p[kept] = ch
+			kept++
+		}
+		if kept > 0 || n == 0 || err != nil {
+			return kept, err
+		}
+	}
+}
+
 func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body io.Reader) (*adminCommand, error) {
 	// Check the exact bytes decoded, including padding, even if the
 	// underlying ReaderAt changes after the transport pass.
 	h := sha256.New()
 	h.Write(fields)
-	source := &io.LimitedReader{R: io.TeeReader(body, h), N: 32 * paged.PageSize}
+	formatted := &submissionReader{src: bufio.NewReaderSize(io.TeeReader(body, h), paged.PageSize)}
+	source := &io.LimitedReader{R: formatted, N: 32 * paged.PageSize}
 	d := json.NewDecoder(source)
 	d.DisallowUnknownFields()
 	tok, err := d.Token()
@@ -557,7 +584,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	}
 	// Validate the bounded request once per opening of the verified spool.
 	// A bound key still wins over preflight errors in start.
-	s.spec, err = prepare(s.submitted)
+	s.spec, err = s.submitted.PrepareJob()
 	s.preflight = contract.ValidationErrors(s.preflight, err)
 	s.declared = slices.Sorted(maps.Keys(s.submitted.Outputs))
 	s.shared = slices.Sorted(maps.Keys(s.submitted.SharedInputs))
@@ -610,6 +637,14 @@ func loadWorkerJob(v *paged.View, id string) (*pagedJob, error) {
 }
 
 func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error) {
+	j, err := expandJobSource(v, j, includeFiles, nil)
+	if err != nil {
+		return nil, err
+	}
+	return restoreJobDetails(v, j, includeFiles, nil, nil)
+}
+
+func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **store.Job) (*pagedJob, error) {
 	if j.ProjectRef != 0 && j.SpecRef == 0 {
 		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
 			return nil, err
@@ -633,6 +668,10 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 			spec = source.Spec
 			spec.Files = nil
 			(*store.PagedJob)(j).Restore(source)
+			if original != nil {
+				source.Spec = contract.Spec{}
+				*original = &source
+			}
 			if !includeFiles && j.PauseRef != 0 && j.Pause != nil {
 				j.Pause.Reason = ""
 			}
@@ -641,7 +680,7 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 				return nil, err
 			}
 			for name, shared := range spec.SharedInputs {
-				if len(shared.Manifest) == 0 {
+				if len(shared.Manifest) == 0 || pipelineResident(&j.Job) {
 					continue
 				}
 				var group uint64
@@ -684,23 +723,35 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 		}
 		j.Spec = spec
 	}
-	if includeFiles && j.TargetRef != 0 && j.SpecRef < 1<<63 {
+	return j, nil
+}
+
+type readManifest func(paged.Key) (contract.FileManifest, error)
+
+func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pagedJob, manifest readManifest) (*pagedJob, error) {
+	if manifest == nil {
+		manifest = func(key paged.Key) (contract.FileManifest, error) { return readFileRange(v, key) }
+	}
+	if includeFiles && j.TargetRef != 0 && j.Notify == "" {
 		var target bytes.Buffer
 		if err := v.Copy(paged.Key{Space: paged.Target, Owner: j.TargetRef}, &target); err != nil {
 			return nil, err
 		}
 		j.Notify = strings.TrimPrefix(target.String(), j.Spec.Project+"/")
 	}
-	if includeFiles && j.PauseRef != 0 && j.Pause != nil {
-		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
+	if includeFiles {
+		if err := restoreReport(v, j); err != nil {
 			return nil, err
 		}
-	}
-	if j.Yielded && j.Pause != nil {
+	} else if j.Yielded && j.Pause != nil {
 		j.Reason = j.Pause.Reason
 	}
-	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
-		files, err := readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
+	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil && prior != nil && prior.CheckpointRef == j.CheckpointRef && prior.Checkpoint != nil {
+		checkpoint := *j.Checkpoint
+		checkpoint.Files = prior.Checkpoint.Files
+		j.Checkpoint = &checkpoint
+	} else if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
+		files, err := manifest(paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
 		if err != nil {
 			return nil, err
 		}
@@ -708,7 +759,9 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 			j.Checkpoint.Files = files
 		}
 	}
-	if includeFiles && j.OutputRef != 0 {
+	if includeFiles && j.OutputRef != 0 && prior != nil && prior.OutputRef == j.OutputRef {
+		j.Outputs = prior.Outputs
+	} else if includeFiles && j.OutputRef != 0 {
 		files, err := readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
 		if err != nil {
 			return nil, err
@@ -719,27 +772,45 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 		if j.Dependency == nil {
 			return nil, paged.ErrCorrupt
 		}
-		files, err := readFileRange(v, paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
+		if prior != nil && prior.DependencyRef == j.DependencyRef && prior.Dependency != nil {
+			dependency := *j.Dependency
+			dependency.Files = prior.Dependency.Files
+			j.Dependency = &dependency
+			return j, nil
+		}
+		files, err := manifest(paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
 		if err != nil {
 			return nil, err
 		}
 		j.Dependency.Files = files
 	}
-	if includeFiles && j.Missing != nil {
+	return j, nil
+}
+
+func restoreReport(v *paged.View, j *pagedJob) error {
+	if j.PauseRef != 0 && j.Pause != nil {
+		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
+			return err
+		}
+	}
+	if j.Yielded && j.Pause != nil {
+		j.Reason = j.Pause.Reason
+	}
+	if j.Missing != nil {
 		reason, err := missingReason(v, *j.Missing)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		j.Reason = reason
 	}
-	if includeFiles && j.FamilyRef != 0 {
+	if j.FamilyRef != 0 {
 		reason, holds, err := familyReport(v, j.FamilyRef, len(j.Children))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		j.Reason, j.PieceHolds = reason, holds
 	}
-	return j, nil
+	return nil
 }
 
 func familyReport(v *paged.View, ref uint64, total int) (string, []contract.PieceHold, error) {
@@ -770,21 +841,21 @@ func familyReport(v *paged.View, ref uint64, total int) (string, []contract.Piec
 	return reason, holds, nil
 }
 
+func controlJobKey(v *paged.View, id string) (paged.Key, error) {
+	key, err := store.PagedData(v, store.Jobs, id)
+	if err != nil {
+		return paged.Key{}, err
+	}
+	return store.LiveJobData(v, store.RowNumber(key))
+}
+
 func loadControl(v *paged.View, id string) (*pagedJob, error) {
-	var j pagedJob
-	k, err := store.PagedData(v, store.Jobs, id)
+	key, err := controlJobKey(v, id)
 	if err != nil {
 		return nil, err
 	}
-	index := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
-	projection, err := v.Seek(index)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	if projection.Key == index {
-		k = index
-	}
-	if err := readJSON(v, k, &j); err != nil {
+	var j pagedJob
+	if err := readJSON(v, key, &j); err != nil {
 		return nil, err
 	}
 	if j.ID != id {
@@ -1086,6 +1157,22 @@ func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool
 			if err := putJSON(s.tx.Batch(), key, m.destination); err != nil {
 				return false, err
 			}
+			if s.req.control != nil && s.req.dependencies[s.DependencyRef] != nil {
+				name := m.destination.Name
+				if m.destination.NameRef != nil {
+					var names []string
+					if validate {
+						names = s.req.value.(*submissionInput).mapped
+					} else if job := s.req.control.byID[j.ID]; job != nil {
+						names = job.mappings
+					}
+					if c.Ordinal >= uint64(len(names)) {
+						return false, paged.ErrCorrupt
+					}
+					name = names[c.Ordinal]
+				}
+				s.req.dependencies[s.DependencyRef][name] = ref
+			}
 		}
 	}
 	c.Declared = false
@@ -1221,7 +1308,7 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 	}
 	if row.GrantRef != 0 {
 		var a store.Attempt
-		if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 1}, &a); err != nil {
+		if err := readWorkerJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 3}, &a); err != nil {
 			return nil, err
 		}
 		row.Machine, row.Variant = a.Machine, a.VariantKey
@@ -1233,33 +1320,94 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 			row.Platform, row.Fingerprint = m.Inventory.KindFor(a.Target), m.Inventory.Fingerprint
 		}
 	}
-	j, err := loadJob(v, row.Job)
-	if err != nil {
-		return nil, err
-	}
-	if row.MemoryWork != "" || len(row.Peaks) > 0 {
-		j.Spec.Files = contract.FileManifest{}
-		if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
-			j.Spec.Files[name] = ref
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		row.MemoryWork = memoryWork(&j.Job)
-	}
-	if j.Parent != "" {
-		j, err = loadJob(v, j.Parent)
+	if !isWorkRecipe(row.Work) || row.MemoryWork == "" && len(row.Peaks) > 0 {
+		recipes, err := readObservationRecipes(v, row.Job)
 		if err != nil {
 			return nil, err
 		}
+		row.Work = recipes.work
+		if len(row.Peaks) > 0 {
+			row.MemoryWork = recipes.memory
+		}
 	}
-	j.Spec.Files = contract.FileManifest{}
-	if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
-		j.Spec.Files[name] = ref
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	row.Work = siblingRecipe(j.Spec)
+
 	return json.Marshal(row.Observation)
+}
+
+// Preparation may expand immutable manifests. The result carried into
+// the writer is always two recipe keys.
+func readObservationRecipes(v *paged.View, job string) (observationRecipes, error) {
+	j, err := loadJob(v, job)
+	if err != nil {
+		return observationRecipes{}, err
+	}
+	manifests := planManifests{}
+	if j.SpecRef != 0 {
+		j.Spec.Files, err = manifests.files(v, j)
+		if err != nil {
+			return observationRecipes{}, err
+		}
+	}
+	if j.Parent == "" {
+		return observationRecipes{j.Spec.SiblingRecipe(), memoryWork(&j.Job)}, nil
+	}
+	memory := memoryWork(&j.Job)
+	parent, err := loadJob(v, j.Parent)
+	if err != nil {
+		return observationRecipes{}, err
+	}
+	if parent.SpecRef != 0 {
+		parent.Spec.Files, err = manifests.files(v, parent)
+		if err != nil {
+			return observationRecipes{}, err
+		}
+	}
+	return observationRecipes{parent.Spec.SiblingRecipe(), memory}, nil
+}
+
+func (e *executor) primeImportedRecipes(v *paged.View) error {
+	imported := map[contract.AttemptRef]observationRecipes{}
+	byJob := map[string]observationRecipes{}
+	var after paged.Key
+	for {
+		var key paged.Key
+		err := v.ReadStep(func(step *paged.View) error {
+			var err error
+			after, key, err = store.NextLiveAttempt(step, after)
+			return err
+		})
+		if err == io.EOF {
+			e.importedRecipes.Store(&imported)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if key == (paged.Key{}) {
+			continue
+		}
+		var a store.PagedAttempt
+		if err := readWorkerJSON(v, key, &a); err != nil {
+			return err
+		}
+		if a.WorkRecipe != "" {
+			continue
+		}
+		recipes, ok := byJob[a.Ref.Job]
+		if !ok {
+			recipes, err = readObservationRecipes(v, a.Ref.Job)
+			if errors.Is(err, paged.ErrMissing) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			byJob[a.Ref.Job] = recipes
+		}
+		imported[a.Ref] = recipes
+	}
+}
+
+func importedRecipesPending() error {
+	return apiErr(503, "queue_initializing", "the queue is restoring the recipe for this imported attempt; retry the report")
 }

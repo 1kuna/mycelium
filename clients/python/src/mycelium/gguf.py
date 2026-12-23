@@ -28,7 +28,7 @@ TARGETS = [
 
 
 def check_shards(names, quantization):
-    """Require one complete GGUF in load order, including for pinned drafts."""
+    """Require one complete GGUF in load order and return its unquantized name."""
     base = None
     for index, name in enumerate(names, 1):
         match = _WEIGHT.fullmatch(name)
@@ -39,6 +39,7 @@ def check_shards(names, quantization):
         base = match["base"]
     if not names:
         raise ValueError("expected a complete set of GGUF shards")
+    return base[:-(len(quantization) + 1)]
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,16 @@ class Model:
         return cls(body["model"], repo[1], body["revision"], context, quant)
 
     async def resolve(self):
+        return self.select(await self.revision_info())
+
+    async def revision_info(self):
         from aiohttp import ClientError, ClientSession, ClientTimeout
 
+        # Private manifests may pin other publishers. The public request
+        # parser still enforces its own allowlist. The Hub origin is fixed.
+        if (".." in self.repo or not re.fullmatch(r"[a-zA-Z0-9][\w.-]{0,95}/[a-zA-Z0-9][\w.-]{0,95}", self.repo, re.ASCII)
+                or not re.fullmatch("[0-9a-f]{40}", self.revision)):
+            raise Refusal(400, "invalid_source", "use a public owner/repository and full revision")
         url = f"https://huggingface.co/api/models/{self.repo}/revision/{self.revision}?blobs=true"
         try:
             async with ClientSession(timeout=ClientTimeout(total=30)) as session:
@@ -84,22 +93,27 @@ class Model:
                         data.extend(chunk)
                         if len(data) > 8 << 20:
                             raise Refusal(422, "unsupported_model", "model metadata exceeds 8 MiB")
-            return self.select(json.loads(data))
+            return json.loads(data)
         except (ClientError, asyncio.TimeoutError, OSError, ValueError, RecursionError) as exc:
             raise Refusal(503, "hub_unavailable", "could not read the pinned model metadata") from exc
 
     def select(self, info):
+        source = self.pins(info, check_context=True)
+        return {"repo": self.repo, "revision": self.revision, "files": [p["name"] for p in source["files"]]}
+
+    def pins(self, info, *, check_context=False):
+        """Resolve publisher file identities independently of the Hub's estimated window."""
         if (not isinstance(info, dict) or info.get("id") != self.repo or info.get("sha") != self.revision
                 or info.get("private") is not False or info.get("gated") or info.get("disabled")
                 or not isinstance(info.get("siblings"), list)):
             raise Refusal(422, "revision_mismatch", "the Hub did not confirm that public repository and commit")
-        gguf = info.get("gguf")
-        limit = gguf.get("context_length") if isinstance(gguf, dict) else None
-        if type(limit) is not int or limit <= 0:
-            raise Refusal(422, "unsupported_model", "use a GGUF repository with a native context length")
-        if self.context > limit:
-            raise Refusal(409, "context_capacity", "requested context exceeds the native limit", max_context=limit)
-
+        if check_context:
+            gguf = info.get("gguf")
+            limit = gguf.get("context_length") if isinstance(gguf, dict) else None
+            if type(limit) is not int or limit <= 0:
+                raise Refusal(422, "unsupported_model", "use a GGUF repository with a native context length")
+            if self.context > limit:
+                raise Refusal(409, "context_capacity", "requested context exceeds the native limit", max_context=limit)
         groups = {}
         for item in info["siblings"]:
             name = item.get("rfilename") if isinstance(item, dict) else None
@@ -126,7 +140,9 @@ class Model:
                     or lfs["size"] != item.get("size") or not isinstance(lfs.get("sha256"), str)
                     or not re.fullmatch("[0-9a-f]{64}", lfs["sha256"])):
                 raise Refusal(422, "unverified_weights", "every GGUF shard needs a size and SHA-256")
-        return {"repo": self.repo, "revision": self.revision, "files": files}
+        return dict(repo=self.repo, revision=self.revision, quantization=parts[0][0]["quant"].upper(),
+                    files=[dict(name=item["rfilename"], size_bytes=item["lfs"]["size"],
+                                sha256=item["lfs"]["sha256"]) for _, item in parts])
 
 
 def pool_room(sample):

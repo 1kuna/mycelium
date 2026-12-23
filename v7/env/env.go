@@ -22,12 +22,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"maps"
-	"math"
+	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +38,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -46,12 +50,14 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
-	// DevVolumeProbe runs the mounted part of a disposable inventory
-	// probe in a process that owns the volume through detach.
+	// A disposable worker has no successor to clean up an interrupted
+	// mount. Its probe process owns the volume through detach and removal.
 	DevVolumeProbe func(context.Context, string) error
+	DevViewProbe   func(context.Context, ViewProbe) error
 
 	root            string
 	run             contract.Runner
+	replayGrant     time.Time // only for a recovered attempt's private installers
 	sweep           contract.Sweeper
 	clock           contract.Clock
 	public          *Cache
@@ -69,10 +75,13 @@ type Cache struct {
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
 	mu           sync.Mutex
 	inUse        map[string]int
+	usersChanged chan struct{}
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
-	buildTools   *Cache // pinned tools shared by public and project image builds
+	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
+
+	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
 	viewMu      sync.Mutex // serializes capability proofs
 	viewStorage []viewStorage
@@ -104,6 +113,7 @@ type marker struct {
 	Variables           map[string]string `json:"variables,omitempty"` // exact values; {root} is the environment dir
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
+	PrepareID           string            `json:"prepare_id,omitempty"`
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
@@ -115,10 +125,11 @@ type marker struct {
 
 // check records one passed qualification and what it ran against.
 type check struct {
-	Extension string            `json:"extension"`      // digest
-	Variant   string            `json:"variant"`        // contract.VariantKey
-	Devices   map[string]string `json:"devices"`        // device ID -> fingerprint at check time
-	Host      string            `json:"host,omitempty"` // host fingerprint at check time
+	Revision  int               `json:"revision,omitempty"` // comparison rule used for a pass
+	Extension string            `json:"extension"`          // digest
+	Variant   string            `json:"variant"`            // contract.VariantKey
+	Devices   map[string]string `json:"devices"`            // device ID -> fingerprint at check time
+	Host      string            `json:"host,omitempty"`     // host fingerprint at check time
 	At        time.Time         `json:"at"`
 	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
 }
@@ -127,6 +138,24 @@ var _ contract.Environments = (*Cache)(nil)
 
 // ErrQualification identifies a failure in the extension's check itself.
 var ErrQualification = errors.New("extension qualification failed")
+
+type qualificationError struct {
+	err  error
+	tail []byte
+}
+
+func (e *qualificationError) Error() string { return e.err.Error() }
+func (e *qualificationError) Unwrap() error { return e.err }
+
+// QualificationOutput returns the job-private output kept for the attempt
+// that actually ran the unsuccessful check.
+func QualificationOutput(err error) []byte {
+	var failure *qualificationError
+	if errors.As(err, &failure) {
+		return failure.tail
+	}
+	return nil
+}
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
@@ -174,8 +203,6 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 	return nil
 }
 
-const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
-
 // A runner across a process boundary can return just the public cause,
 // without the underlying system error.
 func preparationHeadroom(err error) *contract.Cause {
@@ -188,28 +215,8 @@ func preparationHeadroom(err error) *contract.Cause {
 }
 
 // IsolatedBuildStatus returns nil when the runtime and staging storage passed.
+// The worker runs this off the check-in path while the qualification is pending.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	done := make(chan *contract.Cause, 1)
-	go func() { done <- c.isolatedBuildStatus(ctx) }()
-	select {
-	case reason := <-done:
-		return reason
-	case <-ctx.Done():
-		// Let the background work finish detaching its mount on shutdown.
-		// Leave a stage that cannot be cleaned in time for the next probe.
-		cleanup := time.NewTimer(40 * time.Second) // allow settling a mount and its bounded detach
-		defer cleanup.Stop()
-		select {
-		case <-done:
-		case <-cleanup.C:
-		}
-		return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
-	}
-}
-
-func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
 		return &failure.Cause
 	}
@@ -218,8 +225,8 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 
 func probeFailure(ctx context.Context, err error) *contract.Cause {
 	if err != nil {
-		if err == ctx.Err() {
-			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: "isolated build probe was canceled before qualification finished"}
 		}
 		if cause := preparationHeadroom(err); cause != nil {
 			return cause
@@ -307,10 +314,27 @@ func readMarker(dir string) (marker, error) {
 	return m, err
 }
 
+// The cache marker is the commit point. A crash after publication must
+// leave the receipt and its duration together, including for wheel images.
+func (m *marker) measure(req contract.EnvRequest, start time.Time) {
+	m.Build = time.Since(start)
+	if req.BuildReceipt != nil && m.Key == req.Recipe.Key {
+		m.PrepareID = req.BuildReceipt()
+	}
+}
+
+// Attempt-owned installers use the same disk admission without adding
+// their working trees to retention.
+func (c *Cache) privateCache(root string) *Cache {
+	private := newCacheAt(root, nil, c.run, c.clock)
+	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
+	return private
+}
+
 // An attempt owns all its package managers, image scopes, extension files
 // and checks. Use the host disk budget without registering any of these
 // directories for eviction. Only size observations and pinned worker tools
-// can outlive this cache.
+// outlive this cache on disk. A failed route stays in memory.
 func (c *Cache) attemptCache(root string) *Cache {
 	scoped := func(path string, parent *Cache) *Cache {
 		cache := newCacheAt(path, nil, c.run, c.clock)
@@ -318,6 +342,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 		return cache
 	}
 	private := scoped(root, c)
+	private.buildTools = c
 	private.public = scoped(filepath.Join(root, publicCacheDir), c.public)
 	if c.project != nil {
 		private.project = scoped(ProjectWheelCache(root), c.project)
@@ -328,11 +353,12 @@ func (c *Cache) attemptCache(root string) *Cache {
 }
 
 // Prepare makes the recipe's environment present (building it from the
-// exact lock when missing) and, when asked, qualifies the extension variant
+// exact lock when missing) and verifies the selected variant's qualification
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
+	routes := c
 	if r.AttemptOnly {
 		if r.PrivateRoot == "" {
 			return contract.Activation{}, errors.New("attempt environment needs its own root")
@@ -370,13 +396,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// A cold image can replace a cold shared install after its usual admission.
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		// Reuse the worker's sweep without registering attempt-owned
-		// files as evictable cache entries.
-		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
-		private.sweep, private.measurements = c.sweep, c
+		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
-		return private.Prepare(ctx, r)
 	}
 	logs := r.Logs
 	if logs == nil {
@@ -388,12 +410,6 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	}
 	if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 		return contract.Activation{}, invalidRecipe(err)
-	}
-	// A recovered launch may still carry a pre-upgrade npm key. Derive
-	// the current identity for every setup, leaving recovered running
-	// attempts' holds on their original cache paths.
-	if recipe.Key == "" || recipe.LockedNPM() {
-		recipe.Key = RecipeKey(recipe)
 	}
 	act, err := c.prepareRecipe(ctx, recipe, r, logs)
 	if err != nil {
@@ -409,9 +425,21 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		var viewStartFailed bool
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-			if err == nil && r.Check {
-				if err = c.qualify(ctx, r, act, logs); err != nil && qualificationFailure(err) {
-					err = fmt.Errorf("%w: %w", ErrQualification, err)
+			// A warm hint can predate an upgrade or describe a sibling.
+			// Consult the exact receipt even for a warm CPU launch.
+			if err == nil {
+				// A launch check's output belongs to its verdict. Capture it
+				// until that verdict is known so a refusal can carry it.
+				var output installerOutput
+				checkLogs := logs
+				if !r.Recheck {
+					checkLogs = struct{ io.Writer }{&output}
+				}
+				err = c.qualify(ctx, routes, r, act, checkLogs)
+				if err != nil && qualificationFailure(err) {
+					err = &qualificationError{err: fmt.Errorf("%w: %w", ErrQualification, err), tail: output.tail}
+				} else if len(output.tail) > 0 {
+					_, _ = logs.Write(output.tail)
 				}
 			}
 			viewStartFailed = (act.Overlay != nil || len(act.SidecarOverlays) > 0) &&
@@ -435,6 +463,25 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 }
 
 func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRecipe, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
+	if recipe.LockFile == "" && recipe.Binary == "" && len(recipe.Build) == 0 {
+		// A native main command can use the host's tools directly. Keep
+		// setup, checks and eviction in a cache scoped to this exact bundle
+		// and target. Named environments still require an install recipe.
+		var v contract.ExtensionVariant
+		var ok bool
+		if r.Extension != nil && recipe.Key == "" {
+			v, ok = variantFor(r.Extension, r.Target)
+		}
+		if !ok || v.Execution.Main.Environment != "" {
+			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
+		}
+		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
+		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
+	} else if recipe.Key == "" || recipe.LockedNPM() {
+		// A recovered launch may carry a pre-upgrade npm key. Keep running
+		// attempts' holds on their original paths, derive new ones at setup.
+		recipe.Key = RecipeKey(recipe)
+	}
 	r.Recipe = recipe
 	switch {
 	case recipe.LockedWheels():
@@ -454,7 +501,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+			private := c.privateCache(r.PrivateRoot)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -623,7 +670,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return err
 	}
-	env := buildEnv(c.root, cache, 0)
+	env := buildEnv(c.root, cache)
 	maps.Copy(env, act.Env)
 	env[contract.EnvExtensionDir], env[contract.EnvExtensionCache] = extDir, cache
 	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version
@@ -665,8 +712,44 @@ func (c *Cache) Release(keys ...string) {
 
 // release drops one hold with c.mu held.
 func (c *Cache) release(key string) {
-	if c.inUse[key]--; c.inUse[key] <= 0 {
+	switch c.inUse[key] {
+	case 0:
+		return
+	case 1:
 		delete(c.inUse, key)
+	default:
+		c.inUse[key]--
+	}
+	c.notifyUsersChanged()
+}
+
+// notifyUsersChanged wakes waiters with c.mu held.
+func (c *Cache) notifyUsersChanged() {
+	if c.usersChanged != nil {
+		close(c.usersChanged)
+		c.usersChanged = nil
+	}
+}
+
+// waitToReplace includes the caller's own hold. The key lock keeps newer
+// builders from replacing the tree while other users release it.
+func (c *Cache) waitToReplace(ctx context.Context, key string) error {
+	for {
+		c.mu.Lock()
+		if c.recovered == 0 && c.inUse[key] == 1 {
+			c.mu.Unlock()
+			return ctx.Err()
+		}
+		if c.usersChanged == nil {
+			c.usersChanged = make(chan struct{})
+		}
+		changed := c.usersChanged
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
 	}
 }
 
@@ -698,8 +781,18 @@ func (m marker) env(dir string) map[string]string {
 	return env
 }
 
-func environmentNotReady(reason string) error {
-	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New(reason)}
+// CacheMiss identifies the local recipe whose previously advertised
+// publication could no longer be acquired.
+type CacheMiss struct{ Key string }
+
+func (*CacheMiss) Error() string { return "the environment cache is no longer ready" }
+
+func cacheMiss(key string) error {
+	miss := &CacheMiss{Key: key}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+		DetailCode: contract.EnvironmentCacheMiss, Reason: miss.Error(),
+	}, Err: miss}
 }
 
 // acquire holds an environment from the start of preparation through Release.
@@ -716,25 +809,20 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		if m, err := readMarker(dir); err == nil && m.matches(r) && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
 			files.Read(c.sweep, r.Key, 0, m.Bytes)
-			now := time.Now()
-			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
+			c.touch(r.Key)
 			act := activation(dir, m)
 			act.ViewReason = viewReason
 			return act, nil
 		}
-		return contract.Activation{}, environmentNotReady("environment cache is no longer ready")
+		return contract.Activation{}, cacheMiss(r.Key)
 	}
-	var unlock func()
-	if req.BackgroundRAM > 0 {
-		var ok bool
-		if unlock, ok = c.tryLockKey(r.Key); !ok {
-			return contract.Activation{}, environmentNotReady("environment cache key is busy")
-		}
-	} else {
-		unlock = c.lockKey(r.Key)
+	unlock, err := c.lockKeyContext(ctx, r.Key)
+	if err != nil {
+		return contract.Activation{}, err
 	}
 	defer unlock()
-	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
+	m, err := c.readCheckedWheels(ctx, r.Key, logs)
+	if err != nil {
 		return contract.Activation{}, err
 	}
 	c.mu.Lock()
@@ -748,9 +836,8 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m, err := readMarker(dir); err == nil && m.matches(r) {
-		now := time.Now()
-		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+	if m.matches(r) {
+		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
 		}
@@ -758,12 +845,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		act.ViewReason = viewReason
 		return act, nil
 	}
-	if r.LockedNPM() && exists(dir) {
-		c.mu.Lock()
-		held := c.recovered > 0 || c.inUse[r.Key] > 1
-		c.mu.Unlock()
-		if held {
-			return contract.Activation{}, environmentNotReady("an adopted attempt may still be using the legacy npm cache")
+	// A stale published build is replaced from scratch, so wait like an
+	// eviction until no attempt can still be running from it.
+	if exists(filepath.Join(dir, markerFile)) || r.LockedNPM() && exists(dir) {
+		if err := c.waitToReplace(ctx, r.Key); err != nil {
+			return contract.Activation{}, err
 		}
 	}
 	need := c.measuredBytes(r.Key)
@@ -775,15 +861,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if need == 0 {
 		need = r.BuildDisk(nil)
 	}
-	if req.ViewRoot != "" && c.public != nil {
-		if c.sweep != nil {
-			if err := files.CheckHeadroom(ctx, c.sweep, c.root, need); err != nil {
-				return contract.Activation{}, err
-			}
-		}
-	}
 	if req.ViewRoot != "" {
 		req.Recipe.Key = publicRecipeKey(r)
+		req.Recipe.StagingEstimate = need
 		act, viewErr := c.public.preparePublic(ctx, req)
 		if viewErr == nil {
 			c.mu.Lock()
@@ -796,19 +876,14 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			return contract.Activation{}, viewErr
 		}
 	}
-	var hold contract.DiskReservation
-	if c.sweep != nil {
-		write := ctx
-		if c.measurements == nil && !req.AttemptOnly && req.PrivateRoot == "" {
-			write = files.WithWriteContent(ctx, "env/"+r.Key)
-		}
-		hold, err = c.sweep.Need(write, c.root, need)
-		if err != nil {
-			return contract.Activation{}, err
-		}
+	hold, err := c.reserveBuild(c.buildWrite(ctx, r.Key, req.AttemptOnly), need)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	if hold != nil {
 		defer hold.Release()
 	}
-	m, err := c.build(ctx, r, req, logs, hold)
+	m, err = c.build(ctx, r, req, logs, hold)
 	if err != nil {
 		return contract.Activation{ViewReason: viewReason}, err
 	}
@@ -818,6 +893,32 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	act := activation(dir, m)
 	act.ViewReason = viewReason
 	return act, nil
+}
+
+func (c *Cache) hold(key string) {
+	c.mu.Lock()
+	c.inUse[key]++
+	c.mu.Unlock()
+	c.touch(key)
+}
+
+func (c *Cache) touch(key string) {
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)
+}
+
+func (c *Cache) buildWrite(ctx context.Context, key string, attemptOnly bool) context.Context {
+	if !attemptOnly && c.measurements == nil {
+		return files.WithWriteContent(ctx, "env/"+key)
+	}
+	return ctx
+}
+
+func (c *Cache) reserveBuild(ctx context.Context, bytes uint64) (contract.DiskReservation, error) {
+	if c.sweep == nil {
+		return nil, nil
+	}
+	return c.sweep.Need(ctx, c.root, bytes)
 }
 
 func (c *Cache) measuredBytes(key string) uint64 {
@@ -872,7 +973,29 @@ func (c *Cache) measuredSizes() map[string]uint64 {
 	return sizes
 }
 
+// A previous worker looks up the image key directly. Keep target-specific
+// retries out of that slot until publication proves the build fits.
+const (
+	stagingRetryPrefix = "staging-retry/"
+	stagingBasePrefix  = "staging-base/"
+)
+
 func (c *Cache) readSizes() (map[string]uint64, error) {
+	sizes, err := c.readStoredSizes()
+	for key, n := range sizes {
+		if image, ok := strings.CutPrefix(key, stagingRetryPrefix); ok {
+			// An older worker may have published the image after a rollback.
+			if sizes[image] == sizes[stagingBasePrefix+image] {
+				sizes[image] = n
+			}
+			delete(sizes, key)
+			delete(sizes, stagingBasePrefix+image)
+		}
+	}
+	return sizes, err
+}
+
+func (c *Cache) readStoredSizes() (map[string]uint64, error) {
 	var sizes map[string]uint64
 	b, err := os.ReadFile(filepath.Join(c.root, "sizes.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -894,12 +1017,20 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sizes, err := c.readSizes()
+	sizes, err := c.readStoredSizes()
 	if err != nil {
 		return err
 	}
 	if sizes == nil {
 		sizes = map[string]uint64{}
+	}
+	if image, retry := strings.CutPrefix(key, stagingRetryPrefix); retry {
+		// Preserve the last published budget for workers that ignore retries.
+		// Bind the correction to that measurement in the same atomic write.
+		sizes[stagingBasePrefix+image] = sizes[image]
+	} else {
+		delete(sizes, stagingRetryPrefix+key)
+		delete(sizes, stagingBasePrefix+key)
 	}
 	sizes[key] = n
 	b, err := json.Marshal(sizes)
@@ -914,11 +1045,10 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 }
 
 func writeFile(p string, b []byte) error {
-	tmp := p + ".tmp-" + rand.Text()
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	return localfs.PublishTemp(p, filepath.Base(p)+".tmp-", func(tmp *os.File) error {
+		_, err := tmp.Write(b)
 		return err
-	}
-	return os.Rename(tmp, p)
+	}, os.Rename)
 }
 
 // build installs into the path jobs will run from and publishes only the
@@ -931,6 +1061,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
+	if uv {
+		if err := validateUVLock(r.Files["uv.lock"]); err != nil {
+			return marker{}, err
+		}
+	}
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
@@ -943,7 +1078,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}()
 	}
-	if custom || uv || npm {
+	// A stale published tree carries the published ACL on macOS. Files a
+	// rebuild creates beneath it inherit entries in an order chmod refuses
+	// to extend, so a rebuild starts clean like an unpublished uv install.
+	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
@@ -971,7 +1109,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
-	env := buildEnv(c.root, dir, req.BuildBudget)
+	env := buildEnv(c.root, dir)
 	if r.Binary != "" || custom && r.LockFile == "" {
 		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}
@@ -995,24 +1133,42 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if err != nil {
 			return marker{}, err
 		}
-		var output installerOutput
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
-		if req.BuildRunning != nil {
-			req.BuildRunning(true)
+		run := func(argv []string, stepEnv map[string]string, lockRoot string) error {
+			reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil {
+				return installerFailure(r.Key, err, output, lock, version)
+			}
+			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+			m.CPUSeconds += reading.CPUSeconds
+			return nil
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-		if req.BuildRunning != nil {
-			req.BuildRunning(false)
+		var lockRoot string
+		if tool == "uv" && !req.AttemptOnly && req.PrivateRoot == "" && c.measurements == nil {
+			lockRoot = c.root
+		}
+		var installed bool
+		if step.python != "" {
+			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: dir, scratch: dir, python: step.python, env: stepEnv,
+				unsized: r.BuildDisk(nil), logs: logs,
+				// uv would key its own copies by this broker's address. Use a
+				// cache that goes away with the step's temporary directory.
+				cache: filepath.Join(dir, ".tmp", "uv-wheels"),
+				run: func(env map[string]string, args ...string) error {
+					return run(append([]string{argv[0]}, args...), env, lockRoot)
+				}})
+		}
+		if err == nil && !installed {
+			err = run(argv, stepEnv, lockRoot)
 		}
 		if err != nil {
-			err = installerFailure(r.Key, err, output, lock, version)
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
 			return marker{}, err
 		}
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-		m.CPUSeconds += reading.CPUSeconds
 		layer := step.activate
 		if step.pixi != "" {
 			var vars map[string]string
@@ -1048,16 +1204,16 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if err := ctx.Err(); err != nil {
 			return marker{}, err
 		}
-		if c.sweep != nil {
-			// The installer is done. Use physical free space for the
-			// final floor check instead of charging its entire write twice.
+		if hold != nil {
+			// Speculative preparation must leave the floor free after the
+			// installer exits. Its writes are now charged as physical space.
 			hold.Finish()
 			if err := files.CheckHeadroom(ctx, c.sweep, c.root, 0); err != nil {
 				return marker{}, err
 			}
 		}
 	}
-	m.Build = time.Since(start)
+	m.measure(req, start)
 	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
 	if err = c.publishEnvironment(ctx, dir, func() error {
@@ -1075,17 +1231,15 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 // when the folder is about to start over. A step whose tree is gone needs
 // nothing.
 func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Writer) error {
-	path := filepath.Join(dir, stepFile)
-	b, err := os.ReadFile(path)
+	cust, err := readBuildCustody(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	if c.priorBootExit(ctx, dir, err) {
+		return os.Remove(filepath.Join(dir, stepFile))
+	}
 	if err != nil {
 		return err
-	}
-	var cust contract.Custody
-	if err := json.Unmarshal(b, &cust); err != nil || cust.Dirs.Root != dir {
-		return errors.New("environment build custody is unreadable or names another directory")
 	}
 	// An older worker may have left raw installer output in its spool.
 	if p, err := c.run.Adopt(ctx, cust, nil, 0); err == nil && p != nil {
@@ -1101,10 +1255,10 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 				return ctx.Err()
 			}
 		}
-	} else if !c.buildInactive(dir) {
+	} else if inspect, ok := c.run.(interface{ Exited(contract.Custody) bool }); !ok || !inspect.Exited(cust) {
 		return errors.New("environment build may still be running")
 	}
-	return os.Remove(path)
+	return os.Remove(filepath.Join(dir, stepFile))
 }
 
 func short(key string) string { return key[:min(12, len(key))] }
@@ -1137,10 +1291,19 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		root = filepath.Dir(custody)
 	}
 	_, installer := logs.(*installerOutput)
+	if installer {
+		home := dir
+		if runtime.GOOS == "windows" {
+			home = filepath.Join(tmp, "profile") // the Windows runtime's HOME
+		}
+		if err := writeBuildConfig(home); err != nil {
+			return contract.AttemptReading{}, err
+		}
+	}
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, DiskWeight: req.DiskWeight}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -1164,7 +1327,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
 			if err == nil {
-				err = writeFile(custody, b)
+				err = localfs.WriteDurable(custody, b)
 			}
 			if err == nil && admit != nil {
 				err = admit(c)
@@ -1183,16 +1346,14 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		if spec.IsolatedBuild {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			exit, err = stopBuildStep(stopCtx, p, done)
-			if err != nil {
+		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
+		if err != nil {
+			if spec.IsolatedBuild {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
-		} else {
-			_ = p.Kill()
-			<-done
+			// Ordinary setup owns directories and reservations in its call
+			// stack. Keep them until the process exits, even if Kill failed.
+			exit = <-done
 		}
 	}
 	if custody != "" {
@@ -1216,17 +1377,68 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
-var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
+var errBuildStepStillRunning = errors.New("isolated build cleanup is still pending")
 
-// BuildCleanupPending preserves evidence after the bounded stop returns.
+// BuildCleanupPending preserves custody when a stop fails or its caller leaves.
 // Both the kill and the process tree must finish before releasing a grant.
 type BuildCleanupPending struct {
 	KillReturned <-chan struct{}
 	Exited       <-chan contract.Exit
+	stopErr      error // published by KillReturned
+	cleanup      func(context.Context) error
+}
+
+// FinishStage binds cleanup to the worker lifetime, before the pending
+// stop is shared with check-in. A late exit keeps the recipe locked until
+// detach succeeds. Worker shutdown leaves the journal for startup recovery.
+func (p *BuildCleanupPending) FinishStage(ctx context.Context, clock contract.Clock, period time.Duration) {
+	if p.cleanup == nil {
+		return
+	}
+	exit := p.Exited
+	finished := make(chan contract.Exit, 1)
+	p.Exited = finished
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.KillReturned:
+		}
+		var result contract.Exit
+		select {
+		case <-ctx.Done():
+			return
+		case result = <-exit:
+		}
+		for ctx.Err() == nil {
+			err := p.cleanup(ctx)
+			if err == nil {
+				finished <- result
+				close(finished)
+				return
+			}
+			log.Printf("worker: isolated environment cleanup pending: %.1024q", err.Error())
+			select {
+			case <-ctx.Done():
+				return
+			case <-clock.After(period):
+			}
+		}
+	}()
 }
 
 func (*BuildCleanupPending) Error() string { return errBuildStepStillRunning.Error() }
 func (*BuildCleanupPending) Unwrap() error { return errBuildStepStillRunning }
+
+// StopResult reports whether the stop request returned and whether it failed.
+func (p *BuildCleanupPending) StopResult() (bool, error) {
+	select {
+	case <-p.KillReturned:
+		return true, p.stopErr
+	default:
+		return false, nil
+	}
+}
 
 // Settled consumes the exit receipt once. Discard this hold on success.
 func (p *BuildCleanupPending) Settled() bool {
@@ -1245,12 +1457,28 @@ func (p *BuildCleanupPending) Settled() bool {
 
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan struct{})
-	go func() { _ = p.Kill(); close(killReturned) }()
 	pending := &BuildCleanupPending{KillReturned: killReturned, Exited: done}
+	go func() {
+		pending.stopErr = p.Kill()
+		if pending.stopErr != nil {
+			log.Printf("worker: environment step stop: %v", pending.stopErr)
+		}
+		close(killReturned)
+	}()
 	select {
 	case <-killReturned:
 	case <-ctx.Done():
 		return contract.Exit{}, errors.Join(ctx.Err(), pending)
+	}
+	// A recorded exit can arrive while Kill is returning, even when
+	// the stop itself failed. Keep that verdict when it is available.
+	select {
+	case exit := <-done:
+		return exit, nil
+	default:
+	}
+	if pending.stopErr != nil {
+		return contract.Exit{}, pending
 	}
 	select {
 	case exit := <-done:
@@ -1286,21 +1514,31 @@ func qualificationFailure(err error) bool {
 
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.
-func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
+func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := variantFor(x, r.Target)
 	if !ok {
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
 	if len(v.Check) == 0 {
-		return nil // nothing to check: present is qualified
+		if r.Recheck {
+			return errors.New("extension variant has no qualification command")
+		}
+		return nil
 	}
 	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
-		devices[d.ID] = d.Fingerprint
+		devices[d.ID] = checkFingerprint(d)
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
+	// Activations have separate pass files but share this route's failure.
+	// Serialize decisions for the same fingerprint across those activations.
+	unlock, err := routes.lockKeyContext(ctx, "check/"+id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
 	if r.ExtensionCache != "" {
 		switch {
@@ -1318,26 +1556,40 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
 		}
 	}
-	failed := filepath.Join(c.root, failedDir, id+".json")
+	failed := filepath.Join(routes.root, failedDir, id+".json")
 	if r.Recheck {
-		// An explicit check revokes the recorded pass or failure before it runs.
-		for _, f := range []string{recorded, failed} {
-			if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+		// Keep a prior failure authoritative through cancellation or a
+		// resource refusal. Only a completed recheck can replace it.
+		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
-	} else if _, err := os.Stat(recorded); err == nil {
-		return nil
+	} else if r.AttemptOnly {
+		if _, failed := routes.attemptFailures.Load(id); failed {
+			return errors.New("qualification check failed on this machine")
+		}
 	} else if b, err := os.ReadFile(failed); err == nil {
 		// Decided once: the route stays unqualified until a fingerprint, the
 		// digest or an explicit check changes (#2913).
 		var ch check
 		_ = json.Unmarshal(b, &ch)
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	} else if _, ok := readPass(recorded); ok {
+		return nil
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
-			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
+			if r.AttemptOnly {
+				routes.attemptFailures.Store(id, check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint})
+				return err
+			}
+			// Private diagnostics can include paths or command output.
+			reason := "see the earlier check's log"
+			if c == routes && r.PrivateRoot == "" {
+				reason = err.Error()
+			}
+			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: reason})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
 			}
@@ -1400,16 +1652,39 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fail(fmt.Errorf("qualification check: %w", err))
 	}
-	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
+	rec, _ := json.Marshal(check{Revision: checkRevision, Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
-	return writeFile(recorded, rec)
+	if err := writeFile(recorded, rec); err != nil {
+		return err
+	}
+	if r.Recheck && r.AttemptOnly {
+		routes.attemptFailures.Delete(id)
+	} else if r.Recheck {
+		if err := os.Remove(failed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // failedDir holds failed checks, outside any environment so an evicted
 // environment doesn't reopen a route whose check failed.
 const failedDir = "checks-failed-v2"
+
+// Unversioned passes could have compared null as zero. They did not
+// record the measure, so refresh them on demand. Failures remain binding.
+const checkRevision = 1
+
+func readPass(file string) (check, bool) {
+	var ch check
+	data, err := os.ReadFile(file)
+	if err != nil || json.Unmarshal(data, &ch) != nil || ch.Revision != checkRevision || ch.Failed != "" {
+		return check{}, false
+	}
+	return ch, filepath.Base(file) == checkID(ch.Extension, ch.Variant, ch.Devices, ch.Host)+".json"
+}
 
 func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
@@ -1424,8 +1699,8 @@ func (c *Cache) changedDevices(dir, digest, variant string, now map[string]strin
 	files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 	var changed []string
 	for _, f := range files {
-		var old check
-		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &old) != nil || old.Extension != digest || old.Variant != variant {
+		old, ok := readPass(f)
+		if !ok || old.Extension != digest || old.Variant != variant {
 			continue
 		}
 		for id, fp := range now {
@@ -1447,16 +1722,45 @@ func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error 
 		}
 		return nil
 	}
-	var a, w []float64
+	var a, w []json.RawMessage
 	if json.Unmarshal(actual, &a) != nil || json.Unmarshal(expected, &w) != nil || len(w) == 0 || len(a) != len(w) {
 		return errors.New("numeric outputs must be matching nonempty JSON arrays")
 	}
-	for i, v := range a {
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.IsNaN(w[i]) || math.IsInf(w[i], 0) || math.Abs(v-w[i]) > b.Absolute+b.Relative*math.Abs(w[i]) {
+	// Compare the written decimals. Rounding the samples to float64 can
+	// merge distinct integers or overflow both sides of the inequality.
+	var abs, rel, got, want, limit big.Rat
+	abs.SetString(strconv.FormatFloat(b.Absolute, 'g', -1, 64))
+	rel.SetString(strconv.FormatFloat(b.Relative, 'g', -1, 64))
+	for i := range a {
+		if !baselineNumber(&got, a[i]) || !baselineNumber(&want, w[i]) {
+			return errors.New("numeric outputs must contain only finite JSON numbers in float64 range")
+		}
+		got.Sub(&got, &want)
+		limit.Mul(&rel, want.Abs(&want))
+		if got.Abs(&got).Cmp(limit.Add(&limit, &abs)) > 0 {
 			return errors.New("output exceeds declared native variation")
 		}
 	}
 	return nil
+}
+
+func baselineNumber(dst *big.Rat, token json.RawMessage) bool {
+	// Enforce the existing range before expanding exponents. ParseFloat
+	// silently rounds tiny nonzero inputs to zero.
+	s := string(token)
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return false
+	}
+	if f == 0 {
+		dst.SetInt64(0)
+		if i := strings.IndexAny(s, "eE"); i >= 0 {
+			s = s[:i]
+		}
+		return !strings.ContainsAny(s, "123456789")
+	}
+	_, ok := dst.SetString(s)
+	return ok
 }
 
 // extensionDir materializes an extension's files once per digest.
@@ -1495,50 +1799,125 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // A check recorded on a device or host whose fingerprint has since changed
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
+	return c.ReadyWithBuilds(inv, nil)
+}
+
+// ReadyWithBuilds recovers receipts during the first inventory after
+// rebind. Only the queue knows which offer might still be outstanding.
+func (c *Cache) ReadyWithBuilds(inv contract.Inventory, builds map[string]contract.EnvironmentPreparation) []string {
+	blocked := map[string]bool{}
+	out := c.collectReady(inv, blocked, builds)
+	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// AttemptFailures reports only the failed routes for the current inventory.
+// Attempt-only workers never consult the host cache or reuse a pass.
+func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
+	var out []string
+	c.attemptFailures.Range(func(_, value any) bool {
+		ch := value.(check)
+		if fingerprintsMatch(ch, inv) {
+			out = append(out, ch.readyKey("check_failed:"))
+		}
+		return true
+	})
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, builds map[string]contract.EnvironmentPreparation) []string {
 	var out []string
 	if c.public != nil {
-		out = append(out, c.public.Ready(inv)...)
+		out = append(out, c.public.collectReady(inv, blocked, builds)...)
 	}
 	if c.project != nil {
-		out = append(out, c.project.Ready(inv)...)
+		out = append(out, c.project.collectReady(inv, blocked, builds)...)
 	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
 		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
-			out = append(out, "check_failed:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("check_failed:"))
+			// Also suppress a host-wide warm hint from another cache.
+			blocked[ch.readyKey("qualified:")] = true
+			blocked["qualified:"+ch.Extension+"/"+ch.Variant] = true
 		}
 	}
+	passes := make(map[string][]string)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
+		m, err := readMarker(dir)
+		if err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
 			continue
+		}
+		if builds != nil && m.PrepareID != "" && m.Build > 0 {
+			elapsed := m.Build
+			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed}
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 		imageChecks, _ := filepath.Glob(filepath.Join(c.root, imageChecksDir, d.Name(), "*.json"))
 		files = append(files, imageChecks...)
 		for _, f := range files {
-			var ch check
-			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
+			ch, ok := readPass(f)
+			if !ok || !fingerprintsMatch(ch, inv) {
 				continue
 			}
-			out = append(out, "qualified:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("qualified:"))
+			if len(ch.Devices) == 1 {
+				base := "qualified:" + ch.Extension + "/" + ch.Variant
+				for id := range ch.Devices {
+					passes[base] = append(passes[base], id)
+				}
+			}
 		}
 	}
-	sort.Strings(out)
-	return slices.Compact(out)
+	// The estimator uses a host-wide warm hint before picking a card.
+	// Publish it only if every sibling has its own current pass.
+	for base, ids := range passes {
+		parts := strings.Split(base, "/")
+		if len(parts) == 5 && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool {
+			return d.Platform == parts[3] && !slices.Contains(ids, d.ID)
+		}) {
+			out = append(out, base)
+		}
+	}
+	return out
 }
 
 const imageChecksDir = "image-checks"
+
+func checkFingerprint(d contract.Device) string {
+	if d.Identity == "" {
+		return d.Fingerprint
+	}
+	return hash([]string{d.Identity, d.Fingerprint})
+}
+
+// Single-card receipts apply only to the named device. CPU and collective
+// checks keep the variant key and cannot qualify an individual card.
+func (ch check) readyKey(prefix string) string {
+	key := prefix + ch.Extension + "/" + ch.Variant
+	if len(ch.Devices) == 1 {
+		for id := range ch.Devices {
+			return key + "/" + id
+		}
+	}
+	if len(ch.Devices) > 1 && prefix == "check_failed:" {
+		return key + "/" + contract.CheckDeviceSet(slices.Collect(maps.Keys(ch.Devices)))
+	}
+	return key
+}
 
 func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
 		return false
 	}
 	for id, fp := range ch.Devices {
-		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && d.Fingerprint == fp }) {
+		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && checkFingerprint(d) == fp }) {
 			return false
 		}
 	}
@@ -1603,7 +1982,7 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
-	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)
 	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {

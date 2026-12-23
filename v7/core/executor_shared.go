@@ -18,13 +18,20 @@ func (e *executor) program() shared.CommandProgram {
 }
 
 func (e *executor) prepareCommand(ctx context.Context, in command.Input, src *io.SectionReader, choices command.Facts) (shared.Candidate, error) {
-	x, prior, err := e.begin(ctx, in, src, choices, false)
+	prune, err := prunePreparation(ctx, e.data.Current())
+	if err != nil {
+		return shared.Candidate{}, err
+	}
+	x, prior, err := e.beginPrepared(ctx, in, src, choices, false, prune)
 	if err != nil {
 		return shared.Candidate{}, err
 	}
 	if prior != nil {
 		receipt, err := json.Marshal(prior)
 		return shared.Candidate{Duplicate: true, Result: receipt}, err
+	}
+	if in.Op == command.Checkin {
+		x.request.custodyBase.spillAllowed = func() error { return shared.RequireCheckinSpill(ctx) }
 	}
 	f, err := x.finishPrivate(ctx)
 	if err != nil {

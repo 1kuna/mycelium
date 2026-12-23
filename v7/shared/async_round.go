@@ -20,13 +20,15 @@ import (
 // keeps the spool alive until the private worker returns, even if the
 // caller has already stopped waiting.
 type decisionCall struct {
-	ctx     context.Context
-	term    uint64
-	input   command.Input
-	src     *io.SectionReader
-	choices command.Facts
-	fence   func() error
-	done    chan decisionReply
+	queued, admitted, preparedAt time.Time
+	initial                      paged.Stats
+	ctx                          context.Context
+	term                         uint64
+	input                        command.Input
+	src                          *io.SectionReader
+	choices                      command.Facts
+	fence                        func() error
+	done                         chan decisionReply
 }
 
 type decisionReply struct {
@@ -76,6 +78,8 @@ func (r *asyncRound) admit(c *decisionCall) error {
 	}
 	r.counter++
 	r.call = c
+	c.admitted = time.Now()
+	c.initial = r.program.Data.Stats()
 	base := r.program.Data.Current()
 	key := append([]byte(nil), base.Cluster[:]...)
 	key = binary.BigEndian.AppendUint64(key, r.progress.cfg.Member)
@@ -151,6 +155,7 @@ func (r *asyncRound) prepared(result privateResult) error {
 	p.private = time.Time{}
 	p.mu.Unlock()
 	r.result = &result
+	r.call.preparedAt = time.Now()
 	if stopped || result.storageFailure {
 		return errors.Join(ErrWithdrawn, result.err)
 	}
@@ -243,6 +248,24 @@ func (r *asyncRound) finish(err error) error {
 		reply.root = r.program.Data.Current()
 		if r.result != nil {
 			reply.candidate = r.result.candidate
+		}
+	}
+	c := r.call
+	if err == nil {
+		r.program.Data.CaptureReply(c.ctx)
+	}
+	if !c.queued.IsZero() {
+		stats := r.program.Data.Stats()
+		timing := &reply.candidate.Timing
+		timing.Wait = c.admitted.Sub(c.queued)
+		timing.Sync = stats.Sync - c.initial.Sync
+		timing.Cleanup = stats.Cleanup - c.initial.Cleanup
+		if !c.preparedAt.IsZero() {
+			timing.Prepare = c.preparedAt.Sub(c.admitted)
+			if r.appliedAt.After(c.preparedAt) {
+				timing.Agreement = r.appliedAt.Sub(c.preparedAt)
+				timing.Apply = time.Since(r.appliedAt)
+			}
 		}
 	}
 	if r.result != nil && r.result.pin != nil {

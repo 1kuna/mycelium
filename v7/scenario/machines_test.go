@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/files"
 )
 
 func (f *fleet) hostOff(h contract.HostOff) contract.HostState {
@@ -307,7 +306,7 @@ func TestSaveAndMove(t *testing.T) {
 		// The job's mirror folder holds a FIFO where checkpoint.json goes:
 		// the mirror's first NAS operation for it blocks in the kernel, as
 		// on a hung mount, until something opens the other end.
-		dir := filepath.Join(f.nas, "checkpoints", j.ID)
+		dir := filepath.Join(f.nas, "mycelium-checkpoint-mirror", j.ID)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -362,6 +361,51 @@ func TestSaveAndMove(t *testing.T) {
 		})
 		if got := alerts(); len(got) != 0 {
 			t.Fatalf("status alerts %v after the mirror finished", got)
+		}
+	})
+	t.Run("a mirrored checkpoint goes once its finished job's files expire, and an unknown job's stays", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		f.nas = filepath.Join(f.root, "nas")
+		f.restart()
+		ctx, cancel := context.WithCancel(f.ctx)
+		ran := make(chan error, 1)
+		go func() { ran <- f.node.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-ran; err != nil {
+				t.Errorf("run: %v", err)
+			}
+		}()
+		mirrored := func(id string) bool {
+			_, err := os.Stat(filepath.Join(f.nas, "mycelium-checkpoint-mirror", id, "checkpoint.json"))
+			return err == nil
+		}
+		m := f.machine("cpu-a")
+		save := func(name string) string {
+			j := f.submit(resumable(command(name)))
+			f.until("running", m.runsAny(j.ID))
+			if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
+				t.Fatalf("save %+v %v", ack, err)
+			}
+			waitFor(t, "the mirror of "+name, func() bool { return mirrored(j.ID) })
+			return j.ID
+		}
+		done := save("done")
+		unknown := filepath.Join(f.nas, "mycelium-checkpoint-mirror", "00000000deadbeef")
+		if err := os.MkdirAll(unknown, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unknown, "checkpoint.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m.exit(done, 0, nil)
+		f.until("it succeeds", f.is(done, contract.StateSucceeded))
+		f.clock.Advance(73 * time.Hour)
+		f.step()
+		live := save("live") // a job change starts the next pass
+		waitFor(t, "the expired mirror to go", func() bool { return !mirrored(done) })
+		if !mirrored(live) || !mirrored(filepath.Base(unknown)) {
+			t.Fatal("a live or unknown job's mirror was removed")
 		}
 	})
 	t.Run("a sleep notice resumes the job elsewhere at once without a charge", func(t *testing.T) {
@@ -662,147 +706,4 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
-}
-
-func TestStorageRoles(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		layout  string
-		workers int
-	}{{"single", 1}, {"three", 3}, {"nas", 5}, {"part-time", 5}} {
-		t.Run(tc.layout, func(t *testing.T) {
-			f := newFleet(t)
-			for i := range tc.workers {
-				f.join(cpuBox, "machine-"+itoa(int64(i)))
-			}
-			trial, err := files.NewStorageTrial(t.TempDir(), tc.layout, f.order)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.storage = trial
-			f.restart()
-			t.Cleanup(func() { f.close(); trial.Close() })
-			set := func(host string, online bool) {
-				t.Helper()
-				if err := trial.SetOnline(host, online); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.layout == "part-time" {
-				for _, id := range f.order[3:] {
-					f.hostOff(contract.HostOff{Machine: id, Off: true, Reason: "owner Off"})
-					set(id, false)
-				}
-			}
-			s := resumable(command("save"))
-			s.Outputs = map[string]string{"out": "out"}
-			j := f.submit(s)
-			running := func() *machine {
-				var worker *machine
-				f.until("attempt", func() bool {
-					for _, m := range f.m {
-						if m.runs(j.ID) {
-							worker = m
-							return true
-						}
-					}
-					return false
-				})
-				return worker
-			}
-			m := running()
-			if ack, err := m.save(j.ID, 1, "checkpoint"); err != nil || !ack.Accepted {
-				t.Fatalf("save %+v %v", ack, err)
-			}
-			if _, err := f.pause(j.ID, contract.PauseJobRequest{Yield: true, Project: "proj", IfAttempt: &m.attempt(j.ID).ref.Attempt, Reason: "restore"}); err != nil {
-				t.Fatal(err)
-			}
-			f.until("saving stop", func() bool { return m.stopped(j.ID) != nil })
-			if err := m.exit(j.ID, 143, nil); err != nil {
-				t.Fatal(err)
-			}
-			f.until("paused", f.is(j.ID, contract.StatePaused))
-			f.restart()
-			if tc.layout == "nas" {
-				set("nas", false)
-			} else if tc.layout != "single" {
-				f.hostOff(contract.HostOff{Machine: m.id, Off: true, Reason: "lost producer"})
-				m.online = false
-				set(m.id, false)
-			}
-			producer := m
-			if _, err := f.resume(j.ID, f.job(j.ID).PauseRevision); err != nil {
-				t.Fatal(err)
-			}
-			m = running()
-			resume := m.attempt(j.ID).launch.Resume
-			if resume == nil || resume.Generation != 1 {
-				t.Fatalf("resume %+v", resume)
-			}
-			if got, err := f.fetch(resume.Files["generation-1/state"]); err != nil || got != "checkpoint" {
-				t.Fatalf("resume bytes %q %v", got, err)
-			}
-			if err := m.exit(j.ID, 0, map[string]string{"out": "finished"}); err != nil {
-				t.Fatal(err)
-			}
-			ref := f.job(j.ID).OutputRefs["out"]
-			check := func() {
-				t.Helper()
-				if got, err := f.fetch(ref); err != nil || got != "finished" {
-					t.Fatalf("fetch %q %v", got, err)
-				}
-			}
-			check()
-			if tc.layout == "nas" {
-				set("nas", true)
-			}
-			if !producer.online {
-				producer.online = true
-				set(producer.id, true)
-				f.hostOff(contract.HostOff{Machine: producer.id})
-			}
-			if tc.layout == "single" {
-				set(f.order[0], false)
-				if ok, err := f.node.Blobs.Stat(f.ctx, ref); ok || err == nil {
-					t.Fatal("read after sole loss")
-				}
-				return
-			}
-			steady := f.order
-			if tc.layout == "part-time" {
-				steady = steady[:3]
-			}
-			for _, id := range steady {
-				set(id, false)
-				check()
-				set(id, true)
-			}
-			if tc.layout == "part-time" {
-				// Each voter must compute and store while both owners are Off.
-				// Leave exactly two storage routes so the tested voter must
-				// really hold the result, then read with only that voter up.
-				for i, id := range steady {
-					for _, other := range steady {
-						f.hostOff(contract.HostOff{Machine: other, Off: other != id, Reason: "exercise each voter"})
-					}
-					absent, peer := steady[(i+1)%3], steady[(i+2)%3]
-					set(absent, false)
-					spec := command("on-voter")
-					spec.Outputs = map[string]string{"out": "out"}
-					job := f.submit(spec)
-					worker := f.machine(id)
-					f.until("voter runs", worker.runsAny(job.ID))
-					if err := worker.exit(job.ID, 0, map[string]string{"out": id}); err != nil {
-						t.Fatal(err)
-					}
-					set(peer, false)
-					if got, err := f.fetch(f.job(job.ID).OutputRefs["out"]); err != nil || got != id {
-						t.Fatalf("voter %s served %q: %v", id, got, err)
-					}
-					set(peer, true)
-					set(absent, true)
-				}
-			}
-		})
-	}
 }

@@ -21,6 +21,7 @@ const (
 	tusVersion   = "1.0.0"
 	tusContent   = "application/offset+octet-stream"
 	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
+	joinUpload   = "X-Myce-Join-Upload"     // wait for a live writer before reading a competing body
 	jsonLimit    = 8 * mib
 )
 
@@ -84,6 +85,23 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
+	if s.expired != nil {
+		gone, err := s.expired(r.Context(), sha)
+		var status *contract.APIError
+		if errors.As(err, &status) && status.Code == contract.CodeFileReconciliationPending {
+			if r.Method == http.MethodHead {
+				writeError(w, http.StatusNotFound, status.Code, status.Message)
+				return
+			}
+			if s.restorePeerBlob(r, sha) {
+				gone, err = s.expired(r.Context(), sha)
+			}
+		}
+		if err != nil || gone {
+			writeBlobExpiry(w, gone, err)
+			return
+		}
+	}
 	f, info, gone, err := s.find(sha, -1)
 	var storage *contract.APIError
 	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
@@ -115,12 +133,8 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 			f = nil
 		}
 	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
-		return
-	}
-	if gone {
-		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	if err != nil || gone {
+		writeBlobExpiry(w, gone, err)
 		return
 	}
 	if f == nil {
@@ -130,6 +144,54 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+}
+
+func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
+	var storage *contract.APIError
+	if errors.As(err, &storage) && (storage.Code == contract.CodeFileStoreUnavailable || storage.Code == contract.CodeFileReconciliationPending) {
+		writeError(w, http.StatusServiceUnavailable, storage.Code, storage.Message)
+	} else if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+	} else if gone {
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	}
+}
+
+// A quarantined digest can be restored from an authenticated holder.
+// The normal upload path verifies and publishes the complete file before
+// the read can serve it, including when the client requested a range.
+func (s *Store) restorePeerBlob(r *http.Request, sha string) bool {
+	if s.stored == nil {
+		return false
+	}
+	s.index.mu.RLock()
+	size, known := s.index.file(sha)
+	s.index.mu.RUnlock()
+	if !known {
+		return false
+	}
+	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
+	for _, holder := range s.index.Holders(sha, "") {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, holder.URL+blobsPath+sha, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", r.Header.Get("Authorization"))
+		res, err := (&http.Client{Transport: contract.PinnedTransport(holder.Pin)}).Do(req)
+		if err != nil {
+			continue
+		}
+		if res.StatusCode == http.StatusOK {
+			err = s.putVerified(r.Context(), res.Body, ref, true)
+			res.Body.Close()
+			if err == nil {
+				return true
+			}
+		} else {
+			res.Body.Close()
+		}
+	}
+	return false
 }
 
 // relayBlob answers for a file the store handed to the machines that keep
@@ -321,11 +383,11 @@ func (s *Store) uploadRestoring(sha string) bool {
 
 // Recheck after acquiring the writer in case the maintenance pass discovered
 // this legacy digest while the request was waiting for an older writer.
-func (s *Store) acquireUpload(ctx context.Context, sha string) (context.Context, func(), error) {
+func (s *Store) acquireUpload(r *http.Request, sha string) (context.Context, func(), error) {
 	if s.uploadRestoring(sha) {
 		return nil, nil, unavailable()
 	}
-	ctx, release, err := s.acquire(ctx, sha)
+	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
 	if err == nil && s.uploadRestoring(sha) {
 		release()
 		return nil, nil, unavailable()
@@ -350,20 +412,21 @@ func declared(r *http.Request) (contract.FileRef, bool) {
 }
 
 // create opens a session. Bytes already stored need no session; the client
-// confirms them with HEAD on the blob. Creating takes over the session from
-// any older request, so the offset a following HEAD reports is settled.
+// confirms them with HEAD on the blob. Advertise cooperative uploads so
+// pinned clients can defer their PATCH body until the first store read.
 func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 	ref, ok := declared(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquireUpload(r.Context(), ref.SHA256)
+	_, release, err := s.acquireUpload(r, ref.SHA256)
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	defer release()
+	w.Header().Set(joinUpload, "1")
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
 	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
@@ -397,25 +460,12 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquireUpload(r.Context(), sha)
+	ctx, release, err := s.acquireUpload(r, sha)
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	defer release()
-	// A takeover cancels ctx, but cancellation can't wake a body read already
-	// blocked on a silent sender: cut that read, and give up the session only
-	// after the cut ran.
-	cut := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(cut)
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
-	})
-	defer func() {
-		if !stop() {
-			<-cut
-		}
-	}()
 	st, err := s.readUpload(sha)
 	if err != nil {
 		uploadReadFailure(w, err)
@@ -431,7 +481,30 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if st.Offset < st.Size {
 		before := st.Offset
-		st, err = s.appendUpload(st, r.Body)
+		body := io.Reader(r.Body)
+		if r.Header.Get(joinUpload) == "1" {
+			// A joiner doesn't cancel this request. Retire an abandoned
+			// sender on read inactivity, never on total transfer time.
+			watched, tick, stop := watchProgress(ctx, maxRetransmit)
+			defer stop()
+			ctx, body = watched, &ticker{r: body, tick: tick}
+		}
+		// A takeover has to wake a blocked body read. Join the interrupt
+		// before writing headers, even when the last bytes arrived in time.
+		cut := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cut)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		})
+		st, err = s.appendUpload(st, body)
+		if !stop() {
+			<-cut
+			// In HTTP/1 the deadline can cancel the connection context,
+			// including the next request on a reused socket.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+		}
 		s.index.received.Add(st.Offset - before)
 		if err != nil {
 			writeFailure(w, err)

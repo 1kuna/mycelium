@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	prng "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,9 +23,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"mycelium/v7/api"
 	"mycelium/v7/author"
@@ -34,15 +40,31 @@ import (
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/testhost"
+	"mycelium/v7/plan"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
+
+// Tests use the stored result to compare execution and replay. Serving
+// callers read receipts after the writer turn in Member.request.
+func (x *execution) publish(ctx context.Context, in command.Input, committed command.Facts) error {
+	if err := x.commit(ctx, in, committed); err != nil {
+		return err
+	}
+	if x.receipt.Result != nil {
+		return nil
+	}
+	return x.owner.data.ReadControl(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+}
 
 // Keep reads explicit too. A new authority method must make a deliberate
 // choice even if the old term-bound leader implements it immediately.
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
-		"Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
+		"WithdrawReplica": command.WithdrawReplica,
+		"AttachNotify":    command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
 		"Checkin": command.Checkin, "Complete": command.Complete, "PublishCheckpoint": command.PublishCheckpoint,
@@ -59,7 +81,7 @@ func TestCommandAuthority(t *testing.T) {
 	for i := range authority.NumMethod() {
 		name := authority.Method(i).Name
 		switch name {
-		case "FetchLaunch", "FetchDetails", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
+		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "PreviewReplicas", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
 			continue
@@ -97,8 +119,7 @@ func TestCommandRetryDigest(t *testing.T) {
 		if err := json.Unmarshal(spool.Bytes(), &report); err != nil {
 			t.Fatal(err)
 		}
-		report.Retry = false
-		op := requestDigest(t, "checkin", report)
+		op := requestDigest(t, "checkin", []any{report.Machine, report.Session, report.Ledger, report.Round})
 		other := requestDigest(t, "complete", report)
 		if op == other {
 			t.Fatal("method missing from digest")
@@ -191,24 +212,29 @@ variants:
 			t.Fatalf("lost lock for %v", v.Target)
 		}
 	}
-	record, err := os.CreateTemp(t.TempDir(), "encoded")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer record.Close()
 	facts := command.Facts{Canonicalizer: 1, Semantic: semantic}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Encode(record, spool, facts); err != nil {
-		t.Fatal(err)
-	}
-	n, err := record.Seek(0, io.SeekCurrent)
-	if err != nil || n+128 > command.MaxBody+1024+17*128 {
-		t.Fatalf("amplified registration: %d %v", n, err)
-	}
+	// Decode the framed record as it is encoded. Keep the original spool
+	// for executor replay and avoid another full-size intermediate.
+	record, encoded := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		encoded.CloseWithError(in.Encode(encoded, spool, facts))
+	}()
+	defer func() {
+		record.Close()
+		<-done
+	}()
+	const recordLimit = command.MaxBody + 1024 + 16*128
+	wire := io.LimitedReader{R: record, N: recordLimit + 1}
 	h := sha256.New()
-	restored, f, err := command.Decode(h, io.NewSectionReader(record, 0, n))
+	restored, f, err := command.Decode(h, &wire)
+	if wire.N == 0 {
+		t.Fatalf("amplified registration: more than %d bytes", recordLimit)
+	}
 	if err != nil || f != facts || restored != in || [32]byte(h.Sum(nil)) != in.Digest {
 		t.Fatalf("recovery: %v", err)
 	}
@@ -318,6 +344,27 @@ func testExecutor(t *testing.T, dir string) *executor {
 	t.Helper()
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
 	return executorWithLimits(t, dir, limits)
+}
+
+// forkProjection copies a committed fixture for independent commands. Tests
+// that exercise snapshot installation still use Save and Install.
+func forkProjection(t *testing.T, source *executor) *executor {
+	t.Helper()
+	dir := t.TempDir()
+	copyFixtureDB(t, filepath.Join(source.scratch, "projection.db"), filepath.Join(dir, "projection.db"))
+	fork := testExecutor(t, dir)
+	if fork.data.Current() != source.data.Current() {
+		t.Fatal("projection fixture fork changed the published root")
+	}
+	return fork
+}
+
+func copyFixtureDB(t *testing.T, source, dest string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", source)
+	must(t, err)
+	_, err = db.ExecContext(t.Context(), "VACUUM INTO ?", dest)
+	must(t, errors.Join(err, db.Close()))
 }
 func executorWithLimits(t *testing.T, dir string, limits paged.Limits) *executor {
 	t.Helper()
@@ -534,6 +581,7 @@ func TestCommandExecutorReplay(t *testing.T) {
 	}
 	child := exec.CommandContext(t.Context(), exe, "-test.run=^TestCommandExecutorReplay$", "-test.v")
 	child.Env = append(os.Environ(), "MYCE_EXECUTOR_FIXTURE="+dir, "TZ=Pacific/Honolulu", "GOMAXPROCS=1", "GODEBUG=cpu.all=off,cryptocustomrand=1")
+	testhost.InheritSlot(child)
 	out, err := child.CombinedOutput()
 	if err != nil {
 		t.Fatalf("replay %v: %s", err, out)
@@ -640,7 +688,20 @@ func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	}
 	request(command.Request{Op: command.AddExtension}, contract.Extension{Files: files})
 	rev := uint64(0)
-	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: strings.Replace(DefaultPolicy, "projects: {}", "projects: {z: {weight: 1.25}, a: {weight: 2}}", 1)})
+	// Freeze the original request bytes independently of new queue defaults.
+	const historicalPolicy = `version: 1
+tiers:
+  - name: production
+    selectors: ["*/production"]
+  - name: interactive
+    selectors: ["*/interactive"]
+  - name: deadline
+    selectors: ["*/deadline"]
+  - name: experiment
+    selectors: ["*/*"]
+projects: {z: {weight: 1.25}, a: {weight: 2}}
+`
+	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: historicalPolicy})
 	p := contract.ParityApproval{Project: "sample", Work: "extension:demo", Kind: "cpu", Evidence: "fixture"}
 	request(command.Request{Op: command.SetParity}, p)
 	request(command.Request{Op: command.RemoveParity}, p)
@@ -886,6 +947,31 @@ func checkPools(t *testing.T, e *executor) {
 	}
 }
 
+func TestSubmissionWhitespace(t *testing.T) {
+	// Split escapes and separators across reads, including invalid
+	// adjacent tokens that stripping all whitespace would join.
+	for input, want := range map[string]string{
+		`["a  \"  b\\",  1]`: `["a  \"  b\\", 1]`,
+		`[1  2]`:             `[1 2]`,
+		`[tr  ue]`:           `[tr ue]`,
+	} {
+		r := &submissionReader{src: iotest.OneByteReader(strings.NewReader(input))}
+		got, err := io.ReadAll(r)
+		must(t, err)
+		if string(got) != want {
+			t.Fatalf("read %q as %q, want %q", input, got, want)
+		}
+	}
+	body := []byte("{  \"name\":\"job\"}")
+	req := command.Request{Op: command.Submit, Body: bytes.NewReader(body), Length: int64(len(body))}
+	in, _ := captureAdmin(t, req, nil)
+	body[2] = '\t'
+	_, err := decodeSubmission(t.Context(), in, nil, bytes.NewReader(body))
+	if !errors.Is(err, command.ErrIntegrity) {
+		t.Fatalf("altered padding: %v", err)
+	}
+}
+
 func TestCommandJobFanout(t *testing.T) {
 	compareJobFanout(t, 17, 4, 128<<10)
 }
@@ -897,7 +983,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			dir := t.TempDir()
 			e := testExecutor(t, dir)
 			commandBase(t, e)
-			s := spec("split")
+			s := spec("split", "keep  spaces, \"quotes\" and \\slashes")
 			s.SubmissionKey = "batch"
 			s.FanOut = &contract.FanOut{}
 			s.Files = contract.FileManifest{}
@@ -920,7 +1006,16 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 			}
 			req := command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}
-			in, raw := captureAdmin(t, req, s)
+			body, err := json.Marshal(s)
+			must(t, err)
+			if !large {
+				// Wire formatting can exceed the decode window inside a
+				// single value. Replay and the standalone oracle must agree.
+				pad := bytes.Repeat([]byte(" \n\t"), paged.PageSize*12)
+				body = bytes.Replace(body, []byte(`"run":{`), append([]byte(`"run":{`), pad...), 1)
+			}
+			req.Body, req.Length = bytes.NewReader(body), int64(len(body))
+			in, raw := captureAdmin(t, req, nil)
 			if large && len(raw) < minBytes {
 				t.Fatal("short shared manifest")
 			}
@@ -965,8 +1060,15 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if e.data.Current() != root {
 				t.Fatal("reload changed published root")
 			}
+			collectCtx, stopCollection := context.WithCancel(ctx)
+			var collector sync.WaitGroup
+			collector.Go(func() { e.data.RunCollection(collectCtx) })
+			defer func() {
+				stopCollection()
+				collector.Wait()
+			}()
 			id := derivedID(f.Seed, "job", 0)
-			normalized, err := prepare(s)
+			normalized, err := s.PrepareJob()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -993,7 +1095,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			var ledger int64
 			var after paged.Key
 			after.Space = paged.Event
-			compare := func(e *executor) {
+			compare := func(e *executor, sequence uint64) {
 				t.Helper()
 				if err := e.data.Read(ctx, func(v *paged.View) error {
 					for i, id := range w.order {
@@ -1064,7 +1166,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 						return false, err
 					}
 					want := w.jobs[w.order[i]]
-					if event.Index != i || event.Job != want.ID || event.Revision != want.Revision || event.State != want.State || event.Seq != v.Root().Sequence {
+					if event.Index != i || event.Job != want.ID || event.Revision != want.Revision || event.State != want.State || event.Seq != sequence {
 						t.Fatalf("event %d: %+v", i, event)
 					}
 					i++
@@ -1094,12 +1196,14 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 				checkPools(t, e)
 			}
-			compare(e)
+			compare(e, e.data.Current().Sequence)
 			q.jobs = w.jobs
-			for _, op := range []command.Op{command.Pause, command.Resume, command.Cancel} {
+			for _, op := range []command.Op{command.Reprioritize, command.Pause, command.Resume, command.Cancel} {
 				req := command.Request{Op: op, First: id[:7]}
 				var body any
 				switch op {
+				case command.Reprioritize:
+					body = contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
 				case command.Pause:
 					body = contract.PauseJobRequest{Reason: "hold"}
 				case command.Resume:
@@ -1109,6 +1213,9 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				w, err = q.stage(func(tx *txn) error {
 					j := tx.job(id)
 					switch op {
+					case command.Reprioritize:
+						tx.setPriority(j, "urgent")
+						tx.walkPieces(j, priorityChild)
 					case command.Pause:
 						q.pause(tx, j, contract.JobPause{Reason: "hold"})
 					case command.Resume:
@@ -1122,7 +1229,13 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 					t.Fatal(err)
 				}
 				jobCommand(t, e, req, body)
-				compare(e)
+				sequence := e.data.Current().Sequence
+				ready := renewalChoices(t, e)
+				clock := contract.NewFakeClock(time.Unix(0, ready.Clock))
+				owner := &terminalOwner{clock: clock, ctx: ctx, term: ready.Term, exec: e}
+				member := &Member{clock: clock, opened: readiness{ready.Term, ready.OpenedAt}, memberOwner: owner, exec: e}
+				must(t, member.renewFileRetention(ctx))
+				compare(e, sequence)
 				q.jobs = w.jobs
 			}
 		})
@@ -1383,8 +1496,15 @@ func TestCommandJobHistory(t *testing.T) {
 				parent = submit(consumer)
 			}
 			short := id[:8]
+			priority := contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
+			var err error
+			for _, name := range []string{short, id} {
+				_, err = source.q.Reprioritize(ctx, name, priority)
+				apply(command.Request{Op: command.Reprioritize, First: name}, priority, err)
+				priority.Priority = "normal"
+			}
 			pause := contract.PauseJobRequest{Reason: "maintenance"}
-			_, err := source.q.Pause(ctx, short, pause)
+			_, err = source.q.Pause(ctx, short, pause)
 			apply(command.Request{Op: command.Pause, First: short}, pause, err)
 			resume := contract.ResumeJobRequest{IfRevision: 1}
 			_, err = source.q.Resume(ctx, short, resume)
@@ -1442,9 +1562,13 @@ func TestCommandJobResolution(t *testing.T) {
 			child.After.Outputs[fmt.Sprintf("input_%04d", i)] = fmt.Sprintf("out%03d", i*12)
 		}
 		standalone := e.stored(e.submit(child).ID)
-		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 {
-			t.Fatal("standalone did not resolve all inputs")
+		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 ||
+			standalone.Dependency.ReadyAt == nil || !standalone.Dependency.ReadyAt.Equal(standalone.Queued) {
+			t.Fatal("standalone did not bind all inputs at submission")
 		}
+		// Legacy replicated commands predate the optional binding timestamp.
+		wantDependency := *standalone.Dependency
+		wantDependency.ReadyAt = nil
 		receipt, _ := jobCommand(t, replica, command.Request{Op: command.Submit}, child)
 		var consumer string
 		if err := json.Unmarshal(receipt.Result, &consumer); err != nil {
@@ -1455,7 +1579,7 @@ func TestCommandJobResolution(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !reflect.DeepEqual(got.Dependency, standalone.Dependency) {
+			if !reflect.DeepEqual(got.Dependency, &wantDependency) {
 				t.Fatal("selected inputs differ")
 			}
 			return nil
@@ -1499,6 +1623,8 @@ func TestCommandJobResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.reopen()
+			// Compare current binding metadata on both sides at the same clock.
+			replica.returned = true
 			f := testChoices(replica)
 			f.Clock = e.clock.Now().UnixNano()
 			in, err := (command.Event{Op: command.ResolveOpened}).Input()
@@ -1544,6 +1670,45 @@ func TestCommandJobResolution(t *testing.T) {
 	}
 }
 
+func TestAttachNotifyReplay(t *testing.T) {
+	ctx := t.Context()
+	for _, project := range []string{"p", strings.Repeat("p", store.ProjectInlineLimit+1)} {
+		source := newEnv(t)
+		s := spec("work")
+		s.Project = project
+		j := source.submit(s)
+		must(t, source.q.SetReceiver(ctx, project, "done", contract.Receiver{URL: "https://example.invalid/done"}))
+		_, err := source.q.Cancel(ctx, j.ID)
+		must(t, err)
+		leader, _, _ := migrateCommands(t, source)
+		peer := forkProjection(t, leader)
+		req := command.Request{Op: command.AttachNotify, First: j.ID}
+		body := attachNotifyInput{contract.AttachNotifyRequest{Project: project, Target: "done"}, DefaultFileRetention}
+		receipt, facts := jobCommandAt(t, leader, req, body, workerChoices(leader, 2))
+		if string(receipt.Result) != fmt.Sprintf("%q", contract.CompletionID(j.ID)) {
+			t.Fatalf("attachment receipt: %s", receipt.Result)
+		}
+		in, raw := captureAdmin(t, req, body)
+		replay, _, err := peer.begin(ctx, in, bytes.NewReader(raw), facts, true)
+		must(t, err)
+		must(t, replay.publish(ctx, in, finishCommand(t, replay)))
+		if peer.data.Current() != leader.data.Current() || !reflect.DeepEqual(receipt, replay.receipt) {
+			t.Fatal("attachment replay diverged")
+		}
+		must(t, peer.data.Read(ctx, func(v *paged.View) error {
+			restored, err := loadJob(v, j.ID)
+			if err != nil {
+				return err
+			}
+			if restored.Notify != "done" {
+				t.Fatal("seed restoration lost attachment")
+			}
+			_, err = store.PagedData(v, store.CompletionDeliveries, j.ID)
+			return err
+		}))
+	}
+}
+
 func TestCommandMigratedJobs(t *testing.T) {
 	t.Run("archive step budget", func(t *testing.T) {
 		ctx := t.Context()
@@ -1571,16 +1736,16 @@ func TestCommandMigratedJobs(t *testing.T) {
 				})
 			}
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); err != nil {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(63)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(62)); err != nil {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(62)); err != nil {
 			t.Fatal(err)
 		}
 		if st := e.data.Stats(); st.StepReads != 63 || st.StepWrites != 1 {
 			t.Fatalf("archive accounting: %+v", st)
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); !errors.Is(err, paged.ErrBusy) || e.data.Current() != x.binding.Base {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(63)); !errors.Is(err, paged.ErrBusy) || e.data.Current() != x.binding.Base {
 			t.Fatalf("archive exceeded the step budget: %v", err)
 		}
 	})
@@ -1634,6 +1799,7 @@ func TestCommandMigratedJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _, _ := migrateCommands(t, source)
+	s.JobPriority = "urgent" // v7 scheduling choice on a keyed r6.77 retry
 	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
 	op := requestDigest(t, "submit", contract.SubmitRequest{Spec: s})
 	if op != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
@@ -1786,6 +1952,7 @@ func TestCommandPieceCancellation(t *testing.T) {
 		if _, err := source.q.Cancel(ctx, piece); err != nil {
 			t.Fatal(err)
 		}
+		drainFileRenewals(t, e)
 		if err := e.data.Read(ctx, func(v *paged.View) error {
 			if piece == first {
 				if err := source.q.db.Read(func(tx *store.Tx) error {
@@ -1830,12 +1997,48 @@ func must(t *testing.T, err error) {
 	}
 }
 
+const commandSourceDB = "command-migration-source.db"
+
+// newCommandSource creates a standalone fixture for tests of the migrated
+// projection. It keeps the real seed backup and conversion but does not
+// exercise crash recovery of the standalone source.
+func newCommandSource(t *testing.T) *env {
+	t.Helper()
+	return envFromDB(t, filepath.Join(t.TempDir(), commandSourceDB))
+}
+
+func init() {
+	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+		uri, err := url.Parse(dsn)
+		if err != nil || filepath.Base(uri.Path) != commandSourceDB || uri.Query().Get("mode") != "rwc" {
+			return nil
+		}
+		// The standalone source commits to a disposable file.
+		// It still runs the real seed backup, conversion, and reopen paths.
+		ctx := context.Background()
+		rows, err := conn.QueryContext(ctx, "PRAGMA journal_mode=MEMORY", nil)
+		if err != nil {
+			return err
+		}
+		var mode [1]driver.Value
+		if err := errors.Join(rows.Next(mode[:]), rows.Close()); err != nil {
+			return err
+		}
+		if mode[0] != "memory" {
+			return fmt.Errorf("command migration source journal is %v, want memory", mode[0])
+		}
+		_, err = conn.ExecContext(ctx, "PRAGMA synchronous=OFF", nil)
+		return err
+	})
+}
+
 // TestCommandDifferential runs the same operation on both sides of a real
 // migration. Compare the complete multiset of retained changes: even an
 // unexpected renewal of a file owned by another job is a difference.
 func TestCommandDifferential(t *testing.T) {
 	const overStep = 65 * paged.PageSize
 	big := strings.Repeat("x", overStep)
+	pageText := big[:paged.PageSize+1]
 	type trial struct {
 		generate    func() trial
 		reject      bool
@@ -1857,12 +2060,15 @@ func TestCommandDifferential(t *testing.T) {
 	run := func(name string, seed func(*testing.T, *env) trial) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			source := newEnv(t)
+			source := newCommandSource(t)
 			// Only explicit Tick calls in the fixture can plan. Otherwise
 			// a background grant can overwrite a seeded dependency between
 			// its durable write and the matching in-memory installation.
 			source.q.mu.Lock()
 			source.q.planning = true
+			// The migrated executor replays legacy commands. Generate the
+			// reference writes with the same version of the decision rules.
+			source.q.legacyPlacement = true
 			source.q.mu.Unlock()
 			tc := seed(t, source)
 			engine, journal, _ := migrateCommands(t, source)
@@ -1912,6 +2118,24 @@ func TestCommandDifferential(t *testing.T) {
 					in, wire = captureAdmin(t, tc.req, tc.body)
 					tc.req.RetryID = checkinPrefix + tc.body.(contract.Checkin).Machine
 				} else {
+					if tc.req.Op == command.Resume {
+						request := tc.body.(contract.ResumeJobRequest)
+						must(t, engine.data.Read(ctx, func(v *paged.View) error {
+							id, err := resolveJob(v, tc.req.First)
+							if err != nil {
+								return err
+							}
+							input, _, err := readResumeInput(v, id, request)
+							if input.JobDigest != [32]byte{} {
+								tc.req.First, tc.body = id, input
+								tc.canonical = struct {
+									ID      string
+									Request contract.ResumeJobRequest
+								}{id, request}
+							}
+							return err
+						}))
+					}
 					tc.req.Epoch = 1
 					if tc.req.RetryID == "" {
 						tc.req.RetryID = fmt.Sprintf("request-%d", i)
@@ -1975,7 +2199,13 @@ func TestCommandDifferential(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				result := finishCommand(t, x)
+				result, err := x.finishPrivate(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if engine.data.Current() != base {
+					t.Fatal("private steps became visible")
+				}
 				checkDecision(t, in, wire, result)
 				if err := x.publish(ctx, in, result); err != nil {
 					t.Fatal(err)
@@ -2000,6 +2230,9 @@ func TestCommandDifferential(t *testing.T) {
 						t.Fatalf("receipt replay: %v", err)
 					}
 				}
+				// The standalone executor renews files synchronously. Compare the
+				// same effects after the member completes its durable handoff.
+				drainFileRenewals(t, engine)
 				err = engine.data.Read(ctx, func(v *paged.View) error {
 					var receipt decisionReceipt
 					if err := readJSON(v, x.key, &receipt); err != nil {
@@ -2102,27 +2335,30 @@ func TestCommandDifferential(t *testing.T) {
 		})
 	}
 	run("expired siblings", func(t *testing.T, e *env) trial {
+		// Keep each field within one page and both sets over a full step.
+		const pieces = 80
 		s := spec("split")
 		s.FanOut = &contract.FanOut{}
-		for i := range 256 {
-			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece%03d", i), Args: []string{big[:overStep/256+1]}})
+		for i := range pieces {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece%03d", i), Args: []string{big[:overStep/pieces+1]}})
 		}
 		p := e.submit(s)
+		last := p.FanOut.Children[pieces-1]
 		e.q.mu.Lock()
 		err := e.q.tx(func(w *txn) error {
-			for _, id := range p.FanOut.Children[:255] {
+			for _, id := range p.FanOut.Children[:pieces-1] {
 				child := w.job(id)
-				child.LastHold = &contract.Hold{Code: "waiting", Reason: "waiting for room", Detail: big[:overStep/255+1]}
+				child.LastHold = &contract.Hold{Code: "waiting", Reason: "waiting for room", Detail: big[:overStep/(pieces-1)+1]}
 				e.q.finish(w, child, contract.StateFailed, "expired", "start deadline expired")
 			}
-			e.q.pause(w, w.job(p.FanOut.Children[255]), contract.JobPause{Reason: "pause"})
+			e.q.pause(w, w.job(last), contract.JobPause{Reason: "pause"})
 			return nil
 		})
 		e.q.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cancelTrial(e, p.FanOut.Children[255])
+		return cancelTrial(e, last)
 	})
 	run("yield reason unrelated", func(t *testing.T, e *env) trial {
 		id := e.submit(spec("yield")).ID
@@ -2138,36 +2374,47 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		return cancelTrial(e, e.submit(spec("other")).ID)
 	})
-	for _, legacy := range []bool{false, true} {
-		run(fmt.Sprintf("nested keyed retry legacy=%t", legacy), func(t *testing.T, e *env) trial {
+	run("nested keyed retries", func(t *testing.T, e *env) trial {
+		list := contract.FileManifest{}
+		// Preserve a manifest larger than one command step, with
+		// fewer rows for the seed converter and the retry fingerprint.
+		const entries = 512
+		prefix := strings.Repeat("segment/", overStep/entries/len("segment/")+1)
+		for i := range entries {
+			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)
+		}
+		e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
+		retry := func(key string, legacy bool) trial {
 			s := spec("archive")
-			s.SubmissionKey = "archive"
-			list := contract.FileManifest{}
-			for i := range 30000 {
-				list[fmt.Sprintf("dir/%06d/%064d", i, i)] = ref(i + 1)
-			}
+			s.SubmissionKey = key
 			s.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: list}}
 			j := e.submit(s)
 			if legacy {
-				e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
 				sub := store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: j.ID}
-				if err := e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }); err != nil {
-					t.Fatal(err)
-				}
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }))
 			}
 			r := contract.SubmitRequest{Spec: s}
-			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) { j, err := e.q.Submit(e.ctx, r); return j.ID, err }}
-		})
-	}
+			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) {
+				got, err := e.q.Submit(e.ctx, r)
+				if err == nil && got.ID != j.ID {
+					t.Fatalf("keyed retry of %q returned %q, want %q", key, got.ID, j.ID)
+				}
+				return got.ID, err
+			}}
+		}
+		modern := retry("archive-modern", false)
+		modern.follow = []trial{retry("archive-legacy", true)}
+		return modern
+	})
 	// Grow sets as well as individual values. Each member itself spans a
 	// page, and traversing the set takes more than a full command step.
 	keys := make([]string, 65)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("%04d-%s", i, big[:paged.PageSize])
 	}
-	files := func() contract.FileManifest {
+	files := func(names []string) contract.FileManifest {
 		out := contract.FileManifest{}
-		for i, k := range keys {
+		for i, k := range names {
 			out[k] = ref(i + 1)
 		}
 		return out
@@ -2228,6 +2475,41 @@ func TestCommandDifferential(t *testing.T) {
 			return admit(t, e, r, f)
 		}}
 	}
+	run("oversized job priority", func(t *testing.T, e *env) trial {
+		s := spec("priority")
+		s.JobPriority, s.Preemptible = "low", true
+		id := e.submit(s).ID
+		priority := contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
+		_, err := e.q.Reprioritize(e.ctx, id, priority)
+		must(t, err)
+
+		// Exceed a control page while staying within the request decoder's
+		// budget so both commands reach priority validation.
+		s.JobPriority = big[:paged.PageSize+1]
+		priority.Priority = s.JobPriority
+		r := contract.SubmitRequest{Spec: s}
+		check := func(err error) (any, error) {
+			t.Helper()
+			if code(err) != "job_priority_invalid" {
+				t.Fatalf("expected invalid job priority, got %v", err)
+			}
+			return nil, err
+		}
+		return trial{
+			req: command.Request{Op: command.Submit}, body: s, method: "submit", reject: true,
+			apply: func(command.Facts) (any, error) {
+				_, err := e.q.Submit(e.ctx, r)
+				return check(err)
+			},
+			follow: []trial{{
+				req: command.Request{Op: command.Reprioritize, First: id}, body: priority, method: "reprioritize", reject: true,
+				apply: func(command.Facts) (any, error) {
+					_, err := e.q.Reprioritize(e.ctx, id, priority)
+					return check(err)
+				},
+			}, cancelTrial(e, id)},
+		}
+	})
 	run("invalid dependency mappings", func(t *testing.T, e *env) trial {
 		p := e.submit(split("produce"))
 		s := spec("consume")
@@ -2382,7 +2664,7 @@ func TestCommandDifferential(t *testing.T) {
 				c.Ledger = "ledger-" + c.Machine
 				c.Sample.At = e.clock.Now()
 				c.Attempts = []contract.AttemptReport{{Ref: r, Phase: contract.PhaseReleased}}
-				return trial{req: command.Request{Op: command.Checkin}, body: c, canonical: c, method: "checkin", apply: func(command.Facts) (any, error) {
+				return trial{req: command.Request{Op: command.Checkin}, body: c, canonical: []any{c.Machine, c.Session, c.Ledger, c.Round}, method: "checkin", apply: func(command.Facts) (any, error) {
 					reply, err := e.q.Checkin(e.ctx, c)
 					return checkinReceipt{Ledger: c.Ledger, ReleaseAcks: reply.ReleaseAcks, DeletionAcks: reply.DeletionAcks}, err
 				}}
@@ -2547,7 +2829,6 @@ func TestCommandDifferential(t *testing.T) {
 			j := e.stored(e.submit(s).ID)
 			j.StartWait = tptr(e.clock.Now())
 			j.StartBuildWait = &store.BuildWait{Machine: "builder", Receipt: "build"}
-			j.BuildPauseDeadlines = map[string]time.Time{"recipe": e.clock.Now().Add(10 * time.Minute)}
 			p := &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: e.clock.Now().Add(15 * time.Minute)}
 			if !fresh {
 				p.ID = "replacement"
@@ -2610,26 +2891,31 @@ func TestCommandDifferential(t *testing.T) {
 				return e.q.policyDoc, err
 			}}
 	})
+	// Compare a keyed retry and a fresh admission against the same migrated receiver.
 	for _, pages := range []int{17, 24, 31} {
-		for _, retry := range []bool{false, true} {
-			run(fmt.Sprintf("aggregate pages=%d retry=%t", pages, retry), func(t *testing.T, e *env) trial {
-				s := spec("submit")
-				s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
-				r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
-				must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
-				if retry {
-					_, err := e.q.Submit(e.ctx, r)
-					must(t, err)
+		run(fmt.Sprintf("aggregate pages=%d", pages), func(t *testing.T, e *env) trial {
+			s := spec("submit")
+			s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
+			r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
+			must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+			existing, err := e.q.Submit(e.ctx, r)
+			must(t, err)
+			request := func(req contract.SubmitRequest, apply func(command.Facts) (any, error)) trial {
+				return trial{req: command.Request{Op: command.SubmitNotify, First: req.NotifyTarget},
+					body: req.Spec, method: "submit", canonical: req, apply: apply}
+			}
+			retry := request(r, func(command.Facts) (any, error) {
+				j, err := e.q.Submit(e.ctx, r)
+				if err == nil && j.ID != existing.ID {
+					t.Fatalf("aggregate retry returned %q, want %q", j.ID, existing.ID)
 				}
-				return trial{req: command.Request{Op: command.SubmitNotify, First: r.NotifyTarget}, body: r.Spec, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) {
-					if !retry {
-						return admit(t, e, r, f)
-					}
-					j, err := e.q.Submit(e.ctx, r)
-					return j.ID, err
-				}}
+				return j.ID, err
 			})
-		}
+			fresh := r
+			fresh.Spec.SubmissionKey = "fresh"
+			retry.follow = []trial{request(fresh, func(f command.Facts) (any, error) { return admit(t, e, fresh, f) })}
+			return retry
+		})
 	}
 	for _, migrated := range []bool{false, true} {
 		run(fmt.Sprintf("effective overlay migrated=%t", migrated), func(t *testing.T, e *env) trial {
@@ -2662,16 +2948,18 @@ func TestCommandDifferential(t *testing.T) {
 	}
 	for _, op := range []command.Op{command.Submit, command.SubmitNotify, command.QueueReplicas} {
 		run(fmt.Sprintf("submission-%d", op), func(t *testing.T, e *env) trial {
-			for _, name := range []string{"z", "a" + big, "a" + big + "z"} {
-				must(t, e.q.SetReceiver(e.ctx, "p", name, contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/" + big}))
+			// Keep the common prefix beyond the inline key and retain
+			// externalized receiver data.
+			for _, name := range []string{"z", "a" + pageText, "a" + pageText + "z"} {
+				must(t, e.q.SetReceiver(e.ctx, "p", name, contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/" + pageText}))
 			}
 			s := spec("compile")
 			s.SubmissionKey = "key"
-			s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files()}}
+			s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files(keys[:2])}}
 			r := contract.SubmitRequest{Spec: s}
 			if op == command.SubmitNotify {
 				r.NotifyTarget = "completed"
-				must(t, e.q.SetReceiver(e.ctx, "p", r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+				must(t, e.q.SetReceiver(e.ctx, "p", r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/hook"}))
 			}
 			if op == command.QueueReplicas {
 				r.QueueReplicas = true
@@ -2686,19 +2974,24 @@ func TestCommandDifferential(t *testing.T) {
 			s := spec("control")
 			s.SubmissionKey = "control"
 			if op == command.CancelKey {
-				s.Project = big[:paged.PageSize+1]
+				s.Project = pageText
 			}
 			j := e.stored(e.submit(s).ID)
-			j.Spec.Files, j.Outputs = files(), files()
+			// Keep each file source in every operation, with a whole
+			// step's worth in one input manifest for cancellation.
+			j.Spec.Files, j.Outputs = files(keys[:2]), files(keys[:2])
+			if op == command.Cancel {
+				j.Spec.Files = files(keys)
+			}
 			j.Outputs["unique-output"] = ref(101)
-			j.Checkpoint = &store.Checkpoint{Marker: ref(80), Files: files(), Machine: big}
-			j.Dependency = &contract.DependencyState{Job: "producer", Piece: "piece", State: "ready", Files: files()}
-			j.Spec.SharedInputs = map[string]contract.SharedInput{big: {Manifest: files(), SHA256: ref(81).SHA256}}
-			j.Reason, j.NeedsYou = big, big
-			j.LastHold = &contract.Hold{Reason: big}
+			j.Checkpoint = &store.Checkpoint{Marker: ref(80), Files: files(keys[:2]), Machine: pageText}
+			j.Dependency = &contract.DependencyState{Job: "producer", Piece: "piece", State: "ready", Files: files(keys[:2])}
+			j.Spec.SharedInputs = map[string]contract.SharedInput{pageText: {Manifest: files(keys[:2]), SHA256: ref(81).SHA256}}
+			j.Reason, j.NeedsYou = pageText, pageText
+			j.LastHold = &contract.Hold{Reason: pageText}
 			if op == command.Resume {
 				j.State = contract.StatePaused
-				j.Pause = &contract.JobPause{Reason: big}
+				j.Pause = &contract.JobPause{Reason: pageText}
 				j.PauseRevision = 1
 			}
 			seedJob(t, e, j)
@@ -2718,11 +3011,11 @@ func TestCommandDifferential(t *testing.T) {
 			producer := e.stored(e.submit(spec("produce")).ID)
 			consumer := e.stored(e.submit(spec("consume")).ID)
 			producer.State, producer.FinishedAt = contract.StateSucceeded, tptr(e.clock.Now())
-			producer.Spec.Outputs = map[string]string{big: "output"}
+			producer.Spec.Outputs = map[string]string{pageText: "output"}
 			if !missing {
-				producer.Outputs = contract.FileManifest{big: ref(2)}
+				producer.Outputs = contract.FileManifest{pageText: ref(2)}
 			}
-			consumer.Spec.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{big + "dest": big}}
+			consumer.Spec.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{pageText + "dest": pageText}}
 			consumer.Dependency = &contract.DependencyState{State: "blocked"}
 			seedJob(t, e, producer)
 			seedJob(t, e, consumer)
@@ -2781,8 +3074,8 @@ func TestCommandDifferential(t *testing.T) {
 	for _, op := range []command.Op{command.RecordCompletionDelivery, command.RecordSubmissionDelivery} {
 		for _, success := range []bool{false, true} {
 			run(fmt.Sprintf("delivery-%d-success-%t", op, success), func(t *testing.T, e *env) trial {
-				name := "hook" + big
-				r := contract.Receiver{URL: "https://example.invalid/" + big}
+				name := "hook" + pageText
+				r := contract.Receiver{URL: "https://example.invalid/" + pageText}
 				submission := op == command.RecordSubmissionDelivery
 				if submission {
 					r.Event = contract.EventSubmitted
@@ -2790,7 +3083,7 @@ func TestCommandDifferential(t *testing.T) {
 				must(t, e.q.SetReceiver(e.ctx, "p", name, r))
 				r, err := e.q.Receiver(e.ctx, "p", name)
 				must(t, err)
-				old := contract.WebhookOutcome{Failures: 2, Receiver: r.Digest(), Error: big}
+				old := contract.WebhookOutcome{Failures: 2, Receiver: r.Digest(), Error: pageText}
 				j := store.Job{ID: "job", Spec: spec("run"), Queued: e.clock.Now(), FinishedAt: tptr(e.clock.Now()), Notify: name, State: contract.StateSucceeded}
 				id, finished := j.ID, strings.TrimSuffix(j.FinishedAt.UTC().Format(time.RFC3339Nano), "Z")
 				var value any = old
@@ -2836,13 +3129,15 @@ func TestCommandDifferential(t *testing.T) {
 			} else {
 				a.ExpiredAt = tptr(e.clock.Now())
 				j := e.stored(id)
-				j.Spec.Project = big
+				j.Spec.Project = pageText
 				j.WorkRecipe = ""
 				seedJob(t, e, j)
 			}
-			a.Machine, a.Session, a.VariantKey = "disconnected", big, big
-			a.Devices = keys
-			a.Kept = files()
+			a.Machine, a.Session, a.VariantKey = "disconnected", pageText, pageText
+			a.Devices, a.Kept = keys[:2], files(keys[:2])
+			if !unsent {
+				a.Kept = files(keys)
+			}
 			must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
 			e.q.mu.Lock()
 			e.q.attempts[key] = &a
@@ -2853,6 +3148,7 @@ func TestCommandDifferential(t *testing.T) {
 	// Drive the complete command sequence against every generated seed.
 	// A fresh request identity forces the keyed retry through the executor.
 	// Each command reads the preceding one's published projection.
+	// Small command inputs let the seeded schema field drive the test.
 	sequence := func(t *testing.T, e *env, id string, running bool) trial {
 		j := e.stored(id)
 		producer := e.stored(e.submit(spec("producer")).ID)
@@ -2875,7 +3171,7 @@ func TestCommandDifferential(t *testing.T) {
 
 		s := spec("bound")
 		s.SubmissionKey = "bound"
-		s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files()}}
+		s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: contract.FileManifest{"input": ref(1)}}}
 		s.After = &contract.PieceDependency{Job: consumer.ID, Outputs: map[string]string{"result": "out"}}
 		if consumer.Spec.Project != s.Project {
 			// A migrated project can exceed today's structured input
@@ -2912,7 +3208,7 @@ func TestCommandDifferential(t *testing.T) {
 			}
 			return nil, e.q.RecordSubmissionDelivery(e.ctx, heads[0].Payload.ID, contract.WebhookOutcome{Delivered: true})
 		}}
-		pause := contract.PauseJobRequest{Reason: big}
+		pause := contract.PauseJobRequest{Reason: "pause"}
 		target := id
 		if running {
 			// The live attempt participates in the yield and the stop
@@ -2925,11 +3221,10 @@ func TestCommandDifferential(t *testing.T) {
 			resumeTrial(e, target, contract.ResumeJobRequest{IfRevision: 1}), cancelTrial(e, id))
 		return resolve
 	}
-	// Walk the durable schema rather than enumerating examples. For each
-	// independent text, map and slice, generate a value exceeding the step
-	// budget. Batch the mutations so every seed fits the snapshot limit.
-	// The identity/enum fields and relational objects use their protocol
-	// maxima and coherent edges in the command matrix above.
+	// Walk the durable schema with values that spill across pages. The
+	// command matrix above separately exercises fields and collections
+	// exceeding the entire step budget.
+	pageKeys := []string{"a" + pageText, "b" + pageText}
 	type mutation struct {
 		path string
 		fill func(reflect.Value)
@@ -2937,11 +3232,21 @@ func TestCommandDifferential(t *testing.T) {
 	type access func(reflect.Value, func(reflect.Value))
 	for _, typ := range []reflect.Type{reflect.TypeFor[store.Job](), reflect.TypeFor[store.Attempt]()} {
 		var fields []mutation
+		// Visit a recursive type once per path. A stage embeds another
+		// Spec, whose fields are already exercised by the outer job.
+		ancestors := map[reflect.Type]bool{}
 		var walk func(reflect.Type, string, access)
 		walk = func(typ reflect.Type, path string, visit access) {
+			if ancestors[typ] {
+				return
+			}
+			ancestors[typ] = true
+			defer delete(ancestors, typ)
 			switch path {
-			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency",
-				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority",
+			// Pipeline membership is a structural link like Parent and Piece.
+			// TestResidentPipelineLeaseCustody migrates a real leased family.
+			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pipeline", "Job.Pause", "Job.Dependency", "Job.Priority",
+				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority", "Job.Spec.JobPriority",
 				"Attempt.Ref", "Attempt.Stop.Cause", "Attempt.Outcome", "Attempt.Phase", "Attempt.WorkerStop":
 				return
 			}
@@ -2974,9 +3279,9 @@ func TestCommandDifferential(t *testing.T) {
 			case reflect.String:
 				add(func(v reflect.Value) {
 					if path == "Job.Spec.StartWindow" {
-						v.SetString(strings.Repeat("0", overStep) + "1s")
+						v.SetString(strings.Repeat("0", len(pageText)) + "1s")
 					} else {
-						v.SetString(big)
+						v.SetString(pageText)
 					}
 				})
 			case reflect.Map:
@@ -2984,7 +3289,7 @@ func TestCommandDifferential(t *testing.T) {
 					if v.IsNil() {
 						v.Set(reflect.MakeMap(typ))
 					}
-					for i, key := range keys {
+					for i, key := range pageKeys {
 						value := reflect.Zero(typ.Elem())
 						if typ.Elem() == reflect.TypeFor[contract.FileRef]() {
 							value = reflect.ValueOf(ref(i + 1))
@@ -3011,15 +3316,15 @@ func TestCommandDifferential(t *testing.T) {
 				case reflect.Uint8:
 					add(func(v reflect.Value) {
 						if typ == reflect.TypeFor[json.RawMessage]() {
-							v.SetBytes([]byte("\"" + big + "\""))
+							v.SetBytes([]byte("\"" + pageText + "\""))
 						} else {
-							v.SetBytes([]byte(big))
+							v.SetBytes([]byte(pageText))
 						}
 					})
 				case reflect.String:
 					add(func(v reflect.Value) {
-						list := reflect.MakeSlice(typ, len(keys), len(keys))
-						for i, key := range keys {
+						list := reflect.MakeSlice(typ, len(pageKeys), len(pageKeys))
+						for i, key := range pageKeys {
 							list.Index(i).SetString(key)
 						}
 						v.Set(list)
@@ -3038,46 +3343,42 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		walk(typ, typ.Name(), func(root reflect.Value, fill func(reflect.Value)) { fill(root) })
 		t.Logf("%s: %d oversized field paths", typ.Name(), len(fields))
-		for start := 0; start < len(fields); start += 7 {
-			group := fields[start:min(start+7, len(fields))]
-			run(fmt.Sprintf("schema-%s-%03d", typ.Name(), start), func(t *testing.T, e *env) trial {
-				inflate := func(record any) {
-					for _, field := range group {
-						t.Log(field.path)
-						field.fill(reflect.ValueOf(record).Elem())
-					}
+		run("schema-"+typ.Name()+"-all", func(t *testing.T, e *env) trial {
+			inflate := func(record any) {
+				for _, field := range fields {
+					t.Log(field.path)
+					field.fill(reflect.ValueOf(record).Elem())
 				}
-				id := e.submit(spec("schema")).ID
-				if typ == reflect.TypeFor[store.Job]() {
-					j := e.stored(id)
-					inflate(&j)
-					if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
-						// Keep oversized metadata on the NAS input even when
-						// field batching separates NAS and SHA256. An uploaded
-						// archive uses its SHA256 as a file-store identity.
-						if shared.NAS == "" {
-							shared.NAS = "archive"
-						}
+			}
+			id := e.submit(spec("schema")).ID
+			if typ == reflect.TypeFor[store.Job]() {
+				j := e.stored(id)
+				inflate(&j)
+				if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
+					// An uploaded archive uses its SHA256 as a file-store
+					// identity. Keep oversized metadata on a NAS input.
+					if shared.NAS == "" {
+						shared.NAS = "archive"
 						j.Spec.SharedInputs["member"] = shared
-						local := ref(81)
-						j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 					}
-					seedJob(t, e, j)
-				} else {
-					attempt := store.AttemptID(e.start("worker", "session"))
-					e.q.mu.Lock()
-					a := *e.q.attempts[attempt]
-					e.q.mu.Unlock()
-					a.Machine = "disconnected"
-					inflate(&a)
-					must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
-					e.q.mu.Lock()
-					e.q.attempts[attempt] = &a
-					e.q.mu.Unlock()
+					local := ref(81)
+					j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 				}
-				return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
-			})
-		}
+				seedJob(t, e, j)
+			} else {
+				attempt := store.AttemptID(e.start("worker", "session"))
+				e.q.mu.Lock()
+				a := *e.q.attempts[attempt]
+				e.q.mu.Unlock()
+				a.Machine = "disconnected"
+				inflate(&a)
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+				e.q.mu.Lock()
+				e.q.attempts[attempt] = &a
+				e.q.mu.Unlock()
+			}
+			return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
+		})
 	}
 }
 
@@ -3092,8 +3393,12 @@ func workerChoices(e *executor, term uint64) command.Facts {
 
 func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64) (decisionReceipt, *paged.Root, error) {
 	t.Helper()
+	return workerCommandAt(t, e, op, body, workerChoices(e, term))
+}
+
+func workerCommandAt(t *testing.T, e *executor, op command.Op, body any, f command.Facts) (decisionReceipt, *paged.Root, error) {
+	t.Helper()
 	in, raw := captureAdmin(t, command.Request{Op: op}, body)
-	f := workerChoices(e, term)
 	x, prior, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
 	if err != nil {
 		return decisionReceipt{}, nil, err
@@ -3132,6 +3437,154 @@ func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.C
 		t.Fatal(err)
 	}
 	return reply
+}
+
+// A check-in the queue decides late still carries the worker's own reading.
+// Queue latency must not withhold the machine with "no current RAM reading"
+// (12-14: 5-18 s check-ins withheld the fleet). A retransmission, which
+// follows a failure and can carry a reading frozen before it, is stale.
+func TestCommandSlowCheckinKeepsSample(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	for round, retry := range []bool{false, true} {
+		c := workerRound(uint64(round + 1))
+		c.Retry = retry
+		f := workerChoices(e, 2)
+		f.Arrival = f.Clock - int64(18*time.Second)
+		if _, _, err := workerCommandAt(t, e, command.Checkin, c, f); err != nil {
+			t.Fatal(err)
+		}
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			var sample placementSample
+			if err := readJSON(v, workerKey(workerSample, c.Machine), &sample); err != nil {
+				return err
+			}
+			if sample.Report.Sample.MemoryStale != retry || len(sample.Report.Sample.Pools) == 0 {
+				t.Fatalf("retry=%v: stale=%v", retry, sample.Report.Sample.MemoryStale)
+			}
+			return nil
+		}))
+	}
+}
+
+// Replay a delayed decision and a lost acknowledgement under steady
+// admission. Report wall costs independently of the injected queue delay.
+func TestCommandDecisionReplay(t *testing.T) {
+	t.Run("isolated", func(t *testing.T) { decisionReplay(t, false) })
+	t.Run("serving", func(t *testing.T) { decisionReplay(t, true) })
+}
+
+func decisionReplay(t *testing.T, serving bool) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	if serving {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); e.data.RunCollection(ctx) }()
+		defer func() { cancel(); <-done }()
+	}
+	clock := contract.NewFakeClock(t0.Add(time.Second))
+	var checkins, submits, syncs, cleanup []time.Duration
+	for i := range 100 {
+		s := spec("work")
+		s.SubmissionKey = fmt.Sprint("job-", i)
+		start := time.Now()
+		jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+		submits = append(submits, time.Since(start))
+		c := workerRound(uint64(i + 1))
+		c.Sample.At = clock.Now()
+		c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
+		f := workerChoices(e, 2)
+		f.Arrival = clock.Now().UnixNano()
+		if i == 49 {
+			clock.Advance(18 * time.Second)
+		}
+		f.Clock = clock.Now().UnixNano()
+		before := e.data.Stats()
+		start = time.Now()
+		receipt, root, err := workerCommandAt(t, e, command.Checkin, c, f)
+		must(t, err)
+		checkins = append(checkins, time.Since(start))
+		after := e.data.Stats()
+		syncs = append(syncs, after.Sync-before.Sync)
+		cleanup = append(cleanup, after.Cleanup-before.Cleanup)
+		if !serving && after.Reclaims != before.Reclaims {
+			t.Fatal("check-in performed collection")
+		}
+		if i == 49 {
+			c.Retry = true
+			retry, committed, err := workerCommand(t, e, command.Checkin, c, 2)
+			must(t, err)
+			if committed != nil || root == nil || *root != e.data.Current() || !reflect.DeepEqual(retry.Round, receipt.Round) {
+				t.Fatal("lost reply changed round or published another decision")
+			}
+		}
+		clock.Advance(time.Second)
+	}
+	if serving && e.data.Stats().Reclaims == 0 {
+		t.Fatal("serving collector made no progress")
+	}
+	for name, samples := range map[string][]time.Duration{"submit": submits, "checkin": checkins, "sync": syncs, "cleanup": cleanup} {
+		slices.Sort(samples)
+		t.Logf("%s n=%d p50=%s p99=%s max=%s", name, len(samples), samples[49], samples[98], samples[99])
+	}
+	checkPools(t, e)
+}
+
+// Measure replay over 100 alternating submissions and check-ins, with
+// periodic planning decisions and collection active.
+func TestContendedPlanReplay(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); e.data.RunCollection(ctx) }()
+	defer func() { cancel(); <-done }()
+	in, err := (command.Event{Op: command.Plan}).Input()
+	must(t, err)
+	var reports, redos, waits []time.Duration
+	for group := range 4 {
+		for i := range 25 {
+			n := group*25 + i
+			s := spec("work")
+			s.SubmissionKey = fmt.Sprint("job-", n)
+			jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+			c := workerRound(uint64(n + 1))
+			c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
+			arrival := time.Now()
+			if i == 24 {
+				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), workerChoices(e, 2), false)
+				must(t, err)
+				redos = append(redos, time.Since(arrival))
+				f, err := x.finishPrivate(ctx)
+				must(t, err)
+				must(t, x.publish(ctx, in, f))
+				waits = append(waits, time.Since(arrival))
+			}
+			_, _, err := workerCommand(t, e, command.Checkin, c, 2)
+			must(t, err)
+			reports = append(reports, time.Since(arrival))
+		}
+	}
+	slices.Sort(reports)
+	t.Logf("recompute=%v queued=%v checkin n=%d p50=%s p99=%s max=%s", redos, waits, len(reports), reports[49], reports[98], reports[99])
+}
+
+func TestReturnedDecisionTiming(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: t.Context(), term: 2}
+	in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, workerRound(1))
+	for _, duplicate := range []bool{false, true} {
+		src := io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw)))
+		c, _, err := o.Decide(t.Context(), 2, in, src, workerChoices(e, 2), false, nil)
+		must(t, err)
+		d := c.Timing
+		t.Logf("duplicate=%t timing=%+v", c.Duplicate, d)
+		if c.Duplicate != duplicate || d.Prepare <= 0 || d.Wait <= 0 || d.Agreement != 0 || (d.Apply > 0) == duplicate || (!duplicate && d.Sync <= 0) {
+			t.Fatalf("incorrect returned-owner timing %+v", d)
+		}
+	}
 }
 
 func TestCommandRoundSnapshot(t *testing.T) {
@@ -3195,6 +3648,21 @@ func TestCommandRoundSnapshot(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	const manifestFiles = 257
+	manifest := func(t *testing.T, name string) contract.FileManifest {
+		t.Helper()
+		files := make(contract.FileManifest, manifestFiles)
+		prefix := name + "/" + strings.Repeat("segment/", 30)
+		for i := range manifestFiles {
+			files[fmt.Sprintf("%s%04d", prefix, i)] = ref(i + 1)
+		}
+		wire, err := json.Marshal(files)
+		must(t, err)
+		if len(wire) <= paged.PageSize {
+			t.Fatalf("manifest fits on one page: %d bytes", len(wire))
+		}
+		return files
+	}
 	for _, scenario := range []string{"shared lock", "checkpoint", "retained inputs"} {
 		t.Run("migration "+scenario, func(t *testing.T) {
 			e := newEnv(t)
@@ -3259,10 +3727,7 @@ variants:
 			}
 			if scenario == "checkpoint" {
 				p := contract.CheckpointPublication{Ref: a, Machine: "worker", Session: "first", Marker: ref(800), SaveSeconds: 1.25,
-					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: contract.FileManifest{}}}
-				for i := range 700 {
-					p.Checkpoint.Files[fmt.Sprintf("part/%04d", i)] = ref(i + 1)
-				}
+					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: manifest(t, "part")}}
 				e.blobs.add(refs(checkpointFiles(p))...)
 				ack, err := e.q.PublishCheckpoint(t.Context(), p)
 				must(t, err)
@@ -3312,7 +3777,7 @@ variants:
 				got = checkinCommand(t, r, c, 2)
 			} else {
 				var run *execution
-				r, run = replayWorkerRound(t, r, c, func(cur *paged.Cursor) bool {
+				r, run = replayWorkerRound(t, r, c, func(_ *paged.Batch, cur *paged.Cursor) bool {
 					if cur.Phase != custodyExtensions || cur.Pair[0].Offset == 0 {
 						return false
 					}
@@ -3374,6 +3839,7 @@ variants:
 					t.Fatalf("after completion got %d protected inputs, want %d", len(got.Needed), len(want.Needed))
 				}
 			}
+			drainFileRenewals(t, r)
 			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 				saved, err := loadJob(v, j.ID)
 				must(t, err)
@@ -3386,7 +3852,7 @@ variants:
 					if saved.CheckpointRef == 0 || control.Checkpoint == nil || len(control.Checkpoint.Files) != 0 {
 						t.Fatal("checkpoint not held by reference")
 					}
-					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(700)} {
+					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(manifestFiles)} {
 						var record store.File
 						ok, err := pagedRow(v, store.Files, file.SHA256, &record)
 						if err != nil || !ok || !record.Seen.Equal(*expected.FinishedAt) {
@@ -3527,12 +3993,8 @@ variants:
 		c := workerRound(1)
 		c.Attempts = []contract.AttemptReport{running(a)}
 		checkinCommand(t, replica, c, 2)
-		kept := contract.FileManifest{}
-		for i := range 700 {
-			file := ref(i + 1)
-			e.blobs.add(file)
-			kept[fmt.Sprintf("evidence/%04d", i)] = file
-		}
+		kept := manifest(t, "evidence")
+		e.blobs.add(refs(kept)...)
 		result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Released: true, Outcome: contract.OutcomeJobFault, Kept: kept}
 		_, _, err = workerCommand(t, replica, command.Complete, result, 2)
 		must(t, err)
@@ -3845,7 +4307,7 @@ func (link *launchLink) Write(p []byte) (int, error) {
 }
 
 func TestCommandStagedLaunch(t *testing.T) {
-	e := newEnv(t)
+	e := newCommandSource(t)
 	e.q.cfg.Variants = environment.Variants
 	c := workerRound(1)
 	c.ControlBytes = contract.ControlBytes
@@ -3933,7 +4395,9 @@ func TestCommandStagedLaunch(t *testing.T) {
 	c.Sample.MemoryStale = false
 	// A fresh shortage retires the grant. Fork the staged state so the
 	// successor and cancellation checks still exercise a live version.
-	fork := planCopy(t, replica)
+	// Copy at the SQLite layer so setup doesn't stream and reinstall the
+	// same 32 MiB manifest through the snapshot protocol.
+	fork := forkProjection(t, replica)
 	report := c
 	report.Round++
 	report.Sample.Sequence++
@@ -3969,7 +4433,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	checkPools(t, replica)
 }
 
-func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(*paged.Cursor) bool) (*executor, *execution) {
+func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(*paged.Batch, *paged.Cursor) bool) (*executor, *execution) {
 	t.Helper()
 	ctx := t.Context()
 	dir, saved := t.TempDir(), t.TempDir()
@@ -3992,7 +4456,7 @@ func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(
 	for !interrupted {
 		_, done, err := r.data.StepIndexed(ctx, replay.binding, facts.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			done, err := replay.run(b, c)
-			interrupted = stop(c)
+			interrupted = stop(b, c)
 			return done, err
 		})
 		must(t, err)
@@ -4024,7 +4488,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	c.Sample.Sequence, c.Retry, c.Version = c.Round, false, "updated"
 	elapsed := 5 * time.Second
 	c.BuildTimes = []contract.BuildTime{{Index: 0, Build: &elapsed}}
-	r, run := replayWorkerRound(t, e, c, func(cur *paged.Cursor) bool {
+	r, run := replayWorkerRound(t, e, c, func(_ *paged.Batch, cur *paged.Cursor) bool {
 		return cur.Phase == custodyWrite
 	})
 	must(t, r.data.Read(ctx, func(v *paged.View) error {
@@ -4050,12 +4514,187 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	if !checkinCommand(t, r, c, 3).Binding.Replayed {
 		t.Fatal("lost committed receipt")
 	}
+	// The round names the request, so a changed reading replays it too.
 	elapsed++
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 3); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
-		t.Fatalf("changed measurement accepted after restart: %v", err)
+	if !checkinCommand(t, r, c, 3).Binding.Replayed || r.data.Current() != run.seal.Root {
+		t.Fatal("changed measurement was not its round's decision after restart")
 	}
 	t.Logf("full evidence replayed across restart at the inventory write, %d steps", run.seal.Steps)
 	checkPools(t, r)
+}
+
+func TestCheckinLargeOffers(t *testing.T) {
+	for _, count := range []int{2, 3} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			e := newEnv(t)
+			e.q.cfg.Variants = environment.Variants
+			e.q.cfg.Planner = plan.New()
+			c := workerRound(1)
+			c.ControlBytes = contract.ControlBytes
+			c.SetupPermits = count
+			_, err := e.q.Checkin(t.Context(), c)
+			must(t, err)
+			for i := range count {
+				s := spec("stage", fmt.Sprint(i), strings.Repeat("x", 2040<<10))
+				s.Needs.CPUCores = 1
+				s.Needs.MemoryGB = 1
+				e.submit(s)
+			}
+			e.tick()
+			r, _, _ := migrateCommands(t, e)
+			checkinRoundProgress(t, forkProjection(t, r), c)
+			if count == 2 {
+				in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
+				blocked, _, err := r.begin(t.Context(), in, bytes.NewReader(wire), workerChoices(r, 2), false)
+				must(t, err)
+				blocked.request.custodyBase.spillAllowed = func() error { return shared.ErrUnavailable }
+				_, err = blocked.finishPrivate(t.Context())
+				if !errors.Is(err, shared.ErrUnavailable) || r.data.Current() != blocked.binding.Base {
+					t.Fatalf("unsupported spill: %v", err)
+				}
+			}
+			// All headers fit the launch protocol separately. Together with
+			// the reply and sample they exceed one private step.
+			replica, run := replayWorkerRound(t, r, c, func(_ *paged.Batch, cursor *paged.Cursor) bool {
+				// Two offers fill the log in one step after moving the
+				// metadata into it. Three require a durable prefix.
+				if count == 2 {
+					return cursor.Phase == custodyWrite
+				}
+				if cursor.Phase != custodySpillLog {
+					return false
+				}
+				var progress custodyProgress
+				must(t, cursor.LoadProgram(&progress))
+				return progress.Outputs != 0
+			})
+			var ad contract.CheckinReply
+			must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
+				var err error
+				ad, err = run.receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &run.seal.Root)
+				return err
+			}))
+			if len(ad.Offers) != count {
+				t.Fatalf("offers: %d", len(ad.Offers))
+			}
+			for _, offer := range ad.Offers {
+				must(t, replica.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, offer, 0, io.Discard))
+			}
+			c.Round++
+			c.Staged = ad.Offers
+			started := checkinCommand(t, replica, c, 2)
+			for _, offer := range ad.Offers {
+				if !slices.ContainsFunc(started.Directives, func(d contract.Directive) bool {
+					return d.Action == contract.ActStart && d.Ref == offer.Ref && d.Permit != nil && d.Permit.Digest == offer.Digest
+				}) {
+					t.Fatalf("missing permit for %v", offer.Ref)
+				}
+			}
+			c.Retry = true
+			if reply := checkinCommand(t, replica, c, 3); !reply.Binding.Replayed || len(reply.Directives) != 0 {
+				t.Fatal("repeated a start")
+			}
+			checkPools(t, replica)
+		})
+	}
+}
+
+type admittedRoundInput struct {
+	io.ReaderAt
+	once  sync.Once
+	admit func()
+}
+
+func (r *admittedRoundInput) ReadAt(p []byte, offset int64) (int, error) {
+	r.once.Do(r.admit)
+	return r.ReaderAt.ReadAt(p, offset)
+}
+
+func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
+	t.Helper()
+	ctx := t.Context()
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: ctx, term: 2}
+	f := workerChoices(e, o.term)
+	other := workerRound(1)
+	other.Machine = "unrelated"
+	spec := spec("concurrent")
+	spec.SubmissionKey = "concurrent-submit"
+	type decision struct {
+		in  command.Input
+		raw []byte
+	}
+	inputs := make([]decision, 3)
+	inputs[0].in, inputs[0].raw = captureAdmin(t, command.Request{Op: command.Checkin}, c)
+	inputs[1].in, inputs[1].raw = captureAdmin(t, command.Request{Op: command.Submit}, spec)
+	inputs[2].in, inputs[2].raw = captureAdmin(t, command.Request{Op: command.Checkin}, other)
+	type result struct {
+		candidate shared.Candidate
+		root      paged.Root
+		err       error
+	}
+	var results [3]chan result
+	admitted := make(chan struct{})
+	queued := make(chan struct{}, 2)
+	for i, input := range inputs {
+		if i == 1 {
+			select {
+			case <-admitted:
+			case r := <-results[0]:
+				t.Fatalf("large round returned before reading its input: %v", r.err)
+			}
+		}
+		results[i] = make(chan result, 1)
+		go func() {
+			var body io.ReaderAt = bytes.NewReader(input.raw)
+			if i == 0 {
+				body = &admittedRoundInput{ReaderAt: body, admit: func() {
+					close(admitted)
+					<-queued
+					<-queued
+				}}
+			} else {
+				queued <- struct{}{}
+			}
+			src := io.NewSectionReader(body, 0, int64(len(input.raw)))
+			candidate, root, err := o.Decide(ctx, 2, input.in, src, f, false, nil)
+			results[i] <- result{candidate, root, err}
+		}()
+	}
+	large, submit, checkin := <-results[0], <-results[1], <-results[2]
+	for _, r := range []result{large, submit, checkin} {
+		must(t, r.err)
+	}
+	if min(submit.root.Index, checkin.root.Index) != large.root.Index+1 ||
+		max(submit.root.Index, checkin.root.Index) != large.root.Index+2 {
+		t.Fatalf("queued commands did not commit after the large round: %d, %d, %d", large.root.Index, submit.root.Index, checkin.root.Index)
+	}
+	t.Logf("large round prepare %v, apply %v, concurrent submit wait %v, unrelated check-in wait %v",
+		large.candidate.Timing.Prepare, large.candidate.Timing.Apply, submit.candidate.Timing.Wait, checkin.candidate.Timing.Wait)
+}
+
+func TestCheckinDecisionReadsFullStep(t *testing.T) {
+	env := newEnv(t)
+	// A valid policy with a large comment uses the entire decision meter.
+	// The first check-in still needs to record its sample, reply and receipt.
+	policy := "version: 1\n#" + strings.Repeat("x", (paged.StepPages-2)*paged.PageSize)
+	_, err := env.q.SetPolicy(t.Context(), []byte(policy), 0)
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	c := workerRound(1)
+	replica, _ := replayWorkerRound(t, e, c, func(b *paged.Batch, cursor *paged.Cursor) bool {
+		if cursor.Phase != custodySpillLog {
+			return false
+		}
+		var progress custodyProgress
+		must(t, cursor.LoadProgram(&progress))
+		if b.RemainingPages() != 0 || progress.Outputs != 0 {
+			t.Fatalf("spill initialization used %d spare pages and wrote %d log pages", b.RemainingPages(), progress.Outputs)
+		}
+		return true
+	})
+	if reply := checkinCommand(t, replica, c, 2); !reply.Binding.Replayed {
+		t.Fatal("lost receipt for the resumed spill")
+	}
 }
 
 func TestCommandWorkerEvidence(t *testing.T) {
@@ -4229,8 +4868,9 @@ func TestCommandWorkerEvidence(t *testing.T) {
 }
 
 // Select and prepare a timer, then stall the owner while the next worker
-// round arrives. Only the first arrival extends custody. Once that window
-// closes, the committed timer and a later exact release survive a restart.
+// round arrives. A fresh delivery protects the live grant past the frozen
+// round's first window. Once contact ends, the timer and exact release survive
+// a restart.
 func TestCommandContactDuringLoss(t *testing.T) {
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
@@ -4268,8 +4908,18 @@ func TestCommandContactDuringLoss(t *testing.T) {
 	if err := selectLoss(); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("first contact missed proposal admission: %v", err)
 	}
-	e.clock.Advance(machineLossGrace - time.Millisecond)
-	if !e.q.noteRound(c).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
+	e.clock.Advance(machineLossGrace / 2)
+	retry := c
+	retry.Retry, retry.DeliverySession, retry.DeliveryNumber = true, c.Session, 1
+	if !e.q.noteRound(retry).Equal(arrived) {
+		t.Fatal("fresh delivery changed the frozen report's arrival")
+	}
+	e.clock.Advance(machineLossGrace / 2)
+	if err := selectLoss(); !errors.Is(err, command.ErrConflict) {
+		t.Fatalf("still receiving the worker's pending round: %v", err)
+	}
+	e.clock.Advance(machineLossGrace/2 - time.Millisecond)
+	if !e.q.noteRound(retry).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
 		t.Fatal("duplicate advanced or lost original contact")
 	}
 	e.clock.Advance(time.Millisecond)
@@ -4296,7 +4946,7 @@ func TestCommandContactDuringLoss(t *testing.T) {
 			var use store.Use
 			found, err := pagedRow(v, store.Usage, j.Spec.Project, &use)
 			must(t, err)
-			if found != released || released && use.Seconds != 2*machineLossGrace.Seconds() {
+			if found != released || released && use.Seconds != (5*machineLossGrace/2).Seconds() {
 				t.Fatalf("charge %+v, released=%t", use, released)
 			}
 			return nil
@@ -4329,6 +4979,39 @@ func TestCommandContactDuringLoss(t *testing.T) {
 		assert(true, true, 1)
 	}
 	checkPools(t, r)
+}
+
+func TestCheckinDeliveryAfterCommit(t *testing.T) {
+	e := newEnv(t)
+	c := workerRound(2)
+	q := e.q
+	q.contacts[c.Machine] = machineContact{session: c.Session, ledger: c.Ledger, round: c.Round, previous: []string{"retired"}}
+	c.Retry, c.DeliverySession, c.DeliveryNumber = true, c.Session, 1
+	arrived := q.noteRound(c)
+
+	e.clock.Advance(machineLossGrace)
+	// A replacement worker can be delivering its predecessor's frozen round
+	// while waiting for the receipt it needs before it can send a new round.
+	c.DeliverySession = "successor"
+	if !q.noteRound(c).Equal(arrived) || !q.contacts[c.Machine].arrived.Equal(e.clock.Now()) {
+		t.Fatal("a fresh delivery of the committed round did not prove contact")
+	}
+	last := e.clock.Now()
+	e.clock.Advance(machineLossGrace)
+	q.noteRound(c)
+	c.DeliveryNumber++
+	older := c
+	older.Round--
+	q.noteRound(older)
+	retired := c
+	retired.Session, retired.PreviousSession = "retired", c.Session
+	q.noteRound(retired)
+	wrongLedger := c
+	wrongLedger.Ledger = "unrelated"
+	q.noteRound(wrongLedger)
+	if !q.contacts[c.Machine].arrived.Equal(last) {
+		t.Fatal("duplicate, stale round, retired session or unrelated ledger extended contact")
+	}
 }
 
 func TestCommandLaunchCacheLoss(t *testing.T) {

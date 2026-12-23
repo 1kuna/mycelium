@@ -30,12 +30,17 @@ type ColdIndex interface {
 // copies when the local volume needs headroom. A pass only unlinks local
 // bytes it has verified in a separate, later pass.
 type ColdTier struct {
+	expiryMu     sync.Mutex
+	expiredCount int
+	expiredBytes int64
+
 	hot         *Store
 	path, mount string
 	floor       uint64
 	index       ColdIndex
 	clock       contract.Clock
 	budget      *NASCopyBudget
+	space       nasSpace
 	pending     map[string]coldCopy
 	mutations   sync.Map      // digests undergoing expiry or final demotion mutations
 	reclaimed   chan struct{} // wake upload recovery when a hot name is freed
@@ -59,7 +64,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
-		return verifyColdFile(ctx, root, path, ref, c.mount != "")
+		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget)
 	}
 	s.cold = c
 	return c
@@ -104,7 +109,12 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 		if err != nil || mount == parent {
 			return unavailable()
 		}
-		dest, err := localfs.Device(path)
+		dir, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		dest, err := localfs.FileDevice(dir)
+		dir.Close()
 		if err != nil || dest != mount {
 			return unavailable()
 		}
@@ -114,6 +124,14 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 		return unavailable()
 	}
 	return nil
+}
+
+func syncDirectory(root *os.Root, name string) error {
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
@@ -159,12 +177,54 @@ func openColdBlob(root *os.Root, sha string, size int64, checkExpiry bool) (*os.
 	return f, info, false, nil
 }
 
+// restoreReplacement checks the bytes behind an old cold marker. The
+// caller owns the digest's cold mutation slot through settlement.
+func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef) (bool, error) {
+	root, err := c.open()
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	path := blobPath("", ref.SHA256)
+	err = c.verify(root, path, ref, ctx)
+	if missing(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := root.Remove(path + ".expired"); err != nil && !missing(err) {
+		return false, err
+	}
+	if err := syncDirectory(root, filepath.Dir(path)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Read both counters together so concurrent unlinks stay in one report.
+func (c *ColdTier) takeExpiry() (int, int64) {
+	c.expiryMu.Lock()
+	defer c.expiryMu.Unlock()
+	count, bytes := c.expiredCount, c.expiredBytes
+	c.expiredCount, c.expiredBytes = 0, 0
+	return count, bytes
+}
+
+func (c *ColdTier) reportExpiry() {
+	if count, bytes := c.takeExpiry(); count > 0 {
+		log.Printf("queue: cold tier unlinked %d expired blobs (%d referenced bytes)", count, bytes)
+	}
+}
+
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
+	defer c.reportExpiry()
 	if c.restoring.Load() {
 		go c.runUploadRestoration(ctx)
 	}
 	for ctx.Err() == nil {
+		c.reportExpiry()
 		if !paused() {
 			count, bytes, err := c.demote(ctx, paused)
 			if count > 0 {
@@ -358,17 +418,13 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Remove(tmp); err != nil && !missing(err) {
 		return nil, err
 	}
-	free, total, err := c.disk(root)
+	release, err := c.space.reserve(uint64(ref.SizeBytes), c.floor, func() (uint64, uint64, error) {
+		return c.disk(root)
+	})
 	if err != nil {
 		return nil, err
 	}
-	floor := c.floor
-	if floor == 0 {
-		floor = Floor(total)
-	}
-	if free < floor || free-floor < uint64(ref.SizeBytes) {
-		return nil, ErrNoRoom
-	}
+	defer release()
 	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -466,6 +522,10 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 }
 
 func (c *ColdTier) expire(ctx context.Context, ref contract.FileRef) error {
+	return c.remove(ctx, ref, func() (bool, error) { return true, nil })
+}
+
+func (c *ColdTier) remove(ctx context.Context, ref contract.FileRef, current func() (bool, error)) error {
 	if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
 		return unavailable()
 	}
@@ -473,7 +533,7 @@ func (c *ColdTier) expire(ctx context.Context, ref contract.FileRef) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := c.hot.expireLocal(ref); err != nil {
+	if changed, err := c.hot.expireGuarded(ctx, ref, current); err != nil || !changed {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -485,11 +545,17 @@ func (c *ColdTier) expire(ctx context.Context, ref contract.FileRef) error {
 	}
 	defer root.Close()
 	path := blobPath("", ref.SHA256)
-	err = root.Remove(path)
-	if missing(err) {
-		err = nil
+	if err := root.Remove(path); err != nil {
+		if missing(err) {
+			return nil
+		}
+		return err
 	}
-	return err
+	c.expiryMu.Lock()
+	c.expiredCount++
+	c.expiredBytes += ref.SizeBytes
+	c.expiryMu.Unlock()
+	return nil
 }
 
 type contextReader struct {

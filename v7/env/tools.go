@@ -11,15 +11,255 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
+	"strings"
+	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+// ToolCheck asks for the executables on a single execution lane. A launch
+// verifies the bytes again, even when an installer preserved timestamps.
+type ToolCheck struct {
+	Names  []string
+	Verify bool
+}
+
+type ToolProbe struct {
+	mu    sync.Mutex
+	files map[string]toolFile
+	sdks  map[string][]compilerSDK
+}
+
+type compilerSDK struct {
+	bin, libraries string
+}
+
+// Native workers can use installed GPU SDKs even when the service starts
+// with a minimal PATH. A guest lane supplies its own execution environment.
+func NativeToolProbe() ToolProbe {
+	if runtime.GOOS == "linux" {
+		return linuxToolProbe(
+			[]string{os.Getenv("CUDA_HOME"), os.Getenv("CUDA_PATH"), "/usr/local/cuda"},
+			[]string{os.Getenv("ONEAPI_ROOT"), "/opt/intel/oneapi"},
+		)
+	}
+	return ToolProbe{}
+}
+
+func linuxToolProbe(cuda, intel []string) ToolProbe {
+	sdks := make(map[string][]compilerSDK)
+	for _, root := range cuda {
+		sdks["nvcc"] = append(sdks["nvcc"], compilerSDK{filepath.Join(root, "bin"), filepath.Join(root, "lib64")})
+	}
+	for _, root := range intel {
+		compiler := filepath.Join(root, "compiler/latest")
+		libs := joinPath(filepath.Join(compiler, "lib"), filepath.Join(root, "umf/latest/lib"), filepath.Join(root, "tbb/latest/lib"))
+		sdks["icpx"] = append(sdks["icpx"], compilerSDK{filepath.Join(compiler, "bin"), libs})
+	}
+	return ToolProbe{sdks: sdks}
+}
+
+func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
+	path, err := exec.LookPath(name)
+	if err == nil {
+		return path, compilerSDK{}
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		for _, sdk := range p.sdks[name] {
+			if !filepath.IsAbs(sdk.bin) || strings.Contains(sdk.bin, ":") {
+				continue
+			}
+			if path, err := exec.LookPath(filepath.Join(sdk.bin, name)); err == nil {
+				return path, sdk
+			}
+		}
+	}
+	return "", compilerSDK{}
+}
+
+// Activate adds only the fallback used for a requested compiler. Keep
+// the worker's explicit paths first and other attempts independent.
+func (p *ToolProbe) Activate(job map[string]string, tools []string) {
+	for _, name := range tools {
+		if _, ok := p.sdks[name]; !ok {
+			continue
+		}
+		if _, sdk := p.lookup(name); sdk.bin != "" {
+			job["PATH"] = joinPath(job["PATH"], sdk.bin)
+			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
+		}
+	}
+}
+
+// Host programs looked up by GPU compiler drivers.
+var hostTools = map[string]string{"nvcc": "g++", "icpx": "ld"}
+
+// A job or locked environment can put a different executable before the
+// one in inventory. Never publish that job's PATH as a worker capability.
+func (p *ToolProbe) PathConflict(path string, tools []string) string {
+	if runtime.GOOS == "windows" {
+		return "" // Windows and WSL resolve each lane separately.
+	}
+	dirs := filepath.SplitList(path)
+	matches := func(name string, optional bool) bool {
+		expected, _ := p.lookup(name)
+		for _, dir := range dirs {
+			if !filepath.IsAbs(dir) {
+				return false
+			}
+			if file, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return file == expected
+			}
+		}
+		return optional && expected == ""
+	}
+	for _, name := range tools {
+		if !matches(name, false) {
+			return name
+		}
+		if host := hostTools[name]; host != "" && !matches(host, true) {
+			return host
+		}
+	}
+	return ""
+}
+
+type toolFile struct {
+	info     os.FileInfo
+	revision string
+}
+
+// Versions never executes the tool or publishes the worker's PATH. A name
+// with no revision can run an ordinary command but cannot support a proof.
+func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.files == nil {
+		p.files = make(map[string]toolFile)
+	}
+	found := make(map[string]string)
+	for _, name := range req.Names {
+		if ctx.Err() != nil {
+			break
+		}
+		if name == "" || name != filepath.Base(name) || filepath.VolumeName(name) != "" {
+			continue
+		}
+		path, _ := p.lookup(name)
+		if path == "" {
+			continue
+		}
+		found[name] = p.version(ctx, name, path, req.Verify)
+	}
+	return found
+}
+
+func (p *ToolProbe) version(ctx context.Context, name, path string, verify bool) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(path + "\x00"))
+	for _, part := range toolParts(name, real) {
+		sum := p.digest(ctx, part, verify)
+		if sum == "" {
+			return ""
+		}
+		h.Write([]byte(part + "\x00" + sum + "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Compiler drivers can stay byte-identical when a package replaces the
+// frontend or linker they invoke. Inspect the conventional installation
+// paths without invoking any worker executable on a submitter's behalf.
+func toolParts(name, path string) []string {
+	files := []string{path}
+	if host := hostTools[name]; host != "" {
+		if tool, err := exec.LookPath(host); err == nil {
+			files = append(files, toolParts(host, tool)...)
+		}
+	}
+	root := filepath.Dir(filepath.Dir(path))
+	var patterns []string
+	switch name {
+	case "cc", "c++", "gcc", "g++", "clang++", "nvcc":
+		frontend := "cc1"
+		if name == "c++" || name == "g++" || name == "clang++" || name == "nvcc" {
+			frontend = "cc1plus"
+		}
+		for _, dir := range []string{"lib/gcc/*/*/", "libexec/gcc/*/*/"} {
+			patterns = append(patterns, dir+frontend, dir+"collect2")
+		}
+		patterns = append(patterns, "bin/"+frontend, "bin/as", "bin/ld")
+		if runtime.GOOS == "darwin" && root == "/usr" {
+			// /usr/bin/cc is a system shim shared by many commands.
+			developer, err := filepath.EvalSymlinks("/var/db/xcode_select_link")
+			if err != nil {
+				developer = "/Library/Developer/CommandLineTools"
+			}
+			root = developer
+			patterns = []string{"Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+				"Toolchains/XcodeDefault.xctoolchain/usr/bin/ld", "usr/bin/clang", "usr/bin/ld"}
+		}
+		if name == "nvcc" {
+			patterns = append(patterns, "bin/nvcc.profile", "bin/cudafe++", "bin/fatbinary", "bin/ptxas",
+				"bin/nvlink", "nvvm/bin/cicc", "lib64/libcudart_static.a")
+		}
+	case "icpx":
+		// The clang aliases point at the same frontend. Exclude IDE and
+		// formatting tools, and cover the SYCL link and offload stages.
+		patterns = []string{"bin/icpx.cfg", "bin/compiler/clang", "bin/compiler/clang-offload-*",
+			"bin/compiler/clang-linker-wrapper", "bin/compiler/llvm-offload-binary", "bin/compiler/spirv-to-ir-wrapper",
+			"bin/compiler/sycl-post-link", "bin/compiler/llvm-spirv", "bin/compiler/llvm-link",
+			"bin/compiler/llvm-foreach", "bin/compiler/file-table-tform", "lib/libsycl*.bc",
+			"lib/libsycl.so", "lib/libur_loader.so", "lib/libur_adapter_level_zero*.so"}
+	case "go":
+		dir := "pkg/tool/" + runtime.GOOS + "_" + runtime.GOARCH + "/"
+		patterns = []string{dir + "compile", dir + "link", dir + "asm", dir + "cgo"}
+	default:
+		return files
+	}
+	for _, pattern := range patterns {
+		matches, _ := fs.Glob(os.DirFS(root), pattern)
+		for _, match := range matches {
+			files = append(files, filepath.Join(root, match))
+		}
+	}
+	return files
+}
+
+func (p *ToolProbe) digest(ctx context.Context, path string, verify bool) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	// Include native change times where available. An installer can
+	// restore the old mtime after rewriting a file in place.
+	if old, ok := p.files[path]; ok && !verify && os.SameFile(info, old.info) &&
+		reflect.DeepEqual(info.Sys(), old.info.Sys()) {
+		return old.revision
+	}
+	sum := fileDigest(ctx, path)
+	after, err := os.Stat(path)
+	if sum == "" || err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		delete(p.files, path)
+		return ""
+	}
+	p.files[path] = toolFile{after, sum}
+	return sum
+}
 
 // A worker started by launchd or systemd has the service manager's PATH,
 // which rarely holds a user's uv or pixi. A build whose tool is not on PATH
@@ -65,6 +305,20 @@ func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 	return toolRelease{}, false
 }
 
+// Redirect targets for tools and wheels can contain signed asset queries.
+// Keep the underlying failure without including the redirected URL in logs.
+func downloadError(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) && failed.Err != nil {
+		// net/http quotes the raw Location header when parsing fails.
+		if strings.Contains(failed.Err.Error(), "?") {
+			return errors.New("invalid redirect or download URL")
+		}
+		return failed.Err
+	}
+	return err
+}
+
 // fetchTool downloads a pinned archive. Tests replace it.
 var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -72,14 +326,18 @@ var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	c := http.Client{CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 5 || r.URL.Scheme != "https" {
+		if r.URL.Scheme != "https" {
 			return errors.New("tool download redirected off HTTPS")
 		}
+		if slices.ContainsFunc(via, func(previous *http.Request) bool { return previous.URL.String() == r.URL.String() }) {
+			return errors.New("tool download returned to an earlier URL before delivering the archive")
+		}
+		r.Header.Del("Referer")
 		return nil
 	}}
 	res, err := c.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, downloadError(err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
@@ -113,6 +371,9 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	defer unlock()
 	dir := filepath.Join(c.root, "tools", r.name+"-"+r.version)
 	exe := filepath.Join(dir, r.name)
+	if r.name == "uv" && c.buildTools != nil {
+		digest = isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
+	}
 	expected := digest
 	if expected == "" {
 		receipt, _ := os.ReadFile(exe + ".sha256")
@@ -121,24 +382,14 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	if expected != "" && fileDigest(ctx, exe) == expected {
 		return exe, nil
 	}
-	body, err := fetchTool(ctx, r.url)
+	bin, err := c.toolBinary(ctx, r, noEvict)
 	if err != nil {
-		return "", fmt.Errorf("pinned %s release did not download: %w", r.name, err)
-	}
-	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
-	body.Close()
-	if err != nil {
-		return "", fmt.Errorf("read pinned %s archive: %w", r.name, err)
-	}
-	if len(data) > 128<<20 {
-		return "", fmt.Errorf("pinned %s archive is too large", r.name)
-	}
-	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
-		return "", fmt.Errorf("pinned %s archive checksum differs", r.name)
-	}
-	bin, err := archiveFile(data, r.name)
-	if err != nil {
-		return "", fmt.Errorf("pinned %s archive: %w", r.name, err)
+		// HTTP may return the caller's custom cancellation cause. Keep
+		// a stopped download out of the installer's failure verdict.
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+			return "", ctx.Err()
+		}
+		return "", err
 	}
 	sum := sha256.Sum256(bin)
 	if digest != "" && hex.EncodeToString(sum[:]) != digest {
@@ -173,6 +424,38 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 		return "", err
 	}
 	return exe, os.WriteFile(exe+".sha256", []byte(hex.EncodeToString(sum[:])), 0o600)
+}
+
+func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]byte, error) {
+	// A private install gets its own copy of the verified worker tool.
+	// Keep package downloads and installer state inside the attempt.
+	if r.name == "uv" && c.buildTools != nil {
+		source, err := c.isolatedUV(ctx, noEvict)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(source.path)
+	}
+	body, err := fetchTool(ctx, r.url)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
+	body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read pinned %s archive: %w", r.name, err)
+	}
+	if len(data) > 128<<20 {
+		return nil, fmt.Errorf("pinned %s archive is too large", r.name)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
+		return nil, fmt.Errorf("pinned %s archive checksum differs", r.name)
+	}
+	bin, err := archiveFile(data, r.name)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s archive: %w", r.name, err)
+	}
+	return bin, nil
 }
 
 func fileDigest(ctx context.Context, path string) string {

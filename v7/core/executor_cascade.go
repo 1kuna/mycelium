@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -54,7 +55,7 @@ func (s *jobStep) indexID(key paged.Key, id string) error {
 
 func (s *jobStep) nextCandidate(t *jobTask, j *store.Job) (*store.Job, error) {
 	producer := j.ID
-	if j.Parent != "" {
+	if j.Parent != "" && !pipelineTask(j) {
 		producer = j.Parent
 	}
 	key, err := s.jobKey(edges, producer)
@@ -135,6 +136,11 @@ func (s *jobStep) countPiece(j *store.Job, before jobVersion) error {
 		return nil
 	}
 	f, key, err := s.family(j.Parent)
+	if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
+		// Retention removes a finished parent before its pieces, so
+		// there is no family left to count this piece in.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -183,7 +189,7 @@ func (s *jobStep) indexLive() (handled, more bool, err error) {
 		return true, false, err
 	}
 	if !ok {
-		if s.Finished {
+		if s.Finished || s.req.control != nil {
 			return true, false, shared.ErrUnavailable
 		}
 		return false, false, nil
@@ -197,6 +203,28 @@ func (s *jobStep) indexLive() (handled, more bool, err error) {
 	return true, true, s.indexRow(next)
 }
 
+// These controls use the walk only to resolve an ID. A complete ID wins over
+// any longer match, so look it up instead of reading every job in the writer.
+func (s *jobStep) indexExact() (bool, error) {
+	switch s.req.op {
+	case command.Pause, command.Resume, command.Reprioritize:
+	default:
+		return false, nil
+	}
+	if s.After != (paged.Key{}) {
+		return false, nil
+	}
+	key, err := store.PagedData(s.v, store.Jobs, s.req.key)
+	if errors.Is(err, paged.ErrMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	s.Selected, s.SelectedRow = s.req.key, store.RowNumber(key)
+	return true, nil
+}
+
 func (s *jobStep) index() error {
 	row, more := int64(0), false
 	if handled, rest, err := s.indexLive(); err != nil {
@@ -205,8 +233,12 @@ func (s *jobStep) index() error {
 		if rest {
 			return nil
 		}
-	} else if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+	} else if exact, err := s.indexExact(); err != nil {
 		return err
+	} else if !exact {
+		if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+			return err
+		}
 	}
 	if !more {
 		s.After = paged.Key{}
@@ -225,7 +257,9 @@ func (s *jobStep) index() error {
 			return apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
 		}
 		s.Phase = jobAttempts
-		if r, ok := s.req.value.(contract.PauseJobRequest); ok && r.Project != "" {
+		if s.req.op == command.Reprioritize {
+			s.Phase = jobPauseProject
+		} else if r, ok := s.req.value.(contract.PauseJobRequest); ok && r.Project != "" {
 			s.Phase = jobPauseProject
 		}
 		return s.push(jobTask{ID: s.Selected, Op: controlRoot})
@@ -247,7 +281,7 @@ func (s *jobStep) indexRow(row int64) error {
 			s.SelectedRow = row
 		}
 	}
-	if s.req.op == command.Pause || s.req.op == command.Resume {
+	if s.req.op == command.Pause || s.req.op == command.Resume || s.req.op == command.Reprioritize {
 		return nil
 	}
 	j, err := loadControl(s.v, id.String())
@@ -359,10 +393,17 @@ func (s *jobStep) indexAttempt() error {
 	if err := putJSON(s.tx.Batch(), status, g); err != nil {
 		return err
 	}
-	if a.Unsent || j.Parent == "" {
+	parent := j.Parent
+	if a.PipelineParent != "" {
+		parent = a.PipelineParent
+	}
+	if a.Unsent || parent == "" {
 		return nil
 	}
-	f, key, err := s.family(j.Parent)
+	f, key, err := s.family(parent)
+	if errors.Is(err, paged.ErrMissing) && a.PipelineParent != "" {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -370,98 +411,60 @@ func (s *jobStep) indexAttempt() error {
 	return putJSON(s.tx.Batch(), key, f)
 }
 
-// Before settling a direct cancellation, renew every holder on the
-// piece. A migrated piece has an independent checkpoint and manifest.
-func (s *jobStep) beginRenew(j *pagedJob) error {
-	if j.Attempt != 0 {
-		k, err := s.jobKey(activeAttempt, j.ID)
-		if err != nil {
+// Transfer the immutable ranges to file retention in the same decision
+// that releases job custody. Only the range owners cross the writer turn.
+func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
+	s.RenewJob = row
+	manifest := paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
+	if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+		return err
+	}
+	if j.PieceNumber != 0 {
+		manifest.Seq = j.PieceNumber
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
 			return err
 		}
-		s.KeptAfter = k
+		manifest.Seq = 257 // shared input archives
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+			return err
+		}
 	}
-	if j.SpecRef == 0 && j.DependencyRef == 0 && j.CheckpointRef == 0 && s.KeptAfter == (paged.Key{}) {
+	for _, key := range [...]paged.Key{
+		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
+		{Space: paged.Output, Owner: j.outputOwner()},
+		{Space: paged.Dependency, Owner: j.DependencyRef},
+	} {
+		if err := s.queueRenewal(key, j.PieceNumber); err != nil {
+			return err
+		}
+	}
+	if j.Attempt == 0 {
 		return nil
 	}
+	key, err := s.jobKey(activeAttempt, j.ID)
+	if err != nil {
+		return err
+	}
+	s.KeptAfter = key
 	s.ResumePhase, s.Phase = s.Phase, jobRenew
-	s.DependencyRef = j.DependencyRef
-	s.RenewOutput = j.outputOwner()
-	s.RenewCheckpoint = j.CheckpointRef
-	s.PieceNumber = j.PieceNumber
-	s.After = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
 	return nil
 }
 
-func shadowedInput(v *paged.View, owner, piece, ordinal uint64) (bool, error) {
-	shadow := paged.Key{Space: paged.Shadow, Owner: owner, Seq: piece, Ordinal: ordinal}
-	found, err := v.Seek(shadow)
-	if err != nil && err != io.EOF {
-		return false, err
-	}
-	return found.Key == shadow, nil
-}
-
-func (s *jobStep) renew() error {
-	if s.After.Space == paged.Work {
-		r, err := s.v.Next(s.KeptAfter)
-		if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
-			s.KeptAfter, s.After, s.Phase = paged.Key{}, paged.Key{}, s.ResumePhase
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var a store.PagedAttempt
-		if err := readJSON(s.v, r.Key, &a); err != nil {
-			return err
-		}
-		s.KeptAfter = r.Key
-		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
-		return nil
-	}
-	r, err := s.v.Next(s.After)
-	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
-		if s.After.Space == paged.Manifest && s.RenewCheckpoint != 0 {
-			s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
-		} else if (s.After.Space == paged.Manifest || s.After.Space == paged.Checkpoint) && s.RenewOutput != 0 {
-			s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
-		} else if s.After.Space != paged.Dependency && s.After.Space != paged.Attempt && s.DependencyRef != 0 {
-			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
-		} else if s.KeptAfter != (paged.Key{}) {
-			s.After = s.KeptAfter
-		} else {
-			s.Phase = s.ResumePhase
-			s.After = paged.Key{}
-		}
+func (s *jobStep) renewKept() error {
+	r, err := s.v.Next(s.KeptAfter)
+	if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
+		s.KeptAfter, s.Phase = paged.Key{}, s.ResumePhase
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if s.After.Space == paged.Manifest && s.PieceNumber != 0 {
-		if r.Seq != 0 && r.Seq != s.PieceNumber && r.Seq != 257 {
-			s.After = r.Key
-			return nil
-		}
-		if r.Seq == 0 {
-			shadowed, err := shadowedInput(s.v, r.Owner, s.PieceNumber, r.Ordinal)
-			if err != nil {
-				return err
-			}
-			if shadowed {
-				s.After = r.Key
-				return nil
-			}
-		}
-	}
-	// Even one migrated path can exceed a page. Only its ref is
-	// needed for retention. Advance the key after verifying the value.
-	var file store.ManifestFile
-	if _, done, err := s.v.ReadMetadata(r.Key, &s.c.Scan, "Name", &file); err != nil || !done {
+	var attempt store.PagedAttempt
+	if err := readJSON(s.v, r.Key, &attempt); err != nil {
 		return err
 	}
-	s.After = r.Key
-	return s.see(file.Ref)
+	s.KeptAfter = r.Key
+	return s.queueRenewal(paged.Key{Space: paged.Attempt, Owner: attempt.KeptFiles}, 0)
 }
 
 // The visited index owns one private copy and one place in first-touch
@@ -554,7 +557,7 @@ func (s *jobStep) flush() error {
 	// New pieces share a manifest with the parent. A direct piece
 	// transition must renew just the effective overlay.
 	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63 || s.req.workerCommand()) {
-		return s.beginRenew(j)
+		return s.beginRenew(j, n)
 	}
 	return nil
 }
@@ -621,7 +624,7 @@ func (s *jobStep) controlReply() error {
 	case command.Submit, command.SubmitNotify, command.QueueReplicas:
 		s.Phase = jobManifest
 		return nil
-	case command.Pause, command.Resume:
+	case command.Pause, command.Resume, command.Reprioritize:
 		return s.reply(s.Selected)
 	}
 	j, err := loadControl(s.v, s.Selected)
@@ -637,7 +640,23 @@ func (s *jobStep) controlReply() error {
 		return err
 	}
 	s.ReplyProject = j.ProjectRef
-	release := releaseStatus(f.Held || g.Held != (paged.Key{}), f.Ran || j.Attempt != 0 || j.PiecesRan)
+	held := f.Held || g.Held != (paged.Key{})
+	if pipelineTask(&j.Job) && !held {
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				continue
+			}
+			a, ok, err := readAttemptControl(s.v, lease.Replica)
+			if err != nil {
+				return err
+			}
+			if ok && a.Live() {
+				held = true
+				break
+			}
+		}
+	}
+	release := releaseStatus(held, f.Ran || j.Attempt != 0 || j.PiecesRan)
 	return s.reply(cancellationAck(&j.Job, release))
 }
 
@@ -694,6 +713,12 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 				}
 				s.DependencyRef = k.Seq
 			}
+			if s.req.control != nil {
+				if s.req.dependencies == nil {
+					s.req.dependencies = map[uint64]contract.FileManifest{}
+				}
+				s.req.dependencies[s.DependencyRef] = contract.FileManifest{}
+			}
 		}
 		done, err := s.selectNext(j, producer, source, validate)
 		if err != nil || !done {
@@ -723,6 +748,7 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 	}
 	var missing *paged.Key
 	q := s.local(&j.Job)
+	q.legacyPlacement = !s.req.returned
 	w, err := s.stage(q, func(w *txn) error {
 		w.rows = rows
 		if validate {
@@ -772,11 +798,23 @@ func (s *jobStep) grantContext(q *Queue, a store.PagedAttempt) {
 
 func (s *jobStep) transition(task jobTask) error {
 	row, err := loadControl(s.v, task.ID)
+	if task.Op == ackPipelineDeletion && errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	j := &row.Job
 	before := versionOf(j)
+	if task.Op == ackPipelineDeletion {
+		return s.ackPipelineDeletion(task, row)
+	}
+	if task.Op == failResidentItems {
+		return s.failResidentItems(task, row)
+	}
+	if task.Op == failResidentItem {
+		return s.failResidentItem(task, row, before)
+	}
 	if task.Op == stopGrant {
 		return s.stopGrant(task, row)
 	}
@@ -813,6 +851,18 @@ func (s *jobStep) transition(task jobTask) error {
 	if task.Op == inheritPiece && parent != nil {
 		q.jobs[j.Parent] = &parent.Job
 	}
+	if pipelineTask(j) && task.Op == settleCancellation {
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				continue
+			}
+			if grant, ok, err := readCustodyAttempt(s.v, lease.Replica); err != nil {
+				return err
+			} else if ok {
+				q.attempts[store.AttemptID(lease.Replica)] = &grant.Attempt
+			}
+		}
+	}
 	if j.Attempt != 0 && (task.Op == controlRoot || task.Op == settleCancellation) {
 		g, _, err := s.grants(j.ID)
 		if err != nil {
@@ -843,10 +893,31 @@ func (s *jobStep) transition(task jobTask) error {
 				j.Spec.Project = request.Project
 			}
 			_, err = d.pauseJob(j.ID, request)
+		case command.Reprioritize:
+			request := s.req.value.(contract.PriorityRequest)
+			if row.ProjectRef != 0 && s.ProjectMatched {
+				j.Spec.Project = request.Project
+			}
+			// Earlier control projections omitted restart permission. Read
+			// the immutable declaration only for an explicit low request.
+			if request.Priority == "low" && !j.Spec.Resumable && !j.Spec.Preemptible && row.SpecRef != 0 {
+				source, loadErr := loadWorkerJob(s.v, j.ID)
+				if loadErr != nil {
+					return loadErr
+				}
+				j.Spec.Preemptible = source.Spec.Preemptible
+			}
+			_, err = d.reprioritize(j.ID, request)
 		case command.Resume:
-			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
+			resume := s.req.value.(resumeInput)
+			if recoverableCheckpoint(j) && j.PauseRevision == resume.IfRevision && resume.JobDigest == [32]byte{} {
+				return apiErr(409, "job_pause_revision_conflict", "resume requires current file verification")
+			}
+			_, err = d.resumeJob(j.ID, resume.ResumeJobRequest)
 		case command.Cancel, command.CancelKey:
 			_, err = d.cancelJob(j)
+		case command.WithdrawReplica:
+			_, err = d.withdrawReplica(j, s.req.key)
 		default:
 			return command.ErrFormat
 		}
@@ -1092,8 +1163,23 @@ func (s *jobStep) sideEffects(w *txn) error {
 			return err
 		}
 	}
-	for _, o := range w.obs {
-		o.Work = ""
+	for i, o := range w.obs {
+		known := s.req.observationRecipes(&o, s.grant, w.observed[i])
+		if known && s.grant.KeptRef == 0 {
+			if err := appendPaged(s.tx, store.Observations, o, o.At.UnixNano()); err != nil {
+				return err
+			}
+			continue
+		}
+		if !known {
+			if s.req.importedRecipesPending {
+				return importedRecipesPending()
+			}
+			if s.req.importedRecipes != nil {
+				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
+			}
+			o.Work = ""
+		}
 		entry := pagedObservation{Observation: o, GrantRef: s.grant.KeptRef}
 		if s.grant.MachineRow != 0 {
 			entry.Inventory = true

@@ -56,7 +56,21 @@ type plan struct {
 	sourceID   string
 }
 
+func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
+	ref, err := identifyFile(ctx, under(root, local))
+	if errors.Is(err, errMyceConfig) {
+		return fileRef{}, refusal(64, "entry_input_invalid: "+err.Error())
+	}
+	if err != nil {
+		return fileRef{}, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+	}
+	return ref, nil
+}
+
 func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if err := checkCredentialArgs(o.Args); err != nil {
+		return nil, refusal(64, "entry_invalid: "+err.Error())
+	}
 	if o.Supersedes != nil {
 		p.Supersedes = *o.Supersedes
 	}
@@ -96,9 +110,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		if _, ok := p.Inputs[dest]; ok {
 			return nil, refusal(64, "entry_input_invalid: destination overlaps an entry input")
 		}
-		ref, err := identifyFile(ctx, under(root, local))
+		ref, err := identifyInput(ctx, root, dest, local)
 		if err != nil {
-			return nil, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+			return nil, err
 		}
 		pl.itemRefs[dest] = ref
 	}
@@ -107,6 +121,13 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
+	if len(p.Reference) != 0 {
+		pl.intent = digest(struct {
+			Intent       string
+			Reference    manifest
+			VerifiedOnly bool
+		}{pl.intent, p.Reference, p.VerifiedOnly})
+	}
 	if o.Class != nil || o.Deadline != nil {
 		pl.intent = digest(struct {
 			Intent, Class string
@@ -130,7 +151,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		lockErr = errors.Join(lockErr, validationErr)
 	}
 	if lockErr != nil {
-		return nil, refusal(64, "entry_input_invalid: "+lockErr.Error())
+		return nil, refusal(64, "entry_input_invalid: "+p.discovery.lockError(lockErr).Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
@@ -152,68 +173,97 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 
 // LockFiles names the files an inline lock freezes, beside the lock.
 func LockFiles(backend, lockFile string) ([]string, error) {
-	name := filepath.Base(lockFile)
-	switch {
-	case backend == "pixi" && name != "pixi.lock":
-		return nil, errors.New("pixi requires pixi.lock")
-	case backend == "pixi":
-		return []string{"pixi.lock", "pixi.toml"}, nil
-	case backend == "npm" && name != "package-lock.json":
-		return nil, errors.New("npm requires package-lock.json")
-	case backend == "npm":
-		return []string{"package-lock.json", "package.json"}, nil
-	case name == "requirements.txt" || name == "pylock.toml":
-		return []string{name}, nil
-	case name == "uv.lock" || name == "pyproject.toml":
-		return []string{"uv.lock", "pyproject.toml"}, nil
+	names, err := env.LockFiles(backend, filepath.ToSlash(lockFile))
+	if err == nil {
+		return names, nil
 	}
-	return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
+	switch backend {
+	case "pixi":
+		return nil, errors.New("pixi requires pixi.lock")
+	case "npm":
+		return nil, errors.New("npm requires package-lock.json")
+	case "", "uv":
+		return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
+	}
+	return nil, err
 }
 
 // attachLock reads a relative inline lock and its companions from the
 // project root; an npm lock may bring its Pixi Node layer (both files).
 func attachLock(e *environment, root string) error {
-	if e.LockFile == "" || filepath.IsAbs(e.LockFile) || e.Files != nil {
+	if e.LockFile == "" || e.Files != nil {
 		return nil
+	}
+	if !filepath.IsLocal(e.LockFile) {
+		return errors.New("environment.lock_file must be a relative path inside the project or job directory")
 	}
 	names, err := LockFiles(e.Backend, e.LockFile)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(filepath.Join(root, e.LockFile))
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer project.Close()
+	dir := filepath.Dir(e.LockFile)
 	files := map[string][]byte{}
-	read := func(n string, optional bool) (bool, error) {
-		b, err := os.ReadFile(filepath.Join(dir, n))
+	read := func(n string, optional bool) error {
+		b, err := readLockFile(project, filepath.Join(dir, n))
 		switch {
 		case optional && errors.Is(err, os.ErrNotExist):
-			return false, nil
-		case err == nil && len(b) > maxDocument:
-			err = errors.New("exceeds 1 MiB")
+			return nil
+		case errors.Is(err, os.ErrNotExist):
+			action := "restore the file or correct environment.lock_file"
+			switch n {
+			case "uv.lock":
+				action = "run uv lock beside pyproject.toml or correct environment.lock_file"
+			case "pixi.lock":
+				action = "run pixi lock beside pixi.toml or correct environment.lock_file"
+			}
+			return fmt.Errorf("missing %s: %s", filepath.Join(dir, n), action)
 		}
 		if err != nil {
-			return false, fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
+			return fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
 		}
 		files[n] = b
-		return true, nil
+		return nil
+	}
+	var findings []error
+	for _, n := range names {
+		if err := read(n, false); err != nil {
+			findings = append(findings, err)
+		}
 	}
 	if e.Backend == "npm" {
-		var findings []error
-		for _, n := range append(names, "pixi.lock", "pixi.toml") {
-			if _, err := read(n, true); err != nil {
+		for _, n := range []string{"pixi.lock", "pixi.toml"} {
+			if err := read(n, true); err != nil {
 				findings = append(findings, err)
-			}
-		}
-		e.Files = files
-		return errors.Join(findings...)
-	} else {
-		for _, n := range names {
-			if _, err := read(n, false); err != nil {
-				return err
 			}
 		}
 	}
 	e.Files = files
-	return nil
+	return errors.Join(findings...)
+}
+
+func readLockFile(project *os.Root, name string) ([]byte, error) {
+	info, err := project.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file")
+	}
+	f, err := project.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
+	if len(data) > maxDocument {
+		return nil, errors.New("exceeds 1 MiB")
+	}
+	return data, err
 }
 
 // identify resolves the source and inputs and derives the default key.
@@ -221,6 +271,9 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	p, root := &pl.selected, pl.root
 	var err error
 	if p.Source, pl.sourceID, err = identifySource(ctx, root, p.Source); err != nil {
+		if errors.Is(err, errMyceConfig) {
+			return "", refusal(64, "entry_source_invalid: "+err.Error())
+		}
 		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
 	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}
@@ -228,8 +281,8 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		if !inputName(dest) {
 			return "", refusal(64, "entry_invalid: invalid input name")
 		}
-		if pl.inputRefs[dest], err = identifyFile(ctx, under(root, local)); err != nil {
-			return "", refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		if pl.inputRefs[dest], err = identifyInput(ctx, root, dest, local); err != nil {
+			return "", err
 		}
 		if !strings.HasPrefix(dest, piecePrefix) { // per-piece bytes differ by piece
 			pl.commonRefs[dest] = pl.inputRefs[dest]
@@ -295,7 +348,13 @@ type frozen struct {
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
 	tarPath := filepath.Join(stage, "source.tar")
-	ref, err := freezeSource(ctx, root, p.Source, tarPath)
+	ref, names, err := pl.freezeSource(ctx, tarPath)
+	if errors.Is(err, errMyceConfig) {
+		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
+	}
+	if errors.Is(err, errInputOverlap) {
+		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
+	}
 	if err != nil {
 		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
 	}
@@ -303,6 +362,11 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
 	}
 	s := p.spec
+	if p.discovery != nil {
+		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
+			return frozen{}, refusal(64, "portable command: "+err.Error())
+		}
+	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil
@@ -343,7 +407,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		Check  []string
 		Inputs manifest
 		Class  string
-	}{p.Run, p.Check, pl.commonRefs, p.MemoryClass})
+	}{s.Run, p.Check, pl.commonRefs, p.MemoryClass})
 	if len(s.SharedInputs) > 0 {
 		s.ProfileMemory = digest(struct {
 			Base   string
@@ -375,7 +439,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		e.Main.Command = checkedCommand(append(slices.Clone(e.Main.Command), pl.args...), p.Check)
 		s.Execution = &e
 	default:
-		s.Run.Command = checkedCommand(append(slices.Clone(p.Run.Command), pl.args...), p.Check)
+		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
 	}
 	s.SubmissionKey = key
 	out.spec = s
@@ -481,27 +545,32 @@ func writeJSON(p string, v any) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), ".receipt-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(append(b, '\n'))
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(f.Name(), p)
+	return localfs.PublishTemp(p, ".receipt-", func(f *os.File) error {
+		_, err := f.Write(append(b, '\n'))
+		return errors.Join(err, f.Sync())
+	}, localfs.RenameDurable)
 }
 
 // RecordJob persists queue acceptance before reclaiming the frozen files.
-// The caller holds the checkout lock across preparation, upload and recording.
+// A late acknowledgement cannot replace another job for this frozen key.
 func RecordJob(receiptPath string, job contract.Job) error {
 	if job.ID == "" {
 		return errors.New("submission acknowledgement is missing a job ID")
 	}
+	unlock, err := lockCheckout(context.Background(), filepath.Join(filepath.Dir(filepath.Dir(receiptPath)), "submit.lock"), nil, "", "")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var r receipt
 	if err := readJSON(receiptPath, &r); err != nil {
 		return err
+	}
+	if r.JobID != "" {
+		if r.JobID != job.ID {
+			return errors.New("submission_key_conflict: queue acknowledged different jobs for the same key")
+		}
+		return nil
 	}
 	r.JobID, r.Status, r.FilesExpired = job.ID, string(job.State), job.FilesExpired
 	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
@@ -511,7 +580,26 @@ func RecordJob(receiptPath string, job contract.Job) error {
 	return removeStagedFiles(filepath.Dir(receiptPath), r.Uploads)
 }
 
+// The checkout lock prevents a new uploader joining while we check.
+func uploading(dir string) bool {
+	f, err := os.OpenFile(filepath.Join(dir, "upload.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	err = localfs.TryLock(f)
+	f.Close()
+	if err != nil {
+		return true
+	}
+	// The checkout lock excludes new pins until this inode is gone.
+	os.Remove(f.Name())
+	return false
+}
+
 func removeStagedFiles(dir string, uploads map[string]string) error {
+	if uploading(dir) {
+		return nil
+	}
 	var result error
 	remove := func(file string) {
 		path := filepath.Join(dir, file)
@@ -534,52 +622,85 @@ func removeStagedFiles(dir string, uploads map[string]string) error {
 	return result
 }
 
-// CleanupReceipts reclaims abandoned staging in the current checkout only
-// where a receipt records queue acceptance. Busy checkouts are retried the
-// next time the client starts.
+// CleanupReceipts reclaims abandoned private freezes and accepted
+// staging. The directory scan does not block checkout receipt updates.
 func CleanupReceipts() error {
 	dir := filepath.Join(".mycelium", "receipts")
-	f, err := os.OpenFile(filepath.Join(dir, "submit.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := localfs.TryLock(f); err != nil {
-		if localfs.LockBusy(err) {
-			return nil
-		}
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
+	lockPath := filepath.Join(dir, "submit.lock")
 	var result error
 	for _, entry := range entries {
-		if !entry.IsDir() || len(entry.Name()) != sha256.Size*2 {
+		name := entry.Name()
+		if !entry.IsDir() {
 			continue
 		}
-		if _, err := hex.DecodeString(entry.Name()); err != nil {
+		private := strings.HasPrefix(name, ".freeze-") || strings.HasPrefix(name, ".prepare-")
+		if !private {
+			if len(name) != sha256.Size*2 {
+				continue
+			}
+			if _, err := hex.DecodeString(name); err != nil {
+				continue
+			}
+		}
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return errors.Join(result, err)
+		}
+		if err := localfs.TryLock(f); err != nil {
+			f.Close()
+			if localfs.LockBusy(err) {
+				return result // retry on a later invocation
+			}
+			return errors.Join(result, err)
+		}
+		stage := filepath.Join(dir, name)
+		if private {
+			idle, err := abandonedFreeze(stage)
+			f.Close()
+			if err == nil && idle {
+				err = os.RemoveAll(stage)
+			}
+			result = errors.Join(result, err)
 			continue
 		}
-		stage := filepath.Join(dir, entry.Name())
 		path := filepath.Join(stage, "receipt.json")
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
+		if err == nil && info.Mode().IsRegular() {
+			// Older receipts may have different spec fields.
+			var ack struct {
+				JobID   string            `json:"job_id"`
+				Uploads map[string]string `json:"uploads"`
+			}
+			if readJSON(path, &ack) == nil && ack.JobID != "" {
+				result = errors.Join(result, removeStagedFiles(stage, ack.Uploads))
+			}
 		}
-		// Legacy spec fields can differ. Only custody and the staged
-		// file list matter when reclaiming the local bytes.
-		var ack struct {
-			JobID   string            `json:"job_id"`
-			Uploads map[string]string `json:"uploads"`
-		}
-		if readJSON(path, &ack) == nil && ack.JobID != "" {
-			result = errors.Join(result, removeStagedFiles(stage, ack.Uploads))
-		}
+		f.Close()
 	}
 	return result
+}
+
+func abandonedFreeze(stage string) (bool, error) {
+	guard, err := os.OpenFile(filepath.Join(stage, "prepare.lock"), os.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer guard.Close()
+	if err := localfs.TryLock(guard); err != nil {
+		if localfs.LockBusy(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

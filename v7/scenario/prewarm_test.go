@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 )
 
 func gpuLock(name string) (contract.Spec, string) {
@@ -257,7 +259,7 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 	}
 }
 
-func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
+func TestPreparationReissuePausesWindowWithFreshProgress(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []string{"worker restart", "resource wait"} {
 		t.Run(reason, func(t *testing.T) {
@@ -272,12 +274,12 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 				t.Fatal("no initial preparation receipt")
 			}
 			// Keep the job's start window open while advancing past nearly
-			// all of the time allowed by its first preparation offer.
+			// all of the former two-hour preparation cutoff.
 			paused, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "fixture pause"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.clock.Advance(contract.EnvironmentBuildLimit - 6*time.Second)
+			f.clock.Advance((2 * time.Hour) - 6*time.Second)
 			if reason == "worker restart" {
 				m.restartWorker()
 			} else {
@@ -285,7 +287,7 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 			}
 			m.checkin()
 			m.environments = nil
-			f.restart() // the job's first preparation offer must survive reopening
+			f.restart()
 			m.checkin()
 			if _, err := f.resume(j.ID, paused.PauseRevision); err != nil {
 				t.Fatal(err)
@@ -301,9 +303,7 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 			for range 14 {
 				f.step()
 			}
-			if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-				t.Fatalf("reissued receipt extended the job's pause deadline: %s %s", got.State, got.DiagnosticCode)
-			}
+			assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
 		})
 	}
 }
@@ -341,7 +341,7 @@ func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
 	}
 }
 
-func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
+func TestSlowPreparationRetainsProductionWindowAcrossRestart(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -352,9 +352,8 @@ func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
 	if receipt == "" {
 		t.Fatal("background preparation was not offered a receipt")
 	}
-	// A production job can join a build that has already used almost all
-	// of the receipt's time. The worker's reported elapsed time stays low.
-	f.clock.Advance(contract.EnvironmentBuildLimit - 8*time.Second)
+	// A production job joins a still-running build near the former cutoff.
+	f.clock.Advance((2 * time.Hour) - 8*time.Second)
 	elapsed := time.Second
 	m.environments = map[string]contract.EnvironmentPreparation{key: {
 		State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
@@ -370,8 +369,10 @@ func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
 		}
 		f.step()
 	}
-	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("fresh heartbeats extended the production window past the receipt deadline: %s %s", got.State, got.DiagnosticCode)
+	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
+	m.environments = nil
+	if again := m.checkin(); again.PrepareID != receipt {
+		t.Fatalf("offer changed receipt after two hours: %q, want %q", again.PrepareID, receipt)
 	}
 }
 
@@ -402,11 +403,11 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 	}
 }
 
-func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
+func TestPreparationFailureSpendsOneRetry(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
-	s, key := gpuLock("build timed out")
+	s, key := gpuLock("build failed")
 	s.Class = "production"
 	j := f.submit(s)
 	f.step()
@@ -493,15 +494,26 @@ variants:
 	}
 	s := contract.Spec{Name: "named source environments", Project: "example", Class: "production", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
 	j := f.submit(s)
-	for _, lock := range []string{"example @ git+", "companion @ https:"} {
+	for _, step := range []struct{ lock, prepared string }{
+		{"example @ git+", "builds on first use"},
+		{"companion @ https:", "ready"},
+	} {
 		f.until("offer the next isolated recipe", func() bool { return m.reply.Recipe != nil })
 		assertPreparation(t, f.job(j.ID), contract.EnvironmentPending)
 		recipe := m.reply.Recipe
-		if !recipe.IsolatedImage() || !strings.HasPrefix(string(recipe.Files["requirements.txt"]), lock) {
-			t.Fatalf("offered the wrong named image for %q: %+v", lock, recipe)
+		if !recipe.IsolatedImage() || !strings.HasPrefix(string(recipe.Files["requirements.txt"]), step.lock) {
+			t.Fatalf("offered the wrong named image for %q: %+v", step.lock, recipe)
 		}
 		m.ready = append(m.ready, recipe.Key)
 		m.checkin()
+		var report env.PortabilityReport
+		if err := f.c.Call(f.ctx, http.MethodPost, "/api/portability", map[string]any{"spec": s, "coverage": true}, &report); err != nil {
+			t.Fatal(err)
+		}
+		h := report.Targets[0].Hosts[0]
+		if len(h.Builds) != 2 || h.Prepared != step.prepared {
+			t.Fatalf("wrong preparation advice after %s: %+v", step.lock, h)
+		}
 		f.tick()
 	}
 	f.until("grant only after both images are ready", func() bool { return m.runs(j.ID) })
@@ -524,7 +536,7 @@ variants:
 	}
 }
 
-func TestExtensionTrimProtectsLatestAndRecentProductionVersions(t *testing.T) {
+func TestExtensionTrimProtectsLatestAndDemandedProductionVersions(t *testing.T) {
 	t.Parallel()
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
@@ -562,9 +574,6 @@ variants:
 	m.ready = []string{m.reply.Recipe.Key}
 	m.checkin()
 	f.until("run the older production version", func() bool { return m.runs(j.ID) })
-	if err := m.exit(j.ID, 0, nil); err != nil {
-		t.Fatal(err)
-	}
 	assertProtection := func(protected ...int) {
 		t.Helper()
 		needed := m.checkin().Needed
@@ -579,12 +588,43 @@ variants:
 		}
 	}
 	assertProtection(2, 6)
-	f.clock.Advance(24 * time.Hour)
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
 	f.restart()
-	assertProtection(2, 6)
-	f.clock.Advance(6*24*time.Hour + time.Second)
 	assertProtection(6)
 	s.Name, s.Extension = "queued older version", name+"@4"
 	f.submit(s)
 	assertProtection(4, 6)
+
+	dir := t.TempDir()
+	cache := new(versionedImageCache)
+	for _, x := range versions {
+		key := x.Variants[0].Environments["main"].Key
+		*cache = append(*cache, contract.CacheEntry{
+			Key: x.Digest, ProtectionKey: contract.RegisteredImageProtection(key), Volume: dir,
+		})
+	}
+	sweep := files.NewSweeper(0)
+	sweep.Register(cache)
+	sweep.SetNeeded(m.checkin().Needed)
+	if err := sweep.Trim(f.ctx, dir, true); err != nil {
+		t.Fatal(err)
+	}
+	retained := []string{}
+	for _, entry := range cache.Entries() {
+		retained = append(retained, entry.Key)
+	}
+	if !slices.Equal(retained, []string{versions[3].Digest, versions[5].Digest}) {
+		t.Fatalf("trim retained %v, want the queued and selected images", retained)
+	}
+}
+
+type versionedImageCache []contract.CacheEntry
+
+func (c *versionedImageCache) Entries() []contract.CacheEntry { return slices.Clone(*c) }
+
+func (c *versionedImageCache) Remove(_ context.Context, key string) error {
+	*c = slices.DeleteFunc(*c, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
 }

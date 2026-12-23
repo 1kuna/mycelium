@@ -16,12 +16,13 @@ import (
 var clientRoutes = map[string]Op{
 	contract.RouteSubmit: Submit, contract.RouteSubmitNotify: SubmitNotify,
 	contract.RouteReplicas: Replicas, contract.RouteQueueReplicas: QueueReplicas,
-	contract.RoutePause: Pause, contract.RouteResume: Resume,
-	contract.RouteCancel: Cancel, contract.RouteCancelKey: CancelKey,
+	contract.RouteAttachNotify: AttachNotify, contract.RoutePriority: Reprioritize, contract.RoutePause: Pause, contract.RouteResume: Resume,
+	contract.RouteCancel: Cancel, contract.RouteCancelKey: CancelKey, contract.RouteWithdrawReplica: WithdrawReplica,
 	contract.RouteReceiver: SetReceiver, contract.RouteExtensionAdd: AddExtension,
 	contract.RouteHostOff: SetHostOff, contract.RoutePolicySet: SetPolicy,
 	contract.RouteParityAdd: SetParity, contract.RouteParityDel: RemoveParity,
 	contract.RouteCheckin: Checkin, contract.RouteComplete: Complete,
+	contract.RoutePipelinePull: PipelinePull, contract.RoutePipelineSettle: PipelineSettle,
 	contract.RouteCheckpoint: PublishCheckpoint, contract.RouteLogBatch: AppendLogs,
 	contract.RouteEvidence: WorkerInventory, contract.RouteSleep: Sleep, contract.RouteLeave: Leave,
 }
@@ -41,36 +42,40 @@ func TestCommandProducers(t *testing.T) {
 		contract.RouteClaim,
 		contract.RouteBlob, contract.RouteResumeFile, contract.RoutePreflight, contract.RouteUploads, wheelRoute,
 		// Read-only routes and submux mounts.
-		contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
+		contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
-		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
+		contract.RouteWait, contract.RouteCheckinHint, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
 		contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
 		"GET /api/files/project-wheels/{scope}/{hash}",
+		// Feedback writes only the storage host's private inbox.
+		contract.RouteFeedback,
 		// Store-local cache records: a lost environment image record is a miss.
 		contract.RouteEnvironmentImagePut, contract.RouteEnvironmentImage,
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
-		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders,
+		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects,
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {
 		expected[pattern]++
 	}
-	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal}
+	// OnExpired reads ordered state. WithPeerToken only configures authentication.
+	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0, "WithPeerToken": 0}
 	// Count each call once, including branches that reach the same hook
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{
-		"serveBlob.reused": true, "Put.stored": true, "place.stored": true,
-		"Put.place": true, "finishUpload.place": true,
+		"serveBlob.reused": true, "relayBlob.reused": true, "Put.stored": true, "place.stored": true,
+		"putVerified.place": true, "finishUpload.place": true,
 		"create.finishUpload": true, "patch.finishUpload": true,
 		"create.createUpload": true, "serveProjectWheel.putProjectWheel": true,
 		"admitRequest.refused": true, "reserve.refused": true,
 		"servePreflight.admitRequest/preflight": true,
-		"Put.reserve/upload":                    true, "createUpload.reserve/upload": true,
+		"putVerified.reserve/upload":            true, "createUpload.reserve/upload": true,
 		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
+		"repairCheckpoint.reserve/checkpoint repair": true,
 	}
 	set := token.NewFileSet()
 	names := map[string]string{}
@@ -119,7 +124,7 @@ func TestCommandProducers(t *testing.T) {
 			if fn, ok := node.(*ast.FuncDecl); ok {
 				caller = fn.Name.Name
 				if pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
-					if hooks[caller] == 0 {
+					if _, classified := hooks[caller]; !classified {
 						t.Errorf("unclassified file callback %s", caller)
 					}
 					delete(hooks, caller)

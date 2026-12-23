@@ -35,12 +35,25 @@ For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
 estimate against measured slack. Driver overhead stays outside that slack.
 
+On macOS, `free` is free pages plus the file cache. Inactive pages are not a
+measure of room: they include idle applications' memory and miss active file
+cache. The macOS pressure level compares compressed memory with the rest of
+RAM, so unlike a Linux stall event it does describe a shortage.
+
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
 When the reading is stale, the queue waits for a fresh sample before
 deciding. If the grant no longer fits, the queue withdraws it and requeues the job
 without spending a retry. An offered attempt keeps its charge until exact
-release and a subsequent fresh reading establish the available room. [Memory v2 R1–R3](../design-memory-v2.md)
+release and a fresh reading establish the available room. While the result
+is pending, the bound worker can report that the process tree has exited.
+A current sample without that attempt's footprint makes its compute room
+available. The attempt still owns its result and concurrency slots until
+settlement. [Memory v2 R1–R3](../design-memory-v2.md)
+
+Standalone and returned queues use this exit evidence. Replicated queues
+retain the earlier compute charge through settlement so replay of their
+committed plans, check-ins and admissions produces the original roots.
 
 ## Learning
 
@@ -55,6 +68,12 @@ platform family.
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
+
+On standalone and returned queues, an opted-in `memory_limit_gb` can also
+bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
+commands on a worker that enforces the cap with cgroup v2. The queue
+rechecks containment before granting the start. Live RAM, the owner
+reserve, and the job's hard minimum still apply.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card
@@ -72,6 +91,20 @@ commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
+
+A memory-limited background build on a dedicated Linux worker keeps running
+through pressure events while RAM remains above the reserve after every
+attempt's full commitment. The kernel raises those events for any process
+that waits on memory, including one at its own limit, and the build is capped
+at the room it was admitted with. It stops when that room is gone. During a
+launch, only the physical reserve can show that. New grants stay held until a
+paired reading clears the event.
+
+An attempt that already holds its grant doesn't wait for the event to clear.
+On Linux the worker takes one fresh paired reading before launch and starts
+the attempt if its reservation still fits above the reserve. Reclaiming file
+cache can stall tasks for minutes while most memory stays available, and a
+refusal there repeats staging and setup.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,

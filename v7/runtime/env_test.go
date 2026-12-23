@@ -70,7 +70,7 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 	for name, r := range rs {
 		for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 			t.Run(name+"/"+isolation, func(t *testing.T) {
-				s := spec(t, `echo "inside=$LD_LIBRARY_PATH"; touch ready; while :; do sleep 0.05; done`)
+				s := spec(t, `echo "inside=$LD_LIBRARY_PATH"; while :; do sleep 0.05; done`)
 				for k, v := range loader {
 					s.Env[k] = v
 				}
@@ -113,7 +113,9 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 				if strings.Contains(logs.String(), "init internal/") {
 					t.Errorf("a runtime process ran with the job's GODEBUG: %q", logs.String())
 				}
-				proc.Kill()
+				if err := proc.Kill(); err != nil {
+					t.Fatalf("stop confined job: %v", err)
+				}
 				waitExitOf(t, proc, 10*time.Second)
 			})
 		}

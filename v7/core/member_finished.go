@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -45,6 +46,9 @@ func (f *finishedJobs) expanded(v *paged.View, id string, load func() (*store.Jo
 	j, ok := f.views[id]
 	f.vmu.Unlock()
 	if ok {
+		if _, err := store.PagedData(v, store.Jobs, id); err != nil {
+			return nil, err
+		}
 		return j, nil
 	}
 	j, err := load()
@@ -140,27 +144,42 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 	return f.st.advance(v)
 }
 
+// The fence removes all terminal membership at once. The pin's fence
+// also protects readers racing this cache update.
+func (f *finishedJobs) detach(rows []int64, parent string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil {
+		return
+	}
+	for _, row := range rows {
+		delete(f.st.done, row)
+		delete(f.st.live, row)
+	}
+	delete(f.st.families, parent)
+}
+
 // prime builds the index before the member serves. Built in the
 // background, readers that held pins while waiting for it starved the
 // build, and every completion fell back to walking all jobs.
-func (e *executor) prime(ctx context.Context) error {
-	if err := e.data.Read(ctx, e.finished.refresh); err != nil {
-		return err
+// A build the store turned away or dropped starts again on the current
+// head: without the index every completion walks all jobs.
+func (e *executor) prime(ctx context.Context, clock contract.Clock) error {
+	for {
+		err := e.data.Read(ctx, e.finished.refresh)
+		if err == nil {
+			log.Printf("queue: finished-job index built")
+			return nil
+		}
+		if !errors.Is(err, paged.ErrBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-clock.After(time.Second):
+		}
 	}
-	log.Printf("queue: finished-job index built")
-	return nil
-}
-
-// upTo runs fn with the index at or behind index, or reports false. Plan
-// images use it: a decision's begin advances the index to its base, and a
-// view reads it at most a decision behind.
-func (f *finishedJobs) upTo(index uint64, fn func(*finishedState) error) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.st == nil || f.st.index > index {
-		return false, nil
-	}
-	return true, fn(f.st)
 }
 
 // at runs fn with the index exactly at a committed base, or reports false.
@@ -333,57 +352,16 @@ func (f *finishedJobs) retained(v *paged.View, cutoff int64, visit func(row int6
 	}
 	f.mu.Unlock()
 	for _, row := range slices.Sorted(maps.Keys(kept)) {
+		visible, err := store.VisibleJobRow(v, row)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			continue
+		}
 		if err := visit(row, kept[row]); err != nil && !errors.Is(err, paged.ErrMissing) {
 			return err
 		}
 	}
 	return nil
-}
-
-// recent visits jobs live at v and finished jobs that ended at or after
-// cutoff, both as workers read them (without input manifests).
-func (f *finishedJobs) recent(v *paged.View, cutoff int64, visit func(*store.Job) error) error {
-	if err := f.refresh(v); err != nil {
-		return err
-	}
-	load := func(id string) func() (*store.Job, error) {
-		return func() (*store.Job, error) {
-			j, err := loadWorkerJob(v, id)
-			if err != nil {
-				return nil, err
-			}
-			return &j.Job, nil
-		}
-	}
-	var live []int64
-	f.mu.Lock()
-	for row := range f.st.live {
-		live = append(live, row)
-	}
-	f.mu.Unlock()
-	slices.Sort(live)
-	for _, row := range live {
-		var id bytes.Buffer
-		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); errors.Is(err, paged.ErrMissing) {
-			continue // created after this view; the index may be newer
-		} else if err != nil {
-			return err
-		}
-		j, err := f.expanded(v, id.String(), load(id.String()))
-		if err != nil {
-			return err
-		}
-		if !j.State.Terminal() {
-			if err := visit(j); err != nil {
-				return err
-			}
-		}
-	}
-	return f.retained(v, cutoff, func(_ int64, id string) error {
-		j, err := f.expanded(v, id, load(id))
-		if err != nil {
-			return err
-		}
-		return visit(j)
-	})
 }

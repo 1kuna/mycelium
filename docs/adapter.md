@@ -5,8 +5,8 @@ with `myce run --entry NAME`.
 
 | Need | Use |
 | --- | --- |
-| One installed command | `myce run -- CMD` |
-| Reusable project work | `myce init`, then `myce run --entry NAME --wait --out DIR` |
+| One installed command | `myce run --wait -- CMD` |
+| Reusable project work | `myce init`, then `myce run --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
 | A retired profile | [Move it to an entry](#move-profiles-to-entries) |
 | Native implementations per backend, qualified against a recorded baseline | An [extension](#write-an-extension) |
@@ -69,17 +69,21 @@ name the OS and architecture. Production entries keep explicit targets until eac
 output parity (MY-19, MY-51).
 
 Before submitting, run `myce portability --entry NAME` for coverage and
-`myce spec check --resolve --entry NAME` for current eligibility. Both read
-`.mycelium/adapter.yaml` and check local variants before registration. To use
-another file, pass `--adapter FILE` to portability or append `FILE` to the
-resolve command. Record any hard placement pin as `advanced.pin`.
+`myce run --resolve --entry NAME` for current eligibility. Both read
+`.mycelium/adapter.yaml` and check local variants before registration.
+Pass `--adapter FILE` to either command for another file. Preview accepts
+the same `--input DEST=PATH`, scheduling flags and trailing arguments as a run.
+The queue receives arguments, input digests and lock data. Keep credentials
+out of arguments and exclude `.config/myce/` from source and inputs.
+Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
 `needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). For anything deeper, such as a library, SDK or
-rendering path, give the entry a variant with a qualification check and a
-recorded baseline; workers where the check fails stay unqualified for it:
+work, on supporting workers). If the command uses only installed tools and
+bundled scripts, omit the environment. For a library, SDK or rendering path,
+give the variant a qualification check and a recorded baseline. A worker
+where the check fails stays unqualified for that variant.
 
 ```yaml
 entries:
@@ -171,13 +175,32 @@ submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try
 
 ## Completion notification
 
-A project
-registers its receiver once, then submits with
+To submit a batch without inherited completion receivers, use
+`myce run --id-only --entry NAME` or `myce run --id-only -- CMD` for each new
+job. Keep the IDs and use one `myce wait --summary ID1 ID2 ...` for final
+counts and failure details. Waiting and keyed replays preserve an existing
+job's receiver binding.
+
+To add a wake after acceptance, run `myce notify attach JOB_ID TARGET`.
+Use the parent job and a completion receiver registered in its project.
+An eligible finished job becomes due immediately. The retry window still
+starts at finish. Repeating the command returns the same `delivery_id`,
+preserves acknowledgements and leaves the job's submission key intact.
+If a job was superseded, attach to the replacement job for its completion.
+The queue refuses a different receiver once bound.
+
+A project registers its receiver once, then submits with
 `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the
 returned job ID. The queue posts the terminal event and retries receiver
 failures with the same `delivery_id`. See the
 [T3 binding guide](../skills/mycelium/t3-binding.md). Fetch verified outputs
 with `myce result JOB_ID --out DIR`.
+An entry uses the adapter's project. For a one-off command, use
+`myce run --project PROJECT -- CMD` to look up the receiver in its registered
+project. Without `--project`, inline commands use `default`.
+Use `--output NAME` to make a file available to
+`myce result`. When you need to wait in the current shell, `myce run --wait`
+or `myce run --out DIR` takes precedence over the inherited `MYCE_NOTIFY`.
 
 ```sh
 myce notify set TARGET --project PROJECT < receiver-url-file
@@ -187,8 +210,9 @@ The URL is read from stdin and is a secret: the queue stores it in queue
 state after validating its format and never returns, logs or renders it.
 Registration makes no outbound request. Running the command again
 with the same name updates the URL and clears the current retry delay for
-outstanding notifications, which keep their original `delivery_id`. A project credential with
-`control` can register only its own project's receivers.
+outstanding notifications, which keep their original `delivery_id`. The v7 queue
+requires the fleet bearer token for registration and attachment. It checks
+the receiver against the job’s project when attaching.
 
 Receivers must be HTTPS at a public address. The queue checks every delivery
 when it connects, against the address DNS returned, and refuses
@@ -300,6 +324,10 @@ baselines:
     variation: Describe the repeated measurements supporting these allowances.
 ```
 
+`exact` compares bytes. For `numeric`, both files must be nonempty JSON
+arrays of equal length containing only numbers in the finite float64
+range. A missing measurement such as `null` fails the check. Each decimal
+must satisfy `|actual - expected| <= absolute + relative * |expected|`.
 `platform_baselines.PLATFORM.KEY` records a different baseline per backend.
 Never fabricate a baseline or widen an allowance to pass.
 
@@ -322,7 +350,10 @@ The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt
 on a machine runs the check, the check gets that job's models
 (`MYCE_MODEL_*`) and environment but not its inputs (`MYCE_INPUT_*`). Its
-verdict is reused for later jobs. A check job submitted with
+verdict is reused for later jobs. On upgrade, the worker reruns an
+unversioned pass at first use because the old receipt omitted which
+comparison ran. Earlier failures still require an explicit recheck.
+A check job submitted with
 `extension_check` keeps its own declared inputs as check data.
 `myce portability --extension NAME@VERSION` lists uncovered targets.
 

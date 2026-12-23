@@ -2,43 +2,46 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/files"
 )
 
 type stalledBuildStep struct {
 	contract.Process
-	done chan contract.Exit
+	done    chan contract.Exit
+	stopErr error
 }
 
 func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
-func (p stalledBuildStep) Kill() error                { return nil }
+func (p stalledBuildStep) Kill() error                { return p.stopErr }
 
 type stalledBuildRunner struct {
 	contract.Runner
-	done chan contract.Exit
+	done    chan contract.Exit
+	stopErr error
 }
 
 func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if err := spec.Record(contract.Custody{Dirs: spec.Dirs}); err != nil {
 		return nil, err
 	}
-	return stalledBuildStep{done: r.done}, nil
+	return stalledBuildStep{done: r.done, stopErr: r.stopErr}, nil
 }
 
-func TestWorkerBuildCancellationDeadline(t *testing.T) {
+func TestWorkerBuildCancellationReportsFailedStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
-		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
+		stopErr := errors.New("installer stop failed")
+		runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: stopErr}
 		c := newCacheAt(root, nil, runner, nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -46,8 +49,11 @@ func TestWorkerBuildCancellationDeadline(t *testing.T) {
 		req := contract.EnvRequest{BuildRunning: func(bool) {}, BackgroundRAM: 1 << 30}
 		_, err := c.runIsolatedBuildStep(ctx, root, root, "uv", []string{"uv"}, nil, req, installerLock{})
 		var pending *BuildCleanupPending
-		if time.Since(start) != 2*time.Second || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
+		if time.Since(start) != 0 || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
 			t.Fatalf("cancellation after %s: %v", time.Since(start), err)
+		}
+		if returned, err := pending.StopResult(); !returned || !errors.Is(err, stopErr) {
+			t.Fatalf("pending cleanup lost its stop result: returned=%t error=%v", returned, err)
 		}
 		runner.done <- contract.Exit{Signaled: true}
 		if !pending.Settled() {
@@ -56,10 +62,39 @@ func TestWorkerBuildCancellationDeadline(t *testing.T) {
 	})
 }
 
+func TestIsolatedStageRetryHoldsExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
+		var calls atomic.Int32
+		p := &BuildCleanupPending{KillReturned: killed, Exited: exit, cleanup: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				return errors.New("detach busy")
+			}
+			return nil
+		}}
+		p.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+		exit <- contract.Exit{Signaled: true}
+		synctest.Wait()
+		if calls.Load() != 0 || p.Settled() {
+			t.Fatal("cleanup raced the stop request")
+		}
+		close(killed)
+		synctest.Wait()
+		if calls.Load() != 1 || p.Settled() {
+			t.Fatal("failed detach released custody")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if calls.Load() != 2 || !p.Settled() {
+			t.Fatal("successful retry did not release custody")
+		}
+	})
+}
+
 func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	root := t.TempDir()
 	custody := filepath.Join(root, stepFile)
-	c := newCacheAt(root, nil, stalledBuildRunner{}, nil)
+	c := newCacheAt(root, nil, stalledBuildRunner{stopErr: errors.New("installer stop failed")}, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	ended := make(chan error, 1)
@@ -78,6 +113,40 @@ func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	if _, err := os.Stat(custody); err != nil {
 		t.Fatalf("the still-running build lost custody: %v", err)
 	}
+}
+
+func TestCanceledIsolatedStepWaitsForSlowExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		custody := filepath.Join(root, stepFile)
+		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
+		c := newCacheAt(root, nil, runner, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ended := make(chan error, 1)
+		go func() {
+			_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody)
+			ended <- err
+		}()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		select {
+		case err := <-ended:
+			t.Fatalf("the exit is pending after a successful stop: %v", err)
+		default:
+		}
+		if _, err := os.Stat(custody); err != nil {
+			t.Fatalf("the unsettled build lost custody: %v", err)
+		}
+		runner.done <- contract.Exit{Signaled: true}
+		var pending *BuildCleanupPending
+		if err := <-ended; !errors.Is(err, context.Canceled) || errors.As(err, &pending) {
+			t.Fatalf("the recorded exit should settle canceled setup: %v", err)
+		}
+		if _, err := os.Stat(custody); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("settled custody remains: %v", err)
+		}
+	})
 }
 
 type exitingInstallerRunner struct {
@@ -106,7 +175,19 @@ func (r exitingInstallerRunner) Start(_ context.Context, spec contract.ProcessSp
 	return exitingInstaller{stalledBuildStep: stalledBuildStep{done: make(chan contract.Exit, 1)}, exit: r.exit}, nil
 }
 
-func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
+func TestInstallerExitSurvivesCancellation(t *testing.T) {
+	for _, mode := range []struct {
+		name     string
+		isolated bool
+	}{{"ordinary", false}, {"isolated", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			testInstallerExitSurvivesCancellation(t, mode.isolated)
+		})
+	}
+}
+
+func testInstallerExitSurvivesCancellation(t *testing.T, isolated bool) {
+	t.Helper()
 	for _, tc := range []struct {
 		name string
 		exit contract.Exit
@@ -122,7 +203,15 @@ func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := newCacheAt(stage, nil, exitingInstallerRunner{cancel: cancel, exit: tc.exit}, nil)
-			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{BuildRunning: func(bool) {}}, installerLock{})
+			req := contract.EnvRequest{BuildRunning: func(bool) {}}
+			var err error
+			if isolated {
+				_, err = c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, req, installerLock{})
+			} else {
+				var output installerOutput
+				_, err = c.exec(ctx, []string{"uv"}, stage, nil, nil, nil, true, req, 0, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+				err = installerFailure("fixture", err, output, installerLock{}, nil)
+			}
 			if !tc.hash {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("a stopped build must surface cancellation: %v", err)
@@ -150,6 +239,120 @@ func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
 	return r
 }
 
+func addSourceLockWheels(t *testing.T, r contract.EnvironmentRecipe, wheels ...string) {
+	t.Helper()
+	raw := string(r.Files["uv.lock"])
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	before, after, ok := strings.Cut(raw, root)
+	if !ok {
+		t.Fatal("source lock fixture has no root package")
+	}
+	r.Files["uv.lock"] = []byte(before + "\nwheels = [\n" + strings.Join(wheels, ",\n") + "\n]" + root + after)
+}
+
+func sourceLockWheel(tag, size string) string {
+	return `{ url = "https://example.org/docopt-0.6.2-py3-none-` + tag +
+		`.whl?download=1", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491"` + size + " }"
+}
+
+func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
+	t.Run("only foreign sizes", func(t *testing.T) {
+		r := sourceLockFixture(t, "registry")
+		r.Files["uv.lock"] = []byte(strings.ReplaceAll(string(r.Files["uv.lock"]), "size = 25901", "size = 0"))
+		addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 1048576"))
+		selectIsolatedRecipe(&r, "fixture")
+		target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if got := r.TargetStaging[target]; got != 512<<20 || r.StagingEstimate != 515<<20 {
+			t.Fatalf("foreign wheel: target %d, all %d", got, r.StagingEstimate)
+		}
+	})
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r,
+		sourceLockWheel("manylinux2014_x86_64.manylinux_2_17_x86_64", ", size = 6442450944"),
+		sourceLockWheel("musllinux_1_2_aarch64", ", size = 1073741824"),
+		sourceLockWheel("win_amd64", ", size = 2147483648"),
+		sourceLockWheel("macosx_11_0_universal2", ", size = 1048576"),
+		sourceLockWheel("macosx_11_0_arm64", ", size = 2097152"),
+		sourceLockWheel("any", ", size = 3145728"),
+		sourceLockWheel("win_arm64.unfamiliar", ", size = 4194304"),
+		sourceLockWheel("macosx_12_0_x86_64", ""),
+	)
+	variants, err := Variants(contract.Spec{Project: "fixture",
+		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("compile wildcard variant: %v, %v", variants, err)
+	}
+	v := variants[0]
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment}
+	key := isolatedImageKey(r, "fixture")
+	const common = 25901 + 7<<20
+	const all = common + 9<<30 + 3<<20
+	for _, tc := range []struct {
+		os, arch string
+		archives uint64
+	}{
+		{"darwin", "arm64", common + 3<<20},
+		{"darwin", "amd64", common + 1<<20},
+		{"linux", "arm64", common + 1<<30},
+		{"linux", "amd64", common + 6<<30},
+		{"windows", "amd64", common + 2<<30},
+		{"", "arm64", all},
+		{"darwin", "unknown", all},
+	} {
+		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
+			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, StorageRole: contract.NoRetainedData,
+				Kind: contract.MachineKind{OS: tc.os, Arch: tc.arch, Platforms: []string{"cpu"}}}
+			saved, err := json.Marshal(v.ForPrewarmStage(inv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stage contract.Variant
+			if err := json.Unmarshal(saved, &stage); err != nil {
+				t.Fatal(err)
+			}
+			selected := stage.ForInventory(inv)
+			want := uint64(512<<20) + 3*tc.archives
+			for _, got := range []*contract.EnvironmentRecipe{selected.Environment, &selected.SidecarEnvironments[0]} {
+				if !got.IsolatedImage() || got.Key != key || got.StagingEstimate != want {
+					t.Fatalf("image = %s, estimate = %d, want %s and %d", got.Key, got.StagingEstimate, key, want)
+				}
+			}
+			changed := inv
+			changed.Kind.Arch = ""
+			if got := stage.ForInventory(changed).Environment.StagingEstimate; got != v.Environment.StagingEstimate {
+				t.Fatalf("persisted staging hint survived an unknown architecture: %d", got)
+			}
+			var disk contract.DiskNeeds
+			m := &contract.MachineView{Inventory: inv}
+			if got, want := disk.DiskDemand(v, m, true), 4*selected.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("private disk admission = %d, want %d", got, want)
+			}
+			legacy := contract.JobView{LegacyPlan: true}
+			if got, want := legacy.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("legacy private disk admission = %d, want %d", got, want)
+			}
+			m.BuildStaging = map[string]uint64{key: 1 << 30}
+			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
+				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
+			}
+			m.Inventory.TargetedIsolatedStaging = false
+			if got, want := disk.DiskDemand(v, m, true), uint64(4<<30); got != want {
+				t.Fatalf("older worker lost its measured size: %d, want %d", got, want)
+			}
+			m.BuildStaging = nil
+			if got, want := disk.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("older worker got reduced admission: %d, want %d", got, want)
+			}
+			old := legacy.VariantForInventory(v, inv)
+			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||
+				v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
+				t.Fatalf("legacy replay or compiled recipe lost its all-platform estimate of %d", want)
+			}
+		})
+	}
+	t.Logf("all-platform staging estimate %d bytes, darwin/arm64 %d bytes", 512<<20+3*all, 512<<20+3*(common+3<<20))
+}
+
 func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 	// These locks were produced by uv lock from the adjacent manifests.
 	for _, kind := range []string{"direct", "registry", "git"} {
@@ -160,16 +363,6 @@ func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 				t.Fatalf("expected a reusable project-scoped image key, got %q", first)
 			}
 		})
-	}
-}
-
-func TestUVGitLockWaitUsesBuildBudget(t *testing.T) {
-	// Packages from a single repository contend for the same lock while
-	// the first checkout fetches its submodules, even in a private cache.
-	work := t.TempDir()
-	seconds, err := strconv.Atoi(buildEnv(work, work, contract.EnvironmentBuildLimit)["UV_LOCK_TIMEOUT"])
-	if err != nil || time.Duration(seconds)*time.Second != contract.EnvironmentBuildLimit {
-		t.Fatalf("uv lock wait %ds, want the build budget %s: %v", seconds, contract.EnvironmentBuildLimit, err)
 	}
 }
 
@@ -196,6 +389,10 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
 	}
+	refused := &contract.CauseError{Cause: contract.Cause{Code: contract.CauseDiskHeadroom}}
+	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
+		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
@@ -205,6 +402,9 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 		{"error sending request for a package", contract.BuildDiagnosticNetwork},
 		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
 		{"No space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Git operation failed\nerror: unable to create file: No space\n      left on device", contract.BuildDiagnosticDiskLimit},
+		{"Git operation failed\nfatal: cannot create directory: No\n      space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Failed to build fixture: Disk quota\r\n    exceeded", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
 		{"opaque-customer-token-fixture", contract.BuildDiagnosticInstaller},
 	} {
@@ -289,40 +489,30 @@ func (s *buildAdmission) Reserve(_ context.Context, writes ...contract.DiskWrite
 	return fakeDiskReservation{}, s.err
 }
 
-// Only the host's room bounds a build volume. A host without room for the
-// measured size refuses the reservation as a disk headroom wait, never as a
-// build disk limit.
-func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
-	sweep := &buildAdmission{err: files.ErrNoRoom}
-	c := newCacheAt(t.TempDir(), sweep, nil, nil)
-	recipe := sourceLockFixture(t, "registry")
-	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
-	recipe.Files["uv.lock"] = []byte(strings.Replace(string(recipe.Files["uv.lock"]), "\n\n[[package]]\nname = \"environment-fixture\"", "\n"+wheel+"\n\n[[package]]\nname = \"environment-fixture\"", 1))
-	selectIsolatedRecipe(&recipe, "fixture")
-	recipe = recipe.SelectImage()
-	if want := uint64(512<<20 + 3*(25901+1048576)); !recipe.IsolatedImage() || recipe.StagingEstimate != want {
-		t.Fatalf("lock estimate = %d, want %d", recipe.StagingEstimate, want)
-	}
-	check := func(want uint64) {
-		t.Helper()
-		_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
-		if !errors.Is(err, sweep.err) || sweep.want != want {
-			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
-		}
-	}
-	check(2 * (516 << 20))
-	if err := c.recordBytes(recipe.Key, 3<<30); err != nil {
+func TestTargetedRetryPreservesLearnedSizeAcrossRollback(t *testing.T) {
+	root := t.TempDir()
+	c := newCacheAt(root, nil, nil, nil)
+	r := contract.EnvironmentRecipe{Key: "fixture", AllPlatformStagingEstimate: 3 << 30}
+	if err := c.recordBytes(r.Key, 768<<20); err != nil {
 		t.Fatal(err)
 	}
-	check(6 << 30)
-	if err := c.recordBytes(recipe.Key, 64<<30); err != nil {
+	c.recordDiskOverage(r, 768<<20, 1<<30, errIsolatedImageBudget)
+	c = newCacheAt(root, nil, nil, nil)
+	raw, err := c.readStoredSizes()
+	if err != nil || raw[r.Key] != 768<<20 || c.IsolatedStaging()[r.Key] != 1<<30 {
+		t.Fatalf("old and current workers need their respective budgets: %v, %v", raw, err)
+	}
+	// The old worker publishes successfully and updates only the image key.
+	raw[r.Key] = 800 << 20
+	data, err := json.Marshal(raw)
+	if err != nil {
 		t.Fatal(err)
 	}
-	check(128 << 30)
-	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
-	var failure *contract.CauseError
-	if !errors.Is(err, files.ErrNoRoom) || errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
-		t.Fatalf("a full host must read as disk headroom: %v", err)
+	if err := writeFile(filepath.Join(root, "sizes.json"), data); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.IsolatedStaging(); len(got) != 1 || got[r.Key] != 800<<20 {
+		t.Fatalf("stale retry masked the newer measurement: %v", got)
 	}
 }
 
@@ -332,7 +522,7 @@ func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 	const key = "fixture"
 	staging := uint64(512 << 20)
 	for _, want := range []uint64{2 << 30, 8 << 30, 32 << 30, 128 << 30} {
-		err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
+		err := c.recordDiskOverage(contract.EnvironmentRecipe{Key: key}, staging, 4*staging, errIsolatedImageBudget)
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Class != contract.BuildReservationGrew || c.measuredBytes(key) != want {
 			t.Fatalf("staging %d should grow to %d: measured %d, error %v", staging, want, c.measuredBytes(key), err)

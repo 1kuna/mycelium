@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"syscall"
 
 	"mycelium/v7/contract"
 )
@@ -26,9 +27,54 @@ func launchError(err error, facility string) error {
 		return err
 	}
 	if cause := launchCause(cmp.Or(launchResource(err), facility)); cause != nil {
+		annotateLaunchBusy(cause, launchErrno(err))
 		return &contract.CauseError{Cause: *cause, Err: err}
 	}
 	return err
+}
+
+func launchErrno(err error) syscall.Errno {
+	var errno syscall.Errno
+	if busyResource(err) {
+		errors.As(err, &errno)
+	}
+	return errno
+}
+
+// Include the kernel error without forwarding paths, arguments or logs.
+func annotateLaunchBusy(cause *contract.Cause, errno syscall.Errno) {
+	if cause.Code == contract.CauseLaunchBusy && errno != 0 && busyResource(errno) {
+		cause.Reason += ": " + errno.Error()
+	}
+}
+
+func processStartError(err error) error {
+	if descriptorCapacityError(err) {
+		return supervisorDescriptorError(err)
+	}
+	if processCapacityError(err) {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
+			Reason: "waiting for the operating system to make room for a new process",
+		}, Err: err}
+	}
+	if executableSharingError(err) {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseSupervisorExecutableBusy,
+			Reason: "waiting for the operating system to release the supervisor executable",
+		}, Err: err}
+	}
+	return launchError(err, launchUnavailable)
+}
+
+func supervisorDescriptorError(err error) error {
+	if !descriptorCapacityError(err) {
+		return err
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDescriptorCapacity,
+		Reason: "waiting for the operating system to make room for supervisor file handles",
+	}, Err: err}
 }
 
 func launchResource(err error) string {

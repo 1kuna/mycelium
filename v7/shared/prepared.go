@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+
 	"os"
 
 	pb "go.etcd.io/raft/v3/raftpb"

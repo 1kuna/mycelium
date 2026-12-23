@@ -39,11 +39,21 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative"))
 	}
 	platforms, cpuOnly := platformsOf(n)
-	if cpuOnly && (n.GPU != nil || n.MinDeviceMemoryGB > 0) {
+	for _, p := range slices.Sorted(maps.Keys(s.Run.PlatformTools)) {
+		if p != "cpu" && !slices.Contains(accelerators, p) {
+			findings = append(findings, invalid("job_platform_invalid", "run.platform_tools names an unknown platform"))
+		}
+		for _, tool := range s.Run.PlatformTools[p] {
+			if strings.TrimSpace(tool) == "" {
+				findings = append(findings, invalid("job_platform_invalid", "each required tool in run.platform_tools must have a name"))
+			}
+		}
+	}
+	if cpuOnly && n.RequiresDevice(false) {
 		findings = append(findings, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory"))
 	}
 	fallback := s.AllowCPUFallback && !cpuOnly && !slices.Contains(platforms, "cpu")
-	if fallback && (n.MinDeviceMemoryGB > 0 || n.GPU != nil && n.GPU.Devices != nil) {
+	if fallback && n.RequiresDevice(true) {
 		findings = append(findings, invalid("job_placement_invalid", "advanced.allow_cpu_fallback cannot accompany a hard device memory minimum or a device pin"))
 	}
 	if fallback {
@@ -79,10 +89,20 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
 			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+		if tools := s.Run.PlatformTools[t.Platform]; len(tools) > 0 {
+			v.Tools = slices.Clone(v.Tools)
+			for _, tool := range tools {
+				if !slices.Contains(v.Tools, tool) {
+					v.Tools = append(v.Tools, tool)
+				}
+			}
+		}
+		v.CompareTools = len(s.Reference) != 0 && len(v.Tools) != 0
 		if s.Disk != nil {
 			v.MinScratch = s.Disk.MinScratchBytes
 		}
 		if t.Platform == "cpu" {
+			v.PlatformConflict = n.RequiresDevice(s.AllowCPUFallback)
 			// CPU work's memory_gb is RAM; fallback work brings its device size to RAM.
 			v.FirstRunHost = max(v.FirstRunHost, gb(max(n.MemoryGB, s.SizeHint.MemoryGB)))
 			v.CPUFallback = !cpuOnly
@@ -115,7 +135,7 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 	if r.LockFile == "" {
 		return nil
 	}
-	names, err := lockFiles(r.Backend, r.LockFile)
+	names, err := LockFiles(r.Backend, r.LockFile)
 	if err != nil {
 		return []error{invalid("job_environment_invalid", err.Error())}
 	}
@@ -170,7 +190,7 @@ func platformsOf(n contract.ResourceNeeds) ([]string, bool) {
 	switch {
 	case len(p.Required) > 0:
 		return slices.Clone(p.Required), slices.Equal(p.Required, []string{"cpu"})
-	case p.Any || len(p.Preferred) > 0 || n.GPU != nil || n.MinDeviceMemoryGB > 0 || n.CPUCores == 0 && n.MinCPUCores == 0 && n.MemoryGB > 0:
+	case p.Any || len(p.Preferred) > 0 || n.RequiresDevice(false) || n.CPUCores == 0 && n.MinCPUCores == 0 && n.MemoryGB > 0:
 		out := slices.Clone(p.Preferred)
 		for _, a := range accelerators {
 			if !slices.Contains(out, a) {
@@ -225,6 +245,10 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	var out []contract.Variant
 	var findings []error
 	var nodeTargetOK bool
+	var allowed []string
+	if p := s.Needs.Platform; p.Any || len(p.Required)+len(p.Preferred) > 0 {
+		allowed, _ = platformsOf(s.Needs)
+	}
 	for _, ev := range declared {
 		t := ev.Target
 		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
@@ -247,12 +271,20 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			}
 			findings = append(findings, LockFindings(r)...)
 		}
-		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
-			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
+		// The recipe owns its implementation and sharding capability.
+		// A job may raise a hard minimum, never lower the recipe's.
+		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores),
+			MinCPUCores: max(n.MinCPUCores, s.Needs.MinCPUCores), MinHostBytes: gb(max(n.MinHostMemoryGB, s.Needs.MinHostMemoryGB)),
+			FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
+		if s.Disk != nil {
+			v.MinScratch = s.Disk.MinScratchBytes
+		}
+		v.PlatformConflict = allowed != nil && !slices.Contains(allowed, t.Platform)
 		if t.Platform == "cpu" {
+			v.PlatformConflict = v.PlatformConflict || n.RequiresDevice(false) || s.Needs.RequiresDevice(false)
 			v.FirstRunHost = max(v.FirstRunHost, gb(n.MemoryGB))
 		} else {
-			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(n.MemoryGB)
+			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(max(n.MinDeviceMemoryGB, s.Needs.MinDeviceMemoryGB)), gb(n.MemoryGB)
 		}
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {

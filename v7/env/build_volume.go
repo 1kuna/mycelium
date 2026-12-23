@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -19,12 +20,16 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation) (string, error) {
+func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation, diskWeight int) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return "", err
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes, hold); err != nil {
+	run := (*exec.Cmd).Run
+	if runner, ok := c.run.(interface{ RunBuildVolumeCommand(*exec.Cmd, int) error }); ok {
+		run = func(cmd *exec.Cmd) error { return runner.RunBuildVolumeCommand(cmd, diskWeight) }
+	}
+	if err := createBuildVolume(ctx, stage, work, bytes, hold, run); err != nil {
 		return "", err
 	}
 	mounted, err := mountedBuildVolume(stage, work)
@@ -76,24 +81,47 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(context.WithoutCancel(ctx), stage); err != nil {
+	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
 }
 
-func detachBuildVolume(ctx context.Context, stage string) error {
+func detachBuildVolume(ctx context.Context, stage string, detach func(context.Context, string) error) error {
 	work := filepath.Join(stage, "work")
 	mounted, err := mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
-	if mounted {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := unmountBuildVolume(ctx, work); err != nil {
-			return err
+	if !mounted {
+		return nil
+	}
+	// Detach finishes before cleanup or publication can use the mount
+	// state. Cancellation may still stop publication after this returns.
+	ctx = context.WithoutCancel(ctx)
+	err = detach(ctx, work)
+	// macOS can briefly report a busy volume after the installer exits.
+	// Retry only a normal detach and leave the stage intact on failure.
+	for range 4 {
+		if !errors.Is(err, syscall.EBUSY) {
+			break
 		}
+		time.Sleep(250 * time.Millisecond)
+		mounted, checkErr := mountedBuildVolume(stage, work)
+		if checkErr != nil || !mounted {
+			return checkErr
+		}
+		err = detach(ctx, work)
+	}
+	if err != nil {
+		return err
+	}
+	mounted, err = mountedBuildVolume(stage, work)
+	if err != nil {
+		return err
+	}
+	if mounted {
+		return errors.New("isolated environment build volume is still mounted after detach")
 	}
 	return nil
 }
@@ -111,6 +139,13 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
+	}
+	installer, err := c.project.isolatedUV(ctx, true)
+	if err != nil {
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return canceled
+		}
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
 	// Inventory is proved before the queue sends its protected keys. A
 	// startup probe has no authority to reclaim space from the cache.
@@ -132,21 +167,9 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 		Path: filepath.Join(stage, buildVolumeBacking), Bytes: budget.Bytes, NoEvict: true,
 	})
 	if err != nil {
-		if errors.Is(err, files.ErrNoRoom) {
-			err = syscall.ENOSPC
-		}
 		return buildVolumeError("probe disk headroom", err)
 	}
 	defer hold.Release()
-	// Resolve and verify the download before opening a mount. A network
-	// wait or cancellation then holds no mounted probe volume.
-	installer, err := c.project.isolatedUV(ctx, true)
-	if err != nil {
-		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
-			return canceled
-		}
-		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
-	}
 	if c.DevVolumeProbe != nil {
 		// Keep the reservation through the helper's detach. The helper
 		// allocates the backing file on this same worker volume.
@@ -182,11 +205,9 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Once mounting starts, let the bounded mount operation finish before
-	// cleanup inspects it. Killing an attaching helper can race the mount.
-	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	volume, err := mountBuildVolume(mountCtx, stage, probeBytes, hold)
-	cancel()
+	// Once mounting starts, wait for the helper's actual result before
+	// cleanup inspects the mount. Killing an attaching helper can race it.
+	volume, err := c.mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold, 0)
 	if err != nil {
 		return err
 	}
@@ -202,7 +223,7 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	// Redirect inside the sandbox so the version check also proves the
 	// sandbox can write to the mounted build directory.
 	argv := []string{"/bin/sh", "-c", `exec "$1" --version > .probe`, "probe", uv}
-	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work, 0), req, installerLock{}); err != nil {
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work), req, installerLock{}); err != nil {
 		return fmt.Errorf("isolated build probe: %w", err)
 	}
 	data, err := os.ReadFile(filepath.Join(work, ".probe"))

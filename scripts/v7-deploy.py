@@ -9,6 +9,8 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,7 +45,7 @@ def developer_id():
     raise ValueError('no Developer ID Application identity in the keychain; set MYCE_DEVELOPER_ID')
 
 
-def build(out, version):
+def build(out, version, targets=TARGETS):
     def target(spec):
         osname, arch, cgo = spec
         env = dict(os.environ, GOOS=osname, GOARCH=arch, CGO_ENABLED=cgo, GOWORK='off')
@@ -51,8 +53,8 @@ def build(out, version):
             '-o', str(out / f'myce-{osname}-{arch}'), './v7/cmd', capture=False, env=env)
 
     # Join every build before cleaning up the output directory, even on failure.
-    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
-        list(pool.map(target, TARGETS))
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        list(pool.map(target, targets))
 
 
 def sign(binary, version):
@@ -69,27 +71,39 @@ def sign(binary, version):
 # manifest and the public trust the approval names.
 PUBLISH = r'''set -eu
 D={dir}; V={version}
-test ! -e "$D/$V"
-S=$(mktemp -d "$D/.$V.XXXXXX")
-tar xf - -C "$S"
+if test -d "$D/$V"; then
+    cat >/dev/null
+else
+    S=$(mktemp -d "$D/.$V.XXXXXX")
+    trap 'rm -rf "$S"' EXIT
+    tar xf - -C "$S"
 case "$(uname -s)/$(uname -m)" in
 Linux/x86_64) B=myce-linux-amd64 ;; Linux/aarch64) B=myce-linux-arm64 ;; Darwin/arm64) B=myce-darwin-arm64 ;;
 *) echo "publisher platform $(uname -sm) has no release binary" >&2; exit 1 ;;
 esac
 "$S/$B" release manifest --dir "$S" --version "$V" --signing-key {key} >&2
 chmod 755 "$S"
-mv "$S" "$D/$V"
+# Rename to a nonempty directory must fail if another publisher won.
+python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$S" "$D/$V"
+fi
 for f in "$D/$V/release.json" {public} {ca}; do base64 < "$f" | tr -d '\n'; echo; done
 '''
 
 
-def publish(cfg, out, version):
+def publish(cfg, out, version, ledger, target):
     script = PUBLISH.format(dir=cfg['publisher_dir'], version=shlex.quote(version), key=cfg['signing_key'],
                             public=cfg['public_key'], ca=cfg.get('ca', ''))
-    tar = subprocess.run(['tar', 'cf', '-', '-C', str(out)] + [f'myce-{o}-{a}' for o, a, _ in TARGETS],
-                         check=True, capture_output=True).stdout
-    reply = subprocess.run(shlex.split(cfg['publisher_sh']) + [script], input=tar, check=True,
-                           stdout=subprocess.PIPE).stdout.decode().split()
+    # Developer ID signatures carry timestamps. Keep the exact qualified
+    # bytes until the publisher acknowledges its atomic rename.
+    archive = ledger / 'pending.tar'
+    if not archive.exists() and not target.get('published'):
+        names = [f'myce-{o}-{a}' for o, a, _ in TARGETS]
+        tmp = archive.with_suffix('.tmp')
+        subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
+        tmp.replace(archive)
+    with (archive if archive.exists() else Path(os.devnull)).open('rb') as stream:
+        reply = subprocess.run(shlex.split(cfg['publisher_sh']) + [script], stdin=stream, check=True,
+                               stdout=subprocess.PIPE).stdout.decode().split()
     names = ['release.json', 'public.pem'] + (['ca.pem'] if cfg.get('ca') else [])
     if len(reply) != len(names):
         raise ValueError('publisher reply is incomplete')
@@ -180,21 +194,42 @@ def fresh_workers(snapshot):
     return {m['id'] for m in snapshot.get('machines') or [] if m.get('fresh') and not m.get('silent')}
 
 
-def convergence(cli, auth, version, expected, start, deadline):
+def machine_rows(snapshot):
+    rows = {m['id']: dict(m) for m in snapshot.get('hyphas') or []}
+    for m in snapshot.get('machines') or []:
+        row = rows.setdefault(m['id'], {})
+        row.setdefault('version', (m.get('release') or {}).get('version', ''))
+        row['inventory'] = m.get('inventory', {})
+    return rows
+
+
+def convergence(cli, auth, version, expected, start, deadline, *, roster, artifacts):
     """Keep first-seen times, but require one complete status snapshot."""
     queue_time = None
     seen = {}
     final = {}
+    machines = dict(roster)
+    current = set()
     complete = False
     while time.monotonic() < deadline:
         final = status(cli, auth) or {}
+        rows = machine_rows(final)
+        machines.update(rows)
+        expected.update(fresh_workers(final))
         if final.get('queue_release') == version:
             now = round(time.monotonic() - start, 1)
             if queue_time is None:
                 queue_time = now
             fresh = fresh_workers(final)
-            current = {m['id'] for m in final.get('hyphas') or []
-                       if m['id'] in fresh and m.get('version') == version and m.get('state') not in WAITING}
+            current = set()
+            for name in fresh:
+                m = rows[name]
+                inv = m['inventory']
+                kind = inv.get('kind', {})
+                digest = artifacts.get(f"myce-{kind.get('os')}-{kind.get('arch')}")
+                if (digest and inv.get('binary_sha256') == digest and m.get('version') == version
+                        and m.get('state') not in WAITING):
+                    current.add(name)
             for machine in current:
                 seen.setdefault(machine, now)
             if expected <= current:
@@ -203,18 +238,70 @@ def convergence(cli, auth, version, expected, start, deadline):
         time.sleep(POLL)
 
     fresh = fresh_workers(final)
-    machines = {m['id']: m for m in final.get('hyphas') or []}
+
     for name in sorted(expected - machines.keys()):
         machines[name] = {'state': 'missing'}
     return {
-        'all_converged': complete,
+        'online_converged': complete,
+        'all_converged': complete and machines.keys() <= current,
         'queue': {'version': final.get('queue_release'), 'converged_s': queue_time},
         'machines': [{'machine': name, 'version': m.get('version', ''), 'state': m.get('state', ''),
-                      'fresh': name in fresh, 'converged_s': seen.get(name)} for name, m in machines.items()],
+                      'fresh': name in fresh, 'converged_s': seen.get(name),
+                      'binary': ('offline' if name not in fresh else
+                                 'current' if final.get('queue_release') == version and name in current else 'pending'),
+                      'sha256': m.get('inventory', {}).get('binary_sha256'),
+                      'service': m.get('inventory', {}).get('worker_service', 'unknown')} for name, m in machines.items()],
     }
 
 
-def deploy(cfg, timeout):
+def save(path, value):
+    tmp = path.with_suffix('.tmp')
+    with tmp.open('w') as out:
+        out.write(json.dumps(value, indent=2) + '\n')
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def deploy(cfg, timeout, *, prepare_only=False):
+    root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / 'deploy.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only)
+
+
+def upgrade_queue(cfg, out, target):
+    spec = cfg['queue_upgrade']
+    artifact = spec['artifact']
+    version = target['version']
+    request = dict(previous=target['upgrade_from'], version=version,
+                   origin=target['publisher'] + '/' + version,
+                   signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
+                   digest=target['artifacts'][artifact])
+    # On resume, fetch the exact qualified bytes from the immutable release.
+    binary = out / artifact
+    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != request['digest']:
+        with binary.open('wb') as dst:
+            remote = cfg['publisher_dir'] + '/' + shlex.quote(version + '/' + artifact)
+            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
+    run_queue_step(spec, request, binary)
+
+
+def run_queue_step(spec, request, binary):
+    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
+    header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
+    result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
+                            input=header + binary.read_bytes(), stdout=sys.stderr)
+    result.check_returncode()
+
+
+def deploy_locked(cfg, timeout, root, *, prepare_only):
     start = time.monotonic()
     phases = {}
 
@@ -226,68 +313,134 @@ def deploy(cfg, timeout):
     if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
         raise ValueError('run on the signing Mac (macOS arm64)')
     commit = clean_commit()
-    version = f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}"
+    publisher = cfg['publisher_url'].rstrip('/')
+    intent = root / f'{commit}.json'
+    if intent.exists():
+        target = json.loads(intent.read_text())
+        if target['publisher'] != publisher:
+            raise ValueError('publisher changed for an existing release intent')
+    else:
+        target = dict(version=f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}", publisher=publisher)
+        save(intent, target)
+    version = target['version']
     auth = ['--config', cfg['myce_config']] if cfg.get('myce_config') else []
-    ledger = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser() / version
-    ledger.mkdir(parents=True)
+    ledger = root / version
+    ledger.mkdir(exist_ok=True)
     print(f'deploying {version}', file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix='myce-deploy-') as tmp:
         out = Path(tmp)
         t = time.monotonic()
-        build(out, version)
-        t = mark('build', t)
         cli = str(out / 'myce-darwin-arm64')
-        sign(out / 'myce-darwin-arm64', version)
-        t = mark('sign', t)
-        previous = running_release(ledger.parent)
         log = ledger / 'tests.log'
-        packages = check_release(previous, commit, log)
-        t = mark('tests', t)
+        if target.get('published') or (ledger / 'pending.tar').exists():
+            # The already qualified artifacts are immutable. Only the local
+            # operator CLI is needed to reconcile an interrupted release.
+            build(out, version, [spec for spec in TARGETS if spec[0] == 'darwin'])
+            sign(out / 'myce-darwin-arm64', version)
+            previous, packages = target['previous'], target['packages']
+        else:
+            build(out, version)
+            t = mark('build', t)
+            sign(out / 'myce-darwin-arm64', version)
+            t = mark('sign', t)
+            previous = running_release(root)
+            packages = check_release(previous, commit, log)
+            t = mark('tests', t)
+            target.update(previous=previous, packages=packages,
+                          artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
+            save(intent, target)
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')
-        publish(cfg, out, version)
-        t = mark('publish', t)
-        before = status(cli, auth)
-        if before is None:
-            raise ValueError('queue status unreadable before approval')
-        running = before.get('queue_release')
-        if running != previous and not set(covered(selection(running))) <= set(packages):
-            raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
-        if before.get('hyphas') and not before.get('machines'):
-            raise ValueError('queue omitted machine freshness before approval')
-        expected = fresh_workers(before)
-        approve = [cli, 'release', 'approve', '--release-manifest', str(out / 'release.json'),
-                   '--release-key', str(out / 'public.pem'), '--release-url',
-                   cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
+        publish(cfg, out, version, ledger, target)
+        release_flags = ['--release-manifest', str(out / 'release.json'),
+                         '--release-key', str(out / 'public.pem'), '--release-url', publisher + '/' + version]
         if cfg.get('ca'):
-            approve += ['--release-ca', str(out / 'ca.pem')]
-        run(*approve)
+            release_flags += ['--release-ca', str(out / 'ca.pem')]
+        run(cli, 'release', 'approve', '--verify-only', *release_flags)
+        manifest = json.loads((out / 'release.json').read_text())['manifest']
+        if (manifest['version'] != version or
+                {a['file']: a['sha256'] for a in manifest['artifacts']} != target['artifacts']):
+            raise ValueError('publisher returned a different release than the qualified build')
+        target['published'] = True
+        save(intent, target)
+        (ledger / 'pending.tar').unlink(missing_ok=True)
+        t = mark('publish', t)
+        if prepare_only:
+            print(json.dumps(dict(version=version, commit=commit, packages=packages, log=str(log))))
+            return 0
+        if 'upgrade_from' not in target:
+            before = status(cli, auth)
+            if before is None:
+                raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
+            running = before.get('queue_release')
+            if running not in (previous, version) and not set(covered(selection(running))) <= set(packages):
+                raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
+            if before.get('hyphas') and not before.get('machines'):
+                raise ValueError('queue omitted machine freshness before approval')
+            roster = target.setdefault('roster', {})
+            expected = set(target.get('expected', [])) | fresh_workers(before)
+            target['expected'] = sorted(expected)
+            for name, row in machine_rows(before).items():
+                inv = row.get('inventory', {})
+                roster[name] = dict(version=row.get('version'), state=row.get('state'),
+                                    inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
+            if 'queue_upgrade' in cfg and running != version:
+                if not running:
+                    raise ValueError('queue upgrade requires the current release identity')
+                target.update(upgrade_from=running,
+                              upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
+            save(intent, target)
+        if 'upgrade_from' in target:
+            roster, expected = target['roster'], set(target['expected'])
+            if not target.get('upgraded'):
+                config_hash = hashlib.sha256(json.dumps(cfg.get('queue_upgrade'), sort_keys=True).encode()).hexdigest()
+                if config_hash != target['upgrade_config']:
+                    raise ValueError('restore the original queue upgrade configuration to resume')
+                upgrade_queue(cfg, out, target)
+                target['upgraded'] = True
+                save(intent, target)
+                t = mark('queue_upgrade', t)
+        else:
+            try:
+                run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
 
-        receipt = convergence(cli, auth, version, expected, start, approved + timeout)
+        receipt = convergence(cli, auth, version, expected, start, approved + timeout,
+                              roster=roster, artifacts=target['artifacts'])
         mark('converge', t)
         receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', packages=packages,
                        log=str(log), total_s=round(time.monotonic() - start, 1))
         print(f"queue {receipt['queue']['version']} at {receipt['queue']['converged_s']} s", file=sys.stderr)
         for m in receipt['machines']:
-            when = f"at {m['converged_s']} s" if m['fresh'] and m['version'] == version and m['converged_s'] is not None else f"not converged ({m['state']})"
-            print(f"{m['machine']} {m['version']} {when}", file=sys.stderr)
+            print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
-        (ledger / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+        save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
         return 0 if receipt['all_converged'] else 1
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('config', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
+    p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
+    p.add_argument('--prepare-only', action='store_true',
+                   help='qualify and publish the signed release without contacting the queue')
+    p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    cfg = json.loads(args.config.read_text())
     os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
-    return deploy(cfg, args.timeout)
+    if args.rehearse_queue_upgrade:
+        if args.config or args.prepare_only:
+            p.error('rehearsal takes only an offline copy directory')
+        return subprocess.call(['go', 'run', './v7/cmd', 'queue', 'upgrade', '--dry-run',
+                                str(args.rehearse_queue_upgrade.resolve())])
+    if not args.config:
+        p.error('a deploy config is required')
+    cfg = json.loads(args.config.read_text())
+    return deploy(cfg, args.timeout, prepare_only=args.prepare_only)
 
 
 if __name__ == '__main__':

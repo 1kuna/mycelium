@@ -1,22 +1,39 @@
 # Waiting
 
-Detail for "Wait" and "Read why a job waits or stopped" in [the guide](../SKILL.md#7-read-why-a-job-waits-or-stopped).
+Detail for "Handle a wait or failure" in [the guide](../SKILL.md#handle-a-wait-or-failure).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
-The [bound orchestrator thread](../t3-binding.md) gets one completion wake
-per submitted job; a job with pieces wakes it once, after its pieces settle.
-For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
-Python uses `client.wait(id)` or `client.wait_many([...])`. Waits back off
-through queue stalls, transport timeouts and restarts until a reply or the
-wait deadline. Keep the job running through a retry notice. `myce wait` exits
-0 on success, 1 on failure or cancellation, 2 on a usage or API error, 3 on
-`--timeout` and 4 on interruption. After a timeout or interruption, wait again
-with the same IDs.
+A job submitted with or attached to a [completion receiver](../t3-binding.md)
+sends it one wake; a job with pieces sends one after its pieces settle. Without
+a receiver, nothing wakes you, so wait on the job.
+Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
+Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
+files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
+outputs add the piece key to the path. Use `--verbose` for status, retry
+notices and a wait that continues through holds.
+
+Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
+1 on failure or cancellation, 2 on a usage, API or download error, 3 on
+`--timeout`, 4 on interruption and 5 when it finds `needs_you`,
+`parity_required` or `cant_run_anywhere`, the holds a submitter fixes. For an
+actionable hold, resolve it and repeat the wait with the same IDs. After
+timeout or interruption, wait again with those IDs. A wait ending early
+leaves the jobs in the queue.
+
+If a guest lane fails to answer a PATH check, the worker retries automatically.
+Check the guest service from the worker account if the failure persists.
+Keep the queued job and its ID. A successful probe can resume placement.
+
+Python `client.wait(id)` and `client.wait_many([...])` return full terminal Job
+records in input order. Pass `verbose=True` for progress and retry notices
+or `stop_on_intervention=True` to raise `WaitIntervention` with the affected
+rows and the original IDs. `client.download_results(job, destination)` accepts
+a returned successful Job, including a fan-out parent.
 
 Other reads, keyed submissions and idempotent cancellations retry a queue
-restart for up to two minutes. Results resume from the received offset and
+restart until the caller cancels or its deadline expires. Results resume from the received offset and
 verify size and SHA-256 before publication. Reuse the same submission key
 after an unconfirmed submit.
 
@@ -27,8 +44,9 @@ A waiting job has exactly one reason from the queue's current plan, shown as
 `hold.next` is their next action. When Mycelium owns the wait, `hold.deadline` is
 when it expects to clear it, and a wait past `deadline` is Mycelium's defect.
 `hold.detail` can name the measured requirement or the job it waits behind.
-`variant_advice` sits beside the hold whenever an authoring change would let
-idle machines take the job.
+Read `variant_advice` beside the hold for possible changes or a predicted
+opening. For a fan-out, check `piece_holds` for the remaining pieces and
+their next actions. Check recorded pause reasons before resuming any work.
 
 `portability` reports `eligible_machines` out of `fleet_machines` under the
 project's placement policy. Each `blocked` entry names a `machine`, `cause`
@@ -47,14 +65,20 @@ observed by the planner.
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
+| `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
+| `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
+| `launch_failure` | operator | A launch prerequisite or isolation facility failed on this route. The hold names the last completed step. An eligible peer can take the job. After repair, the affected worker can take it again when it reports a new session, release, or inventory fingerprint. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
+| `parity_required` | consumer | The project hasn't approved this kind of machine. Compare outputs with the reference, then [record approval](portability.md). |
 | `cant_run_anywhere` | consumer | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `darwin_job_repair` | mycelium | Plain macOS accounts are withheld. Wait for the worker’s next automatic repair. |
 | `darwin_job_cleanup` | operator | The same repair step failed again. Give the operator the job ID and hold. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
+| `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
+| `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
 | `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
@@ -63,12 +87,19 @@ Holds clear themselves or by their owner's action, and send no completion.
 Keep the same job and key through every hold. Send holds owned by someone
 else to that owner with the job ID, attempt and kind.
 
-`custody_unconfirmed` names earlier attempts whose reservations still need
-exact release evidence. Give the fleet operator the machine and attempt IDs
-from the hold. The compact machine status counts ended or expired attempts
-awaiting release under `release_pending`.
+An installer cleanup hold retains its RAM until the tree exits. If the
+host reports `installer_stop_failed` for a foreground or background
+installer, give the operator the host hold so they can drain the worker,
+inspect the failed stop, and confirm cleanup before resuming.
+
+The compact machine status counts ended or expired attempts awaiting release
+under `release_pending`.
 
 ## Why an attempt ended
+
+Use `myce status JOB_ID --history` to trace repeated grants. A grant
+withdrawn before delivery spent no execution retry. Read its reason before
+attributing time to setup or the command.
 
 `execution_cause` names the operation, class and `code`, and `reason` says
 what happened in words.
@@ -84,8 +115,14 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** `exit_code`, and any `keep_on_failure` files
-  ([results](results.md#keep-files-on-failure)).
+- **Your command's exit:** Check `exit_code`. With logging enabled, a
+  failed command can include a hint about Python or Node imports, native
+  libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
+  A command that redirects its output can leave the log empty.
+  When the failed command kept diagnostics,
+  `myce wait` and the completion webhook give the same next step. Run
+  `myce result JOB_ID --attempt N --out DIR` for that attempt and
+  inspect [the files under kept/](results.md#keep-files-on-failure).
 
 ## Classes and preemption
 
@@ -98,12 +135,23 @@ what happened in words.
 | `ci`, `test` | Builds and test suites. |
 | `batch`, `rollout`, `eval` | Bulk work for dedicated machines. |
 
-Free capacity is used first, and any work that can run concurrently does. A
-higher tier moves lower-tier work only when that work can save
-(`resumable`) or restart (`preemptible`); the move spends no retry.
-Production and interactive can order lower-tier work to stop as soon as
-needed. Only production or higher-ranked work can preempt an interactive
-job. Competing batch work waits or uses another route.
+Production comes first, then interactive services, then all other classes.
+Within each group, `urgent` precedes `normal` and `low` across projects.
+Use `myce priority JOB_ID --project PROJECT --priority LEVEL` for a live job.
+Its pieces inherit the change. Submission retries recover the original job.
+
+Free capacity is used first. Low work must support tested saves (`resumable`)
+or permit restarting from scratch (`--preemptible`). It yields immediately
+when needed and requeues without spending a retry. Production can also
+interrupt ordinary work that loses progress. Running production keeps its
+room regardless of a waiting job's priority. Disjoint work keeps running.
+
+In v8, read the `stopping` entry in `myce status JOB_ID --history` for the
+requesting class and priority at the time of the stop. A `checkpoint requested`
+entry records the request only. Verify the saved generation before counting
+progress. Repeated `stop: rank` entries with `restart from scratch` mean
+the command can lose progress on each interruption. Keep the queued ID
+and use [checkpoints](execution.md#checkpoints) for future long runs.
 
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or
@@ -112,35 +160,51 @@ it starts. Other room stays open to anyone.
 
 On SIGTERM, an interactive job gets its full stop grace to finish its current
 request and exit. A job that does not save gets one control window based on
-the worker's check-in interval. Within a tier, jobs order by readiness,
-deadline and age, and projects share by recent use and policy weight. Order
-your own work with `after:` and the right class.
+the worker's check-in interval. At equal priority, projects share by recent use.
+Ready downstream stages within a project precede new roots, then earlier
+deadlines and older submissions win. Fair share alone never interrupts work.
 
-Production must start within its start window (`start_window`, default 150 s,
-at most 1 h, or an absolute `start_by`). Waiting for busy capacity or a
+Production with a `start_window` or an absolute `start_by` must start within
+it; production without either has no start deadline and waits for room like
+any job. Waiting for busy capacity or a
 host or card an operator turned off pauses the relative window. A required
 background build pauses it while the worker is running its installer and
-reporting progress, up to two hours from the queue's preparation offer.
-Waiting for a build slot, disk headroom or a retry
-consumes the window. `start_by` and `give_up_at` never pause.
+reporting progress on its preparation receipt.
+Waiting for a build slot, disk headroom, an installer lock, registry recovery
+or a retry consumes the window. `start_by` and `give_up_at` never pause.
+When a worker withdraws verified wheel-image support after a launch refusal,
+protected image grants wait for the worker to prove that capability again.
+After an attempt reports a disk allocation refusal, that worker waits for a
+fresh reading that shows more disk room. Other workers can still pick up the job.
+If an environment setup or installer exits without a specific recovery signal,
+the affected worker reports the last completed step. Inspect the build log and
+restart the worker after repair. Other eligible workers can still build the recipe.
 For a cold isolated Python build, `myce status` shows the bytes needed
-and the bytes available above the disk floor. A `build_disk_limit` failure
-can retry with a larger reservation learned by the worker.
-Infrastructure interruptions requeue it at most
-twice; its own failures don't retry. Other classes fail at the third
-infrastructure loss.
+and the bytes available above the disk floor. If it reports a larger staging
+reservation (`build_reservation_grew`), the installer filled its temporary
+volume. Keep the same job. It can retry once the larger build fits, without
+spending an infrastructure retry. A separate allocation refusal on the cache
+volume waits for a fresh reading with more space.
+Infrastructure interruptions requeue work under the same job ID and record
+the loss in its history. A command failure still ends the job.
 
 ## Job reply fields
 
 `myce status --json JOB` describes the current attempt:
 
+- `spec.job_priority` gives the job’s effective scheduling priority
+  (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
+  checkpoint and input staging, including local waits from grant receipt.
+  `worker_setup.preparation_seconds` covers the rest of setup until the worker
+  records process custody. Queue delivery and later sidecar startup fall
+  outside both intervals. Missing timing means unknown.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
 - `release_confirmed: true`: the attempt provably released its machine.
-  Absent is not proof. It replaces r6.77's `execution_release`; the cancel
-  reply's `release` (`pending`, `confirmed`, `not_applicable`) covers every
-  attempt of a cancelled job.
+  Absent is not proof. The cancel reply's `release` (`pending`, `confirmed`,
+  `not_applicable`) covers every attempt of a cancelled job.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs,
   from its first grant. It stays after the job succeeds, fails or is cancelled;
   cite this `digest` as the exact extension a finished job ran.
@@ -152,6 +216,8 @@ infrastructure loss.
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
+  An installer that exhausts its background RAM allocation can retry when a
+  fresh reading supports a larger allocation.
 - `memory_attempts[]`, one per attempt in order:
   - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
     `combined_host_gb` on unified memory. Declare from these.
@@ -161,8 +227,8 @@ infrastructure loss.
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
 
-r6.77's `storage_attempts` has no successor. Mycelium learns each job's disk
-use; give hints or a hard `min_scratch_bytes` in `advanced.disk`.
+Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
+in `advanced.disk`.
 
 ## Failed jobs
 
@@ -173,12 +239,33 @@ every piece settles and lists each distinct piece error.
 
 ## Portability gaps
 
-`myce status --sections idle` lists each idle slot (a card or a machine's
-CPU) beside the job that waits while it sits idle, with that job's reason code
-and the idle hours. `opportunity: true` marks a slot the job could use after
-an authoring change; read that job's `variant_advice` for the change.
+`myce status --sections idle` shows the latest plan's cards and CPU pools
+with room beside waiting jobs, including occupied cards with usable shares.
+`opportunity: true` marks room a job could use after an authoring change.
+Read the slot's `owner` and `next`. For Mycelium waits, check `clears` and
+`by` when present. Use `myce status JOB_ID` if the queue omits the action.
+The fleet summary shows
+only the first action and may be reporting a different job or host.
+
+- `missing_variant` — Run `myce portability --all --summary` from the project
+  root. Add the missing target, lock its dependencies and test on that kind
+  of machine. Check output parity before production use.
+- `restrictive_pin` — Relax a job selector only when the work is portable
+  and its data can run there. Project policy still applies.
+- A declared RAM peak above the available budget calls for measurement.
+  Lower the declaration only if a representative peak fits. This advice
+  alone does not establish usable room or count as an idle opportunity.
+
+Recheck the changed entry with `myce spec check --resolve --entry NAME`.
+The accepted job keeps its submitted requirements.
+
+`myce health` labels fleet idle-hour estimates as current-plan figures.
+Its separate historical observations cover the last 24 hours. They show
+when the planner found spare room that a waiting job could have used with
+a compatible variant or a relaxed pin. Historical fleet idle hours are unknown.
 
 `myce health --project PROJECT --json` reports each machine's
 `blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours. Hours count planner observations once per slot within a
-project. Projects can have opportunities on the same slot.
+the last 24 hours. Hours summarize recorded spans once per slot within
+the project. Projects can have
+opportunities on the same slot.

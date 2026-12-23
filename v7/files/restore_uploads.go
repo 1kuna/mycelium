@@ -84,8 +84,8 @@ func (c *ColdTier) restoreUploads(ctx context.Context) error {
 		}
 		// A request may have started before the first census. Wait for
 		// its writer to settle before comparing or replacing local state.
-		ctx, release, ok := c.hot.tryWriter(ctx, sha)
-		if !ok {
+		ctx, release, busy := c.hot.tryWriter(ctx, sha, false)
+		if busy != nil {
 			errs = append(errs, fmt.Errorf("restore upload %s: %w", sha, unavailable()))
 			continue
 		}
@@ -123,6 +123,17 @@ func (c *ColdTier) restoreExpiry(ctx context.Context, cold *os.Root) error {
 		sha, expired := strings.CutSuffix(entry.Name(), ".expired")
 		if !expired || !validSHA(sha) || filepath.ToSlash(blobPath("", sha))+".expired" != path {
 			return nil
+		}
+		if _, busy := c.mutations.LoadOrStore(sha, struct{}{}); busy {
+			return unavailable()
+		}
+		defer c.mutations.Delete(sha)
+		// A replacement repair could already have removed this entry
+		// after WalkDir read the directory.
+		if _, err := cold.Lstat(path); missing(err) {
+			return nil
+		} else if err != nil {
+			return err
 		}
 		s := c.hot
 		lock := s.placement(sha)

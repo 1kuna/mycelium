@@ -108,28 +108,18 @@ func (l Layout) base() string {
 func (l Layout) Config() string { return filepath.Join(l.base(), "config.json") }
 func (l Layout) Binary() string { return filepath.Join(l.base(), "myce") }
 
-// Credentials and JoiningFile keep r6.77's paths and formats: the cutover
-// swaps the install in place and consumers keep reading them unchanged.
+// Credentials and JoiningFile are the paths read by installed clients.
 func (l Layout) Credentials() string { return filepath.Join(l.base(), "credentials.json") }
 func (l Layout) JoiningFile() string { return filepath.Join(l.base(), "joining.json") }
 
-// State is v7's own state root. r6.77 keeps its state (the queue's database
-// included) in "state" beside it, untouched until the rollback window closes.
+// State is the installed role's state root.
 func (l Layout) State() string { return filepath.Join(l.base(), "v7") }
 
-// Unit keeps r6.77's unit names, so the cutover replaces units in place.
 func (l Layout) Unit() string {
 	if l.OS == "linux" {
 		return filepath.Join(l.Root, l.Home, ".config", "systemd", "user", "myce-"+l.Role+".service")
 	}
 	return filepath.Join(l.Root, l.Home, "Library", "LaunchAgents", "local.mycelium."+l.Role+".plist")
-}
-
-// DropIns is the systemd drop-in folder of r6.77's unit of the same name,
-// where the operator set the queue's environment. Only Linux has one; the
-// path is the same on every OS so a missing folder simply carries nothing.
-func (l Layout) DropIns() string {
-	return filepath.Join(l.Root, l.Home, ".config", "systemd", "user", "myce-"+l.Role+".service.d")
 }
 
 func localLayout(root, role string) (Layout, error) {
@@ -169,6 +159,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	f := flag.NewFlagSet("install "+role, flag.ContinueOnError)
 	f.SetOutput(stderr)
 	dry := f.Bool("dry-run", false, "check and print the plan without changing anything")
+	serviceOnly := f.Bool("service-only", false, "apply only the installed worker's generated service unit")
 	root := f.String("root", "", "install under this directory instead of / (tests and previews)")
 	queue := f.String("queue", os.Getenv(contract.EnvQueue), "queue address")
 	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
@@ -176,9 +167,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if role == "queue" {
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
 		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
-		f.StringVar(&n.DB, "db", "", "the queue database: an imported r6.77 state's queue.db (default: the role's v7 state root)")
-		f.StringVar(&n.HealthHook, "health-hook", "", "executable that receives health alerts (default: the previous install's, r6.77's MYCE_HEALTH_NOTIFY included)")
-		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the previous install's, r6.77's MYCE_NOTIFY_ALLOW included)", func(v string) error {
+		f.StringVar(&n.DB, "db", "", "the queue database (default: the installed database or the role's state root)")
+		f.StringVar(&n.HealthHook, "health-hook", "", "executable that receives health alerts (default: the previous install's)")
+		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the previous install's)", func(v string) error {
 			n.NotifyAllow = append(n.NotifyAllow, splitList(v)...)
 			return nil
 		})
@@ -190,7 +181,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.Float64Var(&n.StorageGB, "storage-gb", 0, storageUsage)
 		f.StringVar(&n.StorageDisk, "storage-disk", "", "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
 		f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", 0, "how much of the storage disk to lend, in GB")
-		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default 2)")
+		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default: automatic)")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
 		f.BoolVar(&n.Personal, "personal", false, "the owner's own machine (detected from a laptop chassis)")
@@ -207,12 +198,23 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	prev := readPrevious(l.Config())
-	if role == "queue" {
-		prev.HealthHook = cmpOr(prev.HealthHook, dropInEnv(l.DropIns(), "MYCE_HEALTH_NOTIFY"))
-		if len(prev.NotifyAllow) == 0 {
-			prev.NotifyAllow = splitList(dropInEnv(l.DropIns(), "MYCE_NOTIFY_ALLOW"))
+	if *serviceOnly {
+		var other []string
+		f.Visit(func(flag *flag.Flag) {
+			switch flag.Name {
+			case "service-only", "dry-run", "root":
+			default:
+				other = append(other, "--"+flag.Name)
+			}
+		})
+		if role != "worker" || len(other) != 0 {
+			return errors.New("usage: myce install worker --service-only [--dry-run]")
 		}
+		return workerUnitCmd(ctx, l, *dry, stdout)
+	}
+	prev, err := readPrevious(l.Config())
+	if err != nil {
+		return err
 	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
 	if n.SetupPermits < 0 || isSet(f, "setup-permits") && n.SetupPermits == 0 {
@@ -244,7 +246,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !strings.HasPrefix(*queue, "https://") {
 		pin = ""
 	}
-	if role == "queue" && n.DB == "" && !prev.legacy {
+	if role == "queue" && n.DB == "" {
 		n.DB = prev.DB // a reinstall keeps the database it serves
 	}
 	n.Personal = n.Personal || !isSet(f, "personal") && (prev.Personal || laptop())
@@ -256,18 +258,11 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			n.UnitEnv = gpu
 		}
 	}
-	s, err := Plan(l, n)
+	s, err := plan(l, n, prev)
 	if err != nil {
 		return err
 	}
 	s.Authorize(*queue, token, pin)
-	if role == "queue" && prev.legacy {
-		// The r6.77 queue's work lives in its database; v7 starts only from a
-		// finished, sealed import of it, never from an empty or partial one.
-		if err := imported(s.Node.DB); err != nil {
-			return fmt.Errorf("this machine runs an r6.77 queue: import its state into %s with the cutover import first (docs/v7/cutover.md), or pass --db with the sealed import: %w", s.Node.DB, err)
-		}
-	}
 	if role == "queue" {
 		s.Identity = prev.identity()
 	}
@@ -278,16 +273,6 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
 	}
-	slice := isSet(f, "slice-gb") && isSet(f, "slice-cores")
-	if role == "worker" && prev.legacy && (!isSet(f, "role") || s.Node.Role == "interactive" && !slice) {
-		// r6.77 kept a machine's role and a shared host's lending allowances
-		// on the queue; the import carries them.
-		st, err := queueHost(ctx, s.Node.Queue, token, pin, s.Node.Host)
-		if err != nil {
-			return fmt.Errorf("read this machine's role from the queue: %w", err)
-		}
-		st.carry(&s.Node, func(name string) bool { return isSet(f, name) })
-	}
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
@@ -295,58 +280,15 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return err
 }
 
-// previous is what an earlier install left at the config path: a v7
-// NodeConfig or r6.77's service config. Shared keys mean the same in both;
-// the r6.77-only keys are marked.
 type previous struct {
-	Host        string   `json:"host"`
-	HostID      string   `json:"host_id"` // r6.77's host ID
-	Queue       string   `json:"queue"`
-	Credentials string   `json:"credentials"`
-	Environment string   `json:"environment_file"` // r6.77: the operator's fleet environment file
-	JoiningFile string   `json:"joining_file"`
-	SecretRoot  string   `json:"secret_root"`                    // r6.77: worker-local secrets
-	SharedPass  string   `json:"shared_authority_password_file"` // r6.77: shared queue authority password
-	Hidden      []string `json:"hidden_credentials"`
-	DB          string   `json:"db"`
-	StateDir    string   `json:"state_dir"` // r6.77 only
-	Personal    bool     `json:"personal"`
-	PersonalApp bool     `json:"personal_app"`
-	Path        string   `json:"path"`         // the service PATH, r6.77's included
-	HealthHook  string   `json:"health_hook"`  // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
-	NotifyAllow []string `json:"notify_allow"` // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
-
-	// Settings carried into the new install unless a flag sets them.
-	Listen        string   `json:"listen"`
-	JoiningListen string   `json:"joining_listen"`   // v7
-	Discovery     string   `json:"discovery_listen"` // r6.77: the saved TLS joining bind
-	NASRoot       string   `json:"nas_root"`         // v7
-	NAS           string   `json:"nas"`              // r6.77
-	ReserveGB     float64  `json:"reserve_gb"`       // v7
-	ReserveHostGB float64  `json:"reserve_host_memory_gb"`
-	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
-	StorageRole   string   `json:"storage_role"`
-	SliceGB       float64  `json:"slice_gb"`
-	StorageGB     float64  `json:"storage_gb"` // v7
-	StorageDisk   string   `json:"storage_disk"`
-	StorageDiskGB float64  `json:"storage_disk_gb"`
-	SetupPermits  int      `json:"setup_permits"`
-	SliceCores    float64  `json:"slice_cores"`
-	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
-	ReadRoots     []string `json:"native_read_roots"`
-	ExecRoots     []string `json:"native_exec_roots"`    // v7
-	ExecuteRoots  []string `json:"native_execute_roots"` // r6.77
-
-	legacy bool
+	contract.NodeConfig
+	StateDir string `json:"state_dir"` // r6.77 configuration marker
 }
 
 // An invite can change fleets. Carry the owner's storage policy and the
 // storage it lends independently of settings such as the native roots
 // granted to the previous fleet.
 func (p previous) carryStorage(n *contract.NodeConfig, set func(string) bool) {
-	if p.legacy {
-		return
-	}
 	if !set("storage-role") && p.StorageRole != "" {
 		n.StorageRole = p.StorageRole
 	}
@@ -358,9 +300,8 @@ func (p previous) carryStorage(n *contract.NodeConfig, set func(string) bool) {
 	}
 }
 
-// carry fills every setting the previous install had and no flag set, so an
-// in-place install (an r6.77 swap or a v7 reinstall) keeps the listeners
-// pinned clients reach, the NAS root carried jobs stage from, the owner's
+// A reinstall carries settings the operator did not override, including the
+// listeners pinned clients reach, the NAS root jobs stage from, the owner's
 // memory reserve, native roots and the machine's role. It also keeps every
 // credential file the previous install used hidden from jobs.
 func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
@@ -379,113 +320,33 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 			*dst = v
 		}
 	}
-	keep("nas", &n.NASRoot, cmpOr(p.NASRoot, p.NAS))
+	keep("nas", &n.NASRoot, p.NASRoot)
 	if n.Roles[0] == "queue" {
 		keep("listen", &n.Listen, p.Listen)
-		keep("joining-listen", &n.JoiningListen, cmpOr(p.JoiningListen, p.Discovery))
+		keep("joining-listen", &n.JoiningListen, p.JoiningListen)
 		keep("health-hook", &n.HealthHook, p.HealthHook)
 		keepList("notify-allow", &n.NotifyAllow, p.NotifyAllow)
 	} else {
-		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
+		keepGB("reserve-host-memory-gb", &n.ReserveGB, p.ReserveGB)
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
-		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
+		keepList("native-exec-root", &n.ExecRoots, p.ExecRoots)
 		p.carryStorage(n, set)
-		if !p.legacy {
-			keep("role", &n.Role, p.Role)
-			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
-			if !set("setup-permits") {
-				n.SetupPermits = p.SetupPermits
-			}
-			keepGB("slice-cores", &n.SliceCores, p.SliceCores)
-			keep("cgroup-slice", &n.Slice, p.Slice)
+		keep("role", &n.Role, p.Role)
+		keepGB("slice-gb", &n.SliceGB, p.SliceGB)
+		if !set("setup-permits") {
+			n.SetupPermits = p.SetupPermits
 		}
+		keepGB("slice-cores", &n.SliceCores, p.SliceCores)
+		keep("cgroup-slice", &n.Slice, p.Slice)
 	}
-	for _, path := range append([]string{p.Credentials, p.Environment, p.JoiningFile, p.SecretRoot, p.SharedPass}, p.Hidden...) {
+	for _, path := range append([]string{p.Credentials, p.JoiningFile}, p.Hidden...) {
 		if path != "" && !slices.Contains(n.Hidden, path) {
 			n.Hidden = append(n.Hidden, path)
 		}
 	}
 }
 
-// queueHost is what the queue holds for host: r6.77's queue-assigned role
-// and a shared host's lending allowances, which the cutover import carries.
-// A machine the queue doesn't know has the default role.
-func queueHost(ctx context.Context, queue, token, pin, host string) (queuedHost, error) {
-	hc := &http.Client{Transport: http.DefaultTransport}
-	if pin != "" {
-		hc.Transport = contract.PinnedTransport(pin)
-	}
-	c, err := client.New(client.Config{Queue: queue, Token: token, HTTP: hc})
-	if err != nil {
-		return queuedHost{}, err
-	}
-	var st contract.HostState
-	err = c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st)
-	var api *contract.APIError
-	if errors.As(err, &api) && api.Status == http.StatusNotFound {
-		return queuedHost{Role: "node"}, nil
-	}
-	if err != nil {
-		return queuedHost{}, err
-	}
-	st.Role = cmpOr(st.Role, "node")
-	return queuedHost(st), nil
-}
-
 const storageUsage = "disk the worker lends Mycelium, in GB; its caches, environments, inputs, models and attempt folders all live inside (default: the room above the disk floor)"
-
-type queuedHost contract.HostState
-
-// carry sets the role and, on an interactive host, the slice, unless a
-// flag set them. An interactive host never lends more than its allowances.
-func (h queuedHost) carry(n *contract.NodeConfig, set func(string) bool) {
-	if !set("role") {
-		n.Role = h.Role
-	}
-	if n.Role != "interactive" {
-		return
-	}
-	if !set("slice-gb") {
-		n.SliceGB = h.SliceGB
-	}
-	if !set("slice-cores") {
-		n.SliceCores = h.SliceCores
-	}
-}
-
-// imported checks the cutover import's evidence for db (cutover.Seal): it
-// exists, names db's exact bytes, and every file it names is still in the
-// store beside db with the content it was sealed with. A file damaged in
-// place keeps its size, so each is hashed again: install re-reads the copied
-// store once, about as long as the import's own file verification took.
-func imported(db string) error {
-	data, err := os.ReadFile(contract.ImportMarker(db))
-	if err != nil {
-		return fmt.Errorf("no sealed import: %w", err)
-	}
-	var e contract.ImportEvidence
-	if err := json.Unmarshal(data, &e); err != nil {
-		return fmt.Errorf("import evidence unreadable: %w", err)
-	}
-	sum, size, err := fileSum(db)
-	if err != nil {
-		return err
-	}
-	if size != e.DBSize || sum != e.DBSHA256 {
-		return errors.New("the database is not the one the import sealed")
-	}
-	blobs := filepath.Join(filepath.Dir(db), "blobs")
-	for _, f := range e.Files {
-		if len(f.SHA256) < 2 || filepath.Base(f.SHA256) != f.SHA256 {
-			return errors.New("import evidence unreadable: bad file name")
-		}
-		sum, size, err := fileSum(filepath.Join(blobs, f.SHA256[:2], f.SHA256))
-		if err != nil || size != f.SizeBytes || sum != f.SHA256 {
-			return fmt.Errorf("file %s the import sealed is missing or changed in %s", f.SHA256, blobs)
-		}
-	}
-	return nil
-}
 
 // fileSum is a file's SHA-256 and size.
 func fileSum(path string) (string, int64, error) {
@@ -499,37 +360,6 @@ func fileSum(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
-// dropInEnv is the value r6.77's queue took from the environment variable
-// name in its unit's drop-ins (dir/*.conf, read in systemd's order, the last
-// assignment winning): its health hook (MYCE_HEALTH_NOTIFY) and completion
-// receiver allow-list (MYCE_NOTIFY_ALLOW). It keeps that one assignment's
-// value and drops every other variable unread, the fleet token's included.
-func dropInEnv(dir, name string) string {
-	name += "="
-	confs, _ := filepath.Glob(filepath.Join(dir, "*.conf"))
-	slices.Sort(confs)
-	value := ""
-	for _, conf := range confs {
-		data, err := os.ReadFile(conf)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			v, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment=")
-			if !ok {
-				continue
-			}
-			if strings.TrimSpace(v) == "" {
-				value = "" // an empty Environment= resets the list
-			}
-			if w, ok := assigned(v, name); ok {
-				value = w
-			}
-		}
-	}
-	return value
-}
-
 // splitList is a comma-separated list's items.
 func splitList(v string) []string {
 	var out []string
@@ -541,81 +371,50 @@ func splitList(v string) []string {
 	return out
 }
 
-// assigned is the value an Environment= line v gives the variable named by
-// prefix ("NAME="), the last such assignment winning. The line's words are
-// separated by spaces, each optionally in double or single quotes; words
-// assigning any other variable are skipped as they are read.
-func assigned(v, prefix string) (value string, ok bool) {
-	var word strings.Builder
-	quote, in := rune(0), false
-	end := func() {
-		if in {
-			if w, found := strings.CutPrefix(word.String(), prefix); found {
-				value, ok = w, true
-			}
-		}
-		word.Reset()
-		in = false
-	}
-	for _, r := range v {
-		switch {
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == '"' || r == '\''):
-			quote, in = r, true
-		case quote == 0 && (r == ' ' || r == '\t'):
-			end()
-		default:
-			word.WriteRune(r)
-			in = true
-		}
-	}
-	end()
-	return value, ok
-}
-
-func readPrevious(path string) previous {
+func readPrevious(path string) (previous, error) {
 	var p previous
-	if data, err := os.ReadFile(path); err != nil || json.Unmarshal(data, &p) != nil {
-		return previous{}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return previous{}, nil
 	}
-	p.legacy = p.StateDir != "" // every r6.77 config names its state directory
-	p.Host = cmpOr(p.Host, p.HostID)
-	return p
+	if err != nil {
+		return previous{}, err
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return previous{}, fmt.Errorf("read installed configuration: %w", err)
+	}
+	if p.StateDir != "" {
+		return previous{}, errors.New("legacy_state_present: this installed configuration uses unsupported pre-v7 state")
+	}
+	return p, nil
 }
 
-// identity is where the previous queue install kept its joining identity:
-// r6.77 beside its database, v7 in its database's state root.
 func (p previous) identity() string {
-	switch {
-	case p.DB == "":
+	if p.DB == "" {
 		return ""
-	case p.legacy:
-		return filepath.Join(p.DB+".joining", "identity.json")
-	default:
-		return IdentityPath(filepath.Dir(p.DB))
 	}
+	return IdentityPath(filepath.Dir(p.DB))
 }
 
-// authority is the previous install's fleet token and pin, read where that
-// install keeps them (r6.77's order: joining file, fleet environment file,
-// credentials), so its credentials alone can drive an in-place swap.
 func (p previous) authority() (token, pin string) {
-	cfg := contract.NodeConfig{JoiningFile: p.JoiningFile, Credentials: p.Credentials}
-	if p.JoiningFile == "" && p.Environment != "" {
-		cfg.Credentials = p.Environment
-	}
-	token, pin, _ = client.Authority(cfg)
+	token, pin, _ = client.Authority(p.NodeConfig)
 	return token, pin
 }
 
 // Plan completes the configuration for an install. A fresh worker gets
 // a new machine ID even if a previous install used the same hostname.
 func Plan(l Layout, n contract.NodeConfig) (Setup, error) {
-	prev := readPrevious(l.Config())
+	prev, err := readPrevious(l.Config())
+	if err != nil {
+		return Setup{}, err
+	}
+	return plan(l, n, prev)
+}
+
+func plan(l Layout, n contract.NodeConfig, prev previous) (Setup, error) {
 	n.StateRoot = l.State()
 	n.Host = cmpOr(prev.Host, n.Host)
-	if l.Role == "worker" && !prev.legacy {
+	if l.Role == "worker" {
 		// The app registers a machine while Off, before its first job.
 		// A reinstall must keep that enrollment and leave startup to the owner.
 		if prev.PersonalApp {
@@ -646,7 +445,7 @@ func Plan(l Layout, n contract.NodeConfig) (Setup, error) {
 		n.Slice = filepath.Base(l.Unit())
 	}
 	s := Setup{Layout: l, Node: n}
-	if l.Role == "worker" && !prev.legacy {
+	if l.Role == "worker" {
 		s.priorSlice = prev.Slice
 	}
 	return s, nil
@@ -685,9 +484,8 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
-	// The joining identity is in place before anything marks the role as
-	// v7: a v7 config makes a rerun treat the role as installed, and an
-	// identity lost there would change the pin every client holds.
+	// Preserve the joining identity before writing the new config so a
+	// retry can still find the certificate that clients pinned.
 	if err := s.placeIdentity(); err != nil {
 		return err
 	}
@@ -700,6 +498,10 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := writeJSON(s.Config(), s.Node); err != nil {
 		return err
 	}
+	return s.applyUnit(ctx)
+}
+
+func (s Setup) applyUnit(ctx context.Context) error {
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}
@@ -721,8 +523,8 @@ func (s Setup) writeAuthority() error {
 }
 
 // placeIdentity gives the queue its joining identity in its state root:
-// the one already there, else the previous install's (r6.77's or an
-// earlier v7 database's), so the certificate existing pins name carries
+// the one already there, else the previous database's, so the
+// certificate existing pins name carries
 // over, else a new one. Only the installer makes an identity; the queue
 // refuses to start without one (LoadIdentity).
 func (s Setup) placeIdentity() error {
@@ -790,7 +592,7 @@ func (s Setup) UnitText() string {
 			// attempt in a cgroup beside it. Stopping or restarting the worker
 			// signals only the worker; attempts keep running for the next
 			// worker process to adopt (MY-55).
-			extra = "Delegate=memory cpu\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
+			extra = "Delegate=memory cpu io\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
 		if s.Role == "queue" {
 			// Weight, not a bandwidth cap, puts the queue's commits ahead of
@@ -798,7 +600,7 @@ func (s Setup) UnitText() string {
 			// throttled writeback, and on ext4 every journal commit, the
 			// queue's fsyncs included, waits for it. Weights take effect where
 			// the device has a proportional I/O controller (BFQ or io.cost).
-			extra = "IOWeight=1000\n"
+			extra = fmt.Sprintf("IOWeight=%d\n", contract.ControlDiskWeight)
 		}
 		if s.Node.Path != "" {
 			extra += "Environment=" + strings.ReplaceAll(strconv.Quote("PATH="+s.Node.Path), "%", "%%") + "\n"

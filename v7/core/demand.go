@@ -11,21 +11,19 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 )
 
-func demandVersion(v *paged.View, cluster [16]byte, clock int64) (contract.DemandVersion, error) {
+func demandVersion(v *paged.View, cluster [16]byte) (contract.DemandVersion, error) {
 	root, err := store.DemandRoot(v)
-	if err != nil {
-		return contract.DemandVersion{}, err
-	}
-	last, next, err := store.DemandWindow(v, clock)
 	if err != nil {
 		return contract.DemandVersion{}, err
 	}
@@ -33,26 +31,17 @@ func demandVersion(v *paged.View, cluster [16]byte, clock int64) (contract.Deman
 		Cluster [16]byte
 		Rules   uint16
 		Source  [32]byte
-		Last    int64
-	}{cluster, 1, root, last})
-	return contract.DemandVersion{Root: contract.VersionOf(raw).Digest, Next: next}, nil
+	}{cluster, 2, root})
+	return contract.DemandVersion{Root: contract.VersionOf(raw).Digest}, nil
 }
 
-var demandClock = paged.Key{Space: paged.Configuration, Owner: 2}
-
-func currentDemand(v *paged.View) (contract.DemandVersion, int64, error) {
-	var at int64
-	if err := readJSON(v, demandClock, &at); err != nil && !errors.Is(err, paged.ErrMissing) {
-		return contract.DemandVersion{}, 0, err
-	}
-	version, err := demandVersion(v, v.Root().Cluster, at)
-	return version, at, err
+func currentDemand(v *paged.View) (contract.DemandVersion, error) {
+	return demandVersion(v, v.Root().Cluster)
 }
 
 // The scratch database is private to one consumer. No SQL transaction
 // here holds the replica writer or a WAL reader on its database.
 const demandSchema = `
-PRAGMA cache_size=-2048; PRAGMA max_page_count=32768;
 CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, state BLOB, checksum TEXT);
 CREATE TABLE IF NOT EXISTS claims(key TEXT PRIMARY KEY,live INTEGER,worker INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ranges(id INTEGER PRIMARY KEY, owner INTEGER, dependency INTEGER, class TEXT, contributors INTEGER, parent INTEGER, UNIQUE(owner,dependency,class));
@@ -74,29 +63,167 @@ type demandCursor struct {
 }
 
 type demandBuild struct {
-	db       *sql.DB
+	db       *demandDB
 	view     *paged.View
-	clock    int64
 	filter   map[string]bool
 	liveOnly bool
 }
 
-func openDemand(path string) (*sql.DB, error) {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)&_pragma=wal_autocheckpoint(128)&_pragma=max_page_count(32768)"
+type demandDB struct {
+	*sql.DB
+	dir   string
+	block uint64
+	usage func(string) (uint64, uint64, error)
+}
+
+func openDemand(path string) (*demandDB, error) {
+	return openDemandWithUsage(path, localfs.Usage)
+}
+
+func openDemandWithUsage(path string, usage func(string) (uint64, uint64, error)) (*demandDB, error) {
+	db := &demandDB{dir: filepath.Dir(path), usage: usage}
+	// An empty SQLite filename keeps confirmation and audit scratch private
+	// and delete-on-close, including abnormal process exit.
+	dsn := ""
 	if path == "" {
-		dsn = ""
+		db.dir = demandTempDir()
+	} else {
+		name := filepath.ToSlash(path)
+		if filepath.VolumeName(path) != "" {
+			name = "/" + name
+		}
+		u := url.URL{Scheme: "file", Path: name}
+		dsn = u.String() + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
 	}
-	db := quietsql.Open(dsn)
+	db.DB = quietsql.Open(dsn)
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(demandSchema); err != nil {
-		db.Close()
-		return nil, err
+	if err := db.init(path); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
-func readDemandCursor(db *sql.DB) (demandCursor, error) {
+func (db *demandDB) init(path string) error {
+	// Existing snapshots can be served or retired at the floor. Only a
+	// writer needs a budget, including a first-time schema installation.
+	var err error
+	db.block, err = localfs.AllocationBlockSize(db.dir)
+	if err != nil {
+		return err
+	}
+	if db.block == 0 {
+		return errors.New("demand scratch volume has a zero allocation block size")
+	}
+	if path != "" {
+		if err := db.recoverJournal(path); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec("PRAGMA cache_size=-2048"); err != nil {
+		return err
+	}
+	// Recipes is the final table in both the previous and current schema.
+	var ready bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='recipes')").Scan(&ready); err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(demandSchema); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (db *demandDB) recoverJournal(path string) error {
+	// A previous worker-page build may have crashed with committed frames
+	// still in its WAL. Opening SQLite can itself trigger recovery on close.
+	// Check before the first connection, including space to recreate the WAL
+	// index (32 KiB regions, each covering thousands of database pages).
+	wal, err := os.Stat(path + "-wal")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && wal.Size() > 0 {
+		free, total, err := db.usage(db.dir)
+		if err != nil {
+			return err
+		}
+		room := free - min(free, localfs.DiskFloor(total))
+		size := uint64(wal.Size())
+		if room < 2*size+(32<<10)+3*db.block {
+			return fmt.Errorf("demand scratch WAL recovery: %w", syscall.ENOSPC)
+		}
+	}
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode=TRUNCATE").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "truncate" {
+		return fmt.Errorf("demand scratch journal mode %q", mode)
+	}
+	return nil
+}
+
+// A single private writer uses a rollback journal so each original page
+// is copied at most once, even on cache spills. Refresh the available
+// growth after recovery and on the same connection as the write.
+func (db *demandDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	free, total, err := db.usage(db.dir)
+	if err != nil {
+		return nil, err
+	}
+	floor := localfs.DiskFloor(total)
+	if free <= floor {
+		return nil, syscall.ENOSPC
+	}
+	tx, err := db.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.limit(tx, free-floor); err != nil {
+		return nil, errors.Join(err, tx.Rollback())
+	}
+	return tx, nil
+}
+
+func (db *demandDB) limit(tx *sql.Tx, room uint64) error {
+	var pages, size uint64
+	if err := tx.QueryRow("SELECT page_count,page_size FROM pragma_page_count,pragma_page_size").Scan(&pages, &size); err != nil {
+		return err
+	}
+	// Allow each journal record its page number and checksum, alignment
+	// padding and a sector-sized header in case of a spill.
+	sector := max(size, db.block)
+	journal := sector + pages*(size+8+2*sector)
+	// Round the journal and growth to allocation blocks. Account for
+	// directory entries when the journal or database must be created.
+	journal += 2 * db.block
+	if pages == 0 {
+		journal += db.block
+	}
+	room -= room % db.block
+	if room < journal || pages == 0 && room-journal < size {
+		return fmt.Errorf("demand scratch needs rollback room above disk floor: %w", syscall.ENOSPC)
+	}
+	// SQLite reserves page number 0xffffffff.
+	growth := room - journal
+	growth -= growth % db.block
+	limit := min(uint64(0xfffffffe), pages+growth/size)
+	if limit == 0 {
+		return syscall.ENOSPC
+	}
+	_, err := tx.Exec(fmt.Sprintf("PRAGMA max_page_count=%d", limit))
+	return err
+}
+
+func readDemandCursor(db *demandDB) (demandCursor, error) {
 	var c demandCursor
 	var raw []byte
 	var checksum string
@@ -189,7 +316,7 @@ func (b *demandBuild) claim(tx *sql.Tx, key, class string, live bool) error {
 
 func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	r, err := b.view.Next(c.After)
-	if err == io.EOF || err == nil && (r.Space != paged.Demand || b.liveOnly && r.Owner != store.DemandJobs) {
+	if err == io.EOF || err == nil && (r.Space != paged.Demand || r.Owner > store.DemandLatest || b.liveOnly && r.Owner != store.DemandJobs) {
 		c.Phase++
 		return nil
 	}
@@ -200,9 +327,6 @@ func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	var src store.DemandSource
 	if err := readJSON(b.view, r.Key, &src); err != nil {
 		return err
-	}
-	if r.Owner == store.DemandUse && src.Expiry <= b.clock {
-		return nil
 	}
 	live := r.Owner == store.DemandJobs
 
@@ -387,6 +511,7 @@ func (b *demandBuild) files(tx *sql.Tx, c *demandCursor) error {
 }
 
 func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
+	after := c.Last
 	rows, err := tx.Query("SELECT key,worker FROM claims WHERE key>? ORDER BY key LIMIT 256", c.Last)
 	if err != nil {
 		return err
@@ -427,6 +552,12 @@ func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
 	if err != nil || len(raw) > contract.DemandPageLimit {
 		return paged.ErrCorrupt
 	}
+	// Only the full worker projection enters the sealing phase. Reuse
+	// its claim pages as we publish each ordered range. A rollback restores
+	// both the claims and the cursor for replay.
+	if _, err := tx.Exec("DELETE FROM claims WHERE key>? AND key<=?", after, c.Last); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("INSERT INTO pages VALUES(?,?)", page.Ordinal, raw); err != nil {
 		return err
 	}
@@ -466,7 +597,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 		if v.Root().Index < index || v.Root().Term != term {
 			return contract.ErrStale
 		}
-		current, at, err := currentDemand(v)
+		current, err := currentDemand(v)
 		if err != nil {
 			return err
 		}
@@ -511,7 +642,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 		if version != current && !cursor.Sealed {
 			return contract.ErrStale
 		}
-		build := demandBuild{db: db, view: v, clock: at}
+		build := demandBuild{db: db, view: v}
 		manifest, err := build.run(version)
 		if err != nil {
 			d.expires = time.Time{}
@@ -566,7 +697,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 	if err != nil {
 		return answer, err
 	}
-	err = d.data.ReadControl(ctx, func(v *paged.View) error {
+	err = d.data.Read(ctx, func(v *paged.View) error {
 		if v.Root().Index < index || v.Root().Term != term || binding.Term != term {
 			return contract.ErrStale
 		}
@@ -586,7 +717,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 		if !ok || machine.Session != binding.Session || machine.Ledger != binding.Ledger || !machine.Inventory.RetainsData(machine.InteractiveReserveGB) {
 			return contract.ErrStale
 		}
-		version, clock, err := currentDemand(v)
+		version, err := currentDemand(v)
 		if err != nil {
 			return err
 		}
@@ -595,7 +726,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 			return err
 		}
 		defer db.Close()
-		build := demandBuild{db: db, view: v, clock: clock, filter: filter}
+		build := demandBuild{db: db, view: v, filter: filter}
 		if _, err := build.run(version); err != nil {
 			return err
 		}

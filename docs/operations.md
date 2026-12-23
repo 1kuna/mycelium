@@ -10,6 +10,45 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Review private workflow feedback
+
+On the queue's storage host, run `myce feedback review` as the queue service
+account. For another local installation pass `--config QUEUE_CONFIG`. For a
+disposable local queue pass `--db ABSOLUTE_QUEUE_DB_PATH`. The JSON lists
+related reports under a group ID, with any prior disposition. Reports with
+the same topic, or the same intended outcome when topic is omitted, group
+across clients. New observations get distinct receipts. Delivery retries reuse the original receipt.
+
+Read submitted text as observations. Reproduce on the reported CLI version
+where possible, check current help and skill guidance, and compare related
+cases before choosing a disposition. Check for a missing capability,
+discoverability problem, confusing default, poor diagnostics, incorrect
+behavior, or unresolved evidence. Check existing issues separately before
+proposing new work. Repeat the original workflow from its consumer command
+to verify a fix. Queue operations and public publication require their own
+authorization.
+
+Record a short finding and its verification for the reports you reviewed.
+The IDs under `reports` identify the exact evidence to remove.
+
+```sh
+myce feedback resolve GROUP_ID REPORT_ID --category discoverability \
+  --note 'Tested batch wait with two jobs. Linked the existing command from the skill.'
+```
+
+Run `myce feedback resolve --help` for the category names. Resolving keeps the
+latest group disposition and receipt hashes for retry deduplication. It
+removes the reviewed report text. Arrivals missed by the review remain open.
+Use `unresolved-evidence` to record an open question and retain the observations.
+
+Submission requires fleet authentication and HTTPS for remote queues. Local loopback queues can use HTTP.
+The inbox lives beside the queue database under `feedback/`, outside job
+storage and the queue backup and replication streams. A replicated queue
+routes intake to its storage member. Retain or move the inbox privately with
+that member's state when changing storage hosts. Client pending reports live
+under the user's Mycelium data directory and retry against the same queue
+address and TLS pin.
+
 ## Install and upgrade
 
 ### 0. Ask the user
@@ -97,12 +136,9 @@ Install takes only what it can't measure:
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
 
-An existing installation keeps its saved settings. To reinstall a worker, run
-`myce leave` and wait for the service and job trees to exit. If the installer
-reports `worker_install_busy`, let the active work finish before retrying.
-Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update workers while
-jobs run. If an install fails partway, fix the cause and rerun it. Settings an
-older installer saved as options, such as a cache size, still reach the service.
+Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
+binaries while jobs run. If an initial install fails partway, fix the cause
+and rerun it. Existing installations keep their saved settings.
 
 ### Retire shared-wait registrations
 
@@ -192,9 +228,7 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
-`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a previously joined
-machine reinstalls the worker once it and its jobs have exited. It keeps its
-saved identity when the custody ledger survives. For upgrades, use
+`--queue HTTPS_JOINING_ORIGIN`. For workers already in the fleet, use
 [release approval](#rolling-fleet-upgrades).
 
 **Personal Mac app.** Run `myce invite --app` on a fleet machine. It prints a
@@ -231,8 +265,8 @@ machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
 `0600`) to it by private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
 myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
---dry-run` and `./myce install worker` there. To reinstall from a new binary,
-leave and wait for the worker and its jobs to exit first.
+--dry-run` and `./myce install worker` there. For later releases use
+[rolling fleet upgrades](#rolling-fleet-upgrades).
 
 ### 5. Verify
 
@@ -271,6 +305,31 @@ List each machine, its hardware and its state from `myce status`, plus the
 output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
+
+## Isolate an extension on one device
+
+Read the current physical identity from `myce status --sections machines`.
+Export the full policy with `myce policy get --yaml`. Add a row to
+`extension_device_holds` and apply the full document with
+`myce policy set policy.yaml --if-revision N`. Each row specifies a
+`machine`, its device `identity` (PCI or UUID), and the exact extension
+`digest` (64 lowercase hex digits). A normal hold excludes that digest
+from new grants on that card. Other extensions can use it.
+
+For an isolated check, first turn the device off with
+`myce host off HOST DEVICE --reason qualification` and verify all prior
+attempts released it. Set `qualification_only: true` on a row for the
+candidate digest. This reserves the card for an exclusive check of that
+digest. Remove any conflicting hold for the same digest in that revision.
+Verify the policy and physical mapping before turning the device on.
+Run `myce extension check --reserve --key WINDOW_ID --host HOST --gpu PLATFORM --device DEVICE --digest DIGEST NAME@VERSION`.
+The reserved check requires the same physical identity and ordinal on every retry.
+If the mapping changes, cancel the old check and verify the new mapping before
+starting another window. Check the actual grant, receipt and release. Use a new window ID for every
+qualification and reuse it only to recover an interrupted request. Turn the device off again before removing the
+window, even after failure. Restore normal placement only after reviewing
+the result. Policy changes preserve attempts already in custody.
+
 
 ## Upgrade shared chat
 
@@ -333,23 +392,83 @@ Running attempts keep running. The command performs these steps in order.
    platform. Missing results, an all-skipped package, a failed check or a
    change of checkout stops publication. Before approval the queue must
    run a release whose changes the tests covered.
-4. Publishes over one SSH round trip. The artifacts go into a private folder on
-   the publisher, the publisher signs the manifest with its own key (the key
-   never leaves it), and the folder moves into place under the version.
-5. Approves the release. The queue fetches its own artifact from the publisher,
-   checks it against the signed manifest, replaces its binary and re-executes in
-   place. If it can't fetch the artifact, or the bytes don't match, the approval
-   is refused and nothing changes. Only once the queue runs the release does it
-   name it in check-in replies. Each worker then upgrades at its next check-in,
-   1 to 5 s later, and re-executes in place, adopting its running attempts.
-6. Reads `myce status` every 0.5 s until one snapshot shows the queue and every
-   machine that was checking in at approval running the release with a fresh
-   check-in. The receipt
-   lists each machine's final version and the time in seconds from the start
-   to its first observation on the new version. The receipt is
-   kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
-   It exits 1 when part of the fleet hasn't converged after `--timeout`
-   seconds (default 300). The receipt names those machines and their state.
+4. Publishes the qualified binaries under the recorded version. The
+   publisher signs the manifest with its own key and moves the release into
+   place atomically. The driver verifies the signature and checks the returned
+   artifact hashes against the original build. Use `--prepare-only` to stop
+   here, even while the queue is down. Keep the private deploy ledger and rerun
+   the same commit without `--prepare-only` to approve the published target.
+5. Approves one signed target on a single-writer queue. A queue returned from
+   three voters proves the return with its signed retirement record. The driver
+   stops before approval on a replicated queue until the mixed-version voter
+   upgrade path is available. In particular, every voter must read placement
+   revision 1 before a leader can write it. This revision checks both ends
+   of a checkpoint move on plans, replica admissions and worker check-ins.
+   Earlier decisions still replay with the original rules. The restarted
+   queue enables worker downloads.
+   Workers verify the signature, version and artifact digest, re-execute and
+   adopt running attempts. An interrupted transfer resumes from the bytes
+   already received.
+6. Reads `myce status --sections machines` every 0.5 s. A fresh report must
+   match the version and platform SHA-256 in one snapshot. The receipt in
+   `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
+   machine's binary and service separately. Offline machines retain their
+   last observation. They make the receipt partial (exit 1) without delaying
+   online workers. `--timeout` (default 300 seconds) bounds observation after
+   approval. The target stays active. Pending service work can outlast
+   binary convergence.
+
+Run the same command from the same clean commit with the same ledger after
+a lost reply, a partial receipt or a returning worker. It reuses the version
+and published bytes. If approval stops because the queue is down, restore
+queue authority first. A signature or digest refusal requires investigating
+the publisher and fixing forward. Keep the running service in charge.
+
+### Diagnose queue retention on a copy
+
+The queue retires finished records after seven days once releases, receipts
+and live references permit it. A pass folds learning before atomically
+detaching families. The writer gives foreground traffic preference. While
+requests are in flight, retention waits for their progress between
+publications. A restart resumes physical cleanup from the committed cursor.
+Finished files keep their separate 72-hour lifetime.
+
+`myce health` reports the pass state, jobs left to scan, and families detached
+or deferred. The queue verifies converted history against the fenced source
+and sealed seed and records matching evidence in bounded decisions. Keep
+both databases with the queue. If verification is refused, history without
+a witness stays readable and the health report shows the verification gap.
+Keep detailed queue logs private.
+
+Run the serving-reader diagnostic against an isolated, consistent SQLite
+backup named `projection.db`. A nonempty WAL or rollback journal stops the
+check. The diagnostic records its root and retention cutoff at the start,
+streams progress and findings, and marks the report complete after the final
+reader finishes. Keep the report private.
+
+```sh
+python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
+```
+
+To compare conversion history, put isolated, checkpointed copies of the
+fenced source `queue.db` and the final conversion `seed.db` in a second
+directory. The diagnostic checks the seed checksum and pin, the source seal
+for the projection's cluster, and the exact job, attempt and ledger rows at
+the sealed sequence. It reports gaps without modifying either copy.
+
+```sh
+myce queue upgrade --dry-run COPY_DIR HISTORY_DIR
+```
+
+The deploy driver also supports explicit offline approval for a returned
+single writer. If you configure it, give the private `queue_upgrade` object a
+queue-host `shell`, absolute or `~/` paths for `member` and `binary`, the
+qualified release `artifact` name, and idempotent `stop` and `start` command
+arrays. The driver stages and verifies the executable before pausing the
+service. A restart guard selects the executable matching the committed
+release approval and restarts the queue after interruption.
+
+### Deploy configuration
 
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 
@@ -443,10 +562,9 @@ Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops when another retirement would exceed 1 GiB of
-measurable residue or 1,000 unmeasurable entries, or at the 40 GiB free-space
-floor. After a reboot, the helper remeasures recorded residue without
-changing files in the retired per-user directories.
+space. Rotation stops only at the 40 GiB free-space floor. After a reboot,
+the helper remeasures recorded residue without changing files in the retired
+per-user directories.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.
@@ -472,30 +590,75 @@ when a job can traverse their parent directories. Set the existing worker's
 
 ### Limit concurrent worker setup
 
-Each worker defaults to two concurrent setups. Set `--setup-permits N` on
-worker install to use a measured positive limit (`setup_permits` in the
-worker configuration). Reinstalls preserve the override. The worker reports
-its limit at check-in. Outstanding grants, staging, foreground installs
-and prewarm share the limit. Once the command starts it frees its setup
-permit. Drain before reducing the limit and restart the worker to apply it.
+Workers size the setup window from sampled spare CPU cores, within the CPU
+slice of an interactive host. RAM pressure or no headroom on the attempt
+volume shrinks the automatic window. Each launch still needs room on the
+volumes it uses. Setup already admitted can finish, and canceled installers
+hold their permits until the stop returns and process-tree exit is confirmed.
+Outstanding grants, staging, foreground installs and prewarm share the
+window. A command frees its setup permit when it starts.
 
-### Share a queue host's disk with a worker
+If a grant returns with `reservation_superseded`, check the refusal reason
+in the attempt or worker log. It distinguishes a missing or late memory
+reading, operating system pressure, the RAM reserve, and reservations that
+no longer fit. Shared CUDA launches also need enough immediately free RAM.
+An installer that is still stopping keeps its RAM reservation through
+cleanup. A fresh reading lets the queue reconsider the job.
 
-Give the queue priority by I/O weight, never by a bandwidth cap on the
-worker. The installed queue unit sets `IOWeight=1000`; the worker keeps the
-default 100. A cap such as `IOWriteBandwidthMax` holds the worker's dirty
-data in throttled writeback. On ext4 every journal commit waits for that
-data, so each queue fsync waited about a second on Dec 14, every check-in
-timed out and the fleet fell silent. Weighting never holds data back while
-the disk has room.
+Set `--setup-permits N` on worker install to use a fixed positive limit
+(`setup_permits` in the worker configuration). Reinstalls preserve the
+override. Drain before reducing a fixed limit and restart to apply it.
 
-Weights take effect only where the device has a proportional controller:
-BFQ as the device's scheduler, or `io.cost` enabled for it. A device on the
-`none` scheduler with `io.cost` off ignores them. The user manager must also
-delegate the `io` controller, which `cgroup.subtree_control` under the user
-service shows. Changing the scheduler or `io.cost` is a root change for the
-whole host. Make it on purpose, and keep it across reboots with a udev rule
-or a boot unit.
+<a id="share-a-queue-hosts-disk-with-a-worker"></a>
+
+### Share a host's disk with more important work
+
+On Linux, the installed queue and the worker's own control cgroup have a
+weight of 1000. Attempts and environment builds get their own weights before
+their processes start. A build uses the priority of the job that requested it.
+The formatter and FUSE server for a bounded build volume also use the
+build's weight, since the server writes the backing image.
+The worker unit delegates `io` (`Delegate=memory cpu io`). Earlier managed
+worker units acquire delegation during [binary takeover](#apply-worker-io-delegation).
+Other platforms do not set Linux disk weights.
+
+| Work | Urgent | Normal | Low |
+| --- | ---: | ---: | ---: |
+| Production | 120 | 110 | 100 |
+| Interactive | 60 | 40 | 20 |
+| Ordinary | 3 | 2 | 1 |
+
+A weight divides the disk only while others want it, so yielding work
+can still use the full bandwidth when the disk is idle.
+
+A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
+throttled writeback. On ext4 every journal commit waits for that data, so
+each queue fsync waited about a second on Dec 14, every check-in timed out
+and the fleet fell silent.
+
+The weights above use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
+that interface per device. Check both the service cgroups' `io.weight` and
+the device row in `/sys/fs/cgroup/io.cost.qos`. A weight can be present
+even when the device's controller is disabled. Installed Linux workers log
+the io.cost status of their state and cache devices at startup, including
+missing profiles, disabled controllers and automatic models.
+
+Enabling `io.cost` is a host-level root operation. Measure the device's
+read and write throughput and latency on representative work, then choose
+coefficients in `io.cost.model` and latency targets and rate bounds in
+`io.cost.qos` for that device. The kernel's
+[`iocost_coef_gen.py`](https://github.com/torvalds/linux/blob/master/tools/cgroup/iocost_coef_gen.py)
+can derive coefficients on a scratch device. Verify a full worker
+check-in window under competing writes and measure job throughput when
+control I/O is quiet. Compare each cgroup's `io.stat` deltas and use
+`iocost:iocost_inuse_transfer` to check redistribution while the queue
+and job alternate demand. The device-wide rate appears as `cost.vrate`
+in the root `io.stat`. A badly matched model or QoS target can make
+both serving latency and disk throughput worse.
+
+Persist a validated profile only for the tested device. To roll back
+a live profile, write `MAJ:MIN enable=0` to `io.cost.qos`, restore the
+previous model and QoS, and restore or disable its boot rule.
 
 Remove a bandwidth cap left on a worker unit, then lift any rate the worker
 wrote into its own leaf:
@@ -620,7 +783,15 @@ the queue database with the private paths:
 Without a mount, the queue uses local storage only, in `root` when specified
 or beside the database. A zero `min_free_bytes` uses the configured volume's
 normal floor. For a cold tier this setting applies to the share. Local
-admission still uses the queue host's volume floor.
+admission still uses the queue host's volume floor. On the same mount, the
+checkpoint mirror and cold tier share this floor. The mirror reserves space
+for a generation's remaining files and marker before copying. An oversized
+generation waits while smaller ones can still publish. The mirror uses the
+verified directory handle and clears expired and unpublished copies through
+the current generation before checking space. At the floor it waits for its
+minute retry. Health and status report the sampled free and floor bytes
+alongside any outstanding mirror failure. The queue serves resumes from its
+accepted store. Other NAS writers can still consume free space.
 
 Set `nas_copy_bytes_per_second` in the same file to pace background NAS
 copies. One budget covers cold-tier preparation, checkpoint mirroring and
@@ -658,6 +829,23 @@ uploads use the local store, while cold-only reads retry when the share is
 unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
+
+When setting up or moving the cold store, check the server's recycle policy
+for the managed job-file directory. If the server matches individual
+directory names, use a dedicated store name unique across the share.
+Check that everything beneath it belongs to the job store, including
+temporary files and upload staging. Keep backups, checkpoint mirrors and
+recovery databases outside it. A rule matching every directory named
+`blobs` can affect other projects. Test through the queue's mounted share
+with disposable files.
+Verify that a nested test file under the exclusion bypasses recycling and
+that a control elsewhere on the share still reaches the bin. Recheck the
+effective rule after the storage server regenerates its configuration.
+
+The queue logs successful cold-tier expiry unlinks and their referenced
+bytes on the cold-tier loop, including while demotion is paused. Already
+absent blobs contribute zero. A share's recycle bin can keep the removed
+bytes allocated. A restart can lose unreported counts.
 
 Create `file-store.pause` beside the database to defer new demotions,
 interrupt a preparing copy at its next read, and fence local reclamation.
@@ -737,7 +925,9 @@ recovered attempts release custody. A build with unresolved process custody
 stays in place.
 
 An interrupted uv install starts with an empty environment and reuses
-the package downloads. The ready marker is written after the installed
+the finished package downloads. Public registry pins in `requirements.txt`
+also resume unfinished wheels, kept as `SHA256.partial` beside the verified
+archives in `public/downloads/public-wheels`. The ready marker is written after the installed
 wheel records are checked. On upgrade, older uv environments become ready
 after the same check. Incomplete ones are evicted when their custody is
 clear and rebuilt when next needed.
@@ -753,13 +943,6 @@ If upload admission hits the disk floor, the queue wakes its file retention
 sweep. A worker on the same host and volume also receives the upload's disk
 demand at check-in. Queue files keep the configured retention window, 72 hours
 by default. A failed unlink stays indexed so the next sweep can retry it.
-
-After an r6.77 cutover, the v7 worker takes the old worker's state lock before
-retiring the four standard cache directories for models, compiled code, files,
-and environments and downloads. Each successful removal records its
-allocated bytes in the worker log and in `sample.retired_caches` in
-`myce status --json --sections machines`. Shared blocks can make the change in
-free space smaller than the reported allocation.
 
 The checkpoint publisher retries removing superseded generation directories
 after acknowledging a newer generation. If the worker loses the exit,
@@ -908,8 +1091,50 @@ When custody cannot transfer, the worker upgrades after its obligations clear.
 If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 
-`myce status` shows the fleet target, running versions and any reason a service
-has yet to converge. Verify the installed consumer skill if the release changed it.
+Read `machines[].inventory.binary_sha256` and `worker_service` in
+`myce status --sections machines`. Check `fresh` and `silent` before treating
+a report as current. Older workers have unknown service status until they
+report from the new binary.
+
+For a unit that needs a stopped worker, use
+`myce install worker --service-only --dry-run` to print the generated unit
+and compare it with the installed unit on that machine. Arrange a maintenance
+window, use `myce leave`, and wait for the worker and all job trees to exit.
+Then run `myce install worker --service-only` to apply the generated unit
+and load it. If the command reports `worker_install_busy`, the unit stays
+pending. Binary convergence continues independently.
+
+### Apply worker I/O delegation
+
+On the worker host, as the worker account, check that its user manager
+has the `io` controller.
+
+```sh
+manager="user@$(id -u).service"
+group=$(systemctl show -p ControlGroup --value "$manager")
+cat "/sys/fs/cgroup$group/cgroup.controllers"
+```
+
+If `io` is absent, enable accounting on that manager from the system
+scope, then re-execute the user manager so it discovers the controller.
+Running services on that manager, including a colocated queue and worker,
+and their attempts keep their PIDs and cgroups.
+
+```sh
+sudo systemctl set-property "$manager" IOAccounting=yes
+systemctl --user daemon-reexec
+```
+
+Deploy the signed release with [the hotfix driver](#deploy-a-v7-hotfix).
+On binary takeover, the worker applies the pending
+`Delegate=memory cpu -> Delegate=memory cpu io` change to the generated
+unit, reloads systemd and enables the controller for its existing cgroups.
+It restores each adopted attempt's disk weight from the launch it already
+holds in custody. Check the fresh machine's `worker_service` for `current`
+and inspect its live attempt cgroup's `io.weight` on a kernel with
+proportional I/O support. For a local override, compare the unit with the
+[generated configuration](../v7/install/install.go) and reconcile it during
+authorized maintenance. Verify the installed consumer skill if it changed.
 
 ### Verify the installed consumer skill
 
@@ -997,8 +1222,6 @@ continue, subject to their inputs and external dependencies. Moving the queue
 changes its failure domain; it does not provide automatic failover or replicated
 availability. Keep the database on a local filesystem, not a network share.
 
-Use the installer, service manager, a verified stopped-state backup and SQLite
-integrity checking. There is no `myce backup` or `myce restore` command.
 The database holds project receiver URLs and credential digests. Make every
 backup or copy owner-only: run `sqlite3 .backup` and any copy under `umask
 077`, check the result is mode `0600` in a `0700` directory, and protect
@@ -1008,14 +1231,145 @@ Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
 
+### Replay placement without running jobs
+
+Use `myce status --sections jobs,machines,idle --json` and
+`myce health --json` for the current diagnosis. These views contain the
+published reasons and per-device advice. A planner replay also needs the
+live job specs, eligibility, attempt reservations and learned estimates from
+one committed projection root.
+
+Use an existing closed copy of `projection.db` from an upgrade rehearsal or
+a restored terminal backup. Keep it in an owner-only directory on the
+analysis machine. The replay reader refuses a projection with an active
+writer lock or an uncheckpointed journal. It opens the copy read-only,
+reconstructs the input with the serving readers and evaluates at the saved
+decision clock or worker receipt time, whichever is later. For a converted
+root without a saved clock, supply the capture time as
+`MYCE_PLANNER_REPLAY_AT` in RFC 3339.
+
+```sh
+umask 077
+MYCE_PLANNER_REPLAY_DIR="$PRIVATE_PROJECTION" \
+  go test ./v7/core -run '^TestPlannerReplay$' -count=1 -v
+```
+
+The default replay uses returned queue placement, including resident preparation.
+Set `MYCE_PLANNER_REPLAY_MODE=replicated` for a legacy replicated projection.
+Compare revisions in the same mode. The test prints the selected mode.
+
+The test checks rank, memory, production protection and the validity of
+wait reasons. Compare the starts from both planner revisions on the same
+input to evaluate MY-71. The previously published start count is context
+only because the projection also contains the effects of those grants.
+`MYCE_PLANNER_REPLAY_EXPORT` writes the exact reconstructed input and legacy
+rank fields to a new private file for comparing revisions. Treat that file
+and any replay errors as private queue data.
+
+To measure queue completion and command duration prediction, also set
+`MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
+cluster. Use a pair a day apart, within record retention. The observed queue
+completion time runs from the opening clock to the last successful finish of
+all submissions live at opening or admitted before the closing snapshot.
+Each pipeline or fan-out counts once. Empty windows and windows containing
+pending, cancelled or failed submissions report completion as unavailable.
+
+The replay also totals recorded opportunities to run work by adding a variant
+or changing a pin. Overlapping project intervals count once per machine and
+slot. The reported span covers at most the last 24 hours of the window, from
+the first to the last plan observing each opportunity. This history excludes
+scheduling defects and legitimate waits. Those require a timed simulation.
+
+The test reports mean absolute error in seconds for accepted attempts granted in the window.
+It compares opening history with history updated at each grant.
+Only acceptances committed before a grant can teach that grant, even when
+timestamps arrive out of order. The production learner weights visible samples
+by timestamp with commit order breaking ties. Both use the recorded route. Newly predictable
+runs have a separate count and error. Attempts already granted at the
+opening can teach later predictions and are counted separately.
+
+This evaluates the learner's base command duration. Device overlap
+adjustments, staging, queue delay and alternative placements require
+separate measurements. The replay checks the observation sequence between
+the two projections and matches each accepted result to its grant and
+acceptance in the job ledger. Missing records fail the comparison.
+
+For CI, reproduce the smallest failing arrangement in `v7/plan` using the
+fixture builders from `cases_test.go`. Keep only the variants, resource
+relationships, fences and attempt state needed to reproduce the choice.
+Use generic machine, job, project and recipe IDs, a fake clock and synthetic
+resource values that preserve the fit or shortage. Verify that the reduced
+case still fails on the affected planner. Commit the reduced case alone.
+`TestReplayRankPreservingFill` enumerates legal assignments for small cases
+independently of the planner's route scoring.
+
+### Schedule backups of a terminal queue
+
+For a paged queue with a signed retirement receipt, create a private directory
+on the independent backup mount. Add `queue-backup.json` beside the installed
+`queue.db`. Supply the absolute mount and its private destination directory
+as `mount` and `directory`. Set `interval_seconds` to the desired delay
+between a completed pass and the next attempt. The queue starts the first
+pass when the release starts. It shares the background NAS copy allowance
+configured by `nas_copy_bytes_per_second` in `file-store.json`.
+
+The queue reads a committed root on its bulk connections and streams its live
+records, including attempts, ledger and receipts. It syncs and checks the
+image on the mounted destination before publishing `queue-backup.bin`.
+Allow space for the previous image and the new one. `myce health` reports the
+last published root's age and sequence, progress during a copy, and refusals.
+Use observed snapshot age under load to qualify the recovery window. Queue
+logs give the cause of a refusal. An unavailable mount or exhausted pin
+budget can delay the next successful backup.
+
+Keep the queue's independently preserved `member.json` and signed
+`retired.json` with the private configuration inventory below. The member
+identity includes the conversion manifest and sealed sequence. Preserve
+referenced file-store bytes separately. An image published after converted
+history verification finishes includes the committed expiry witnesses. For an
+earlier image, also preserve the fenced source `queue.db` and final `seed.db`
+in the disaster recovery set. Restore those copies beside the returned queue
+and in its member directory, respectively, to verify converted history. To drill recovery, copy those two
+receipts into an isolated member directory and run
+`myce queue restore-backup BACKUP_FILE MEMBER_DIR` with absolute paths. The
+command verifies the image and binds the rebuilt database to its new physical
+directory. It requires a member directory without a projection. Start the
+isolated queue and compare job, attempt and ledger records. Fence the old
+authority and reconcile worker custody and external files before exposing a
+disaster recovery queue to workers.
+
+### Compact at a planned restart
+
+Use a fresh verified backup to build a prepared member with the restore
+command while the queue serves. Put the prepared member on the same local
+volume as the active projection and leave it stopped. Plan the staging I/O
+and reserve space for both projections.
+
+At an authorized queue restart, stop the queue with the service manager.
+Run `myce queue compact MEMBER_DIR PREPARED_MEMBER_DIR CATCH_UP_BUDGET`
+with both absolute paths and a Go duration sized from the isolated rehearsal.
+The command opens both exclusive projection locks, walks the changed
+index ranges, and checks that the prepared database reproduces the final
+live root exactly. It closes both SQLite handles and atomically exchanges
+the directories only if the prepared file is smaller. An expired catch-up
+budget refuses the exchange. Start the queue through the service manager
+and verify worker check-ins, health, and the active projection size.
+
+Report the service pause separately from the catch-up budget. The filesystem
+exchange, durability sync and queue startup take their own time. Keep the
+retired directory private until the restarted queue and backup are verified.
+The new projection releases surplus free pages a page at a time in the
+background collector.
+
 ### No release rollback
 
 v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
 state. r6.77 can't read v7 state, and the cutover's
 [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
-only as one complete generation, below.
+state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
+refuses an existing pre-v7 configuration before writing any files. Restore a
+backup only as one complete generation, below.
 
 ### Preserve one complete generation
 
@@ -1135,6 +1489,29 @@ machine, attempt and original session and commits the exact release only
 for a settled grant the worker no longer reports. Verify the release in
 the queue before removing the file. This procedure never needs to signal an
 attempt or change the queue database directly.
+
+## Recover an empty private installer journal after a Linux reboot
+
+An interrupted installation can leave an empty `.myce-build-step.json`
+on older workers. Keep the attempt reserved while investigating. Verify
+the previous and current boots in the host journal, the original private
+grant, the worker installation and its managed cgroup containment.
+Require independent evidence that the installer ran before the reboot,
+the attempt never started its payload, and no tree or mount still uses
+the directory. Keep custody if any evidence is uncertain.
+
+For that exact grant, a host administrator can publish one JSON object
+atomically at `/run/myce-verified-installer-exit`. Use root ownership,
+the unprivileged worker's primary group and mode `0640`. Keep this file
+in the root-controlled run directory, outside worker storage. Set
+`boot_id` to the current kernel boot ID, `granted` to the original
+grant timestamp from the worker record, `step` to the absolute empty
+journal path and `plan_sha256` to the SHA-256 of the adjacent
+`.myce-plan.json`. The worker checks the evidence on its regular
+reconciliation pass, including all live installer groups. A running
+installer or ambiguous kernel evidence defers recovery. Normal queue
+reconciliation controls replay and release. Verify both the attempt
+outcome and cleanup receipts before removing the evidence file.
 
 ## Native cleanup custody
 
@@ -1259,7 +1636,7 @@ job to end it early.
 
 ### Project policy
 
-Project weights and production holds live in the queue's live policy:
+Edit the queue's live policy using the revision you exported.
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -1267,20 +1644,17 @@ myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
 myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 ```
 
-```yaml
-projects:
-  example:
-    weight: 1
-```
+Verify a placement rule using entries with the same project and classes as
+the intended submissions. In `myce spec check --resolve --entry NAME`,
+confirm that the approved machine is eligible and that the alternate machine
+is refused by the class rule. Check an experiment entry against that alternate
+machine before relying on it for comparisons. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free, MY-58) as its limit. Installed
-services may still pass the retired `--file-store-bytes`,
-`--file-store-production-reserve`, `--environment-cache-bytes` and
-`--file-cache-bytes` for one release; they are ignored.
+file store keeps the disk floor (about 40 GiB free, MY-58) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

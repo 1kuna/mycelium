@@ -17,8 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,8 +33,9 @@ const fleetToken = "fleet-secret-token-abc"
 // settings is a Queue fake holding only settings.
 type settings struct {
 	contract.Queue
-	mu sync.Mutex
-	m  map[string][]byte
+	mu     sync.Mutex
+	m      map[string][]byte
+	writes int
 }
 
 func (s *settings) Setting(_ context.Context, k string) ([]byte, error) {
@@ -45,6 +48,7 @@ func (s *settings) SetSetting(_ context.Context, k string, v []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[k] = v
+	s.writes++
 	return nil
 }
 
@@ -362,19 +366,102 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "myce")
 	os.WriteFile(exe, []byte("old"), 0o755)
 
+	valid := signed
+	signed = bytes.Replace(signed, []byte(m.Version), []byte("v7.9.9"), 1)
+	target := contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}
+	if _, err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("tampered manifest: %v", err)
+	}
+	signed = valid
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe); err == nil {
+	if _, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe); err != nil || v != "v7.1.0" {
+	if v, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil || v != "v7.1.0" {
 		t.Fatalf("%s %v", v, err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("binary %q", b)
+	}
+}
+
+func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
+	for _, mode := range []string{"publisher supports range", "publisher serves whole files"} {
+		t.Run(mode, func(t *testing.T) {
+			pub, keyFile := publisherKeys(t)
+			binary := []byte("#!/bin/sh\necho v7.1.0\n")
+			m := manifest("v7.1.0")
+			for i := range m.Artifacts {
+				m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
+			}
+			signed, err := Sign(m, keyFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch requests.Add(1) {
+				case 1:
+					if r.Header.Get("Range") != "" {
+						t.Error("initial request had a range")
+					}
+					// Close the response early with its original content length.
+					w.Header().Set("Content-Length", strconv.Itoa(len(binary)))
+					w.Write(binary[:7])
+					return
+				case 2:
+					if got := r.Header.Get("Range"); got != "bytes=7-" {
+						t.Errorf("publisher resume range = %q, want bytes=7-", got)
+					}
+				default:
+					t.Error("unexpected additional download")
+				}
+				if mode == "publisher supports range" {
+					http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(binary))
+				} else {
+					w.Write(binary)
+				}
+			}))
+			defer publisher.Close()
+			r, err := Approve(Approval{Signed: signed, Key: pub, Origin: publisher.URL,
+				CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}, Release{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := &settings{m: map[string][]byte{contract.SettingRelease: raw}}
+			mux := http.NewServeMux()
+			mux.Handle("/api/fleet/", fleetHandler(q, nil))
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "{}") })
+			queue := httptest.NewServer(mux)
+			defer queue.Close()
+			c, err := client.New(client.Config{Queue: queue.URL, Token: fleetToken})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(t.TempDir(), "myce")
+			if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if version, err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe); err != nil || version != m.Version {
+				t.Fatalf("upgrade = %q, %v", version, err)
+			}
+			if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, binary) {
+				t.Fatalf("installed binary = %q, %v", got, err)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("publisher requests = %d, want initial transfer and resume", got)
+			}
+		})
 	}
 }
 
@@ -419,8 +506,9 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	// reply must already be whole.
 	self.Restart = func() { queue.CloseClientConnections(); restarted <- struct{}{} }
 	type result struct {
-		Code int
-		Body string
+		Code  int
+		Body  string
+		Close bool
 	}
 	post := func() result {
 		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
@@ -433,7 +521,7 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 		if err != nil {
 			t.Fatalf("approval reply cut short: %v", err)
 		}
-		return result{resp.StatusCode, string(b)}
+		return result{resp.StatusCode, string(b), resp.Close}
 	}
 	stored := func() []byte { b, _ := q.Setting(context.Background(), contract.SettingRelease); return b }
 	targets := func() map[string]contract.ReleaseTarget {
@@ -449,12 +537,15 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 		t.Fatal("a refused approval touched the queue binary")
 	}
 	serve = binary
-	if rec := post(); rec.Code != 200 || !strings.Contains(rec.Body, `"approved_version":"v7.1.0"`) {
+	if rec := post(); rec.Code != 200 || !rec.Close || !strings.Contains(rec.Body, `"approved_version":"v7.1.0"`) {
 		t.Fatalf("approval: %d %s", rec.Code, rec.Body)
 	}
 	<-restarted
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("queue binary %q", b)
+	}
+	if rec := post(); rec.Code != 200 || len(restarted) != 0 {
+		t.Fatalf("lost approval reply caused a second restart: %+v", rec)
 	}
 	if len(targets()) != 0 {
 		t.Fatal("workers were sent the release before the queue ran it")
@@ -467,6 +558,15 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	}
 	if got := targets()[runtimeTarget()]; got.Version != "v7.1.0" || got.SHA256 != digest(binary) {
 		t.Fatalf("targets %+v", targets())
+	}
+	if rec := post(); rec.Code != 200 || len(restarted) != 0 || len(targets()) == 0 {
+		t.Fatalf("approval retry lost running targets: %+v", rec)
+	}
+	q.mu.Lock()
+	writes := q.writes
+	q.mu.Unlock()
+	if writes != 2 {
+		t.Fatalf("expected one approval and one activation, got %d writes", writes)
 	}
 	// An older queue binary put back by hand converges to the approval.
 	self.Running = "v7.0.0"

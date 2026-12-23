@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -18,11 +17,11 @@ import (
 // successor can supersede its inventory or claim its running attempts.
 type workerRounds struct {
 	number         uint64
+	delivery       uint64
 	highest        uint64
 	seal           *contract.TerminalSeal
 	switching      bool
 	pending        *contract.Checkin
-	freshUntil     time.Time
 	publishing     chan contract.WorkerVersion
 	published      contract.WorkerVersion
 	evidence       contract.WorkerEvidence
@@ -190,12 +189,6 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	}
 	w.rounds.pending = &frozen
 	w.rounds.number = c.Round
-	if !c.Sample.MemoryStale && w.clock.Now().After(w.rounds.freshUntil) {
-		// The first intent write itself can outlast the capacity sample.
-		c = frozen
-		c.Retry = true
-		return c, nil
-	}
 	return frozen, nil
 }
 
@@ -301,7 +294,9 @@ func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) e
 		return err
 	}
 	w.rounds.pending = nil
+	w.mu.Lock()
 	w.saved = c.Session == w.session
+	w.mu.Unlock()
 	return nil
 }
 
@@ -330,7 +325,8 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 			return false
 		}
 		reply.ReleasePreparations = d.ReleasePreparations
-		reply.DiskNeed, reply.Tools, reply.Recipe = d.DiskNeed, d.Tools, d.Recipe
+		reply.DiskNeed, reply.Recipe = d.DiskNeed, d.Recipe
+		reply.Tools = append(reply.Tools, d.Tools...)
 		return true
 	}
 	if r.fetching == nil {

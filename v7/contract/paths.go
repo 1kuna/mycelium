@@ -7,13 +7,15 @@ import "strconv"
 // consumer projects call them. Operator and worker routes are v7's own.
 const (
 	// Consumer.
-	RoutePing         = "GET /api/ping"              // {"version":1,"fingerprint":..,"queue_progress":{..}}; liveness, no lock
-	RouteSubmit       = "POST /api/jobs"             // Spec + submission_key -> Job
-	RouteSubmitNotify = "POST /api/jobs/notify"      // same, with X-Myce-Completion-Target
-	RouteReplicas     = "POST /api/jobs/replicas"    // all initial interactive grants or 409
-	RouteJob          = "GET /api/jobs/{id}"         // ?view=wait|status -> Job (spec.run emptied)
-	RouteJobLedger    = "GET /api/jobs/{id}/ledger"  // ?after=&high_water=&limit=
-	RouteJobLogs      = "GET /api/jobs/{id}/logs"    // ?after=SEQ -> []Log
+	RoutePing         = "GET /api/ping"             // {"version":1,"fingerprint":..,"queue_progress":{..}}; liveness, no lock
+	RouteSubmit       = "POST /api/jobs"            // Spec + submission_key -> Job
+	RouteSubmitNotify = "POST /api/jobs/notify"     // same, with X-Myce-Completion-Target
+	RouteReplicas     = "POST /api/jobs/replicas"   // all initial interactive grants or 409
+	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
+	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
+	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log
+	RouteAttachNotify = "POST /api/jobs/{id}/notify"
+	RoutePriority     = "POST /api/jobs/{id}/priority"
 	RoutePause        = "POST /api/jobs/{id}/pause"  // PauseJobRequest -> Job
 	RouteResume       = "POST /api/jobs/{id}/resume" // ResumeJobRequest -> Job
 	RouteCancel       = "POST /api/jobs/{id}/cancel" // -> Cancellation
@@ -22,6 +24,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this
 	RoutePortability  = "POST /api/portability"  // read-only portability advice
@@ -41,20 +44,25 @@ const (
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
 	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; the zero record asks for one
 
-	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
+	RouteQueueReplicas   = "POST /api/jobs/replicas/queue"        // place interactive copies as room opens
+	RouteWithdrawReplica = "POST /api/jobs/{id}/withdraw-replica" // only before its first grant
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
-	RouteEvidence      = "POST /api/workers/evidence"
-	RouteLaunch        = "POST /api/workers/launch"
-	RouteDetails       = "POST /api/workers/details"
-	RouteDemand        = "POST /api/workers/demand"
-	RouteConfirmDemand = "POST /api/workers/demand/confirm"
-	RouteCheckin       = "POST /api/workers/checkin"
-	RouteComplete      = "POST /api/workers/complete"
-	RouteCheckpoint    = "POST /api/workers/checkpoint"
-	RouteLogBatch      = "POST /api/workers/log-batch"
-	RouteSleep         = "POST /api/workers/sleep"
-	RouteLeave         = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
+	RouteEvidence       = "POST /api/workers/evidence"
+	RoutePrefetch       = "POST /api/workers/prefetch"
+	RouteLaunch         = "POST /api/workers/launch"
+	RouteDetails        = "POST /api/workers/details"
+	RouteDemand         = "POST /api/workers/demand"
+	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
+	RouteCheckin        = "POST /api/workers/checkin"
+	RouteCheckinHint    = "POST /api/workers/checkin-hint" // WorkerSession -> bool
+	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
+	RoutePipelineSettle = "POST /api/workers/pipeline/settle"
+	RouteComplete       = "POST /api/workers/complete"
+	RouteCheckpoint     = "POST /api/workers/checkpoint"
+	RouteLogBatch       = "POST /api/workers/log-batch"
+	RouteSleep          = "POST /api/workers/sleep"
+	RouteLeave          = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
 
 	// Operator.
 	RouteHostOff   = "POST /api/hosts/{id}/maintenance"
@@ -96,6 +104,7 @@ const (
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
+	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive
 	EnvMemoryLimit      = "MYCE_MEMORY_LIMIT_BYTES"
 	EnvInputPrefix      = "MYCE_INPUT_"   // + upper-cased shared input name
@@ -112,9 +121,10 @@ const (
 	EnvCheckWork        = "MYCE_CHECK_WORK" // the check's work, as MYCE_WORK
 
 	// Never passed to a job.
-	EnvToken = "MYCE_TOKEN"
-	EnvQueue = "MYCE_QUEUE"
-	EnvJoin  = "MYCE_JOINING_FILE"
+	EnvToken          = "MYCE_TOKEN"
+	EnvQueue          = "MYCE_QUEUE"
+	EnvJoin           = "MYCE_JOINING_FILE"
+	EnvDevSessionRoot = "MYCE_DEV_SESSION_ROOT"
 )
 
 // Checkpoint layout (docs/files.md "Resumable jobs"); the worker reads and

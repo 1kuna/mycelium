@@ -48,14 +48,13 @@ type Joining struct {
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base           *url.URL
-	token          string
-	hc             *http.Client
-	retryOutput    io.Writer
-	retryMu        sync.Mutex
-	storageWarning sync.Once
-	period         time.Duration // transport recovery period (RFC 6298's one second)
-	retryWindow    time.Duration
+	base        *url.URL
+	token       string
+	pin         string
+	hc          *http.Client
+	retryOutput io.Writer
+	retryMu     sync.Mutex
+	period      time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -92,7 +91,7 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, hc: hc, retryOutput: c.RetryOutput, period: time.Second, retryWindow: 2 * time.Minute}, nil
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -114,6 +113,12 @@ func Resolve(configPath string, c Config) (*Client, error) {
 			return nil, err
 		}
 		if err == nil {
+			// Keep the installed address and its pin together. An
+			// invitation may be the only copy of the queue address.
+			if c.Queue == "" && c.JoiningFile == "" && cfg.JoiningFile != "" {
+				c.Queue, c.JoiningFile = cfg.Queue, cfg.JoiningFile
+				return New(c)
+			}
 			token, installedPin, err := Authority(cfg)
 			if c.Token == "" {
 				if err != nil {
@@ -246,11 +251,13 @@ type request struct {
 	header        http.Header
 	replay        bool
 	singleAttempt bool
-	stream        bool
 	hold          time.Duration
 }
 
-func (r request) isWait() bool { return r.method+" "+r.path == contract.RouteWait }
+func (r request) isWait() bool {
+	route := r.method + " " + r.path
+	return route == contract.RouteWait || route == contract.RouteCheckinHint
+}
 
 // Call sends one JSON request and decodes the reply into out: an io.Writer
 // receives the raw body, *[]byte gets it, anything else is JSON-decoded.
@@ -293,19 +300,15 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 // requests are resent after an ambiguous failure. A 429 is a refusal and
 // can be retried even for writes.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
-	recovery := ctx
 	delay := c.period
-	var last error
+	reported := false
 	for {
-		err := c.recoveryAttempt(ctx, recovery, r, read)
+		err := c.watchedAttempt(ctx, r, read)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		if recovery.Err() != nil {
-			return retryExhausted(r, c.retryWindow, last)
 		}
 		var api *contract.APIError
 		var retryAfter time.Duration
@@ -319,12 +322,10 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if !rateLimited && (!r.replay || !r.queueUnavailable(err)) {
 			return err
 		}
-		if !rateLimited && last == nil {
+		if !rateLimited && !reported {
+			reported = true
 			notice := "myce: queue stalled or unreachable, still waiting for job status"
 			if !r.isWait() {
-				var cancel context.CancelFunc
-				recovery, cancel = context.WithTimeout(ctx, c.retryWindow)
-				defer cancel()
 				notice = "myce: queue appears to be restarting; retrying"
 			}
 			c.retryMu.Lock()
@@ -335,38 +336,14 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if rateLimited {
 			pause = max(c.period, retryAfter)
 		} else {
-			last = err
 			delay = min(10*time.Second, 2*delay)
 		}
 		select {
-		case <-recovery.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return retryExhausted(r, c.retryWindow, last)
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-time.After(pause):
 		}
 	}
-}
-
-func (c *Client) recoveryAttempt(ctx, recovery context.Context, r request, read func(*http.Response) error) error {
-	if !r.stream {
-		return c.watchedAttempt(recovery, r, read)
-	}
-	// Once the queue has sent headers, a healthy stream can take longer
-	// than the reconnect window. A further failure still uses that window.
-	stream, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(recovery, cancel)
-	defer stop()
-	return c.watchedAttempt(stream, r, func(resp *http.Response) error {
-		stop()
-		return read(resp)
-	})
-}
-
-func retryExhausted(r request, window time.Duration, cause error) error {
-	return fmt.Errorf("%s %s: queue still unavailable after %s of retries: %w", r.method, r.path, window, cause)
 }
 
 func (r request) queueUnavailable(err error) bool {
@@ -442,13 +419,6 @@ func (c *Client) attempt(ctx context.Context, r request) (*http.Response, error)
 	if err != nil {
 		return nil, err // transport errors never carry the Authorization header
 	}
-	if resp.Header.Get("X-Myce-Storage-Warning") == "One copy · no failover" && !strings.HasPrefix(r.path, "/api/workers/") {
-		c.storageWarning.Do(func() {
-			c.retryMu.Lock()
-			defer c.retryMu.Unlock()
-			fmt.Fprintln(c.retryOutput, "One copy · no failover")
-		})
-	}
 	if resp.StatusCode < 300 {
 		return resp, nil
 	}
@@ -486,6 +456,11 @@ func (e *StalledError) api(r request) error {
 	if e.Unanswered {
 		cause = "the queue did not answer progress checks"
 	}
+	if r.method+" "+r.path == contract.RouteCheckin {
+		return &contract.APIError{Code: contract.CodeQueueStalled, Message: fmt.Sprintf(
+			"check-in has no reply after %s (measured reply allowance %s); the request may still complete",
+			e.Waited.Round(time.Millisecond), e.Window.Round(time.Millisecond))}
+	}
 	return &contract.APIError{Code: contract.CodeQueueStalled, Message: fmt.Sprintf(
 		"%s %s waited %s; %s for %s; the request may still complete. Check the queue with `myce status`; reads and keyed submissions are safe to repeat",
 		r.method, r.path, e.Waited.Round(time.Millisecond), cause, e.Window.Round(time.Millisecond))}
@@ -494,11 +469,12 @@ func (e *StalledError) api(r request) error {
 // watch is the stall rule. It returns nil when ctx ends and a StalledError
 // once the queue's committed counters stayed still, with callers waiting,
 // for four of its own measured request periods (never under four transport
-// recovery periods). An unanswered ping is no progress. A long-poll is
-// watched only after the queue's own hold would have ended.
+// recovery periods). A check-in instead uses the measured reply allowance
+// from the start of the exchange. A long-poll is watched only after its hold.
 func (c *Client) watch(ctx context.Context, r request) error {
 	started := time.Now()
 	progressAt, window, wait := started, 4*c.period, c.period+r.hold
+	checkin := r.method+" "+r.path == contract.RouteCheckin
 	var last *contract.QueueProgress
 	for {
 		select {
@@ -521,7 +497,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			rtt := now.Sub(sent)
 			p := ping.Progress
 			window = max(4*c.period, 4*(time.Duration(p.P99MS*float64(time.Millisecond))+rtt))
-			if last == nil || p.Releases != last.Releases || p.Waiting == 0 {
+			// Global activity cannot attest to this worker's check-in.
+			// Use measured latency, then hand control back to the worker
+			// so it can log and reconcile or retry its durable round.
+			if !checkin && (last == nil || p.Releases != last.Releases || p.Waiting == 0) {
 				progressAt = now
 			}
 			last = &p

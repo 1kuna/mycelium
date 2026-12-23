@@ -37,16 +37,19 @@ type scriptedProc struct {
 	once sync.Once
 }
 
-func (p *scriptedProc) end(code int) {
-	p.once.Do(func() { p.done <- contract.Exit{Code: code}; close(p.done) })
+func (p *scriptedProc) end(exit contract.Exit) {
+	p.once.Do(func() { p.done <- exit; close(p.done) })
 }
 func (p *scriptedProc) Ref() contract.AttemptRef  { return contract.AttemptRef{} }
 func (p *scriptedProc) Custody() contract.Custody { return contract.Custody{Leader: 42, Birth: "b"} }
 func (p *scriptedProc) Done() <-chan contract.Exit {
 	return p.done
 }
-func (p *scriptedProc) Terminate() error           { return nil }
-func (p *scriptedProc) Kill() error                { p.end(137); return nil }
+func (p *scriptedProc) Terminate() error { return nil }
+func (p *scriptedProc) Kill() error {
+	p.end(contract.Exit{Code: 137, Signaled: true})
+	return nil
+}
 func (p *scriptedProc) Freeze() error              { return nil }
 func (p *scriptedProc) Thaw(bool) error            { return nil }
 func (p *scriptedProc) Started() (time.Time, bool) { return time.Time{}, false }
@@ -105,9 +108,9 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 			<-block
 		}
 		if fail {
-			p.end(1)
+			p.end(contract.Exit{Code: 1})
 		}
-		p.end(0)
+		p.end(contract.Exit{})
 	}()
 	return p, nil
 }
@@ -128,7 +131,8 @@ func (r *stepRunner) record() []string {
 	return slices.Clone(r.starts)
 }
 
-// uvRecipe is a requirements.txt recipe: two uv steps. The test's PATH holds
+// uvRecipe is a requirements.txt recipe: uv creates the venv, plans the pins
+// and, as this stand-in writes no plan, installs them directly. The test's PATH holds
 // a stand-in uv so no real one is needed or downloaded.
 func uvRecipe(t *testing.T) contract.EnvRequest {
 	bin := t.TempDir()
@@ -181,7 +185,7 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 	if ready := c.Ready(contract.Inventory{}); len(ready) != 0 {
 		t.Fatalf("unfinished build advertised ready: %v", ready)
 	}
-	r.orphan.end(137)
+	r.orphan.end(contract.Exit{Code: 137, Signaled: true})
 	act, err := c.Prepare(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +213,7 @@ func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	if err := c.checkCachedWheels(t.Context(), key, &logs); err != nil {
+	if _, err := c.readCheckedWheels(t.Context(), key, &logs); err != nil {
 		t.Fatal(err)
 	}
 	if got := logs.String(); got != "environment fixture: evicted incomplete wheel install\n" {
@@ -289,7 +293,7 @@ func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.record()) != 2 || len(r.blind) != 0 {
+	if len(r.record()) != 3 || len(r.blind) != 0 {
 		t.Fatalf("steps %q ran without custody on disk: %q", r.record(), r.blind)
 	}
 }
@@ -317,11 +321,11 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	if got := r.record(); len(got) != 0 {
 		t.Fatalf("started %q while the earlier step ran", got)
 	}
-	orphan.end(0)
+	orphan.end(contract.Exit{})
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if r.adopted[0].Leader != 7 || len(r.record()) != 2 {
+	if r.adopted[0].Leader != 7 || len(r.record()) != 3 {
 		t.Fatalf("adopted %+v, steps %q", r.adopted, r.record())
 	}
 }

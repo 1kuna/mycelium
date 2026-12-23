@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type pool uint8
@@ -22,14 +25,22 @@ const (
 	preparation
 	apply
 	response
+	decisionRead
+	tickRead
+	workerRead
 	pools
 )
 
 type Stats struct {
-	StepReads, StepWrites        int64 // read/write split at maximum combined step work
-	Current, Peak                [pools]int64
-	Readers, PeakReaders         int
-	PinnedBytes, PeakPinnedBytes int64
+	// Cumulative wall time. Sync measures FULL SQLite commits on the
+	// confirmation and publication paths, including filesystem waits.
+	Sync, Cleanup                 time.Duration
+	AllocatedBytes, ReusableBytes int64 // SQLite projection after the last sweep
+	StepReads, StepWrites         int64 // read/write split at maximum combined step work
+	Current, Peak                 [pools]int64
+	Readers, PeakReaders          int
+	PinnedBytes, PeakPinnedBytes  int64
+	Reclaims                      int64 // pieces of collection run
 }
 
 func (s *Store) Stats() Stats {
@@ -38,15 +49,55 @@ func (s *Store) Stats() Stats {
 	return s.stats
 }
 
-// No wait queue. Refuse before allocating a cursor or its buffers.
+// admit takes a read slot, waiting while every slot is in use. A reader is
+// never refused for load: it waits until a slot frees, its context ends or
+// the store closes.
+func (s *Store) admit(ctx context.Context, bulk bool) error {
+	return s.admitRead(ctx, response, bulk)
+}
+
+func (s *Store) admitRead(ctx context.Context, lane pool, bulk bool) error {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return busy("store closed")
+		}
+		if s.take(lane, streamBytes, bulk) {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.freed == nil {
+			s.freed = make(chan struct{})
+		}
+		freed := s.freed
+		s.mu.Unlock()
+		select {
+		case <-freed:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+}
+
+// reserve takes writer-side working memory, refusing at once when the pool
+// is full: only one writer runs, so a full pool means the writer is busy.
 func (s *Store) reserve(p pool, n int64, bulk bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return !s.closed && s.take(p, n, bulk)
+}
+
+// take is reserve's accounting. The caller holds s.mu.
+func (s *Store) take(p pool, n int64, bulk bool) bool {
 	limit := int64(poolSize)
 	if p == response && bulk {
 		limit -= controlReserve
 	}
-	if s.closed || n > limit-s.stats.Current[p] {
+	if p == decisionRead || p == tickRead || p == workerRead {
+		limit = streamBytes
+	}
+	if n > limit-s.stats.Current[p] {
 		return false
 	}
 	s.stats.Current[p] += n
@@ -58,11 +109,40 @@ func (s *Store) release(p pool, n int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats.Current[p] -= n
+	s.wake()
+}
+
+// wake lets waiting readers retry. The caller holds s.mu.
+func (s *Store) wake() {
+	if s.freed != nil {
+		close(s.freed)
+		s.freed = nil
+	}
+}
+
+// ReadMeter counts payload copied outside private execution and directory
+// records returned by lookups in either phase. The optional space filter
+// also counts payload pages and directory records in the selected space
+// across both phases.
+type ReadMeter struct {
+	Pages, Bytes atomic.Int64
+	Records      atomic.Int64
+	Space        Space
+	SpacePages   atomic.Int64
+	SpaceRecords atomic.Int64
+}
+type readMeterKey struct{}
+
+func (m *ReadMeter) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readMeterKey{}, m)
 }
 
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	memo    map[Key]any
+	reader  *sql.DB
+	meter   *ReadMeter
 	cache   *leafCache
 	seed    *Batch
 	step    *stepTx
@@ -72,26 +152,75 @@ type View struct {
 	changed <-chan struct{}
 }
 
-func (v *View) Root() Root { return v.gen.Root }
-
-func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, true, fn)
+// Memo reuses decoded facts within an immutable pin, including its read steps.
+func (v *View) Memo(key Key, read func() (any, error)) (any, error) {
+	if v.seed != nil || v.step != nil && !v.step.readOnly {
+		return read()
+	}
+	if value, ok := v.memo[key]; ok {
+		return value, nil
+	}
+	value, err := read()
+	if err == nil {
+		if v.memo == nil {
+			v.memo = make(map[Key]any)
+		}
+		v.memo[key] = value
+	}
+	return value, err
 }
 
-// ReadControl keeps short decision reads admissible while bulk slots are full.
+func (v *View) Root() Root { return v.gen.Root }
+
+// Projection returns the immutable decoded state published with this root.
+func (v *View) Projection() any { return v.gen.projection }
+
+// PrimeProjection attaches the decoded state while opening the current root.
+func (s *Store) PrimeProjection(root Root, projection any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.head.Root != root {
+		return ErrBase
+	}
+	s.head.projection = projection
+	return nil
+}
+
+func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, response, s.readers, true, fn)
+}
+
+// ReadControl reserves buffer space and connections for short control reads.
 func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, false, fn)
+	return s.read(ctx, response, s.controlReads, false, fn)
+}
+
+// Writer input, tick preparation and worker replies each have a reserved
+// slot and connection independent of request projections.
+func (s *Store) ReadDecision(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, decisionRead, s.decisionReads, false, fn)
+}
+
+func (s *Store) ReadTick(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, tickRead, s.tickReads, false, fn)
+}
+
+func (s *Store) ReadWorker(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, workerRead, s.workerReads, false, fn)
 }
 func (v *View) Context() context.Context { return v.ctx }
 
-func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
-	if !s.reserve(response, streamBytes, bulk) {
-		return busy("read slots full")
+func (s *Store) read(ctx context.Context, lane pool, readers *sql.DB, bulk bool, fn func(*View) error) error {
+	if err := s.admitRead(ctx, lane, bulk); err != nil {
+		return err
 	}
-	defer s.release(response, streamBytes)
-	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
-	defer cancel()
-	return s.pinned(ctx, fn)
+	defer s.release(lane, streamBytes)
+	if lane == response {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.limits.Lifetime)
+		defer cancel()
+	}
+	return s.pinned(ctx, readers, fn)
 }
 
 // pin is one generation that readers still hold. Generations share their
@@ -102,8 +231,24 @@ type pin struct {
 	order   uint64 // publication order
 	mark    int64  // bytes written when this generation was published
 	readers int
-	ctx     context.Context
-	drop    context.CancelCauseFunc
+	cause   error
+	active  map[context.Context]context.CancelCauseFunc
+}
+
+// The caller holds s.mu. Cancel before releasing the publication lock so
+// a reader cannot fetch another page after its generation loses protection.
+func (p *pin) drop(cause error) {
+	if p.cause != nil {
+		return
+	}
+	if cause == nil {
+		cause = context.Canceled
+	}
+	p.cause = cause
+	for _, cancel := range p.active {
+		cancel(cause)
+	}
+	p.active = nil
 }
 
 func (s *Store) oldest() *pin {
@@ -122,7 +267,7 @@ func (s *Store) held() int64 {
 	if p == nil {
 		return 0
 	}
-	return p.Bytes + s.written.Load() - p.mark
+	return p.Bytes + s.written - p.mark
 }
 
 func (s *Store) account() {
@@ -133,14 +278,13 @@ func (s *Store) account() {
 // A reader of the head holds nothing the head does not, so admission never
 // depends on other readers. A reader left on an old generation is the one
 // holding disk: publish drops it once that no longer fits.
-func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
+func (s *Store) pinHead() (*pin, generation, <-chan struct{}, func()) {
 	s.mu.Lock()
 	g := s.head
 	changed := s.changed
 	p := s.pins[g.id]
 	if p == nil {
-		p = &pin{generation: g, order: s.order, mark: s.headMark}
-		p.ctx, p.drop = context.WithCancelCause(context.Background())
+		p = &pin{generation: g, order: s.order, mark: s.headMark, active: make(map[context.Context]context.CancelCauseFunc)}
 		s.pins[g.id] = p
 	}
 	p.readers++
@@ -148,13 +292,6 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	s.stats.PeakReaders = max(s.stats.Readers, s.stats.PeakReaders)
 	s.account()
 	s.mu.Unlock()
-	// Expiry drops the root even if a downstream consumer is still
-	// blocked. Every page fetch uses the cancelled context. Its buffer
-	// reservation remains charged until the consumer actually returns.
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stopDrop := context.AfterFunc(p.ctx, func() { cancel(context.Cause(p.ctx)) })
-	defer stopDrop()
 	unpin := sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -163,24 +300,125 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 		if p.readers == 0 {
 			if s.pins[g.id] == p {
 				delete(s.pins, g.id)
+				if g.id != s.head.id {
+					s.scheduleCollection()
+				}
 			}
 			p.drop(nil)
 		}
 		s.account()
 	})
+	return p, g, changed, unpin
+}
+
+type replyReadKey struct{}
+
+// ReplyRead is one decision's continuation. Capturing its root is in
+// memory only; reply I/O takes place after the decision owner's turn.
+type ReplyRead struct {
+	mu             sync.Mutex
+	worker, closed bool
+	read           func(context.Context, func(*View) error) error
+	release        func()
+}
+
+func WithReplyRead(ctx context.Context, worker bool) (context.Context, *ReplyRead) {
+	reply := &ReplyRead{worker: worker}
+	return context.WithValue(ctx, replyReadKey{}, reply), reply
+}
+
+// CaptureReply must run after commitment and before admitting any successor.
+func (s *Store) CaptureReply(ctx context.Context) {
+	if reply, ok := ctx.Value(replyReadKey{}).(*ReplyRead); ok {
+		reply.mu.Lock()
+		defer reply.mu.Unlock()
+		if !reply.closed {
+			reply.read, reply.release = s.pinReply(reply.worker)
+		}
+	}
+}
+
+func (r *ReplyRead) Read(ctx context.Context, fn func(*View) error) error {
+	r.mu.Lock()
+	read := r.read
+	r.mu.Unlock()
+	if read == nil {
+		return ErrBase
+	}
+	return read(ctx, fn)
+}
+
+func (r *ReplyRead) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed, r.read = true, nil
+	if r.release != nil {
+		r.release()
+		r.release = nil
+	}
+}
+
+func (s *Store) pinReply(worker bool) (func(context.Context, func(*View) error) error, func()) {
+	p, g, changed, release := s.pinHead()
+	lane, readers := response, s.controlReads
+	if worker {
+		lane, readers = workerRead, s.workerReads
+	}
+	return func(ctx context.Context, fn func(*View) error) error {
+		if err := s.admitRead(ctx, lane, false); err != nil {
+			return err
+		}
+		defer s.release(lane, streamBytes)
+		if !worker {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, s.limits.Lifetime)
+			defer cancel()
+		}
+		return s.readPin(ctx, readers, p, g, changed, release, fn)
+	}, release
+}
+
+func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) error) error {
+	p, g, changed, release := s.pinHead()
+	return s.readPin(ctx, readers, p, g, changed, release, fn)
+}
+
+func (s *Store) readPin(ctx context.Context, readers *sql.DB, p *pin, g generation, changed <-chan struct{}, unpin func(), fn func(*View) error) error {
+	// Expiry drops the root even if a downstream consumer is still
+	// blocked. Every page fetch uses the cancelled context. Its buffer
+	// reservation remains charged until the consumer actually returns.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	s.mu.Lock()
+	if cause := p.cause; cause != nil {
+		cancel(cause)
+	} else {
+		p.active[ctx] = cancel
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(p.active, ctx)
+		s.mu.Unlock()
+	}()
 	stop := context.AfterFunc(ctx, unpin)
 	defer stop()
 	defer unpin()
 	if err := ctx.Err(); err != nil {
-		return err
+		return context.Cause(ctx)
 	}
-	v := &View{store: s, ctx: ctx, gen: g, changed: changed}
+	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
+	// Every pin refers to a committed generation, including subscriptions
+	// and command inputs that enter here without going through Read.
+	v := &View{store: s, reader: readers, ctx: ctx, gen: g, changed: changed, meter: meter}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
 	err := fn(v)
 	// A dropped reader fails on whichever page fetch comes next.
-	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) {
+	// database/sql can finish automatic rollback before a pinned step
+	// observes cancellation. Report the cause only for that race.
+	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) || cause != nil && err == sql.ErrTxDone {
 		return cause
 	}
 	if err != nil {
@@ -191,20 +429,23 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 
 // Subscribe streams a local event index, advancing only after a complete
 // delivery. Return false from deliver to stop at that cursor. A subscriber
-// waiting for publication keeps its admission slot but releases its pin.
+// waiting for publication holds neither a slot nor a pin. When a read
+// expires, resume after the last delivered record with a fresh pin.
 func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.Context, *View, Record) (bool, error)) (Key, error) {
 	if after.Space != Event {
 		return after, ErrBase
 	}
-	if !s.reserve(response, streamBytes, true) {
-		return after, busy("read slots full")
-	}
-	defer s.release(response, streamBytes)
-	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
-	defer cancel()
 	for {
+		if err := ctx.Err(); err != nil {
+			return after, err
+		}
 		var changed <-chan struct{}
-		err := s.pinned(ctx, func(v *View) error {
+		if err := s.admit(ctx, true); err != nil {
+			return after, err
+		}
+		readCtx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
+		var stopped bool
+		err := s.pinned(readCtx, s.readers, func(v *View) error {
 			for {
 				row, err := v.Next(after)
 				if err == io.EOF || err == nil && (row.Space != Event || row.Owner != after.Owner) {
@@ -214,16 +455,26 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 				if err != nil {
 					return err
 				}
-				more, err := deliver(ctx, v, row)
+				more, err := deliver(v.Context(), v, row)
 				if err != nil {
 					return err
 				}
 				after = row.Key
 				if !more {
+					stopped = true
 					return nil
 				}
 			}
 		})
+		expired := readCtx.Err() == context.DeadlineExceeded
+		cancel()
+		s.release(response, streamBytes)
+		if expired && errors.Is(err, context.DeadlineExceeded) {
+			if stopped {
+				return after, nil
+			}
+			continue
+		}
 		if err != nil || changed == nil {
 			return after, err
 		}
@@ -233,10 +484,6 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 		case <-changed:
 		}
 	}
-}
-
-func (s *Store) next(ctx context.Context, gen int64, after Key) (Record, int64, error) {
-	return nextRecord(ctx, s.db, gen, after)
 }
 
 func nextRecord(ctx context.Context, db statements, gen int64, after Key) (Record, int64, error) {
@@ -271,6 +518,16 @@ func scan(row *sql.Row) (Record, int64, error) {
 // In particular events resume by (sequence, ordinal) within a commit.
 func (v *View) Next(after Key) (Record, error) {
 	r, _, err := nextRecord(v.ctx, v.sql(), v.gen.id, after)
+	return v.meterRecord(r, err)
+}
+
+func (v *View) meterRecord(r Record, err error) (Record, error) {
+	if v.meter != nil && err == nil {
+		v.meter.Records.Add(1)
+		if r.Space == v.meter.Space {
+			v.meter.SpaceRecords.Add(1)
+		}
+	}
 	return r, err
 }
 
@@ -529,6 +786,11 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 	if err != nil {
 		return err
 	}
+	// SQLite and database/sql each allocate a copy of every blob. On a
+	// single Go execution thread this loop can outpace concurrent GC.
+	// Give it a turn after each read reservation's worth of data, once
+	// SQLite has released the row.
+	yield := v.step == nil && v.seed == nil && end-offset > streamBytes && runtime.GOMAXPROCS(0) == 1
 	for offset < end {
 		var page []byte
 		err := v.sql().QueryRowContext(v.ctx, "SELECT data FROM pages WHERE object=? AND n=?", id, offset/PageSize).Scan(&page)
@@ -538,11 +800,23 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 		if int64(len(page)) != min(r.Size-offset, PageSize) {
 			return ErrCorrupt
 		}
+		if v.meter != nil {
+			if v.step == nil || v.step.readOnly {
+				v.meter.Pages.Add(1)
+				v.meter.Bytes.Add(int64(len(page)))
+			}
+			if k.Space == v.meter.Space {
+				v.meter.SpacePages.Add(1)
+			}
+		}
 		h.Write(page)
 		if err := write(dst, page); err != nil {
 			return err
 		}
 		offset += int64(len(page))
+		if yield && offset < end && offset%streamBytes == 0 {
+			runtime.Gosched()
+		}
 	}
 	if partial != nil {
 		if offset < r.Size {

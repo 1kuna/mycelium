@@ -49,15 +49,17 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Pending  bool       `json:"pending,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	DiskFull bool       `json:"disk_full,omitempty"`
-	Resource string     `json:"resource,omitempty"`
-	Cause    string     `json:"cause,omitempty"`
-	Fault    string     `json:"fault,omitempty"`
-	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
-	At       time.Time  `json:"at"`
+	Detail   string        `json:"detail,omitempty"`
+	Pending  bool          `json:"pending,omitempty"`
+	Code     int           `json:"code"`
+	Signaled bool          `json:"signaled,omitempty"`
+	DiskFull bool          `json:"disk_full,omitempty"`
+	Resource string        `json:"resource,omitempty"`
+	Errno    syscall.Errno `json:"errno,omitempty"`
+	Cause    string        `json:"cause,omitempty"`
+	Fault    string        `json:"fault,omitempty"`
+	Started  *time.Time    `json:"started,omitempty"` // when main began, if it did
+	At       time.Time     `json:"at"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -66,11 +68,12 @@ func (r exitRecord) cause() *contract.Cause {
 		r.Resource = contract.CauseDiskHeadroom
 	}
 	if cause := launchCause(r.Resource); cause != nil {
+		annotateLaunchBusy(cause, r.Errno)
 		return cause
 	}
 	switch r.Fault {
 	case faultSidecar:
-		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
+		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault, DetailCode: r.Detail}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
@@ -89,7 +92,7 @@ type process struct {
 	exits    io.ReadCloser // the supervisor's exit channel; nil for an adopted tree
 	finished chan struct{}
 	gone     chan struct{} // the tree is gone; the log file is complete
-	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
+	drained  chan struct{} // the relay or adopted log tail has finished
 	exit     contract.Exit
 
 	mu         sync.Mutex
@@ -122,6 +125,17 @@ func (p *process) LiveTree() bool {
 	}
 	live, err := sameProcess(p.leader, p.birth)
 	return err == nil && live
+}
+
+// TreeExitAt is available before Done waits for the log tail. Closing gone
+// publishes the supervisor's exit record without taking a process lock.
+func (p *process) TreeExitAt() time.Time {
+	select {
+	case <-p.gone:
+		return p.exit.At
+	default:
+		return time.Time{}
+	}
 }
 
 // Done delivers the exit to every caller once the whole tree is gone.
@@ -338,8 +352,12 @@ func custodyError(err error) error {
 	if errors.As(err, &typed) && typed.Cause.Code == "custody_unresolved" {
 		return err
 	}
+	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"}
+	if errors.Is(err, errDrainBlocked) {
+		cause.Reason = "attempt threads remain in uninterruptible kernel sleep after the stop request"
+	}
 	return &contract.CauseError{
-		Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"},
+		Cause: cause,
 		Err:   err,
 	}
 }
@@ -352,6 +370,8 @@ func (p *process) retain(err error) {
 	p.mu.Unlock()
 	fmt.Fprintln(os.Stderr, "mycelium runtime: custody unresolved:", err)
 }
+
+var errDrainBlocked = errors.New("runtime: attempt threads remain in uninterruptible kernel sleep after SIGKILL")
 
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
@@ -376,7 +396,7 @@ func (p *process) watch(wait func() error) {
 		// A launcher can still be exiting on EOF when its supervisor
 		// dies. While membership is unproven, scans send no signals.
 		// Only an empty scan, a finished drain or a settled lease lets go.
-		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
+		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
 			time.Sleep(capPeriod)
 			err = cleanup()
 		}

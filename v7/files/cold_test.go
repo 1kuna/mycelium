@@ -632,8 +632,8 @@ func TestColdTierRetentionAndRecoveryDuringPacedCopy(t *testing.T) {
 	c.budget = NewNASCopyBudget(1000, advancingCopyClock{clock})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	_, release, ok := s.tryWriter(ctx, legacy.SHA256)
-	if !ok {
+	_, release, busy := s.tryWriter(ctx, legacy.SHA256, false)
+	if busy != nil {
 		cancel()
 		t.Fatal("could not hold the legacy upload writer")
 	}
@@ -736,10 +736,14 @@ func TestColdTierDamagedLegacySessionOnlyFencesItsDigest(t *testing.T) {
 func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	s, c, index, clock := coldFixture(t)
 	ref := putHot(t, s, index, "retained until expiry")
+	peer := putHot(t, s, index, "concurrent expiry")
 	forceCold(s)
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
-	runCold(t, c, 1)
+	runCold(t, c, 2)
+	if err := s.RemoveGuarded(t.Context(), ref, func() (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
 	open := c.open
 	c.open = func() (*os.Root, error) { return nil, fs.ErrNotExist }
 	if err := s.Remove(t.Context(), ref); !errors.Is(err, fs.ErrNotExist) {
@@ -749,193 +753,30 @@ func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	if expired, err := s.Expired(t.Context(), ref); !expired || err != nil {
 		t.Fatalf("expired blob is visible from the cold copy: %v, %v", expired, err)
 	}
+	if n, bytes := c.takeExpiry(); n != 0 || bytes != 0 {
+		t.Fatalf("charged stale or unavailable removal: %d blobs, %d bytes", n, bytes)
+	}
+	var wg sync.WaitGroup
+	for _, file := range []contract.FileRef{ref, peer} {
+		wg.Go(func() {
+			if err := s.RemoveGuarded(t.Context(), file, func() (bool, error) { return true, nil }); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 	if err := s.Remove(t.Context(), ref); err != nil {
 		t.Fatal(err)
+	}
+	if n, bytes := c.takeExpiry(); n != 2 || bytes != ref.SizeBytes+peer.SizeBytes {
+		t.Fatalf("unlinks including retry: %d blobs, %d bytes", n, bytes)
+	}
+	if n, bytes := c.takeExpiry(); n != 0 || bytes != 0 {
+		t.Fatalf("reported twice: %d blobs, %d bytes", n, bytes)
 	}
 	if _, err := os.Stat(blobPath(c.path, ref.SHA256)); !missing(err) {
 		t.Fatalf("expired cold copy remains: %v", err)
 	}
-}
-
-func TestStorageDiscovery(t *testing.T) {
-	parent := t.TempDir()
-	if _, _, err := openBase(parent, parent, ""); err == nil {
-		t.Fatal("unmounted share became a local directory")
-	}
-	base, id, err := openBase(parent, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	base.root.Close()
-	if _, _, err := openBase(parent, "", "other"); err == nil {
-		t.Fatal("accepted a replaced identity")
-	}
-	base, _, err = openBase(parent, "", id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer base.root.Close()
-	name := base.root.Name()
-	if err := os.Rename(name, name+".old"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(name, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := base.copy(t.Context(), strings.NewReader("data"), refOf([]byte("data")), nil); err == nil {
-		t.Fatal("published through a replaced root")
-	}
-	a := baseRoute{"gateway", "share-a", []string{"appliance"}}
-	for _, b := range []baseRoute{
-		{"other", "share-b", []string{"appliance"}},
-		{"gateway", "other", []string{"disk"}},
-		{"guest", "other", []string{"gateway"}},
-		{"other", "share-a", []string{"disk"}},
-		{"unknown", "other", nil},
-	} {
-		if a.independent(b) || b.independent(a) {
-			t.Fatalf("counted aliases twice: %+v", b)
-		}
-	}
-}
-
-func TestStorageBackfill(t *testing.T) {
-	root := t.TempDir()
-	trial, err := NewStorageTrial(root, "single", []string{"first"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trial.Close()
-	store, err := trial.OpenStore(t.TempDir(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref := refOf([]byte("name"))
-	if err := store.Put(t.Context(), bytesReader("name"), ref); err != nil {
-		t.Fatal(err)
-	}
-	upload := refOf([]byte("prefix and rest"))
-	if err := store.createUpload(upload); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.readUpload(upload.SHA256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.appendUpload(st, bytesReader("prefix")); err != nil {
-		t.Fatal(err)
-	}
-	if trial.Warning() != "One copy · no failover" {
-		t.Fatal("missing warning")
-	}
-	if err := trial.add(root, "excluded", contract.Inventory{Role: "node", StorageRole: contract.NoRetainedData}); err == nil {
-		t.Fatal("no-retention machine enrolled")
-	}
-	if _, err := os.Stat(filepath.Join(root, "excluded")); !missing(err) {
-		t.Fatal("discovery touched an excluded root")
-	}
-	if err := trial.add(root, "second", contract.Inventory{Role: "node"}); err != nil {
-		t.Fatal(err)
-	}
-	if trial.Warning() != "" {
-		t.Fatal(trial.Warning())
-	}
-	if err := trial.SetOnline("first", false); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, store, ref, "name")
-	prefix, err := trial.open("prefix/" + upload.SHA256)
-	if err != nil || prefix == nil {
-		t.Fatalf("missing prefix: %v", err)
-	}
-	got, err := io.ReadAll(prefix)
-	prefix.Close()
-	if err != nil || string(got) != "prefix" || trial.Warning() != "10 bytes below required coverage" {
-		t.Fatalf("prefix %q, %v, %s", got, err, trial.Warning())
-	}
-	if err := store.Put(t.Context(), bytesReader("new"), refOf([]byte("new"))); err == nil {
-		t.Fatal("outage downgraded required copies")
-	}
-	st, err = store.readUpload(upload.SHA256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.appendUpload(st, bytesReader(" and rest")); err == nil {
-		t.Fatal("accepted a complete prefix on only one base")
-	}
-	if head, err := store.uploadOffset(upload.SHA256); err != nil || head.Offset != 6 {
-		t.Fatalf("lost coverage advanced HEAD: %+v %v", head, err)
-	}
-	if err := trial.SetOnline("first", true); err != nil {
-		t.Fatal(err)
-	}
-	free := uint64(100)
-	admit := func(trusted bool, run func() error) error {
-		return trial.AdmitLearner("first", trusted, 80, func() uint64 { return free }, run)
-	}
-	if admit(false, func() error { return nil }) == nil {
-		t.Fatal("inherited trust from storage")
-	}
-	if err := admit(true, func() error { free = 79; return nil }); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("spent the control reserve: %v", err)
-	}
-	free = 100
-	if err := admit(true, func() error { return trial.SetOnline("second", false) }); err == nil {
-		t.Fatal("admitted after a topology change")
-	}
-	if err := trial.SetOnline("second", true); err != nil {
-		t.Fatal(err)
-	}
-	peer := trial.bases[1].root
-	// Let one append reach disk before the second base fails. A retry
-	// must replace the unacknowledged tail, even with different bytes.
-	progress := trialName("prefix/" + upload.SHA256)
-	if err := peer.Rename(progress, "disconnected"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.appendUpload(st, bytesReader(" rejected")); err == nil {
-		t.Fatal("accepted an append without the second prefix")
-	}
-	if err := peer.Rename("disconnected", progress); err != nil {
-		t.Fatal(err)
-	}
-	if head, err := store.uploadOffset(upload.SHA256); err != nil || head.Offset != 6 {
-		t.Fatalf("partial write advanced HEAD: %+v %v", head, err)
-	}
-	prefix, err = trial.open("prefix/" + upload.SHA256)
-	if err != nil || prefix == nil {
-		t.Fatalf("lost accepted prefix: %v", err)
-	}
-	got, err = io.ReadAll(prefix)
-	prefix.Close()
-	if err != nil || string(got) != "prefix" {
-		t.Fatalf("uncommitted tail visible: %q %v", got, err)
-	}
-	st, err = store.appendUpload(st, bytesReader(" and rest"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.finishUpload(st); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, store, upload, "prefix and rest")
-	if err := peer.Rename(ref.SHA256, "detached"); err != nil {
-		t.Fatal(err)
-	}
-	if err := admit(true, func() error { return nil }); err == nil {
-		t.Fatal("learner relied on a missing copy")
-	}
-	readBlob(t, store, ref, "name")
-	if err := peer.Rename("detached", ref.SHA256); err != nil {
-		t.Fatal(err)
-	}
-	if err := admit(true, func() error {
-		readBlob(t, store, ref, "name")
-		return store.Put(t.Context(), bytesReader("during"), refOf([]byte("during")))
-	}); err != nil || !trial.bases[0].learner {
-		t.Fatalf("admission on a serving base: %v", err)
-	}
-	readBlob(t, store, refOf([]byte("during")), "during")
 }
 
 func TestStorageQualification(t *testing.T) {
@@ -990,5 +831,185 @@ func TestStorageQualification(t *testing.T) {
 	report.Control.Uncapped = false
 	if report.qualify(id) == nil {
 		t.Fatal("accepted capped baseline")
+	}
+}
+
+func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	first := putHot(t, s, index, "failed unlink")
+	second := putHot(t, s, index, "blocked unlink")
+	s.expired = func(_ context.Context, sha string) (bool, error) {
+		return sha == first.SHA256 || sha == second.SHA256, nil
+	}
+	assertGone := func(ref contract.FileRef) {
+		t.Helper()
+		reply := httptest.NewRecorder()
+		s.Handler().ServeHTTP(reply, httptest.NewRequest(http.MethodGet, blobsPath+ref.SHA256, nil))
+		if reply.Code != http.StatusGone {
+			t.Fatalf("expired blob returned %d: %s", reply.Code, reply.Body)
+		}
+	}
+	assertGone(second) // the ordered tombstone is visible before local cleanup
+	current := func() (bool, error) { return true, nil }
+	failure := errors.New("cold volume unavailable")
+	cold.open = func() (*os.Root, error) { return nil, failure }
+	if err := s.RemoveGuarded(t.Context(), first, current); !errors.Is(err, failure) {
+		t.Fatalf("reclaim did not report the NAS failure: %v", err)
+	}
+	if expired, err := s.Expired(t.Context(), first); !expired || err != nil {
+		t.Fatalf("failed NAS reclaim lost the local tombstone: %t, %v", expired, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered, done := make(chan struct{}), make(chan struct{})
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	go func() {
+		defer close(done)
+		_ = s.RemoveGuarded(ctx, second, current)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cold reclaim failed to reach the unlink barrier")
+	}
+	assertGone(first)
+	assertGone(second)
+	cancel()
+	<-done
+}
+
+func TestRestoreLegacyReplacementFromCold(t *testing.T) {
+	for _, hot := range []string{"missing hot", "corrupt hot"} {
+		t.Run(hot, func(t *testing.T) {
+			s, cold, index, clock := coldFixture(t)
+			cold.budget = NewNASCopyBudget(1<<20, advancingCopyClock{clock})
+			const contents = "replacement in cold storage"
+			ref := putHot(t, s, index, contents)
+			// The replacement survived on the cold tier. The old unlink had
+			// already marked and deleted the hot file when the NAS call failed.
+			path := blobPath(cold.path, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(contents))
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			if hot == "corrupt hot" {
+				writeFile(t, s.blobPath(ref.SHA256), []byte(strings.Repeat("X", len(contents))))
+				needsCold, err := s.RestoreLegacyReplacement(t.Context(), ref, false, func() (bool, error) { return true, nil }, func(bool) error {
+					t.Fatal("settled corrupt hot bytes without checking cold storage")
+					return nil
+				})
+				if err != nil || !needsCold {
+					t.Fatalf("corrupt hot copy should defer to the cold probe: %t, %v", needsCold, err)
+				}
+			}
+			cold.restoring.Store(true)
+			writeFile(t, path+".expired", nil)
+			var restored bool
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(present bool) error {
+				restored = present
+				return nil
+			})
+			if err != nil || !restored {
+				t.Fatalf("restored cold replacement = %t, %v", restored, err)
+			}
+			if cold.budget.next.IsZero() {
+				t.Fatal("legacy verification bypassed the NAS budget")
+			}
+			readBlob(t, s, ref, contents)
+		})
+	}
+}
+
+func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	const contents = "replacement uploaded while share is blocked"
+	ref := putHot(t, s, index, contents)
+	if err := s.expireLocal(ref); err != nil {
+		t.Fatal(err)
+	}
+	open := cold.open
+	entered, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return open()
+		}
+	}
+	published := false // published under the same-digest publication lock
+	s.stored = func(contract.FileRef) error {
+		published = true
+		return nil
+	}
+	settled := false
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.RestoreLegacyReplacement(ctx, ref, true, func() (bool, error) {
+			return !published, nil
+		}, func(bool) error {
+			settled = true
+			return nil
+		})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconciliation did not enter the cold probe")
+	}
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelUpload()
+	if err := s.Put(uploadCtx, strings.NewReader(contents), ref); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil || settled {
+		t.Fatalf("superseded probe settled = %t, %v", settled, err)
+	}
+	readBlob(t, s, ref, contents)
+}
+
+func TestLegacyReplacementRejectsSameSizeCorruption(t *testing.T) {
+	for _, tier := range []string{"hot", "cold"} {
+		t.Run(tier, func(t *testing.T) {
+			s, cold, index, _ := coldFixture(t)
+			const contents = "verified content"
+			ref := putHot(t, s, index, contents)
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			root := s.root
+			if tier == "cold" {
+				root = cold.path
+			}
+			path := blobPath(root, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(strings.Repeat("X", len(contents))))
+			writeFile(t, path+".expired", nil)
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(bool) error {
+				t.Error("settled a corrupt copy")
+				return nil
+			})
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("same-size corrupt %s replacement returned %v", tier, err)
+			}
+			if _, err := os.Stat(path + ".expired"); err != nil {
+				t.Fatalf("removed the %s quarantine marker: %v", tier, err)
+			}
+		})
 	}
 }

@@ -61,116 +61,212 @@ func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64)
 	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
 }
 
-// SweepTarget is checked again by the file owner while it serializes
-// removals across terms. A late request cannot name a subsequent upload.
+func (m *Member) FileExpired(ctx context.Context, sha string) (bool, error) {
+	var expired bool
+	err := m.read(ctx, func(v *paged.View) error {
+		generation, err := currentGeneration(v, sha)
+		expired = generation == removedGeneration
+		if err != nil || expired {
+			return err
+		}
+		return requireReconciledFile(v, sha)
+	})
+	return expired, err
+}
+
+// SweepTarget identifies the physical work for an already expired generation.
+// The file owner checks it while serializing against same-digest publication.
 type SweepTarget struct {
 	Ref                           contract.FileRef
 	Generation, Revision, Ordinal uint64
 }
 
-func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) error {
-	return m.read(ctx, func(v *paged.View) error {
-		s, err := readSweep(v)
+// CheckRemoval authenticates a physical reclaim against the current expiry.
+func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) (bool, error) {
+	var current bool
+	err := m.read(ctx, func(v *paged.View) error {
+		var err error
+		current, err = removalCurrent(v, target)
+		return err
+	})
+	return current, err
+}
+
+func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
+	var after paged.Key
+	var custody [32]byte
+	var held map[string]bool
+	expiry := fileExpiry{Cutoff: before.UnixNano()}
+scan:
+	for {
+		if err := m.renewFileRetention(ctx); err != nil {
+			return err
+		}
+		var next paged.Key
+		var items []sweepItem
+		err := m.bulkRead(ctx, func(v *paged.View) error {
+			digest, err := fileCustodyDigest(v)
+			if err != nil {
+				return err
+			}
+			if held == nil || digest != custody {
+				held, err = readFileCustody(v)
+				if err != nil {
+					return err
+				}
+				custody = digest
+			}
+			cutoff := time.Unix(0, min(expiry.Cutoff, m.clock.Now().Add(-DefaultFileRetention).UnixNano()))
+			items, next, err = scanFileExpiry(v, after, cutoff, held)
+			return err
+		})
 		if err != nil {
 			return err
 		}
-		if s.Revision == 0 || s.Revision != target.Revision || s.Recorded+1 != target.Ordinal || s.Pending == condemnBatch {
-			return command.ErrConflict
+		expiry.Custody = custody
+		for batch := range slices.Chunk(items, pruneDecision) {
+			expiry.Items = batch
+			err = m.expireFileRequest(ctx, command.CondemnFiles, expiry, batch)
+			if errors.Is(err, errFileRenewalPending) || errors.Is(err, errFileCustodyMoved) {
+				continue scan
+			}
+			if err != nil {
+				return err
+			}
 		}
-		var item sweepItem
-		if err := readJSON(v, maintenanceKey(sweepItems, target.Ordinal), &item); err != nil {
-			return err
+		if next == (paged.Key{}) {
+			return nil
 		}
-		if item.File.FileRef != target.Ref || item.Generation != target.Generation {
-			return command.ErrConflict
-		}
-		return nil
-	})
+		after = next
+	}
 }
 
-// Resume the existing sweep before selecting any new names. An interrupted
-// unlink is repeated against its still-fenced name, including after election.
-func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(context.Context, contract.FileRef) error) error {
-	m.sweep.Lock()
-	defer m.sweep.Unlock()
-	term := m.LeaderTerm()
-	var state sweepState
-	if err := m.read(ctx, func(v *paged.View) error {
-		var err error
-		state, err = readSweep(v)
-		return err
-	}); err != nil {
-		return err
-	}
-	if state.Revision == 0 {
-		if err := m.orderEvent(ctx, term, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, nil); err != nil {
-			return err
+// FileReclaimWake reports newly committed physical cleanup obligations.
+func (m *Member) FileReclaimWake() <-chan struct{} { return m.fileReclaimSignal() }
+
+func (m *Member) fileReclaimSignal() chan struct{} {
+	m.fileReclaimOnce.Do(func() { m.fileReclaim = make(chan struct{}, 1) })
+	return m.fileReclaim
+}
+
+// ReclaimFiles visits each committed obligation once per pass. Failed
+// physical work stays durable; it cannot restore the expired generation
+// or prevent the queue from ordering another expiry.
+func (m *Member) ReclaimFiles(ctx context.Context, remove func(context.Context, SweepTarget) error) error {
+	after := maintenanceKey(sweepItems, 0)
+	var batch reclaimedFiles
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
 		}
+		err := m.request(ctx, command.Request{Op: command.FinishFileSweep}, batch, 0, true, nil)
+		batch = batch[:0]
+		return err
 	}
 	var first error
 	for {
-		if err := m.read(ctx, func(v *paged.View) error {
-			var err error
-			state, err = readSweep(v)
-			return err
-		}); err != nil {
-			return err
-		}
-		event, err := m.exec.nextUnlink(ctx, func(ctx context.Context, ref contract.FileRef, generation uint64) error {
-			if m.LeaderTerm() != term {
-				return shared.ErrUnavailable
+		var target SweepTarget
+		var item sweepItem
+		var current bool
+		err := m.read(ctx, func(v *paged.View) error {
+			record, err := v.Next(after)
+			if err != nil {
+				return err
 			}
-			if m.config.RemoveFenced != nil {
-				return m.config.RemoveFenced(ctx, SweepTarget{ref, generation, state.Revision, state.Recorded + 1})
+			if record.Space != after.Space || record.Owner != after.Owner {
+				return io.EOF
 			}
-			return remove(ctx, ref)
+			after = record.Key
+			if err := readJSON(v, after, &item); err != nil {
+				return err
+			}
+			target = item.target(after.Seq, after.Ordinal)
+			current, err = removalCurrent(v, target)
+			return err
 		})
-		if errors.Is(err, shared.ErrUnavailable) {
-			return err
+		if errors.Is(err, io.EOF) {
+			return errors.Join(first, flush())
 		}
-		if event.Op != command.FinishFileSweep {
-			if errors.Is(err, io.EOF) {
-				return first
+		if err != nil {
+			return errors.Join(first, err, flush())
+		}
+		if current {
+			if err := remove(ctx, target); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if first == nil {
+					first = err
+				}
+				continue
 			}
-			return err
 		}
-		if first == nil {
-			first = err
-		}
-		if err := m.orderEvent(ctx, term, event, nil); err != nil {
-			return err
+		batch = append(batch, target)
+		if len(batch) == pruneDecision {
+			if err := flush(); err != nil {
+				return errors.Join(first, err)
+			}
 		}
 	}
 }
 
-// timersDue runs the tick's timer pass on a pinned read, outside the
-// executor. Building that image took seconds under the executor lock every
-// second, and check-ins queued behind it (12-14). Only a tick that changes
-// something is ordered; the decision recomputes it at its own base, and a
-// timer that comes due after this read is caught by the next tick.
+// Only order a timer turn when the committed image contains a due edit.
+// Admission computes it again against the latest published control state.
 func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	f, err := m.choices(term, 0)
 	if err != nil {
 		return false, err
 	}
 	f.Term = term
+	check := func(q *Queue, p *planExecution) (bool, error) {
+		a := &adminCommand{op: command.Tick, planning: p, returned: m.exec.returned}
+		if err := a.prepareTick(q, f); err != nil {
+			return false, err
+		}
+		return len(a.value.([]byte)) != 0, nil
+	}
+	if state := m.exec.planner(); state != nil && state.term == term {
+		q, p, _ := m.exec.controlPlanImage(state, f)
+		return check(q, p)
+	}
 	var due bool
-	err = m.bulkRead(ctx, func(v *paged.View) error {
+	err = m.readFrom(ctx, m.exec.data.ReadTick, func(v *paged.View) error {
 		q, p, _, err := m.exec.planImage(v, f)
 		if err != nil {
 			return err
 		}
-		a := &adminCommand{op: command.Tick, planning: p}
-		if err := a.prepareTick(q, f); err != nil {
-			return err
-		}
-		due = len(a.value.([]byte)) != 0
-		return nil
+		due, err = check(q, p)
+		return err
 	})
 	return due, err
 }
 
+func restoreMachineRound(v *paged.View, host *machine) error {
+	var receipt decisionReceipt
+	key := checkinPrefix + host.rec.ID
+	err := readWorkerJSON(v, workerKey(workerReceipt, key), &receipt)
+	if errors.Is(err, paged.ErrMissing) {
+		var legacy store.Receipt
+		if _, err := readWorkerRow(v, "receipts", key, &legacy); err != nil {
+			return err
+		}
+		host.round = legacy.Round
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if receipt.Round == nil {
+		return paged.ErrCorrupt
+	}
+	host.round = receipt.Round.Round
+	return nil
+}
+
 func (m *Member) Tick(ctx context.Context) error {
+	if m.exec.returned && m.exec.planner() == nil {
+		return nil // placement awaits a complete opening projection
+	}
 	term := m.LeaderTerm()
 	_, err := m.choices(term, 0)
 	if err != nil {
@@ -185,42 +281,28 @@ func (m *Member) Tick(ctx context.Context) error {
 	}
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
-	rounds := map[string]uint64{}
-	err = m.bulkRead(ctx, func(v *paged.View) error {
-		return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
-			host := new(machine)
-			if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {
-				return err
-			}
-			if err := host.restoreSample(pin, term, false); err != nil {
-				return err
-			}
-			id := host.rec.ID
-			// A loss event names the machine by its key, as decisions decode it.
-			machines[id], rows[id] = host, store.AfterRow(store.Machines, n).Seq
-			var receipt decisionReceipt
-			key := checkinPrefix + id
-			err := readWorkerJSON(pin, workerKey(workerReceipt, key), &receipt)
-			if errors.Is(err, paged.ErrMissing) {
-				var legacy store.Receipt
-				if _, err := readWorkerRow(pin, "receipts", key, &legacy); err != nil {
+	if state := m.exec.planner(); state != nil && state.term == term {
+		for row, host := range state.hosts {
+			clone := *host
+			machines[host.rec.ID], rows[host.rec.ID] = &clone, store.AfterRow(store.Machines, row).Seq
+		}
+	} else {
+		err = m.readFrom(ctx, m.exec.data.ReadTick, func(v *paged.View) error {
+			return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
+				host := new(machine)
+				if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {
 					return err
 				}
-				rounds[id] = legacy.Round
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if receipt.Round == nil {
-				return paged.ErrCorrupt
-			}
-			rounds[id] = receipt.Round.Round
-			return nil
+				if err := host.restoreSample(pin, term, false); err != nil {
+					return err
+				}
+				machines[host.rec.ID], rows[host.rec.ID] = host, store.AfterRow(store.Machines, n).Seq
+				return restoreMachineRound(pin, host)
+			})
 		})
-	})
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	q.mu.Lock()
 	q.machines = machines
@@ -228,7 +310,7 @@ func (m *Member) Tick(ctx context.Context) error {
 		q.bindContact(&host.rec)
 		q.contactMu.Lock()
 		c := q.contacts[id]
-		c.round = rounds[id]
+		c.round = host.round
 		q.contacts[id] = c
 		q.contactMu.Unlock()
 	}
@@ -266,18 +348,16 @@ func (m *Member) Tick(ctx context.Context) error {
 			return fmt.Errorf("tick decision: %w", err)
 		}
 	}
-	// Reconstruct historical recipes on a pinned reader before taking
-	// the returned writer. Planning reads the tail at its actual base.
-	if m.seal != nil && m.exec.observations.Load() == nil {
-		if err := m.bulkRead(ctx, func(v *paged.View) error {
-			return m.exec.readObservations(v, &Queue{})
-		}); err != nil {
-			return err
-		}
-	}
 	now := m.clock.Now()
+	state := m.exec.planner()
 	m.mu.Lock()
-	due := m.planned.IsZero() || now.Sub(m.planned) >= memberPlanEvery
+	interval := memberPlanEvery
+	if state != nil && state.term == term && state.replan {
+		// Leave at least the previous plan's cost to other writers before
+		// accelerating another turn. The regular tick coalesces bursts.
+		interval = min(interval, 2*m.planCost)
+	}
+	due := m.planned.IsZero() || now.Sub(m.planned) >= interval
 	m.mu.Unlock()
 	if !due {
 		return nil
@@ -287,6 +367,7 @@ func (m *Member) Tick(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	m.planned = now
+	m.planCost = m.clock.Now().Sub(now)
 	m.mu.Unlock()
 	return nil
 }

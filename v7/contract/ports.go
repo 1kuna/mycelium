@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+// RequestBodyLimit bounds a JSON control request, including a recovered
+// resident settlement. File contents travel separately through the store.
+const RequestBodyLimit = 64 << 20
+
+// A command can also carry identity fields and framing. A worker that
+// materializes launch metadata for an eval receipt uses the same ceiling.
+const (
+	CommandFieldsLimit = 2 << 20
+	CommandRecordLimit = RequestBodyLimit + CommandFieldsLimit + 3200
+)
+
 // ---- Queue: implemented by package core, called by package api ---------
 
 // Queue is the queue authority. Every method is one short transaction or
@@ -19,13 +30,17 @@ import (
 // Blobs.Stat before taking the lock and recheck the attempt inside it.
 type Queue interface {
 	WorkerAPI
+	PrefetchSource
 
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
+	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
+	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
 	Logs(ctx context.Context, id string, after int64) ([]Log, error)
@@ -33,7 +48,8 @@ type Queue interface {
 
 	// Reads for status, resolve and portability (package api projects them).
 	View(ctx context.Context) (View, error)
-	IdleRelease([]IdleEngine) IdleRelease
+	PreviewReplicas(context.Context, ReplicaPreviewRequest) (ReplicaPreview, error)
+	IdleRelease(context.Context, []IdleEngine) IdleRelease
 	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
 
 	// Extensions and receivers.
@@ -43,10 +59,10 @@ type Queue interface {
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
 	CompletionHeads(ctx context.Context, now time.Time) (heads []CompletionDelivery, nextRetry time.Time, err error)
-	FailedCompletions(ctx context.Context, now time.Time) (int, error)
+	FailedCompletions(ctx context.Context, now time.Time) (WebhookRetries, error)
 	RecordCompletionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 	SubmissionHeads(ctx context.Context, now time.Time) (heads []SubmissionDelivery, oldest *SubmissionDelivery, nextRetry time.Time, err error)
-	FailedSubmissions(ctx context.Context) (int, error)
+	FailedSubmissions(ctx context.Context) (WebhookRetries, error)
 	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
 	// Machines.
@@ -75,9 +91,10 @@ type Queue interface {
 	// history. Standalone starts after the cursor. A term-bound subscription
 	// replays the cursor commit inclusively on reconnect: use (Seq, Index)
 	// to deduplicate a partially delivered commit. The channel closes on
-	// cancellation, queue shutdown or the end of the serving term.
+	// cancellation, queue shutdown or the end of the serving term. Read
+	// the terminal error after the event channel closes.
 	EventSequence() uint64
-	Events(ctx context.Context, after uint64) (<-chan Event, error)
+	Events(ctx context.Context, after uint64) (EventStream, error)
 
 	// Tick runs the clocked decisions (loss, give_up_at, start windows,
 	// retention marking) and a plan pass. The driver calls it; tests call it
@@ -87,6 +104,18 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// Approval for the execution kind at this snapshot. Legacy replicated
+	// placement relies on authored targets and leaves the lookup nil.
+	ApprovedKinds func(project, work string) []string `json:"-"`
+	// A queue-level refusal precedes worker placement for resident stages.
+	PipelineRestriction string `json:"-"`
+	// Qualification waits for these workers' next inventory. A nonempty
+	// list also asks the worker to check specific executables.
+	ToolChecks map[string][]string `json:"-"`
+	// Active route and staging commitments by machine for local resolution.
+	Commitments func() map[string][]JobView `json:"-"`
+	// Immutable estimates as of the last plan, for read-only resolution.
+	Estimator       Estimator `json:"-"`
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
@@ -110,6 +139,19 @@ type Event struct {
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
 	Machine  string    `json:"machine,omitempty"`
+}
+
+type EventStream struct {
+	Events <-chan Event
+	Errors <-chan error // closed before Events, optionally with one terminal error
+}
+
+// Err reports why the stream ended. Call once after Events closes.
+func (s EventStream) Err() error {
+	if s.Errors == nil {
+		return nil
+	}
+	return <-s.Errors
 }
 
 type Receiver struct {
@@ -151,6 +193,17 @@ func (r Receiver) MatchesSubmission(class string) bool {
 	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
 }
 
+// ControlDiskWeight is the Linux share for the queue and the worker's
+// control leaf. It exceeds every attempt and environment-build share.
+const ControlDiskWeight = 1000
+
+// DiskWeight uses JobTier order and preserves the default disk share of
+// 100 or more for production.
+func DiskWeight(class, priority string) int {
+	weights := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
+	return weights[JobTier(class, priority)]
+}
+
 // JobClasses returns the classes accepted on a job spec or subscription.
 func JobClasses() []string {
 	return []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
@@ -177,10 +230,39 @@ type SubmissionDelivery struct {
 	Outcome      WebhookOutcome    `json:"outcome"`
 }
 
+// CompletionWebhook is the completion payload.
+type CompletionWebhook struct {
+	Hold            *Hold        `json:"hold,omitempty"`
+	PieceHolds      []PieceHold  `json:"piece_holds,omitempty"`
+	ID              string       `json:"delivery_id"`
+	Event           string       `json:"event"`
+	JobID           string       `json:"job_id"`
+	State           string       `json:"status"`
+	FinishedAt      *time.Time   `json:"finished_at,omitempty"`
+	ResultReference FileManifest `json:"result_reference"`
+	DiagnosticCode  string       `json:"diagnostic_code,omitempty"`
+	Reason          string       `json:"reason,omitempty"`
+	Next            string       `json:"next,omitempty"`
+}
+
+// CompletionDelivery names the local receiver and the entire wire payload.
 type CompletionDelivery struct {
-	Job     Job
-	Outcome WebhookOutcome
-	Expires time.Time
+	Project      string
+	ReceiverName string
+	Payload      CompletionWebhook
+	Outcome      WebhookOutcome
+	Expires      time.Time
+}
+
+func CompletionID(id string) string { return "job-completion/" + id }
+
+func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
+	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	if j.State == StateFailed {
+		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
+		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
+	}
+	return CompletionDelivery{Project: j.Spec.Project, ReceiverName: j.CompletionTarget, Payload: event, Outcome: outcome, Expires: expires}
 }
 
 // DeliveryFence identifies the exact obligation and receiver selected before a POST.
@@ -269,6 +351,7 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
+	VerifyCheckpoint(ctx context.Context, ref FileRef) (bool, error)
 	// Expired: retention removed these bytes and nothing stored them again.
 	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
@@ -298,6 +381,7 @@ type Stager interface {
 type Staged struct {
 	Bytes uint64            // fetched to this machine for it (cache misses)
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
+	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the
@@ -361,6 +445,7 @@ type Runner interface {
 }
 
 type EvalInputs struct {
+	LaunchSHA256  string       `json:"launch_sha256,omitempty"` // verified launch pin on a replicated queue
 	Machine       string       `json:"machine"`
 	SessionSHA256 string       `json:"session_sha256"`
 	Inventory     string       `json:"inventory"`
@@ -392,6 +477,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
+	DiskWeight      int      // Linux I/O share; zero uses the minimum weight
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -402,9 +488,34 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+	// AuthorizeStart, when set, guards recording and releasing the suspended
+	// supervisor as one handoff. Preparation and teardown run outside it.
+	AuthorizeStart func(func() error) error `json:"-"`
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
+}
+
+// ReleaseSupervisor makes custody durable before giving the supervisor
+// permission to run a job. Pass nil when the transport sends authorization
+// separately after the custody write. A refused handoff leaves it to the
+// caller to stop the supervisor.
+func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
+	handoff := func() error {
+		if s.Record != nil {
+			if err := s.Record(c); err != nil {
+				return err
+			}
+		}
+		if release != nil {
+			return release()
+		}
+		return nil
+	}
+	if s.AuthorizeStart != nil {
+		return s.AuthorizeStart(handoff)
+	}
+	return handoff()
 }
 
 // OverlayStage selects a one-use attachment of the attempt's environment view.
@@ -495,14 +606,25 @@ const CauseExitUnknown = "exit_unknown"
 // 5 s is 60 GiB the stop term would have to keep free.
 const MemoryPeriod = 200 * time.Millisecond
 
+// LinuxPressureWindow is the kernel PSI trigger's notification interval.
+const LinuxPressureWindow = 2 * time.Second
+
+// LinuxPressureStall is the full memory stall within that window that raises
+// a pressure event.
+const LinuxPressureStall = 50 * time.Millisecond
+
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
-	Sample(ctx context.Context, attempts []Process) (Sample, error)
+	// Sample reads memory first and hands it to memory at once, exactly as
+	// Memory would return it. The slower host readings follow and can block
+	// while the caller reads memory again. A failed memory reading returns
+	// its error without the call.
+	Sample(ctx context.Context, attempts []Process, memory func(Sample)) (Sample, error)
 	// Memory is the memory part of a sample: each attempt's reading and the
-	// pools with keep (Sample includes it). The worker takes it alone every
-	// MemoryPeriod while an attempt runs beside a pool the kernel doesn't
-	// contain.
+	// pools with keep. The worker takes it alone every MemoryPeriod while an
+	// attempt runs beside a pool the kernel doesn't contain. Reading memory
+	// consumes the host's pressure event, so callers take one at a time.
 	Memory(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
 	// AllowSleep lets an announced sleep proceed once the worker has sent
@@ -530,12 +652,14 @@ type Environments interface {
 	RecoverBuilds(ctx context.Context) error   // settle incomplete verified image builds at startup
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
-	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
+	Ready(inv Inventory) []string           // keys present and current check verdicts
+	AttemptFailures(inv Inventory) []string // in-memory negative verdicts only, no disk access
 	Evictable
 }
 
 type EnvRequest struct {
 	SharedHost              bool                   // also lower the priority of staging and view helpers
+	DiskWeight              int                    // Linux I/O share of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view
@@ -548,8 +672,10 @@ type EnvRequest struct {
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
+	BuildPhase              func(string)           // fixed phase names only, never installer arguments
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
-	BuildBudget             time.Duration          // outer deadline enforced by the prewarm worker, zero for foreground setup
+	BuildReceipt            func() string          // eligible background receipt to publish with the completed marker
+	BuildRegistryWait       func(bool)             // reports a confirmed upstream server outage while replaying an installer step
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	AttemptOnly             bool                   // all package, image and extension paths belong to PrivateRoot
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
@@ -625,13 +751,15 @@ type Submission struct {
 }
 
 type Overrides struct {
-	Platform   *string
-	Class      *string
-	Deadline   *string
-	Supersedes *string
-	Key        string
-	Args       []string
-	Inputs     map[string]string
+	Platform    *string
+	JobPriority string
+	Preemptible bool
+	Class       *string
+	Deadline    *string
+	Supersedes  *string
+	Key         string
+	Args        []string
+	Inputs      map[string]string
 }
 
 // WorkerTransfer carries versioned data outside the check-in round.

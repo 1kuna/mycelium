@@ -22,12 +22,18 @@ func (c *Client) workerStream(ctx context.Context, path string, in any, dst io.W
 	if err != nil {
 		return err
 	}
-	req := request{method: http.MethodPost, path: path, body: body, stream: true, singleAttempt: true}
+	req := request{method: http.MethodPost, path: path, body: body, singleAttempt: true}
 	return c.exchange(ctx, req, func(resp *http.Response) error {
 		_, err := io.Copy(dst, resp.Body)
 		return err
 	})
 }
+func (c *Client) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	var inputs contract.PrefetchInputs
+	err := c.worker(ctx, "/api/workers/prefetch", r, &inputs)
+	return inputs, err
+}
+
 func (c *Client) FetchLaunch(ctx context.Context, r contract.LaunchRequest, dst io.Writer) error {
 	return c.workerStream(ctx, "/api/workers/launch", r, dst)
 }

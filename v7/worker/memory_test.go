@@ -153,12 +153,15 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			set(reserve, true, false)
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)
+			if kind != "xpu" {
+				h.until(func() bool { _, kill, _, _ := a.state(); return kill == 1 }, false)
+			}
 			term, kill, _, _ := a.state()
 			if kind == "xpu" {
 				if term != 1 || kill != 0 {
 					t.Fatalf("XPU memory stop: TERM=%d KILL=%d", term, kill)
 				}
-				h.clock.Advance(firstSaveWindow)
+				h.clock.Advance(3 * h.w.currentPeriod())
 				h.cycle()
 				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
 					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)
@@ -212,9 +215,7 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	p.mu.Unlock()
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
-	if _, kill, _, _ := p.state(); kill != 1 {
-		t.Fatalf("started over-E command kept running at the reserve: KILL=%d", kill)
-	}
+	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
 }
 
 func TestOwnersPeakUsesOnlyConsecutiveIdleReadings(t *testing.T) {

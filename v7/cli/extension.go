@@ -2,8 +2,7 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,11 +21,8 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/probe"
 )
-
-// checkProject is the project r6.77's extension checks ran under; the check
-// ID is the job's submission key there.
-const checkProject = "extension-check"
 
 // extension is r6.77's `myce extension init|add|list|check`, with its flags,
 // stdout and exit codes. Extensions live in the queue's registry: add
@@ -40,20 +36,16 @@ func extension(ctx context.Context, s stdio, args []string) error {
 		return extensionInit(s, args[1:])
 	}
 	f, a := newFlags(s, "extension "+args[0])
-	f.String("root", "", "accepted for r6.77 compatibility; v7 keeps extensions in the queue's registry")
 	envCache := f.String("environment-cache", "", "the worker's environment cache, for list --gpu (default: installed worker cache)")
-	f.Int64("environment-cache-bytes", 0, "accepted for r6.77 compatibility; the worker sizes its own cache")
+	key := f.String("key", "", "check identity: reuse for retry, change for a fresh check")
 	reserve := f.Bool("reserve", false, "hold the target device for the check alone (GPU checks)")
-	f.String("owner", "", "accepted for r6.77 compatibility")
-	f.String("reason", "extension qualification", "accepted for r6.77 compatibility")
-	lifetime := f.Duration("max-lifetime", 24*time.Hour, "reservation backstop, at most 24h")
 	static := f.Bool("static", false, "validate folder without executing or qualifying")
 	hostID := f.String("host", "", "the host to check on (default: this machine's installed worker)")
 	digest := f.String("digest", "", "require exact extension SHA-256")
 	local := f.Bool("local", false, "validate locally without registering with the queue")
 	platform := f.String("gpu", "", "qualification platform: cpu, cuda, xpu, metal or fake")
 	device := f.String("device", "", "same selector as join --device")
-	timeout := f.Duration("timeout", 10*time.Minute, "check execution time limit per command (excludes waiting to start)")
+	timeout := f.Duration("timeout", 0, "optional check execution deadline (excludes waiting to start)")
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
@@ -77,11 +69,8 @@ func extension(ctx context.Context, s stdio, args []string) error {
 			fmt.Fprintf(s.out, "PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
 			return nil
 		}
-		if *reserve && (*lifetime <= 0 || *lifetime > 24*time.Hour) {
-			return errors.New("--reserve requires a runtime check and --max-lifetime in (0, 24h]")
-		}
 		return extensionCheck(ctx, s, a, checkRequest{selector: f.Arg(0), args: f.NArg(), digest: *digest, host: *hostID,
-			platform: *platform, device: *device, timeout: *timeout, reserve: *reserve})
+			platform: *platform, device: *device, timeout: *timeout, reserve: *reserve, key: *key})
 	default:
 		return errors.New("unknown extension command")
 	}
@@ -179,7 +168,11 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 		}
 		cache = filepath.Join(cfg.CacheRoot, "environments")
 	}
-	id := deviceID(platform, device)
+	inv, err := probe.CurrentInventory(ctx)
+	if err != nil {
+		return err
+	}
+	qualified := env.QualifiedExtensions(cache, platform, deviceID(platform, device), inv)
 	for _, e := range list {
 		if !slices.ContainsFunc(e.Variants, func(v contract.ExtensionVariant) bool {
 			t := v.Target
@@ -188,7 +181,7 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 			continue
 		}
 		r := checkReport{e: e, platform: platform, reason: "check required"}
-		if env.Qualified(cache, e.Digest, platform, id) {
+		if qualified[e.Digest] {
 			r.qualified, r.reason = true, ""
 		}
 		fmt.Fprintln(s.out, r)
@@ -197,10 +190,10 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 }
 
 type checkRequest struct {
-	selector, digest, host, platform, device string
-	args                                     int
-	timeout                                  time.Duration
-	reserve                                  bool
+	selector, digest, host, platform, device, key string
+	args                                          int
+	timeout                                       time.Duration
+	reserve                                       bool
 }
 
 // checkReport is r6.77's extension report line.
@@ -235,8 +228,11 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	if r.platform == "" || r.platform != "cpu" && r.device == "" {
 		return errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
 	}
-	if r.args != 1 || r.timeout <= 0 {
-		return errors.New("check requires --gpu, positive --timeout and name@version")
+	if r.args != 1 {
+		return errors.New("check requires name@version")
+	}
+	if r.timeout < 0 {
+		return errors.New("--timeout must be a positive duration when setting a deadline")
 	}
 	if r.reserve && r.platform == "cpu" {
 		return errors.New("--reserve holds a device; a CPU check shares its host")
@@ -257,30 +253,61 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return err
 	}
 	if e.Name+"@"+e.Version != r.selector {
-		return errors.New("check requires --gpu, positive --timeout and name@version")
+		return errors.New("check requires name@version")
 	}
 	if r.digest != "" && e.Digest != r.digest {
 		return errors.New("FAIL: digest mismatch")
 	}
 	id := deviceID(r.platform, r.device)
-	spec := contract.Spec{Name: "extension-check", Project: checkProject, SubmissionKey: newCheckID(), RequireTarget: true,
+	spec := contract.Spec{Name: "extension-check", Project: contract.ExtensionCheckProject, RequireTarget: true,
 		Extension: r.selector, ExtensionDigest: e.Digest, AllowedMachines: []string{r.host},
-		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}}, WallTime: r.timeout.String(),
+		Targets:         []contract.ExecutionTarget{{Platform: r.platform}},
 		ExclusiveDevice: r.reserve}
 	if r.platform != "cpu" {
 		spec.Needs.GPU = &contract.GPUSelection{Devices: []string{id}}
 		spec.RequirementReasons = map[string]string{"device": "architecture: extension check on this device"}
 	}
-	spec.ExtensionCheck, _ = json.Marshal(map[string]string{"work": "extension:" + e.Name, "timeout": r.timeout.String()})
-	if err := checkTarget(ctx, c, spec, r.host, r.platform); err != nil {
+	check := map[string]string{"work": "extension:" + e.Name}
+	if r.timeout > 0 {
+		spec.WallTime = r.timeout.String()
+		check["timeout"] = spec.WallTime
+	}
+	spec.ExtensionCheck, _ = json.Marshal(check)
+	// Hash the resolved check spec so equivalent CLI invocations replay
+	// the same job. The extension digest also identifies its bundled baseline.
+	identity, err := json.Marshal(spec)
+	if err != nil {
 		return err
+	}
+	if r.key != "" {
+		identity = append(append(identity, 0), r.key...)
+	}
+	spec.SubmissionKey = fmt.Sprintf("check-%x", sha256.Sum256(identity))
+	target, err := checkTarget(ctx, c, spec, r.host, r.platform)
+	if err != nil {
+		return err
+	}
+	if r.reserve {
+		if target.DeviceIdentity == "" {
+			return errors.New("reserved check requires a physical device identity from the queue")
+		}
+		// Keep the original submission key so a remap conflicts on retry
+		// instead of silently starting a second check in the same window.
+		check["device_identity"] = target.DeviceIdentity
+		spec.ExtensionCheck, _ = json.Marshal(check)
 	}
 	report := checkReport{e: e, platform: r.platform}
 	job, err := c.Submit(ctx, spec, "")
 	if err != nil {
 		return err
 	}
-	_, err = waitJobs(ctx, c, []string{job.ID}, func(w contract.WaitState, changed bool) error {
+	if job.State.Terminal() {
+		if r.reserve {
+			return fmt.Errorf("reserved check %s already finished (%s); inspect it with myce status %s or use a new --key for a fresh qualification", job.ID, job.State, job.ID)
+		}
+		fmt.Fprintf(s.out, "Reused completed check %s. Use a new --key for a fresh qualification.\n", job.ID)
+	}
+	_, err = waitJobs(ctx, c, []string{job.ID}, false, func(w contract.WaitState, changed bool) error {
 		return reportHold(s, w, changed)
 	})
 	if err != nil {
@@ -291,7 +318,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, cerr := c.CancelKey(cleanup, checkProject, spec.SubmissionKey); cerr != nil {
+		if _, cerr := c.CancelKey(cleanup, contract.ExtensionCheckProject, spec.SubmissionKey); cerr != nil {
 			return fmt.Errorf("interrupted; cancelling check job %s failed: %w; cancel explicitly: myce cancel %s", job.ID, cerr, job.ID)
 		}
 		return fmt.Errorf("interrupted; cancelled check job %s", job.ID)
@@ -316,16 +343,16 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 
 // checkTarget refuses a check no live machine could take: the host is not
 // enrolled, or has no target of the extension's variants on the platform.
-func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host, platform string) error {
+func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host, platform string) (env.ResolveTarget, error) {
 	var report env.ResolveReport
 	if err := c.Call(ctx, http.MethodPost, "/api/resolve", map[string]any{"spec": spec}, &report); err != nil {
-		return err
+		return env.ResolveTarget{}, err
 	}
 	reasons := []string{}
 	for _, t := range report.Targets {
 		if t.Machine == host && t.Target.Platform == platform {
 			if t.Eligible {
-				return nil
+				return t, nil
 			}
 			reasons = append(reasons, t.Reason)
 		}
@@ -337,11 +364,5 @@ func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host
 	if why := clauses("; ", reasons...); why != "" {
 		msg += ": " + why
 	}
-	return errors.New(msg)
-}
-
-func newCheckID() string {
-	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	return env.ResolveTarget{}, errors.New(msg)
 }

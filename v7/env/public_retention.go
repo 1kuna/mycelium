@@ -91,7 +91,11 @@ func retainedWheelDigests(root, key string) ([]string, error) {
 		if !wheelDigest.MatchString(digest) {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(root, publicWheelDir, digest))
+		path := filepath.Join(root, publicWheelDir, digest)
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			info, err = os.Lstat(path + partialWheel)
+		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}

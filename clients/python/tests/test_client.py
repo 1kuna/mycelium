@@ -112,17 +112,23 @@ class FileTransferTimeoutTests(unittest.TestCase):
                 remaining = int(self.headers["Content-Length"])
                 digest = hashlib.sha256()
                 while remaining:
-                    chunk = self.rfile.read(min(8192, remaining))
+                    # Pace 16 reads over the same nominal 2.56 s. Darwin
+                    # coalesces tiny sleeps in background workers. With 512
+                    # sleeps the already buffered tail alone exceeded idle.
+                    chunk = self.rfile.read(min(256 * 1024, remaining))
                     if not chunk:
                         return
                     digest.update(chunk)
                     remaining -= len(chunk)
-                    time.sleep(0.005)
+                    time.sleep(0.16)
                 received.append(digest.hexdigest())
                 self.send_response(204)
                 self.end_headers()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Bound both sides. A large receive window can acknowledge most of
+        # the upload at once, then go silent while the handler drains it.
+        server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -136,7 +142,7 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
         start = time.monotonic()
         with patch.object(http.client.HTTPConnection, "connect", small_send_buffer):
-            with client._file_request("PATCH", "/upload", body, size=len(body)) as response:
+            with client._file_request("PATCH", "/upload", body) as response:
                 self.assertEqual(response.status, 204)
         self.assertGreater(time.monotonic() - start, client._transfer_idle)
         self.assertEqual(received, [hashlib.sha256(body).hexdigest()])
@@ -267,6 +273,9 @@ class ClientTests(unittest.TestCase):
         with patch.dict(os.environ, session), patch("ssl.OPENSSL_VERSION", "LibreSSL 2.8.3"), patch(
                 "mycelium.installed.installed_authority", side_effect=AssertionError("installed authority read")):
             client = Client.from_installed()
+            for missing in ("MYCE_QUEUE", "MYCE_TOKEN"):
+                with patch.dict(os.environ, {missing: ""}), self.assertRaisesRegex(ValueError, "dev session"):
+                    Client.from_installed()
         self.assertEqual((client.url, client.token, client._authority), ("http://127.0.0.1:9", "dev-session-token", "environment"))
 
     def test_job_reply_old_queue(self):
@@ -776,6 +785,75 @@ else:
         self.assertEqual(self.client.get(job)["state"], "succeeded")
         self.assertFalse((home / "woken").exists())
 
+    def test_run_command_qualifies_once_and_recovers_from_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            project = home / "portable-sdk"
+            project.mkdir()
+            (project / "measure.sh").write_text('read n < number\nprintf "%s %d\\n" "$1" "$((n*n))" > result\n')
+            (home / "number").write_text("7\n")
+            (home / "expected").write_text("a b 49\n")
+            with patch.dict(os.environ, {"HOME": directory, "XDG_CACHE_HOME": str(home / ".cache"),
+                                         "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token}):
+                subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+                subprocess.run(["git", "add", "measure.sh"], cwd=project, check=True)
+                subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                                "commit", "-qm", "measure"], cwd=project, check=True)
+                client = Client(poll_interval=0.05)
+                cli = self.root / "myce"
+                args = ["sh", "measure.sh", "a b"]
+                options = dict(root=project, myce=cli, inputs={"number": "../number"},
+                               references={"result": "../expected"}, needs={"platform": "cpu", "cpu_cores": 1})
+                report = client.run_command(args, mode="resolve", **options)
+                self.assertTrue(report["reference_checked"])
+                self.assertEqual(report["discovery"]["observed"]["inputs"], ["number"])
+                preview = client.run_command(args, mode="resolve", summary=True, **options)
+                self.assertNotIn("discovery", preview)
+                self.assertTrue(any(t["eligible"] and t["machines"] and t["comparison"] == "unverified"
+                                    for t in preview["targets"]))
+                with self.assertRaises(EntryPreparationError) as blocked:
+                    client.run_command(args, mode="resolve", summary=True,
+                                       **{**options, "needs": {"host_memory_gb": 500}})
+                self.assertTrue(any("RAM" in t["reason"] for t in blocked.exception.receipt["targets"]))
+                with self.assertRaises(ValueError):
+                    client.run_command(args, mode="qualify", summary=True, **options)
+                for mode in ("resolve", "qualify"):
+                    with self.assertRaises(EntryPreparationError) as unsafe:
+                        client.run_command(args, mode=mode, priority="low", wait=False, **options)
+                    refusal = unsafe.exception.receipt
+                    self.assertFalse(refusal["targets"])
+                    self.assertIn("--preemptible", refusal["findings"][0]["problem"])
+                self.assertEqual(client.list(project=project.name), [])
+                options.update(priority="low", preemptible=True)
+                outcome = client.run_command(args, mode="qualify", key="example", timeout=60, out=home / "out", **options)
+                self.assertTrue(outcome.ok)
+                self.assertEqual(outcome.job["spec"]["job_priority"], "low")
+                self.assertTrue(outcome.job["spec"]["preemptible"])
+                self.assertEqual(outcome.files["result"].read_bytes(), (home / "expected").read_bytes())
+                self.assertNotIn(directory, json.dumps(outcome.job["spec"]))
+                again = client.run_command(args, mode="qualify", key="example", wait=False, **options)
+                self.assertEqual(again["job_id"], outcome.job["id"])
+                cli_run = subprocess.run([str(cli), "run", "--verified", "--key", "example",
+                                          "--priority", "low", "--preemptible",
+                                          "--needs", "{platform: cpu, cpu_cores: 1}", "--input", "number=../number",
+                                          "--reference", "result=../expected", "--", *args],
+                                         cwd=project, check=True, capture_output=True, text=True, timeout=60)
+                self.assertEqual(json.loads(cli_run.stdout)["job_id"], again["job_id"])
+                self.assertEqual(len(client.list(project=project.name)), 2)  # one trial and one verified job
+                (home / "expected").write_text("wrong\n")
+                with self.assertRaises(EntryPreparationError) as failed:
+                    client.run_command(args, mode="qualify", key="wrong", out=home / "wrong", **options)
+                self.assertEqual(failed.exception.receipt["mismatched"], 1)
+                failure, = failed.exception.receipt["failures"].values()
+                self.assertEqual(failure["target"]["platform"], "cpu")
+                self.assertTrue(failure["machine"] and failure["reason"] and failure["next"])
+                self.assertFalse((home / "wrong").exists())
+                self.assertEqual(len(client.list(project=project.name)), 3)  # rejected after one trial
+                plain = client.run_command(["sh", "-c", "exit 0"], root=project, myce=cli, timeout=60)
+                self.assertTrue(plain.ok)
+                self.assertEqual(plain.files, {})
+                self.assertEqual(len(client.list(project=project.name)), 4)
+
     def test_run_entry_matches_cli_trip(self):
         # #1341: run_entry submits through myce run --entry (same source, key and
         # receipt), then waits, downloads, verifies and detaches on signals.
@@ -805,16 +883,30 @@ entries:
                                      "XDG_CACHE_HOME": str(home / ".cache")}):
             client = Client(self.client.url, poll_interval=0.05)
             myce = self.root / "myce"
-            outcome = client.run_entry(out=project / "accepted", root=project, args=["hello"],
-                                       key="entry-ok", timeout=60, myce=myce)
+            opts = dict(root=project, myce=myce, args=["hello"], inputs={"sample": project / "source/README.txt"})
+            with self.assertRaises(EntryPreparationError) as unsafe:
+                client.run_entry(mode="resolve", summary=True, priority="low", **opts)
+            self.assertEqual(unsafe.exception.receipt["findings"][0]["field"], "job_priority")
+            report = client.run_entry(mode="resolve", **opts)
+            self.assertTrue(any(t["eligible"] for t in report["targets"]))
+            summary = client.run_entry("write", mode="resolve", summary=True, **opts)
+            self.assertTrue(any(t["eligible"] and t["machines"] for t in summary["targets"]))
+            with self.assertRaisesRegex(ValueError, "mode"):
+                client.run_entry("write", mode="qualify", wait=False, **opts)
+            self.assertEqual(client.list(project="python-entry"), [])
+            self.assertFalse((project / ".mycelium/receipts").exists())
+            deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            entry = dict(root=project, args=["hello"], key="entry-ok", myce=myce, class_="deadline", deadline=deadline)
+            outcome = client.run_entry(out=project / "accepted", timeout=60, **entry)
             self.assertTrue(outcome.ok)
+            self.assertEqual(outcome.job["spec"]["deadline"], deadline)
             self.assertEqual(outcome.files["out/result.txt"].read_bytes(), b"hello\n")
             self.assertEqual(outcome.job["spec"]["authoring_origin"], "adapter")
             # The same key is the same job, whether through Python or the CLI.
-            again = client.run_entry(out=project / "again", root=project, args=["hello"],
-                                     key="entry-ok", wait=False, myce=myce)
+            again = client.run_entry(out=project / "again", wait=False, **entry)
             self.assertEqual(again["job_id"], outcome.job["id"])
-            cli = subprocess.run([str(myce), "run", "--queue", client.url, "--entry", "write", "--key", "entry-ok", "--", "hello"],
+            cli = subprocess.run([str(myce), "run", "--queue", client.url, "--entry", "write", "--key", "entry-ok",
+                                  "--class", "deadline", "--deadline", deadline, "--", "hello"],
                                  cwd=project, capture_output=True, text=True, timeout=60)
             self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
             self.assertEqual(json.loads(cli.stdout.splitlines()[-1])["job_id"], outcome.job["id"])

@@ -96,6 +96,7 @@ lists supported scope and deferred work.
   [docs index](docs/START-HERE.md#where-to-go-next) links to adapters, files,
   checkpoints and operations.
 - [Design](docs/design-proposal.md) and [decisions](docs/DECISIONS.md)
+- [Develop and test Mycelium](docs/development.md) from a local checkout.
 - [Agent skill](skills/mycelium/SKILL.md): how a project's agents use Mycelium;
   `myce skill install` installs the copy matching your `myce` release
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -22,22 +23,31 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal    *contract.TerminalSeal
-	exec    *executor
-	config  Config
-	clock   contract.Clock
-	cluster string
-	mu      sync.Mutex
-	opened  readiness
-	contact *Queue
-	sweep   sync.Mutex
-	demand  demandReader
-	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal            *contract.TerminalSeal
+	exec            *executor
+	config          Config
+	clock           contract.Clock
+	cluster         string
+	mu              sync.Mutex
+	opened          readiness
+	contact         *Queue
+	renewals        sync.Mutex
+	legacyProbes    sync.Map
+	legacySlotsOnce sync.Once
+	legacySlots     chan struct{}
+	fileExpiry      sync.Mutex
+	fileReclaimOnce sync.Once
+	fileReclaim     chan struct{}
+	resumeChecks    map[*resumeCheck]struct{}
+	demand          demandReader
+	retentionPass   sync.Mutex
+	retentionPace   retentionPace
+	retentionStatus atomic.Pointer[contract.RecordRetentionHealth]
+	planned         time.Time // start of the last successful plan
+	planCost        time.Duration
 }
 
-// A member plan rebuilds the live image inside the ordered writer. Ticks
-// still run every second for timers and losses; placement waits at most
-// this long, so check-ins keep the writer between plans.
+// Periodic fallback for changes without an explicit placement signal.
 const memberPlanEvery = 5 * time.Second
 
 func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
@@ -48,6 +58,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 		return nil, err
 	}
 	e := newCommandExecutor(data, scratch, alerts, install)
+	e.retentionSource = cfg.ReplicaID
 	owner, err := shared.OpenMember(ctx, cfg, e.program())
 	if err != nil {
 		return nil, err
@@ -57,7 +68,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	// A voter may not read its projection until it joins; it builds the
 	// index in the background and walks every row until then.
 	go func() {
-		if err := e.prime(ctx); err != nil && ctx.Err() == nil {
+		if err := e.prime(ctx, cfg.Clock); err != nil && ctx.Err() == nil {
 			log.Printf("queue: finished-job index not built: %v", err)
 		}
 	}()
@@ -109,11 +120,70 @@ func (m *Member) choices(term uint64, arrival int64) (command.Facts, error) {
 	return f, nil
 }
 
+type pruneReplyKey struct{}
+
+// Decide prepares read-heavy retention work before admission to either writer.
+func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, facts command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if !m.exec.returned {
+		facts.Placement = in.Op.PlacementRevision()
+	}
+	if in.Op != command.Prune || in.Event.Phase != pruneDetached && in.Event.Phase != pruneObservations {
+		if background && (in.Op == command.Prune || in.Op == command.ImportJobHistory) {
+			if err := m.retentionPace.wait(ctx); err != nil {
+				return shared.Candidate{}, m.exec.data.Current(), err
+			}
+		}
+		return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
+	}
+	if in.Event.Phase == pruneDetached {
+		if err := m.exec.ensureRetention(ctx); err != nil {
+			return shared.Candidate{}, m.exec.data.Current(), err
+		}
+	}
+	base, err := m.Barrier(ctx, term)
+	if err != nil {
+		return shared.Candidate{}, base, err
+	}
+	a := adminCommand{event: in.Event}
+	err = a.preparePrune(ctx, m.exec, base)
+	if job, ok := a.value.(*jobExpiry); ok {
+		if reply, ok := ctx.Value(pruneReplyKey{}).(*pruneResult); ok {
+			reply.batch = job
+		}
+		if err == nil {
+			job.logFindings()
+		}
+	}
+	if err != nil {
+		return shared.Candidate{}, base, err
+	}
+	var empty pruneResult
+	if empty.emptyScan(a.value) {
+		raw, err := json.Marshal(empty)
+		return shared.Candidate{Result: raw}, base, err
+	}
+	if background {
+		if err := m.retentionPace.wait(ctx); err != nil {
+			return shared.Candidate{}, base, err
+		}
+	}
+	ctx = context.WithValue(ctx, preparedPrune{}, preparedPrune{base, a.value})
+	return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
+}
+
 func (m *Member) request(ctx context.Context, req command.Request, body any, arrival int64, background bool, project func(*paged.View, decisionReceipt, *paged.Root) error) error {
+	if !background {
+		m.retentionPace.beginRequest()
+		defer m.retentionPace.endRequest()
+	}
 	term := m.LeaderTerm()
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
+	if resume, ok := body.(resumeInput); ok && resume.term != term {
+		return shared.ErrUnavailable
+	}
+
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
 		if err != nil {
@@ -127,26 +197,40 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 		}
 		req.Body, req.Length = bytes.NewReader(raw), int64(len(raw))
 	}
+	var generation uint64
 	var buf bytes.Buffer
 	in, err := command.Capture(&buf, req)
 	if err != nil {
 		return err
 	}
-	generation, err := m.verify(ctx, req.Op, body)
-	if err != nil {
-		return err
+	if req.Op != command.Resume {
+		generation, err = m.verify(ctx, req.Op, body)
+		if err != nil {
+			return err
+		}
 	}
+	start := m.clock.Now()
 	facts, err := m.choices(term, arrival)
 	if err != nil {
 		return err
 	}
 	facts.Generation = generation
 	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
+	var reply *paged.ReplyRead
+	if project != nil {
+		ctx, reply = paged.WithReplyRead(ctx, req.Op == command.Checkin || req.Op == command.Complete)
+		defer reply.Close()
+	}
 	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
+	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
+		stats := m.exec.data.Stats()
+		d := candidate.Timing
+		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d allocated_bytes=%d reusable_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.AllocatedBytes, stats.ReusableBytes, stats.PinnedBytes, stats.Readers)
+	}
 	if err != nil || project == nil {
 		return err
 	}
-	return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+	return reply.Read(ctx, func(v *paged.View) error {
 		if m.LeaderTerm() != term || v.Root() != root {
 			return shared.ErrUnavailable
 		}
@@ -180,6 +264,12 @@ func (m *Member) SetSetting(ctx context.Context, key string, value []byte) error
 	req := command.Request{Op: command.SetSetting, First: key, Body: bytes.NewReader(value), Length: int64(len(value))}
 	return m.request(ctx, req, nil, 0, false, nil)
 }
+
+func (m *Member) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
+	return m.exec.WatchCheckin(id)
+}
+
+func (m *Member) WakeCheckin(id contract.WorkerSession) { m.exec.WakeCheckin(id) }
 
 func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	if m.seal != nil && c.TerminalGeneration != m.seal.Generation {
@@ -326,16 +416,27 @@ func (m *Member) SetParity(ctx context.Context, p contract.ParityApproval, remov
 func (m *Member) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	out := []contract.ParityApproval{}
 	err := m.read(ctx, func(v *paged.View) error {
-		return planRows(v, store.Parity, func(pin *paged.View, row int64) error {
-			var p contract.ParityApproval
-			if err := readWorkerJSON(pin, store.Column(store.Parity, row, "data"), &p); err != nil {
-				return err
-			}
-			out = append(out, p)
-			return nil
-		})
+		var err error
+		out, err = readApprovals(v)
+		return err
 	})
 	return out, err
+}
+
+func readApprovals(v *paged.View) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	for after := (paged.Key{}); ; {
+		row, more, err := store.NextRow(v, store.Parity, after)
+		if err != nil || !more {
+			return out, err
+		}
+		var p contract.ParityApproval
+		if err := readWorkerJSON(v, store.Column(store.Parity, row, "data"), &p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+		after = store.AfterRow(store.Parity, row)
+	}
 }
 
 var _ contract.WorkerAPI = (*Member)(nil)
@@ -350,6 +451,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	switch op {
 	case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas:
 		return m.verifySubmission(ctx, body.(contract.SubmitRequest))
+	case command.PipelineSettle:
+		return m.verifyPipelineSettlement(ctx, body.(contract.PipelineSettlement))
 	case command.Complete:
 		files, field = resultFiles(body.(contract.AttemptResult)), "outputs"
 	case command.PublishCheckpoint:
@@ -376,17 +479,21 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	default:
 		return 0, nil
 	}
-	// Settlement can renew earlier checkpoint files even when this result
-	// adds no outputs. Fence those renewals against the same read position.
+	// Bind the new outputs or checkpoint to the read position used for
+	// verification. Earlier manifests transfer through durable retention cursors.
 	var seq uint64
-	if err := m.read(ctx, func(v *paged.View) error {
+	read := m.exec.data.ReadControl
+	if op == command.Complete {
+		read = m.exec.data.ReadWorker
+	}
+	if err := m.readFrom(ctx, read, func(v *paged.View) error {
 		seq = v.Root().Sequence
 		// The executor still checks the semantic digest and attempt fence.
 		// An acknowledged retry can arrive after its files have expired.
 		switch r := body.(type) {
 		case contract.AttemptResult:
 			id := completePrefix + store.AttemptID(r.Ref)
-			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil, m.clock.Now())
 			if err != nil {
 				return err
 			}

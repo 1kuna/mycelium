@@ -16,10 +16,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// firstSave is a saving job's stop grace before its first measured save
-// (spec §2.5).
-const firstSave = 15 * time.Minute
-
 type planner struct{}
 
 // New returns the planner.
@@ -30,16 +26,61 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p.placeRanked()
 	p.settle()
 	p.prefetch()
-	p.out.Idle = p.idle(p.advise())
+	p.out.Idle, p.out.DeviceFits = p.idle(p.advise())
 	p.replicaDevices()
 	return p.out
+}
+
+// PreviewReplicas runs the same ranked pass as admission. Record each
+// proposed child's route before charging its own resources. No stops,
+// preparations, claims or grants leave this pass.
+func PreviewReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
+	p := newPass(&s)
+	proposed := s.Jobs[len(s.Jobs)-count:]
+	quotes := make([]contract.ReplicaQuote, count)
+	for i, j := range proposed {
+		p.jobs[j.ID].quote = &quotes[i]
+	}
+	p.placeRanked()
+	for i, j := range proposed {
+		quotes[i].Reason = p.out.Reasons[j.ID]
+		switch quotes[i].Reason.Code {
+		case contract.ReasonProjectLimit, contract.ReasonReleasing:
+			// A recheck deadline is not a forecast of resource release.
+			quotes[i].WaitUS = nil
+		}
+	}
+	for _, st := range p.out.Starts {
+		if q := p.jobs[st.Job].quote; q != nil {
+			q.Ready = true
+		}
+	}
+	return quotes
+}
+
+func (p *pass) quote(r *route) {
+	q := r.j.quote
+	if q == nil {
+		return
+	}
+	q.Machine, q.Devices, q.Variant = r.m.v.ID, r.devices, r.vi
+	q.MissingBytes = r.est.MissingBytes
+	q.Service = p.serviceTime(r)
+	if wait := p.routeWait(r); wait != contract.Unknown {
+		us := wait.Microseconds()
+		q.WaitUS = &us
+	}
+	if r.est.Setup != contract.Unknown {
+		us := r.est.Setup.Microseconds()
+		q.SetupUS = &us
+	}
 }
 
 func (p *pass) placeRanked() {
 	p.stopForMemory()
 	for _, j := range p.order {
 		p.place(j)
-		if p.drain != nil && (p.drain.probes < 0 || len(p.drain.best) > 0) {
+		if p.drain != nil && (!p.drain.current() || len(p.drain.best) > 0) {
 			p.drain.head = j.v.ID
 			return
 		}
@@ -47,7 +88,6 @@ func (p *pass) placeRanked() {
 }
 
 type pass struct {
-	fits          fitIndex
 	drain         *drainSearch
 	claims        []*fence
 	s             *contract.Snapshot
@@ -60,14 +100,18 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
+	shadowRoom    map[*machine]*shadowRoom
 }
 
 type job struct {
-	v       *contract.JobView
-	rank    rankKey
-	yield   *fence // room owed to the named waiter while choosing this job's route
-	started *route
-	here    map[string]contract.Reason // what blocks it on each machine
+	quote    *contract.ReplicaQuote
+	v        *contract.JobView
+	rank     rankKey
+	yield    *fence // room owed to the named waiter while choosing this job's route
+	started  *route
+	active   *holder  // current attempt supplying downstream forecasts
+	shadow   []*route // qualified routes, independent of provisional charges
+	position int
 }
 
 func newPass(s *contract.Snapshot) *pass {
@@ -81,7 +125,7 @@ func newPass(s *contract.Snapshot) *pass {
 	}
 	for i := range s.Jobs {
 		jv := &s.Jobs[i]
-		j := &job{v: jv, rank: p.rankOf(jv), here: map[string]contract.Reason{}}
+		j := &job{v: jv, rank: p.rankOf(jv)}
 		p.jobs[jv.ID] = j
 		switch {
 		case jv.State.Terminal():
@@ -92,7 +136,8 @@ func newPass(s *contract.Snapshot) *pass {
 		}
 	}
 	slices.SortFunc(p.order, func(a, b *job) int { return a.rank.compare(b.rank) })
-	for _, j := range p.order {
+	for i, j := range p.order {
+		j.position = i
 		p.out.Ranked = append(p.out.Ranked, j.v.ID)
 	}
 	for i := range s.Machines {
@@ -107,9 +152,17 @@ func newPass(s *contract.Snapshot) *pass {
 }
 
 func (p *pass) countRunning(j *contract.JobView, delta int) {
-	p.running[j.Project] += delta
+	countSlot(p.running, j.Project, delta)
 	if j.Group != "" {
-		p.group[j.Group] += delta
+		countSlot(p.group, j.Group, delta)
+	}
+}
+
+func countSlot(slots map[string]int, id string, delta int) {
+	if count := slots[id] + delta; count != 0 {
+		slots[id] = count
+	} else {
+		delete(slots, id)
 	}
 }
 
@@ -144,8 +197,7 @@ func (p *pass) releaseBy(a *contract.RunningAttempt, jv *contract.JobView, allow
 }
 
 // grace is the planned stop allowance. Work that does not save gets one
-// control window to exit. Saving adds its measured save time, or uses the
-// first-save allowance before any measurement.
+// control window to exit. Saving adds its measured save time when known.
 func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Duration {
 	// A draining replica stops accepting work on SIGTERM. Allow its last
 	// bounded request to complete before the ordinary exit allowance.
@@ -160,7 +212,7 @@ func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Dura
 			return save + p.allowance(a.Machine)
 		}
 	}
-	return firstSave
+	return contract.FirstSaveGrace
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait
@@ -181,6 +233,12 @@ func (p *pass) upstreamBy(j *job) time.Time {
 	pj := p.jobs[j.v.Upstream]
 	if pj == nil || pj.v.Running == nil {
 		return p.next
+	}
+	if !pj.v.LegacyPlan {
+		if pj.active == nil {
+			return p.next
+		}
+		return maxTime(p.next, pj.active.end)
 	}
 	best := contract.Unknown
 	for k, e := range pj.v.Estimates {

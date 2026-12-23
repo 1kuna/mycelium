@@ -28,6 +28,7 @@ type record struct {
 	Ref                   contract.AttemptRef       `json:"ref"`
 	Session               string                    `json:"session"` // the worker session the queue holds it under
 	Launch                contract.Launch           `json:"launch"`
+	LaunchProofSHA256     string                    `json:"launch_proof_sha256,omitempty"`
 	Dirs                  contract.AttemptDirs      `json:"dirs"`
 	Granted               time.Time                 `json:"granted"`
 	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
@@ -49,8 +50,9 @@ type record struct {
 	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
-	LogBase int64                   `json:"log_base,omitempty"`
-	Result  *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
+	LogBase     int64                   `json:"log_base,omitempty"`
+	Result      *contract.AttemptResult `json:"result,omitempty"`       // set once settled, before delivery
+	ExitReceipt string                  `json:"exit_receipt,omitempty"` // runtime record to collect after journaling Result
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
@@ -230,37 +232,30 @@ func environmentViewsRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "environment-views")
 }
 
-func hasImageSetup(l contract.Launch) bool {
-	return l.Extension != nil && (l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages())
-}
-
 func (w *worker) prepareReplay(a *attempt) bool {
-	if a.launch.Check || hasImageSetup(a.launch) {
-		release := a.recoveredHold
+	if release := a.recoveredHold; release != nil {
 		a.recoveredHold = nil
-		if release != nil {
-			defer release()
-		}
-		if !w.retryCustody(a, func() error {
-			if a.launch.Check && !a.rec.JournalsQualification {
-				if err := w.checkLegacyQualification(a); err != nil {
-					return err
-				}
-			}
-			if err := env.FinishRecoveredPreparation(qualificationRoot(a.dirs), w.cfg.Runner); err != nil {
-				return err
-			}
-			return env.FinishRecoveredPreparation(environmentViewsRoot(a.dirs), w.cfg.Runner)
-		}) {
-			return false
-		}
+		defer release()
 	}
+	grant := w.privateReplayGrant(a)
 	reset := a.dirs.Root
 	if a.rec.PrivateData {
 		// Keep the private installer journal until Prepare or end settles it.
 		reset = a.dirs.Work
 	}
 	return w.retryCustody(a, func() error {
+		// A GPU extension can qualify locally even when the queue last
+		// saw a warm host. Check both journals before removing any tree.
+		if !a.rec.JournalsQualification && (a.launch.Check || a.launch.Extension != nil && len(a.launch.Devices) > 0) {
+			if err := w.checkLegacyQualification(a); err != nil {
+				return err
+			}
+		}
+		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
+			if err := env.FinishRecoveredPreparation(w.ctx, root, w.cfg.Runner, grant); err != nil {
+				return err
+			}
+		}
 		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 			return err
 		}
@@ -527,7 +522,7 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || rec.Launch.Extension != nil) {
 			images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
@@ -645,6 +640,11 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
+			if weighted, ok := proc.(interface{ SetDiskWeight(int) error }); ok {
+				if err := weighted.SetDiskWeight(contract.DiskWeight(rec.Launch.Class, rec.Launch.Priority)); err != nil {
+					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
+				}
+			}
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.
@@ -668,6 +668,9 @@ func (w *worker) recover(ctx context.Context) error {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
+		if a.proc != nil {
+			w.beginDeviceUse(a, false)
+		}
 		w.wg.Add(1)
 		go func() {
 			if release := holds[rec.Ref]; release != nil {

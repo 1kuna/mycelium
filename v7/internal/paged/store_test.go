@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,13 @@ func update(t *testing.T, s *Store, fn func(*Batch) error) {
 	t.Helper()
 	base := s.Current()
 	if err := s.Update(t.Context(), base, Position{base.Index + 1, 1, base.Sequence + 1}, fn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func prepareIndex(t *testing.T, s *Store) {
+	t.Helper()
+	if err := s.PrepareIndex(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -303,12 +311,29 @@ func TestPagedDropsReaderBehindWrites(t *testing.T) {
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('x')) })
 	s.limits.PinnedBytes = 2 * length
+	replyCtx, reply := WithReplyRead(ctx, false)
+	defer reply.Close()
+	s.CaptureReply(replyCtx)
 	err := s.Read(ctx, func(v *View) error {
 		for i := range 2 {
 			update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('y'+byte(i))) })
+			if i == 1 {
+				if cause := context.Cause(v.Context()); !errors.Is(cause, ErrBusy) {
+					t.Errorf("publication left stale reader context usable: %v", cause)
+				}
+				if stats := s.Stats(); stats.PinnedBytes != 0 || stats.Current[response] != streamBytes {
+					t.Errorf("drop must release the pin and retain the active read buffer: %+v", stats)
+				}
+			}
 			if err := s.Read(ctx, func(v *View) error { return v.Copy(key, io.Discard) }); err != nil {
 				return fmt.Errorf("head reader %d: %w", i, err)
 			}
+		}
+		if err := reply.Read(ctx, func(*View) error {
+			t.Error("dropped reply entered its read callback")
+			return nil
+		}); !errors.Is(err, ErrBusy) {
+			t.Errorf("read started after its pin was dropped: %v", err)
 		}
 		return v.Copy(key, io.Discard)
 	})
@@ -320,6 +345,44 @@ func TestPagedDropsReaderBehindWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkValue(t, s, key, strings.Repeat("z", length))
+}
+
+// Only what a published generation added can sit beside a pinned one.
+// Writes that never published, and a copy the store already had, must not
+// push a reader out.
+func TestPagedUnpublishedWritesKeepReaders(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx := t.Context()
+	const length = 4 * PageSize
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('x')) })
+	s.limits.PinnedBytes = 5 * length
+	failed := errors.New("abandoned")
+	err := s.Read(ctx, func(v *View) error {
+		for range 3 {
+			base := s.Current()
+			err := s.Update(ctx, base, Position{base.Index + 1, 1, base.Sequence + 1}, func(b *Batch) error {
+				if err := b.Put(Key{Space: Fact, Owner: 2}, 0, length, pattern('y')); err != nil {
+					return err
+				}
+				return failed
+			})
+			if !errors.Is(err, failed) {
+				return fmt.Errorf("abandoned update: %w", err)
+			}
+		}
+		for i := range 3 {
+			update(t, s, func(b *Batch) error { return b.Put(Key{Space: Fact, Owner: 3 + uint64(i)}, 0, length, pattern('x')) })
+		}
+		if stats := s.Stats(); stats.PinnedBytes != length {
+			return fmt.Errorf("pin accounting: %+v", stats)
+		}
+		return v.Copy(key, io.Discard)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkReleased(t, s)
 }
 
 func TestPagedSubscription(t *testing.T) {
@@ -348,6 +411,47 @@ func TestPagedSubscription(t *testing.T) {
 	checkReleased(t, s)
 }
 
+func TestPagedSubscriptionResumesWithinCommit(t *testing.T) {
+	cfg := limits
+	cfg.Lifetime = 100 * time.Millisecond
+	s, err := Open(t.TempDir(), cluster, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first := Key{Space: Event, Seq: 1, Ordinal: 0}
+	second := Key{Space: Event, Seq: 1, Ordinal: 1}
+	update(t, s, func(b *Batch) error {
+		if err := put(b, first, "first"); err != nil {
+			return err
+		}
+		return put(b, second, "second")
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var firstCount, secondCount int
+	cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(readCtx context.Context, _ *View, row Record) (bool, error) {
+		switch row.Key {
+		case first:
+			firstCount++
+			return true, nil
+		case second:
+			secondCount++
+			if secondCount == 1 {
+				<-readCtx.Done()
+				return false, readCtx.Err()
+			}
+			return false, nil
+		default:
+			return false, ErrCorrupt
+		}
+	})
+	if err != nil || cursor != second || firstCount != 1 || secondCount != 2 {
+		t.Fatalf("cursor %+v, first %d, second %d, error %v", cursor, firstCount, secondCount, err)
+	}
+	checkReleased(t, s)
+}
+
 func checkReleased(t *testing.T, s *Store) {
 	t.Helper()
 	stats := s.Stats()
@@ -370,13 +474,47 @@ func TestPagedAdmission(t *testing.T) {
 		if n > 0 {
 			return s.Read(ctx, func(*View) error { return read(n - 1) })
 		}
-		if err := s.Read(ctx, func(*View) error { return nil }); !errors.Is(err, ErrBusy) {
+		// A bulk reader past the quota waits for a slot instead of being
+		// refused; control reads still pass.
+		waiting, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer stop()
+		if err := s.Read(waiting, func(*View) error { return nil }); errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("bulk quota: %v", err)
 		}
-		return s.read(ctx, false, func(*View) error { return nil })
+		return s.ReadControl(ctx, func(*View) error { return nil })
 	}
 	if err := read((poolSize - controlReserve) / streamBytes); err != nil {
 		t.Fatal(err)
+	}
+	checkReleased(t, s)
+
+	// A waiting reader runs as soon as a slot frees.
+	slots := (poolSize - controlReserve) / streamBytes
+	hold, held := make(chan struct{}), make(chan struct{}, slots)
+	done := make(chan error, slots)
+	for range slots {
+		go func() {
+			done <- s.Read(ctx, func(*View) error { held <- struct{}{}; <-hold; return nil })
+		}()
+	}
+	for range slots {
+		<-held
+	}
+	queued := make(chan error, 1)
+	go func() { queued <- s.Read(ctx, func(*View) error { return nil }) }()
+	select {
+	case err := <-queued:
+		t.Fatalf("read ran past a full pool: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(hold)
+	if err := <-queued; err != nil {
+		t.Fatalf("waiting reader: %v", err)
+	}
+	for range slots {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 	checkReleased(t, s)
 	base := s.Current()
@@ -412,6 +550,33 @@ func TestPagedAdmission(t *testing.T) {
 	checkReleased(t, s)
 }
 
+func TestCancelledInputTransaction(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.InputStep(ctx, s.Current(), func(v *View) error {
+		v.readPool().SetMaxOpenConns(1)
+		cancel()
+		// Getting the only connection back proves database/sql has already
+		// rolled the step back before its next statement.
+		conn, err := v.readPool().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var n int
+		err = v.step.Tx.QueryRow("SELECT 1").Scan(&n)
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("rollback: %v", err)
+		}
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("input error: %v", err)
+	}
+	checkReleased(t, s)
+}
+
 func TestPagedPrivateStep(t *testing.T) {
 	t.Run("read-only command input", func(t *testing.T) {
 		s := open(t, t.TempDir())
@@ -442,6 +607,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		ctx := t.Context()
 		key := Key{Space: Fact, Owner: 1}
 		update(t, s, func(b *Batch) error { return put(b, key, "original") })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("stream"))}
 		src := io.NewSectionReader(strings.NewReader("payload"), 0, 7)
 		run := func(b *Batch, c *Cursor) (bool, error) {
@@ -452,10 +618,10 @@ func TestPagedPrivateStep(t *testing.T) {
 			}
 			return true, b.Put(key, 0, 7, src)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run); err != nil {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
 			t.Fatalf("unreserved input: %v", err)
 		}
 		if n, err := src.Seek(0, io.SeekCurrent); err != nil || n != 0 {
@@ -467,6 +633,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		ctx := t.Context()
 		key := Key{Space: Fact, Owner: 1}
 		update(t, s, func(b *Batch) error { return put(b, key, "one") })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("mixed"))}
 		run := func(extra bool) func(*Batch, *Cursor) (bool, error) {
 			return func(b *Batch, c *Cursor) (bool, error) {
@@ -494,13 +661,13 @@ func TestPagedPrivateStep(t *testing.T) {
 				return true, nil
 			}
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run(true)); err != nil {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run(true)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run(true)); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run(true)); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
 			t.Fatalf("over-budget step published: %v", err)
 		}
-		if seal, _, err := s.Step(ctx, binding, 0, run(false)); err != nil || seal.Steps != 2 {
+		if seal, _, err := s.StepIndexed(ctx, binding, 0, run(false)); err != nil || seal.Steps != 2 {
 			t.Fatalf("retry: %+v %v", seal, err)
 		}
 		if stats := s.Stats(); stats.StepReads != 32 || stats.StepWrites != 32 {
@@ -536,12 +703,13 @@ func TestPagedPrivateStep(t *testing.T) {
 		src, out := Key{Space: Column, Owner: 1}, Key{Space: Fragment, Owner: 2}
 		value := strings.Repeat("x", 65*PageSize+17)
 		update(t, s, func(b *Batch) error { return put(b, src, value) })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("compose"))}
 		run := func(b *Batch, c *Cursor) (bool, error) {
 			return b.Compose(c, out, Part{Text: "prefix"}, Part{Key: src}, Part{Text: "suffix"})
 		}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, run)
+			seal, done, err := s.StepIndexed(ctx, binding, 0, run)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -572,6 +740,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			}
 			return put(b, other, prefix+`","name":"after!"}`)
 		})
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("rebind"))}
 		run := func(b *Batch, c *Cursor) (bool, error) {
 			if c.Scan.Offset != 0 {
@@ -583,7 +752,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			return done, err
 		}
 		for step := range 3 {
-			_, _, err := s.Step(t.Context(), binding, 0, run)
+			_, _, err := s.StepIndexed(t.Context(), binding, 0, run)
 			if step < 2 && err != nil || step == 2 && !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("step %d: %v", step, err)
 			}
@@ -596,6 +765,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		key := Key{Space: Column, Owner: 1}
 		data := `{"large":"` + strings.Repeat("x", 65*PageSize) + `","name":"match"}`
 		update(t, s, func(b *Batch) error { return put(b, key, data) })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("scan"))}
 		var offset int64
 		run := func(b *Batch, c *Cursor) (bool, error) {
@@ -632,7 +802,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			return true, put(b, key, "matched")
 		}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, run)
+			seal, done, err := s.StepIndexed(ctx, binding, 0, run)
 			if err != nil || s.Current() != binding.Base {
 				t.Fatalf("private scan: %v", err)
 			}
@@ -654,6 +824,7 @@ func TestPagedPrivateStep(t *testing.T) {
 	s := open(t, dir)
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return put(b, key, "original") })
+	prepareIndex(t, s)
 	base := s.Current()
 	binding := Binding{Base: base, Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("request"))}
 	advance := func(b *Batch, c *Cursor) (bool, error) {
@@ -661,11 +832,11 @@ func TestPagedPrivateStep(t *testing.T) {
 		return true, put(b, key, "replaced")
 	}
 	ctx := t.Context()
-	if seal, done, err := s.Step(ctx, binding, 0, advance); err != nil || done || seal.Steps != 1 {
+	if seal, done, err := s.StepIndexed(ctx, binding, 0, advance); err != nil || done || seal.Steps != 1 {
 		t.Fatalf("clone: %+v %v", seal, err)
 	}
 	interrupted := errors.New("interrupted")
-	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		if _, err := advance(b, c); err != nil {
 			return false, err
 		}
@@ -680,12 +851,12 @@ func TestPagedPrivateStep(t *testing.T) {
 	if err := s.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		return false, b.Put(key, 0, 64*PageSize+1, pattern(0))
 	}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("over-budget step: %v", err)
 	}
-	partial, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	partial, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		var got bytes.Buffer
 		if err := b.View().Copy(key, &got); err != nil {
 			return false, err
@@ -701,16 +872,21 @@ func TestPagedPrivateStep(t *testing.T) {
 	if err := s.Publish(ctx, binding, partial); err == nil {
 		t.Fatal("published unfinished work")
 	}
-	if _, err := s.db.Exec("UPDATE pages SET data=? WHERE object=(SELECT object FROM facts JOIN private_work USING(gen) WHERE k=?)", []byte("corrupt!"), key.bytes()); err != nil {
+	digest := sha256.Sum256([]byte("replaced"))
+	res, err := s.db.Exec("UPDATE pages SET data=? WHERE object=(SELECT id FROM objects WHERE digest=?)", []byte("corrupt!"), digest[:])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("corrupted %d private pages: %v", n, err)
+	}
+	if _, _, err := s.StepIndexed(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("accepted corrupt private value: %v", err)
 	}
 	if _, err := s.db.Exec("UPDATE private_work SET state=zeroblob(length(state))"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("accepted corrupt checkpoint: %v", err)
 	}
 	checkValue(t, s, key, "original")
@@ -720,18 +896,65 @@ func TestPagedPrivateStep(t *testing.T) {
 }
 func TestBarrierResolvesInterruptedPreparation(t *testing.T) {
 	ctx := t.Context()
-	s := open(t, t.TempDir())
+	dir := t.TempDir()
+	s := open(t, dir)
 	update(t, s, func(*Batch) error { return nil })
-	binding := Binding{Base: s.Current(), Next: Position{2, 2, 2}, Command: sha256.Sum256([]byte("unfinished"))}
-	if _, done, err := s.Step(ctx, binding, 0, func(*Batch, *Cursor) (bool, error) { return true, nil }); err != nil || done {
-		t.Fatalf("initial step %v %v", done, err)
+	prepareIndex(t, s)
+	key := Key{Space: Fact, Owner: 1}
+	prepare := func(term uint64, value string) (Binding, Seal) {
+		t.Helper()
+		base := s.Current()
+		binding := Binding{Base: base, Next: Position{base.Index + 1, term, base.Sequence + 1}, Command: sha256.Sum256([]byte(value))}
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+				return true, put(b, key, value)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				return binding, seal
+			}
+		}
 	}
-	if err := s.Update(ctx, binding.Base, Position{2, 3, 1}, func(*Batch) error { return nil }); err != nil {
+	committed, seal := prepare(2, "committed")
+	if err := s.Publish(ctx, committed, seal); err != nil {
 		t.Fatal(err)
 	}
-	if scalar(t, s, "SELECT count(*) FROM private_work") != 0 {
-		t.Fatal("barrier retained interrupted preparation")
+	abandoned, seal := prepare(2, "abandoned")
+	if err := s.Confirm(ctx, abandoned, seal); err != nil {
+		t.Fatal(err)
 	}
+	base := abandoned.Base
+	unfinished := Binding{Base: base, Next: Position{base.Index + 1, 2, base.Sequence + 1}, Command: sha256.Sum256([]byte("unfinished"))}
+	if _, done, err := s.StepIndexed(ctx, unfinished, 0, func(*Batch, *Cursor) (bool, error) { return true, nil }); err != nil || done {
+		t.Fatalf("initial step %v %v", done, err)
+	}
+	gen := scalar(t, s, "SELECT gen FROM active")
+	want := base
+	want.Position = Position{base.Index + 1, 3, base.Sequence}
+	if err := s.ApplyBarrier(ctx, base, want.Position); err != nil {
+		t.Fatal(err)
+	}
+	if s.Current() != want || gen >= 0 || scalar(t, s, "SELECT gen FROM active") != gen {
+		t.Fatal("barrier changed the indexed generation or published the wrong root")
+	}
+	if scalar(t, s, "SELECT count(*) FROM private_work") != 0 || scalar(t, s, "SELECT count(*) FROM confirmations") != 0 {
+		t.Fatal("barrier retained private work or confirmations for the previous position")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if s.Current() != want {
+		t.Fatal("barrier root did not survive reopen")
+	}
+	checkValue(t, s, key, "committed")
+	successor, seal := prepare(3, "successor")
+	if err := s.Publish(ctx, successor, seal); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "successor")
 }
 
 func TestConfirmedRecovery(t *testing.T) {
@@ -740,12 +963,13 @@ func TestConfirmedRecovery(t *testing.T) {
 	s := open(t, dir)
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return put(b, key, "old") })
+	prepareIndex(t, s)
 	base := s.Current()
 	stage := func(term uint64, value string) (Binding, Seal) {
 		t.Helper()
 		binding := Binding{Base: base, Next: Position{2, term, 2}, Command: sha256.Sum256([]byte(value))}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) { return true, put(b, key, value) })
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) { return true, put(b, key, value) })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -808,4 +1032,83 @@ func TestPagedCancelledWritersKeepStoreWritable(t *testing.T) {
 		cancel()
 	}
 	update(t, s, func(b *Batch) error { return put(b, Key{Space: Fact, Owner: 1 << 40}, "final") })
+}
+
+func TestPagedBulkReaderPool(t *testing.T) {
+	s := open(t, t.TempDir())
+	k := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return put(b, k, "committed") })
+	// Occupy the writer and one read connection. Both direct and bounded
+	// reads must still complete against the committed generation.
+	ctx, cancel := context.WithTimeout(t.Context(), limits.Lifetime)
+	defer cancel()
+	writer, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := s.Save(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Read(ctx, (*View).Verify); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.readers.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	read := func(v *View) error {
+		var got bytes.Buffer
+		if err := v.Copy(k, &got); err != nil {
+			return err
+		}
+		if got.String() != "committed" {
+			return ErrCorrupt
+		}
+		return nil
+	}
+	if err := s.InputStep(ctx, s.Current(), read); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReadControl(ctx, read); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Read(ctx, func(v *View) error {
+		if err := read(v); err != nil {
+			return err
+		}
+		return v.ReadStep(read)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestReadBackupExcludesWriter(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	var busy, frames, done int
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &done); err != nil || busy != 0 || frames != 0 {
+		t.Fatal("checkpoint", busy, frames, err)
+	}
+	err := ReadBackup(t.Context(), dir, func(*View) error {
+		t.Fatal("read a live projection with empty WAL")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "stopped projection") {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = ReadBackup(t.Context(), dir, func(*View) error {
+		if writer, err := Open(dir, cluster, limits); err == nil {
+			writer.Close()
+			t.Fatal("writer entered during rehearsal")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open(t, dir)
 }

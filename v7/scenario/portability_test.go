@@ -69,6 +69,24 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 			t.Fatalf("missing corroborated idle capacity: %+v", block)
 		}
 	}
+	rawIdle, _ := call("status", "--sections", "idle")
+	var report struct {
+		Idle struct {
+			Slots []struct{ Machine, Slot, Job, Owner, Next string }
+		}
+	}
+	if err := json.Unmarshal([]byte(rawIdle), &report); err != nil {
+		t.Fatal(err)
+	}
+	actions := map[string]string{}
+	for _, slot := range report.Idle.Slots {
+		if slot.Job == j.ID && slot.Owner == "consumer" {
+			actions[slot.Machine+"/"+slot.Slot] = slot.Next
+		}
+	}
+	if !strings.Contains(actions["cpu-b/cpu"], "targeting cpu") || !strings.Contains(actions["mac-c/metal:0"], "targeting metal") {
+		t.Fatalf("idle slot guidance: %s", rawIdle)
+	}
 	statusText, _ := call("status", j.ID)
 	wait, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}})
 	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
@@ -165,5 +183,109 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 			!strings.Contains(out.String(), "blocks mac-b") || strings.Contains(out.String(), "without a reason") != tc.unreasoned {
 			t.Fatalf("%s: status exited %d with stdout %q, stderr %q", tc.spec.Name, code, out.String(), stderr.String())
 		}
+	}
+}
+
+func TestFleetHealthRetainsOpportunityOnOccupiedCard(t *testing.T) {
+	f := newFleet(t, smallGPU, smallGPU)
+	spare := f.machine("small-gpu-a")
+	full := f.machine("small-gpu-b")
+	on := func(name string, memory float64, host string) contract.Spec {
+		s := gpu(name, memory)
+		s.Needs.HostMemoryGB = 2
+		s.AllowedMachines = []string{host}
+		return s
+	}
+	shared := f.submit(on("sharing-card", 2, spare.id))
+	holder := f.submit(on("holding-card", 16, full.id))
+	f.until("both CUDA cards in use", func() bool { return spare.runs(shared.ID) && full.runs(holder.ID) })
+	call := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		flags := append([]string{args[0], "--queue", f.srv.URL, "--token", f.token}, args[1:]...)
+		if code := cli.Main(flags, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("CLI exit %d, stdout %q, stderr %q", code, &stdout, &stderr)
+		}
+		return stdout.String()
+	}
+	health := func(args ...string) contract.HealthReport {
+		t.Helper()
+		var report contract.HealthReport
+		if err := json.Unmarshal([]byte(call(append([]string{"health"}, args...)...)), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	liveSlot := func(job string) bool {
+		t.Helper()
+		var status struct {
+			Idle struct {
+				Slots []struct{ Machine, Slot, Job string }
+			}
+		}
+		if err := json.Unmarshal([]byte(call("status", "--sections", "idle")), &status); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range status.Idle.Slots {
+			if s.Machine == spare.id && s.Slot == "cuda:0" && s.Job == job {
+				return true
+			}
+		}
+		return false
+	}
+	row := func(report contract.HealthReport) contract.MachineHealth {
+		t.Helper()
+		for _, m := range report.Machines {
+			if m.ID == spare.id {
+				return m
+			}
+		}
+		t.Fatalf("missing %s in %+v", spare.id, report.Machines)
+		return contract.MachineHealth{}
+	}
+	wait := on("waiting-for-holder", 4, full.id)
+	wait.Project = "waiting-project"
+	waiter := f.submit(wait)
+	f.wait(6 * time.Second)
+	if j := f.job(waiter.ID); j.State != contract.StateQueued || !spare.runs(shared.ID) {
+		t.Fatalf("fixture did not leave demand waiting beside an occupied card: %s", j.State)
+	}
+	report := health("--json")
+	current := row(report)
+	if report.IdleHoursScope != contract.IdleHoursCurrentPlan || current.Idle.Opportunity <= 0 ||
+		len(current.IdleObserved) != 1 || current.IdleObserved[0].Slot != "cuda:0" ||
+		!current.IdleObserved[0].Last.After(current.IdleObserved[0].First) ||
+		slices.ContainsFunc(current.Devices, func(d contract.DeviceFit) bool { return d.Slot == "cuda:0" }) {
+		t.Fatalf("missing evidence on the occupied card: %+v; allocation %+v; status %s",
+			current, spare.attempt(shared.ID).launch, call("status", "--sections", "idle,jobs"))
+	}
+	if !liveSlot(waiter.ID) {
+		t.Fatal("live idle snapshot missing waiting job")
+	}
+	if err := full.exit(holder.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("waiting job starts after holder releases", full.runsAny(waiter.ID))
+	f.restart()
+	f.tick()
+	if liveSlot(waiter.ID) {
+		t.Fatal("live idle snapshot still shows released demand")
+	}
+	history := row(health("--json"))
+	if history.Idle != (contract.IdleHours{}) || len(history.IdleObserved) != 1 ||
+		!history.IdleObserved[0].First.Equal(current.IdleObserved[0].First) ||
+		history.IdleObserved[0].Last.Before(current.IdleObserved[0].Last) {
+		t.Fatalf("released wait lost its historical observations: %+v", history)
+	}
+	if text := call("health"); !strings.Contains(text, "cuda:0 had spare room, but a missing variant or restrictive pin blocked placement.") ||
+		!strings.Contains(text, "current-plan idle device or CPU pool hours") || !strings.Contains(text, "Historical idle and planner defect hours are unknown.") {
+		t.Fatalf("health text: %s", text)
+	}
+	scoped := row(health("--project", wait.Project, "--json"))
+	if len(scoped.IdleObserved) != 0 || scoped.Idle.Opportunity <= 0 {
+		t.Fatalf("project report lost its own hours or exposed fleet observations: %+v", scoped)
+	}
+	if unrelated := health("--project", "unrelated", "--json"); len(unrelated.Machines) != 0 {
+		t.Fatalf("other project's evidence exposed: %+v", unrelated.Machines)
 	}
 }

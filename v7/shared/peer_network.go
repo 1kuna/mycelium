@@ -24,7 +24,6 @@ type peerRoute struct {
 	peerEndpoint
 	identity peerIdentity
 	writer   atomic.Pointer[peerWriter]
-	ready    chan struct{}
 }
 
 type peerNetwork struct {
@@ -32,6 +31,17 @@ type peerNetwork struct {
 	cancel context.CancelFunc
 	routes map[uint64]*peerRoute
 	limits peerLimits
+}
+
+func (n *peerNetwork) checkinSpillReady() bool {
+	protocol := checkinSpillProtocol(controlPeer)
+	for _, route := range n.routes {
+		w := route.writer.Load()
+		if w == nil || w.sockets.control.ConnectionState().NegotiatedProtocol != protocol {
+			return false
+		}
+	}
+	return true
 }
 
 func newPeerNetwork(ctx context.Context, cluster [16]byte, member uint64, certificate tls.Certificate, peers []peerEndpoint, limits peerLimits) (*peerNetwork, error) {
@@ -47,7 +57,7 @@ func newPeerNetwork(ctx context.Context, cluster [16]byte, member uint64, certif
 		if _, err := identity.tlsConfig(controlPeer, true); err != nil {
 			return nil, err
 		}
-		routes[peer.member] = &peerRoute{peerEndpoint: peer, identity: identity, ready: make(chan struct{})}
+		routes[peer.member] = &peerRoute{peerEndpoint: peer, identity: identity}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &peerNetwork{ctx, cancel, routes, limits}, nil
@@ -67,8 +77,7 @@ func (n *peerNetwork) connect(driver *asyncDriver, r *peerRoute, server bool) {
 		defer r.listen.Close()
 	}
 	for n.ctx.Err() == nil {
-		ctx, cancel := context.WithTimeout(n.ctx, n.limits.progress)
-		sockets, err := r.identity.pair(ctx, server, driver.boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
+		sockets, err := r.identity.pair(n.ctx, n.limits.progress, server, driver.boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
 			var c *net.TCPConn
 			if server {
 				until, _ := ctx.Deadline()
@@ -98,7 +107,6 @@ func (n *peerNetwork) connect(driver *asyncDriver, r *peerRoute, server bool) {
 			}
 			return c, nil
 		})
-		cancel()
 		if err == nil {
 			if server {
 				reader := peerReader{r.identity, sockets, n.limits, driver}
@@ -106,11 +114,6 @@ func (n *peerNetwork) connect(driver *asyncDriver, r *peerRoute, server bool) {
 			} else {
 				w := newPeerWriter(r.identity, n.limits, sockets, driver.owner.member.files)
 				r.writer.Store(w)
-				select {
-				case <-r.ready:
-				default:
-					close(r.ready)
-				}
 				w.run(n.ctx)
 				r.writer.Store(nil)
 				select {
@@ -161,13 +164,4 @@ func (n *peerNetwork) reply(id transferID, ack confirmation) error {
 	return w.reply(ack)
 }
 
-// Only the boot probe uses Node's legacy transport signature. Lack of
-// admission leaves the voter fenced until its next successful probe.
-func (n *peerNetwork) Send(to uint64, data []byte) {
-	var m pb.Message
-	if len(data) <= maxAppendFrame && m.Unmarshal(data) == nil && m.Term == 0 && m.To == to {
-		n.send(m)
-	}
-}
-
-func (n *peerNetwork) Disconnect() { n.cancel() }
+func (n *peerNetwork) disconnect() { n.cancel() }

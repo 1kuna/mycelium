@@ -17,22 +17,27 @@ import (
 // store so old pins and interrupted conversion can coexist with staging.
 func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
 	return s.stage(ctx, base, next, nil, false, func(b *Batch) error {
-		if err := b.flushSeed(); err != nil {
-			return err
-		}
-		defer func() {
-			if b.seed != nil {
-				b.seed.Rollback()
-			}
-		}()
-		if err := fn(b); err != nil {
-			return err
-		}
-		if b.err != nil {
-			return b.err
-		}
-		return b.commitSeed()
+		return b.writeBatches(PageSize, fn)
 	})
+}
+
+func (b *Batch) writeBatches(unit int64, fn func(*Batch) error) error {
+	b.batchUnit = unit
+	if err := b.flushSeed(); err != nil {
+		return err
+	}
+	defer func() {
+		if b.seed != nil {
+			b.seed.Rollback()
+		}
+	}()
+	if err := fn(b); err != nil {
+		return err
+	}
+	if b.err != nil {
+		return b.err
+	}
+	return b.commitSeed()
 }
 
 func (b *Batch) commitSeed() error {
@@ -45,9 +50,8 @@ func (b *Batch) commitSeed() error {
 	return nil
 }
 
-// Seed conversion writes only an unpublished generation. Group small
-// objects into bounded durable transactions instead of syncing every
-// object, page, digest and reference individually.
+// Seed conversion and snapshot install write unpublished generations. A
+// durable transaction groups objects, payload pages, digests and references.
 func (b *Batch) flushSeed() error {
 	if b.seed != nil {
 		if err := b.commitSeed(); err != nil {
@@ -56,13 +60,33 @@ func (b *Batch) flushSeed() error {
 	}
 	var err error
 	b.seed, err = b.store.db.BeginTx(b.ctx, nil)
-	b.remaining = StepPages
+	b.remaining = StepPages * PageSize / b.batchUnit
 	return err
+}
+
+func (b *Batch) reserveBatch(size int64) error {
+	if b.seed == nil {
+		return nil
+	}
+	unit := b.batchUnit
+	if unit == 0 {
+		// An atomic catch-up uses its caller's transaction throughout.
+		return nil
+	}
+	units := 1 + max(0, size-1)/unit
+	if b.remaining < units && b.remaining != StepPages*PageSize/unit {
+		if err := b.flushSeed(); err != nil {
+			return b.fail(err)
+		}
+	}
+	b.remaining -= units
+	return nil
 }
 
 // View is local to the batch and observes its earlier edits.
 func (b *Batch) View() *View {
-	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	meter, _ := b.ctx.Value(readMeterKey{}).(*ReadMeter)
+	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}, meter: meter}
 	if b.seed != nil {
 		v.seed = b
 	}
@@ -73,24 +97,24 @@ func (b *Batch) View() *View {
 func (v *View) Seek(key Key) (Record, error) {
 	if v.gen.id < 0 {
 		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, false)
-		return r, err
+		return v.meterRecord(r, err)
 	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
-	return r, err
+	return v.meterRecord(r, err)
 }
 
 // Predecessor includes equality and never walks the expiry backlog.
 func (v *View) Predecessor(key Key) (Record, error) {
 	if v.gen.id < 0 {
 		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, true)
-		return r, err
+		return v.meterRecord(r, err)
 	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
  WHERE gen=? AND k<=? ORDER BY k DESC LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
-	return r, err
+	return v.meterRecord(r, err)
 }
 
 // Last finds the greatest rowid in a table without walking earlier rows.
@@ -117,22 +141,28 @@ func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) 
 			if err := v.ctx.Err(); err != nil {
 				return err
 			}
-			dir := filepath.Dir(s.lock.Name())
-			current, err := os.Stat(dir)
-			if err != nil || !os.SameFile(current, s.dir) {
-				return errors.Join(ErrBase, err)
-			}
-			file, err := os.Lstat(filepath.Join(dir, "projection.db"))
-			if err != nil || !os.SameFile(file, s.file) {
-				return errors.Join(ErrBase, err)
-			}
-			return nil
+			return s.CheckCustody()
 		}
 		if err := check(); err != nil {
 			return err
 		}
 		return fn(v, check)
 	})
+}
+
+// CheckCustody checks the paths our process lock and SQLite handles were
+// opened against. Call it before publishing an external image of a pin.
+func (s *Store) CheckCustody() error {
+	dir := filepath.Dir(s.lock.Name())
+	current, err := os.Stat(dir)
+	if err != nil || !os.SameFile(current, s.dir) {
+		return errors.Join(ErrBase, err)
+	}
+	file, err := os.Lstat(filepath.Join(dir, "projection.db"))
+	if err != nil || !os.SameFile(file, s.file) {
+		return errors.Join(ErrBase, err)
+	}
+	return nil
 }
 
 // Verify recomputes the logical root and checks the bytes behind every
@@ -142,7 +172,7 @@ func (v *View) Verify() error {
 		return ErrBase
 	}
 	g := generation{id: v.gen.id, Root: Root{Cluster: v.gen.Cluster, Version: v.gen.Version, Position: v.gen.Position}}
-	if err := v.store.measure(v.ctx, &g); err != nil {
+	if err := v.store.measure(v.ctx, v.sql(), &g); err != nil {
 		return err
 	}
 	if g.Root != v.Root() {
@@ -150,14 +180,14 @@ func (v *View) Verify() error {
 	}
 	var cursor Key
 	for {
-		r, object, err := v.store.next(v.ctx, v.gen.id, cursor)
+		r, object, err := nextRecord(v.ctx, v.sql(), v.gen.id, cursor)
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		first, err := v.store.first(v.ctx, v.gen.id, object)
+		first, err := firstKey(v.ctx, v.sql(), v.gen.id, object)
 		if err != nil {
 			return err
 		}
@@ -173,17 +203,17 @@ func (v *View) Verify() error {
 // BindWriter records the externally verified terminal root once. The
 // binding is local and never travels to another member in a snapshot.
 func (s *Store) BindWriter(ctx context.Context, expected Root) error {
-	return s.bindWriter(ctx, expected, true)
+	return s.bindWriter(ctx, expected, expected, true)
 }
 
 // RetireWriter transfers the original application in place after a quorum
 // signed its exact applied root. Unlike an export there was no copy to
 // verify. The role marker prevents this projection from voting again.
 func (s *Store) RetireWriter(ctx context.Context, expected Root) error {
-	return s.bindWriter(ctx, expected, false)
+	return s.bindWriter(ctx, expected, expected, false)
 }
 
-func (s *Store) bindWriter(ctx context.Context, expected Root, verifyCopy bool) error {
+func (s *Store) bindWriter(ctx context.Context, expected, seal Root, verifyCopy bool) error {
 	return s.Freeze(ctx, func(v *View, check func() error) error {
 		if expected != v.Root() || expected.Index == 0 {
 			return ErrBase
@@ -200,7 +230,7 @@ func (s *Store) bindWriter(ctx context.Context, expected Root, verifyCopy bool) 
 		if err != nil {
 			return err
 		}
-		raw, _ := binary.Append(nil, binary.BigEndian, expected)
+		raw, _ := binary.Append(nil, binary.BigEndian, seal)
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -263,14 +293,35 @@ func OpenWriter(dir string, limits Limits, seal Root) (*Store, error) {
 	if seal.Index == 0 || seal.Version != Format {
 		return nil, ErrBase
 	}
-	s, err := openStore(dir, seal.Cluster, limits, &seal)
+	s, err := openStore(dir, seal.Cluster, limits, &seal, false)
 	if err != nil {
 		return nil, err
 	}
-	current := s.Current()
-	if current.Index < seal.Index || current.Term != seal.Term || current.Sequence < seal.Sequence ||
-		current.Index-seal.Index != current.Sequence-seal.Sequence || current.Index == seal.Index && current != seal {
+	if !s.Current().FollowsWriterSeal(seal) {
 		return nil, errors.Join(ErrBase, s.Close())
 	}
 	return s, nil
+}
+
+// FollowsWriterSeal checks the position rules of a retired single writer.
+// The caller must authenticate the terminal seal separately.
+func (r Root) FollowsWriterSeal(seal Root) bool {
+	return seal.Index != 0 && r.Cluster == seal.Cluster && r.Version == Format && seal.Version == Format &&
+		r.Term == seal.Term && r.Index >= seal.Index && r.Sequence >= seal.Sequence &&
+		r.Index-seal.Index == r.Sequence-seal.Sequence && (r.Index != seal.Index || r == seal)
+}
+
+// RestoreWriter builds an isolated projection from a complete image.
+// The recovered head may advance the independently supplied terminal seal.
+func (s *Store) RestoreWriter(ctx context.Context, in io.Reader, head, seal Root) error {
+	if s.Current().Index != 0 || !head.FollowsWriterSeal(seal) {
+		return ErrBase
+	}
+	if err := s.InstallCommitted(ctx, in, head); err != nil {
+		return err
+	}
+	if err := s.PrepareIndex(ctx); err != nil {
+		return err
+	}
+	return s.bindWriter(ctx, head, seal, false)
 }

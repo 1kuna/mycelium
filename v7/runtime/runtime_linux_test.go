@@ -3,8 +3,11 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +18,75 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 )
+
+func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
+	body, err := os.ReadFile("/bin/true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(t.TempDir(), "supervisor")
+	if err := os.WriteFile(exe, body, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.OpenFile(exe, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	cmd := exec.CommandContext(t.Context(), exe)
+	_, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	var failure *contract.CauseError
+	if cmd.Process != nil || !errors.Is(err, syscall.ETXTBSY) || !errors.As(err, &failure) ||
+		failure.Cause.Code != contract.CauseSupervisorExecutableBusy {
+		t.Fatalf("expected a pre-custody sharing conflict: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(t.Context(), exe).Run(); err != nil {
+		t.Fatalf("execute after the writer released the file: %v", err)
+	}
+}
+
+func TestCgroupKillReportsBlockedDrain(t *testing.T) {
+	for _, state := range []string{"D", "R"} {
+		t.Run(state, func(t *testing.T) {
+			g := &cgroupGroup{path: t.TempDir()}
+			events := filepath.Join(g.path, "cgroup.events")
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(events, "populated 1\n")
+			write(filepath.Join(g.path, "cgroup.threads"), "42\n")
+			var scans int
+			err := g.waitKilled(func(tid int) ([]string, error) {
+				if tid != 42 {
+					t.Fatalf("unexpected cgroup thread %d", tid)
+				}
+				scans++
+				if scans == 3 {
+					write(events, "populated 0\n")
+				}
+				fields := make([]string, 20)
+				fields[0], fields[19] = state, "123"
+				return fields, nil
+			})
+			if state == "D" && (!errors.Is(err, errDrainBlocked) || scans != 2) {
+				t.Fatalf("unchanged blocked threads: %d scans, error %v", scans, err)
+			}
+			if state == "R" && (err != nil || scans != 3) {
+				t.Fatalf("runnable thread should reach actual exit: %d scans, error %v", scans, err)
+			}
+		})
+	}
+}
 
 func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 	proc := t.TempDir()
@@ -103,7 +173,8 @@ func TestBusyExecutableIsAHostFailure(t *testing.T) {
 				t.Helper()
 				exit := waitExitOf(t, p, 10*time.Second)
 				c := exit.Cause
-				if c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+				if c == nil || c.Class != "host" || c.Code != "launch_busy" ||
+					!strings.Contains(c.Reason, syscall.ETXTBSY.Error()) || strings.Contains(c.Reason, path) {
 					t.Fatalf("busy %s: %+v", role, c)
 				}
 				if got := output.String(); got != "mycelium: "+c.Code+": "+c.Reason+"\n" {
@@ -214,6 +285,132 @@ func TestLegacyReleaseCgroupProof(t *testing.T) {
 	}
 }
 
+func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
+	owner := unix.Stat_t{Gid: uint32(os.Getegid()), Mode: unix.S_IFREG | 0640, Nlink: 1}
+	if !operatorProof(owner) {
+		t.Fatal("rejected a private operator attestation")
+	}
+	owner.Uid = 1000
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-owned attestation")
+	}
+	owner.Uid, owner.Mode = 0, unix.S_IFREG|0660
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-writable attestation")
+	}
+	groups, root := t.TempDir(), t.TempDir()
+	grant := time.Now().Add(-time.Minute)
+	step := filepath.Join(root, ".myce-build-step.json")
+	if err := os.WriteFile(step, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := plan{Ref: contract.AttemptRef{Job: "env-ABCD1234"}, Dirs: contract.AttemptDirs{Root: root, Work: root}, KernelGroup: true}
+	writePlan := func() {
+		t.Helper()
+		b, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planPath(root), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePlan()
+	r := &Runner{}
+	var proof []byte
+	boot := time.Now().Add(time.Minute)
+	check := func(want bool) {
+		t.Helper()
+		if got := r.priorBuildExited(t.Context(), groups, step, grant, boot, proof); got != want {
+			t.Fatalf("exit proof = %v, want %v", got, want)
+		}
+	}
+	check(false)
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attest := func(bootID string) {
+		t.Helper()
+		data, err := os.ReadFile(planPath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"boot_id": bootID, "granted": grant, "step": step, "plan_sha256": fmt.Sprintf("%x", sha256.Sum256(data)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof = raw
+	}
+	attest("different-boot")
+	check(false)
+	attest(strings.TrimSpace(string(id)))
+	check(true)
+	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second), proof) {
+		t.Fatal("accepted a same-boot journal")
+	}
+	group := filepath.Join(groups, "old-slice", attemptCgroup(p.Ref))
+	if err := os.MkdirAll(group, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"1", "unknown", "0"} {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.events"), []byte("populated "+state+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(state == "0")
+	}
+	other := filepath.Join(groups, "attempt-env-unattributed-0")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "cgroup.events"), []byte("populated 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.RemoveAll(other); err != nil {
+		t.Fatal(err)
+	}
+	p.KernelGroup = false
+	writePlan()
+	check(false)
+	attest(strings.TrimSpace(string(id)))
+	check(false)
+	p.KernelGroup = true
+	p.Dirs.Root = t.TempDir()
+	writePlan()
+	attest(strings.TrimSpace(string(id)))
+	check(false)
+	p.Dirs.Root = root
+	checkLayout := func(isolated bool, work string, want bool) {
+		t.Helper()
+		p.Policy.IsolatedBuild, p.Dirs.Work = isolated, work
+		writePlan()
+		attest(strings.TrimSpace(string(id)))
+		check(want)
+	}
+	wheel := filepath.Join(root, "work", "build")
+	checkLayout(false, wheel, false)
+	checkLayout(true, root, false)
+	checkLayout(true, filepath.Dir(wheel), false)
+	checkLayout(true, wheel, true)
+	for _, work := range []string{filepath.Join(root, "main-extension-cache"), filepath.Join(root, "envs-v2", "key", ".myce-extension", "example@1")} {
+		p.Members = []member{{Dir: work, Env: []string{contract.EnvExtensionCache + "=" + work}}}
+		checkLayout(false, work, true)
+		checkLayout(false, work+"-other", false)
+	}
+	outside := t.TempDir()
+	p.Members = []member{{Dir: outside, Env: []string{contract.EnvExtensionCache + "=" + outside}}}
+	checkLayout(false, outside, false)
+	p.Members = nil
+	checkLayout(false, root, true)
+	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestAttemptInheritsOOMScore(t *testing.T) {
 	for _, score := range []int{500, 1000} {
 		t.Run(strconv.Itoa(score), func(t *testing.T) {
@@ -302,6 +499,84 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	return g
 }
 
+func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
+	slice := t.TempDir()
+	queue := filepath.Join(slice, "myce-queue.service")
+	worker := filepath.Join(slice, workerLeaf)
+	production := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "production", Attempt: 1}))
+	install := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "env-build"}))
+	leaf := filepath.Join(production, limitLeaf)
+	initial := "default 100"
+	for _, group := range []string{slice, queue, worker, production, leaf, install} {
+		if err := os.MkdirAll(group, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(group, "io.weight"), []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := setQueueDiskWeight(queue, filepath.Base(queue)); err != nil {
+		t.Fatal(err)
+	}
+	if err := setQueueDiskWeight(slice, filepath.Base(queue)); err != nil {
+		t.Fatal(err)
+	}
+	setWorkerDiskWeight(slice, worker)
+	setWorkerDiskWeight(slice, install)
+	if err := (&cgroupGroup{path: leaf}).setDiskWeight(contract.DiskWeight("production", "urgent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&cgroupGroup{path: install}).setDiskWeight(contract.DiskWeight("experiment", "normal")); err != nil {
+		t.Fatal(err)
+	}
+	for group, want := range map[string]string{
+		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 120", leaf: initial, install: "default 2",
+	} {
+		path := filepath.Join(group, "io.weight")
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+		}
+	}
+	withoutIO := t.TempDir()
+	if err := (&cgroupGroup{path: withoutIO}).setDiskWeight(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(withoutIO, "io.weight")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing controller created a weight file: %v", err)
+	}
+}
+
+func TestBuildVolumeCommandStartsInWeightedGroup(t *testing.T) {
+	slice := testSlice()
+	if slice == "" {
+		t.Skip("needs a delegated cgroup v2 slice with io")
+	}
+	r := &Runner{cfg: Config{Slice: slice}}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	slice = r.host.(linuxHost).slice
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("slice does not delegate io to its children")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := exec.CommandContext(t.Context(), "cat", "/proc/self/cgroup")
+	cmd.Stdout = &out
+	if err := r.RunBuildVolumeCommand(cmd, contract.DiskWeight("experiment", "normal")); err != nil {
+		t.Fatal(err)
+	}
+	group := filepath.Join(slice, "env-volume-io-2")
+	if want := "0::" + strings.TrimPrefix(group, cgroupRoot); strings.TrimSpace(out.String()) != want {
+		t.Fatalf("volume command cgroup = %q; want %q", out.String(), want)
+	}
+	data, err := os.ReadFile(filepath.Join(group, "io.weight"))
+	if first, _, _ := strings.Cut(string(data), "\n"); err != nil || first != "default 2" {
+		t.Fatalf("volume command io.weight = %q, %v", data, err)
+	}
+}
+
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
 // the worker keep running.
 func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
@@ -313,6 +588,21 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	sibling := start(t, r, spec(t, "sleep 30"))
 	if c := sibling.Custody(); !strings.HasPrefix(c.Group, "cgroup:") {
 		t.Fatalf("custody group %q", c.Group)
+	}
+	urgent := spec(t, "sleep 30")
+	urgent.DiskWeight = contract.DiskWeight("test", "urgent")
+	prod := spec(t, "sleep 30")
+	prod.DiskWeight, prod.Background = contract.DiskWeight("production", "low"), true
+	for p, want := range map[contract.Process]string{
+		sibling: "default 1", start(t, r, urgent): "default 3", start(t, r, prod): "default 100",
+	} {
+		weight, err := os.ReadFile(filepath.Join(strings.TrimPrefix(p.Custody().Group, "cgroup:"), "io.weight"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // the slice has no io controller
+		}
+		if first, _, _ := strings.Cut(string(weight), "\n"); err != nil || first != want {
+			t.Fatalf("io.weight %q, %v; want %q", weight, err, want)
+		}
 	}
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
@@ -515,7 +805,7 @@ ctypes.CDLL(None).pthread_exit(None)
 
 // Force exactly one successor between each /proc listing and SIGSTOP. At
 // most one process can fork, and it only does so at the test's request.
-func TestKillBoundsPerpetualForks(t *testing.T) {
+func TestKillWaitsForForkingSessionToDrain(t *testing.T) {
 	s := spec(t, `exec perl -e '
 		while (1) {
 			open F, ">ready" or die $!; close F;
@@ -568,23 +858,27 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 	g.mu.Unlock()
 
 	result := make(chan error, 1)
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(2200 * time.Millisecond)
 	defer timer.Stop()
 	go func() { result <- p.Kill() }()
 	select {
 	case err := <-result:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Kill while successors are still being born returned %v", err)
-		}
-		select {
-		case <-p.finished:
-			t.Error("reported a completed attempt with a live successor")
-		default:
-		}
+		close(stop)
+		t.Fatalf("Kill returned while the session could still fork: %v", err)
+	case <-p.finished:
+		close(stop)
+		t.Fatal("reported a completed attempt with a live successor")
 	case <-timer.C:
-		t.Error("Kill did not return within the teardown bound")
 	}
 	close(stop)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Kill did not return after the session stopped forking")
+	}
 	waitExitOf(t, p, 10*time.Second)
 	if generations < 2 {
 		t.Errorf("only %d generations forked", generations)

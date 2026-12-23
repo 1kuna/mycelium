@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Built environment images are ordinary blobs. A small record names the
@@ -100,19 +101,16 @@ func (s *Store) environmentImage(ctx context.Context, path string) (contract.Env
 
 // createOnce writes path unless it exists, atomically.
 func createOnce(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".myce-*.tmp")
-	if err != nil {
+	return localfs.PublishTemp(path, ".myce-*.tmp", func(tmp *os.File) error {
+		_, err := tmp.Write(data)
 		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err = errors.Join(err, tmp.Close()); err != nil {
+	}, func(from, to string) error {
+		err := os.Link(from, to)
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
 		return err
-	}
-	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, fs.ErrExist) {
-		return err
-	}
-	return nil
+	})
 }
 
 // GetEnvironmentImage reads the record for id: a published image, whose

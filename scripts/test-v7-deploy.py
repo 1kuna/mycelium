@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,212 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 
+def fake_publish(cfg, out, version, ledger, target):
+    artifacts = [dict(file=name, sha256=digest) for name, digest in target['artifacts'].items()]
+    (out / 'release.json').write_text(json.dumps(dict(manifest=dict(version=version, artifacts=artifacts))))
+
+
 class ReleaseTests(unittest.TestCase):
+    def test_resume_after_lost_approval_and_offline_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(ledger=tmp, publisher_url="https://example.test")
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+            versions = []
+            def build(out, version, targets=deploy.TARGETS):
+                versions.append(version)
+                (out / "myce-linux-amd64").write_bytes(b"worker")
+
+            def status(*_):
+                inv = dict(kind=dict(os="linux", arch="amd64"),
+                           binary_sha256=deploy.hashlib.sha256(b"worker").hexdigest(),
+                           worker_service="pending: Delegate=memory cpu -> Delegate=memory cpu io")
+                rows = [dict(id=name, fresh=name=="busy" or len(versions)==3,
+                             inventory=inv, release=dict(version=versions[0])) for name in ("busy","away")]
+                return dict(queue_release=versions[0], machines=rows)
+
+            lost = subprocess.CalledProcessError(1, ["approve"])
+            approve = Mock(side_effect=[lost, "ok", "ok"])
+            def run(*args):
+                if "--verify-only" not in args:
+                    return approve(*args)
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
+                                check_release=Mock(return_value=[]), publish=fake_publish,
+                                selection=Mock(return_value=dict(darwin=[],linux={},windows=[])),
+                                status=status, run=run), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
+                    deploy.deploy(cfg, 1)
+                self.assertEqual(deploy.deploy(cfg, 1), 1)
+                receipt = Path(tmp) / versions[0] / "receipt.json"
+                partial = json.loads(receipt.read_text())
+                self.assertTrue(partial["online_converged"])
+                self.assertEqual([m["binary"] for m in partial["machines"]], ["current", "offline"])
+                self.assertTrue(all(m["service"].startswith("pending") for m in partial["machines"]))
+                self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual(len(set(versions)), 1)
+                self.assertTrue(json.loads(receipt.read_text())["all_converged"])
+                self.assertTrue(all("--standalone-only" in call.args for call in approve.call_args_list))
+
+
+    def test_offline_queue_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'retired.json').touch()
+            (root / 'projection').mkdir()
+            with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
+                conn.executescript("CREATE TABLE active(gen,singleton); INSERT INTO active VALUES(1,1); "
+                                   "CREATE TABLE generations(id,root); INSERT INTO generations VALUES(1,'old');")
+            binary = root / 'myce'
+            events = root / 'events'
+            binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
+            binary.chmod(0o755)
+            candidate = b"""#!/bin/sh
+if test "$1" = version; then echo '{"version":"new"}'; exit 0; fi
+test "$1 $2 $3" = "queue upgrade --apply" || exit 4
+test -x "$4/myce" || exit 5
+cat >/dev/null
+cat "$4/result" >> "$4/events"
+if test "$(cat "$4/result")" -eq 0 || test "$(cat "$4/result")" -eq 7; then
+  python3 - "$4/projection/projection.db" <<'PYTHON'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as conn:
+    conn.execute("UPDATE generations SET root='new'")
+PYTHON
+fi
+exit "$(cat "$4/result")"
+"""
+            def service(action):
+                return ['sh', '-c', 'echo "$1" >> "$2"', 'sh', action, str(events)]
+            remote = Path('~') / os.path.relpath(root, Path.home())
+            spec = dict(shell='sh -c', member=str(remote), binary=str(remote / 'myce'), artifact='myce-linux-amd64',
+                        stop=service('stop'), start=service('start'))
+            target = dict(upgrade_from='old', version='new', publisher='https://example.test',
+                          artifacts={spec['artifact']: deploy.hashlib.sha256(candidate).hexdigest()})
+            (root / spec['artifact']).write_bytes(candidate)
+            (root / 'release.json').write_text('{}')
+
+            def run(code):
+                (root / 'result').write_text(str(code) + '\n')
+                deploy.upgrade_queue(dict(queue_upgrade=spec), root, target)
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                run(1)
+            self.assertIn('old', binary.read_text())
+            self.assertFalse((root / 'myce.before-upgrade').exists())
+            run(7)  # publication succeeded, then the process died
+            run(0)  # lost start acknowledgment
+            self.assertEqual(binary.read_bytes(), candidate)
+            self.assertFalse((root / 'myce.before-upgrade').exists())
+            self.assertEqual(events.read_text().splitlines(),
+                             ['stop', '1', 'start', 'stop', '7', 'start', 'start'])
+
+            # Lose the remote driver after the child exits, before finally.
+            # A reboot must select the matching binary without the driver.
+            script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
+            interrupt = """
+real_run = subprocess.run
+def run(*args, **kwargs):
+    result = real_run(*args, **kwargs)
+    if os.environ['CRASH_AT'] in args[0]:
+        os._exit(19)
+    return result
+subprocess.run = run
+"""
+            script = script.replace("if __name__ == '__main__':", interrupt + "\nif __name__ == '__main__':")
+            request = dict(previous='old', version='new', digest=target['artifacts'][spec['artifact']])
+            header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
+            for phase, code, expected in [('stop', 0, 'old'), ('--apply', 1, 'old'), ('--apply', 7, 'new')]:
+                events.unlink(missing_ok=True)
+                with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
+                    conn.execute("UPDATE generations SET root='old'")
+                binary.unlink()
+                binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
+                binary.chmod(0o755)
+                (root / 'result').write_text(str(code) + '\n')
+                child = subprocess.run([sys.executable, '-c', script], input=header + candidate,
+                                       env=dict(os.environ, CRASH_AT=phase), capture_output=True)
+                self.assertEqual(child.returncode, 19, child.stderr)
+                # The independent guard must have started the service before
+                # a retry or any manual invocation of the binary.
+                steps = ['stop', 'start'] if phase == 'stop' else ['stop', str(code), 'start']
+                self.assertEqual(events.read_text().splitlines(), steps, child.stderr)
+                self.assertNotIn('MYCE_UPGRADE_LOCK', binary.read_text())
+                self.assertEqual(json.loads(subprocess.check_output([binary, 'version']))['version'], expected)
+
+    def test_online_approval_without_expiry_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(ledger=tmp, publisher_url='https://example.test')
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
+                                sign=DEFAULT, running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
+                                run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
+                receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
+                with patch.object(deploy, 'convergence', return_value=receipt):
+                    self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual(calls['run'].call_count, 2)
+                self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
+                self.assertIn('--standalone-only', calls['run'].call_args_list[1].args)
+                calls['upgrade_queue'].assert_not_called()
+
+    def test_resume_upgrade_without_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(ledger=tmp, publisher_url='https://example.test', queue_upgrade={'member': 'test'})
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+            status = Mock(side_effect=[dict(queue_release='old', machines=[dict(id='busy', fresh=True)])])
+            upgrade = Mock(side_effect=[subprocess.CalledProcessError(1, ['upgrade']), None])
+            convergence = Mock(return_value=dict(queue=dict(version='new', converged_s=1), machines=[],
+                                                 all_converged=True))
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
+                                running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                publish=fake_publish, status=status, upgrade_queue=upgrade,
+                                convergence=convergence, run=Mock()), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                # Lose the directory sync after replacement. The queue must
+                # still be serving and a retry must sync the saved intent.
+                intent = Path(tmp) / 'commit.json'
+                fsync = os.fsync
+
+                def fail_intent_sync(fd):
+                    if (stat.S_ISDIR(os.fstat(fd).st_mode) and
+                            json.loads(intent.read_text()).get('upgrade_from') == 'old'):
+                        raise OSError('intent not durable')
+                    fsync(fd)
+
+                with patch.object(os, 'fsync', side_effect=fail_intent_sync):
+                    with self.assertRaisesRegex(OSError, 'intent not durable'):
+                        deploy.deploy(cfg, 1)
+                upgrade.assert_not_called()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deploy.deploy(cfg, 1)
+                self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual(deploy.deploy(cfg, 1), 0)
+            self.assertEqual(upgrade.call_count, 2)
+            self.assertEqual(status.call_count, 1)
+            self.assertEqual(convergence.call_args.args[3], {'busy'})
+
+    def test_publisher_reuses_original_bytes_after_lost_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "build"
+            out.mkdir()
+            cfg = dict(publisher_sh="sh -c", publisher_dir=str(root), signing_key="unused",
+                       public_key=str(root / "public.pem"))
+            (root / "public.pem").write_text("public")
+            for osname, arch, _ in deploy.TARGETS:
+                binary = out / f"myce-{osname}-{arch}"
+                binary.write_text('#!/bin/sh\necho signed > "$4/release.json"\n')
+                binary.chmod(0o755)
+            deploy.publish(cfg, out, "v7.0.1", root, {})
+            (out / "myce-linux-amd64").write_text("different")
+            deploy.publish(cfg, out, "v7.0.1", root, {})
+            self.assertEqual((out / "release.json").read_text(), "signed\n")
+            self.assertNotEqual((root / "v7.0.1/myce-linux-amd64").read_text(), "different")
+            self.assertFalse(list(root.glob(".v7.0.1.*")))
+
     def test_failed_checks_stop_before_publication(self):
         for failure in ("vet", "test", "no-tests", "skipped"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
@@ -63,26 +270,34 @@ esac
                 else:
                     self.assertIn("go vet", log)
 
-    def test_release_requires_each_package_to_pass(self):
+    def parse_gate_events(self, events, *args, expected_report=""):
         parser = Path(__file__).with_name("gate-test-output.py")
+        # The enclosing fleet gate keeps its own report for real failures.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "failures.txt"
+            proof = subprocess.run([sys.executable, parser, *args],
+                                   input="".join(json.dumps(e) + "\n" for e in events),
+                                   env=dict(os.environ, GATE_FAILURE_REPORT=str(report)),
+                                   text=True, capture_output=True)
+            self.assertEqual(report.read_text(), expected_report, proof.stderr)
+            return proof
+
+    def test_release_requires_each_package_to_pass(self):
         events = []
         for name, expected in (("plan", 1), ("wsl", 0)):
             event = {"Action": "pass", "Package": "mycelium/v7/" + name}
             events.extend([dict(event, Test="TestFixture"), event])
-            proof = subprocess.run([sys.executable, parser, "./v7/plan", "./v7/wsl"],
-                                   input="".join(json.dumps(e) + "\n" for e in events),
-                                   text=True, capture_output=True)
+            proof = self.parse_gate_events(events, "./v7/plan", "./v7/wsl")
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
     def test_common_pass_cannot_substitute_for_linux_test(self):
-        parser = Path(__file__).with_name("gate-test-output.py")
         package = {"Action": "pass", "Package": "mycelium/v7/probe"}
         for linux, common, expected in (("skip", "pass", 1), ("pass", "pass", 0), ("pass", "fail", 1)):
             events = [dict(package, Test="TestFloor", Action=common),
                       dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
-            proof = subprocess.run([sys.executable, parser, "./v7/probe", "--linux-files", "host_linux_test.go"],
-                                   input="".join(json.dumps(e) + "\n" for e in events),
-                                   text=True, capture_output=True)
+            report = "mycelium/v7/probe: failed (TestFloor)\n" if common == "fail" else ""
+            proof = self.parse_gate_events(events, "./v7/probe", "--linux-files", "host_linux_test.go",
+                                           expected_report=report)
             self.assertEqual(proof.returncode, expected, proof.stderr)
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
@@ -124,8 +339,8 @@ esac
             with self.subTest(running=running), tempfile.TemporaryDirectory() as tmp:
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
-                tool = Mock(side_effect=[json.dumps(tested), *extra, RuntimeError("approved")])
-                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=DEFAULT,
+                tool = Mock(side_effect=[json.dumps(tested), "verified", *extra, RuntimeError("approved")])
+                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=fake_publish,
                                       clean_commit=Mock(return_value="commit"), run=tool,
                                       running_release=Mock(return_value="old"),
                                       status=Mock(return_value={"queue_release": running}))
@@ -137,6 +352,23 @@ esac
                     else:
                         with self.assertRaisesRegex(ValueError, "covered only changes since old"):
                             deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+
+    def test_prepare_publishes_and_verifies_without_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+            unavailable = Mock(side_effect=AssertionError("contacted queue"))
+            verifier = Mock()
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
+                                sign=DEFAULT, check_release=Mock(return_value=[]), publish=fake_publish,
+                                status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
+                                               1, prepare_only=True), 0)
+            verifier.assert_called_once()
+            self.assertIn("--verify-only", verifier.call_args.args)
+            intent = json.loads((Path(tmp) / "commit.json").read_text())
+            self.assertTrue(intent["published"])
+            self.assertNotIn("roster", intent)
 
     def test_ci_evidence_requires_matching_commit_and_passing_jobs(self):
         jobs = ["linux-release", "windows-commands"]
@@ -160,7 +392,8 @@ esac
         def snapshot(*machines):
             return {"queue_release": "new",
                     "hyphas": [{"id": name, "state": "idle", "version": "new"} for name in machines],
-                    "machines": [{"id": name, "fresh": True, "silent": False} for name in machines]}
+                    "machines": [{"id": name, "fresh": True, "silent": False, "inventory": {
+                        "kind": {"os": "linux", "arch": "amd64"}, "binary_sha256": "verified"}} for name in machines]}
 
         # One worker's ID is also the name of the queue field in the receipt.
         stale = snapshot("queue", "first")
@@ -169,9 +402,12 @@ esac
         off = snapshot("queue", "first")
         off["hyphas"][0]["state"] = "off"
         off["machines"][0].update(fresh=False, silent=True)
-        reads = [snapshot("first"), snapshot("queue"), None, stale, off, snapshot("queue", "first")]
+        wrong = snapshot("queue", "first")
+        wrong["machines"][0]["inventory"]["binary_sha256"] = "wrong"
+        reads = [snapshot("first"), snapshot("queue"), None, stale, off, wrong, snapshot("queue", "first")]
         with patch.object(deploy, "status", side_effect=reads) as status, patch.object(deploy.time, "sleep"):
-            receipt = deploy.convergence("cli", [], "new", {"queue", "first"}, 0, float("inf"))
+            receipt = deploy.convergence("cli", [], "new", {"queue", "first"}, 0, float("inf"),
+                                         roster={}, artifacts={"myce-linux-amd64": "verified"})
         self.assertEqual(status.call_count, len(reads))
         self.assertTrue(receipt["all_converged"])
         self.assertEqual([m["version"] for m in receipt["machines"]], ["new", "new"])
@@ -260,6 +496,7 @@ import json
 import os
 import shutil
 import stat
+import sqlite3
 import sys
 from pathlib import Path
 

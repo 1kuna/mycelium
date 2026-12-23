@@ -5,8 +5,6 @@ import (
 	"crypto/rand"
 	"io"
 	"maps"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,7 +23,7 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 	}
 	s := local
 	s.Dirs, s.Workdir = r.Guest.dirs(s.Dirs), r.Guest.translate(s.Workdir)
-	s.Record, s.Logs, s.Observe = nil, nil, nil
+	s.Record, s.AuthorizeStart, s.Logs, s.Observe = nil, nil, nil, nil
 	s.Env = maps.Clone(local.Env)
 	for k, v := range s.Env {
 		s.Env[k] = r.Guest.translate(v)
@@ -69,69 +67,7 @@ func (r *Runner) process(c contract.Custody, id string, logs io.Writer, from int
 	return p
 }
 
-func (p *process) watch(logs io.Writer, from int64) {
-	drain := make(chan struct{})
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		if logs != nil {
-			tailLogs(filepath.Join(p.custody.Dirs.Root, "output.log"), logs, from, drain)
-		}
-	}()
-	settled := false
-	defer func() {
-		close(drain)
-		<-drained
-		if settled {
-			close(p.finished)
-		}
-	}()
-	for {
-		var exit contract.Exit
-		err := p.call(p.lifetime, "Wait", p.id, &exit)
-		if err == nil {
-			p.exit = exit
-			break
-		}
-		if !transportError(err) {
-			// A missing bridge record proves nothing about Linux custody.
-			return
-		}
-		select {
-		case <-p.lifetime.Done():
-			return
-		case <-time.After(time.Second):
-		}
-	}
-	_, _ = p.Reading()
-	settled = true
-	ctx, cancel := context.WithTimeout(p.lifetime, time.Second)
-	defer cancel()
-	_ = p.call(ctx, "Forget", p.id, new(bool))
-}
-
-func tailLogs(path string, logs io.Writer, from int64, drain <-chan struct{}) {
-	tick := time.NewTicker(200 * time.Millisecond)
-	defer tick.Stop()
-	read := func() {
-		f, err := os.Open(path)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		if _, err := f.Seek(from, io.SeekStart); err != nil {
-			return
-		}
-		n, _ := io.Copy(logs, f)
-		from += n
-	}
-	for {
-		select {
-		case <-tick.C:
-			read()
-		case <-drain:
-			read()
-			return
-		}
-	}
+// AcknowledgeExit collects the bridge record named in the worker journal.
+func (r *Runner) AcknowledgeExit(ctx context.Context, id string) error {
+	return r.Guest.Call(ctx, "Forget", id, new(bool))
 }

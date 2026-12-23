@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+
 	"slices"
 	"time"
 
@@ -12,8 +13,6 @@ import (
 )
 
 // activeBuildWait joins the selected job to its own recipe's live receipt.
-// The first receipt for a key fixes the job's cutoff for that key, including
-// when the job joins a build already offered to other jobs.
 func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.BuildWait {
 	state := p.Environments[j.ID]
 	m := q.machines[state.Machine]
@@ -25,44 +24,27 @@ func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.Bu
 	if receipt == nil || receipt.Key != r.Key || receipt.Fault != nil || receipt.Ended {
 		return nil
 	}
-	if !w.now.Before(rememberBuildPause(w, j, receipt)) || state.State != contract.EnvironmentBuilding ||
+	if state.State != contract.EnvironmentBuilding ||
 		receipt.ID != state.PrepareID || !w.now.Before(receipt.ProgressUntil) {
 		return nil
 	}
 	return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
 }
 
-func rememberBuildPause(w *txn, j *store.Job, p *store.Preparation) time.Time {
-	if deadline, ok := j.BuildPauseDeadlines[p.Key]; ok {
-		return deadline
-	}
-	j = w.job(j.ID)
-	deadlines := maps.Clone(j.BuildPauseDeadlines)
-	if deadlines == nil {
-		deadlines = make(map[string]time.Time)
-	}
-	deadlines[p.Key] = p.Deadline
-	j.BuildPauseDeadlines = deadlines
-	return p.Deadline
-}
-
-// recordBuildProgress extends one durable freshness bound, capped by the
-// queue's deadline. A report without progress ends it now, so a paused
+// recordBuildProgress extends the durable freshness bound. A report
+// without progress ends it now, so a paused
 // start window ends at the plan pass with credit up to this instant.
-func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, period time.Duration) {
+func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
 	p := m.Preparation
-	if p == nil || p.Fault != nil || p.Ended {
+	if p == nil || p.Fault != nil || p.Ended || p.Recovering {
 		return
 	}
 	report := c.Environments[p.Key]
 	until := p.ProgressUntil
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
-		report.BuildElapsed != nil && *report.BuildElapsed >= 0 && w.now.Before(p.Deadline) &&
-		!c.Sample.MemoryStale && !c.Sample.DiskFull() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
-		until = w.now.Add(3 * max(period, busyPeriod))
-		if until.After(p.Deadline) {
-			until = p.Deadline
-		}
+		!report.RegistryWait && report.BuildElapsed != nil && *report.BuildElapsed >= 0 &&
+		!c.Sample.MemoryStale && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
+		until = w.now.Add(allowance)
 	} else if w.now.Before(until) {
 		until = w.now
 	}
@@ -102,9 +84,17 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 		return true
 	}
 	report := c.Environments[p.Key]
-	if report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
-		if slices.Contains(c.Ready, p.Key) || m.Leaving || m.Off != "" {
-			w.machine(m.ID).Preparation = p.End(w.now)
+	if p.Recovering || report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
+		ready := slices.Contains(c.Ready, p.Key)
+		if p.Recovering || ready || m.Leaving || m.Off != "" {
+			ended := p.End(w.now)
+			if ready && report.State == contract.EnvironmentReady && report.PrepareID == p.ID &&
+				report.BuildElapsed != nil && *report.BuildElapsed > 0 && *report.BuildElapsed != contract.Unknown &&
+				(!p.Recovering || c.Inventory != nil && c.LedgerComplete) &&
+				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
+				ended.BuildElapsed = *report.BuildElapsed
+			}
+			w.machine(m.ID).Preparation = ended
 			return true
 		}
 		return false
@@ -114,13 +104,19 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 		w.machine(m.ID).Preparation = p.End(w.now)
 		return true // resource and cache waits carry a receipt but spend no retry
 	}
+	if !q.legacyPlacement && report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
+		timed := *failure
+		seconds := report.BuildElapsed.Seconds()
+		timed.BuildSeconds = &seconds
+		failure = &timed
+	}
 	fault := &store.BuildFault{Cause: failure}
-	if failure.Code == contract.CauseEnvironmentBuildFailed {
-		fault.Log = fmt.Sprintf("mycelium: environment build failed (%s): %s\n",
+	if failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil {
+		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
-		if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
-			fault.Log += output.Tail + "\n"
-		}
+	}
+	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
 	updated.Fault = fault
@@ -140,6 +136,12 @@ func (q *Queue) settleBuilds(w *txn) {
 			continue
 		}
 		w.machine(id).Preparation = nil
+		if p.BuildElapsed > 0 {
+			// The plan retires this receipt once, even when several jobs
+			// share it or the successful check-in was delivered twice.
+			w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
+				BuildRecipe: p.Key, Setup: p.BuildElapsed})
+		}
 		if r := q.plan.Prewarm[id]; p.Fault == nil || r == nil || r.Key != p.Key {
 			continue
 		}
@@ -150,21 +152,41 @@ func (q *Queue) settleBuilds(w *txn) {
 			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 				continue
 			}
+			if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+				continue
+			}
+			// Several jobs can share this build. Check the lane each selected
+			// before charging a retry, retaining logs or failing the job.
+			if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
+				kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
+				if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
+					continue
+				}
+			}
+			logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
+			if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
+				w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+			}
 			switch {
 			case fault != "":
 				j = w.job(jid)
 				j.Cause = failure
-				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
-			case failure.Code == contract.CauseEnvironmentBuildFailed:
-				if j.Spec.Logs != "none" {
-					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+failure.BuildTiming()+". Fix and resubmit.")
+			case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
+				// A corrected reservation or withdrawn capability changes the
+				// next placement without consuming an infrastructure retry.
+				if q.legacyPlacement && failure.BuildDiskReservationGrew() {
+					continue
 				}
-				if !buildReservationGrew(failure) {
+				w.job(jid).Cause = failure
+				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
+			case failure.Code == contract.CauseEnvironmentBuildFailed:
+				if detail := failure.BuildRepairDetail(); detail != "" {
+					w.job(jid).Cause = failure
+					w.note(jid, detail+failure.BuildTiming())
+				} else {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
-			case failure.Code == contract.CauseIsolatedBuildUnavailable:
-				w.job(jid).Cause = failure
-				w.note(jid, failure.DetailCode+": "+failure.Reason)
 			}
 		}
 	}
@@ -174,6 +196,9 @@ func (q *Queue) settleBuilds(w *txn) {
 // A registration can protect cached files without reserving a builder.
 func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live map[string]string) {
 	for key, report := range c.Environments {
+		if report.Cause != nil && report.Cause.Code == contract.CauseBuildCleanup {
+			continue
+		}
 		if _, needed := live[key]; needed {
 			continue
 		}
@@ -187,25 +212,32 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 // selectedPreparation checks the plan's demand and worker eligibility
 // before replaying first offers. Resource admission follows in grant order.
 func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) (string, *contract.PrewarmDemand) {
+	if !q.currentTransferPlan() {
+		return "", nil
+	}
 	r := q.plan.Prewarm[m.ID]
 	demand, ok := q.plan.PrewarmDemand[m.ID]
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !ok || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return "", nil
 	}
+	if r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging() {
+		return "", nil // The selected build budget belonged to a capable worker.
+	}
 	state := c.Environments[r.Key]
-	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
+	if state.WaitingToRetry(w.now, c.Sample) {
 		return "", nil
 	}
 	if state.State == contract.EnvironmentBuilding {
 		reply.PrepareKey = r.Key
 		return r.Key, nil
 	}
-	if c.Sample.DiskStale || c.Sample.DiskFull() {
+	if c.Sample.DiskStale {
 		return "", nil
 	}
 	if active := contract.OtherPreparation(c.Environments, r.Key); active != "" {
-		if demand.Production && q.neededKeys(false)[active] != "production" {
+		tiers := q.recipeTiers()
+		if tier, ok := tiers[r.Key]; ok && demand.Replaces == active && contract.CanReplaceBuild(tier, tiers, active) {
 			return r.Key, &demand
 		}
 		return "", nil
@@ -225,6 +257,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 		reply.PrepareKey = r.Key
 		return
 	}
+	reply.PrepareDiskWeight = demand.DiskWeight
 	p := m.Preparation
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource
@@ -233,14 +266,17 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 		reply.PrepareKey, reply.Recipe = r.Key, r
 		return
 	}
-	if p == nil || p.Key != r.Key || !w.now.Before(p.Deadline) {
+	if p == nil || p.Key != r.Key {
 		var id string
 		if w.custody != nil {
 			id = derivedID(w.custody.seed, "preparation", 0)
 		} else {
 			id = newID()
 		}
-		p = &store.Preparation{ID: id, Key: r.Key, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
+		p = &store.Preparation{ID: id, Key: r.Key}
+		if !q.legacyPlacement {
+			p.Fingerprint = m.Inventory.Fingerprint
+		}
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
 		}

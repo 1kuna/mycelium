@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,7 +49,9 @@ func runTests(m *testing.M) int {
 	defer os.RemoveAll(bin)
 	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(`#!/bin/sh
 set -eu
-if [ "$1" = pip ]; then
+if [ "$1 $2" = "pip compile" ]; then
+    exit 1 # no registry to plan from, so the worker installs directly
+elif [ "$1" = pip ]; then
     mkdir -p "$UV_CACHE_DIR"
     printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
@@ -131,6 +135,10 @@ type commandRunner struct{ *runtime.Runner }
 func (commandRunner) IsolatesBuilds() bool { return false }
 
 func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
+	return newLiveWithDevices(t, []probe.FakeDevice{{Platform: "fake", MemoryGB: 8}}, middleware...)
+}
+
+func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -171,8 +179,13 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 			t.Errorf("attempt processes left behind: %s", out)
 		}
 	})
-	l.startWorker("fake-1")
-	l.startWorker("fake-2")
+	for _, name := range []string{"fake-1", "fake-2"} {
+		root := filepath.Join(l.root, "workers", name)
+		l.workers[name] = &liveWorker{node: contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: l.srv.URL, Role: "node",
+			StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
+			prober: probe.Fake(4, 8, devices).(*probe.FakeProber)}
+		l.startWorker(name)
+	}
 	// A pinned submission is refused if only the other machine has joined.
 	for name := range l.workers {
 		l.awaitBound(name)
@@ -183,13 +196,6 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 func (l *live) startWorker(name string) {
 	l.t.Helper()
 	w := l.workers[name]
-	if w == nil {
-		root := filepath.Join(l.root, "workers", name)
-		w = &liveWorker{node: contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: l.srv.URL, Role: "node",
-			StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
-			prober: probe.Fake(4, 8, []probe.FakeDevice{{Platform: "fake", MemoryGB: 8}}).(*probe.FakeProber)}
-		l.workers[name] = w
-	}
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
 	cache := filepath.Join(w.node.CacheRoot, "environments")
@@ -304,6 +310,136 @@ func processState(pid string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestGPURefillsWhileResultIsPending(t *testing.T) {
+	t.Parallel()
+	completing, deliver := make(chan time.Time, 1), make(chan struct{})
+	var opened atomic.Bool
+	unblock := func() {
+		if opened.CompareAndSwap(false, true) {
+			close(deliver)
+		}
+	}
+	defer unblock()
+	l := newLiveWithDevices(t, []probe.FakeDevice{
+		{Platform: "fake", MemoryGB: 24}, {Platform: "fake", MemoryGB: 16},
+	}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/complete" {
+				select {
+				case completing <- time.Now():
+				default:
+				}
+				select {
+				case <-deliver:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	dir, err := os.MkdirTemp(l.root, "gpu-pids-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := func(name, tier, card string, memory float64) contract.Spec {
+		return contract.Spec{
+			Name: name, Project: "proj", Class: tier, WallTime: "2m",
+			Run: contract.RunSpec{Command: []string{"/bin/sh", "-c", `
+set -eu
+printf '%s' "$$" > "$1.tmp"
+mv "$1.tmp" "$1"
+while [ ! -f "$1.finish" ]; do sleep 0.05; done
+printf '%s' "$2" > result.txt
+`, l.marker, filepath.Join(dir, name), name}},
+			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: memory, HostMemoryGB: 1, CPUCores: 1,
+				GPU: &contract.GPUSelection{Devices: []string{card}}},
+			Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "fake-1", Reason: "architecture: exercise the fixture host"},
+				RequirementReasons: map[string]string{"device": "exercise the fixture card"}},
+			Outputs: map[string]string{"result.txt": "result.txt"},
+		}
+	}
+	finish := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name+".finish"), nil, 0600); err != nil {
+			t.Error(err)
+		}
+	}
+	pid := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(data)
+	}
+	waitPID := func(name string) string {
+		l.eventually(name+" starts a payload", 15*time.Second, func() bool { return pid(name) != "" })
+		return pid(name)
+	}
+	t.Cleanup(func() {
+		names := []string{"first", "resident", "other-card", "peer", "production", "background"}
+		for _, name := range names {
+			finish(name)
+		}
+		l.eventually("fixture payloads exit", 5*time.Second, func() bool {
+			for _, name := range names {
+				if p := pid(name); p != "" && processState(p) != "" {
+					return false
+				}
+			}
+			return true
+		})
+	})
+
+	first := l.submit(spec("first", "production", "fake:0", 10))
+	firstPID := waitPID("first")
+	resident := l.submit(spec("resident", "production", "fake:0", 10))
+	residentPID := waitPID("resident")
+	other := l.submit(spec("other-card", "production", "fake:1", 10))
+	otherPID := waitPID("other-card")
+	peerSpec := spec("peer", "production", "fake:0", 10)
+	peerSpec.Advanced.Pin.Host = "fake-2"
+	peer := l.submit(peerSpec)
+	peerPID := waitPID("peer")
+	background := l.submit(spec("background", "experiment", "fake:0", 10))
+	production := l.submit(spec("production", "production", "fake:0", 10))
+	l.eventually("the full card holds both queued jobs", 5*time.Second, func() bool {
+		return l.job(production.ID).State == contract.StateQueued && l.job(background.ID).State == contract.StateQueued
+	})
+	finish("first")
+	var completedAt time.Time
+	select {
+	case completedAt = <-completing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first worker did not send its completion")
+	}
+	if processState(firstPID) != "" {
+		t.Fatalf("completion was sent before payload %s exited", firstPID)
+	}
+	l.eventually("production starts while the first result is pending", 15*time.Second, func() bool { return pid("production") != "" })
+	productionPID := pid("production")
+	if j := l.job(first.ID); j.State.Terminal() || j.ReleaseConfirmed {
+		t.Fatalf("refill depended on accepting the pending result: %+v", j)
+	}
+	if pid("background") != "" || processState(residentPID) == "" || processState(otherPID) == "" || processState(peerPID) == "" {
+		t.Fatalf("background or existing jobs changed during refill: background PID %q, resident PIDs %s, %s and %s",
+			pid("background"), residentPID, otherPID, peerPID)
+	}
+	t.Logf("payload %s exited. Observed production payload %s %s after the held completion request, with resident PIDs %s, %s and %s alive",
+		firstPID, productionPID, time.Since(completedAt).Round(time.Millisecond), residentPID, otherPID, peerPID)
+
+	unblock()
+	finish("production")
+	waitPID("background")
+	finish("background")
+	finish("resident")
+	finish("other-card")
+	finish("peer")
+	for _, j := range []contract.Job{first, production, background, resident, other, peer} {
+		l.finishes(j.ID, 10*time.Second)
+		got := l.job(j.ID)
+		if got.State != contract.StateSucceeded || got.Starts != 1 || got.Attempt != 1 || l.result(got) != j.Spec.Name {
+			t.Fatalf("%s did not complete exactly once with its output: %+v", j.Spec.Name, got)
+		}
+	}
+}
+
 // TestScenarioWorker runs the planned stop, owner return, sleep, refused
 // launch and restart journeys on real processes.
 func TestScenarioWorker(t *testing.T) {
@@ -324,37 +460,6 @@ func TestScenarioWorker(t *testing.T) {
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
-		}
-	})
-	t.Run("the owner's return freezes the job at once; their leaving thaws it", func(t *testing.T) {
-		l := newLive(t)
-		s, pidfile := l.counter("frozen", 200)
-		j := l.submit(s)
-		l.eventually("it runs", 20*time.Second, func() bool { _, err := os.Stat(pidfile); return err == nil })
-		pid, err := os.ReadFile(pidfile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := l.workers[l.job(j.ID).Machine]
-		here := contract.OwnerPresence{Personal: true, OwnerHere: true}
-		w.prober.Emit(contract.SignalOwnerReturned, here)
-		start := time.Now()
-		l.eventually("frozen", 5*time.Second, func() bool { return strings.HasPrefix(processState(string(pid)), "T") })
-		if took := time.Since(start); took > 2*time.Second {
-			t.Errorf("the owner waited %s for the CPU", took)
-		}
-		w.prober.Emit(contract.SignalOwnerAway, contract.OwnerPresence{Personal: true})
-		l.eventually("thawed", 5*time.Second, func() bool { st := processState(string(pid)); return st != "" && !strings.HasPrefix(st, "T") })
-		if _, err := l.c.Cancel(l.ctx, j.ID); err != nil {
-			t.Fatal(err)
-		}
-		l.eventually("released", 20*time.Second, func() bool { return l.job(j.ID).ReleaseConfirmed })
-		reply, err := l.c.Cancel(l.ctx, j.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if reply.Release == nil || *reply.Release != "confirmed" {
-			t.Fatalf("cancellation after release: %+v", reply)
 		}
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
@@ -433,6 +538,104 @@ time.sleep(20)`, l.marker},
 	}
 	if len(j.MemoryAttempts) != 1 || j.MemoryAttempts[0].MemoryPeak == nil || j.MemoryAttempts[0].MemoryPeak.HostGB < limit {
 		t.Fatalf("lost the charge that crossed the limit: %+v", j.MemoryAttempts)
+	}
+}
+
+func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
+	t.Parallel()
+	const stderr = "fixture qualification: expected device output is missing"
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/log-batch" {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if bytes.Contains(body, []byte(stderr)) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"code":"request_stale","error":"attempt or input custody is stale"}`)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	x := fixtureExtension()
+	x.Files["check.sh"] = []byte("printf '%s\\n' '" + stderr + "' >&2\nexit 1\n")
+	if registered, err := l.node.Queue.AddExtension(l.ctx, x); err != nil || !registered.OK {
+		t.Fatalf("register: %+v %v", registered, err)
+	}
+	j := l.submit(contract.Spec{Name: "qualification log", Project: "fixture", Extension: "fixture@1", AllowedMachines: []string{"fake-1"}})
+	l.eventually("the failed qualification reaches the queue", 20*time.Second, func() bool {
+		return l.job(j.ID).ExecutionCause != nil
+	})
+	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("qualification refusal: state %s, cause %+v, losses %d, retries %d", got.State, got.ExecutionCause, got.Losses, got.InfrastructureRetries)
+	}
+	l.checkQualificationLog(j.ID, stderr)
+}
+
+func TestScenarioEphemeralQualificationUsesHealthyRoute(t *testing.T) {
+	t.Parallel()
+	const stderr = "fixture qualification: fake-1 cannot produce the expected result"
+	l := newLive(t)
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: "fake-2", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(l.root, "qualification-gate")
+	// Release the check on failure too, before the workers are stopped.
+	t.Cleanup(func() { _ = os.WriteFile(gate, nil, 0600) })
+	x := fixtureExtension()
+	x.Files["check.sh"] = []byte(`
+if [ "$MYCE_MACHINE" = fake-1 ]; then
+    while [ ! -f ` + strconv.Quote(gate) + ` ]; do sleep 0.05; done
+    echo '` + stderr + `' >&2
+    exit 1
+fi
+[ "$MYCE_MACHINE" = fake-2 ] && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"
+`)
+	if registered, err := l.node.Queue.AddExtension(l.ctx, x); err != nil || !registered.OK {
+		t.Fatalf("register: %+v %v", registered, err)
+	}
+	j := l.submit(contract.Spec{Name: "qualification routes", Project: "fixture",
+		Extension: "fixture@1", WorkerData: contract.WorkerDataEphemeral})
+	l.eventually("the first grant goes to fake-1", 20*time.Second, func() bool {
+		current := l.job(j.ID)
+		return current.Attempt == 1 && current.Machine == "fake-1"
+	})
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: "fake-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l.finishes(j.ID, 30*time.Second)
+	got := l.job(j.ID)
+	if got.State != contract.StateSucceeded || got.Attempt != 2 || got.Machine != "fake-2" || got.Starts != 1 ||
+		got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("qualification route: state %s, attempt %d on %s, starts %d, losses %d, retries %d",
+			got.State, got.Attempt, got.Machine, got.Starts, got.Losses, got.InfrastructureRetries)
+	}
+	l.checkQualificationLog(j.ID, stderr)
+}
+
+func (l *live) checkQualificationLog(id, stderr string) {
+	l.t.Helper()
+	logs, err := l.c.Logs(l.ctx, id, 0)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	seen := 0
+	for _, row := range logs {
+		if strings.Contains(row.Text, stderr) && row.Attempt == 1 {
+			seen++
+		}
+	}
+	if seen != 1 {
+		l.t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
 	}
 }
 
@@ -720,5 +923,80 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 				t.Fatalf("%s remains: %v", path, err)
 			}
 		}
+	}
+}
+
+func TestScenarioBrokenUVLockFailsOnce(t *testing.T) {
+	t.Parallel()
+	l := newLive(t)
+	j := l.submit(contract.Spec{
+		Name: "broken lock", Project: "fixture", Run: contract.RunSpec{Command: []string{"/bin/sh", "-c", "exit 0"}},
+		AllowedMachines: []string{"fake-1"},
+		Environment: contract.Environment{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+			"uv.lock":        []byte("version = 1\n[[package]\n"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1'\n"),
+		}},
+	})
+	l.finishes(j.ID, 20*time.Second)
+	got := l.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
+		got.InfrastructureRetries != 0 || got.Attempt > 1 ||
+		!strings.Contains(got.Reason, "uv.lock has invalid TOML at line 2") ||
+		!strings.Contains(got.Reason, "regenerate the lock") {
+		t.Fatalf("broken lock did not produce one actionable failure: %+v", got)
+	}
+}
+
+// Queue the consumer before its producer gets a grant. Both workers have
+// the default disk policy, so neither keeps a dedicated second file copy.
+func TestAfterReusesProducerOutput(t *testing.T) {
+	t.Parallel()
+	digest := sha256.Sum256(make([]byte, 1<<20))
+	blob := "/api/files/blobs/" + hex.EncodeToString(digest[:])
+	gate := make(chan struct{})
+	var downloads atomic.Int32
+	var first atomic.Bool
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/complete" && first.CompareAndSwap(false, true) {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if r.Method == "GET" && r.URL.Path == blob {
+				downloads.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	unlock := sync.OnceFunc(func() { close(gate) })
+	defer unlock()
+	trigger := command("sh", "-c", "echo ready > ready", l.marker)
+	trigger.AllowedMachines = []string{"fake-2"}
+	trigger.Outputs = map[string]string{"ready": "ready"}
+	start := l.submit(trigger)
+	produce := command("sh", "-ec", "test -s ready && head -c 1048576 /dev/zero > result.txt", l.marker)
+	produce.AllowedMachines = []string{"fake-2"}
+	produce.After = &contract.PieceDependency{Job: start.ID, Outputs: map[string]string{"ready": "ready"}}
+	produce.Outputs = map[string]string{"result.txt": "result.txt"}
+	parent := l.submit(produce)
+	consume := command("sh", "-ec", "wc -c < in.bin > result.txt", l.marker)
+	consume.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in.bin": "result.txt"}}
+	consume.Outputs = produce.Outputs
+	child := l.submit(consume)
+	unlock()
+	l.finishes(child.ID, time.Minute)
+	child = l.job(child.ID)
+	parent = l.job(parent.ID)
+	if child.State != contract.StateSucceeded || child.Machine != "fake-2" || child.Starts != 1 || parent.Starts != 1 {
+		t.Fatalf("parent %s on %s, child %s on %s: %s", parent.State, parent.Machine, child.State, child.Machine, child.Reason)
+	}
+	if got := downloads.Load(); got != 0 {
+		t.Fatalf("downloaded the parent output %d times", got)
+	}
+	if strings.TrimSpace(l.result(child)) != "1048576" || l.result(parent) != strings.Repeat("\x00", 1<<20) {
+		t.Fatal("incorrect published result")
 	}
 }

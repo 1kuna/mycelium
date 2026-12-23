@@ -26,6 +26,7 @@ import (
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
@@ -50,6 +51,15 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "queue" && args[1] == "upgrade":
+			if len(args) >= 4 && len(args) <= 5 && args[2] == "--dry-run" &&
+				filepath.IsAbs(args[3]) && (len(args) == 4 || filepath.IsAbs(args[4])) {
+				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout, args[4:]...))
+			}
+			if len(args) != 4 || args[2] != "--apply" || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR [HISTORY_DIR] | --apply MEMBER_DIR"))
+			}
+			return roleExit(stderr, dev.UpgradeQueue(context.Background(), args[3], version, stdin))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "enroll":
 			if len(args) != 4 || !filepath.IsAbs(args[3]) {
 				return roleExit(stderr, errors.New("usage: myce queue enroll copy|send|receive|local|issue=ID|accept MEMBER_DIR"))
@@ -60,6 +70,24 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue return stage|vote|commit MEMBER_DIR"))
 			}
 			return roleExit(stderr, dev.ReturnQueue(context.Background(), args[3], args[2], stdin, stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
+			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP MEMBER_DIR"))
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, dev.RestoreQueueBackup(ctx, args[2], args[3], stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "compact":
+			if len(args) != 5 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue compact MEMBER_DIR PREPARED_MEMBER_DIR CATCH_UP_BUDGET"))
+			}
+			pause, err := time.ParseDuration(args[4])
+			if err != nil {
+				return roleExit(stderr, err)
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, dev.CompactQueue(ctx, args[2], args[3], pause, stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {
@@ -177,6 +205,10 @@ func queueRole(args []string) error {
 		n.NASRoot = ""
 		n.JoiningListen = ""
 	}
+	unit := (install.Layout{OS: goruntime.GOOS, Role: "queue"}).Unit()
+	if err := runtime.PreferQueueIO(filepath.Base(unit)); err != nil {
+		fmt.Fprintf(os.Stderr, "queue: set control I/O weight: %v\n", err)
+	}
 	hook = cmp.Or(hook, n.HealthHook)
 	if len(allow) == 0 {
 		allow = n.NotifyAllow
@@ -219,6 +251,7 @@ func queueRole(args []string) error {
 	}
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
+	q.ConfigureRelease(self)
 	q.Converge = func(scope context.Context) {
 		if restart, err := self.Converge(scope, q.Queue); restart && err == nil {
 			self.Restart()
@@ -245,21 +278,28 @@ func queueRole(args []string) error {
 			errs <- err
 		}
 	}
+	// Keep the API closed while either listener waits for the network.
+	var plain, joining net.Listener
 	if memberDir == "" {
-		plain, err := net.Listen("tcp", n.Listen)
+		plain, err = listenQueue(ctx, n.Listen, net.Listen)
 		if err != nil {
 			return err
 		}
+		defer plain.Close()
+	}
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
+			return err
+		}
+	}
+	if plain != nil {
 		q.StartServing()
 		go serve(plain)
 	}
-	if n.JoiningListen != "" {
-		l, err := net.Listen("tcp", n.JoiningListen)
-		if err != nil {
-			return err
-		}
-		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
-		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
+	if joining != nil {
+		go serve(tls.NewListener(joining, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
 			defer unadvertise()
 		} else {
 			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
@@ -288,12 +328,32 @@ func queueRole(args []string) error {
 	}
 }
 
+// The service manager can start the queue before DHCP assigns its address.
+// Keep the same process through that gap so it cannot exhaust the restart burst.
+func listenQueue(ctx context.Context, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
+	for first := true; ; first = false {
+		listener, err := listen("tcp", address)
+		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return listener, err
+		}
+		if first {
+			fmt.Fprintln(os.Stderr, "myce queue: waiting for the configured network address:", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // workerRole runs this machine's worker against the queue its install
 // names, through the pinned TLS identity when one is installed. A release
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
 // running attempts (MY-55). It returns nil once the machine has left.
 func workerRole(args []string) error {
+	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
 		return fmt.Errorf("restore inherited child waits: %w", err)
 	}
@@ -326,14 +386,18 @@ func workerRole(args []string) error {
 		return err
 	}
 	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
-		got, err := install.Upgrade(ctx, c, version, exe)
-		if err == nil && got == version {
-			return errors.New("the approved release is the one running")
-		}
+		_, err := install.Upgrade(ctx, c, t, exe)
 		return err
 	}
-	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
+	binary, err := client.Identify(exe)
+	if err != nil {
+		return err
+	}
+	service := install.WorkerService(ctx, n, configPath, exe)
+	return runPlatformWorker(ctx, dev.WorkerConfig{
+		BinarySHA256: binary.SHA256, WorkerService: service,
+		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err

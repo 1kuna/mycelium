@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/internal/quietsql"
@@ -36,6 +35,7 @@ const (
 	streamBytes    = 1 << 20
 	controlReserve = 4 * streamBytes
 	workBytes      = 2 << 20
+	walReserve     = 16 << 20
 )
 
 var (
@@ -88,7 +88,7 @@ const (
 	RetiredSession // indexed worker session ancestry
 	Checkpoint     // immutable checkpoint files and marker by publication
 	Extension      // recipe files resolved from a shared bundle
-	Demand         // source handles for live jobs, registrations and recent production
+	Demand         // source handles for live jobs and selected registrations
 	DemandMember   // live piece to its current retention group
 	Expiry         // end time plus retention, ordered by clock
 	Maintenance    // durable file, delivery and retirement obligations
@@ -126,6 +126,7 @@ type Root struct {
 type generation struct {
 	id int64
 	Root
+	projection any
 }
 
 type Limits struct {
@@ -136,14 +137,23 @@ type Limits struct {
 }
 
 type Store struct {
-	// SeedCheckpoint observes disk use at each durable conversion boundary.
+	// SeedCheckpoint observes disk use at each durable bulk write boundary.
 	SeedCheckpoint func()
-	db             *sql.DB
-	lock           *os.File
-	dir, file      os.FileInfo
-	limits         Limits
-	writer         sync.Mutex
-	workIndex      struct {
+	// ObserveBind records successful key writes in ownership tests.
+	ObserveBind   func(Key)
+	db            *sql.DB
+	lock          *os.File
+	dir, file     os.FileInfo
+	limits        Limits
+	writer        writerGate
+	cold          *sql.DB
+	readers       *sql.DB
+	controlReads  *sql.DB
+	decisionReads *sql.DB
+	tickReads     *sql.DB
+	workerReads   *sql.DB
+	dirty         chan struct{}
+	workIndex     struct {
 		command [32]byte
 		gen     int64
 		steps   uint64
@@ -158,10 +168,18 @@ type Store struct {
 	// bytes written before it was published.
 	order    uint64
 	headMark int64
-	written  atomic.Int64 // value page bytes written since open
+	// written counts the value bytes that published generations added
+	// since open. staged holds the same count for private generations
+	// begun by this process, until one of them is published.
+	written  int64
+	staged   map[int64]int64
+	reclaim  reclaim // only collection advances the traversal
 	pages    pageCache
 	stats    Stats
 	closed   bool
+	trimFree bool
+	freed    chan struct{} // closed when a read slot frees
+
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
@@ -184,11 +202,16 @@ INSERT INTO generations VALUES(1);`
 // Open owns a dedicated projection directory. The process lock makes
 // in-memory reader pins authoritative until the last handle closes.
 func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
-	return openStore(dir, cluster, limits, nil)
+	return openStore(dir, cluster, limits, nil, false)
 }
 
-func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store, error) {
-	const walReserve = 16 << 20
+// OpenCompact creates an empty, isolated projection with incremental
+// auto-vacuum enabled before SQLite allocates the first schema page.
+func OpenCompact(dir string, cluster [16]byte, limits Limits) (*Store, error) {
+	return openStore(dir, cluster, limits, nil, true)
+}
+
+func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact bool) (*Store, error) {
 	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.SnapshotBytes <= 0 ||
 		limits.SnapshotBytes >= (limits.DiskBytes-walReserve)/2 || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
 		return nil, ErrBase
@@ -209,34 +232,67 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	if filepath.VolumeName(abs) != "" {
 		path = "/" + path
 	}
-	// All reads and writes are short statements on one private connection.
+	// The writer has its own connection.
 	// Long scans resume by index, so checkpoints can recycle the WAL.
 	// Allow a normal worker round to reuse the same WAL across its durable
 	// steps. Leave half the disk reserve for the transaction crossing the
 	// checkpoint threshold, including its frame headers.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
+	writerCacheKiB := 8 << 10
+	if compact {
+		// A restore builds an isolated file. Keep its dirty data and index
+		// pages together until the bulk transaction commits.
+		writerCacheKiB = 128 << 10
+	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
-		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
+		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", writerCacheKiB, pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
+		if compact {
+			return nil, errors.Join(ErrBase, lock.Close())
+		}
 		if err := checkRole(abs, dsn, before, seal); err != nil {
 			return nil, errors.Join(err, lock.Close())
 		}
 	} else if !os.IsNotExist(err) || seal != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
+	if compact {
+		dsn.RawQuery = "mode=rwc&_pragma=auto_vacuum(INCREMENTAL)&" + strings.TrimPrefix(dsn.RawQuery, "mode=rwc&")
+	}
 	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin),
-		changed: make(chan struct{}),
-		bucket:  func(d [32]byte) [32]byte { return d },
+		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
+		changed: make(chan struct{}), dirty: make(chan struct{}, 1),
+		bucket: func(d [32]byte) [32]byte { return d },
 	}
-	if err := s.load(cluster, pages); err != nil {
+	if err := s.load(cluster, pages, compact); err != nil {
 		s.Close()
 		return nil, err
 	}
+	// Immutable pages can fault in without holding the sole writer's
+	// connection or a WAL snapshot across statements.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8192)"
+	s.cold = quietsql.Open(dsn.String())
+	s.cold.SetMaxOpenConns(1)
+	// Committed reads have separate connection pools for serving
+	// projections, applying decisions, preparing ticks and replying to
+	// workers. Keep their aggregate cache within 8 MiB.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-744)&_pragma=mmap_size(0)"
+	openReadPool := func(n int) *sql.DB {
+		db := quietsql.Open(dsn.String())
+		db.SetMaxOpenConns(n)
+		db.SetMaxIdleConns(n)
+		return db
+	}
+	s.readers = openReadPool(4)
+	const controlConnections = controlReserve / streamBytes
+	s.controlReads = openReadPool(controlConnections)
+	s.decisionReads = openReadPool(1)
+	s.tickReads = openReadPool(1)
+	s.workerReads = openReadPool(1)
 	s.dir, err = os.Stat(abs)
 	if err == nil {
 		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
@@ -248,7 +304,15 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	return s, nil
 }
 
-func (s *Store) load(cluster [16]byte, pages int64) error {
+func (s *Store) load(cluster [16]byte, pages int64, compact bool) error {
+	var vacuum int
+	if err := s.db.QueryRow("PRAGMA auto_vacuum").Scan(&vacuum); err != nil {
+		return err
+	}
+	if compact && vacuum != 2 {
+		return ErrBase
+	}
+	s.trimFree = vacuum == 2
 	var actual int64
 	if err := s.db.QueryRow("PRAGMA max_page_count").Scan(&actual); err != nil {
 		return err
@@ -302,7 +366,11 @@ func (s *Store) load(cluster [16]byte, pages int64) error {
 	return nil
 }
 
-func (s *Store) Close() error {
+func (s *Store) Close() error { return s.close(false) }
+
+// A staged exchange closes SQLite before moving either directory. Keep
+// both process locks until the exchange has finished.
+func (s *Store) close(keepLock bool) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -317,8 +385,45 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.wake()
 	s.mu.Unlock()
-	return errors.Join(s.db.Close(), s.lock.Close())
+	var err error
+	if s.cold != nil {
+		err = s.cold.Close()
+	}
+	for _, reads := range []*sql.DB{s.readers, s.controlReads, s.decisionReads, s.tickReads, s.workerReads} {
+		if reads != nil {
+			err = errors.Join(err, reads.Close())
+		}
+	}
+	err = errors.Join(err, s.db.Close())
+	if !keepLock {
+		err = errors.Join(err, s.lock.Close())
+	}
+	return err
+}
+
+// synchronous sets whether the next commits sync the WAL. A step's
+// checkpoint and a collection piece only let work resume, so they commit
+// without a sync. The WAL keeps every commit in order, and the next synced
+// commit (Publish, Confirm) makes them durable together with it. A power loss
+// before then returns the store to an earlier committed state, never past a
+// published or confirmed decision. A process crash loses nothing. Each
+// decision then waits for one disk sync instead of one per commit.
+func (s *Store) synchronous(full bool) error {
+	mode := "NORMAL"
+	if full {
+		mode = "FULL"
+	}
+	_, err := s.db.Exec("PRAGMA synchronous=" + mode)
+	return err
+}
+
+// CurrentProjection exposes the immutable in-memory projection of the head.
+func (s *Store) CurrentProjection() any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.head.projection
 }
 
 func (s *Store) Current() Root {
@@ -332,11 +437,14 @@ func (s *Store) Current() Root {
 type Batch struct {
 	seedIndex    *stepTx
 	seedSequence uint64
+	compact      bool
 	origin       Key
 	seed         *sql.Tx
+	batchUnit    int64
 	remaining    int64
 	step         *stepTx
 	store        *Store
+	wrote        int64 // value bytes this batch added
 	ctx          context.Context
 	id           int64
 	err          error
@@ -353,6 +461,39 @@ func (b *Batch) fail(err error) error {
 // retained older versions are never expanded into the new generation.
 func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
 	return s.stage(ctx, base, next, nil, true, fn)
+}
+
+// ApplyBarrier advances the log position over the same immutable records.
+func (s *Store) ApplyBarrier(ctx context.Context, base Root, next Position) error {
+	if !s.writer.TryLock() {
+		return busy("writer busy")
+	}
+	defer s.writer.Unlock()
+	s.mu.Lock()
+	old := s.head
+	s.mu.Unlock()
+	if old.Root != base || next.Index <= base.Index || next.Index-base.Index != 1 ||
+		next.Term == 0 || next.Term < base.Term || next.Sequence != base.Sequence {
+		return ErrBase
+	}
+	root := base
+	root.Position = next
+	raw, _ := binary.Append(nil, binary.BigEndian, root)
+	previous, _ := binary.Append(nil, binary.BigEndian, base)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Include gen in the update so resolve_covered releases private work
+	// and confirmations for the old position in the same commit.
+	res, err := s.db.Exec("UPDATE active SET gen=gen,root=? WHERE singleton=1 AND gen=? AND root=?", raw, old.id, previous)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrBase, err)
+	}
+	s.publish(generation{id: old.id, Root: root}, 0)
+	return nil
 }
 
 func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error) error {
@@ -397,7 +538,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		return b.err
 	}
 	g := generation{id: b.id, Root: Root{Cluster: base.Cluster, Version: Format, Position: next}}
-	if err := s.measure(ctx, &g); err != nil {
+	if err := s.measure(ctx, s.db, &g); err != nil {
 		return err
 	}
 	if snapshot != nil && *snapshot != g.Root {
@@ -429,21 +570,27 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	if changed != 1 {
 		return ErrBase
 	}
-	s.publish(g)
+	s.publish(g, b.wrote)
 	return nil
 }
 
-func (s *Store) publish(g generation) {
+// publish takes the value bytes the new head added to its base. Bytes of
+// steps that never committed, or of generations that lost, are not on the
+// way to any reader and are not counted.
+func (s *Store) publish(g generation, added int64) {
 	s.mu.Lock()
 	s.head = g
 	s.order++
-	s.headMark = s.written.Load()
+	s.written += added
+	s.headMark = s.written
+	clear(s.staged)
 	// The new head must stay readable beside whatever is still pinned.
 	for p := s.oldest(); p != nil && p.Bytes > s.limits.PinnedBytes-(s.headMark-p.mark); p = s.oldest() {
 		delete(s.pins, p.id)
 		p.drop(busy("pinned bytes full"))
 	}
 	s.account()
+	s.scheduleCollection()
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
@@ -484,7 +631,7 @@ func (b *Batch) clone(from int64) error {
 	}
 }
 
-func (s *Store) measure(ctx context.Context, g *generation) error {
+func (s *Store) measure(ctx context.Context, db statements, g *generation) error {
 	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
@@ -493,7 +640,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	recordSize := int64(binary.Size(snapshotRecord{}))
 	var key Key
 	for {
-		row, object, err := s.next(ctx, g.id, key)
+		row, object, err := nextRecord(ctx, db, g.id, key)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -505,7 +652,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		// Count every reference, but only the first occurrence carries
 		// inline bytes. A published root must always fit a snapshot.
-		source, err := s.first(ctx, g.id, object)
+		source, err := firstKey(ctx, db, g.id, object)
 		if err != nil {
 			return err
 		}
@@ -535,17 +682,11 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
-	if b.seed != nil {
-		pages := max(1, (size+PageSize-1)/PageSize)
-		if b.remaining < pages {
-			if err := b.flushSeed(); err != nil {
-				return b.fail(err)
-			}
-		}
-		b.remaining -= pages
-	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
+	}
+	if err := b.reserveBatch(size); err != nil {
+		return err
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
 		return b.fail(busy("ingress pool full"))
@@ -588,7 +729,7 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 		if _, err := db.ExecContext(b.ctx, "INSERT INTO pages VALUES(?,?,?)", id, offset/PageSize, part); err != nil {
 			return 0, err
 		}
-		b.store.written.Add(int64(len(part)))
+		b.wrote += int64(len(part))
 		offset += int64(len(part))
 	}
 	sum := [32]byte(h.Sum(nil))
@@ -613,6 +754,8 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 			return 0, err
 		}
 		if match {
+			b.store.keepObject(candidate)
+			b.wrote -= size // the copy just written is not kept
 			return candidate, nil
 		}
 	}
@@ -656,6 +799,9 @@ func (b *Batch) bind(k Key, attr, id int64) error {
 	} else {
 		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	}
+	if err == nil && b.store.ObserveBind != nil {
+		b.store.ObserveBind(k)
 	}
 	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup && k.Space != Demand && k.Space != DemandMember && k.Space != Expiry {
 		_, err = b.seed.Exec("INSERT OR IGNORE INTO seed_keys VALUES(?,?)", b.origin.bytes(), k.bytes())

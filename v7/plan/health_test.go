@@ -129,3 +129,95 @@ func TestShardedOpportunitiesRespectFences(t *testing.T) {
 		t.Fatalf("the head needs its pinned card after CPU release, got %v", got)
 	}
 }
+
+func TestIdleDeviceShowsRankedLocalObstaclesAndOneChange(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	holder := cpuJob("holder", 4, 2)
+	run(&m, &holder, t0.Add(-time.Minute))
+
+	head := cardJob("head", "xpu", 1, 6, 2, 4)
+	head.Priority, head.PinDevice = "urgent", "xpu:0"
+	head.Variants[0].Exclusive = true
+	dependent := cardJob("dependent", "xpu", 1, 1, 2, 4)
+	dependent.Ready, dependent.Upstream = false, holder.ID
+	protected := cardJob("protected", "xpu", 1, 1, 2, 4)
+	protected.PinDevice = "xpu:0"
+	port := cardJob("port", "cuda", 1, 1, 2, 4)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, dependent, protected, port))
+	card0, card1 := p.DeviceFits[1], p.DeviceFits[2]
+	want := []contract.DeviceObstacle{
+		{Kind: contract.DeviceShortage, Job: head.ID, Code: contract.ReasonWaitingForRoom, Detail: "cores: needs 6.0, 4.0 free"},
+		{Kind: contract.DeviceDependency, Job: dependent.ID, Code: contract.ReasonUpstream, Detail: holder.ID},
+		{Kind: contract.DeviceBackend, Job: port.ID, Code: missingVariant, Detail: "no variant for xpu"},
+		{Kind: contract.DeviceProtected, Job: protected.ID, Code: contract.ReasonBehindHigher, Detail: "behind " + head.ID},
+	}
+	if card0.Slot != "xpu:0" || card0.Job != "" || card0.Change != nil || !slices.Equal(card0.Obstacles, want) {
+		t.Fatalf("protected card: %+v", card0)
+	}
+	if card1.Slot != "xpu:1" || card1.Job != "" || card1.Change == nil || card1.Change.Job != port.ID ||
+		card1.Change.Cause != contract.CapacityVariant {
+		t.Fatalf("unused card should have one tested capacity change: %+v", card1)
+	}
+}
+
+func TestIdleDeviceSeparatesPolicyAndDependenciesFromMissingBackends(t *testing.T) {
+	m := node("idle", 8, 64, card{"metal:0", "metal", 24})
+	held := cardJob("customer", "xpu", 1, 1, 2, 4)
+	held.Class, held.Allowed = "production", []string{"other"}
+	held.Ready, held.Upstream = false, "producer"
+	dependent := cardJob("dependent", "xpu", 1, 1, 2, 4)
+	dependent.Ready, dependent.Upstream = false, "producer"
+	port := cardJob("portable", "cuda", 1, 1, 2, 4)
+	s := snapshot([]contract.MachineView{m}, held, dependent, port)
+	s.Policy.ClassAllow = map[string]map[string][]string{"p": {"production": {"other"}}}
+	p := planChecked(t, s)
+	card := p.DeviceFits[1]
+	want := []contract.DeviceObstacle{
+		{Kind: contract.DeviceConstraint, Job: held.ID, Detail: "outside the project's production machine allow-list"},
+		{Kind: contract.DeviceDependency, Job: dependent.ID, Code: contract.ReasonUpstream, Detail: "producer"},
+		{Kind: contract.DeviceBackend, Job: port.ID, Code: missingVariant, Detail: "no variant for metal"},
+	}
+	if !slices.Equal(card.Obstacles, want) || card.Change == nil || card.Change.Job != port.ID || len(p.Starts) != 0 {
+		t.Fatalf("idle explanation: %+v, starts: %v", card, p.Starts)
+	}
+}
+
+func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	holder := cardJob("holder", "xpu", 1, 1, 2, 4)
+	run(&m, &holder, t0.Add(-time.Minute), "xpu:1")
+	limited := cardJob("limited", "xpu", 1, 1, 2, 4)
+	limited.Project, limited.Priority = "limited", "urgent"
+	high := cardJob("high", "xpu", 1, 1, 2, 4)
+	low := cardJob("low", "xpu", 1, 1, 2, 4)
+	low.Priority = "low"
+	s := snapshot([]contract.MachineView{m}, holder, low, high, limited)
+	s.Policy.Limits = map[string]int{limited.Project: 0}
+	p := newPass(&s)
+	// Inject a scheduler omission after the highest-ranked job hits its limit.
+	p.place(p.jobs[limited.ID])
+	ledger, reports := p.idle(nil)
+	card := reports[1]
+	if card.Job != high.ID || len(card.Obstacles) != 2 || card.Obstacles[0].Code != contract.ReasonProjectLimit ||
+		card.Obstacles[1].Kind != contract.DeviceDefect || card.Obstacles[1].Job != high.ID {
+		t.Fatalf("omitted start should name the highest-ranked feasible job: %+v", card)
+	}
+	if len(ledger) != 2 {
+		t.Fatalf("expected idle and shareable slots: %+v", ledger)
+	}
+	for _, slot := range ledger {
+		if slot.Job != high.ID || slot.Legitimate {
+			t.Errorf("project limit hid missed start on %s: %+v", slot.Slot, slot)
+		}
+	}
+
+	for i := range s.Jobs {
+		s.Jobs[i].LegacyPlan = true
+	}
+	p = newPass(&s)
+	p.place(p.jobs[limited.ID])
+	legacy, _ := p.idle(nil)
+	if len(legacy) != 2 || legacy[0].Job != limited.ID || legacy[1].Job != limited.ID {
+		t.Fatalf("legacy replay changed the first fitting wait: %+v", legacy)
+	}
+}

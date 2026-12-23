@@ -1,7 +1,9 @@
 import hashlib
 import http.client
 import io
+import json
 import socket
+import ssl
 import threading
 import time
 import tempfile
@@ -19,11 +21,12 @@ class UploadStallTests(unittest.TestCase):
     def test_paused_patch_tolerates_or_resumes_accepted_prefix(self):
         # One pause exceeds the old 523ms detector but fits the protocol floor;
         # the other forces a real stall and accepted-offset reconciliation.
-        cases = ((.7, False, False, False), (1.5, False, False, False),
-                 (0, True, False, False), (0, True, True, False), (0, False, True, True))
-        for pause, lost_ack, delayed_publication, slow_finalize in cases:
+        cases = ((.7, False, False, False, False), (1.5, False, False, False, False),
+                 (0, True, False, False, False), (0, True, True, False, False), (0, False, True, True, False),
+                 (1.5, False, False, False, True), (0, True, True, False, True))
+        for pause, lost_ack, delayed_publication, slow_finalize, join in cases:
             with self.subTest(pause=pause, lost_ack=lost_ack, delayed_publication=delayed_publication,
-                              slow_finalize=slow_finalize):
+                              slow_finalize=slow_finalize, join=join):
                 body = b"source" * (2 << 20)
                 digest = hashlib.sha256(body).hexdigest()
                 accepted = bytearray()
@@ -47,9 +50,19 @@ class UploadStallTests(unittest.TestCase):
                         self.end_headers()
                     def do_POST(self):
                         self.send_response(201)
+                        if join and self.headers.get("X-Myce-Join-Upload") == "1":
+                            self.send_header("X-Myce-Join-Upload", "1")
                         self.end_headers()
                     def do_PATCH(self):
                         length = int(self.headers["Content-Length"])
+                        if join and length:
+                            if self.headers.get("Expect") != "100-continue":
+                                self.send_error(400)
+                                return
+                            self.send_response_only(102)
+                            self.end_headers()
+                            self.send_response_only(100)
+                            self.end_headers()
                         offset = int(self.headers["Upload-Offset"])
                         with lock:
                             if offset != len(accepted):
@@ -90,19 +103,37 @@ class UploadStallTests(unittest.TestCase):
                         self.send_header("Upload-Offset", str(next_offset))
                         self.end_headers()
                 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                tls = pause > 1  # Reconcile a partially accepted PATCH through installed HTTPS.
+                if tls:
+                    fixtures = Path(__file__).with_name("fixtures")
+                    cert = fixtures / "transfer-cert.pem"
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    context.load_cert_chain(cert, fixtures / "transfer-key.pem")
+                    server.socket = context.wrap_socket(server.socket, server_side=True)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
-                client = Client(f"http://127.0.0.1:{server.server_address[1]}", "fixture", transfer_timeout=30)
-                client._jitter = lambda: 0
                 connect = http.client.HTTPConnection.connect
                 def small_buffer(connection):
                     connect(connection)
                     connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
                 try:
                     with tempfile.TemporaryDirectory() as directory:
+                        if tls:
+                            pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+                            authority = Path(directory, "joining.json")
+                            authority.write_text(json.dumps({"version": 1, "token": "fixture", "fingerprint": pin,
+                                                             "address": f"https://localhost:{server.server_port}"}))
+                            authority.chmod(0o600)
+                            config = Path(directory, "config.json")
+                            config.write_text(json.dumps({"joining_file": str(authority)}))
+                            client = Client.from_installed(config, transfer_timeout=30)
+                        else:
+                            client = Client(f"http://127.0.0.1:{server.server_port}", "fixture", transfer_timeout=30)
+                        client._jitter = lambda: 0
                         source = Path(directory, "source")
                         source.write_bytes(body)
                         with patch.object(http.client.HTTPConnection, "connect", small_buffer):
-                            self.assertEqual(client.upload_file(source), {"sha256": digest, "size_bytes": len(body)})
+                            ref = client.upload_file(source, expected_sha256=digest if join else None)
+                            self.assertEqual(ref, {"sha256": digest, "size_bytes": len(body)})
                     self.assertEqual(accepted, body)
                     expected = [0]
                     if pause > 1:
@@ -133,10 +164,10 @@ class UploadStallTests(unittest.TestCase):
     def test_dead_connection_detected(self):
         receiver, sender = socket.socketpair()
         try:
-            transfer = _ProgressSocket(receiver, adaptive=True, timing=UploadTiming())
+            transfer = _ProgressSocket(receiver, timing=UploadTiming())
             started = time.monotonic()
-            with self.assertRaises(socket.timeout):
-                transfer.recv(256)
+            with transfer.makefile("rb") as stream, self.assertRaises(socket.timeout):
+                stream.read1(256)
             self.assertGreaterEqual(time.monotonic() - started, 1)
         finally:
             receiver.close()
@@ -178,7 +209,7 @@ class UploadTimingRegressionTests(unittest.TestCase):
         with patch.object(client, "_file_request_once", side_effect=silent):
             for _ in range(6):
                 with self.assertRaises(TransferStalledError):
-                    client._file_request("PATCH", "/upload", b"x", timing=timing, retry=False)
+                    client._file_request("PATCH", "/upload", b"x", timing=timing)
         self.assertEqual(windows[0], 8)
         self.assertLessEqual(max(windows), 60, windows)
         self.assertEqual(windows[-1], 60, windows)
@@ -193,7 +224,7 @@ class UploadTimingRegressionTests(unittest.TestCase):
         body = bytes(6 << 20)
         digest = hashlib.sha256(body).hexdigest()
         state = {"accepted": 0, "stalled": False}
-        def server(method, path, data=None, headers=None, size=0, owner_timeout=None, timing=None):
+        def server(method, path, data, headers, owner_timeout, timing, *, headers_timeout):
             if method == "HEAD" and "/blobs/" in path:
                 if state["accepted"] < len(body):
                     raise APIError(404, '{"code":"file_not_found","error":"missing"}')

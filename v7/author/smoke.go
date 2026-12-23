@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 // Smoke is `myce spec check --smoke`: freeze the entry exactly as run
@@ -74,7 +75,21 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		switch {
 		case strings.HasPrefix(name, "shared/"):
 			input := strings.TrimPrefix(name, "shared/")
-			env["MYCE_INPUT_"+strings.ToUpper(input)] = filepath.Join(stage, file)
+			path := filepath.Join(stage, file)
+			if in := f.spec.SharedInputs[input]; in.Archive != "" {
+				if (in.Archive != "tar" && in.Archive != "tar.gz") || in.UnpackedBytes <= 0 {
+					return fmt.Errorf("shared input %q needs tar or tar.gz and positive unpacked_bytes", input)
+				}
+				dir, err := os.MkdirTemp(scratch, "shared-")
+				if err != nil {
+					return err
+				}
+				if err := files.UntarFile(ctx, path, dir, in.Archive == "tar.gz", in.UnpackedBytes); err != nil {
+					return fmt.Errorf("stage shared input %q: %w", input, err)
+				}
+				path = dir
+			}
+			env["MYCE_INPUT_"+strings.ToUpper(input)] = path
 		case name != "files/.myce-source.tar":
 			dest := filepath.Join(work, strings.TrimPrefix(name, "files/"))
 			if err = os.MkdirAll(filepath.Dir(dest), 0700); err == nil {

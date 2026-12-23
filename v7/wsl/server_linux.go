@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/runtime"
 )
 
 type Server struct {
+	tools     env.ToolProbe
 	runner    contract.Runner
 	mu        sync.Mutex
 	decisions map[string]*decision
@@ -38,7 +40,7 @@ type decision struct {
 	proc       contract.Process
 	err        error
 	custody    contract.Custody
-	failed     *contract.Exit // committed, but the guest could not release the supervisor
+	failed     *contract.Exit // the guest could not release a possibly journaled supervisor
 }
 
 const socket = "/run/mycelium/bridge.sock"
@@ -128,7 +130,7 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	b.decisions[req.ID] = d
 	b.mu.Unlock()
 	ready := make(chan contract.Custody, 1)
-	committed := false
+	retainFailure := false
 	s.Observe = func(p contract.Process) {
 		b.mu.Lock()
 		d.supervisor = p
@@ -139,7 +141,13 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		d.custody = c
 		b.mu.Unlock()
 		ready <- c
-		timer := time.NewTimer(45 * time.Second) // an orphaned pipe must never authorize a start
+		// Whether Windows journaled custody is unknown until Confirm.
+		// The owner deadline is available even if that call never arrives.
+		expires := time.Now().Add(45 * time.Second)
+		if req.StartBy != nil && req.StartBy.Before(expires) {
+			expires = *req.StartBy
+		}
+		timer := time.NewTimer(time.Until(expires))
 		defer timer.Stop()
 		select {
 		case answer := <-d.commit:
@@ -147,10 +155,23 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 				return &contract.CauseError{Cause: *answer.Refused}
 			}
 			if answer.Commit {
-				committed = true
+				retainFailure = true
+				for _, deadline := range []*time.Time{req.StartBy, answer.StartBy} {
+					if deadline != nil && !time.Now().Before(*deadline) {
+						return guestStartDeadline()
+					}
+				}
 				return nil
 			}
 		case <-timer.C:
+			retainFailure = true
+			if req.StartBy != nil && !expires.Before(*req.StartBy) {
+				return guestStartDeadline()
+			}
+			return &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: "launch_unavailable",
+				Reason: "the Windows worker did not confirm the guest launch",
+			}}
 		}
 		return errors.New("the Windows worker did not commit guest custody")
 	}
@@ -168,9 +189,9 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		}
 		d.supervisor = nil
 		d.proc, d.err = p, err
-		if committed && p == nil && err != nil {
-			// Windows has a durable record and will call Wait even if
-			// Confirm's reply was lost. Retain this exact failure until Forget.
+		if retainFailure && p == nil && err != nil {
+			// Windows may have journaled the supervisor even if Confirm never
+			// arrived. Keep the exact exit available for Wait and Adopt.
 			if cause == nil {
 				cause = &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}
 			}
@@ -192,6 +213,12 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		}
 		return d.err
 	}
+}
+
+func guestStartDeadline() error {
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+	}}
 }
 
 func linuxEnv(s contract.ProcessSpec) map[string]string {
@@ -309,7 +336,14 @@ func (b *Server) Wait(id string, exit *contract.Exit) error {
 
 func (b *Server) Forget(id string, _ *bool) error {
 	b.mu.Lock()
-	delete(b.processes, id)
+	if p := b.processes[id]; p != nil {
+		custody := p.Custody()
+		for name, other := range b.processes {
+			if other.Custody() == custody {
+				delete(b.processes, name)
+			}
+		}
+	}
 	if d := b.decisions[id]; d != nil && d.failed != nil {
 		delete(b.decisions, id)
 	}
@@ -354,6 +388,12 @@ func (b *Server) Control(c Control, _ *bool) error {
 	return errors.New("unknown guest process control")
 }
 
+func (b *Server) ToolVersions(req env.ToolCheck, available *map[string]string) error {
+	*available = b.tools.Versions(context.Background(), req)
+	return nil
+}
+
+// Older Windows workers only ask about presence during a rolling upgrade.
 func (b *Server) Tools(names []string, available *[]string) error {
 	for _, name := range names {
 		if name != filepath.Base(name) {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -36,6 +35,14 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	report := healthOf(v, project)
 	report.Webhooks = webhooks
+	if s.o.RecordRetention != nil {
+		state := s.o.RecordRetention()
+		report.RecordRetention = &state
+	}
+	if s.o.QueueBackup != nil {
+		state := s.o.QueueBackup()
+		report.QueueBackup = &state
+	}
 	_ = json.NewEncoder(w).Encode(report)
 }
 
@@ -113,7 +120,7 @@ func readyProgress(v contract.View, out *contract.HealthReport) {
 }
 
 func healthOf(v contract.View, project string) contract.HealthReport {
-	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
+	out := contract.HealthReport{Pipelines: pipelineStatus(v, project), From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {
@@ -128,8 +135,18 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	projects := map[string]string{}
 	if project == "" {
+		out.IdleHoursScope = contract.IdleHoursCurrentPlan
+		for _, alert := range v.Alerts {
+			switch alert.Code {
+			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
+				out.CheckpointMirror = append(out.CheckpointMirror, alert)
+			}
+		}
 		for _, m := range v.Machines {
 			machine(m.ID)
+		}
+		for _, d := range v.Plan.DeviceFits {
+			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)
 		}
 		for _, s := range idleSpells(v) {
 			idle := &machine(s.machine).row.Idle
@@ -142,11 +159,14 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 				idle.Legitimate += s.hours
 			}
 		}
+		for id, observations := range idleObservations(v, out.From) {
+			machine(id).row.IdleObserved = observations
+		}
 	} else {
 		for _, j := range v.Jobs {
 			projects[j.ID] = j.Spec.Project
 		}
-		for id, hours := range projectIdleHours(v, project, out.From) {
+		for id, hours := range v.OpportunityHours(project, out.From) {
 			machine(id).row.Idle.Opportunity = hours
 		}
 	}
@@ -159,6 +179,13 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			continue
 		}
 		m := machine(miss.Machine)
+		if miss.Cause == contract.CauseLaunchBusy {
+			if m.row.LaunchRefusals == nil {
+				m.row.LaunchRefusals = map[string]int{}
+			}
+			m.row.LaunchRefusals[miss.Refusal]++
+			continue
+		}
 		if miss.Job != "" {
 			m.miss(miss.Cause, miss.Job)
 		}
@@ -180,7 +207,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		waiting[j.ID] = j.State == contract.StateQueued
 		if !j.State.Terminal() && (project == "" || j.Spec.Project == project) && (j.Hold != nil || len(j.PieceHolds) > 0) {
 			out.Waiting = append(out.Waiting, contract.WaitState{
-				ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason,
+				ID: j.ID, Priority: j.Spec.JobPriority, State: j.State, Revision: j.Revision, Reason: j.Reason,
 				Hold: j.Hold, PieceHolds: j.PieceHolds, VariantAdvice: j.VariantAdvice,
 			})
 		}
@@ -192,7 +219,8 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			row.Environments[prep.State]++
 		}
 	}
-	slices.SortFunc(out.Waiting, func(a, b contract.WaitState) int { return strings.Compare(a.ID, b.ID) })
+	order := jobOrder(v)
+	slices.SortFunc(out.Waiting, func(a, b contract.WaitState) int { return order(a.ID, b.ID) })
 	for _, m := range v.Machines {
 		fresh[m.ID] = m.Fresh && !m.Silent && m.Off == ""
 	}
@@ -227,11 +255,11 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			for _, need := range jobs {
 				bytes = max(bytes, need)
 			}
-			m.row.Actions = append(m.row.Actions, contract.HealthAction{Cause: k.cause, Action: actionText(k, bytes), Bytes: bytes, Jobs: len(jobs)})
+			m.row.Actions = append(m.row.Actions, contract.HealthAction{Cause: k.cause, Action: (contract.CapacityAction{Cause: k.cause, Action: k.text, Bytes: bytes}).Description(), Bytes: bytes, Jobs: len(jobs)})
 		}
 		for _, a := range m.requests {
 			if a.Action == "free" {
-				a.Action = fmt.Sprintf("Free %s at the file store, based on the headroom at refusal", gibRoundedUp(a.Bytes))
+				a.Action = fmt.Sprintf("Free %s at the file store, based on the headroom at refusal", contract.CapacityGiB(a.Bytes))
 			}
 			m.row.Actions = append(m.row.Actions, a)
 		}
@@ -243,65 +271,41 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	return out
 }
 
-func projectIdleHours(v contract.View, project string, from time.Time) map[string]float64 {
-	type slot struct{ machine, id string }
-	type span struct{ start, end time.Time }
-	spans := map[slot][]span{}
+// Only project opportunity spells carry both a slot and an observation
+// time. Use their recorded endpoints and collapse projects and duplicate
+// open/closed records onto one row per machine and slot. At is the time
+// of the last plan that saw the opportunity, including for a closed spell.
+func idleObservations(v contract.View, from time.Time) map[string][]contract.IdleObservation {
+	byMachine := map[string]map[string]contract.IdleObservation{}
 	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
 		for _, e := range evidence {
-			if e.Project != project || e.Slot == "" || e.Since.IsZero() {
+			if e.Project == "" || e.Slot == "" || e.Since.IsZero() || e.At.Before(e.Since) {
 				continue
 			}
-			start, end := e.Since, e.At
-			if start.Before(from) {
-				start = from
-			}
-			if end.After(v.At) {
-				end = v.At
-			}
-			if end.After(start) {
-				key := slot{e.Machine, e.Slot}
-				spans[key] = append(spans[key], span{start, end})
-			}
-		}
-	}
-	hours := map[string]float64{}
-	for key, intervals := range spans {
-		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
-		var through time.Time
-		for _, interval := range intervals {
-			start := interval.start
-			if through.After(start) {
-				start = through
-			}
-			if interval.end.After(start) {
-				hours[key.machine] += interval.end.Sub(start).Hours()
-				through = interval.end
+			for _, at := range [...]time.Time{e.Since, e.At} {
+				if at.Before(from) || at.After(v.At) {
+					continue
+				}
+				if byMachine[e.Machine] == nil {
+					byMachine[e.Machine] = map[string]contract.IdleObservation{}
+				}
+				row := byMachine[e.Machine][e.Slot]
+				if row.First.IsZero() || at.Before(row.First) {
+					row.First = at
+				}
+				if at.After(row.Last) {
+					row.Last = at
+				}
+				row.Slot = e.Slot
+				byMachine[e.Machine][e.Slot] = row
 			}
 		}
 	}
-	return hours
-}
-
-func actionText(k actionKey, bytes uint64) string {
-	switch k.cause {
-	case contract.CapacityDisk:
-		return fmt.Sprintf("Recover up to %s of headroom on the worker volumes with the least space", gibRoundedUp(bytes))
-	case contract.CapacityMemory:
-		action := k.text
-		if bytes > 0 {
-			free := fmt.Sprintf("Free at least %s of RAM while keeping the reserve", gibRoundedUp(bytes))
-			if action == "" {
-				return free
-			}
-			return free + " and " + action
+	out := map[string][]contract.IdleObservation{}
+	for id, slots := range byMachine {
+		for _, slot := range slices.Sorted(maps.Keys(slots)) {
+			out[id] = append(out[id], slots[slot])
 		}
-		return "Clear OS memory pressure"
-	default:
-		return k.text
 	}
-}
-
-func gibRoundedUp(bytes uint64) string {
-	return fmt.Sprintf("%.2f GiB", math.Ceil(float64(bytes)*100/(1<<30))/100)
+	return out
 }

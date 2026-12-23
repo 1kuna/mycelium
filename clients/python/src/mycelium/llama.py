@@ -112,6 +112,10 @@ def main(mode, filename, context, slots, *params):
 
     alias, device_limit, host_limit = params
     args = arguments(model, context, slots)
+    if Path("engine_pool.py").exists():  # staged for serving, not for the memory probe
+        import engine_pool
+        args, values = engine_pool.tune(args, engine_pool.tuned_steps())
+        engine_pool.record_settings(values, context, slots * context, slots)
     device, host = reservation(args)
     if device > int(device_limit) or host > int(host_limit):
         raise ValueError("backend projection exceeds the admitted memory")

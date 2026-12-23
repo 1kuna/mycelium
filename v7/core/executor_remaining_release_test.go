@@ -3,25 +3,26 @@
 package core
 
 import (
-	"fmt"
+	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/command"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
 func TestRemainingReleaseEnvelope(t *testing.T) {
+	t.Parallel()
 	t.Run("prune", func(t *testing.T) { comparePrunePass(t, 1001, 1002) })
 	t.Run("sweep", compareSweepEnvelope)
 }
 
 func compareSweepEnvelope(t *testing.T) {
 	e := newEnv(t)
+	const fileCount = 2000
 	_, err := e.q.db.Write(func(tx *store.Tx) error {
-		for i := 1; i <= 2000; i++ {
+		for i := 1; i <= fileCount; i++ {
 			f := store.File{FileRef: ref(i), Seen: t0}
 			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
 				return err
@@ -32,8 +33,6 @@ func compareSweepEnvelope(t *testing.T) {
 	must(t, err)
 	e.clock.Advance(100 * time.Hour)
 	r, _, _ := migrateCommands(t, e)
-	f := testChoices(r)
-	f.Clock = e.clock.Now().UnixNano()
 	before := e.clock.Now().Add(-DefaultFileRetention)
 	files, err := e.q.CondemnFiles(e.ctx, before)
 	must(t, err)
@@ -54,43 +53,46 @@ func compareSweepEnvelope(t *testing.T) {
 		}
 		fenced += len(c.Changes)
 	}
-	if fenced != 1000 {
-		t.Fatalf("standalone fenced %d files in %d commits, want 1000", fenced, len(commits))
+	if fenced != fileCount/2 {
+		t.Fatalf("standalone fenced %d files in %d commits, want %d", fenced, len(commits), fileCount/2)
 	}
-	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, f)
-	// Exercise the result reducer 2,000 times in one fixture generation.
-	// TestCommandSweepCrash covers individual durable publication and restart.
-	base := r.data.Current()
-	next := base.Position
-	next.Index++
-	next.Sequence++
-	facts := testChoices(r)
-	must(t, r.data.Update(e.ctx, base, next, func(b *paged.Batch) error {
-		for i := uint64(1); i <= 2000; i++ {
-			var item sweepItem
-			if err := readJSON(b.View(), maintenanceKey(sweepItems, i), &item); err != nil {
-				return err
-			}
-			event := command.Event{Op: command.FinishFileSweep, Ordinal: i, Revision: base.Sequence, Digest: item.binding(), Success: uint8(1 - item.File.SizeBytes%2)}
-			in, err := event.Input()
-			if err != nil {
-				return err
-			}
-			checkDecision(t, in, nil, facts)
-			a, err := decodeAdmin(e.ctx, in, nil, nil)
-			if err != nil {
-				return err
-			}
-			c := &paged.Cursor{Phase: 1}
-			done, err := store.EditPaged(b, next.Sequence, f.Clock, c, func(tx *store.PagedTx) (bool, error) { return a.apply(b.View(), tx, c, f) })
-			if err != nil || !done {
-				return fmt.Errorf("result %d: %v", i, err)
-			}
+	m := readMember(t, e, r)
+	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
+	beforeExpiry := r.data.Current().Index
+	// Exercise the serving writer and collector together under the
+	// fixture's disk cap. A full sweep publishes bounded generations.
+	ctx, stop := context.WithCancel(t.Context())
+	var collector sync.WaitGroup
+	collector.Go(func() { r.data.RunCollection(ctx) })
+	defer func() {
+		stop()
+		collector.Wait()
+	}()
+	must(t, m.ExpireFiles(ctx, before))
+	wantTurns := (pruneBatch + pruneDecision - 1) / pruneDecision * (fileCount / pruneBatch)
+	if turns := r.data.Current().Index - beforeExpiry; turns != uint64(wantTurns) {
+		t.Fatalf("expiry published %d decisions for %d files, want %d", turns, fileCount, wantTurns)
+	}
+	t.Logf("collection last measured %d bytes allocated", r.data.Stats().AllocatedBytes)
+	// Exercise physical acknowledgement through the serving writer at the
+	// same cap. Every file must leave the logical index before its unlink.
+	beforeReclaim := r.data.Current().Index
+	reclaimed := 0
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		_, found, err := m.IndexedFile(target.Ref.SHA256)
+		must(t, err)
+		if found {
+			t.Fatalf("file %s still indexed at reclaim", target.Ref.SHA256)
 		}
+		reclaimed++
 		return nil
 	}))
-	applyEvent(t, r, command.Event{Op: command.FinishFileSweep, Phase: 1, Revision: base.Sequence, Ordinal: 2000}, testChoices(r))
-	compareSwept(t, e, r, 2000, 1)
+	if turns := r.data.Current().Index - beforeReclaim; reclaimed != fileCount || turns != uint64((fileCount+pruneDecision-1)/pruneDecision) {
+		t.Fatalf("reclaimed %d of %d files in %d decisions", reclaimed, fileCount, turns)
+	}
 }
 
-func TestFanoutReleaseEnvelope(t *testing.T) { compareJobFanout(t, 4096, 256, 32<<20) }
+func TestFanoutReleaseEnvelope(t *testing.T) {
+	t.Parallel()
+	compareJobFanout(t, 4096, 256, 32<<20)
+}

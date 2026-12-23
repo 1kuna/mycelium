@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -14,6 +15,9 @@ import (
 func (s *server) routes() {
 	m := s.mux
 	m.HandleFunc(contract.RoutePing, s.ping)
+	if s.o.FeedbackDir != "" {
+		m.HandleFunc(contract.RouteFeedback, s.feedback)
+	}
 	m.HandleFunc(contract.RouteSubmit, s.submit)
 	m.HandleFunc(contract.RouteReplicas, s.submit)
 	m.HandleFunc(contract.RouteQueueReplicas, s.submit)
@@ -21,9 +25,12 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteJob, s.job)
 	m.HandleFunc(contract.RouteJobLedger, s.ledger)
 	m.HandleFunc(contract.RouteJobLogs, s.logs)
+	m.HandleFunc(contract.RouteAttachNotify, s.attachNotify)
+	m.HandleFunc(contract.RoutePriority, s.priority)
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
 	m.HandleFunc(contract.RouteCancel, s.cancel)
+	m.HandleFunc(contract.RouteWithdrawReplica, s.cancel)
 	m.HandleFunc(contract.RouteCancelKey, s.cancelKey)
 	m.HandleFunc(contract.RouteWait, s.wait)
 	m.HandleFunc(contract.RouteStatus, s.status)
@@ -32,7 +39,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteIdleRelease, func(w http.ResponseWriter, r *http.Request) {
 		var engines []contract.IdleEngine
 		if decode(w, r, &engines) {
-			reply(w, s.q.IdleRelease(engines))
+			reply(w, s.q.IdleRelease(r.Context(), engines))
 		}
 	})
 	s.advice(contract.RouteResolve, s.o.Resolve)
@@ -53,8 +60,12 @@ func (s *server) routes() {
 		m.HandleFunc(contract.RouteDemand, s.demand)
 		m.HandleFunc(contract.RouteConfirmDemand, s.confirmDemand)
 	}
+	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
+	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
 	m.HandleFunc(contract.RouteComplete, s.complete)
+	m.HandleFunc(contract.RoutePipelinePull, s.pipelinePull)
+	m.HandleFunc(contract.RoutePipelineSettle, s.pipelineSettle)
 	m.HandleFunc(contract.RouteCheckpoint, s.checkpoint)
 	m.HandleFunc(contract.RouteLogBatch, s.logBatch)
 	m.HandleFunc(contract.RouteSleep, s.sleep)
@@ -90,11 +101,6 @@ func (s *server) ping(w http.ResponseWriter, r *http.Request) {
 
 // ---- jobs ---------------------------------------------------------------
 
-var (
-	submissionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	targetPattern        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-)
-
 // validKey decodes a raw submission_key: absent is allowed; anything present
 // must be a string of the documented alphabet.
 func validKey(raw json.RawMessage) (string, bool) {
@@ -102,7 +108,7 @@ func validKey(raw json.RawMessage) (string, bool) {
 		return "", true
 	}
 	var key string
-	if json.Unmarshal(raw, &key) != nil || !submissionKeyPattern.MatchString(key) {
+	if json.Unmarshal(raw, &key) != nil || !contract.ValidSubmissionKey(key) {
 		return "", false
 	}
 	return key, true
@@ -127,7 +133,7 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 	req.QueueReplicas = r.URL.Path == contract.RouteQueueReplicas[len("POST "):]
 	if r.URL.Path == contract.RouteSubmitNotify[len("POST "):] {
 		req.NotifyTarget = r.Header.Get(contract.HeaderCompletionTarget)
-		if !targetPattern.MatchString(req.NotifyTarget) {
+		if !contract.ValidReceiverName(req.NotifyTarget) {
 			fail(w, refusal(http.StatusBadRequest, "completion_target_invalid"))
 			return
 		}
@@ -229,6 +235,34 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 	reply(w, logs)
 }
 
+func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {
+	var body contract.AttachNotifyRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	if !contract.ValidReceiverName(body.Target) {
+		fail(w, refusal(http.StatusBadRequest, "completion_target_invalid"))
+		return
+	}
+	id := r.PathValue("id")
+	delivery, err := s.q.AttachNotify(r.Context(), id, body)
+	if err != nil {
+		s.failJob(w, err, id)
+		return
+	}
+	reply(w, map[string]string{"delivery_id": delivery})
+}
+
+func (s *server) priority(w http.ResponseWriter, r *http.Request) {
+	var body contract.PriorityRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	j, err := s.q.Reprioritize(r.Context(), id, body)
+	s.answerJob(w, j, err, id)
+}
+
 func (s *server) pause(w http.ResponseWriter, r *http.Request) {
 	var body contract.PauseJobRequest
 	if !decode(w, r, &body) {
@@ -259,7 +293,11 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	c, err := s.q.Cancel(r.Context(), id)
+	cancel := s.q.Cancel
+	if r.Pattern == contract.RouteWithdrawReplica {
+		cancel = s.q.WithdrawReplica
+	}
+	c, err := cancel(r.Context(), id)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
@@ -305,26 +343,80 @@ func (s *server) failJob(w http.ResponseWriter, err error, id string) {
 
 // ---- reads and registrations --------------------------------------------
 
+func checkingTools(route string, r *http.Request) bool {
+	return route == contract.RouteResolve && r.URL.Query().Get("check_tools") == "1"
+}
+
 func (s *server) advice(route string, f contract.AdviceFunc) {
 	if f == nil {
 		return
 	}
 	s.mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+		if route == contract.RouteResolve && r.URL.Query().Get("replica_preview") == "1" {
+			var request contract.ReplicaPreviewRequest
+			if decode(w, r, &request) {
+				out, err := s.q.PreviewReplicas(r.Context(), request)
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				reply(w, out)
+			}
+			return
+		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return
 		}
-		v, err := s.q.View(r.Context())
-		if err != nil {
-			fail(w, err)
-			return
+		var changed chan struct{}
+		if checkingTools(route, r) {
+			// A cold qualification can wait for the next inventory without
+			// first creating a pinned job or uploading project files.
+			changed = make(chan struct{}, 1)
+			defer s.probes.Delete(changed)
 		}
-		out, err := f(r.Context(), body, v)
-		if err != nil {
-			fail(w, err)
-			return
+		var deadline <-chan time.Time
+		var expired bool
+		for {
+			v, err := s.q.View(r.Context())
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if changed != nil {
+				v.ToolChecks = make(map[string][]string)
+			}
+			out, err := f(r.Context(), body, v)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if len(v.ToolChecks) == 0 || expired {
+				reply(w, out)
+				return
+			}
+			s.probes.Store(changed, v.ToolChecks)
+			if deadline == nil {
+				allowance := contract.SilentPeriods * contract.IdlePeriod
+				for _, m := range v.Machines {
+					if _, waiting := v.ToolChecks[m.ID]; waiting {
+						allowance = max(allowance, m.Allowance)
+						// Ask once. The worker reports the result when its probe finishes.
+						if h := s.o.CheckinHints; h != nil {
+							h.WakeCheckin(contract.WorkerSession{Machine: m.ID, Session: m.Session})
+						}
+					}
+				}
+				deadline = time.After(allowance)
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+			case <-deadline:
+				expired = true // one last snapshot, excluding unanswered routes
+			}
 		}
-		reply(w, out)
 	})
 }
 
@@ -368,7 +460,7 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, name := r.PathValue("project"), r.PathValue("name")
-	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !targetPattern.MatchString(name) || !body.ValidSubscription() || s.dest.check(body.URL) != nil {
+	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !contract.ValidReceiverName(name) || !body.ValidSubscription() || s.dest.check(body.URL) != nil {
 		fail(w, refusal(http.StatusBadRequest, "notify_receiver_invalid"))
 		return
 	}
@@ -381,6 +473,31 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 
 // ---- workers ------------------------------------------------------------
 
+func (s *server) checkinHint(w http.ResponseWriter, r *http.Request) {
+	var id contract.WorkerSession
+	r.Body = http.MaxBytesReader(w, r.Body, contract.ControlBytes)
+	if !decodeWorker(w, r, &id) {
+		return
+	}
+	if id.Machine == "" || id.Session == "" {
+		fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+		return
+	}
+	if s.o.CheckinHints == nil {
+		fail(w, refusal(http.StatusNotFound, "route_unknown"))
+		return
+	}
+	wake, stop := s.o.CheckinHints.WatchCheckin(id)
+	defer stop()
+	select {
+	case <-r.Context().Done():
+	case <-wake:
+		reply(w, true)
+	case <-time.After(contract.CheckinHintWait):
+		reply(w, false)
+	}
+}
+
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
 	if !decodeWorker(w, r, &c) {
@@ -391,12 +508,47 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.TerminalGeneration = r.Header.Get(contract.TerminalGenerationHeader)
+	if session, raw, ok := strings.Cut(r.Header.Get(contract.CheckinDeliveryHeader), "/"); ok && session != "" {
+		if number, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			c.DeliverySession, c.DeliveryNumber = session, number
+		}
+	}
 	out, err := s.q.Checkin(r.Context(), c)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	s.checkTools(c.Machine, &out)
 	reply(w, out)
+}
+
+// Hints never displace the committed reply. Only a subsequent queue
+// snapshot can establish that a worker has the requested executable.
+func (s *server) checkTools(machine string, out *contract.CheckinReply) {
+	if out.Binding != nil && out.Binding.Replayed {
+		return
+	}
+	var extra []string
+	s.probes.Range(func(key, entry any) bool {
+		if names, waiting := entry.(map[string][]string)[machine]; waiting {
+			extra = append(extra, names...)
+			select {
+			case key.(chan struct{}) <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	})
+	if len(extra) == 0 {
+		return
+	}
+	original := out.Tools
+	all := append(extra, original...)
+	slices.Sort(all)
+	out.Tools = slices.Compact(all)
+	if !out.FitsControl() {
+		out.Tools = original
+	}
 }
 
 func (s *server) complete(w http.ResponseWriter, r *http.Request) {
@@ -545,6 +697,21 @@ func (s *server) changeParity(remove bool) http.HandlerFunc {
 		var p contract.ParityApproval
 		if !decode(w, r, &p) {
 			return
+		}
+		if !remove {
+			if strings.TrimSpace(p.Evidence) == "" {
+				fail(w, &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid, Message: "parity requires an evidence job"})
+				return
+			}
+			job, err := s.q.Job(r.Context(), p.Evidence)
+			if err != nil {
+				s.failJob(w, err, p.Evidence)
+				return
+			}
+			if err := p.BindEvidence(job); err != nil {
+				fail(w, &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid, Message: err.Error()})
+				return
+			}
 		}
 		if err := s.q.SetParity(r.Context(), p, remove); err != nil {
 			fail(w, err)

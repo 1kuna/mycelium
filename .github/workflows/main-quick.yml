@@ -7,12 +7,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/main-quick.yml
+      - 'docs/schemas/**'
+      - 'skills/**'
       - 'v7/**'
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
       - 'scripts/gate-checks.sh'
       - 'scripts/gate-related.py'
       - 'scripts/gate-test-*'
+      - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -90,8 +93,81 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
+          go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
+
+  release-package:
+    name: release-package-${{ matrix.name }}
+    if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        # v7/core tests run sequentially, so a shard costs the sum of its
+        # tests. Splits follow measured CI times: each shard ~200-230s.
+        # Named tests only move between shards; a renamed one falls back to
+        # its prefix shard, and a shard that runs nothing fails.
+        include:
+          - name: core
+            packages: ./v7/core
+            skip: ^Test(Command|Member|ReturnedMemberServesBeforeReadingHistory$)
+          - name: core-members
+            packages: ./v7/core
+            run: ^TestMember
+            skip: ^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$
+          - name: core-commands
+            packages: ./v7/core
+            run: ^Test(Command|MemberDueTimerAfterPlanUsesFinishedIndex$)
+          - name: core-slow
+            packages: ./v7/core
+            run: ^Test(ReturnedMemberServesBeforeReadingHistory|MemberTickControlTurnLatency)$
+          - name: integration
+            packages: ./v7/dev ./v7/scenario ./v7/store
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - if: matrix.name == 'core'
+        run: python3 scripts/test-gate-related.py
+      - name: Check that release parser fixtures leave the outer failure report clean
+        if: matrix.name == 'core'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- scripts/test-v7-deploy.py scripts/gate-test-output.py scripts/gate-test-names.go; then
+            exit 0
+          fi
+          export GATE_FAILURE_REPORT="$RUNNER_TEMP/parser-fixture-report"
+          : > "$GATE_FAILURE_REPORT"
+          python3 scripts/test-v7-deploy.py ReleaseTests.test_release_requires_each_package_to_pass ReleaseTests.test_common_pass_cannot_substitute_for_linux_test
+          test ! -s "$GATE_FAILURE_REPORT"
+      - name: Run affected packages in this shard
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CANDIDATES: ${{ matrix.packages }}
+          RUN_TESTS: ${{ matrix.run }}
+          SKIP_TESTS: ${{ matrix.skip }}
+        run: |
+          affected=null
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
+            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
+          fi
+          read -ra candidates <<< "$CANDIDATES"
+          selected=$(jq -nr --argjson affected "$affected" '
+            $ARGS.positional[] | select(. as $path |
+              $affected == null or ($affected | index($path | ltrimstr("./")) != null))
+          ' --args "${candidates[@]}")
+          if [[ -z "$selected" ]]; then
+            echo "No affected packages in this shard"
+            exit 0
+          fi
+          mapfile -t packages <<< "$selected"
+          set -o pipefail
+          go test -json -count=1 -exec "$PWD/scripts/gate-test-io.py" -run "$RUN_TESTS" -skip "$SKIP_TESTS" "${packages[@]}" |
+            python3 scripts/gate-test-output.py "${packages[@]}"
 
   # Release evidence: every package's Linux-only tests. v7-deploy reads
   # this job for the commit it ships instead of testing through the queue.
@@ -103,7 +179,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
@@ -115,6 +191,32 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
+      - name: Run affected common release packages and Python client tests on pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          affected=null
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
+            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
+          fi
+          python3 scripts/gate-related.py --release unknown |
+            jq -r --argjson affected "$affected" '
+              .darwin - ["./v7/core", "./v7/dev", "./v7/scenario", "./v7/store"]
+              | .[]
+              | select(. as $path | $affected == null or ($affected | index($path | ltrimstr("./")) != null))
+            ' > "$RUNNER_TEMP/release-packages"
+          mapfile -t packages < "$RUNNER_TEMP/release-packages"
+          if (( ${#packages[@]} )); then
+            bash scripts/gate-checks.sh release "${packages[@]}"
+          fi
+          if jq -e '. == null or index("@python-client") != null' <<< "$affected" > /dev/null; then
+            go build -o "$RUNNER_TEMP/myce" ./v7/cmd
+            MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/clients/python/src:$PWD/clients/python/tests" \
+              UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
+              python3 -m unittest discover -s clients/python/tests
+          fi
 
   windows:
     name: windows-${{ matrix.check }}
@@ -133,7 +235,7 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: ${{ matrix.check == 'msi' || matrix.check == 'commands' }}
       - name: Install a standard runner identity for native tests
         if: matrix.check == 'runtime' || matrix.check == 'commands'
         shell: pwsh
@@ -191,21 +293,54 @@ jobs:
           if ($env:MYCE_TEST_BOOTSTRAP) {
             & $env:MYCE_TEST_BOOTSTRAP _personal-windows runner-remove
           }
-      - name: Build and exercise the Windows MSI
+      - name: Download and verify the previous Windows MSI
         if: matrix.check == 'msi'
+        timeout-minutes: 2
         shell: pwsh
         run: |
-          $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          $PSNativeCommandUseErrorActionPreference = $true
           $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
           $previousVersion = 'windows-personal-226fad852'
           $url = "https://github.com/1kuna/mycelium/releases/download/$previousVersion/Mycelium-Windows-amd64.msi"
-          Invoke-WebRequest -Uri $url -OutFile $previous
+          curl.exe --fail --location --silent --show-error --connect-timeout 10 --max-time 35 `
+            --retry 2 --retry-max-time 45 --output $previous $url
           if ((Get-FileHash $previous).Hash -ne '6403fa94d29cb36a230dc8a65a953099178572acf7061554ca05c2f088f60c36') {
             throw 'The previous released MSI checksum does not match'
           }
+          "MYCE_PREVIOUS_MSI_VERSION=$previousVersion" >> $env:GITHUB_ENV
+      - name: Build the Windows MSI
+        if: matrix.check == 'msi'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
-          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output $msi
-          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -PreviousVersion $previousVersion -Version $version
+          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          "MYCE_MSI_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Inspect the built MSI and install the previous release
+        if: matrix.check == 'msi'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Install
+      - name: Upgrade the Windows MSI and launch the app
+        if: matrix.check == 'msi'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Upgrade
+      - name: Uninstall the Windows MSI and check retained data
+        if: matrix.check == 'msi'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Uninstall
       - name: Retain the tested installer for a Windows release
         if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

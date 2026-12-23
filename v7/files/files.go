@@ -130,35 +130,22 @@ func writeAtomic(path string, data []byte) error {
 }
 
 func writeAtomicAt(path string, data []byte, mtime time.Time, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".myce-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if mode != 0600 {
-		if err := tmp.Chmod(mode); err != nil {
-			tmp.Close()
+	return localfs.PublishTemp(path, ".myce-*.tmp", func(tmp *os.File) error {
+		if _, err := tmp.Write(data); err != nil {
 			return err
 		}
-	}
-	if !mtime.IsZero() {
-		if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
-			tmp.Close()
-			return err
+		if mode != 0600 {
+			if err := tmp.Chmod(mode); err != nil {
+				return err
+			}
 		}
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(tmp.Name(), path)
+		if !mtime.IsZero() {
+			if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
+				return err
+			}
+		}
+		return tmp.Sync()
+	}, localfs.RenameDurable)
 }
 
 // hashFile returns the identity of the bytes at path.
@@ -173,8 +160,12 @@ func hashFile(path string) (contract.FileRef, error) {
 
 // hashReader returns the identity of f's bytes from offset 0.
 func hashReader(f io.ReaderAt) (contract.FileRef, error) {
+	return hashContent(io.NewSectionReader(f, 0, math.MaxInt64))
+}
+
+func hashContent(r io.Reader) (contract.FileRef, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, io.NewSectionReader(f, 0, math.MaxInt64))
+	n, err := io.Copy(h, r)
 	if err != nil {
 		return contract.FileRef{}, err
 	}
@@ -193,11 +184,12 @@ func copyVerified(src io.Reader, dest string, ref contract.FileRef) error {
 // copyVerifiedFile requires an existing parent. In particular, a write to a
 // shared store cannot recreate its directories on a bare mountpoint.
 func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".myce-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
+	return localfs.PublishTemp(dest, ".myce-*.tmp", func(tmp *os.File) error {
+		return writeVerified(src, tmp, ref)
+	}, os.Rename)
+}
+
+func writeVerified(src io.Reader, tmp *os.File, ref contract.FileRef) error {
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h), io.LimitReader(src, ref.SizeBytes))
 	if err == nil && n == ref.SizeBytes {
@@ -211,16 +203,13 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 			err = readErr
 		}
 	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
 	if err != nil {
 		return err
 	}
 	if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
 		return ErrIntegrity
 	}
-	return os.Rename(tmp.Name(), dest)
+	return nil
 }
 
 // randomName is a collision-free temporary name component.

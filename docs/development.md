@@ -3,13 +3,45 @@
 Everything here runs on a laptop without a GPU unless it says otherwise. Fake
 inventory never qualifies native hardware.
 
+## While editing
+
+Run these from the repository root, even before committing.
+
+```sh
+./scripts/dev.sh --explain
+./scripts/dev.sh
+./scripts/dev.sh TestRestart
+```
+
+Use the first command to inspect the selection, the second to run it, and
+the third to reproduce a specific Go test. If a name appears in several
+packages, give the directory first, as in `./scripts/dev.sh ./v7/scenario TestRestart`.
+
+The default compares against the merge base with `origin/main` (override
+with `--base REF`) and includes staged, unstaged and new files. An edit
+inside Go tests in one package can select just those tests. Otherwise the
+command checks directly changed packages. For a broad core change it asks
+for a test name because the whole suite writes large databases. Exit 2
+means the selection needs attention, including paths without a Go check.
+
+A failure prints the command to rerun and a private temporary JSON log.
+Timing measures from starting Go until its first package starts, then until
+the first test starts, including local scheduling waits. Test durations can
+overlap across packages. For a concurrency change, also exercise the affected
+path under the race detector.
+
+```sh
+go test -race -count=1 ./v7/scenario -run '^TestRestart$'
+```
+
+Before merging, run the [quick gate and merge checks](#local-merge-proof).
+
 ## Laptop test gates
 
 With Go 1.25.6+, a C compiler, Python 3 and Python 3.11 for client checks:
 
 ```sh
 ./scripts/gate.sh quick
-go test -race -count=1 ./v7/scenario -run '^TestRestart$'
 ./scripts/gate.sh full
 ```
 
@@ -22,12 +54,27 @@ run the client suite.
 Full runs the Go suite under the race detector, the Python client suite and
 the reusable CI listener tests. Run it once per release batch.
 
+Gate summaries list the slowest top-level tests. On Linux they also report
+write bytes and cancelled writes per package, including child processes
+the test binary waited for. These counters include temporary files and
+exclude writes to memory-backed filesystems. CI includes the summary on
+the workflow run.
+
 On Mycelium workers, gates and the Go test profile put the Go build cache and
 compiler scratch in `MYCE_SCRATCH_DIR`. The worker owns that directory for the
-life of the attempt. Local gates and the Go test profile share Go's configured
+life of the attempt. Trusted Go jobs can start from a digest-pinned seed
+([warm Go build cache](../skills/mycelium/references/go-cache.md)). Local gates and the Go test profile share Go's configured
 build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
+
+Local macOS runs of core, paged, shared, store, and worker each use one
+Go execution thread. A focused `go test -run '^TestName$'` shares a pool
+across checkouts, with one slot per six logical CPUs, at least one and at
+most three. Whole-package runs and the native release gate run exclusively.
+The release gate uses its own Go parallelism. Replay and crash fixtures
+inherit their parent's locks. A dedicated CI runner with `CI=true` uses the
+regular Go scheduler and package parallelism.
 
 ### Lima gates VM disk
 
@@ -213,3 +260,6 @@ snapshots, not default status.
 
 `myce dev` runs the real queue, API and command runner with fake GPUs. The
 bounded smoke test is the [README quick start](../README.md#quick-start).
+Inside `myce dev -- COMMAND`, the CLI and Python's `Client.from_installed()`
+use the temporary queue. Keep the session environment intact. A missing
+address or token stops the command before it can use installed credentials.

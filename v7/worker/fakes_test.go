@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -51,19 +53,20 @@ type fakeAPI struct {
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
 	session           string
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
-	logsOffline       bool          // only log uploads fail; check-ins keep working
-	busy              int           // the next n results are refused: retention is removing a named file
-	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
+	logEntered        chan struct{}
+	logsOffline       bool // only log uploads fail; check-ins keep working
+	busy              int  // the next n results are refused: retention is removing a named file
+	pendingCheckpoint bool // the exact attempt's expired custody is awaiting proof
 	saves             []contract.CheckpointPublication
-	forgot            bool                         // the queue forgot this machine: it refuses check-ins until one carries the inventory
-	jobs              map[string]contract.JobState // job states the queue reports; others are running
-	ephemeral         map[string]bool              // jobs whose status shows worker_data ephemeral
+	forgot            bool                    // the queue forgot this machine: it refuses check-ins until one carries the inventory
+	jobs              map[string]contract.Job // job status the queue reports; others are running
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -99,6 +102,15 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 	return r, nil
 }
 
+func (f *fakeAPI) Leave(context.Context, string, bool) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return false, errOffline
+	}
+	return false, nil
+}
+
 func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -115,6 +127,10 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	}
 	f.results = append(f.results, r)
 	f.ev.add("complete")
+	if f.loseComplete {
+		f.loseComplete = false
+		return errOffline
+	}
 	return nil
 }
 
@@ -139,6 +155,10 @@ func (f *fakeAPI) PublishCheckpoint(_ context.Context, p contract.CheckpointPubl
 func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	f.mu.Lock()
 	gate := f.logGate
+	if f.logEntered != nil {
+		close(f.logEntered)
+		f.logEntered = nil
+	}
 	f.mu.Unlock()
 	if gate != nil {
 		select {
@@ -185,13 +205,12 @@ func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error { return ni
 func (f *fakeAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	state, ok := f.jobs[id]
-	if !ok {
-		state = contract.StateRunning
+	if f.offline {
+		return contract.Job{}, errOffline
 	}
-	j := contract.Job{ID: id, State: state}
-	if f.ephemeral[id] {
-		j.Spec.WorkerData = contract.WorkerDataEphemeral
+	j, ok := f.jobs[id]
+	if !ok {
+		j = contract.Job{ID: id, State: contract.StateRunning}
 	}
 	return j, nil
 }
@@ -237,12 +256,20 @@ type fakeProc struct {
 	frozen     bool
 	background bool
 	thaws      int
+	treeExit   time.Time
 	started    time.Time
-	verified   bool // runtime has checked the live process identity
+	killHold   <-chan struct{} // test can withhold exact exit after a kill
+	verified   bool            // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
 	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1), started: time.Now()}
+}
+
+func (p *fakeProc) TreeExitAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.treeExit
 }
 
 func (p *fakeProc) exit(e contract.Exit) {
@@ -254,6 +281,10 @@ func (p *fakeProc) Custody() contract.Custody {
 	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
 }
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
+func (p *fakeProc) SetDiskWeight(weight int) error {
+	p.ev.add(fmt.Sprintf("disk weight %d", weight))
+	return nil
+}
 func (p *fakeProc) Terminate() error {
 	p.mu.Lock()
 	p.terminated++
@@ -263,7 +294,11 @@ func (p *fakeProc) Terminate() error {
 func (p *fakeProc) Kill() error {
 	p.mu.Lock()
 	p.killed++
+	hold := p.killHold
 	p.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	p.exit(contract.Exit{Code: -1, Signaled: true})
 	return nil
 }
@@ -329,14 +364,14 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if s.Observe != nil {
 		s.Observe(p)
 	}
-	if s.Record != nil {
-		if err := s.Record(p.Custody()); err != nil {
-			return nil, err
+	if err := s.ReleaseSupervisor(p.Custody(), func() error {
+		if r.recorded != nil {
+			r.recorded <- struct{}{}
+			<-r.proceed
 		}
-	}
-	if r.recorded != nil {
-		r.recorded <- struct{}{}
-		<-r.proceed
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	// Only this attempt must be durable. An older attempt's deletion
 	// acknowledgement can remove its record while this launch starts.
@@ -391,17 +426,22 @@ func (r *fakeRunner) spec(i int) contract.ProcessSpec {
 
 type fakeProber struct {
 	clock contract.Clock
-	pause time.Duration
 	sig   chan contract.HostSignal
+	inv   *contract.Inventory
 
 	mu          sync.Mutex
 	sample      contract.Sample
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 	entered     chan struct{} // receipt of a blocked read
+	hostGate    chan struct{} // set: Sample blocks here after its memory reading
+	pulse       bool          // a pressure event the next memory reading consumes
 	memoryReads int
 }
 
 func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
+	if p.inv != nil {
+		return *p.inv, nil
+	}
 	return contract.Inventory{
 		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}},
 		LogicalCPUs: 8,
@@ -409,7 +449,26 @@ func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
 	}, nil
 }
 
-func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	s, err := p.read(ctx)
+	if err != nil {
+		return s, err
+	}
+	memory(s)
+	p.mu.Lock()
+	gate := p.hostGate
+	p.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return contract.Sample{}, ctx.Err()
+		}
+	}
+	return s, nil
+}
+
+func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	p.mu.Lock()
 	gate, entered := p.gate, p.entered
 	p.mu.Unlock()
@@ -426,16 +485,20 @@ func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
+	if p.pulse {
+		p.pulse = false
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].Pressure = true
+	}
 	s.At = p.clock.Now()
-	s.Owner.Pause = p.pause
 	return s, nil
 }
 
-func (p *fakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	p.memoryReads++
 	p.mu.Unlock()
-	return p.Sample(ctx, attempts)
+	return p.read(ctx)
 }
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
@@ -458,6 +521,8 @@ func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Ac
 	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
+func (fakeEnvs) AttemptFailures(contract.Inventory) []string { return nil }
+
 func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
 func (fakeEnvs) Release(...string)                    {}
 func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
@@ -484,7 +549,11 @@ type stalledEnvs struct {
 	entered chan struct{}
 }
 
-func (e stalledEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+func (e stalledEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.BuildRunning != nil {
+		req.BuildRunning(true)
+		defer req.BuildRunning(false)
+	}
 	e.entered <- struct{}{}
 	<-ctx.Done()
 	return contract.Activation{}, ctx.Err()
@@ -615,23 +684,32 @@ type harness struct {
 	stager  fakeStager
 	envs    contract.Environments
 	environ []string
-	publish func(ref contract.AttemptRef, dir, session string) Publisher  // nil: fakePublisher
-	collect func(dir string, outputs map[string]string) ([]string, error) // nil: files.Collect
+	publish func(ref contract.AttemptRef, dir, session string) Publisher // nil: fakePublisher
+	collect func(dir string, launch contract.Launch) ([]string, error)   // nil: files.Collect
 }
 
 func newHarness(t *testing.T) *harness {
+	h := makeHarness(t)
+	h.boot()
+	return h
+}
+
+func makeHarness(t *testing.T) *harness {
 	h := &harness{t: t, root: t.TempDir(), clock: contract.NewFakeClock(time.Unix(1_000_000, 0)), ev: &events{}}
 	h.api = &fakeAPI{ev: h.ev, stale: map[contract.AttemptRef]bool{}}
 	h.runner = &fakeRunner{ev: h.ev, adopt: map[contract.AttemptRef]*fakeProc{}}
 	h.prober = &fakeProber{clock: h.clock}
 	h.xfer = &fakeTransfer{blobs: map[string][]byte{}}
-	h.boot()
 	return h
 }
 
 // boot starts a worker process over the harness's state root.
 func (h *harness) boot() {
-	w, err := newWorker(h.config())
+	h.bootWith(h.config())
+}
+
+func (h *harness) bootWith(cfg Config) {
+	w, err := newWorker(cfg)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -704,6 +782,19 @@ func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool)
 // until cond holds.
 func (h *harness) until(cond func() bool, advance bool) {
 	h.t.Helper()
+	h.wait(cond, advance, h.cycle)
+}
+
+// untilReleased waits for a release already delivered to finish. It does not
+// check in: the check-in that reports a release also forgets the attempt, so
+// one landing between two looks would hide the phase for good.
+func (h *harness) untilReleased(ref contract.AttemptRef, advance bool) {
+	h.t.Helper()
+	h.wait(h.phase(ref, contract.PhaseReleased), advance, func() {})
+}
+
+func (h *harness) wait(cond func() bool, advance bool, step func()) {
+	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
@@ -712,7 +803,7 @@ func (h *harness) until(cond func() bool, advance bool) {
 		if advance {
 			h.clock.Advance(firstPeriod)
 		}
-		h.cycle()
+		step()
 		time.Sleep(time.Millisecond)
 	}
 }

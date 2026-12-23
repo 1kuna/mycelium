@@ -107,20 +107,15 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
 When a worker asks for work, the queue considers only jobs that fit that
 machine's free memory, devices and policy, then picks:
 
-1. the highest owner tier (production first, then interactive, then the configured tiers);
-2. within the tier, the project with the higher policy weight (MY-68, MY-70),
-   then the project furthest below its fair share of recent use (24-hour
-   half-life);
-3. within the project, work whose earlier stages are complete before new root
-   work, and a loaded or cached model before a cold one;
-4. then the earliest deadline and the longest wait.
+1. production, then interactive, then all other classes;
+2. within each group, urgent, normal, then low across projects (MY-78);
+3. recent project fair share (24-hour half-life);
+4. within a project, ready downstream stages, then deadlines, age and ID.
 
 A head keeps the room it needs. Eligible backfill uses disjoint room, finishes
-within the fence, or yields when the head can start. Within a tier, fairness orders admission, and project weight (MY-68) can
-also interrupt: a higher-weight project's job that has waited at least one
-production start window, and at least what the move costs, moves lower-weight
-resumable work through the ordinary move path. Work that can't save is never
-stopped for it.
+within the fence, or yields when the head can start. Higher priority reclaims
+low work immediately. Low requires tested saves or restart permission.
+Fair share alone never interrupts running work.
 
 - **Least valuable machine that fits** (MY-18). Among eligible machines, rare
   capability (large accelerator memory, a unique accelerator) is kept free for
@@ -211,7 +206,7 @@ card count, and *machine* is the host.
   and cancellations teach it nothing.
 
 **3. One placement objective.** Rank stays a hard order, not a weight: heads are
-taken by tier, project weight, fair share and age, as now (MY-70). Within that
+taken by class band, job priority, fair share and age (MY-70, MY-78). Within that
 order, each head takes the route with the least expected time to an accepted
 result:
 
@@ -225,7 +220,15 @@ start the fence already computes.
   opening is there, the least scarce machine (MY-18), CPU work off card
   machines, a warm cache, an existing environment, the smaller machine, then
   the ID. With no history every spread is unbounded, so the objective is exactly
-  today's order. It departs from that order only where the evidence is clear.
+  today's order.
+- **Verified command ties in v8** ([#3694](https://github.com/1kuna/mycelium/issues/3694)).
+  A single comparison on each backend gives overlapping spreads even on a
+  host where the CPU takes a third of the GPU time. For verified routes
+  ready now, preserve ranked starts, fences and machine scarcity first.
+  Then prefer fewer measured co-runners, a lower estimated `T` (known
+  before unknown), and fewer cards. Apply this order across all eligible
+  hosts and cards before the remaining tie-breaks. The spread rule for
+  waiting on a faster route still applies.
 - **A slower machine takes the job** unless faster routes are expected to finish
   it, and the comparable backlog behind it, first. In that case the job waits as
   `faster_elsewhere`, bounded by that start. This is today's tail rule, applied
@@ -235,8 +238,7 @@ start the fence already computes.
   head's room free. Work with an unknown duration backfills by room only, as now.
 - **A failed route stays a route.** Its lower success makes it costlier, so the
   job tries elsewhere first, and returns when that route is the best or the
-  only one. A job stops trying only through its retry budget or `give_up_at`,
-  which is a clearing condition, not a wait.
+  only one. An explicit `give_up_at` still ends the job.
 - **Preemption and moves keep their rules** (MY-26, MY-30, MY-56, MY-70) and are
   costed with the same estimates: a move costs the measured save plus setup at
   the destination.
@@ -246,16 +248,16 @@ queue's hold and admission code in r6.77.
 
 | Rule today | Where | Verdict |
 |---|---|---|
-| Tier, project weight, fair share, age; within a project, finished stages first, then deadline, front, age | `next`, `compareQueueOrder` | Stays: rank order (MY-68, MY-70) |
+| Rank across projects | `rank.go` | Class band and job priority, then fair share, ready stages, deadline, age and ID (MY-78) |
 | Route preferences: measured faster, warm inputs, no preparation, fewer cards, prepared variant | `better`, `variantBefore` | Subsumed by `T`; kept as the tie order |
 | Openings and static scarcity | `better`, `scarcities` | Stays as the tie order (MY-18) |
 | Completion-aware tail idle | `completion_placement.go` | Subsumed: `faster_elsewhere` |
 | Host cooldowns after a command exit, startup device OOM, checkpoint or staging interruption or shared-host stop, doubling on each repeat | `host_avoidance.go`, `AvoidUntil` | Deleted: success and measured room decide |
 | A job that faulted a card is barred from that host for good | `deviceFaultHostExcluded` | Deleted: success decides. The card itself stays out through the off-limits switch and its probe |
-| Production preemption back-off | `production_admission.go` | Deleted: folds into the one guard below |
+| Production preemption back-off | `production_admission.go` | Deleted (MY-78) |
 | Stay off a host while a production stage there is pending; "waiting for production to finish starting" | `productionGapReason`, `production_admission` hold | Subsumed: the pending stage is a head and its claim fences the room |
 | A mover stays off the machine it left | `Yield` in `fit` | Subsumed: the demand's claim keeps that room |
-| Rank-reclaim guard (fixed 30 minutes to 2 hours), two-stop run window, production repeated-stop protection | `fences.go`, [Moving work](#moving-work) | Merged into one guard: after two planned stops, a job runs for at least its measured move cost before another priority stop |
+| Rank-reclaim guard (fixed 30 minutes to 2 hours), two-stop run window, production repeated-stop protection | `fences.go`, [Moving work](#moving-work) | Deleted. A job needing the room can reclaim low work immediately (MY-78) |
 | Transient build retry timer | `waiting_for_builder` | Deleted: the build route's success. A deterministic failure stays "needs you" |
 | One build per worker | `build_turn` | Deleted: a build charges the cores, memory and disk it's measured to use |
 | Device setup waits for all accelerator work on the worker | `build` | Deleted: setup holds only its card, unless its recipe asks for the host (#2832) |
@@ -336,7 +338,7 @@ stays where it is, and the estimate carries only duration, success and setup.
   - *Replaces:* every table row marked deleted or subsumed outside caches,
     reservations and qualification. That means the cooldowns and `AvoidUntil`,
     the production back-off, gap and admission hold, `Yield`,
-    `completion_placement.go`, the three guards (now one), `build_turn`, and the
+    `completion_placement.go`, the old guards, `build_turn`, and the
     host-wide device-setup check in `build`. The device-fault bar's call site
     goes too; its function in `device_fault.go` follows once #2835 merges. C
     adds `T` with the spread tie, `faster_elsewhere`, the backfill upper bound,
@@ -388,18 +390,17 @@ Every planned interruption takes the same path: owner return, sleep, leave,
 preemption, scarce-host yield, shared-host pressure, upgrade drains and explicit
 critical maintenance.
 
-- A saving job is asked to save and exit. Its grace is its own measured save
-  time. The worker allows a control window to reach the payload's safe boundary
-  and observe the previous save's acknowledgement. A local-file attempt with no
-  timing sample gets a default sized for a large first save, then is killed and
-  resumes from its last accepted save; XPU attempts stay cooperative. The worker publishes the final save
-  after the process exits, and the next machine resumes from the newest accepted
-  save.
+- A saving job receives SIGTERM. The worker gives it the measured save allowance
+  or the existing 15 minutes for a first save. New checkpoint bytes, hashing,
+  or a published generation renew that allowance. The worker can end an inactive
+  save at expiry. A job can supply `checkpoint_grace` as a hard cap from SIGTERM.
+  XPU attempts stay cooperative. The queue uses its release forecast for placement,
+  and capacity stays held until exact exit. The worker publishes the final save
+  after exit, and the next machine resumes from the newest accepted save.
 - A non-saving job stopped to make room gets one control window after SIGTERM
   to exit. The worker measures that window from when it signals the job.
-- The job keeps its ID and key and spends no infrastructure retry or loss. After
-  two planned displacements it gets a minimum run window before another
-  priority stop.
+- The job keeps its ID and key and spends no infrastructure retry or loss. Higher
+  priority can reclaim the room again as soon as needed.
 - A completion seen before the stop wins over the stop; cancellation wins over
   both. Elapsed time never proves release: capacity is reused only after exact
   cleanup.
@@ -432,9 +433,8 @@ per-machine waiting list needs cleaning up.
 **Sudden loss** (unplugged, asleep without notice, network drop). The
 [custody deadline](v7/custody-model.md) lets saving jobs resume from their
 last accepted save and other jobs start over on a reachable machine.
-Experiments and deadline jobs fail after three counted infrastructure losses.
-Production requeues at most twice, then fails with
-`infrastructure_retries_exhausted`. Planned stops spend neither budget.
+Infrastructure losses are recorded in the job history. A requeue keeps the
+same job ID and owner deadlines. Planned stops do not count as losses.
 See [retries and start windows](scheduling.md).
 
 **Power and network loss are normal.**
@@ -485,8 +485,9 @@ approval is needed to run what a host can run (MY-44).
 - **Disk** (MY-58). Admission keeps about 40 GiB free. Every cache and store
   shares the room above the floor. Worker maintenance also frees idle cache
   to target 20% free, up to 150 GiB, with the admission floor as a minimum.
-  Running attempts, queued jobs and registered production environments keep
-  their cache entries. Queue results follow their own retention window.
+  Running attempts, queued jobs and currently selected production digests keep
+  their cache entries. A rollback can rebuild an evicted historical digest
+  from its registration. Queue results follow their own retention window.
 - **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
   MY-62) and the CUDA node a 4 GB owner reserve (MY-48). Host roles keep the
   always-on services host light so its GPUs stay schedulable (MY-45).

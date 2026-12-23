@@ -2,7 +2,9 @@ import hashlib
 import io
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from urllib.error import URLError
 from mycelium import APIError, TransferStalledError
@@ -26,15 +28,15 @@ class ExtensionClientTests(unittest.TestCase):
         client = Client(token="fixture")
         calls = []
         digest = hashlib.sha256(b"data").hexdigest()
-        def request(method, endpoint, data=None, headers=None, size=0, **_):
+        def request(method, endpoint, data=None, headers=None, **_):
             self.assertEqual(headers["X-Myce-Input-Claim"], "issued")
             calls.append(method)
             if method == "HEAD" and "/blobs/" in endpoint and calls.count("HEAD") <= 2:
                 raise APIError(404, "missing")
             if method == "PATCH":
-                self.assertEqual(data.read(size), b"data")
+                self.assertEqual(data.read(int(headers["Content-Length"])), b"data")
             response = io.BytesIO()
-            response.headers = {"Upload-Offset": str(size if method == "PATCH" else 0), "Upload-Length": "4",
+            response.headers = {"Upload-Offset": headers["Content-Length"] if method == "PATCH" else "0", "Upload-Length": "4",
                                 "Content-Length": "4", "ETag": '"' + digest + '"'}
             if method == "PATCH":
                 response.headers["X-Myce-Verified-Upload"] = digest
@@ -48,6 +50,49 @@ class ExtensionClientTests(unittest.TestCase):
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
         self.assertEqual(calls, ["HEAD", "POST", "HEAD", "HEAD", "PATCH"])
 
+    def test_concurrent_pinned_uploads_claim_separately_and_send_once(self):
+        client = Client(token="fixture", transfer_timeout=10)
+        sha = hashlib.sha256(b"data").hexdigest()
+        sent, checked = [], set()
+        published = threading.Event()
+        joined = threading.Barrier(3, timeout=5)
+        local = threading.local()
+
+        def rendezvous():
+            if not getattr(local, "joined", False):
+                local.joined = True
+                joined.wait()
+
+        def wait(event, remaining):
+            rendezvous()
+            return event.wait(remaining)
+
+        def request(method, endpoint, data=None, headers=None, **kwargs):
+            response = io.BytesIO()
+            response.headers = {"Content-Length": "4", "ETag": '"' + sha + '"', "Upload-Length": "4",
+                                "Upload-Offset": "4" if method == "PATCH" else "0"}
+            if "/blobs/" in endpoint:
+                checked.add(headers["X-Myce-Input-Claim"])
+                if not published.is_set():
+                    raise APIError(404, "missing")
+            if method == "PATCH":
+                sent.append(data.read(4))
+                rendezvous()
+                published.set()
+            return response
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder, "shard")
+            source.write_bytes(b"data")
+            client._await = wait
+            with patch.object(client, "_call", side_effect=[{"id": c} for c in "abc"]), \
+                 patch.object(client, "_file_request", side_effect=request), ThreadPoolExecutor(3) as threads:
+                futures = [threads.submit(client.upload_file, source, project="demo", class_=kind, expected_sha256=sha)
+                           for kind in ("interactive", "eval", "interactive")]
+                self.assertEqual([f.result() for f in futures], [dict(sha256=sha, size_bytes=4)] * 3)
+        self.assertEqual(checked, set("abc"))
+        self.assertEqual(sent, [b"data"])
+
     def test_upload_republishes_expired_content(self):
         client = Client(token="fixture")
         body = b"republished input"
@@ -56,14 +101,14 @@ class ExtensionClientTests(unittest.TestCase):
         upload = "/api/files/uploads/" + sha
         calls = []
 
-        def request(method, endpoint, data=None, headers=None, size=0, **_):
+        def request(method, endpoint, data=None, headers=None, **_):
             calls.append((method, endpoint))
             if method == "POST":
                 self.assertIn("purpose am9iLWlucHV0", headers["Upload-Metadata"])
             if (method, endpoint) == ("HEAD", blob) and calls.count(("HEAD", blob)) <= 2:
                 raise APIError(410, '{"code":"result_expired","error":"expired"}')
             if method == "PATCH":
-                self.assertEqual(data.read(size), body)
+                self.assertEqual(data.read(int(headers["Content-Length"])), body)
             response = io.BytesIO()
             response.headers = {"Upload-Offset": str(len(body) if method == "PATCH" else 0),
                                 "Upload-Length": str(len(body)), "Content-Length": str(len(body)), "ETag": '"' + sha + '"'}
@@ -79,7 +124,8 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_missing_upload_reconciles_verified_blob_or_retries_within_deadline(self):
         for phase in ("HEAD", "PATCH"):
-            for outcome in ("published", "pending", "absent", "wrong_hash", "wrong_size", "unavailable", "probe_interrupted"):
+            for outcome in ("published", "pending", "absent", "wrong_hash", "wrong_size", "unavailable",
+                            "probe_interrupted", "offset", "conflict"):
                 with self.subTest(phase=phase, outcome=outcome):
                     clock = Clock()
                     client = Client(token="fixture", transfer_timeout=2)
@@ -90,7 +136,7 @@ class ExtensionClientTests(unittest.TestCase):
                     failures = 0
                     probe_failed = False
 
-                    def request(method, endpoint, data=None, headers=None, size=0, **kwargs):
+                    def request(method, endpoint, data=None, headers=None, **kwargs):
                         nonlocal failures, published, probe_failed
                         self.assertEqual(kwargs["deadline"], 2)
                         calls.append((method, endpoint))
@@ -112,10 +158,14 @@ class ExtensionClientTests(unittest.TestCase):
                         elif method == phase and "/uploads/" in endpoint and method != "POST":
                             failures += 1
                             if failures == 1 or outcome == "absent":
+                                if outcome == "offset":
+                                    raise APIError(409, '{"code":"file_upload_offset_mismatch"}')
+                                if outcome == "conflict":
+                                    raise APIError(409, '{"code":"file_upload_conflict"}')
                                 published = outcome not in ("pending", "absent")
                                 raise APIError(404, '{"code":"file_upload_not_found","error":"missing"}')
                         if method == "PATCH":
-                            self.assertEqual(data.read(size), b"data")
+                            self.assertEqual(data.read(int(headers["Content-Length"])), b"data")
                             published = True
                         return reply
 
@@ -131,15 +181,16 @@ class ExtensionClientTests(unittest.TestCase):
                                 with self.assertRaisesRegex(ValueError, "identity mismatch"):
                                     client.upload_file(source)
                                 self.assertFalse(clock.sleeps)
-                            elif outcome == "unavailable":
+                            elif outcome in ("unavailable", "conflict"):
                                 with self.assertRaises(APIError) as caught:
                                     client.upload_file(source)
-                                self.assertEqual(caught.exception.code, "file_blob_unavailable")
+                                self.assertEqual(caught.exception.code, "file_upload_conflict" if outcome == "conflict"
+                                                 else "file_blob_unavailable")
                                 self.assertFalse(clock.sleeps)
                             else:
                                 self.assertEqual(client.upload_file(source), ref)
-                                self.assertEqual(len(clock.sleeps), int(outcome in ("pending", "probe_interrupted")))
-                    self.assertEqual(calls[-1][0], "HEAD")
+                                self.assertEqual(len(clock.sleeps), int(outcome in ("pending", "probe_interrupted", "offset")))
+                    self.assertEqual(calls[-1][0], phase if outcome == "conflict" else "HEAD")
 
     def test_completed_retry_rejects_changed_source_even_if_restored_after_send(self):
         for changed, restore in ((b"evil", True), (b"dat", True), (b"data!", False)):
@@ -151,7 +202,7 @@ class ExtensionClientTests(unittest.TestCase):
                 published = False
                 sent = []
 
-                def request(method, endpoint, data=None, headers=None, size=0, **_):
+                def request(method, endpoint, data=None, headers=None, **_):
                     nonlocal published
                     reply = io.BytesIO()
                     reply.headers = {"Content-Length": "4", "ETag": '"' + digest + '"',
@@ -164,7 +215,7 @@ class ExtensionClientTests(unittest.TestCase):
                         # opened source before its PATCH body is captured.
                         source.write_bytes(changed)
                     elif method == "PATCH":
-                        sent.append(data.read(size))
+                        sent.append(data.read(int(headers["Content-Length"])))
                         self.assertEqual(sent[-1], changed[:4])
                         # Another uploader completes the original bytes. A fresh
                         # rehash after the 404 must not hide what this one sent.
@@ -179,6 +230,16 @@ class ExtensionClientTests(unittest.TestCase):
                     client.upload_file(source)
                 self.assertEqual(sent, [changed[:4]])
                 self.assertTrue(published)
+                # Qualification pins the bytes before the first request.
+                # The same race must fail before the changed bytes leave.
+                source.write_bytes(b"data")
+                published = False
+                sent.clear()
+                with patch.object(client, "_file_request", side_effect=request), \
+                     self.assertRaisesRegex(ValueError, "source size or SHA-256 mismatch"):
+                    client.upload_file(source, expected_sha256=digest)
+                self.assertFalse(sent)
+                self.assertFalse(published)
 
     def test_keyed_submit_wait_and_terminal_failure(self):
         client = Client(token="fixture")
@@ -350,7 +411,7 @@ class ExtensionClientTests(unittest.TestCase):
                 cancel.assert_not_called()
                 self.assertEqual(job["state"], "queued")
 
-    def test_wait_and_log_follow_render_identical_holds(self):
+    def test_verbose_wait_and_log_follow_render_identical_holds(self):
         for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
                             ("cant_run_anywhere", "consumer")):
             client = Client(token="fixture")
@@ -363,12 +424,14 @@ class ExtensionClientTests(unittest.TestCase):
             if deadline:
                 want += f" by {deadline}"
             want += "; next: fixture action"
-            with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
-                 patch("sys.stderr", new_callable=io.StringIO) as err:
-                with self.assertRaises(TimeoutError) as caught:
-                    client.wait(job["id"], timeout=1)
-                self.assertIn(want, str(caught.exception))
-                self.assertEqual(err.getvalue(), f"example queued. {want}\n")
+            for verbose in (False, True):
+                with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
+                    with self.assertRaises(TimeoutError) as caught:
+                        client.wait(job["id"], timeout=1, verbose=verbose)
+                    self.assertIn(want, str(caught.exception))
+                    expected = f"example queued. {want}\n" if verbose or owner == "consumer" else ""
+                    self.assertEqual(err.getvalue(), expected)
             parent = dict(id="example", state="queued", piece_holds=[dict(count=2, hold=hold)])
             with patch.object(client, "_read_job", side_effect=[job, job, parent, dict(id="example", state="succeeded")]), \
                  patch.object(client, "_call", return_value=[]), patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -384,6 +447,8 @@ class ExtensionClientTests(unittest.TestCase):
             with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
                  patch("sys.stderr", new_callable=io.StringIO) as err:
                 self.assertEqual(client.wait(job["id"]), job)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(client.wait(job["id"], verbose=True), job)
                 self.assertIn(hold["code"], err.getvalue())
                 self.assertIn(job["next"], err.getvalue())
                 self.assertNotIn(hold["next"], err.getvalue())

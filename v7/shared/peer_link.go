@@ -24,6 +24,12 @@ type peerWriter struct {
 	control, appends, validation, snapshots chan peerPacket
 	closed                                  atomic.Bool
 	term                                    atomic.Uint64
+	sending                                 atomic.Pointer[peerBulkSend]
+}
+
+type peerBulkSend struct {
+	term   uint64
+	cancel context.CancelFunc
 }
 
 func newPeerWriter(id peerIdentity, limits peerLimits, sockets *peerSockets, files *segments) *peerWriter {
@@ -57,14 +63,16 @@ func (w *peerWriter) enqueue(m pb.Message, prepare bool, ack *confirmation) erro
 	if m.Type != pb.MsgPreVote && m.Type != pb.MsgPreVoteResp {
 		for term := w.term.Load(); m.Term > term; term = w.term.Load() {
 			if w.term.CompareAndSwap(term, m.Term) {
+				if sending := w.sending.Load(); sending != nil && sending.term < m.Term {
+					sending.cancel()
+					return ErrUnavailable
+				}
 				break
 			}
 		}
 	}
 	if lane == controlPeer {
 		p.deadline = time.Now().Add(w.limits.progress)
-	} else {
-		p.deadline = time.Now().Add(w.limits.transfer)
 	}
 	p.context = bytes.Clone(p.context)
 	// Entry bytes and recovery probes are immutable and remain reachable
@@ -120,7 +128,7 @@ func (w *peerWriter) next(ctx context.Context, lane peerLane) (peerPacket, error
 	}
 }
 
-func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
+func (w *peerWriter) write(ctx context.Context, lane peerLane, disconnect context.CancelFunc) error {
 	stream := peerStream{conn: w.sockets.control, limits: w.limits}
 	if lane == bulkPeer {
 		stream.conn = w.sockets.bulk
@@ -131,10 +139,7 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
 		if err != nil {
 			return err
 		}
-		if ctx.Err() != nil || w.closed.Load() {
-			return ErrUnavailable
-		}
-		if lane == bulkPeer && p.header.Term != 0 && p.header.Term < w.term.Load() {
+		if ctx.Err() != nil {
 			return ErrUnavailable
 		}
 		if lane == controlPeer {
@@ -146,49 +151,49 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
 			}
 			continue
 		}
-		if err := stream.send(ctx, w.files, p); err != nil {
+		if p.header.Term != 0 {
+			w.sending.Store(&peerBulkSend{term: p.header.Term, cancel: disconnect})
+			if p.header.Term < w.term.Load() {
+				return ErrUnavailable
+			}
+		}
+		err = stream.send(ctx, w.files, p)
+		w.sending.Store(nil)
+		if err != nil {
 			return err
 		}
 	}
 }
 
-func (w *peerWriter) run(ctx context.Context) error {
+func (w *peerWriter) run(ctx context.Context) {
 	defer w.closed.Store(true)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// A receiver can close an idle connection after losing either
-	// lane. Notice the close even if no new message is being sent.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var data [1]byte
-		w.sockets.control.Read(data[:])
-		cancel()
-	}()
-	err := w.sockets.run(ctx, w.write)
-	<-done
-	return err
+	w.sockets.run(ctx, w.write, true)
 }
 
-// The first failed lane cancels both without involving the Raft owner.
-func (s *peerSockets) run(ctx context.Context, run func(context.Context, peerLane) error) error {
+// Any failed lane cancels the connection. Closing the sockets on context
+// cancellation also interrupts a stalled credit read or write.
+func (s *peerSockets) run(ctx context.Context, run func(context.Context, peerLane, context.CancelFunc) error, watchIdle bool) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	closeSockets := sync.OnceFunc(s.close)
+	defer closeSockets()
+	stop := context.AfterFunc(ctx, closeSockets)
+	defer stop()
 	var wg sync.WaitGroup
-	failed := make(chan error, 2)
-	for _, lane := range []peerLane{controlPeer, bulkPeer} {
-		wg.Go(func() { failed <- run(ctx, lane) })
+	if watchIdle {
+		// Notice the receiver closing an idle pair before the next send.
+		wg.Go(func() {
+			defer cancel()
+			var data [1]byte
+			s.control.Read(data[:])
+		})
 	}
-	var err error
-	select {
-	case err = <-failed:
-	case <-ctx.Done():
-		err = ctx.Err()
-	}
+	wg.Go(func() {
+		defer cancel()
+		run(ctx, controlPeer, cancel)
+	})
+	run(ctx, bulkPeer, cancel)
 	cancel()
-	s.close()
 	wg.Wait()
-	return err
 }
 
 type peerReader struct {
@@ -198,7 +203,7 @@ type peerReader struct {
 	driver  *asyncDriver
 }
 
-func (r *peerReader) run(ctx context.Context) error {
+func (r *peerReader) run(ctx context.Context) {
 	s := r.sockets
 	ready := make(chan struct{})
 	event := peerEvent{from: r.id.remote, connected: true, boot: s.boot, connection: s.connection, accepted: ready}
@@ -206,23 +211,22 @@ func (r *peerReader) run(ctx context.Context) error {
 	case r.driver.control <- event:
 	case <-ctx.Done():
 		s.close()
-		return ctx.Err()
+		return
 	}
 	select {
 	case <-ready:
 	case <-ctx.Done():
 		s.close()
-		return ctx.Err()
+		return
 	}
-	err := s.run(ctx, r.read)
+	s.run(ctx, r.read, false)
 	select {
 	case r.driver.control <- peerEvent{from: r.id.remote, connection: s.connection, disconnected: true}:
 	case <-ctx.Done():
 	}
-	return err
 }
 
-func (r *peerReader) read(ctx context.Context, lane peerLane) error {
+func (r *peerReader) read(ctx context.Context, lane peerLane, _ context.CancelFunc) error {
 	queue := r.driver.control
 	stream := peerStream{conn: r.sockets.control, limits: r.limits}
 	if lane == bulkPeer {
@@ -231,7 +235,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		stream.buffer = make([]byte, maxAppendFrame)
 	}
 	for {
-		// An idle bulk lane is normal. Its first byte starts the fixed budget.
+		// An idle bulk lane is normal. Its first byte starts the frame deadline.
 		if err := stream.conn.SetDeadline(time.Time{}); err != nil {
 			return err
 		}
@@ -239,8 +243,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		if _, err := io.ReadFull(stream.conn, first[:]); err != nil {
 			return err
 		}
-		stream.deadline = time.Now().Add(r.limits.transfer)
-		if err := stream.renew(); err != nil {
+		if err := stream.renew(0); err != nil {
 			return err
 		}
 		event, err := readPeerFrame(io.MultiReader(bytes.NewReader(first[:]), stream.conn), lane, r.id.remote, r.id.local)

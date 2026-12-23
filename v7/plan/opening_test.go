@@ -182,6 +182,49 @@ func TestPreparedOpeningDelivery(t *testing.T) {
 	check(true)
 }
 
+func TestOpeningReplayRestoresFractionalCores(t *testing.T) {
+	m := node("m", 4, 64)
+	a, b := cpuJob("a", 1, 1), cpuJob("b", 1, 1)
+	run(&m, &a, t0)
+	run(&m, &b, t0)
+	head, small := cpuJob("head", 3, 8), cpuJob("small", 1, 1)
+	head.Queued = t0.Add(-2 * time.Hour)
+	for _, j := range []*contract.JobView{&head, &small} {
+		known(j, m.ID, 0, time.Hour, time.Minute, 1)
+		key := contract.RouteKey{Machine: m.ID}
+		e := j.Estimates[key]
+		e.Cores = 0.3
+		if j == &head {
+			e.Cores = 3.7
+		}
+		j.Estimates[key] = e
+	}
+	s := snapshot([]contract.MachineView{m}, a, b, head, small)
+	pl := planChecked(t, s)
+	st := startOf(pl, small.ID)
+	if st == nil || st.Cores != 0.3 || !slices.Equal(st.AfterOpenings, []string{head.ID}) {
+		t.Fatalf("expected a fractional grant beside an opening, got %+v", pl)
+	}
+	s.Jobs[2].Opening = pl.Openings[head.ID]
+	for _, free := range []float64{2, 1.9} {
+		m.Sample.FreeCPUs = free
+		d := NewDelivery(t0, s.Policy, m, s.Jobs)
+		want := ""
+		if free < 2 {
+			want = "behind " + head.ID
+		}
+		if why, _ := d.Check(*st); why != want {
+			t.Fatalf("with %v cores free, deficit %q, want %q", free, why, want)
+		}
+		if want == "" {
+			free -= st.Cores
+		}
+		if d.m.cpu != free {
+			t.Fatalf("after delivery replay, %.17g cores free, want %.17g", d.m.cpu, free)
+		}
+	}
+}
+
 func TestPreparedOpeningsShareOneResidualAllocation(t *testing.T) {
 	m := node("m", 5, 16, card{"cuda:0", "cuda", 8}, card{"cuda:1", "cuda", 8})
 	m.Prewarm = true
@@ -345,16 +388,16 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		first := cpuJob("first", 5, 8)
 		second := cardJob("second", "cuda", 1, 4+rng.IntN(3), 8, 7)
 		first.PinHost, second.PinHost = remote.ID, local.ID
-		first.Front, second.Front = 3, 2
+		first.Stage, second.Stage = 3, 2
 		first.Group, second.Group = "batch", "batch"
 		first.GroupLimit = 1 + rng.IntN(2)
 		second.GroupLimit = first.GroupLimit
 		second.Variants[0].MinScratch = 4 * gb
 		cold := cardJob("cold", "cuda", 1, 1, 1, 1)
-		cold.PinHost, cold.Front = local.ID, 1
+		cold.PinHost, cold.Stage = local.ID, 1
 		early := i%2 == 0
 		if early {
-			cold.Front = 4
+			cold.Stage = 4
 		}
 		cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 		cold.Variants[0].MinScratch = 2 * gb

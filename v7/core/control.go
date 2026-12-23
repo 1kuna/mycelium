@@ -11,8 +11,73 @@ import (
 	"mycelium/v7/store"
 )
 
-// firstSaveGrace bounds a saving job's stop before its first measured save.
-const firstSaveGrace = 15 * time.Minute
+// A repeat must leave even an expired or acknowledged delivery alone.
+func checkAttachment(j *store.Job, r contract.AttachNotifyRequest, projectMatches, bound, same bool, now time.Time, retention time.Duration) error {
+	if r.Project == "" || !projectMatches {
+		return apiErr(403, "job_project_mismatch", "specify the owning project")
+	}
+	if !contract.ValidReceiverName(r.Target) {
+		return fieldErr("completion_target_invalid", "target", "specify a registered receiver name")
+	}
+	if j.Parent != "" {
+		return apiErr(409, "completion_piece", "attach to the parent job")
+	}
+	if bound {
+		if !same {
+			return apiErr(409, "completion_target_conflict", "job already has another completion receiver")
+		}
+		return nil
+	}
+	if retention <= 0 {
+		retention = DefaultFileRetention
+	}
+	if j.State.Terminal() && (j.FinishedAt == nil || !j.FinishedAt.After(now.Add(-min(retention, contract.WebhookRetention)))) {
+		return apiErr(410, contract.CodeResultExpired, "the completion delivery window has expired")
+	}
+	return nil
+}
+
+func supersededCompletion() error {
+	return apiErr(409, "completion_superseded", "this job's completion was superseded; attach to the replacement job")
+}
+
+func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	local := q.local()
+	j, err := local.find(id)
+	if err != nil {
+		return "", err
+	}
+	if err := checkAttachment(j, r, r.Project == j.Spec.Project, j.Notify != "", j.Notify == r.Target, q.clock.Now(), q.resultRetention()); err != nil {
+		return "", err
+	}
+	if j.Notify == "" {
+		cutoff := q.clock.Now().Add(-max(q.resultRetention(), contract.WebhookRetention))
+		if err := local.read(func(tx *store.Tx) error {
+			replaced, err := tx.CompletionSuperseded(j.ID, cutoff)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				return supersededCompletion()
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		if err := local.checkCompletionTarget(j.Spec.Project, r.Target); err != nil {
+			return "", err
+		}
+		if err := local.change(func(w *txn) error {
+			w.edit(j).Notify = r.Target
+			return nil
+		}); err != nil {
+			return "", err
+		}
+	}
+	return contract.CompletionID(j.ID), nil
+}
 
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
@@ -38,7 +103,7 @@ func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Ca
 }
 
 func (q decision) cancelKey(project, key string) (contract.Cancellation, error) {
-	if !keyPattern.MatchString(key) {
+	if !contract.ValidSubmissionKey(key) {
 		return contract.Cancellation{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
 	if project == "" {
@@ -121,8 +186,16 @@ func cancellationAck(j *store.Job, release string) contract.Cancellation {
 // hold a machine, "confirmed" once all are proven released, and
 // "not_applicable" when it never ran.
 func (q *Queue) release(j *store.Job) string {
+	if q.holdsPipelineItem(nil, j) {
+		return releaseStatus(true, true)
+	}
+	for _, id := range j.Children {
+		if q.holdsPipelineItem(nil, q.jobs[id]) {
+			return releaseStatus(true, true)
+		}
+	}
 	for _, a := range q.attempts {
-		if a.Ref.Job == j.ID || slices.Contains(j.Children, a.Ref.Job) {
+		if a.Ref.Job == j.ID || a.PipelineParent == j.ID || slices.Contains(j.Children, a.Ref.Job) {
 			return releaseStatus(true, true)
 		}
 	}
@@ -153,6 +226,43 @@ func (q *Queue) ran(j *store.Job) bool {
 		}
 	}
 	return false
+}
+
+func (q *Queue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
+	q.mu.Lock()
+	return q.local().readJob(q.local().reprioritize(id, r))
+}
+
+func (q decision) reprioritize(id string, r contract.PriorityRequest) (*store.Job, error) {
+	j, err := q.find(id)
+	if err != nil {
+		return nil, err
+	}
+	if r.Project == "" || r.Project != j.Spec.Project {
+		return nil, apiErr(403, "job_project_mismatch", "specify the owning project")
+	}
+	if j.State.Terminal() || j.CancelledAt != nil || j.Parent != "" {
+		return nil, apiErr(409, "job_priority_conflict", "change priority on a live job or its live fan-out parent")
+	}
+	if err := j.Spec.ValidatePriority(r.Priority); err != nil {
+		return nil, err
+	}
+	if j.Priority == r.Priority {
+		return j, nil
+	}
+	err = q.change(func(w *txn) error {
+		j = w.edit(j)
+		w.setPriority(j, r.Priority)
+		w.walkPieces(j, priorityChild)
+		return nil
+	})
+	return j, err
+}
+
+func (w *txn) setPriority(j *store.Job, level string) {
+	j.Priority = level
+	j.Opening = nil
+	w.note(j.ID, "priority changed to "+level)
 }
 
 // Pause pauses a queued job, or with Yield stops a running one through the
@@ -231,12 +341,16 @@ func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobReque
 	return q.local().readJob(q.local().resumeJob(id, r))
 }
 
+func recoverableCheckpoint(j *store.Job) bool {
+	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+}
+
 func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
 	j, err := q.find(id)
 	if err != nil {
 		return nil, err
 	}
-	reopen := j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+	reopen := recoverableCheckpoint(j)
 	switch {
 	case j.PauseRevision != r.IfRevision:
 		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
@@ -279,8 +393,8 @@ func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {
 	}
 }
 
-// grace is a stop's bound: the measured save time plus one control window,
-// or 15 minutes before the first measured save.
+// grace is the stop allowance sent to the worker and used to forecast
+// release. Exact release still comes from the worker.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if !j.Spec.Resumable {
 		return q.window(machine)
@@ -288,7 +402,7 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
-	return firstSaveGrace
+	return contract.FirstSaveGrace
 }
 
 // Leave stops new work on a machine at once and moves its running work.
@@ -498,31 +612,37 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 	return q.hostState(machine), nil
 }
 
-// The worker reports elapsed time so queue and worker clocks need not agree.
-// Escalate even between check-ins. Only a new report can release the RAM.
-func (m *machine) buildCleanupHold(now time.Time) *contract.BuildCleanupHold {
-	for _, report := range m.environments {
+// Cleanup remains with the worker until there is a reported stop failure.
+// Only a new report can release the RAM.
+func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
+	var pending *contract.BuildCleanupHold
+	reserved := m.buildRAM
+	for _, key := range slices.Sorted(maps.Keys(m.environments)) {
+		report := m.environments[key]
 		if report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 			continue
 		}
-		by := m.lastSeen.Add(5*time.Minute - report.CleanupElapsed)
-		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: max(m.buildRAM, report.CleanupRAM)}
-		if now.Before(by) {
-			hold.Owner, hold.By = contract.OwnerMycelium, &by
-		} else {
+		reserved += report.CleanupRAM
+		hold := &contract.BuildCleanupHold{Cause: *report.Cause, Owner: contract.OwnerMycelium}
+		if report.Cause.DetailCode == contract.BuildCleanupStopFailed {
 			hold.Owner = contract.OwnerOperator
-			hold.Next = "Drain the host and inspect worker logs for the stalled installer. Confirm cleanup before resuming."
+			hold.Next = "Drain the host and inspect the failed installer stop in worker logs. Confirm cleanup before resuming."
 		}
-		return hold
+		if pending == nil || pending.Owner != contract.OwnerOperator && hold.Owner == contract.OwnerOperator {
+			pending = hold
+		}
 	}
-	return nil
+	if pending != nil {
+		pending.ReservedBytes = reserved
+	}
+	return pending
 }
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
-	s.BuildCleanup = m.buildCleanupHold(now)
+	s.BuildCleanup = m.buildCleanupHold()
 	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[key]
 		if a.Machine == id {

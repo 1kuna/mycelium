@@ -131,45 +131,56 @@ class AdaptiveTests(unittest.TestCase):
     def test_transfer_owner_timeout_bounds_progress(self):
         clock = Clock()
         class Socket:
-            def settimeout(self, timeout):
-                self.timeout = timeout
-            def send(self, data, *args):
+            def setblocking(self, blocking):
+                pass
+
+            def send(self, data):
                 clock.now += .1
                 return 1
-        transfer = _ProgressSocket(Socket(), adaptive=True, deadline=.5)
-        with patch("mycelium.transfer.time", clock), patch.object(transfer, "_buffered", return_value=False), self.assertRaisesRegex(TimeoutError, "owner timeout"):
+
+        transfer = _ProgressSocket(Socket(), deadline=.5)
+        with patch("mycelium.transfer.time", clock), self.assertRaisesRegex(TimeoutError, "owner timeout"):
             transfer.sendall(b"long progressing upload")
         self.assertEqual(clock.now, .5)
 
     def test_transfer_includes_complete_service_period(self):
-        for method in ("recv", "recv_into", "send"):
-            with self.subTest(method=method):
+        for writing in (False, True):
+            with self.subTest(writing=writing):
                 clock = Clock()
+
                 class Socket:
                     period = .000001
-                    timeout = None
-                    def settimeout(self, timeout):
-                        self.timeout = timeout
-                    def advance(self):
-                        if self.timeout is not None and self.period > self.timeout:
-                            raise socket.timeout("brief readiness wait hid service period")
-                        clock.now += self.period
-                    def recv(self, count, flags=0):
-                        self.advance()
-                        return b"x" * count
-                    def recv_into(self, data, *args):
-                        self.advance()
+                    ready = False
+
+                    def setblocking(self, blocking):
+                        pass
+
+                    def send(self, data):
+                        if not self.ready:
+                            raise BlockingIOError
+                        self.ready = False
                         return len(data)
-                    send = recv_into
-                source = Socket()
-                transfer = _ProgressSocket(source, adaptive=True)
-                data = 256 if method == "recv" else bytearray(256)
-                operation = getattr(transfer, method)
-                with patch("mycelium.transfer.time", clock), patch.object(transfer, "_buffered", return_value=False):
+
+                    def ready_after(self, write, timeout):
+                        if self.period > timeout:
+                            return False
+                        clock.now += self.period
+                        self.ready = True
+                        return True
+
+                sock = Socket()
+                transfer = _ProgressSocket(sock)
+                with patch("mycelium.transfer.time", clock), patch.object(transfer, "_ready", sock.ready_after):
+                    data = bytearray(256)
+                    operation = transfer.sendall if writing else lambda data: transfer.read(sock.send, data)
+                    operation(data)
+                    operation(data)
+                    # Two adjacent readiness events can belong to one burst.
+                    sock.period = .05
                     operation(data)
                     clock.now += 1  # Buffered draining/consumer work between readiness edges.
                     operation(data)
-                    source.period = .05
+                    sock.period = 2
                     operation(data)
 
 
@@ -191,13 +202,14 @@ class BufferedProgressTests(unittest.TestCase):
                 thread = threading.Thread(target=produce, daemon=True)
                 thread.start()
                 deadline = None if owner is None else time.monotonic() + owner
-                transfer = _ProgressSocket(receiver, adaptive=True, deadline=deadline)
+                transfer = _ProgressSocket(receiver, deadline=deadline)
                 try:
-                    total = 0
-                    while total < 6 * 8192:
-                        total += transfer.recv_into(bytearray(256))
-                    with self.assertRaises(TimeoutError):
-                        transfer.recv_into(bytearray(256))
+                    with transfer.makefile("rb") as stream:
+                        total = 0
+                        while total < 6 * 8192:
+                            total += len(stream.read1(256))
+                        with self.assertRaises(TimeoutError):
+                            stream.read1(256)
                 finally:
                     stop.set()
                     receiver.close()
