@@ -846,6 +846,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
+	if _, refused := wj.DiskRetries[st.Machine]; refused {
+		a.DiskRoom = m.sample.FreeRoom()
+	}
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}

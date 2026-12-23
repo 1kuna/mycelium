@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -115,19 +116,50 @@ type DiskRetry struct {
 	Room   map[string]uint64 `json:"room"`
 	Need   map[string]uint64 `json:"need,omitempty"` // volume -> room the refused write needs; absent when the system refused it
 	Reason string            `json:"reason"`
+
+	// Content is the shared cache entry the refused write was for, and
+	// ContentBytes its part of Need. Another job may bring it in.
+	Content      string `json:"content,omitempty"`
+	ContentBytes uint64 `json:"content_bytes,omitempty"`
+
 	// After is how long to leave the machine alone once refusals there repeat:
-	// a reading that says the write fits was wrong last time.
-	After time.Duration `json:"after,omitempty"`
+	// a reading that says the write fits was wrong last time. Clearly more
+	// room than the refused launch had (Tried) ends it.
+	After time.Duration     `json:"after,omitempty"`
+	Tried map[string]uint64 `json:"tried,omitempty"`
 }
 
+const maxDiskDelay = 32 * time.Minute
+
 // Following spaces out r, a refusal on the machine that already gave last.
+// The delay halves for each maxDiskDelay without a refusal since it ended.
 func (r DiskRetry) Following(last DiskRetry) DiskRetry {
 	if r.At.Equal(last.At) {
-		r.After = last.After // the same one, reported again
-	} else {
-		r.After = min(max(2*last.After, time.Minute), 32*time.Minute)
+		r.After, r.Tried = last.After, last.Tried // the same one, reported again
+		return r
+	}
+	quiet := max(0, r.At.Sub(last.At)-last.After) / maxDiskDelay
+	if faded := last.After >> min(quiet, 63); quiet == 0 || faded >= time.Minute {
+		r.After = min(max(2*faded, time.Minute), maxDiskDelay)
 	}
 	return r
+}
+
+// FreeRoom is the room on each volume beside the writes held there.
+func (s Sample) FreeRoom() map[string]uint64 {
+	room := make(map[string]uint64, len(s.Disk))
+	for _, v := range s.Disk {
+		room[v.ID] = v.free()
+	}
+	return room
+}
+
+func (v DiskVolume) free() uint64 {
+	room := v.RoomBytes
+	for _, write := range v.Writes {
+		room -= min(room, write.Remaining)
+	}
+	return room
 }
 
 func (s Sample) DiskRetry(reason string) DiskRetry {
@@ -141,24 +173,68 @@ func (s Sample) DiskRetry(reason string) DiskRetry {
 	return retry
 }
 
-// Early says whether sample is too old to tell if there is room by now.
-func (r DiskRetry) Early(sample Sample) bool {
-	return sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At.Add(r.After))
+// Missing is the room the refused write would need on m now, by volume. An
+// hour on, the plan's own estimate of a shared entry is the better guide: not
+// every kind of entry is reported when it arrives.
+func (r DiskRetry) Missing(m *MachineView) map[string]uint64 {
+	if r.Content == "" {
+		return r.Need
+	}
+	if !r.arrived(m) && m.Sample.diskAt().Before(r.At.Add(time.Hour)) {
+		return r.Need
+	}
+	need := make(map[string]uint64, len(r.Need))
+	for id, bytes := range r.Need {
+		need[id] = bytes - min(bytes, r.ContentBytes)
+	}
+	return need
 }
 
-// Waiting says whether the refused write still wouldn't fit. When its size is
-// unknown, only more room than there was can tell.
-func (r DiskRetry) Waiting(sample Sample) bool {
-	if r.Early(sample) {
+// arrived says whether m has the shared entry the refused write was for.
+func (r DiskRetry) arrived(m *MachineView) bool {
+	key, env := strings.CutPrefix(r.Content, "env/")
+	return r.Content != "" && (env && slices.Contains(m.Ready, key) || slices.Contains(m.Cached, r.Content))
+}
+
+func (s Sample) diskAt() time.Time { return cmp.Or(s.DiskAt, s.At) }
+
+// Waiting says whether to leave m alone: the refused write still wouldn't fit,
+// or refusals there repeat.
+func (r DiskRetry) Waiting(m *MachineView) bool { return r.short(m) || r.delayed(m) }
+
+// OnlyDelayed says whether the write would fit on m, so its room is worth
+// keeping until the delay ends.
+func (r DiskRetry) OnlyDelayed(m *MachineView) bool { return !r.short(m) && r.delayed(m) }
+
+// Early says whether more room on m would change nothing yet: its reading is
+// from before the refusal, or refusals there repeat.
+func (r DiskRetry) Early(m *MachineView) bool {
+	return m.Sample.DiskStale || !m.Sample.diskAt().After(r.At) || r.delayed(m)
+}
+
+func (r DiskRetry) delayed(m *MachineView) bool {
+	if r.After == 0 || r.arrived(m) || m.Sample.diskAt().After(r.At.Add(r.After)) {
+		return false
+	}
+	return !slices.ContainsFunc(m.Sample.Disk, func(v DiskVolume) bool {
+		_, refused := r.Need[v.ID]
+		tried, known := r.Tried[v.ID]
+		return known && (refused || len(r.Need) == 0) && v.free() > AddBytes(tried, max(tried/8, 1<<30))
+	})
+}
+
+// short says whether the write still wouldn't fit. When its size is unknown,
+// only more room than there was can tell.
+func (r DiskRetry) short(m *MachineView) bool {
+	sample := m.Sample
+	if sample.DiskStale || !sample.diskAt().After(r.At) {
 		return true
 	}
 	if len(r.Need) > 0 {
+		missing := r.Missing(m)
 		return slices.ContainsFunc(sample.Disk, func(v DiskVolume) bool {
-			need, refused := r.Need[v.ID]
-			for _, write := range v.Writes {
-				need = AddBytes(need, write.Remaining)
-			}
-			return refused && v.RoomBytes < need
+			need := missing[v.ID]
+			return need > 0 && v.free() < need
 		})
 	}
 	legacy := !sample.HasVolumeLedger()

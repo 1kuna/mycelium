@@ -714,15 +714,19 @@ override. Drain before reducing a fixed limit and restart to apply it.
 
 <a id="share-a-queue-hosts-disk-with-a-worker"></a>
 
-### Share a host's disk with more important work
+### Share a host's disk and processors with more important work
 
-On Linux, the installed queue and the worker's own control cgroup have a
-weight of 1000. Attempts and environment builds get their own weights before
+On Linux, the installed queue and the worker's own control cgroup have a disk
+weight of 1000. Attempts and environment builds get their own shares before
 their processes start. A build uses the priority of the job that requested it.
 The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
 The worker unit delegates `io` (`Delegate=memory cpu io`).
-Other platforms do not set Linux disk weights.
+
+The same share, times the cores a job uses, is its `cpu.weight`, except that
+production and interactive work all count as 100 there. The worker's own
+control cgroup has the highest one there is. A job asked to stop gets the
+share of urgent production, since someone waits for its room.
 
 | Work | Urgent | Normal | Low |
 | --- | ---: | ---: | ---: |
@@ -730,15 +734,20 @@ Other platforms do not set Linux disk weights.
 | Interactive | 60 | 40 | 20 |
 | Ordinary | 3 | 2 | 1 |
 
-A weight divides the disk only while others want it, so yielding work
-can still use the full bandwidth when the disk is idle.
+A share divides the disk or processors only while others want them, so
+yielding work can still use all of an idle machine.
+
+macOS has no such shares. There, while jobs that outrank others keep whole
+cores busy, the others that the fast cores can't hold beside them run in the
+background, and return to normal once the cores are free. Jobs that use the
+GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
 throttled writeback. On ext4 every journal commit waits for that data, so
 each queue fsync waited about a second on Dec 14, every check-in timed out
 and the fleet fell silent.
 
-The weights above use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
+The disk weights use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
 that interface per device. Check both the service cgroups' `io.weight` and
 the device row in `/sys/fs/cgroup/io.cost.qos`. A weight can be present
 even when the device's controller is disabled. Installed Linux workers log
@@ -2033,8 +2042,8 @@ The queue prefers ordinary hosts that can start the work. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
 volume helpers, macOS cache and job permission tools, and Linux overlay
-helpers also run in the background. Linux and WSL use minimum cgroup
-CPU weight or nice 19. CPU lending follows the
+helpers also run in the background. Linux and WSL keep each
+job's share, or use nice 19 without cgroups. CPU lending follows the
 OS scheduler and any installed slice.
 
 Admission keeps the larger of the installed and interactive reserves free.

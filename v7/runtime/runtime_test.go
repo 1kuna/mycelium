@@ -451,21 +451,29 @@ exit 4`)
 
 type thawProbe struct {
 	group
-	background bool
+	gaveWay bool
 }
 
 func (p *thawProbe) thaw(background bool) error {
-	p.background = background
+	p.gaveWay = background
 	return nil
 }
+
+func (p *thawProbe) background(background bool) error { return p.thaw(background) }
 
 // Adopted processes also use the launch plan saved by the first worker.
 func TestSharedHostThawPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
-		g := &thawProbe{background: !initial}
+		g := &thawProbe{gaveWay: !initial}
 		p := &process{g: g, plan: &plan{Background: initial}}
-		if err := p.Thaw(false); err != nil || g.background != initial {
-			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.background, err)
+		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(true); err != nil || !g.gaveWay {
+			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}
 }
@@ -1263,7 +1271,28 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func noWait() time.Duration { return 0 }
+
+// A sidecar that outranked work kept from a processor gets its time all the
+// same; one that had the processors does not.
+func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
+	began := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if time.Since(began) < 400*time.Millisecond {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
+	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+		t.Fatalf("not ready in time, but got %q", detail)
+	}
+	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1279,7 +1308,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started

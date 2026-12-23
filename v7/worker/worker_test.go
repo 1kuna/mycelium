@@ -1313,12 +1313,131 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	p := h.runner.proc(0)
 	for _, here := range []bool{true, false} {
+		p.mu.Lock()
+		p.failBackground = 2 // one failed change once left a job there for good
+		p.mu.Unlock()
 		h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = here })
 		h.cycle()
-		if stopped, _, _, background := p.state(); stopped != 0 || background != here {
-			t.Fatalf("owner here %v: stopped %d, background %v", here, stopped, background)
+		h.until(func() bool { _, _, _, background := p.state(); return background == here }, false)
+		if stopped, _, _, _ := p.state(); stopped != 0 {
+			t.Fatalf("owner here %v: stopped %d", here, stopped)
 		}
 	}
+}
+
+// A production render beside ten busy jobs took twice as long as alone. On a
+// Mac those that its fast cores can't hold go to the background while it keeps
+// cores busy, and none of them stays there.
+func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.FastCores = 4
+	cpu := map[string]float64{} // cores each uses
+	h.prober.set(func(s *contract.Sample) { s.Attempts = nil })
+	refs, procs := []contract.AttemptRef{}, map[string]*fakeProc{}
+	run := func(id, class string, cores float64) {
+		ref := contract.AttemptRef{Job: id, Attempt: 1}
+		h.clock.Advance(time.Second)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+			l.Class, l.Cores = class, cores
+		})}})
+		h.cycle()
+		h.until(h.phase(ref, contract.PhaseRunning), false)
+		refs, procs[id], cpu[id] = append(refs, ref), h.runner.proc(len(refs)), cores
+	}
+	used := map[string]float64{}
+	background := func(want ...string) {
+		t.Helper()
+		for range 4 { // the use it follows is measured from one reading to the next
+			h.clock.Advance(2 * time.Second)
+			h.prober.set(func(s *contract.Sample) {
+				s.Attempts = nil
+				for _, ref := range refs {
+					used[ref.Job] += 2 * cpu[ref.Job]
+					s.Attempts = append(s.Attempts, contract.AttemptReading{Ref: ref, CPUSeconds: used[ref.Job], Clean: true})
+				}
+			})
+			h.cycle()
+		}
+		h.until(func() bool {
+			for id, p := range procs {
+				if _, _, _, is := p.state(); is != slices.Contains(want, id) {
+					return false
+				}
+			}
+			return true
+		}, false)
+	}
+	run("card", "experiment", 1)
+	h.w.mu.Lock()
+	h.w.attempts[refs[0]].launch.Devices = []string{"metal:0"}
+	h.w.mu.Unlock()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		run(id, "experiment", 1)
+	}
+	background()
+	run("render", "production", 2)
+	background("b", "c", "d") // the render, the GPU job and a fill four cores
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 7 // an idle fast core helps nobody
+	h.w.mu.Unlock()
+	background()
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 4
+	h.w.mu.Unlock()
+	cpu["render"] = 0.1
+	background() // it waits for something: the others may have the cores
+	cpu["render"] = 2
+	background("b", "c", "d")
+
+	h.w.mu.Lock()
+	h.w.haltLocked(h.w.attempts[contract.AttemptRef{Job: "d", Attempt: 1}], stopReq{cause: contract.StopYield, save: true})
+	h.w.mu.Unlock()
+	h.until(func() bool { _, _, _, is := procs["d"].state(); return !is }, false) // it has to save
+
+	procs["render"].exit(contract.Exit{})
+	h.until(func() bool {
+		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
+	}, false)
+}
+
+// The time a job waits for a processor is not its own, also across a restart:
+// the next worker has a limit to set before it has a reading, and a Mac's
+// counts start again. Nor does it know what priority the last one left.
+func TestRestartKeepsWaitingOutOfTheTimeLimit(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	waited := func(d time.Duration) {
+		h.prober.set(func(s *contract.Sample) {
+			s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Waited: d, Clean: true}}
+		})
+		h.cycle()
+	}
+	live := h.runner.proc(0)
+	ended := func() bool { term, killed, _, _ := live.state(); return term+killed > 0 }
+	waited(50 * time.Minute)
+	h.clock.Advance(70 * time.Minute) // 20 of them its own
+	waited(50 * time.Minute)
+	if ended() {
+		t.Fatal("stopped before the restart")
+	}
+	live.mu.Lock()
+	live.background = true
+	live.mu.Unlock()
+	h.runner.adopt[ref1] = live
+	h.restart()
+	h.cycle()
+	h.until(func() bool { _, _, _, background := live.state(); return !background }, false)
+	for range 3 {
+		waited(0)
+	}
+	if ended() {
+		t.Fatal("the restart ended a job 20 minutes into its hour")
+	}
+	h.clock.Advance(41 * time.Minute)
+	waited(0)
+	h.until(ended, false)
 }
 
 // Off is the owner's, not the queue's: a laptop away from the fleet still
@@ -1551,8 +1670,8 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 		t.Fatal("busy binary did not hand off")
 	}
 	h.restart()
-	if got := h.ev.all(); !slices.Contains(got, "disk weight 120") {
-		t.Fatalf("adopted attempt did not regain its launch's disk weight: %v", got)
+	if got := h.ev.all(); !slices.Contains(got, fmt.Sprintf("share %d", contract.Share("production", "urgent"))) {
+		t.Fatalf("adopted attempt did not regain its launch's share: %v", got)
 	}
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
 	live.mu.Lock()
@@ -3327,6 +3446,31 @@ func TestWallTime(t *testing.T) {
 	h.clock.Advance(time.Hour)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
+		t.Fatalf("result: %+v", res)
+	}
+}
+
+// The limit is for the job's own run. Time in which work that outranks it had
+// the processors doesn't count.
+func TestWallTimeLeavesOutWaitingForAProcessor(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.prober.set(func(s *contract.Sample) {
+		s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Waited: 20 * time.Minute, Clean: true}}
+	})
+	h.cycle()
+	h.clock.Advance(time.Hour)
+	for range 5 {
+		h.cycle()
+	}
+	if _, done := h.api.result(); done || !h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("stopped for the time it waited for a processor")
+	}
+	h.clock.Advance(20 * time.Minute)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); res.Cause == nil || res.Cause.Code != "wall_time_exceeded" {
 		t.Fatalf("result: %+v", res)
 	}
 }

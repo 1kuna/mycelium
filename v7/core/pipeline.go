@@ -74,7 +74,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		// Replicas share the same stage input requirements. A new
 		// physical job ID must not bypass an outstanding volume refusal.
 		for host, retry := range j.DiskRetries {
-			if m := q.machines[host]; m != nil && !retry.Waiting(m.sample) {
+			if m := q.machines[host]; m != nil && !retry.Waiting(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
 				continue
 			}
 			if d.disk == nil {

@@ -562,12 +562,21 @@ func (f *followed) Thaw(background bool) error {
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
-	if background {
-		err = errors.Join(err, os.WriteFile(f.file+yieldWanted, nil, 0o600))
-	} else if low := os.Remove(f.file + yieldWanted); !errors.Is(low, os.ErrNotExist) {
-		err = errors.Join(err, low)
+	return errors.Join(err, f.yield(background), f.Process.Thaw(background))
+}
+
+func (f *followed) Background(on bool) error {
+	return errors.Join(f.yield(on), f.Process.Background(on))
+}
+
+func (f *followed) yield(on bool) error {
+	if on {
+		return os.WriteFile(f.file+yieldWanted, nil, 0o600)
 	}
-	return errors.Join(err, f.Process.Thaw(background))
+	if err := os.Remove(f.file + yieldWanted); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (f *followed) held(want bool) error {

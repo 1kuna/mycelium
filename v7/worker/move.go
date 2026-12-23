@@ -1,10 +1,13 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -77,6 +80,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		return
 	}
 	a.stop = &r
+	defer w.backgroundRule() // it has to save, and others get its cores
 	if a.proc == nil {
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return
@@ -242,20 +246,99 @@ func (w *worker) killTreeLocked(a *attempt) {
 	}()
 }
 
-// ownerRule keeps lent work out of the owner's way (MY-72). A personal
-// machine that is On keeps lending while its owner uses it, at background
-// priority. The work gets normal priority back when they step away.
-func (w *worker) ownerRule(s contract.Sample) {
-	here := s.Owner.Personal && s.Owner.OwnerHere
+// backgroundRule keeps work out of the way of who comes first: the owner of a
+// personal machine while they use it (MY-72), and on a Mac the jobs that
+// outrank it. Each goes back to normal once they are done. Caller holds w.mu.
+func (w *worker) backgroundRule() {
+	here, outranked := w.ownerHere, w.outrankedLocked()
 	for _, a := range w.attempts {
-		if !a.live() || a.background == here {
+		want := here || outranked[a]
+		if !a.live() || a.changing || a.background == want && !a.unsure {
 			continue
 		}
-		a.background = here
-		if err := a.proc.Thaw(here); err != nil {
-			log.Printf("worker: %v: priority: %v", a.ref, err)
+		// It takes a look at every process of the tree. Check-ins go on.
+		a.changing = true
+		go func() {
+			err := a.proc.Background(want)
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			a.changing, a.background = false, want
+			if err != nil { // the next reading tries again
+				if a.live() && !a.unsure {
+					log.Printf("worker: %v: priority: %v", a.ref, err)
+				}
+				a.unsure = true
+				return
+			}
+			a.unsure = false
+			w.backgroundRule() // it may be over by now
+		}()
+	}
+}
+
+// busy is how many whole cores a keeps busy, or is about to. What is in the
+// background would use all it was given.
+func (a *attempt) busy() float64 {
+	if a.coresAt.IsZero() || a.background {
+		return max(1, math.Round(a.launch.Cores))
+	}
+	return math.Round(a.cores)
+}
+
+// observeCores follows the cores a uses, over a second at least. A pause for
+// input or output shows only once it lasts.
+func (a *attempt) observeCores(at time.Time, cpu float64) {
+	took := at.Sub(a.cpuAt).Seconds()
+	switch {
+	case a.cpuAt.IsZero():
+	case took < 1:
+		return
+	default:
+		now := max(0, cpu-a.cpu) / took
+		if a.coresAt.IsZero() {
+			a.cores = now
+		}
+		a.cores, a.coresAt = max(now, (a.cores+now)/2), at
+	}
+	a.cpuAt, a.cpu = at, cpu
+}
+
+// outrankedLocked lists the attempts that have to leave the fast cores to
+// others. Linux gives each job its share by rank for good. macOS has no such
+// share: its nice levels change nothing between programs, and a lower class
+// costs a job a quarter of its speed even alone. So a job runs as usual until
+// what outranks it keeps whole cores busy, and also then if the fast cores
+// hold it beside the work ahead of it. Work on a GPU stays as it is, for the
+// background would slow the GPU too, and so does work that is asked to leave.
+func (w *worker) outrankedLocked() map[*attempt]bool {
+	fast := w.cfg.FastCores
+	if fast == 0 {
+		return nil
+	}
+	var line []*attempt
+	for _, a := range w.attempts {
+		if a.live() && a.phase == contract.PhaseRunning {
+			line = append(line, a)
 		}
 	}
+	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
+		return max(contract.JobTier(a.launch.Class, a.launch.Priority), contract.JobTier("interactive", "low"))
+	}
+	slices.SortFunc(line, func(a, b *attempt) int {
+		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))
+	})
+	out := map[*attempt]bool{}
+	ahead, level, spoken := 0.0, 0.0, 0.0 // busy cores that outrank a, busy ones of its own rank, and those spoken for up to it
+	for i, a := range line {
+		if i > 0 && tier(line[i-1]) < tier(a) {
+			ahead += level
+			level, spoken = 0, ahead
+		}
+		level += a.busy()
+		spoken += cmp.Or(a.launch.Cores, 1)
+		out[a] = ahead > 0 && spoken > fast && len(a.launch.Devices) == 0 && a.stop == nil
+	}
+	return out
 }
 
 // watchOff applies the owner's switch.

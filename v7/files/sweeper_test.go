@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -697,5 +698,26 @@ func TestResumedHoldEvictsNothingBeforeItsCount(t *testing.T) {
 	Settle(hold, written)
 	if err := <-wrote; err != nil || len(cache.removed) > 0 {
 		t.Fatalf("a write that fits evicted %v, %v", cache.removed, err)
+	}
+}
+
+// A spare write that can't fit beside the room kept for production costs no
+// idle file, even when it is smaller than that room.
+func TestSpareWriteBesideKeptRoomEvictsNothing(t *testing.T) {
+	const gib = 1 << 30
+	root, freed := t.TempDir(), uint64(0)
+	idle := &shelf{freed: &freed}
+	for i := range 6 {
+		idle.entries = append(idle.entries, contract.CacheEntry{Key: fmt.Sprint("model", i), Volume: root, Bytes: 2 * gib})
+	}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(idle)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + 19*gib + freed, 1000 * gib, nil }
+	Keep(s, map[string]uint64{root: 20 * gib})
+	if err := CheckHeadroom(WithSpare(t.Context()), s, root, 19*gib+gib/2); !errors.Is(err, ErrNoRoom) || len(idle.removed) > 0 {
+		t.Errorf("evicted %v, then: %v", idle.removed, err)
+	}
+	if err := CheckHeadroom(WithSpare(t.Context()), s, root, 5*gib); err != nil {
+		t.Errorf("refused a write that fits beside the kept room: %v", err)
 	}
 }
