@@ -19,7 +19,7 @@ func TestSavedLoginMatchesMacOSFormat(t *testing.T) {
 }
 
 func TestPowerDriftNamesTheSetting(t *testing.T) {
-	const good = "AC Power:\n Sleep On Power Button 1\n autorestartatconnect 1\n womp                 1\n sleep                0\n displaysleep         0\n autorestart          1\n"
+	const good = "AC Power:\n Sleep On Power Button 1\n womp                 1\n sleep                0\n displaysleep         0\n autorestart          1\n"
 	if err := powerDrift(good); err != nil {
 		t.Error(err)
 	}

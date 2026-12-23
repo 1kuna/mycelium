@@ -265,6 +265,10 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 			return syscall.Exec(Helper, os.Args, os.Environ())
 		}
 	}
+	// The first check after a start can run before the automatic login.
+	for deadline := time.Now().Add(time.Minute); !m.signedIn(ctx) && time.Now().Before(deadline); {
+		pause(ctx)
+	}
 	findings := Reconcile(ctx, m.items(ctx))
 	data, err := json.Marshal(Status{At: time.Now(), Version: version, Findings: findings})
 	if err != nil {
@@ -336,9 +340,7 @@ func (m *mac) items(ctx context.Context) []Item {
 				return err
 			}
 			for ctx.Err() == nil { // joining takes a few seconds
-				wait, cancel := context.WithTimeout(ctx, time.Second)
-				<-wait.Done()
-				cancel()
+				pause(ctx)
 				if err = checkWiFi(ctx); err == nil || time.Since(started) > time.Minute {
 					break
 				}
@@ -399,8 +401,10 @@ func jobAccounts(context.Context) error {
 
 var started = time.Now()
 
-// power keeps a Mac with no display awake and brings it back after an outage.
-var power = map[string]string{"sleep": "0", "displaysleep": "0", "autorestart": "1", "autorestartatconnect": "1", "womp": "1"}
+// power keeps a Mac with no display awake and brings it back after an
+// outage. autorestartatconnect is left out: turning it on turns
+// autorestart off.
+var power = map[string]string{"sleep": "0", "displaysleep": "0", "autorestart": "1", "womp": "1"}
 
 func checkPower(ctx context.Context) error {
 	out, err := run(ctx, "/usr/bin/pmset", "-g", "custom")
@@ -496,6 +500,9 @@ func (m *mac) checkLogin(ctx context.Context) error {
 	if out, err := run(ctx, "/usr/bin/plutil", "-extract", "autoLoginUser", "raw", "-o", "-", loginWindow); err != nil || out != m.User {
 		return errors.New("this Mac waits at the login window after a restart")
 	}
+	if !m.signedIn(ctx) {
+		return errors.New(m.User + " is not signed in")
+	}
 	password, err := savedLogin()
 	if err != nil {
 		return err
@@ -506,12 +513,24 @@ func (m *mac) checkLogin(ctx context.Context) error {
 // unlockScreen turns the screen lock off. macOS refuses a wrong password,
 // so it also proves the saved one still works.
 func (m *mac) unlockScreen(ctx context.Context, password string) error {
-	cmd := command(ctx, "/usr/bin/sudo", "-n", "-u", m.User, "/usr/sbin/sysadminctl", "-screenLock", "off", "-password", "-")
+	return m.screenLock(ctx, "off", password)
+}
+
+// The lock belongs to the user's login session; from anywhere else macOS
+// refuses the change whatever the password.
+func (m *mac) screenLock(ctx context.Context, setting, password string) error {
+	cmd := command(ctx, "/bin/launchctl", "asuser", m.uid, "/usr/bin/sudo", "-n", "-u", m.User,
+		"/usr/sbin/sysadminctl", "-screenLock", setting, "-password", "-")
 	cmd.Stdin = strings.NewReader(password + "\n")
 	if err := cmd.Run(); err != nil {
 		return errors.New("macOS did not accept the login password")
 	}
 	return nil
+}
+
+func (m *mac) signedIn(ctx context.Context) bool {
+	_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid)
+	return err == nil
 }
 
 // macOS keeps the automatic login password in a root-only file, masked with
@@ -771,9 +790,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	password, err := savedLogin()
 	if err == nil {
-		cmd := command(ctx, "/usr/bin/sudo", "-n", "-u", m.User, "/usr/sbin/sysadminctl", "-screenLock", "immediate", "-password", "-")
-		cmd.Stdin = strings.NewReader(password + "\n")
-		err = cmd.Run()
+		err = m.screenLock(ctx, "immediate", password)
 	}
 	errs := []error{err}
 	do := func(name string, args ...string) {
@@ -823,6 +840,13 @@ func publish(path string, data []byte, mode os.FileMode) error {
 
 func (m *mac) asUser(ctx context.Context, name string, args ...string) (string, error) {
 	return run(ctx, "/usr/bin/sudo", append([]string{"-n", "-H", "-u", m.User, name}, args...)...)
+}
+
+func pause(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+	}
 }
 
 func command(ctx context.Context, name string, args ...string) *exec.Cmd {

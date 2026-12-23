@@ -8,9 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,6 +66,25 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if reason := notDedicated(prev.NodeConfig, laptop()); reason != "" {
 		return errors.New(reason)
 	}
+	// The queue can mark a machine as shared after it joined, which its own
+	// configuration doesn't show. Without an answer, don't guess.
+	if prev.Host != "" {
+		c, err := client.FromInstalled(l.Config())
+		if err != nil {
+			return err
+		}
+		st, err := hostState(ctx, c, prev.Host)
+		if err != nil {
+			return fmt.Errorf("could not ask the queue whether somebody uses this Mac: %w", err)
+		}
+		if reason := sharedHost(st); reason != "" {
+			return errors.New(reason)
+		}
+	}
+	if out, err := exec.Command("/usr/bin/plutil", "-extract", "Accounts", "raw", "-o", "-",
+		filepath.Join(l.Home, "Library/Preferences/MobileMeAccounts.plist")).Output(); err == nil && strings.TrimSpace(string(out)) != "0" {
+		return errors.New("somebody is signed in to an Apple Account on this Mac. If nobody uses it, sign out in System Settings, then run myce dedicate again")
+	}
 	if out, _ := exec.Command("/usr/bin/fdesetup", "isactive").Output(); strings.TrimSpace(string(out)) != "false" {
 		return errors.New("FileVault is on, so this Mac would stop at a password screen after every restart. Turn it off in System Settings > Privacy & Security > FileVault, then run myce dedicate again")
 	}
@@ -80,7 +103,8 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
   - Mycelium changes its settings, updates and restarts it without asking.
 Use it only on a Mac nobody works on. Undo later with: myce dedicate --undo
 
-Type the computer's name to continue: `, computer, u.Username)
+%s
+Type the computer's name to continue: `, computer, u.Username, openApps())
 	if answer, err := in.ReadString('\n'); err != nil || !sameName(answer, computer) {
 		return errors.New("the name did not match; nothing was changed")
 	}
@@ -118,6 +142,38 @@ Type the computer's name to continue: `, computer, u.Username)
 		return err
 	}
 	return finish(ctx, tty, n, stdout, stderr)
+}
+
+func hostState(ctx context.Context, c *client.Client, host string) (contract.HostState, error) {
+	var st contract.HostState
+	err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st)
+	return st, err
+}
+
+func sharedHost(st contract.HostState) string {
+	if st.Role != "node" || st.InteractiveReserveGB != 0 {
+		return "the fleet lists this Mac as " + cmpOr(st.Role, "a machine with no role") + ", so other things may run here; myce dedicate refuses it"
+	}
+	return ""
+}
+
+// openApps lists running apps that didn't come with macOS, as a last hint
+// that this is the wrong Mac.
+func openApps() string {
+	out, _ := exec.Command("/usr/bin/lsappinfo", "list").Output()
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if _, path, ok := strings.Cut(line, `bundle path="/Applications/`); ok {
+			name, _, _ := strings.Cut(path, ".app")
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "\nOpen right now: " + strings.Join(names, ", ") + "\n"
 }
 
 func sameName(answer, computer string) bool {

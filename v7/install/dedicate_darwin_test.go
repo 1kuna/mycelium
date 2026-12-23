@@ -24,6 +24,17 @@ func TestDedicateRefusesAMacSomebodyUses(t *testing.T) {
 			t.Errorf("%s: %q", name, got)
 		}
 	}
+	// The agents' workstation: a plain worker by its own configuration,
+	// marked shared only at the queue.
+	for _, c := range []struct {
+		st     contract.HostState
+		refuse bool
+	}{{contract.HostState{Role: "interactive"}, true}, {contract.HostState{Role: "node", InteractiveReserveGB: 8}, true},
+		{contract.HostState{}, true}, {contract.HostState{Role: "node"}, false}} {
+		if got := sharedHost(c.st); (got != "") != c.refuse {
+			t.Errorf("queue state %+v: %q", c.st, got)
+		}
+	}
 	if sameName("\n", "") || sameName("yes\n", "closet mini") || !sameName("node1's Mac mini\n", "node1’s Mac mini") {
 		t.Error("confirmation must be the computer's name")
 	}
