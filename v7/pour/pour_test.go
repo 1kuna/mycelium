@@ -1977,32 +1977,39 @@ func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
 	}
 }
 
-// Where a GPU shares RAM, a new GPU context needs one large piece of it. With
-// none, GPU work waits whatever is free, and the rest goes on.
-func TestGPUWorkWaitsForALargePieceOfRAM(t *testing.T) {
+// Where a GPU shares RAM, small GPU work starts on a server the worker keeps
+// ready. With none it waits, whatever is free, and the rest goes on: work
+// without the GPU, and work that opens its own context.
+func TestGPUWorkWaitsForItsServer(t *testing.T) {
 	t.Parallel()
 	card := gpu("cuda:0", "cuda", 121)
 	card.Unified = true
-	for _, onCard := range []bool{true, false} {
+	for _, tc := range []struct {
+		name  string
+		shape func(j *truth)
+		waits bool
+	}{
+		{"small GPU job", func(j *truth) { onGPU(j, "cuda", 0) }, true},
+		{"model server", func(j *truth) { onGPU(j, "cuda", 0).v.Class = "interactive" }, false},
+		{"no GPU", func(*truth) {}, false},
+	} {
 		m := box("a", 20, 121, "linux", card)
 		m.Inventory.Kind.MemoryLayout = "unified"
 		ram := &m.Sample.Pools[0]
-		ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.NoGPUBlock = 60*gb, 20*gb, 20*gb, 4*gb, true
+		ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.NoGPUServer = 60*gb, 20*gb, 20*gb, 4*gb, true
 		w := newWorld(m)
 		j := work("next", time.Minute, 1, 30, "linux")
-		if onCard {
-			onGPU(j, "cuda", 0)
-		}
+		tc.shape(j)
 		w.submit(j)
 		s := w.snapshot()
 		pl := New().Plan(s)
 		mustHold(t, s, pl)
-		if len(pl.Starts) == 1 == onCard || onCard && pl.Reasons["next"].Detail != contract.NoGPUBlockDetail {
-			t.Fatalf("on the GPU %t: starts %+v, reason %+v", onCard, pl.Starts, pl.Reasons["next"])
+		if (len(pl.Starts) == 1) == tc.waits || tc.waits && pl.Reasons["next"].Detail != contract.NoGPUServerDetail {
+			t.Fatalf("%s: starts %+v, reason %+v", tc.name, pl.Starts, pl.Reasons["next"])
 		}
-		s.Machines[0].Sample.Pools[0].NoGPUBlock = false
+		s.Machines[0].Sample.Pools[0].NoGPUServer = false
 		if pl := New().Plan(s); len(pl.Starts) != 1 {
-			t.Fatalf("still held with a piece free: %+v", pl.Reasons["next"])
+			t.Fatalf("still held with a server ready: %+v", pl.Reasons["next"])
 		}
 	}
 }

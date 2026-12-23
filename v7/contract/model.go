@@ -263,9 +263,9 @@ type Pool struct {
 	// The part of ReclaimableBytes that is the worker's own file cache. The
 	// worker frees what a shared CUDA launch needs of it before the launch.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
-	// NoGPUBlock is a unified CUDA host whose RAM has no piece large enough
-	// for a new GPU context, and whose kernel could not put one together.
-	NoGPUBlock bool `json:"no_gpu_block,omitempty"`
+	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
+	// server for the next job that needs one (UsesGPUServer). It keeps trying.
+	NoGPUServer bool `json:"no_gpu_server,omitempty"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`

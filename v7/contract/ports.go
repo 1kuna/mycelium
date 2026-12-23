@@ -465,6 +465,7 @@ type ProcessSpec struct {
 	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
 	Sidecars        []Sidecar
 	Devices         []Device
+	GPUServer       bool // give it the GPU server its host keeps ready, if that host keeps one
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int

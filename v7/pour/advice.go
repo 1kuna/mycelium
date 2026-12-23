@@ -214,10 +214,10 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 		return contract.DeviceConstraint, contract.ReasonProjectLimit, p.limit(j.v), contract.ReasonProjectLimit, room
 	case !disk:
 		return contract.DeviceShortage, contract.ReasonWaitingForRoom, s.m.disk.short(r.writes), contract.CapacityDisk, false
-	case !room || s.m.tight || s.m.noContext(r):
+	case !room || s.m.tight || s.m.noServer(r):
 		why = contract.IdleDevice
 		switch {
-		case s.m.tight || s.m.noContext(r) || s.m.free("ram", nil) < r.ram:
+		case s.m.tight || s.m.noServer(r) || s.m.free("ram", nil) < r.ram:
 			why = contract.CapacityMemory
 		case r.slot && s.m.slots < 1 && s.m.v.DarwinCleanupDetail() != "":
 			why = contract.CapacityDarwinCleanup
@@ -243,7 +243,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 
 // opens lists the slots r could start on now.
 func (p *pass) opens(r *route) []string {
-	if r.never != "" || r.trial || r.block != nil || r.m.tight || r.m.noContext(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+	if r.never != "" || r.trial || r.block != nil || r.m.tight || r.m.noServer(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 		return nil
 	}
 	if r.width != 1 {

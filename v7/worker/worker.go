@@ -725,6 +725,17 @@ func (w *worker) start(ctx context.Context) error {
 	if w.wheelViewProbe != nil {
 		w.wg.Go(func() { w.wheelViewLoop(logs) })
 	}
+	if runner, ok := w.cfg.Runner.(gpuServerRunner); ok && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
+		w.wg.Go(func() {
+			runner.KeepGPUServer(logs, func() { // the queue hears at once, not with the next sample
+				w.mu.Lock()
+				w.sample.Pools = slices.Clone(w.sample.Pools)
+				w.markGPUServer(w.sample.Pools)
+				w.mu.Unlock()
+				w.poke()
+			})
+		})
+	}
 	if probesBuilds {
 		probeCtx, cancel := context.WithCancel(logs)
 		done := make(chan struct{})
@@ -1598,12 +1609,25 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	w.applyHostLocked(s, matched)
 }
 
+type gpuServerRunner interface {
+	KeepGPUServer(ctx context.Context, changed func())
+	GPUServerMissing() bool
+}
+
+func (w *worker) markGPUServer(pools []contract.Pool) {
+	runner, ok := w.cfg.Runner.(gpuServerRunner)
+	for i := range pools {
+		pools[i].NoGPUServer = ok && pools[i].Name == "ram" && runner.GPUServerMissing()
+	}
+}
+
 // applyLocked takes a memory reading's pools and attempts and applies the
 // memory rule. It leaves the last host reading in place.
 func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
+	w.markGPUServer(s.Pools)
 	w.checkPreparation(s)
 	if w.memoryRule(s) {
 		w.poke()

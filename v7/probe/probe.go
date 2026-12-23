@@ -37,7 +37,6 @@ type local struct {
 	owner    pauses
 	here     bool
 	pressure pressureReading
-	gpuBlock gpuBlockReading
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -189,7 +188,6 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)
-		ram.NoGPUBlock = unifiedCUDA && p.gpuBlock.missing(time.Now, runtime.GPUBlocks)
 		p.mu.Unlock()
 		// A Linux stall means a task waited for memory, often to reclaim file
 		// cache while most RAM stays available, or that one cgroup is at its
@@ -211,25 +209,6 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 	}
 	return s, nil
-}
-
-// gpuBlockReading keeps the last answer to whether the kernel has a block of
-// RAM for a new CUDA context.
-type gpuBlockReading struct {
-	none bool
-	next time.Time
-}
-
-// missing asks again once ten times as long has passed as asking took. Free
-// blocks are counted in microseconds, but putting one together can take the
-// kernel tens of milliseconds, and memory is read several times a second.
-func (g *gpuBlockReading) missing(now func() time.Time, blocks func(int) int) bool {
-	if began := now(); !began.Before(g.next) {
-		g.none = blocks(1) < 1
-		ended := now()
-		g.next = ended.Add(10 * ended.Sub(began))
-	}
-	return g.none
 }
 
 // presence is the machine's kind and the owner's switch (MY-65, MY-72). A

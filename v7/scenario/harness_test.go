@@ -321,7 +321,7 @@ type machine struct {
 	ownerCPUs   float64
 	diskFree    uint64
 	ramPressure bool
-	noGPUBlock  bool
+	noGPUServer bool
 	ready       []string
 	cached      []string
 	refuse      *contract.Cause // set: refuse every new start with this cause
@@ -392,7 +392,7 @@ func (m *machine) sample() contract.Sample {
 		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
-		ReserveBytes: m.reserve, Pressure: m.ramPressure, NoGPUBlock: m.noGPUBlock, ReclaimableBytes: m.othersCache})
+		ReserveBytes: m.reserve, Pressure: m.ramPressure, NoGPUServer: m.noGPUServer, ReclaimableBytes: m.othersCache})
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			used := cards[d.ID] + m.deviceUsed[d.ID]

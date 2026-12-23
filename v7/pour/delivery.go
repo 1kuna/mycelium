@@ -78,7 +78,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	switch {
 	case m.tight:
 		return "RAM is short", false
-	case m.noContext(r):
+	case m.noServer(r):
 		return p.lacks(r), false
 	case m.setups <= 0:
 		return "the machine is preparing as many launches as it can", false
@@ -109,7 +109,7 @@ func (m *machine) holdsBeside(r *route) bool {
 // room it was charged for.
 func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []string) bool {
 	m := d.m
-	if m.tight || m.pools["ram"] == nil || m.noBlock && slices.ContainsFunc(m.cards, func(c *card) bool { return c.d.UnifiedCUDA() && slices.Contains(devices, c.d.ID) }) {
+	if m.tight || m.pools["ram"] == nil {
 		return false
 	}
 	for name := range expected {

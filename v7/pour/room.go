@@ -33,7 +33,7 @@ type machine struct {
 	empty   int64 // RAM there would be with none of this work there
 	short   bool  // memory is at the reserve
 	under   bool  // and below it
-	noBlock bool  // its RAM has no piece large enough for a new GPU context
+	noSpare bool  // it has no GPU server ready for the next job
 	tight   bool  // too short of something for any start until work leaves
 	coming  int64 // RAM kept for work on its way here
 	lagged  bool  // the reading still includes an attempt that has gone
@@ -124,7 +124,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.noBlock = m.noBlock || pl.NoGPUBlock
+		m.noSpare = m.noSpare || pl.NoGPUServer
 		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
@@ -639,10 +639,9 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	return false
 }
 
-// noContext says whether r would find no room for its GPU context. A job that
-// starts then fails, however much RAM is free in smaller pieces (#3812).
-func (m *machine) noContext(r *route) bool {
-	return m.noBlock && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
+// noServer says whether r would find no GPU server to start on.
+func (m *machine) noServer(r *route) bool {
+	return m.noSpare && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
 // bare is the RAM that is free without freeing any cache.

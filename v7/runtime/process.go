@@ -434,6 +434,9 @@ func (p *process) watch(wait func() error) {
 		exit.At = time.Now()
 	}
 	p.g.close()
+	if p.plan.GPUServer != "" {
+		os.RemoveAll(p.plan.GPUServer) // the server went with the tree
+	}
 	p.exit = exit
 	close(p.gone)
 	if p.drained != nil {

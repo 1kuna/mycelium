@@ -15,8 +15,18 @@ var ErrLaunchRAM = &CauseError{Cause: Cause{
 	Reason:     "current RAM readings do not confirm room for the reservation",
 }}
 
-// NoGPUBlockDetail is what a GPU job waits for on a machine with NoGPUBlock.
-const NoGPUBlockDetail = "the RAM its GPU shares is in pieces too small to start GPU work: the worker keeps asking the kernel to join them"
+// NoGPUServerDetail is what a GPU job waits for on a machine with NoGPUServer.
+const NoGPUServerDetail = "the GPU can't start more work: the driver finds no piece of RAM large enough, and the worker keeps trying"
+
+// ErrNoGPUServer is a launch that found none.
+var ErrNoGPUServer = errors.New(NoGPUServerDetail)
+
+// UsesGPUServer says whether an attempt on a unified CUDA device starts on the
+// GPU server its worker keeps ready. Work that serves others or has the GPU to
+// itself opens its own context.
+func UsesGPUServer(class string, wholeDevices bool) bool {
+	return class != "interactive" && !wholeDevices
+}
 
 // DetailCacheNotFreed marks a reservation that still lacked RAM after the
 // worker gave back its own file cache for it.

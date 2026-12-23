@@ -855,57 +855,57 @@ func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
 	}
 }
 
-type blockRunner struct {
-	*fakeRunner
-	free int
+// serverRunner keeps no GPU server ready.
+type serverRunner struct{ *fakeRunner }
+
+func (serverRunner) KeepGPUServer(context.Context, func()) {}
+
+func (serverRunner) GPUServerMissing() bool { return true }
+
+func (r serverRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.GPUServer {
+		return nil, contract.ErrNoGPUServer
+	}
+	return r.fakeRunner.Start(ctx, s)
 }
 
-func (r *blockRunner) GPUBlocks(n int) int { return min(n, r.free) }
-
-// Each GPU context takes one block. Jobs that start together must not count on
-// the same one, and one that computes has already taken its own.
-func TestGPULaunchNeedsItsOwnBlock(t *testing.T) {
-	h := newHarness(t)
-	runner := &blockRunner{fakeRunner: h.runner}
-	h.w.cfg.Runner = runner
-	h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
-	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 << 30, FreeBytes: 72 << 30, ReserveBytes: 4 << 30}}
-	})
-	h.w.observe(h.ctx, false)
-	add := func(ref contract.AttemptRef, devices ...string) *attempt {
-		d := start(ref)
-		d.Launch.Expected["ram"], d.Launch.Devices = 4<<30, devices
-		a := &attempt{ref: ref, launch: *d.Launch, launchCtx: h.ctx}
-		h.w.mu.Lock()
-		h.w.attempts[ref] = a
-		h.w.mu.Unlock()
-		t.Cleanup(func() { h.w.mu.Lock(); delete(h.w.attempts, ref); h.w.mu.Unlock() })
-		return a
-	}
-	a, peer := add(ref1, "cuda:0"), add(contract.AttemptRef{Job: "peer", Attempt: 1}, "cuda:0")
-	plain := add(contract.AttemptRef{Job: "plain", Attempt: 1})
-	peer.proc, peer.phase = &fakeProc{}, contract.PhaseRunning
+// Only small GPU work needs a server. Without one it goes back to the queue
+// untried, with a reading that says why.
+func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		a      *attempt
-		free   int
-		worked uint64 // how far the peer's GPU counter has moved
-		starts bool
+		name, class string
+		devices     []string
+		whole       bool
+		starts      bool
 	}{
-		{"none left", a, 0, 1, false},
-		{"one, and the peer has its own", a, 1, 1, true},
-		{"one, which the peer may take", a, 1, 0, false},
-		{"one each", a, 2, 0, true},
-		{"no GPU", plain, 0, 0, true},
+		{"small GPU job", "batch", []string{"cuda:0"}, false, false},
+		{"whole GPU", "batch", []string{"cuda:0"}, true, true},
+		{"model server", "interactive", []string{"cuda:0"}, false, true},
+		{"no GPU", "batch", nil, false, true},
 	} {
-		h.w.mu.Lock()
-		runner.free, peer.reading.DeviceWork = tc.free, tc.worked
-		h.w.mu.Unlock()
-		h.w.findGPUBlock(h.ctx, tc.a)
-		if err := h.w.admitStart(tc.a); (err == nil) != tc.starts || err != nil && !causeOf(err, "").ReservationSuperseded() {
-			t.Errorf("%s: %v, want it to start: %t", tc.name, err, tc.starts)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			inv, _ := h.prober.Inventory(t.Context())
+			inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			h.prober.inv = &inv
+			cfg := h.config()
+			cfg.Runner = serverRunner{h.runner}
+			h.bootWith(cfg)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Class, l.Devices, l.WholeDevices = tc.class, tc.devices, tc.whole
+			})}})
+			h.cycle()
+			if tc.starts {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				return
+			}
+			h.until(h.phase(ref1, contract.PhaseRefused), true)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if !report.Cause.ReservationSuperseded() || report.Cause.Reason != contract.NoGPUServerDetail || !h.w.sample.Pools[0].NoGPUServer {
+				t.Fatalf("handed back as %+v, with pools %+v", report.Cause, h.w.sample.Pools)
+			}
+		})
 	}
 }
 

@@ -171,27 +171,3 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
 	}
 }
-
-// Putting a block together can take the kernel tens of milliseconds, so a
-// machine without one doesn't spend its time asking.
-func TestGPUBlockIsAskedForSparingly(t *testing.T) {
-	now, asked, has := t0(), 0, 0
-	var g gpuBlockReading
-	read := func() bool {
-		return g.missing(func() time.Time { return now }, func(int) int { asked++; now = now.Add(20 * time.Millisecond); return has })
-	}
-	if !read() || !read() || asked != 1 {
-		t.Fatalf("asked %d times at once, or found a block", asked)
-	}
-	has = 1
-	now = now.Add(199 * time.Millisecond)
-	if !read() || asked != 1 {
-		t.Fatal("asked again too soon")
-	}
-	now = now.Add(time.Millisecond)
-	if read() || asked != 2 {
-		t.Fatal("did not find the block that came back")
-	}
-}
-
-func t0() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }

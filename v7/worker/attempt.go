@@ -70,7 +70,6 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	freedCache      bool // the worker gave back file cache for this launch
-	noGPUBlock      bool // the kernel had no piece of RAM for its GPU context
 	stop            *stopReq
 	killing         bool // a stop has an outstanding drain
 	background      bool // the owner is at this machine: the tree yields to them
@@ -792,6 +791,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
+		GPUServer:       w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
 		Cores:           l.Cores,
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
@@ -911,7 +911,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	spec.StartBefore = w.contactEnds
 	w.freeRoom(startCtx, a)
-	w.findGPUBlock(startCtx, a)
 	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
@@ -919,6 +918,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		if errors.Is(err, startDeadlineExceeded) || context.Cause(startCtx) == startDeadlineExceeded {
 			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
+		}
+		if errors.Is(err, contract.ErrNoGPUServer) {
+			w.readMemory(startCtx) // the queue sees it before it offers the job again
+			w.mu.Lock()
+			err = w.refuseRAMLocked(a, contract.NoGPUServerDetail)
+			w.mu.Unlock()
 		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
@@ -1234,9 +1239,6 @@ func (w *worker) admitStart(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
-	if a.noGPUBlock {
-		return w.refuseRAMLocked(a, contract.NoGPUBlockDetail)
-	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
 	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
@@ -1252,11 +1254,7 @@ func (w *worker) admitStart(a *attempt) error {
 }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
-	return !a.launch.WholeDevices && w.unifiedCUDA(a)
-}
-
-func (w *worker) unifiedCUDA(a *attempt) bool {
-	return slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})
 }
@@ -1270,33 +1268,6 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 		cause.Reason += " after the worker freed its own file cache"
 	}
 	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
-}
-
-// findGPUBlock makes sure of the piece of RAM a's GPU context will take. Each
-// job there that has not computed yet may still take one too, so jobs that
-// start together don't count on the same piece.
-func (w *worker) findGPUBlock(ctx context.Context, a *attempt) {
-	runner, ok := w.cfg.Runner.(interface{ GPUBlocks(int) int })
-	w.mu.Lock()
-	need := 1
-	for _, other := range w.attempts {
-		if other != a && other.live() && other.reading.DeviceWork == 0 && w.unifiedCUDA(other) {
-			need++
-		}
-	}
-	unified := w.unifiedCUDA(a)
-	w.mu.Unlock()
-	if !ok || !unified {
-		return
-	}
-	found := runner.GPUBlocks(need)
-	if found < need {
-		log.Printf("worker: %v: the kernel has %d of the %d pieces of RAM that GPU work about to start needs", a.ref, found, need)
-		w.readMemory(ctx) // the queue sees it before it offers the job again
-	}
-	w.mu.Lock()
-	a.noGPUBlock = found < need
-	w.mu.Unlock()
 }
 
 // freeRoom gives back the worker's own file cache when a shared CUDA launch
