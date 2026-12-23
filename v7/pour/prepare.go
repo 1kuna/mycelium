@@ -90,6 +90,21 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	p.out.PrewarmDemand[v.ID] = d
 }
 
+// prepareToo adds j to what is being prepared for a job of the same shape.
+func (p *pass) prepareToo(j, first *job) {
+	state, ok := p.out.Environments[first.v.ID]
+	if !ok {
+		return
+	}
+	p.out.Environments[j.v.ID] = state
+	if ids := p.out.PrewarmJobs[state.Machine]; slices.Contains(ids, first.v.ID) {
+		p.out.PrewarmJobs[state.Machine] = append(ids, j.v.ID)
+	}
+	if t, ok := p.out.PrewarmTargets[first.v.ID]; ok {
+		p.out.PrewarmTargets[j.v.ID] = t
+	}
+}
+
 func (p *pass) canBuild(j *job, r *route) bool {
 	m, v := r.m, r.m.v
 	if chosen := p.out.Prewarm[v.ID]; chosen != nil {

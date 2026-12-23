@@ -953,6 +953,7 @@ type Estimate struct {
 	HostSource   MemorySource  `json:"-"`
 	CardSource   MemorySource  `json:"-"`
 	HostPast     uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
+	CardPast     uint64        `json:"-"`         // the same for its GPU
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)

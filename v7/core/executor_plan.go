@@ -18,7 +18,6 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -759,9 +758,6 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 }
 
 func newPlanQueue(f command.Facts, places contract.Planner) *Queue {
-	if places == nil {
-		places = plan.New()
-	}
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: places, Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 	return q

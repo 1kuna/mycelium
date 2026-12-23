@@ -691,7 +691,8 @@ func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
 }
 
 // Work shares a card unless device faults there cost more than sharing gains.
-// Production shares one only once sharing has proved as safe as not.
+// Once a shared run has faulted, production shares only if the record shows
+// sharing as safe as not.
 func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -703,7 +704,7 @@ func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 		{"nothing known", "experiment", contract.Sharing{Alone: 1000}, true},
 		{"rare faults", "experiment", contract.Sharing{Alone: 1000, Shared: 1000, SharedFaults: 5}, true},
 		{"frequent faults", "experiment", contract.Sharing{Alone: 1000, Shared: 10, SharedFaults: 6}, false},
-		{"production, nothing known", "production", contract.Sharing{Alone: 1000}, false},
+		{"production, nothing known", "production", contract.Sharing{Alone: 1000}, true},
 		{"production, one fault", "production", contract.Sharing{Alone: 1000, Shared: 100, SharedFaults: 1}, false},
 		{"production, proven", "production", contract.Sharing{Alone: 1000, AloneFaults: 2, Shared: 1000, SharedFaults: 2}, true},
 	} {
@@ -721,25 +722,39 @@ func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	}
 }
 
-// A pin keeps a job home unless a form deletes everything after the run.
-func TestAPinnedJobLeavesOnlyPrivately(t *testing.T) {
+// A pin to a machine or a card, and a list of allowed machines, hold for work
+// that is deleted after it ran too. Only a form made to leave its pin may.
+func TestPinsHold(t *testing.T) {
 	t.Parallel()
-	for _, private := range []bool{false, true} {
+	for name, leaves := range map[string]bool{"pinned": false, "allowed": false, "deleted after": false, "made to leave": true} {
 		w := newWorld(box("home", 4, 16, "linux"), box("other", 4, 16, "linux"))
 		w.submit(work("busy", time.Hour, 4, 14, "linux"), work("pinned", time.Minute, 4, 8, "linux"))
 		for _, j := range w.jobs {
 			j.v.PinHost, j.v.Variants[0].FirstRunHost = "home", j.ram
 		}
 		p := w.jobs["pinned"]
-		if private {
+		p.v.Ephemeral = name == "deleted after"
+		switch name {
+		case "allowed":
+			p.v.PinHost, p.v.Allowed = "", []string{"home"}
+		case "made to leave":
 			away := p.v.Variants[0]
 			away.Form = &contract.Form{Kind: contract.FormAway, Private: true}
 			p.v.Variants, p.run = append(p.v.Variants, away), append(p.run, p.run[0])
 		}
 		w.step(t, time.Second)
-		if got := p.on != nil && p.on.Machine == "other"; got != private {
-			t.Fatalf("private %t: on another machine %t", private, got)
+		if got := p.on != nil && p.on.Machine == "other"; got != leaves {
+			t.Errorf("%s: on another machine %t, want %t", name, got, leaves)
 		}
+	}
+	w := newWorld(box("a", 16, 64, "linux", gpu("xpu:0", "xpu", 24), gpu("xpu:1", "xpu", 24)))
+	for _, id := range []string{"first", "second"} {
+		j := onGPU(work(id, time.Hour, 1, 4, "linux"), "xpu", 20)
+		j.v.PinDevice, j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = "xpu:1", j.ram, j.card
+		w.submit(j)
+	}
+	if pl := w.step(t, time.Second); len(pl.Starts) != 1 || pl.Starts[0].Devices[0] != "xpu:1" {
+		t.Errorf("two jobs pinned to one card that holds one: %+v", pl.Starts)
 	}
 }
 
@@ -866,6 +881,11 @@ func TestUnprovenFormsAreOnlyTried(t *testing.T) {
 	if len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref || len(pl.Trials) != 0 {
 		t.Fatalf("stops %+v, trials %+v", pl.Stops, pl.Trials)
 	}
+	// It does so too once its own job has finished and gone, and however soon it would end.
+	s.Jobs, s.Machines[1].Running[0].StartedAt = s.Jobs[len(s.Jobs)-1:], s.Now
+	if pl = New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref {
+		t.Fatalf("a trial nobody waits for keeps its room: %+v", pl.Reasons["real"])
+	}
 }
 
 func BenchmarkPlan(b *testing.B) {
@@ -889,5 +909,108 @@ func BenchmarkPlan(b *testing.B) {
 				New().Plan(s)
 			}
 		})
+	}
+}
+
+// A job goes where its stated size fits, and is tried in less only when
+// nothing could hold it or the wait is long, and never beside production.
+func TestLessThanStatedIsALastResort(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		needs  uint64
+		waited time.Duration
+		beside string // class of the work on the small machine
+		starts bool
+	}{
+		{"a bigger machine is busy", 40, 0, "", false},
+		{"and stays busy", 40, 3 * time.Hour, "", true},
+		{"beside production", 40, 3 * time.Hour, "production", false},
+		{"beside a model someone is using", 40, 3 * time.Hour, "interactive", false},
+		{"nothing could hold it", 90, 0, "", true},
+	} {
+		w := newWorld(box("big", 8, 64, "linux"), box("small", 8, 16, "linux"))
+		holds := func(id, on, class string, ram uint64) {
+			j := work(id, 9*time.Hour, 1, ram, "linux")
+			j.v.Class, j.v.PinHost, j.v.Variants[0].FirstRunHost = class, on, j.ram
+			w.submit(j)
+		}
+		holds("busy", "big", "production", 60)
+		if c.beside != "" {
+			holds("neighbour", "small", c.beside, 2)
+		}
+		w.step(t, time.Minute)
+		j := work("asks", time.Hour, 1, 8, "linux")
+		j.v.Variants[0].FirstRunHost = c.needs * gb
+		w.submit(j)
+		w.seen[w.key(j, 0, "big")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 1, Cores: 1, SaveTime: contract.Unknown,
+			PeakHost: c.needs * gb, HostSource: contract.MemoryDeclared}
+		w.seen[w.key(w.jobs["busy"], 0, "big")] = contract.Estimate{Duration: 30 * time.Minute, Spread: time.Minute, Success: 1, Samples: 1, Cores: 1, SaveTime: contract.Unknown,
+			PeakHost: 60 * gb, HostSource: contract.MemoryLearned}
+		j.v.Queued = w.now.Add(-c.waited)
+		pl := New().Plan(w.snapshot())
+		if got := len(pl.Starts) == 1; got != c.starts {
+			t.Errorf("%s: started %t, want %t: %+v", c.name, got, c.starts, pl.Reasons["asks"])
+		}
+	}
+	// A driver keeps part of every card, so a whole card's worth never frees up.
+	w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24)))
+	w.machines[0].Sample.Pools[1].FreeBytes -= 40 << 20
+	j := onGPU(work("whole", time.Hour, 1, 4, "linux"), "cuda", 20)
+	j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = j.ram, 24*gb
+	w.submit(j)
+	if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 {
+		t.Errorf("a job sized to the whole card waits: %s", pl.Reasons["whole"].Detail)
+	}
+}
+
+// Low work gives way at once, but work that starts over does so once: sent
+// back by every arrival, it would never finish.
+func TestLowWorkStartsOverOnce(t *testing.T) {
+	t.Parallel()
+	for attempt, gives := range map[int]bool{1: true, 2: false} {
+		w := newWorld(box("a", 8, 16, "linux"))
+		low, next := work("low", 5*time.Hour, 8, 12, "linux"), work("next", time.Hour, 8, 12, "linux")
+		low.v.Priority, low.v.Preemptible = "low", true
+		for _, j := range []*truth{low, next} {
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: j.run[0], Spread: time.Minute, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown}
+		}
+		w.submit(low)
+		w.step(t, 4*time.Hour)
+		low.on.Ref.Attempt = attempt
+		w.submit(next)
+		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != gives {
+			t.Errorf("attempt %d, an hour from done: %d stops, want it to give way %t", attempt, len(pl.Stops), gives)
+		}
+	}
+}
+
+// A machine takes a grant the plan sized from past runs, also when its own
+// check-in only knows the larger size the job states.
+func TestDeliveryKeepsThePlansSize(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 8, 64, "linux", gpu("xpu:0", "xpu", 24), gpu("xpu:1", "xpu", 24)))
+	var engines []*truth
+	for _, id := range []string{"one", "two"} {
+		j := onGPU(work(id, time.Hour, 1, 4, "linux"), "xpu", 8)
+		j.v.Class, j.v.Replica = "interactive", true
+		j.v.Variants[0].FirstRunDevice = 32 * gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 8 * gb}
+		engines = append(engines, j)
+	}
+	w.submit(engines[0])
+	w.step(t, time.Minute)
+	w.submit(engines[1])
+	s := w.snapshot()
+	pl := New().Plan(s)
+	if len(pl.Starts) != 1 {
+		t.Fatalf("the second engine waits: %+v", pl.Reasons["two"])
+	}
+	for i := range s.Jobs {
+		s.Jobs[i].Estimates = nil
+	}
+	if lacks, _ := New().(contract.Deliverer).Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs).Check(pl.Starts[0]); lacks != "" {
+		t.Fatalf("the check-in refuses the grant: %s", lacks)
 	}
 }
