@@ -89,7 +89,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		return p.lacks(r), false
 	}
 	m.add(r, st.Devices, p.now)
-	m.setups -= 1
+	m.setups--
 	m.disk = m.disk.spend(r.writes)
 	p.count(j.v, 1)
 	return "", false
