@@ -1,6 +1,7 @@
 package body
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -72,9 +73,11 @@ func (id *Identity) save() error {
 // Listen takes the port it had before when it can.
 func (id *Identity) Listen() (net.Listener, error) {
 	c := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{id.pair}, NextProtos: []string{"http/1.1"}}
-	ln, err := tls.Listen("tcp", fmt.Sprintf(":%d", id.Port), c)
+	// A machine that was unplugged says nothing, so its connections are asked.
+	how := net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: contract.BodyPeriod, Interval: contract.BodyPeriod, Count: 5}}
+	ln, err := how.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", id.Port))
 	if err != nil && id.Port != 0 {
-		ln, err = tls.Listen("tcp", ":0", c)
+		ln, err = how.Listen(context.Background(), "tcp", ":0")
 	}
 	if err != nil {
 		return nil, err
@@ -86,5 +89,5 @@ func (id *Identity) Listen() (net.Listener, error) {
 			return nil, err
 		}
 	}
-	return ln, nil
+	return tls.NewListener(ln, c), nil
 }

@@ -161,6 +161,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 	if err != nil {
 		return end, nil, err
 	}
+	v.Cards = q.Typed
 	c := q.Child
 	if st, err := os.Stat("/criu"); err == nil && st.IsDir() && q.Freeze {
 		c.Freezer, c.Images = "/criu", disk+"/img"

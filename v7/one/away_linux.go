@@ -225,6 +225,7 @@ func (a *away) work(t *Task) (*Result, func(Applied)) {
 	if err != nil {
 		return fail(err)
 	}
+	v.Cards = true
 	defer func() { // the answer goes home first; tidying waits
 		go v.Close(dir)
 	}()

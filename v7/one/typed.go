@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -51,8 +52,6 @@ type typed struct {
 	on     string // the only machine that may take it, "" for any
 	wide   atomic.Bool
 	stays  atomic.Bool
-
-	cancelled chan bool // gets one when its job was cancelled
 }
 
 // Run makes the command one job in the queue and waits for it. It runs on the
@@ -76,9 +75,10 @@ func Run(args []string) (int, error) {
 	if err != nil || os.Getenv(inside) != "" { // nothing is attached, or it is part of a job already
 		return 126, syscall.Exec(path, args, os.Environ())
 	}
-	t := &typed{c: c, token: os.Getenv(contract.EnvToken), path: path, args: args, host: machine(), raw: func() {}, cancelled: make(chan bool, 1), loud: terminal(2), on: os.Getenv(onlyOn)}
+	t := &typed{c: c, token: os.Getenv(contract.EnvToken), path: path, args: args, host: machine(), raw: func() {}, loud: terminal(2), on: os.Getenv(onlyOn)}
 	os.Unsetenv(contract.EnvToken) // no program needs it, and other machines must not see it
 	os.Setenv(inside, "1")
+	log.SetOutput(io.Discard) // standard error is the command's own
 	return t.run()
 }
 
@@ -169,7 +169,7 @@ func (t *typed) run() (int, error) {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) // a write says so too
 	defer func() { t.raw() }()
-	ended := t.watch(ctx, job)
+	ended, cancelled := t.watch(ctx, job)
 	for {
 		select {
 		case s := <-sig:
@@ -201,9 +201,12 @@ func (t *typed) run() (int, error) {
 				return e.Code, nil
 			}
 			t.say("running it again here: %s", e.Again)
+			if e.Again == body.UsesGPU {
+				learn(follow.Kind(t.caller.Child), habit{Card: 1}) // how much it uses shows here
+			}
 			t.cancel(job)
 			return t.again()
-		case <-t.cancelled: // someone cancelled the job, and with it the command
+		case <-cancelled: // someone cancelled the job, and with it the command
 			if t.caller.Over() {
 				t.raw()
 				t.say("cancelled")
@@ -272,9 +275,10 @@ func (t *typed) cancel(job string) {
 	_, _ = t.c.Cancel(ctx, job)
 }
 
-// watch tells why the command still waits, and when its job has ended.
-func (t *typed) watch(ctx context.Context, job string) <-chan string {
-	ended := make(chan string, 1)
+// watch tells why the command still waits, and when its job has ended or was
+// cancelled.
+func (t *typed) watch(ctx context.Context, job string) (<-chan string, <-chan bool) {
+	ended, cancelled := make(chan string, 1), make(chan bool, 1)
 	go func() {
 		said := false
 		for wait := 3 * time.Second; ; wait = 5 * time.Second {
@@ -288,7 +292,7 @@ func (t *typed) watch(ctx context.Context, job string) <-chan string {
 				continue
 			}
 			if j.State == contract.StateCancelled {
-				t.cancelled <- true
+				cancelled <- true
 				return
 			}
 			if j.State.Terminal() {
@@ -313,7 +317,7 @@ func (t *typed) watch(ctx context.Context, job string) <-chan string {
 			}
 		}
 	}()
-	return ended
+	return ended, cancelled
 }
 
 // child is the command with everything it has here.

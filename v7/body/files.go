@@ -20,6 +20,9 @@ import (
 	"syscall"
 )
 
+// UsesGPU is why a program that looked for a GPU has to run at home.
+const UsesGPU = "looks for a GPU, and it may use the one where it was typed"
+
 // Meta is one directory entry as home has it.
 type Meta struct {
 	Mode, UID, GID, Nlink uint32

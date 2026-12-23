@@ -32,7 +32,15 @@ type View struct {
 	why    string
 	stop   func()
 	bytes  int64
+
+	// Cards says that home may have GPUs that this machine doesn't, so what
+	// looks for one is not run here.
+	Cards bool
 }
+
+// drivers are the libraries every program finds an NVIDIA GPU with. They open
+// them only then, so having one that can is no reason to go home.
+var drivers = []string{"libcuda.so", "libnvidia-ml.so"}
 
 // Special is a file in the view's root whose reading ends the trust in the
 // view: bind it over a file whose answer would be about the wrong machine.
@@ -289,7 +297,7 @@ func (g *glance) Read(ctx context.Context, b []byte, off int64) (fuse.ReadResult
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.f == nil {
-		f, err := g.n.open()
+		f, err := g.n.open(ctx)
 		if err != 0 {
 			return nil, err
 		}
@@ -305,7 +313,7 @@ func (g *glance) Release(ctx context.Context) syscall.Errno {
 	return 0
 }
 
-func (n *node) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if filepath.Base(n.p) == Special {
 		return special{n.v}, fuse.FOPEN_DIRECT_IO, 0
 	}
@@ -323,14 +331,22 @@ func (n *node) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, sys
 	n.real = true
 	n.mu.Unlock()
 	time.Sleep(wait)
-	f, err := n.open()
+	f, err := n.open(ctx)
 	if err != 0 {
 		return nil, 0, err
 	}
 	return f, fuse.FOPEN_KEEP_CACHE, 0
 }
 
-func (n *node) open() (*opened, syscall.Errno) {
+func (n *node) open(ctx context.Context) (*opened, syscall.Errno) {
+	if n.v.Cards && slices.ContainsFunc(drivers, func(d string) bool { return strings.HasPrefix(filepath.Base(n.p), d) }) {
+		n.v.Distrust(UsesGPU)
+		select { // it must not get to say that there is none
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+		return nil, syscall.EIO
+	}
 	f, moved, err := n.v.c.open(n.p, n.m)
 	n.v.mu.Lock()
 	n.v.bytes += moved

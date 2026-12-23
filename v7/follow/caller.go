@@ -294,6 +294,13 @@ func (c *Caller) input(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}, false
 	}, func() any { return [4]any{len(c.typed), c.turn, c.over, c.end != nil} })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.turn == q.Turn && !c.over && c.end == nil && r.Context().Err() != nil {
+		c.end = &Ended{Again: "the machine it ran on is gone"}
+		c.changed.Broadcast()
+		c.results <- *c.end
+	}
 }
 
 // stream sends what next has each time state changes.
