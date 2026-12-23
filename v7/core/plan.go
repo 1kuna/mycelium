@@ -831,6 +831,30 @@ func demandRank(class string) int {
 	return len(demandClasses)
 }
 
+// demand is every cache key live work needs, kept until a job or an
+// extension changes. Its maps are never edited once published, and a
+// version names one set of keys for this queue process.
+type demand struct {
+	version string
+	live    map[string]string // what jobs need
+	needed  map[string]string // live, and what registered extensions keep
+	stale   bool
+}
+
+func (q *Queue) currentDemand() demand {
+	if q.demand.version != "" && !q.demand.stale {
+		return q.demand
+	}
+	var live map[string]string
+	needed := q.collectDemand(true, func(jobs map[string]string) { live = maps.Clone(jobs) })
+	version := q.demand.version
+	if version == "" || !maps.Equal(needed, q.demand.needed) {
+		version = newID()
+	}
+	q.demand = demand{version: version, live: live, needed: needed}
+	return q.demand
+}
+
 func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]string)) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {

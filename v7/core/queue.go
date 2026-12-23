@@ -76,6 +76,7 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	demand       demand
 	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
@@ -878,6 +879,7 @@ func (w *txn) install() {
 	for id, out := range w.pieces {
 		q.pieces[id] = out
 	}
+	q.demand.stale = q.demand.stale || len(w.jobs) > 0
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
 			delete(q.jobs, id)

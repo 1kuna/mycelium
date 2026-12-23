@@ -165,7 +165,8 @@ type worker struct {
 	toolCheck         chan struct{}
 	toolNames         []string
 	nextTools         time.Time
-	noRetainedData    bool // installed role or queue profile from the latest bound reply
+	noRetainedData    bool   // installed role or queue profile from the latest bound reply
+	neededVersion     string // the cache keys the sweeper protects, as the queue named them
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
@@ -988,9 +989,9 @@ func (w *worker) cycle(ctx context.Context) {
 	if private {
 		// Build size history is useful even on hosts that must release
 		// all cache protection while the next detail transfer is pending.
-		w.cfg.Sweeper.SetNeeded(nil)
-	} else if detailsReady {
-		w.cfg.Sweeper.SetNeeded(reply.Needed)
+		w.setNeeded(nil, "")
+	} else if detailsReady && (reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion) {
+		w.setNeeded(reply.Needed, reply.NeededVersion)
 	}
 	if trim {
 		select {
@@ -1572,6 +1573,13 @@ func (w *worker) wheelImagesReadyLocked() bool {
 	return true
 }
 
+func (w *worker) setNeeded(keys map[string]string, version string) {
+	w.cfg.Sweeper.SetNeeded(keys)
+	w.mu.Lock()
+	w.neededVersion = version
+	w.mu.Unlock()
+}
+
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
@@ -1650,6 +1658,7 @@ func (w *worker) checkin() contract.Checkin {
 		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
+		NeededVersion:      w.neededVersion,
 	}
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0
