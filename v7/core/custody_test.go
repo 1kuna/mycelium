@@ -391,6 +391,24 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("machines that left earlier are no outage", func(t *testing.T) {
+		e := newEnv(t)
+		e.checkin("gone1", "g1")
+		e.checkin("gone2", "g2")
+		e.clock.Advance(2 * machineLossGrace)
+		e.tick()
+		j := e.submit(spec("later"))
+		e.start("m1", "s1")
+		e.checkin("m2", "t1")
+		e.clock.Advance(machineLossGrace - time.Second)
+		e.checkin("m2", "t1")
+		e.clock.Advance(time.Second)
+		e.tick()
+		if j := e.job(j.ID); j.Attempt != 2 {
+			t.Fatalf("a lost machine's job waited an outage's window: attempt %d", j.Attempt)
+		}
+	})
+
 	t.Run("result verification crosses an offer", func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("blocked result"))
