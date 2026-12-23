@@ -181,6 +181,8 @@ type ExecutionLane struct {
 	RAMPool         string            `json:"ram_pool,omitempty"`
 	ExclusiveGPU    bool              `json:"exclusive_gpu,omitempty"`
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
+	// From is the machine whose tools and environments follow the job here.
+	From string `json:"from,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
