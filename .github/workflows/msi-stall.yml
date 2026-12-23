@@ -1,0 +1,46 @@
+name: msi-stall
+on:
+  push:
+    branches: [t3/msi-stall]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with: {go-version-file: go.mod}
+      - shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          mkdir out | Out-Null
+          curl.exe --fail --location --silent --show-error --retry 3 --output out/previous.msi https://github.com/1kuna/mycelium/releases/download/windows-personal-226fad852/Mycelium-Windows-amd64.msi
+          ./scripts/build-personal-windows.ps1 -Version windows-personal-000000001 -Output "$PWD/out/new.msi"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: {name: msis, path: out, retention-days: 1}
+  loop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: full-1, mode: full}
+          - {id: full-2, mode: full}
+          - {id: full-3, mode: full}
+          - {id: nolaunch, mode: nolaunch}
+          - {id: ownconsole, mode: ownconsole}
+    runs-on: windows-2025
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: msis, path: msis}
+      - shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+          ID: ${{ matrix.id }}
+          TOKEN: ${{ github.token }}
+        run: ./scripts/msi-stall.ps1
