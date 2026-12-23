@@ -321,6 +321,13 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 			t.Fatalf("fetcher at %s: %+v", queueHost, got)
 		}
 	}
+	// The holder heard from last comes first: one that just vanished falls
+	// behind those still there.
+	r.Machine = "queue-host"
+	x.report(r, "10.0.0.8")
+	if got := x.Holders(a.SHA256, ""); got[0].Machine != "queue-host" {
+		t.Fatalf("order %+v", got)
+	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = "[fd00::5]:8443"
 	if h := requestHost(req); h != "fd00::5" {

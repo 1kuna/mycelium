@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -163,8 +164,9 @@ func (h *holding) url(queueHost string) string {
 	return "https://" + net.JoinHostPort(host, strconv.Itoa(h.port))
 }
 
-// Holders lists the current serving machines holding sha, by machine name,
-// as a fetcher that reached the queue at queueHost reaches them.
+// Holders lists the current serving machines holding sha, as a fetcher that
+// reached the queue at queueHost reaches them. The one heard from last comes
+// first: a machine that just vanished falls behind those still there.
 func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	now := x.now()
 	x.mu.RLock()
@@ -176,7 +178,9 @@ func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 			out = append(out, contract.FileHolder{Machine: machine, URL: h.url(queueHost), Pin: h.pin, Key: h.key})
 		}
 	}
-	slices.SortFunc(out, func(a, b contract.FileHolder) int { return strings.Compare(a.Machine, b.Machine) })
+	slices.SortFunc(out, func(a, b contract.FileHolder) int {
+		return cmp.Or(x.machines[b.Machine].reported.Compare(x.machines[a.Machine].reported), strings.Compare(a.Machine, b.Machine))
+	})
 	return out
 }
 
