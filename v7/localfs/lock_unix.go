@@ -19,8 +19,6 @@ func TrySharedLock(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 }
 
-// Unlock releases f's lock at once. Closing f does not: a process being
-// started holds a copy of f until it runs its own program.
-func Unlock(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_UN) }
+func unlock(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_UN) }
 
 func LockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }
