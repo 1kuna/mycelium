@@ -33,6 +33,8 @@ class Refused(RuntimeError):
     pass
 
 
+NATIVE = ("bitsandbytes",)   # libraries with their own code for every maker's GPU: they must see the real one to pick it
+
 def refuse(why):
     R["refused"].append(why)
     raise Refused("any-gpu: this program can't run here: " + why)
@@ -59,6 +61,7 @@ def install(torch):
         note("no GPU here"); return
     R["target"] = real; R["from"] = SRC; R["torch"] = torch.__version__
     away = real != SRC                     # the program is not on its own kind of GPU
+    if away: os.environ.setdefault("DISABLE_KERNEL_MAPPING", "1")      # Hugging Face kernels: keep the model's own layers, not ones built for one maker
     Device, Tensor = torch.device, torch.Tensor
     VIRTUAL = Device(SRC, 0)
     REAL = Device(real, 0)
@@ -135,6 +138,7 @@ def install(torch):
         def translate(self, f, args, kw):
             """(args, kw, None) with real devices in them, or (.., .., (answer,)) when no torch call is needed."""
             if f in T_OTHER: return args, kw, (False,)
+            if f is Device: return args, kw, (f(*args, **kw),)     # naming a device: the program keeps the one it asked for
             if f is Tensor.pin_memory and real == "mps": return args, kw, (args[0],)        # memory is already shared
             if f is Tensor.type:
                 t = kw.get("dtype", args[1] if len(args) > 1 else None)
@@ -436,6 +440,7 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
         memory_allocated=mem, max_memory_allocated=mem, memory_reserved=mem, max_memory_reserved=mem, reset_peak_memory_stats=lambda *a, **k: None,
         reset_max_memory_allocated=lambda *a, **k: None, mem_get_info=lambda *a, **k: (total() - mem(), total()), ipc_collect=lambda: None,
         is_bf16_supported=lambda *a, **k: True, get_device_capability=lambda *a, **k: (8, 0), get_arch_list=lambda: [], _is_in_bad_fork=lambda: False,
+        is_current_stream_capturing=lambda: False,
         get_device_properties=lambda *a, **k: types.SimpleNamespace(name=f"any-gpu ({real})", total_memory=total(), major=8, minor=0, multi_processor_count=1),
     )
     here = lambda n: isinstance(getattr(backend, n, None), types.FunctionType)          # same call exists on the real GPU: use it
@@ -456,7 +461,9 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
             def gone(*a, _n=n, **k): refuse(f"it calls torch.{SRC}.{_n}, which has no equivalent here")
             setattr(c, n, functools.wraps(v)(gone))
     if SRC == "cuda": torch.version.cuda = torch.version.cuda or "0.0"
-    hide = lambda f, answer: functools.wraps(f)(lambda *a, **k: f(*a, **k) if sys._getframe(1).f_globals.get("__name__", "").split(".")[0] == "torch" else answer)
+    caller = lambda: sys._getframe(2).f_globals.get("__name__", "").split(".")[0]
+    hide = lambda f, answer: functools.wraps(f)(lambda *a, **k: f(*a, **k) if caller() in ("torch", *NATIVE) else answer)
+    c.is_available = lambda: caller() not in NATIVE
     owner = torch.backends.mps if real == "mps" else backend            # as at home: no other maker's GPU here
     owner.is_available = hide(owner.is_available, False)
     if hasattr(torch, "accelerator"):
