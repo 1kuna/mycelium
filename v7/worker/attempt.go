@@ -919,12 +919,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if errors.Is(err, startDeadlineExceeded) || context.Cause(startCtx) == startDeadlineExceeded {
 			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
 		}
-		if errors.Is(err, contract.ErrNoGPUServer) {
-			w.readMemory(startCtx) // the queue sees it before it offers the job again
-			w.mu.Lock()
-			err = w.refuseRAMLocked(a, contract.NoGPUServerDetail)
-			w.mu.Unlock()
-		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
 		}
@@ -1183,6 +1177,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if cause.ReservationSuperseded() {
 		// A heartbeat can race the refresh. Keep proving custody, but
 		// do not let an in-flight probe masquerade as post-refusal.
+		a.refusedSequence = max(a.refusedSequence, w.sample.Sequence)
 		w.probeGeneration++
 		w.refreshRAM = true
 		w.requestSample()

@@ -1308,6 +1308,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
 	}
+	spec.GPUServer = !spec.Background && slices.ContainsFunc(devices, contract.Device.UnifiedCUDA)
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
 		spec.ImageCopies = act.ImageCopies

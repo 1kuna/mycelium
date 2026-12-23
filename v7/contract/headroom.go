@@ -18,8 +18,12 @@ var ErrLaunchRAM = &CauseError{Cause: Cause{
 // NoGPUServerDetail is what a GPU job waits for on a machine with NoGPUServer.
 const NoGPUServerDetail = "the GPU can't start more work: the driver finds no piece of RAM large enough, and the worker keeps trying"
 
-// ErrNoGPUServer is a launch that found none.
-var ErrNoGPUServer = errors.New(NoGPUServerDetail)
+// ErrNoGPUServer hands back a launch, or a check before it, that found none.
+var ErrNoGPUServer = &CauseError{Cause: Cause{
+	Operation: "launch", Class: "host", Code: CauseMemoryHeadroom,
+	DetailCode: ErrLaunchRAM.Cause.DetailCode,
+	Reason:     NoGPUServerDetail,
+}, Err: ErrLaunchRAM}
 
 // UsesGPUServer says whether an attempt on a unified CUDA device starts on the
 // GPU server its worker keeps ready. Work that serves others or has the GPU to
