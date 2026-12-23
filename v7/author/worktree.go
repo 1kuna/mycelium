@@ -76,7 +76,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	data, err := os.ReadFile(under(root, strings.TrimRight(string(current), "\r\n")))
 	if err == nil {
 		if err = os.WriteFile(index, data, 0600); err == nil {
-			_, err = run("", "add", "-u", "--", ".")
+			_, err = run("", "add", "-u")
 		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) { // nothing was ever added

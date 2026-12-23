@@ -5,7 +5,7 @@ with `myce run --entry NAME`.
 
 | Need | Use |
 | --- | --- |
-| One installed command | `myce run --wait -- CMD` |
+| A command in this project, such as its test suite | `myce run -- CMD` |
 | Reusable project work | `myce init`, then `myce run --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
 | A retired profile | [Move it to an entry](#move-profiles-to-entries) |

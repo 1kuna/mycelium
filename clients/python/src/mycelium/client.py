@@ -951,7 +951,7 @@ class Client:
                     wait: bool = True, out: str | Path | None = None,
                     timeout: float | None = None, check: bool = True,
                     myce: str | Path | None = None) -> EntryOutcome | dict[str, Any]:
-        """Run an argv from a clean Git root with the CLI's portable command rules.
+        """Run an argv from a Git root with the files as they are on disk.
 
         'resolve' returns discovery and placement without uploading files or
         submitting. With summary=True, 'resolve' groups equivalent targets

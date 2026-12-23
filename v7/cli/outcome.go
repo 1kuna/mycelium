@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,7 +26,9 @@ var (
 	countLine = regexp.MustCompile(`(?i)\b\d+ (passed|failed|failures?|errors?|skipped)\b|^(ℹ|#) (tests|pass|fail|skipped) \d+|^Ran \d+ tests?|^Executed \d+ tests?|^Test run with \d+ tests?`)
 	// The first line of one failure.
 	failLine = regexp.MustCompile(`^\s*(--- FAIL|FAIL\b|FAILED\b|ERROR\b|E  |not ok\b|✖|✗|×|●|panic:|fatal:|error(\[\w+\])?:)|(?i)\b(command not found|no such file or directory|missing required|modulenotfounderror|cannot find (module|package))|: error: |: Test.* failed`)
-	fileName = regexp.MustCompile(`[A-Za-z0-9_.@+-]+(/[A-Za-z0-9_.@+-]+)+`)
+	// How shells and languages report a program they can't find.
+	missingTool = regexp.MustCompile(`(?m)([\w.+-]+): (?:command )?not found$|No such file or directory: ['"]([\w.+-]+)['"]|exec: "([\w.+-]+)": executable file not found|spawn ([\w.+-]+) ENOENT|missing[\w ]*: ?([\w.+-]+)`)
+	fileName    = regexp.MustCompile(`[A-Za-z0-9_.@+-]+(/[A-Za-z0-9_.@+-]+)+`)
 )
 
 // outcomeText reduces a command's log to its totals and, after a failure, what
@@ -125,7 +129,27 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) strin
 			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s=%s", name, name, name))
 		}
 	}
+	if missing := missingTools(log); len(missing) > 0 {
+		manifest := "pixi.toml"
+		if e := j.Spec.Environment; path.Base(e.LockFile) == "pixi.lock" {
+			manifest = path.Join(path.Dir(e.LockFile), manifest)
+		}
+		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. If a conda package provides it, add it to %s and run pixi lock", strings.Join(missing, ", "), manifest))
+	}
 	return clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
+}
+
+// missingTools names programs a failed command couldn't find that this
+// machine has, so the same command can pass here and fail there.
+func missingTools(log string) []string {
+	var names []string
+	for _, m := range missingTool.FindAllStringSubmatch(ansi.ReplaceAllString(log, ""), -1) {
+		name := strings.Join(m[1:], "")
+		if _, err := exec.LookPath(name); err == nil && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // sourceNote names the edits a job ran with and the commit beneath them.

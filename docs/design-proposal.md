@@ -529,7 +529,7 @@ Any software plugs in when an agent writes one file, `.mycelium/adapter.yaml`
 (MY-17, MY-22, MY-20). It is strict YAML with named entries: command, needs,
 targets, environment, source, inputs, outputs, checks and optional pieces.
 Profiles and extensions are the same kind of file. `myce run --entry NAME --wait
---out DIR` freezes the committed source, submits, waits and downloads verified
+--out DIR` freezes the files on disk, submits, waits and downloads verified
 outputs; a repeat with the same code and arguments returns the same job. See
 the [adapter guide](adapter.md).
 

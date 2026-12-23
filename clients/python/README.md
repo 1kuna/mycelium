@@ -187,8 +187,8 @@ forecast error must also meet the 20% median and 40% p90 limits.
 
 ## Run a portable command (v8 preview)
 
-Use the installed v8 CLI and client from a clean Git project without an
-adapter. Pass arguments as a list. The default runs the command once.
+Use the installed v8 CLI and client from a Git project. It sends the files as
+they are on disk. Pass arguments as a list. The default runs the command once.
 
 ```python
 from mycelium import Client

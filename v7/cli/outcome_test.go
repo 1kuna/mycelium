@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -40,5 +41,12 @@ func TestOutcomeText(t *testing.T) {
 	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
 	if _, failures := outcomeText(many, true); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
 		t.Fatalf("unbounded failure: %d bytes", len(failures))
+	}
+}
+
+func TestMissingTools(t *testing.T) {
+	log := "sh: git: command not found\nFileNotFoundError: [Errno 2] No such file or directory: 'sh'\nexec: \"no-such-tool\": executable file not found in $PATH\nprobe_tool_missing:git\n"
+	if got := missingTools(log); !slices.Equal(got, []string{"git", "sh"}) {
+		t.Fatalf("missing %v", got)
 	}
 }

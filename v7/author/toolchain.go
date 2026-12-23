@@ -28,6 +28,7 @@ var packages = map[string]string{
 	"uv": "uv", "uvx": "uv", "node": "nodejs", "npm": "nodejs", "npx": "nodejs", "pnpm": "pnpm", "yarn": "yarn",
 	"bun": "bun", "deno": "deno", "go": "go", "cargo": "rust", "rustc": "rust", "java": "openjdk", "ruby": "ruby",
 	"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "magick": "imagemagick", "sqlite3": "sqlite", "jq": "jq", "rg": "ripgrep",
+	"pdfinfo": "poppler", "pdftotext": "poppler", "pdftoppm": "poppler",
 	"cmake": "cmake", "ninja": "ninja", "just": "just", "python": "python",
 }
 

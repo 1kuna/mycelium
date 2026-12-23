@@ -2,10 +2,42 @@
 
 Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
 
+## Run a project command
+
+Put `myce run --` in front of the command you would run locally, from the root
+of the checkout or worktree:
+
+```sh
+myce run -- ./scripts/test-all.sh
+myce run -- uv run pytest
+myce run --os macos -- swift test
+```
+
+It waits, then prints the exit code, time, machine and totals. A failure adds
+what failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
+instead, or `--detach` for only the job ID. If the wait is interrupted, repeat
+the command to rejoin the same job. To run identical work again, add a new
+`--key`.
+
+- **Files.** Every tracked file goes with its edits, and so does every new file
+  Git doesn't ignore. Ignored files never go. If a failed command names one that
+  exists here, the result says so. Send it with `--input DEST=PATH` if the
+  command needs it. The job sees a fresh Git repository with one commit, so
+  commands that need the project's history can't run this way yet.
+- **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
+  script you run, supplies its tools. Without one, Mycelium finds the tools your
+  source calls by name, such as ffmpeg, Node, Go or uv, and supplies the
+  versions this machine uses. `uv.lock` projects run through `uv run` with
+  their development groups. If a tool is missing, list it in `pixi.toml` and
+  run `pixi lock`.
+- **System.** Use `--os macos` or `--os linux` if the suite only works there.
+- **Services.** Databases, containers and installed apps aren't supplied. Tests
+  that need them behave as they would on a machine without them.
+
 ## Ways to submit
 
-- **v8 preview** — From a clean Git root without an adapter, run
-  `myce run --portable --output result.txt --out ../accepted -- python3 measure.py`.
+- **Command details** — From a Git root, run
+  `myce run --output result.txt --out ../accepted -- python3 measure.py`.
   To check first, use `myce run --resolve -- python3 measure.py` with the
   same input, output and GPU requirements. This asks the queue about live
   targets without uploading the source archive, creating a job or running
@@ -56,7 +88,7 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   workers. Top-level `.myce-` names are reserved. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
   private files. Myce refuses common credential files and arguments.
-  It detects committed locks in the project root. Python commands,
+  It detects locks in the project root. Python commands,
   including `pytest` and `torchrun`, use `uv.lock` or `pixi.lock`, then
   `pylock.toml`, then `requirements.txt`. Node commands, including `npm` and
   `tsx`, use `package-lock.json` first. Shells, `make`, `just` and `env` use
@@ -89,11 +121,10 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   interpreters, following virtual environment links to their base Python
   and skipping links into the checkout. It checks only the frozen pair
   and disables builds and downloads. To use the committed lock as-is,
-  request `uv run --frozen`. Use `uv run --no-dev` if a dev group exists
-  and the job can run without it. Move standalone `uv.toml` settings
+  request `uv run --frozen`. With development groups, an editable install,
+  extras or other uv options, the job runs your `uv run` command itself. Move standalone `uv.toml` settings
   into `[tool.uv]` in the committed `pyproject.toml` or use an adapter.
-  Move inline script dependencies into the project lock. For an editable
-  install, extra groups or other uv options, use an explicit adapter.
+  Move inline script dependencies into the project lock.
   Without a lock a bare executable becomes a required worker tool. Direct scripts
   with `#!/usr/bin/env python3` or `#!/usr/bin/env node` use the same locks
   as the interpreter command. For flags use `#!/usr/bin/env -S python3 -u`.
@@ -118,7 +149,7 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   adapter. A committed executable takes precedence over matching source files.
   Use `--needs` for requirements the command cannot reveal. For example,
   `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
-  Replace `--resolve` with `--portable --wait` to run. List only backends
+  Remove `--resolve` to run. List only backends
   the command supports. The same map accepts resource requirements including
   tools and sharding, plus `disk` for storage. A device memory minimum or
   a GPU selector rules out CPU even if the command supports both.
@@ -196,7 +227,7 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   `myce run --wait --entry NAME`.
   Add `--out DIR` to wait and fetch declared outputs. To pass arguments to the
   entry, use `myce run --wait --entry NAME -- ARGS`.
-- **One-off:** `myce run --wait -- CMD` runs an installed command; `--out DIR
+- **One-off:** outside a checkout, `myce run --wait -- CMD` runs an installed command; `--out DIR
   --output NAME` returns its files. Use `--output NAME` by itself to keep a file
   for `myce result` later. `--gpu cuda|xpu|metal` asks for an accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
@@ -227,9 +258,9 @@ For CI on merges to main, commit an entry with the suite command and use the
 
 ## Source and keys
 
-An entry sends committed Git `HEAD`. Untracked files that aren't ignored
-refuse the run. `source: {git: HEAD, paths: [scripts/]}` sends selected
-paths; `source: {directory: DIR}` sends a folder. The adapter itself is
+An entry sends the files on disk, as a [project command](#run-a-project-command)
+does. `source: {git: HEAD, paths: [scripts/]}` sends selected
+paths. A production entry needs those files committed; `source: {directory: DIR}` sends a folder. The adapter itself is
 frozen separately, so uncommitted edits to it are fine.
 
 The default key comes from the entry, source and arguments, so the same run

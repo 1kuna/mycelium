@@ -1043,11 +1043,8 @@ fs.readFile('a' + name, cb)
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--needs", resources, "--key", submitted.SubmissionKey, "--", "python3", "measure.py"); code != 65 || !strings.Contains(diagnostic, "submission_key_conflict") {
 		t.Fatalf("replayed checkpoint job as an ordinary command: %d %q", code, diagnostic)
 	}
-	for _, args := range [][]string{{"--resumable"}, {"--resumable", "--reference", "result=measure.py"}} {
-		cmd := append(append([]string{"run"}, args...), "--", "python3", "measure.py")
-		if _, _, code := runCLI(t, url, "", cmd...); code != 64 {
-			t.Fatalf("accepted incompatible checkpoint request %v: %d", args, code)
-		}
+	if _, _, code := runCLI(t, url, "", "run", "--resumable", "--reference", "result=measure.py", "--", "python3", "measure.py"); code != 64 {
+		t.Fatalf("accepted an incompatible checkpoint request: %d", code)
 	}
 	for _, tc := range []struct {
 		args, files, imports []string

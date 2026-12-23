@@ -31,13 +31,16 @@ If a job waits on a `qualified host sharing limit`, the model has reached the nu
 
 | Work | Command |
 | --- | --- |
-| One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
-| v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects project locks and native builds. Preview requirements, Python or Node imports and live targets with `myce run --resolve -- COMMAND ARGS` |
+| Anything you would run in a project, such as its full test suite | `myce run -- COMMAND ARGS` from the root of the Git checkout or worktree |
+| One-off that needs no project files | The same command outside a checkout. It runs in an empty directory with the worker’s own tools |
+| See where a command could run without submitting it | `myce run --resolve -- COMMAND ARGS` |
 | Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
 | Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |
 | Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
 
-A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
+A project command runs the files as they are on disk, with no commit needed. It returns the command's exit code with the totals and, after a failure, what failed. The result names the commit your uncommitted changes were on top of. Later edits don't reach a running job, and your index, branch and stash stay as they are. Ignored files are never sent. A new file that looks like a credential stops the submission, so add it to `.gitignore`. Write environment settings first, as in `myce run -- PYTHONPATH=src pytest`. Production jobs need committed source. [Tools, systems and ignored files](references/submit.md#run-a-project-command)
+
+Commands are CPU-only by default. Use an entry for outputs, checks or arguments you reuse. Entries send the same on-disk files with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
 
 - **One job.** Use `myce run --summary --out DIR --entry NAME` for one outcome with verified outputs. Omit `--out` when you only need the exit code. Use `--wait` in place of `--summary` when you need live logs. For inline files, add `--output NAME` for each file. `--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`.
 - **Same command on independent inputs.** Use [pieces](references/submit.md#pieces-and-stages) with per-piece arguments and inputs. Wait once on the parent. Later pieces can use earlier pieces’ measured runtimes.
@@ -93,13 +96,13 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 ## Set priority when needed
 
-Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. A long suite loses its progress each time, so leave it at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
 In v8 Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
 
 ## Save progress
 
-For a command that already saves and restores local file checkpoints, use `myce run --portable --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](references/execution.md#checkpoints) for an existing adapter.
+For a command that already saves and restores local file checkpoints, use `myce run --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](references/execution.md#checkpoints) for an existing adapter.
 
 A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 
