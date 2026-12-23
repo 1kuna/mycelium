@@ -22,8 +22,7 @@ if [ "$1" = -d ]; then
 fi
 read command
 case $command in
-start_server*) if [ -e "FULL" ]; then echo "Failed to start : out of memory" >server.log; else echo $$ >server; fi ;;
-get_server_list) if [ -e server ]; then cat server; fi ;;
+start_server*) if [ -e "FULL" ]; then echo "Failed to start : out of memory" >server.log; else echo "Server has started" >server.log; fi ;;
 esac
 `
 
@@ -116,7 +115,7 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready(true)
-	if exit := waitExitOf(t, start(t, r, launch(`[ -e "$CUDA_MPS_PIPE_DIRECTORY/server" ]`))); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, r, launch(`[ -e "$CUDA_MPS_PIPE_DIRECTORY/server.log" ]`))); exit.Code != 0 {
 		t.Fatalf("the job was not pointed at its server: %+v", exit)
 	}
 }

@@ -77,7 +77,7 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 	if slice == "" || err != nil {
 		return
 	}
-	root := filepath.Join(r.cfg.StateRoot, "gpu-server")
+	root := filepath.Join(r.cfg.StateRoot, "gpu") // short: a socket path holds 107 bytes
 	endLeftGPUServers(slice, root)
 	g := &r.gpu
 	g.set(func() { g.kept, g.trying = true, true })
@@ -119,7 +119,7 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 				return
 			case <-time.After(wait): // each try makes the kernel look for a block
 			}
-			wait = min(2*wait, 30*time.Second)
+			wait = min(2*wait, 10*time.Second)
 		} else {
 			worked, wait = true, time.Second
 		}
@@ -226,31 +226,39 @@ func startGPUServer(ctx context.Context, tool, slice, root string) (_ *gpuServer
 	}
 	daemon := control("-d")
 	daemon.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd())}
+	said, err := os.Create(filepath.Join(dir, "daemon.log")) // the daemon would hold a pipe open
+	if err != nil {
+		return nil, err
+	}
+	defer said.Close()
+	daemon.Stdout, daemon.Stderr = said, said
 	if err := daemon.Run(); err != nil {
-		return nil, fmt.Errorf("start %s: %w", gpuServerCommand, err)
+		text, _ := os.ReadFile(said.Name())
+		return nil, fmt.Errorf("start %s: %w: %.500s", gpuServerCommand, err, text)
 	}
-	ask := func(command string) (string, error) {
-		cmd := control()
-		cmd.Stdin = strings.NewReader(command + "\n")
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err
-	}
-	if _, err := ask("start_server -uid " + strconv.Itoa(os.Getuid())); err != nil {
+	ask := control()
+	ask.Stdin = strings.NewReader("start_server -uid " + strconv.Itoa(os.Getuid()) + "\n")
+	if err := ask.Run(); err != nil {
 		return nil, fmt.Errorf("ask for a server: %w", err)
 	}
-	// It answers once the server has its context, or has given up.
-	list, err := ask("get_server_list")
-	if _, bad := strconv.Atoi(list); err == nil && bad == nil {
-		return s, nil
+	// Only its log says when it has its context. The daemon already lists a
+	// server that is still opening one.
+	for {
+		text, _ := os.ReadFile(filepath.Join(dir, "server.log"))
+		switch log := string(text); {
+		case strings.Contains(log, "Server has started"):
+			return s, nil
+		case strings.Contains(log, "Failed to start : out of memory"):
+			return nil, errNoGPUBlock
+		case strings.Contains(log, "Failed to start"):
+			return nil, fmt.Errorf("no server started: %.500s", log)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
-	said, _ := os.ReadFile(filepath.Join(dir, "server.log"))
-	if strings.Contains(string(said), "out of memory") {
-		return nil, errNoGPUBlock
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return nil, fmt.Errorf("no server started (%q, %v): %.500s", list, err, said)
 }
 
 // endLeftGPUServers ends servers an earlier worker kept ready. One that a job

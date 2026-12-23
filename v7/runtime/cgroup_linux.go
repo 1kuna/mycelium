@@ -572,11 +572,16 @@ func (g *cgroupGroup) kill() error {
 	return g.waitKilled(statFields)
 }
 
-// Once the kernel accepts SIGKILL, the same uninterruptible threads in
-// consecutive censuses prove a blocked drain. The watcher still needs the
+// drainPatience is longer than a GPU driver takes to close a killed process's
+// context, which it does in uninterruptible sleep.
+const drainPatience = time.Second
+
+// Once the kernel accepts SIGKILL, threads that stay in uninterruptible sleep
+// for drainPatience prove a blocked drain. The watcher still needs the
 // populated=0 event before it can close Done and release custody.
 func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 	var previous map[int]string
+	var since time.Time
 	return g.waitEvent("populated", 0, func() error {
 		threads, err := g.pids("cgroup.threads")
 		if err != nil {
@@ -594,10 +599,12 @@ func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 			previous = nil
 			return nil
 		}
-		if maps.Equal(previous, blocked) {
+		if !maps.Equal(previous, blocked) {
+			previous, since = blocked, time.Now()
+		}
+		if time.Since(since) >= drainPatience {
 			return errDrainBlocked
 		}
-		previous = blocked
 		return nil
 	})
 }
