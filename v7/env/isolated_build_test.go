@@ -393,6 +393,13 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
 		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
 	}
+	lost := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}}
+	for _, got := range []error{installerFailure("fixture", lost, installerOutput{}, installerLock{}, nil),
+		isolatedInstallerFailure("fixture", lost, installerOutput{}, installerLock{})} {
+		if got != lost {
+			t.Errorf("lost contact became a build or isolation verdict: %v", got)
+		}
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {

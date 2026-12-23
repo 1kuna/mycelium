@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/runtime"
 )
 
 // Existing standalone recovery fixtures create records without a running worker.
@@ -690,6 +691,9 @@ type admissionRunner struct {
 	h                  *harness
 	dropAt             string
 	pressureAt         string
+	silentAt           string
+	silentIn           string // contact lapses inside the handoff
+	lateAt             string // contact lapses before the released launcher begins it
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -710,6 +714,15 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 		r.h.w.observe(r.h.ctx, false)
 	}
+	if r.silentAt == cmd {
+		r.h.clock.Advance(contract.MachineLossGrace)
+	}
+	if record := s.Record; r.silentIn == cmd {
+		s.Record = func(c contract.Custody) error {
+			r.h.clock.Advance(contract.MachineLossGrace)
+			return record(c)
+		}
+	}
 	if err := s.ReleaseSupervisor(p.Custody(), func() error {
 		r.released = append(r.released, cmd)
 		return nil
@@ -718,6 +731,8 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	}
 	if r.holdCheck && cmd == "check" {
 		r.check = p
+	} else if r.lateAt == cmd {
+		p.exit(contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}})
 	} else {
 		p.exit(contract.Exit{})
 	}
@@ -846,6 +861,66 @@ func TestQualificationPressure(t *testing.T) {
 	})
 }
 
+// The check is a check job's command, so it begins only in contact.
+func TestCheckJobOutOfContact(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved=%t", moved), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				runner := &admissionRunner{h: h, silentAt: "check"}
+				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+				h.cycle()
+				synctest.Wait()
+				if got := strings.Join(runner.released, ","); got != "setup" {
+					t.Fatalf("out of contact the job began %s", got)
+				}
+				want := "setup,check"
+				if moved {
+					want = "setup"
+					api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+				}
+				h.cycle()
+				synctest.Wait()
+				if got := strings.Join(runner.released, ","); got != want {
+					t.Fatalf("back in contact the job began %s, want %s", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckJobLosesContactInHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runner   admissionRunner
+		released string
+	}{
+		{"recording setup", admissionRunner{silentIn: "setup"}, ""},
+		{"launching setup", admissionRunner{lateAt: "setup"}, "setup"},
+		{"recording check", admissionRunner{silentIn: "check"}, "setup"},
+		{"launching check", admissionRunner{lateAt: "check"}, "setup,check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testCheckJobLosesContact(t, tc.runner, tc.released) })
+	}
+}
+
+func testCheckJobLosesContact(t *testing.T, runner admissionRunner, released string) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		runner := runner
+		runner.h = h
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, &runner)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if _, verdict := h.api.result(); verdict || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != released {
+			t.Fatalf("verdict=%t, began %v, %+v", verdict, runner.released, r)
+		}
+	})
+}
+
 func TestQualificationRAM(t *testing.T) {
 	for _, step := range []string{"setup", "check"} {
 		t.Run(step, func(t *testing.T) {
@@ -967,6 +1042,90 @@ func TestStartDeadlineDuringCustodySync(t *testing.T) {
 			t.Fatalf("released the supervisor after the owner deadline: %+v", r)
 		}
 	})
+}
+
+// A custody write can outlast the queue's patience after the first contact
+// check. The command must not begin, and the check-in loop must stay free to
+// upgrade: it takes the lock that write holds.
+func TestContactLostDuringCustodySync(t *testing.T) {
+	for _, upgrading := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrading=%t", upgrading), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				stalled, resume := make(chan struct{}), make(chan struct{})
+				writes := 0
+				h.w.syncFile = func(f *os.File) error {
+					if f.Name() == recordPath(h.root, ref1)+".tmp" {
+						if writes++; writes == 2 {
+							close(stalled)
+							<-resume
+						}
+					}
+					return f.Sync()
+				}
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				<-stalled
+				lapse := func() {
+					h.clock.Advance(contract.MachineLossGrace)
+					close(resume)
+				}
+				if upgrading {
+					h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { lapse(); return nil }
+					api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "next"}})
+					h.cycle()
+				} else {
+					lapse()
+				}
+				synctest.Wait()
+				h.cycle()
+				r, ok := h.report(ref1)
+				if h.w.upgraded != upgrading || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+					r.Cause.Code != contract.CauseContactLost || h.runner.count() != 0 {
+					t.Fatalf("upgraded=%t, %+v", h.w.upgraded, r)
+				}
+			})
+		})
+	}
+}
+
+// sleepyRunner runs real processes and sends a sleep notice right after the
+// worker's last contact check, before the supervisor is released.
+type sleepyRunner struct {
+	contract.Runner
+	h *harness
+}
+
+func (r sleepyRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	record := s.Record
+	s.Record = func(c contract.Custody) error {
+		err := record(c)
+		r.h.w.signal(r.h.ctx, contract.SignalSleepSoon)
+		return err
+	}
+	return r.Runner.Start(ctx, s)
+}
+
+func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
+	for _, plain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) {
+			h, api := queueWorker(t, plain)
+			api.loseSleep = true // otherwise the worker also stops the attempt
+			h.w.cfg.Runner = sleepyRunner{runtime.New(runtime.Config{}), h}
+			ran := filepath.Join(t.TempDir(), "ran")
+			api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Command = []string{"/bin/sh", "-c", `touch "$0"`, ran}
+			})}})
+			h.cycle()
+			var r contract.AttemptResult
+			h.until(func() (ok bool) { r, ok = h.api.result(); return ok }, false)
+			if _, err := os.Stat(ran); !os.IsNotExist(err) {
+				t.Errorf("the command ran after the sleep notice: %v", err)
+			}
+			if r.Outcome != contract.OutcomeHostFault || r.Cause == nil || r.Cause.Code != contract.CauseContactLost {
+				t.Errorf("result %s, cause %+v", r.Outcome, r.Cause)
+			}
+		})
+	}
 }
 
 func TestConcurrentReservations(t *testing.T) {

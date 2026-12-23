@@ -164,6 +164,12 @@ func HoldingsVersion(files []FileRef, kept []string) string {
 // machine reports its holdings at the same pace.
 const IdlePeriod = 5 * time.Second
 
+// MachineLossGrace is how long the queue waits for a silent machine before it
+// gives that machine's grants to others. A deploy has taken 50 seconds. Leave
+// five of the longest check-in periods for the worker to report once the
+// queue is reachable again. A worker out of contact this long begins no command.
+const MachineLossGrace = 50*time.Second + 5*IdlePeriod
+
 // SilentPeriods is how many check-in periods the queue waits before it
 // calls a machine silent.
 const SilentPeriods = 3

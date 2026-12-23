@@ -248,6 +248,10 @@ func SetupLimit(configured int) int {
 }
 
 const CauseSetupBusy = "setup_busy"
+
+// CauseContactLost hands back a start whose custody write outlasted the
+// worker's contact with the queue. The command never began.
+const CauseContactLost = "contact_lost"
 const CauseImplementationChanged = "implementation_changed"
 
 type AttemptReport struct {
@@ -986,6 +990,11 @@ const LogSpanLimit = 256 << 10
 type SleepNotice struct {
 	Machine string `json:"machine"`
 	Session string `json:"session"`
+	// Delivery follows the check-ins' DeliveryNumber, and Round is the newest
+	// numbered round begun. A notice older than an applied check-in is refused:
+	// the machine has woken since. Workers before these fields send neither.
+	Delivery uint64 `json:"delivery,omitempty"`
+	Round    uint64 `json:"round,omitempty"`
 }
 
 // SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.

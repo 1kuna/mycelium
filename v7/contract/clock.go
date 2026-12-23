@@ -19,6 +19,15 @@ type SystemClock struct{}
 func (SystemClock) Now() time.Time                         { return time.Now() }
 func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
+// SinceBoot reads c for measuring silence. The system's reading keeps counting
+// while the machine sleeps, and setting the wall clock doesn't move it.
+func SinceBoot(c Clock) time.Duration {
+	if _, ok := c.(SystemClock); ok {
+		return sinceBoot()
+	}
+	return time.Duration(c.Now().UnixNano())
+}
+
 // FakeClock is the test and dev clock. Advance fires every timer that falls
 // due, in deadline order.
 type FakeClock struct {

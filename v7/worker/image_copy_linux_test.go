@@ -111,6 +111,18 @@ func TestProtectedImageCopyMountFailure(t *testing.T) {
 		}
 		t.Skipf("real bubblewrap namespaces unavailable: %v", err)
 	}
+	// The runtime looks bwrap up once per process, and an earlier test may
+	// have made it find the real one.
+	const own = "MYCE_TEST_OWN_PROCESS"
+	if os.Getenv(own) == "" {
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		child.Env = append(os.Environ(), own+"=1")
+		out, err := child.CombinedOutput()
+		if t.Logf("%s", out); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 
 	dir := t.TempDir()
 	failBind := filepath.Join(dir, "fail-bind")

@@ -380,7 +380,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Classify after cleanup. A killed helper may report only its signal,
 	// while a recorded installer exit still describes a completed failure.
 	defer func() {
-		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !buildResourceRefusal(err) {
+		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !hostRefusal(err) {
 			err = canceled
 		}
 	}()
@@ -531,7 +531,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	python := filepath.Join(image, "venv", "bin", "python")
 	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-q", "-f", "-j", "0",
 		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil {
-		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || hostRefusal(err) {
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
@@ -612,7 +612,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{filepath.Join(publish, "venv", "bin", "python"), "-I", "-B", "-c", startImage}, environ, req, lock, publish); err != nil {
-		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || hostRefusal(err) {
 			return marker{}, err
 		}
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, fmt.Errorf("the finished environment's Python does not start: %w", err))
