@@ -329,8 +329,8 @@ func TestPourRemembersTheSizeOfAJobPutBack(t *testing.T) {
 }
 
 // The queue tells the planner how fast each job's memory grows, from two
-// readings of a worker that does not say so itself. Memory a job had before is
-// no growth, nor is a reading that could not measure it.
+// readings. Memory a job had before is no growth, whatever its worker says, nor
+// is a reading that could not measure it.
 func TestGrowthComesFromTwoReadings(t *testing.T) {
 	t.Parallel()
 	reading := func(job string, foot, peak uint64, said map[string]float64) contract.AttemptReading {
@@ -343,10 +343,10 @@ func TestGrowthComesFromTwoReadings(t *testing.T) {
 	said := map[string]float64{"ram": 7}
 	first := contract.Sample{At: t0, Attempts: []contract.AttemptReading{reading("a", 100, 100, nil), reading("b", 100, 100, nil), reading("back", 100, 300, nil), reading("unread", 0, 300, nil)}}
 	next := contract.Sample{At: t0.Add(2 * time.Second), Attempts: []contract.AttemptReading{reading("a", 300, 300, nil), reading("b", 300, 300, said),
-		reading("back", 300, 300, nil), reading("unread", 300, 300, nil), reading("new", 300, 300, nil)}}
+		reading("back", 300, 300, said), reading("unread", 300, 300, nil), reading("new", 300, 300, nil)}}
 	check := func(got contract.Sample) {
 		t.Helper()
-		for i, want := range []float64{100, 7, 0, 0} {
+		for i, want := range []float64{100, 100, 0, 0} {
 			if g, ok := got.Attempts[i].Growth["ram"]; !ok || g != want {
 				t.Errorf("%s grows %v, want %v", got.Attempts[i].Ref.Job, got.Attempts[i].Growth, want)
 			}
