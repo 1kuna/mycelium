@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -527,26 +528,55 @@ var discover = Discover
 // browseFor bounds the discovery a failed join address falls back to.
 var browseFor = 5 * time.Second
 
+// announce is one announcement; tests replace it.
+var announce = func(name string, port int, fingerprint string) (interface{ Shutdown() }, error) {
+	return zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
+}
+
+// announcedName tells hubs apart, even two on one computer.
+func announcedName(host, fingerprint string) string {
+	name := "mycelium-" + strings.TrimSuffix(host, ".local")
+	return name[:min(len(name), 63-9)] + "-" + fingerprint[:8] // 63 is the longest name DNS can carry
+}
+
 // Advertise announces the queue's joining endpoint on the local network, and
 // again whenever this machine's addresses change: an announcement stays with
-// the network ports it began on, and computers look for a hub that moved.
-func Advertise(port int, fingerprint string) (stop func(), err error) {
+// the network ports it began on, and computers look for a hub that moved. A
+// hub may start before its network, so it keeps trying. A copy stays quiet.
+func Advertise(port int, fingerprint string, copied func() bool) (stop func()) {
 	host, _ := os.Hostname()
-	name := "mycelium-" + strings.TrimSuffix(host, ".local")
-	name = name[:min(len(name), 63)] // the longest name DNS can carry
-	announce := func() (*zeroconf.Server, error) {
-		return zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
-	}
-	at := addresses()
-	s, err := announce()
-	if err != nil {
-		return nil, err
+	name := announcedName(host, fingerprint)
+	var s interface{ Shutdown() }
+	at, said := "", false
+	update := func() {
+		now := addresses()
+		quiet := copied()
+		if !quiet && (now == "" || now == at && s != nil) {
+			return
+		}
+		if s != nil {
+			s.Shutdown()
+			s = nil
+		}
+		if quiet {
+			return
+		}
+		next, err := announce(name, port, fingerprint)
+		if err != nil {
+			if !said {
+				log.Printf("not announced on the network yet, trying again: %v", err)
+			}
+			said = true
+			return
+		}
+		s, at, said = next, now, false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
 		for {
+			update()
 			select {
 			case <-ctx.Done():
 				if s != nil {
@@ -555,21 +585,9 @@ func Advertise(port int, fingerprint string) (stop func(), err error) {
 				return
 			case <-time.After(browseFor): // no computer looks for less long
 			}
-			now := addresses()
-			if now == at && s != nil || now == "" {
-				continue
-			}
-			if s != nil {
-				s.Shutdown()
-			}
-			if s, err = announce(); err != nil {
-				s = nil // tried again next time
-				continue
-			}
-			at = now
 		}
 	}()
-	return func() { cancel(); <-ended }, nil
+	return func() { cancel(); <-ended }
 }
 
 // addresses is every network port here with its addresses.

@@ -541,7 +541,9 @@ func (s Setup) placeIdentity() error {
 	if errors.Is(err, os.ErrNotExist) {
 		// The previous install never served its joining endpoint, so no
 		// client holds a pin for it.
-		_, err = newIdentity(dst)
+		if _, err = newIdentity(dst); err == nil {
+			claim(dst) // a disk that can't tell copies apart is no reason to fail; the hub's log says so
+		}
 		return err
 	}
 	if err != nil {
@@ -550,7 +552,13 @@ func (s Setup) placeIdentity() error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	return writeFile(dst, data, 0o600)
+	if err := writeFile(dst, data, 0o600); err != nil {
+		return err
+	}
+	if IsOriginal(s.Identity) { // the hub's folder moves here
+		claim(dst)
+	}
+	return nil
 }
 
 // linkCommand puts myce on the owner's PATH. It leaves a file it did not

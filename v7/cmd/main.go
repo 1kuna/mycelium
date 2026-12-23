@@ -93,6 +93,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return roleExit(stderr, dev.MoveQueue(ctx, args[3], version, args[2] == "--apply", stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "claim":
+			if len(args) > 3 || len(args) == 3 && !filepath.IsAbs(args[2]) {
+				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
+			}
+			return roleExit(stderr, install.Claim(append(args, "")[2], stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {
@@ -297,7 +302,7 @@ func queueRole(args []string) error {
 		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
 		}
-		o.Line = install.LineHandler(q.Queue, door, exe)
+		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root))
 	}
 	handler := q.HandlerWith(o)
 
@@ -330,11 +335,11 @@ func queueRole(args []string) error {
 	}
 	if joining != nil {
 		go serve(tls.NewListener(joining, joiningTLS))
-		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
-			defer unadvertise()
-		} else {
-			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
+		identity := install.IdentityPath(root)
+		if notice := install.HomeNotice(identity); notice != "" {
+			fmt.Fprintln(os.Stderr, "myce queue:", notice)
 		}
+		defer install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin, func() bool { return install.IsCopy(identity) })()
 	}
 	stopped := make(chan struct{})
 	go func() {

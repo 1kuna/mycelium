@@ -16,8 +16,9 @@ import (
 
 // FollowQueue returns a transport to the installed queue that finds it again
 // when its address changes, as home routers make it do. Only the queue with
-// this pin counts, so an announcement grants nothing. The new address is
-// saved for the next start and for the commands run here.
+// this pin counts, so an announcement grants nothing, and only the original,
+// so a copy of its folder can't take its computers. The new address is saved
+// for the next start and for the commands run here.
 func FollowQueue(config, queue, pin string) *http.Transport {
 	t := contract.PinnedTransport(pin)
 	u, err := url.Parse(queue)
@@ -26,6 +27,8 @@ func FollowQueue(config, queue, pin string) *http.Transport {
 	}
 	f := &follower{home: u.Host, at: u.Host, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
 		return isQueueAt(ctx, origin, pin)
+	}, original: func(ctx context.Context, origin string) bool {
+		return isOriginalAt(ctx, origin, pin)
 	}, moved: func(origin string) {
 		log.Printf("the queue is now at %s", origin)
 		if err := saveQueueAddress(config, origin); err != nil {
@@ -41,6 +44,8 @@ type follower struct {
 	dial  func(context.Context, string, string) (net.Conn, error)
 	moved func(origin string)
 	probe func(ctx context.Context, origin string) bool // the queue answers there
+
+	original func(ctx context.Context, origin string) bool // and it is no copy
 
 	mu      sync.Mutex
 	at      string // where it is now
@@ -76,7 +81,7 @@ func (f *follower) look(at string) {
 		if !f.probe(ctx, "https://"+at) {
 			if origins, err := discover(ctx); err == nil {
 				for origin := range origins {
-					if f.probe(ctx, origin) {
+					if f.original(ctx, origin) {
 						found = origin
 						break
 					}
@@ -105,6 +110,20 @@ func isQueueAt(ctx context.Context, origin, pin string) bool {
 	defer cancel()
 	_, got, err := dialPin(ctx, origin)
 	return err == nil && got == pin
+}
+
+// isOriginalAt asks the queue there. One too old to say isn't followed.
+func isOriginalAt(ctx context.Context, origin, pin string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	t := contract.PinnedTransport(pin)
+	defer t.CloseIdleConnections()
+	c, err := client.New(client.Config{Queue: origin, HTTP: &http.Client{Transport: t}})
+	if err != nil {
+		return false
+	}
+	var door Door
+	return c.Call(ctx, http.MethodGet, RouteDoor, nil, &door) == nil && door.Original
 }
 
 func saveQueueAddress(config, origin string) error {

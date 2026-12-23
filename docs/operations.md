@@ -1618,7 +1618,9 @@ and permissions; generate native service metadata rather than copying units.
    including non-default roots, and verify permissions/modes separately.
 5. Run SQLite `PRAGMA integrity_check` on the local restored DB before activation.
    Do not vacuum as part of relocation. Restore all state before starting a fresh
-   installation; never expose an empty DB or newly generated identity. Use the
+   installation; never expose an empty DB or newly generated identity. Run
+   `myce queue claim` only on the queue that replaces the source, never on a
+   rehearsal copy. Use the
    approved native release and the installer's dry-run with every preserved
    non-default setting. Confirm that the release can express custom roots and
    trust settings; resolve any gap before activation.
@@ -1643,12 +1645,26 @@ myce install worker --queue NEW_QUEUE_ORIGIN
 ```
 
 A pinned worker repairs its saved joining address with the saved certificate
-pin, so pass the new HTTPS joining origin. Discovery can also locate the
-preserved identity during a running worker's reconnect or on restart. A queue
+pin, so pass the new HTTPS joining origin. On the same local network, workers
+also find the queue by themselves and save its new address, but only the original:
+a copied or restored state folder has the same key, so the queue records which file
+on which disk is its own, and a copy is neither announced nor followed. When a copy
+replaces the old queue, turn the old one off for good, then run this on the new one:
+
+```sh
+myce queue claim
+```
+
+It takes effect within seconds, without a restart. Run it once too on a queue
+installed before this check, whose log says so; until then its workers keep the
+address they have. A clone of the whole disk can't be told from the original, so
+never run both. Filesystems without a lasting volume ID, such as a container's own
+layer, can't be claimed.
+
+A queue
 with a new identity needs each worker removed (`myce uninstall`) and joined
-again with a new line. Refresh saved CLI,
-environment and consumer endpoints too; discovery does not retarget an already
-running client on every check-in. Do not disable pin checking, hand-edit authority
+again with a new line. Commands on a worker follow its saved address. Refresh
+environment variables and consumer endpoints that name the old one. Do not disable pin checking, hand-edit authority
 JSON or reuse a spent bootstrap ticket to force migration.
 
 Before reopening admission, verify the release, local/shared storage, listener,
@@ -1901,12 +1917,14 @@ tree finish. Confirm quiescence before changing the profile or resuming.
 
 Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
 authenticate it by the certificate pin in their invitation; the advertisement
-carries no names or token. Discovery needs no other software. Where multicast is blocked (other subnets, guest
+carries the computer's name and the pin, and no token. A queue that starts before its
+network is announced once it can be. Discovery needs no other software. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
 `myce invite --queue HTTPS_ORIGIN`. The
 queue serves joining machines on a fixed port (`myce install queue
---joining-listen`, default `:7332`), so a saved address survives restarts. Workers save the last working address. Don't disable
-firewalls to fix discovery.
+--joining-listen`, default `:7332`), so a saved address survives restarts. Workers
+save the last working address and [follow the original queue](#preserve-endpoint-authority-and-verify-cutover)
+to a new one. Don't disable firewalls to fix discovery.
 
 On macOS, a launch agent needs Mycelium allowed once under System Settings >
 Privacy & Security > Local Network; until then every LAN address gives "no

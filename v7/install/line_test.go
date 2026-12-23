@@ -27,7 +27,21 @@ var printedLine = regexp.MustCompile(`curl .* \| sh -s ([0-9]{8})`)
 
 // lineServer is a queue whose program is a script that says how it was run.
 func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, string) {
-	id, pin, err := testIdentity(IdentityPath(t.TempDir()))
+	q, srv, c, pin, _ := hubServer(t, "")
+	return q, srv, c, pin
+}
+
+// hubServer serves the identity file named, or a new hub's.
+func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *client.Client, string, string) {
+	if identity == "" {
+		s := Setup{}
+		s.Role, s.Node.DB = "queue", filepath.Join(t.TempDir(), "queue.db")
+		identity = IdentityPath(filepath.Dir(s.Node.DB))
+		if err := s.placeIdentity(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, pin, err := LoadIdentity(identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,27 +50,30 @@ func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, s
 		t.Fatal(err)
 	}
 	q := &attachQueue{kv: map[string][]byte{}}
-	srv := httptest.NewUnstartedServer(AttachHandler(q, pin, nil, nil))
-	srv.TLS = served
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	exe := filepath.Join(t.TempDir(), "myce")
+	exe := hubProgram(identity)
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n[ \"$1\" = version ] && exit ${BROKEN:-0}\necho \"ran: $*\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", srv.Config.Handler)
-	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe)
+	srv := httptest.NewUnstartedServer(mux)
+	mux.Handle("/", AttachHandler(q, pin, nil, nil))
+	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
 	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
 		mux.Handle(route, line)
 	}
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })
-	srv.Config.Handler = mux
+	srv.TLS = served
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
 	c, err := client.New(client.Config{Queue: srv.URL, Token: "t", HTTP: &http.Client{Transport: contract.PinnedTransport(pin)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return q, srv, c, pin
+	return q, srv, c, pin, identity
+}
+
+func hubProgram(identity string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(identity)), "myce")
 }
 
 // The owner runs one command, the new computer one line, and the owner says
@@ -104,7 +121,7 @@ func TestAttachFromOneLine(t *testing.T) {
 
 // The line itself, run by a real shell and curl.
 func TestLineRunsMyceFromTheQueue(t *testing.T) {
-	_, srv, c, _ := lineServer(t)
+	_, srv, c, _, identity := hubServer(t, "")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var owner screen
@@ -125,6 +142,17 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	}
 	if out, err := run(line); err != nil || !strings.Contains(out, "ran: attach --queue "+srv.URL+" --code "+code) {
 		t.Fatalf("%v\n%s", err, out)
+	}
+	// The hub installs a new build of itself, or restarts: the same line works.
+	if err := os.WriteFile(hubProgram(identity), []byte("#!/bin/sh\necho \"ran: new $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(line); err != nil || !strings.Contains(out, "ran: new attach") {
+		t.Fatalf("after its program was replaced: %v\n%s", err, out)
+	}
+	_, again, _, _, _ := hubServer(t, identity)
+	if out, err := run(strings.Replace(line, srv.URL, again.URL, 1)); err != nil || !strings.Contains(out, "ran: attach") {
+		t.Fatalf("after a restart: %v\n%s", err, out)
 	}
 	t.Setenv("BROKEN", "1")
 	if out, err := run(line); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "./myce attach --queue "+srv.URL+" --code "+code) {
@@ -186,5 +214,18 @@ func TestLineServesEveryKindInTheRelease(t *testing.T) {
 	}
 	if got := get(RouteProgram + "?os=linux&arch=" + other); got != string(program) {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// An older hub has no line to give, and says what to do about it.
+func TestAttachOnAnOlderHub(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attachAnother(t.Context(), c, false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
+		t.Fatalf("got %v", err)
 	}
 }

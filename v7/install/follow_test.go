@@ -2,9 +2,10 @@ package install
 
 import (
 	"context"
-	"crypto/tls"
+	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -15,28 +16,36 @@ import (
 	"mycelium/v7/contract"
 )
 
-// The hub comes back on another address. Its computers find it by its key,
-// pass over another queue that also announces itself, and remember it.
+// The hub comes back on another address while a copy of its folder also runs,
+// as in a rehearsal. Its computers pass over the copy and another queue, find
+// the hub, and remember it.
 func TestFollowQueueToItsNewAddress(t *testing.T) {
-	_, srv, pin := attachServer(t)
-	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })
-	cert, _, err := testIdentity(IdentityPath(t.TempDir()))
-	if err != nil {
-		t.Fatal(err)
+	_, hub, _, pin, identity := hubServer(t, "")
+	copied := t.TempDir()
+	if out, err := exec.Command("cp", "-Rp", filepath.Dir(identity), copied).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
-	other := httptest.NewUnstartedServer(nil)
-	other.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-	other.StartTLS()
-	t.Cleanup(other.Close)
+	rehearsal := filepath.Join(copied, "joining", "identity.json")
+	_, copy, _, copyPin, _ := hubServer(t, rehearsal)
+	_, other, _, _ := lineServer(t)
+	if copyPin != pin || !IsCopy(rehearsal) || IsCopy(identity) {
+		t.Fatal("the copy isn't told apart from the hub")
+	}
 	old := discover
+	t.Cleanup(func() { discover = old })
+	var hubIsBack atomic.Bool
+	searched := make(chan struct{}, 100)
 	discover = func(context.Context) (<-chan string, error) {
-		out := make(chan string, 2)
+		out := make(chan string, 3)
 		out <- other.URL
-		out <- srv.URL
+		out <- copy.URL
+		if hubIsBack.Load() {
+			out <- hub.URL
+		}
 		close(out)
+		searched <- struct{}{}
 		return out, nil
 	}
-	t.Cleanup(func() { discover = old })
 	root := t.TempDir()
 	config, gone := filepath.Join(root, "config.json"), "https://127.0.0.1:1"
 	n := contract.NodeConfig{Host: "m-1", Queue: gone, JoiningFile: filepath.Join(root, "joining.json")}
@@ -51,6 +60,13 @@ func TestFollowQueueToItsNewAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	hc := &http.Client{Transport: FollowQueue(config, gone, pin)}
+	reached := func() bool {
+		r, err := hc.Get(gone + "/api/ping")
+		if err == nil {
+			r.Body.Close()
+		}
+		return err == nil
+	}
 	eventually := func(what string, ok func() bool) {
 		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 			if time.Now().After(deadline) {
@@ -58,24 +74,66 @@ func TestFollowQueueToItsNewAddress(t *testing.T) {
 			}
 		}
 	}
-	eventually("never reached the queue at its new address", func() bool {
-		r, err := hc.Get(gone + "/api/ping")
-		if err == nil {
-			r.Body.Close()
+	// A third search starts only once the first two have passed over the copy.
+	eventually("never searched", func() bool {
+		if reached() {
+			t.Fatal("moved to a copy of the hub")
 		}
-		return err == nil
+		return len(searched) >= 3
 	})
+	hubIsBack.Store(true)
+	eventually("never reached the queue at its new address", reached)
 	eventually("the new address was not saved", func() bool {
 		cfg, err := client.ReadInstalled(config)
 		j, jerr := client.ReadJoining(n.JoiningFile)
-		return err == nil && jerr == nil && cfg.Queue == srv.URL && j.Address == srv.URL && j.Token == "own" && cfg.Host == "m-1"
+		return err == nil && jerr == nil && cfg.Queue == hub.URL && j.Address == hub.URL && j.Token == "own" && cfg.Host == "m-1"
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := command.Call(ctx, http.MethodGet, "/api/ping", nil, nil); err != nil {
 		t.Fatalf("a command begun before the move: %v", err)
 	}
+	// The owner says the copy replaces the hub.
+	if err := Claim(filepath.Join(copied, "queue.db"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !isOriginalAt(ctx, copy.URL, pin) {
+		t.Fatal("a claimed copy still isn't followed")
+	}
 }
+
+// A hub started before its network is announced once it can be. A copy isn't
+// announced, and two hubs on one computer have different names.
+func TestAdvertiseKeepsTrying(t *testing.T) {
+	oldAnnounce, oldBrowse := announce, browseFor
+	t.Cleanup(func() { announce, browseFor = oldAnnounce, oldBrowse })
+	browseFor = 5 * time.Millisecond
+	names, ended := make(chan string, 10), make(chan struct{}, 10)
+	tries := 0
+	announce = func(name string, _ int, _ string) (interface{ Shutdown() }, error) {
+		if tries++; tries < 3 {
+			return nil, errors.New("no network")
+		}
+		names <- name
+		return announced(ended), nil
+	}
+	var copied atomic.Bool
+	stop := Advertise(1, strings.Repeat("ab", 32), copied.Load)
+	name := <-names
+	copied.Store(true)
+	<-ended // a copy goes quiet
+	copied.Store(false)
+	<-names
+	stop()
+	<-ended
+	if long := announcedName(strings.Repeat("h", 80), strings.Repeat("cd", 32)); len(long) != 63 || long[54:] != "-cdcdcdcd" || !strings.HasSuffix(name, "-abababab") {
+		t.Fatalf("names %q and %q", name, long)
+	}
+}
+
+type announced chan struct{}
+
+func (a announced) Shutdown() { a <- struct{}{} }
 
 // A hub that only restarted is not followed to another of its addresses.
 func TestFollowQueueKeepsAnAddressThatAnswersAgain(t *testing.T) {
@@ -95,6 +153,7 @@ func TestFollowQueueKeepsAnAddressThatAnswersAgain(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)
 	f := &follower{home: at, at: at, moved: func(to string) { t.Errorf("moved to %s", to) }}
+	f.original = func(context.Context, string) bool { return true }
 	f.probe = func(ctx context.Context, origin string) bool {
 		return !(origin == "https://"+at && down.Swap(false)) && isQueueAt(ctx, origin, pin)
 	}

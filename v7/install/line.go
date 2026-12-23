@@ -14,7 +14,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -35,7 +37,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"mycelium/v7/client"
@@ -52,12 +53,15 @@ const (
 type Door struct {
 	Port int    `json:"port"`
 	Key  string `json:"key"` // for curl --pinnedpubkey
+	// Original is false for a copy of the hub's folder (home.go).
+	Original bool `json:"original"`
 }
 
 // ServeIdentity is how the queue presents itself to new computers, and the
 // keys curl may accept. Myce itself knows the queue by its Ed25519 identity.
 // The curl on a Mac can't use that kind of key, and neither can browsers, so
-// they get a P-256 key that lasts as long as this process.
+// they get a P-256 key made from the identity: a line already printed still
+// works after a restart.
 func ServeIdentity(id tls.Certificate) (*tls.Config, string, error) {
 	leaf, err := x509.ParseCertificate(id.Certificate[0])
 	if err != nil {
@@ -68,8 +72,16 @@ func ServeIdentity(id tls.Certificate) (*tls.Config, string, error) {
 	if leaf.PublicKeyAlgorithm != x509.Ed25519 {
 		return cfg, keys, nil
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	own, ok := id.PrivateKey.(ed25519.PrivateKey)
+	if !ok {
+		return nil, "", errors.New("the joining identity's key doesn't match its certificate")
+	}
+	secret, err := hkdf.Key(sha256.New, own.Seed(), nil, "myce attach P-256", 32)
 	if err != nil {
+		return nil, "", err
+	}
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), secret)
+	if err != nil { // about one identity in four billion
 		return nil, "", err
 	}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, id.PrivateKey)
@@ -97,21 +109,25 @@ func curlKey(public []byte) string {
 
 // LineHandler serves the script and the program. exe is this queue's own
 // binary: a computer of the same kind gets that, others the approved release.
-func LineHandler(q contract.Queue, door Door, exe string) http.Handler {
-	own := sync.OnceValues(func() (string, error) { sum, _, err := fileSum(exe); return sum, err })
+// Installing can replace exe while this runs, so its sum isn't remembered.
+func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler {
 	here := runtime.GOOS + "/" + runtime.GOARCH
 	release := func(ctx context.Context) (r Release, ok bool) {
 		raw, err := q.Setting(ctx, contract.SettingRelease)
 		return r, err == nil && len(raw) > 0 && json.Unmarshal(raw, &r) == nil && len(r.Targets) > 0
 	}
 	m := http.NewServeMux()
-	m.HandleFunc("GET "+RouteDoor, func(w http.ResponseWriter, _ *http.Request) { reply(w, door) })
+	m.HandleFunc("GET "+RouteDoor, func(w http.ResponseWriter, _ *http.Request) {
+		d := door
+		d.Original = IsOriginal(identity)
+		reply(w, d)
+	})
 	m.HandleFunc("GET "+RouteLine, func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !plainHost.MatchString(r.Host) {
 			apiError(w, 403, "attach_needs_tls", "use the line myce attach prints")
 			return
 		}
-		sum, err := own()
+		sum, _, err := fileSum(exe)
 		if err != nil {
 			apiError(w, 500, "request_failed", "the queue cannot read its own program")
 			return
@@ -206,6 +222,10 @@ func newCode() (string, error) {
 func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Reader, stdout io.Writer) error {
 	var door Door
 	if err := c.Call(ctx, http.MethodGet, RouteDoor, nil, &door); err != nil {
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Status == http.StatusNotFound {
+			return errors.New("your hub runs an older Mycelium that can't add computers this way. Update the hub, then run myce attach again")
+		}
 		return err
 	}
 	host, err := hubHost(c.Queue())
