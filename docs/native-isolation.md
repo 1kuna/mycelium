@@ -143,6 +143,10 @@ and input preparation happen outside the payload and keep network access.
 
 ## Optional administrator action: per-host AppArmor user namespaces
 
+Install bubblewrap with the system's package manager first (`sudo apt-get
+install bubblewrap` on Debian and Ubuntu). Restart the worker service after
+any change here, since it checks once when it starts.
+
 On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, v7 can
 use bubblewrap when the installed `bwrap` binary has a scoped AppArmor
 profile. An administrator can add it if the distribution does not supply one.

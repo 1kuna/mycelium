@@ -761,16 +761,14 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 				fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
 			}
 		}
-		if _, err := exec.LookPath("bwrap"); err != nil {
-			get := "install bubblewrap"
-			if _, err := exec.LookPath("apt-get"); err == nil {
-				get = "sudo apt-get install bubblewrap"
-			}
-			fmt.Fprintf(stderr, "It can't take jobs that bring their own Python packages yet. For those: %s && systemctl --user restart %s\n", get, filepath.Base(l.Unit()))
+		if !slices.Contains(inv.Sandbox, "bwrap") {
+			fmt.Fprintf(stderr, "It can't take jobs that bring their own Python packages until bubblewrap works here. Set that up once: %s\n", bubblewrapHelp)
 		}
 	}
 	return s.firstWork(ctx, stdout)
 }
+
+const bubblewrapHelp = "https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#optional-administrator-action-per-host-apparmor-user-namespaces"
 
 func serviceManager(ctx context.Context) bool {
 	if runtime.GOOS != "linux" {
