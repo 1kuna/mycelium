@@ -13,8 +13,7 @@ Lid-closed lending is tracked in [#2682](https://github.com/1kuna/mycelium/issue
 
 ## Install guide
 
-See [GitHub Releases](https://github.com/1kuna/mycelium/releases) for the Apple
-silicon app archive. Install guide pending.
+See [Add each other machine](../../docs/operations.md#4-add-each-other-machine).
 
 ## Maintainer build
 
