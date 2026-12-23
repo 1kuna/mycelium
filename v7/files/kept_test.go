@@ -620,6 +620,29 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 	through()
 }
 
+// Once every machine that kept a file the store handed off is gone, a sender
+// that still has the bytes stores them again.
+func TestALostFileCanBeStoredAgain(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.join("b", lent, false)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	f.handOff()
+	f.want(ref.SHA256, "a", "b")
+	f.kill("a")
+	f.kill("b")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "again")
+	writeFile(t, path, data)
+	if _, err := putPath(ctx, f.q.t, path); err != nil {
+		t.Fatal(err)
+	}
+	f.want(ref.SHA256, "queue-host")
+}
+
 // A machine about to leave stops counting at once: what it keeps is copied
 // to another, nothing new is put on it, and nobody drops a copy against it.
 // Changing its mind counts it again.

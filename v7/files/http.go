@@ -265,6 +265,12 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			return
 		}
 	}
+	if r.Method == http.MethodHead {
+		// No machine that keeps it answers. A sender asking has the bytes,
+		// and can store them again.
+		writeError(w, http.StatusNotFound, "file_unknown", "no machine that keeps this file can be reached")
+		return
+	}
 	writeFailure(w, unavailable())
 }
 
