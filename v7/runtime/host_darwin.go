@@ -189,9 +189,13 @@ func (h darwinHost) admit(p *plan) error {
 		}
 	}
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
-	id := make([]byte, 16)
-	rand.Read(id)
-	p.Policy.Mark = "mycelium.attempt." + hex.EncodeToString(id)
+	id := p.Container.ID
+	if id == "" {
+		b := make([]byte, 16)
+		rand.Read(b)
+		id = hex.EncodeToString(b)
+	}
+	p.Policy.Mark = markPrefix + id
 	if p.Policy.Sandbox {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -273,6 +277,43 @@ func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	g := newSessionGroup(n, markedBy(p.Policy.Mark))
 	g.birth = c.Birth
 	return g, nil
+}
+
+const markPrefix = "mycelium.attempt."
+
+// EmptyContainer waits until no process carries the attempt's Seatbelt mark
+// and no supervisor can start another, killing marked ones if asked.
+func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
+	marked := markedBy(markPrefix + c.ID)
+	return awaitLease(ctx, c.Root, func() (bool, error) {
+		table, err := procTable()
+		if err != nil {
+			return false, err
+		}
+		empty := true
+		for _, p := range table {
+			if p.zombie {
+				continue
+			}
+			if p.unready {
+				empty = false
+				continue
+			}
+			member, sure := marked(p.pid)
+			if !sure {
+				empty = false
+			}
+			if member {
+				empty = false
+			}
+			if member && kill {
+				if err := signalProcess(p.pid, p.birth, syscall.SIGKILL); err != nil {
+					return false, custodyError(err)
+				}
+			}
+		}
+		return empty, nil
+	})
 }
 
 // The supervisor writes its final exit only after the launcher can no

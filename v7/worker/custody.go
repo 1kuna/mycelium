@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +33,8 @@ type record struct {
 	LaunchProofSHA256     string                    `json:"launch_proof_sha256,omitempty"`
 	Dirs                  contract.AttemptDirs      `json:"dirs"`
 	Granted               time.Time                 `json:"granted"`
-	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	Container             contract.Container        `json:"container,omitzero"` // holds every process of the attempt; unset before 12-23
+	Custody               *contract.Custody         `json:"custody,omitempty"`  // set once the command started
 	ShieldsWheelCache     bool                      `json:"shields_wheel_cache,omitempty"`
 	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
 	PrivateInstallerLogs  bool                      `json:"private_installer_logs,omitempty"`
@@ -238,6 +241,26 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		a.recoveredHold = nil
 		defer release()
 	}
+	if a.rec.Container.ID != "" {
+		return w.retryCustody(a, func() error {
+			if err := w.emptyContainer(a); err != nil {
+				return err
+			}
+			if err := removeAttemptTree(a.dirs.Root); err != nil {
+				return err
+			}
+			w.lockRecord(a)
+			defer w.mu.Unlock()
+			rec := a.rec
+			rec.ImageViews = nil
+			if err := w.writeRecordLocked(a, rec); err != nil {
+				return err
+			}
+			a.rec.ImageViews = nil
+			return nil
+		})
+	}
+	// A grant from before containers finds its setup by journal.
 	grant := w.privateReplayGrant(a)
 	reset := a.dirs.Root
 	if a.rec.PrivateData {
@@ -273,13 +296,39 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		rec := a.rec
 		rec.JournalsQualification = true
 		rec.ImageViews = nil
+		rec.Container = newContainer(a.ref, a.dirs.Root)
 		if err := w.writeRecordLocked(a, rec); err != nil {
 			return err
 		}
 		a.rec.JournalsQualification = true
 		a.rec.ImageViews = nil
+		a.rec.Container = rec.Container
 		return nil
 	})
+}
+
+func newContainer(ref contract.AttemptRef, root string) contract.Container {
+	id := make([]byte, 16)
+	rand.Read(id)
+	return contract.Container{Ref: ref, ID: hex.EncodeToString(id), Root: root}
+}
+
+// emptyContainer ends whatever still runs for the attempt, except on a
+// device whose work must finish by itself. It gives up after one contact
+// period so the caller can log the wait and try again.
+func (w *worker) emptyContainer(a *attempt) error {
+	w.mu.Lock()
+	c := a.rec.Container
+	w.mu.Unlock()
+	if c.ID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, w.currentPeriod())
+	defer cancel()
+	if err := w.cfg.Runner.EmptyContainer(ctx, c, !a.xpu); err != nil {
+		return fmt.Errorf("attempt container is not empty: %w", err)
+	}
+	return nil
 }
 
 func environmentViewsIdle(runner any, root string) error {

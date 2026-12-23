@@ -115,6 +115,8 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	return p, nil
 }
 
+func (*stepRunner) EmptyContainer(context.Context, contract.Container, bool) error { return nil }
+
 func (r *stepRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

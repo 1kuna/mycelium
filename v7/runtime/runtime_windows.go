@@ -142,9 +142,12 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, err
 		}
 	}
-	id := make([]byte, 16)
-	rand.Read(id)
-	mark := hex.EncodeToString(id)
+	mark := s.Container.ID
+	if mark == "" {
+		id := make([]byte, 16)
+		rand.Read(id)
+		mark = hex.EncodeToString(id)
+	}
 	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores)
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
@@ -447,6 +450,28 @@ func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, sta
 	p.job = 0
 	p.mu.Unlock()
 	close(p.finished)
+}
+
+// EmptyContainer waits for the attempt's Job Object to empty. Windows ends
+// everything in it when the worker that created it exits.
+func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
+	h, err := inspectJob(jobPrefix + c.ID)
+	if err != nil || h == 0 {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	for {
+		if stats, err := jobStats(h); err != nil {
+			return err
+		} else if stats.Active == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (r *Runner) Exited(c contract.Custody) bool {

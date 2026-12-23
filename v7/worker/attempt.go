@@ -280,6 +280,7 @@ func (w *worker) startLocked(l contract.Launch) {
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
+		rec.Container = newContainer(l.Ref, rec.Dirs.Root)
 	}
 	a := w.newAttempt(l, rec)
 	w.owners.generation++
@@ -420,6 +421,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			spec.MemoryLimit = a.launch.MemoryLimit
 		}
 		spec.Background = spec.Background || ownerHere
+		// A shared build serves other attempts too, so it keeps its own.
+		if strings.HasPrefix(spec.Dirs.Root, a.dirs.Root+string(filepath.Separator)) {
+			spec.Container, spec.WithWorker = a.rec.Container, a.rec.Container.ID != ""
+		}
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 		return w.trackSupervisor(a, spec)
 	}
@@ -523,6 +528,11 @@ func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending)
 	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()
 	w.poke()
+	// A stop that failed is tried again. This is immediate for a shared
+	// build, which runs outside the attempt's container.
+	if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
+		return
+	}
 	select {
 	case <-w.ctx.Done():
 		return
@@ -547,7 +557,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
 	// A resumed attempt may choose a view after its previous worker fell
 	// back to an attempt-local install. Settle the old writer first.
-	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+	if a.rec.PrivateData && a.rec.Container.ID == "" && !w.settlePrivateInstall(a) {
 		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
@@ -1864,7 +1874,11 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
-	if private && noProcess && !w.settlePrivateInstall(a) {
+	if a.rec.Container.ID == "" {
+		if private && noProcess && !w.settlePrivateInstall(a) {
+			return
+		}
+	} else if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
 		return
 	}
 	// The queue accepted the result, or released the attempt knowing it

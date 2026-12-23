@@ -445,6 +445,10 @@ type Runner interface {
 	// logs already holds the first from bytes of the tree's output; Adopt
 	// writes the rest, including what the tree printed while no worker ran.
 	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
+	// EmptyContainer returns once nothing runs in an attempt's container and
+	// it is gone. With kill it ends what still runs; without, it waits, for
+	// devices whose work must never be killed. It is safe to repeat.
+	EmptyContainer(ctx context.Context, c Container, kill bool) error
 }
 
 type EvalInputs struct {
@@ -454,6 +458,15 @@ type EvalInputs struct {
 	Inventory     string       `json:"inventory"`
 	Source        FileRef      `json:"source"`
 	Files         FileManifest `json:"files"`
+}
+
+// Container names what holds every process of one attempt, from its first
+// setup step to its command. The worker records it before anything is
+// created, so a successor can always empty it. One that is gone is empty.
+type Container struct {
+	Ref  AttemptRef `json:"ref"`
+	ID   string     `json:"id"`   // random, so a retried attempt never names its predecessor
+	Root string     `json:"root"` // the attempt folder, leased by every supervisor inside
 }
 
 type ProcessSpec struct {
@@ -484,6 +497,8 @@ type ProcessSpec struct {
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
+	Container    Container   // the attempt that owns this tree; zero for a shared build
+	WithWorker   bool        // end the tree with the worker that started it: setup is replayed, never adopted
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	InputPaths   []string    // verified local shared inputs and snapshots
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar

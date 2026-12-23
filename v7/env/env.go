@@ -1347,10 +1347,11 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		canceled = ctx.Err()
 		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
 		if err != nil {
-			if spec.IsolatedBuild {
+			// The attempt's container accounts for what is left of its own step.
+			if spec.IsolatedBuild || spec.Container.ID != "" {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
-			// Ordinary setup owns directories and reservations in its call
+			// A shared build owns directories and reservations in its call
 			// stack. Keep them until the process exits, even if Kill failed.
 			exit = <-done
 		}

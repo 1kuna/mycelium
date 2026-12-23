@@ -64,6 +64,8 @@ func (r *testRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	return p, nil
 }
 
+func (*testRunner) EmptyContainer(context.Context, contract.Container, bool) error { return nil }
+
 func (r *testRunner) Adopt(context.Context, contract.Custody, io.Writer, int64) (contract.Process, error) {
 	return nil, errors.New("no live process to adopt")
 }
@@ -115,6 +117,8 @@ func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (con
 	// the worker's attempt goroutine can journal it.
 	return &testProcess{custody: c}, nil
 }
+
+func (guestRunner) EmptyContainer(context.Context, contract.Container, bool) error { return nil }
 
 func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
 	guest := c
