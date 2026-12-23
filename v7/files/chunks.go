@@ -282,11 +282,17 @@ func (h *resembling) locate(window []chunkAt) {
 	}
 }
 
+// holds reports whether the file c was found in is still cached.
+func (x *chunkIndex) holds(c chunkAt) bool {
+	if c.file == "" {
+		return false
+	}
+	_, err := os.Stat(x.data(c.file))
+	return err == nil
+}
+
 // read returns c's bytes from a cached file, or nil unless they still match.
 func (x *chunkIndex) read(c chunkAt) []byte {
-	if c.file == "" {
-		return nil
-	}
 	f, err := os.Open(x.data(c.file))
 	if err != nil {
 		return nil // evicted

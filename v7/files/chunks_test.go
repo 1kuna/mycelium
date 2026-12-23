@@ -35,11 +35,7 @@ func TestDownloadMovesOnlyMissingChunks(t *testing.T) {
 	base := pattern(24 * mib)
 	edit := func(b []byte, at int) []byte { return slices.Concat(b[:at], []byte("inserted here"), b[at:]) }
 	cache := t.TempDir()
-	stager := func() (*Stager, *transfer) {
-		tr := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
-		return NewStager(cache, "", tr, NewSweeper(0)), tr
-	}
-	s, _ := stager()
+	s := NewStager(cache, "", NewTransfer(q.srv.URL, "secret-token", q.srv.Client()), NewSweeper(0))
 	stageInput(t, s, q.storeBytes(t, base))
 
 	// Each edit costs at most the chunk it lands in and the next.
@@ -54,9 +50,15 @@ func TestDownloadMovesOnlyMissingChunks(t *testing.T) {
 			t.Fatalf("moved %d of %d bytes", wire, ref.SizeBytes)
 		}
 	}
-	s, tr := stager() // a restarted worker reads the lists back
+	// A restarted worker reads the lists back, and asks for both gaps at once.
+	asked := &cutTransport{base: q.srv.Client().Transport, cut: true}
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: asked}).(*transfer)
+	s = NewStager(cache, "", tr, NewSweeper(0))
 	second := edit(edit(base, 5*mib), 17*mib)
 	next(tr, s, second, 2)
+	if len(asked.ranges) != 1 || strings.Count(asked.ranges[0], ",") != 1 {
+		t.Fatalf("asked for %v: want both gaps in one request", asked.ranges)
+	}
 
 	third := edit(second, 11*mib)
 	peerHolding(t, q, "holder", third)

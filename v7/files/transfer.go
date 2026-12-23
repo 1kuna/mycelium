@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -668,10 +667,10 @@ func (t *transfer) pinned(pin string) *http.Client {
 }
 
 // fetch appends the rest of the blob to f and reports whether it got any
-// further. Chunks the cache holds are copied from it, and each run of bytes
-// between them is one range request. Without a cache or a chunk list the
-// whole rest is one run. File failures carry a cause so get can discard the
-// partial.
+// further. Chunks the cache holds are copied from it, and one request brings
+// everything a listed window lacks, so many small gaps cost one round trip.
+// Without a cache or a chunk list the whole rest is one gap. File failures
+// carry a cause so get can discard the partial.
 func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
 	f *os.File, used map[string]string, cache *chunkIndex, cut *cutter) (got bool, err error) {
 	info, err := f.Stat()
@@ -703,51 +702,75 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	out := downloadWriter{t, f, newDrain(f, offset), cut}
 	var window []chunkAt // listed chunks from offset on
 	for offset < ref.SizeBytes {
-		// Take the missing bytes the list has named so far. It is cut much
-		// faster than they arrive, so runs grow to fill the link.
-		end, held := offset, []byte(nil)
-		for held == nil && end < ref.SizeBytes {
-			if len(window) == 0 {
-				ok := true
-				if end == offset {
-					window, ok = <-list
-				} else {
-					select {
-					case window, ok = <-list:
-					default:
-					}
-				}
-				if !ok {
-					end = ref.SizeBytes // no list from here on
-				}
-				if len(window) == 0 {
-					break
-				}
+		if len(window) == 0 {
+			window = <-list // nothing once the list has ended
+		}
+		gaps, end := []span(nil), offset
+		for i, c := range window {
+			if !cache.holds(c) {
+				window[i].file = ""
+				gaps = addGap(gaps, end, end+c.size)
 			}
-			c := window[0]
-			window = window[1:]
-			if held = cache.read(c); held == nil {
-				end += c.size
-			}
+			end += c.size
+		}
+		if len(window) == 0 {
+			gaps = addGap(gaps, offset, ref.SizeBytes)
 		}
 		if src.peer != nil {
 			used[src.peer.URL] = src.peer.Machine // for its bytes or its list
 		}
-		if end > offset {
-			n, err := t.fetchRange(ctx, p, src, endpoint, ref, out, offset, end)
-			got, offset = got || n > 0, offset+n
-			if err != nil {
-				return got, err
-			}
-		}
-		if held != nil {
-			if _, err := out.Write(held); err != nil {
-				return got, err
-			}
-			got, offset = true, offset+int64(len(held))
+		n, left, err := t.fill(ctx, p, src, endpoint, ref, out, gaps, window, cache)
+		got, offset, window = got || n > 0, offset+n, left
+		if err != nil {
+			return got, err
 		}
 	}
 	return got, nil
+}
+
+// fill appends window to out, or the single gap of a file with no list. It
+// returns how many bytes it wrote and, when a cached chunk turned out to be
+// gone or damaged, the rest of the window with that chunk now missing.
+func (t *transfer) fill(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
+	out io.Writer, gaps []span, window []chunkAt, cache *chunkIndex) (n int64, left []chunkAt, err error) {
+	body := io.Reader(nil)
+	if len(gaps) > 0 {
+		var done func()
+		if body, done, err = t.open(ctx, p, src, endpoint, ref, gaps); err != nil {
+			return 0, nil, err
+		}
+		defer done()
+	}
+	take := func(size int64) error {
+		m, err := io.CopyN(out, body, size)
+		n += m
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	if len(window) == 0 {
+		return n, nil, take(gaps[0].end - gaps[0].start)
+	}
+	for i, c := range window {
+		if c.file == "" {
+			if err := take(c.size); err != nil {
+				return n, nil, err
+			}
+			continue
+		}
+		held := cache.read(c)
+		if held == nil {
+			window[i].file = ""
+			return n, window[i:], nil
+		}
+		m, err := out.Write(held)
+		n += int64(m)
+		if err != nil {
+			return n, nil, err
+		}
+	}
+	return n, nil, nil
 }
 
 // chunkList lists the file's chunks from offset on while the caller fetches,
@@ -805,41 +828,34 @@ func (t *transfer) chunkWindow(ctx context.Context, src source, ref contract.Fil
 	}
 }
 
-// fetchRange appends bytes [start, end) of the blob to out and returns how
-// many arrived.
-func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
-	out io.Writer, start, end int64) (int64, error) {
+// open requests the gaps of the blob, which arrive as one stream in order.
+func (t *transfer) open(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, gaps []span) (io.Reader, func(), error) {
 	headers, status := map[string]string{acceptHeader: encodingZstd}, http.StatusOK
-	if end-start < ref.SizeBytes {
-		headers["Range"], status = fmt.Sprintf("bytes=%d-%d", start, end-1), http.StatusPartialContent
+	if gaps[0] != (span{0, ref.SizeBytes}) {
+		headers["Range"], status = rangeHeader(gaps), http.StatusPartialContent
 	}
 	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, headers)
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
-	defer done()
 	if res.StatusCode >= 300 {
-		return 0, apiError(res)
+		defer done()
+		return nil, nil, apiError(res)
 	}
 	if etag := res.Header.Get("ETag"); res.StatusCode != status || etag != "" && etag != `"`+ref.SHA256+`"` {
-		return 0, ErrIntegrity
+		done()
+		return nil, nil, ErrIntegrity
 	}
 	wire := &t.moved.queue
 	if src.peer != nil {
 		wire = &t.moved.peer
 	}
-	var moved atomic.Int64
-	body, closeBody, err := original(countReader{res.Body, &moved}, res.Header)
+	body, closeBody, err := original(countReader{res.Body, wire}, res.Header)
 	if err != nil {
-		return 0, err
+		done()
+		return nil, nil, err
 	}
-	defer closeBody()
-	n, err := io.Copy(out, io.LimitReader(body, end-start))
-	wire.Add(moved.Load())
-	if err == nil && n < end-start {
-		err = io.ErrUnexpectedEOF
-	}
-	return n, err
+	return body, func() { closeBody(); done() }, nil
 }
 
 // Mark destination failures at the write boundary. io.Copy also returns

@@ -32,42 +32,70 @@ func newEncoder(w io.Writer) (*zstd.Encoder, error) {
 
 // serveFile answers GET and HEAD for f, counting body bytes sent into n.
 func serveFile(w http.ResponseWriter, r *http.Request, f *os.File, size int64, n *atomic.Int64) {
-	start, end, ok := byteRange(r.Header.Get("Range"), size)
+	want, ok := byteRanges(r.Header.Get("Range"), size)
 	if r.Method != http.MethodGet || r.Header.Get(acceptHeader) != encodingZstd || !ok {
 		http.ServeContent(counted{w, n}, r, "", time.Time{}, f)
 		return
 	}
 	status := http.StatusOK
-	if end-start < size {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, size))
+	if want[0] != (span{0, size}) {
 		status = http.StatusPartialContent
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set(encodingHeader, encodingZstd)
 	w.WriteHeader(status)
 	enc, err := newEncoder(counted{w, n})
-	if err == nil {
-		_, err = io.Copy(enc, io.NewSectionReader(f, start, end-start))
+	for _, s := range want {
+		if err == nil {
+			_, err = io.Copy(enc, io.NewSectionReader(f, s.start, s.end-s.start))
+		}
 	}
 	if err != nil || enc.Close() != nil {
 		panic(http.ErrAbortHandler) // a cut stream must not end like a whole one
 	}
 }
 
-// byteRange reads no Range, "bytes=A-" or "bytes=A-B" as [start, end).
+// span is the bytes [start, end) of a file.
+type span struct{ start, end int64 }
+
+// addGap appends [start, end), growing the last gap when they touch.
+func addGap(gaps []span, start, end int64) []span {
+	if k := len(gaps) - 1; k >= 0 && gaps[k].end == start {
+		gaps[k].end = end
+		return gaps
+	}
+	return append(gaps, span{start, end})
+}
+
+func rangeHeader(gaps []span) string {
+	parts := make([]string, len(gaps))
+	for i, g := range gaps {
+		parts[i] = fmt.Sprintf("%d-%d", g.start, g.end-1)
+	}
+	return "bytes=" + strings.Join(parts, ",")
+}
+
+// byteRanges reads no Range, "bytes=A-", or ascending "bytes=A-B,C-D,...".
 // Anything else is left to http.ServeContent.
-func byteRange(h string, size int64) (start, end int64, ok bool) {
+func byteRanges(h string, size int64) (want []span, ok bool) {
 	if h == "" {
-		return 0, size, true
+		return []span{{0, size}}, true
 	}
-	first, last, _ := strings.Cut(strings.TrimPrefix(h, "bytes="), "-")
-	start, err := strconv.ParseInt(first, 10, 64)
-	end = size
-	if err == nil && last != "" {
-		end, err = strconv.ParseInt(last, 10, 64)
-		end = min(end+1, size)
+	at := int64(0)
+	for part := range strings.SplitSeq(strings.TrimPrefix(h, "bytes="), ",") {
+		first, last, _ := strings.Cut(part, "-")
+		start, err := strconv.ParseInt(first, 10, 64)
+		end := size
+		if err == nil && last != "" {
+			end, err = strconv.ParseInt(last, 10, 64)
+			end = min(end+1, size)
+		}
+		if err != nil || start < at || start >= end {
+			return nil, false
+		}
+		want, at = append(want, span{start, end}), end
 	}
-	return start, end, err == nil && start >= 0 && start < end
+	return want, true
 }
 
 // compressed reads r as zstd. It encodes only as it is read, so an upload
