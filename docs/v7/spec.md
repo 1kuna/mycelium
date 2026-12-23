@@ -90,7 +90,8 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
    membership changes. Acknowledge mutations and issue starts only after
    quorum commit and local apply. Payload bytes remain on independent shared
    storage outside Raft.
-8. **No timers in waits.** No cooldown, back-off or exclusion timer. A
+8. **No timers in waits.** The one exception is a start that failed on a
+   machine: that route backs off (§4.4) and the job can start elsewhere. A
    waiting job has one `contract.Reason`; Mycelium-owned reasons carry `By`
    from measurements; everything else names its owner and next action.
 
@@ -167,13 +168,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
-  companion files, declared placement and resume requirements, static fleet
-  feasibility against registered machines (refusing with `no_qualified_target`
-  and actionable fixes when no registered machine can ever satisfy the job's
-  targets, pins, or hardware requirements), stored files,
-  dependency mappings, and shared NAS paths readable from the queue. The
+  companion files, declared placement and resume requirements (refusing with
+  `no_qualified_target` when they contradict each other or the project's
+  policy), stored files, dependency mappings, and shared NAS paths readable from the queue. The
   response lists the independent problems found before any job is queued.
-  Workers verify source, inputs, model snapshots and accepted checkpoint
+  Work that no registered machine can run yet is accepted. It waits as
+  `cant_run_anywhere`, naming what is missing, and starts when a machine that
+  fits joins. Workers verify source, inputs, model snapshots and accepted checkpoint
   files before launch. An owner-fixable refusal ends the job as `failed`
   with the failing subject, a diagnostic code, and what to fix before
   resubmitting. `myce wait` wakes and exits 1, including when there were
@@ -890,9 +891,9 @@ launch without a separate round trip.
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
-   A refusal to create attempt directories, record custody, or launch the
-   prepared attempt closes that route for a minute, then twice as long after
-   each failure in a row, up to 32 minutes. A launch that works, or a new
+   Any other host failure before the command starts, such as staging, a
+   package build or the launch itself, closes that route for a minute, then
+   twice as long after each failure in a row, up to 32 minutes. A launch that works, or a new
    worker session, release or inventory fingerprint, clears the delay. The
    hold names the failed operation and last completed step. Other routes can
    take the same job.
@@ -1066,8 +1067,8 @@ classification.
   production is never stopped for non-production; a job with no history
   places exactly by the tie order; idle slots are listed and classified.
 - Table tests for the 2026-12-07 stuck cases (#2829, #2832, #2843): a job that
-  failed on one machine runs on another, and with no timer reruns on the same
-  machine when it is the only one; a 71 GB build with 150 GB free above the
+  failed on one machine runs on another, and reruns on the same machine after
+  its retry delay when it is the only one; a 71 GB build with 150 GB free above the
   floor is not refused; device setup on an idle card beside sibling work
   starts; "can't run anywhere" is never scoped to one machine.
 - One case each: the tail rule (`faster_elsewhere`), the backfill upper
@@ -1626,7 +1627,7 @@ exclusive), and rewrite only `wire.go`'s worker double against the v7 worker
 protocol. Each assertion that names a retired mechanism (`host_avoidance`,
 hold kinds) is rewritten to the v7 reason code, with the change named in the
 test. Add the never-stuck scenarios: a failed route reruns on the only
-machine with no timer; an evicted environment becomes `preparing`; device
+machine after its retry delay; an evicted environment becomes `preparing`; device
 setup runs beside sibling work; every waiting job has a valid reason after
 every tick.
 

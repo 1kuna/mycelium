@@ -1370,7 +1370,7 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 // Comparing the named refs never opens files under the queue lock.
 func matchesReference(want, got contract.FileManifest) bool {
 	for name, ref := range want {
-		if got[name] != ref {
+		if !got[name].SameBytes(ref) {
 			return false
 		}
 	}

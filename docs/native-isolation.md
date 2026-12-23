@@ -73,7 +73,7 @@ or namespace policy change.
   with a read-only host view and Landlock content grants; only reserved
   sidecar loopback ports. Linux does not yet offer outbound network to
   sandboxed jobs, so declare `needs.network: true` only where a host qualifies
-  it; otherwise submission is refused with `no_qualified_target`.
+  it; otherwise the job waits as `cant_run_anywhere`.
 - **Linux fallback (Landlock and seccomp):** content limited to granted paths,
   but file metadata (`stat`, `chmod`) is not isolated, and reserved sidecar
   ports are reachable on any address.
