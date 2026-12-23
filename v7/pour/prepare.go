@@ -165,7 +165,7 @@ func (p *pass) wantDisk(r *route) {
 // is all j lacks there.
 func (p *pass) yieldDisk(j *job, r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.tight || m.stalls(r) || len(m.claims) > 0 {
+	if _, taken := p.out.Yields[id]; taken || m.tight || m.stalls(r, nil) || len(m.claims) > 0 {
 		return false
 	}
 	if _, fits := m.fit(r, nil); !fits {
