@@ -46,11 +46,11 @@ func meterOf(t contract.Transfer) *meter {
 }
 
 // Peers serves this machine's verified cache files to other machines over
-// TLS with a certificate made for this process, authenticated by the fleet
-// token as the queue's file routes are, and reports what the cache holds.
+// TLS with a certificate and a key made for this process, which fetchers get
+// from the queue, and reports what the cache holds.
 type Peers struct {
 	cache  string // the stager's cache root; files/SHA256 are served
-	token  string
+	key    string
 	moved  *meter
 	ln     net.Listener
 	pin    string
@@ -60,7 +60,7 @@ type Peers struct {
 // ServePeers listens on every interface, on a port the system picks, and
 // serves GET and HEAD /api/files/blobs/SHA256, and its chunk list, from
 // cacheRoot/files and the kept files beside it.
-func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
+func ServePeers(cacheRoot string, moved *meter) (*Peers, error) {
 	cert, pin, err := sessionCertificate()
 	if err != nil {
 		return nil, err
@@ -69,7 +69,7 @@ func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Peers{cache: cacheRoot, token: token, pin: pin, moved: moved}
+	p := &Peers{cache: cacheRoot, key: rand.Text(), pin: pin, moved: moved}
 	p.ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteBlob, p.serveBlob)
@@ -85,15 +85,15 @@ func (discard) Write(b []byte) (int, error) { return len(b), nil }
 
 // Endpoint is what the queue hands fetchers.
 func (p *Peers) Endpoint() *contract.PeerEndpoint {
-	return &contract.PeerEndpoint{Port: p.ln.Addr().(*net.TCPAddr).Port, Pin: p.pin}
+	return &contract.PeerEndpoint{Port: p.ln.Addr().(*net.TCPAddr).Port, Pin: p.pin, Key: p.key}
 }
 
 func (p *Peers) Close() error { return p.server.Close() }
 
 func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	credential, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !bearer || p.token == "" || subtle.ConstantTimeCompare([]byte(credential), []byte(p.token)) != 1 {
-		writeError(w, http.StatusUnauthorized, contract.CodeAuthRequired, "authentication requires a valid fleet token")
+	if !bearer || subtle.ConstantTimeCompare([]byte(credential), []byte(p.key)) != 1 {
+		writeError(w, http.StatusUnauthorized, contract.CodeAuthRequired, "authentication requires the key this machine gave the queue")
 		return
 	}
 	sha := r.PathValue("hash")
@@ -321,7 +321,7 @@ func (t *transfer) Share(ctx context.Context, share Sharing) {
 	var peers *Peers
 	if share.Serve {
 		var err error
-		if peers, err = ServePeers(share.CacheRoot, t.token, &t.moved); err != nil {
+		if peers, err = ServePeers(share.CacheRoot, &t.moved); err != nil {
 			log.Printf("files: not serving peers: %v", err)
 		} else {
 			context.AfterFunc(ctx, func() { peers.Close() })
@@ -375,7 +375,7 @@ func (t *transfer) LendDisk(ctx context.Context, host, root string, lent uint64)
 		return err
 	}
 	moved := &meter{}
-	peers, err := ServePeers(root, t.token, moved)
+	peers, err := ServePeers(root, moved)
 	if err != nil {
 		return err
 	}

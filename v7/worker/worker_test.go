@@ -1508,6 +1508,16 @@ func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
 	check()
 }
 
+// upgradeTo repeats a check-in's release step until its fetch is settled.
+func upgradeTo(w *worker, t *contract.ReleaseTarget) {
+	reply := contract.CheckinReply{Release: t}
+	w.upgrade(context.Background(), reply, false)
+	if f := w.fetching; f != nil {
+		f.done <- <-f.done // settled, and still there to read
+		w.upgrade(context.Background(), reply, false)
+	}
+}
+
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -1532,6 +1542,9 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if h.w.upgraded {
 		t.Fatal("upgrade without a received release")
 	}
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	h.w.fetching.done <- <-h.w.fetching.done // the release is here
 	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
 	h.cycle()
 	if !h.w.upgraded {
@@ -1724,7 +1737,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
-				h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+				upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 				close(upgraded)
 			}()
 			select {
@@ -1858,7 +1871,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 				t.Fatal("qualification did not start")
 			}
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+			upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 			var exited atomic.Bool
 			probed := make(chan contract.Custody, 1)
 			h.runner.exited = func(c contract.Custody) bool {
@@ -2029,7 +2042,7 @@ func testUpgradeDuringAttachment(t *testing.T, by string) {
 		if by == "queue" {
 			replaced.Store(true)
 		} else {
-			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+			upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 		}
 		close(upgraded)
 	}()
@@ -2182,7 +2195,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		t.Cleanup(func() { cancel(); releaseCleanup(); w.wg.Wait() })
-		h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+		h.api.approved = &contract.ReleaseTarget{Version: "v7-next"}
 		done := make(chan error, 1)
 		go func() { done <- w.run(ctx) }()
 		select {
@@ -3359,6 +3372,48 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	}
 }
 
+// A worker told to stop says goodbye unless attempts keep running here for
+// the next worker process to adopt (MY-55).
+func TestStoppingWorkerSaysGoodbye(t *testing.T) {
+	for _, c := range []struct {
+		name              string
+		running           bool
+		ends, final       bool
+		notices, survives int
+	}{
+		{"nothing runs here", false, false, false, 1, 0},
+		{"a restart keeps the attempt", true, false, false, 0, 1},
+		{"the machine is switching off", true, true, false, 1, 0},
+		{"it is taken out, and the queue doesn't answer", true, false, true, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Ends = func() bool { return c.ends }
+			h.w.cfg.Final = func() bool { return c.final }
+			h.api.loseSleep = c.final
+			if c.running {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			}
+			h.cycle()
+			if c.running {
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+			}
+			h.w.goodbye()
+			h.api.mu.Lock()
+			slept := h.api.slept
+			h.api.mu.Unlock()
+			if slept != c.notices {
+				t.Fatalf("%d notices, want %d", slept, c.notices)
+			}
+			if c.running {
+				if _, killed, _, _ := h.runner.proc(0).state(); killed+c.survives != 1 {
+					t.Fatalf("killed %d times", killed)
+				}
+			}
+		})
+	}
+}
+
 // A leaving machine's worker exits only once it holds nothing: the stopped
 // attempt's result is delivered and released first (myce leave, the
 // menu-bar Off). Starting it again rejoins.
@@ -3421,19 +3476,57 @@ func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 			}
 			return nil
 		}}}
-		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
-		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
+		upgradeTo(w, target)
+		upgradeTo(w, target)
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 		}
 		if c.wantCalls == 1 {
 			corrected := *target
 			corrected.SHA256 = "corrected"
-			w.upgrade(context.Background(), contract.CheckinReply{Release: &corrected}, false)
+			upgradeTo(w, &corrected)
 			if calls != 2 || !w.upgraded {
 				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 			}
 		}
+	}
+}
+
+// While the download server is down, the worker keeps its contact, its jobs
+// and its place for new ones, and moves on once the release arrives.
+func TestDownloadOutageKeepsTheWorkerWorking(t *testing.T) {
+	h := newHarness(t)
+	up := make(chan struct{})
+	var canceled atomic.Int32
+	h.w.cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
+		select {
+		case <-up:
+			return nil
+		case <-ctx.Done():
+			canceled.Add(1)
+			return ctx.Err()
+		}
+	}
+	named := func(version string, d ...contract.Directive) {
+		h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: version}, Directives: d})
+		h.cycle()
+	}
+	settled := func() { f := h.w.fetching; f.done <- <-f.done }
+	named("v2")
+	named("v2", start(ref1))
+	h.wait(h.phase(ref1, contract.PhaseRunning), false, func() {})
+	named("v3") // a newer one replaces it
+	settled()
+	named("v3")
+	named("v3")
+	if f := h.w.fetching; canceled.Load() != 1 || f == nil || f.target.Version != "v3" || h.w.upgraded {
+		t.Fatalf("canceled=%d fetching=%+v upgraded=%t", canceled.Load(), f, h.w.upgraded)
+	}
+	close(up)
+	settled()
+	named("v3")
+	if !h.w.upgraded {
+		t.Fatal("the release arrived and the worker stayed on its old one")
 	}
 }
 

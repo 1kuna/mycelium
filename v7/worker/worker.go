@@ -91,6 +91,13 @@ type Config struct {
 	OnDisk   func(context.Context) (version string, err error)
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
+	// Ends reports, once this process is told to stop, that attempts here
+	// won't outlive it: the machine is switching off.
+	Ends func() bool
+	// Final reports that no worker follows this process here at all: the
+	// computer was lent only while the command runs, or it is being taken
+	// out. Its attempts end even when the queue can't be told.
+	Final func() bool
 	// Disposable workers have no successor to adopt their attempts.
 	Disposable bool
 }
@@ -217,11 +224,13 @@ type worker struct {
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
+	fetching          *releaseFetch
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
 	reexec      bool
+	removed     bool // the queue refuses this machine: its owner took its access away. Owned by the check-in loop
 	left        bool // the queue says this machine is leaving, and it holds no attempt
 	off         bool // the owner switched Off here: nothing starts again in this process
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
@@ -281,6 +290,10 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	defer lock.Close()
 	defer w.closeDemand()
+	// Attempts outlive the signal to stop until the queue has heard goodbye.
+	attempts, endAttempts := context.WithCancel(context.WithoutCancel(ctx))
+	defer endAttempts()
+	w.ctx = attempts
 	if err := w.start(ctx); err != nil {
 		return err
 	}
@@ -319,6 +332,10 @@ func (w *worker) run(ctx context.Context) error {
 		w.heard = false
 		w.cycle(ctx)
 		if w.restarting() {
+			if f := w.fetching; f != nil { // another file came first
+				f.cancel()
+				<-f.done
+			}
 			w.stopPreparations()
 			// Re-exec skips defers. Let the probe finish its mount and
 			// release the staging volume before replacing the worker.
@@ -335,16 +352,26 @@ func (w *worker) run(ctx context.Context) error {
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
 			return nil
 		}
+		if w.removed {
+			log.Printf("worker: the owner removed %s; its work goes on elsewhere", w.cfg.Node.Host)
+			w.endTrees(true)
+			endAttempts()
+			w.exit()
+			return nil
+		}
 		if idle && !w.heard {
 			// Off, nothing running, and the queue doesn't answer. Custody and
 			// results stay on disk for the next On, as after any restart.
 			log.Printf("worker: %s is off; the queue will hear the rest when it is next on", w.cfg.Node.Host)
 			cancel()
+			endAttempts()
 			w.wg.Wait()
 			return nil
 		}
 		select {
 		case <-ctx.Done():
+			w.goodbye()
+			endAttempts()
 			w.wg.Wait()
 			return nil
 		case <-w.wake:
@@ -599,7 +626,9 @@ func (w *worker) watchingMemory() bool {
 // start reads the inventory and recovers attempts a previous worker process
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
-	w.ctx = ctx
+	if w.ctx == nil {
+		w.ctx = ctx
+	}
 	if w.cfg.Cluster != "" {
 		w.startDemand()
 		if sweep, ok := w.cfg.Sweeper.(contract.GuardedSweeper); ok {
@@ -902,6 +931,10 @@ func (w *worker) cycle(ctx context.Context) {
 				return
 			}
 			w.restartInto()
+			return
+		}
+		if errors.As(err, &api) && api.Code == contract.CodeMachineRemoved {
+			w.removed = true
 			return
 		}
 		if errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
@@ -1281,13 +1314,32 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names, or takes over the binary another
-// role or an install put here. Running work keeps running: the restarted
-// worker adopts it. replaced was read before the check-in reply answers.
+// upgrade fetches a release the queue names and restarts into it, or into the
+// binary another role or an install put here. Running work keeps running: the
+// restarted worker adopts it. replaced was read before the check-in reply answers.
 func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, replaced bool) {
 	t := reply.Release
 	if t == nil {
 		w.refusedRelease = contract.ReleaseTarget{}
+	}
+	if f := w.fetching; f != nil {
+		select {
+		case err := <-f.done:
+			w.fetching = nil
+			if err == nil {
+				w.restartInto()
+				return
+			}
+			log.Printf("worker: upgrade to %s: %v", f.target.Version, err)
+			if !errors.Is(err, ErrReleaseRefused) {
+				return // the next check-in tries again
+			}
+			w.refusedRelease = f.target
+		default:
+			if t == nil || *t != f.target || w.isOff() {
+				f.cancel()
+			}
+		}
 	}
 	if w.upgraded || w.isOff() {
 		return
@@ -1300,18 +1352,9 @@ func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, repla
 			return
 		}
 	}
-	if t != nil && w.cfg.Upgrade != nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
+	if t != nil && w.cfg.Upgrade != nil && w.fetching == nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
 		w.refusedRelease = contract.ReleaseTarget{}
-		err := w.cfg.Upgrade(ctx, *t)
-		if err == nil {
-			w.restartInto()
-			return
-		}
-		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		if !errors.Is(err, ErrReleaseRefused) {
-			return
-		}
-		w.refusedRelease = *t
+		w.fetch(ctx, *t)
 	}
 	if !replaced {
 		return
@@ -1331,6 +1374,29 @@ func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, repla
 		w.inventory.WorkerService, w.sentInv = state, false
 	}
 	w.mu.Unlock()
+}
+
+// releaseFetch is one release on its way to this machine.
+type releaseFetch struct {
+	target contract.ReleaseTarget
+	cancel context.CancelFunc
+	done   chan error
+}
+
+// fetch installs a release beside the check-in loop, never in it: while the
+// download server is down this worker keeps its contact and its jobs.
+func (w *worker) fetch(ctx context.Context, t contract.ReleaseTarget) {
+	ctx, cancel := context.WithCancel(ctx)
+	f := &releaseFetch{target: t, cancel: cancel, done: make(chan error, 1)}
+	w.fetching = f
+	w.wg.Go(func() {
+		defer cancel()
+		err := w.cfg.Upgrade(ctx, t)
+		f.done <- err
+		if err == nil {
+			w.poke()
+		}
+	})
 }
 
 // restartInto ends launches, and the loop once restarting allows it, so that a
@@ -2113,6 +2179,11 @@ func (w *worker) sleep(ctx context.Context) {
 		log.Printf("worker: sleep notice: %v", err)
 		return
 	}
+	w.letAllGo()
+}
+
+// letAllGo ends what runs here, because no result from it can count now.
+func (w *worker) letAllGo() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.asleep = true // the queue moved this machine's work; it sleeps now
@@ -2124,6 +2195,56 @@ func (w *worker) sleep(ctx context.Context) {
 			continue
 		}
 		w.abandonLocked(a, false)
+	}
+}
+
+// goodbye tells the queue this machine is going, with the notice a machine
+// sends before it sleeps, so the queue gives it nothing more and moves its
+// work at once. A plain stop or restart with attempts here says nothing:
+// they keep running for the next worker process (MY-55), and moving them
+// would run them twice.
+func (w *worker) goodbye() {
+	if w.lastCheckin.IsZero() {
+		return
+	}
+	final := w.cfg.Final != nil && w.cfg.Final()
+	ends := final || w.cfg.Ends != nil && w.cfg.Ends()
+	w.mu.Lock()
+	if w.asleep {
+		w.mu.Unlock()
+		return // it has already said so
+	}
+	for _, a := range w.attempts {
+		if !ends && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused {
+			w.mu.Unlock()
+			return
+		}
+	}
+	w.mu.Unlock()
+	ctx, cancel := context.WithTimeout(w.ctx, goodbyeFor)
+	defer cancel()
+	w.sleep(ctx)
+	w.endTrees(final)
+}
+
+const goodbyeFor = 5 * time.Second // most of what a service manager allows before it kills
+
+// endTrees waits for the processes of attempts let go to end.
+func (w *worker) endTrees(all bool) {
+	if all {
+		w.letAllGo()
+	}
+	for deadline := time.Now().Add(goodbyeFor); time.Now().Before(deadline); {
+		w.mu.Lock()
+		busy := false
+		for _, a := range w.attempts {
+			busy = busy || a.letGo && a.holdsResources()
+		}
+		w.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

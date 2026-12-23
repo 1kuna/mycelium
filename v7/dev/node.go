@@ -500,6 +500,9 @@ func (n *QueueNode) StartServing() {
 	}
 }
 
+// Leaving hears that machine is about to leave the fleet (files.Store.Leaving).
+func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.store.Leaving(machine) }
+
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
 	Cluster        string
@@ -524,6 +527,7 @@ type WorkerConfig struct {
 	Replaced      func() bool
 	OnDisk        func(context.Context) (string, error)
 	Restart       func() error
+	Ends, Final   func() bool
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -577,7 +581,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		// keep none only report what they move.
 		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
 			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
-		if share.Serve {
+		if share.Serve && !n.Here { // here only for now: it lends its cache, and keeps nothing for later
 			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
 		}
 		sharer.Share(ctx, share)
@@ -613,7 +617,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Final: cfg.Final, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)

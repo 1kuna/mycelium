@@ -502,6 +502,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// A worker can drop acknowledged attempts just before the planner
 	// grants their replacements. Keep the next check-in on the busy
 	// cadence even when this report itself writes no custody changes.
+	opened := !q.legacyPlacement && m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := !q.legacyPlacement && len(c.Attempts) < m.reported
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
@@ -515,7 +516,10 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	reply.Period = idlePeriod
-	if changed || fewerAttempts || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
+	// The plan this report asks for comes after this reply. A machine that
+	// just gained its first free core, as a new one does with its first full
+	// reading, returns for its share of the waiting work.
+	if changed || opened || fewerAttempts || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
 	}
 	reply.CustodyProofs = true
@@ -1585,6 +1589,9 @@ func (q decision) sleep(n contract.SleepNotice) error {
 					a.Released = true
 				}
 				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil, nil)
+			}
+			if n.Gone && a.Machine == n.Machine {
+				q.releaseAttempt(w, w.attempt(id), nil)
 			}
 		}
 		return nil

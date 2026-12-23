@@ -1001,6 +1001,9 @@ type SleepNotice struct {
 	// the machine has woken since. Workers before these fields send neither.
 	Delivery uint64 `json:"delivery,omitempty"`
 	Round    uint64 `json:"round,omitempty"`
+	// Gone says the machine's access has ended for good. It can never confirm
+	// that its processes stopped, so nothing waits for it to.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.

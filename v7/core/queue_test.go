@@ -1434,7 +1434,7 @@ func TestLogSpansAndQueueMove(t *testing.T) {
 	must(t, send(4, "\xa9\n"))
 	logs, err := e.q.Logs(e.ctx, r.Job, 0)
 	if err != nil || len(logs) != 2 || logs[0].Text+logs[1].Text != "café\n" {
-		t.Fatalf("logs %q %v", logs, err)
+		t.Fatalf("logs %+v %v", logs, err)
 	}
 	for machine, session := range map[string]string{"m1": "s1", "unknown": ""} {
 		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s2", PreviousSession: "s1", Round: 3})
