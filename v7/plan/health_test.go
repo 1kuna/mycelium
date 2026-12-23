@@ -14,7 +14,6 @@ func TestCapacityActionsUseOtherwiseRunnableRoutes(t *testing.T) {
 	memory.Sample.Owner.Personal = true
 	memory.Sample.Pools[0].FreeBytes = 3 * gb
 	memory.Sample.Pools[0].ReserveBytes = 2 * gb
-	memory.Sample.Pools[0].OwnersPeakBytes = 20 * gb
 	disk := node("disk", 8, 32)
 	disk.Sample.Disk[0].RoomBytes = 2 * gb
 	port := node("port", 8, 32, card{"xpu:0", "xpu", 24})

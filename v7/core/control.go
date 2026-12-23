@@ -584,7 +584,7 @@ func (q decision) setHostProfile(r contract.HostOff) (contract.HostState, error)
 		if sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
 			return p.Name == "ram" && p.Ceiling() > 0
 		}) {
-			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the owner peak and reserves")
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the reserves")
 		}
 	}
 	if err := q.change(func(w *txn) error {
