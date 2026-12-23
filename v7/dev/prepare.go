@@ -72,27 +72,37 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 	}
 
 	live := filepath.Join(n.CacheRoot, "environments")
+	var lock *os.File
+	for {
+		if lock, err = env.LockPrepared(live); err == nil {
+			break
+		}
+		if !localfs.LockBusy(err) {
+			return err
+		}
+		if !cfg.Adopted {
+			return errors.New("another preparation or a starting worker holds the prepared environments")
+		}
+		// The new worker holds them from before it checks in until it has moved them.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	defer lock.Close()
 	if cfg.Adopted {
 		var failures error
 		for _, r := range recipes {
-			if dir, bytes, err := env.CheckImage(ctx, live, r); err == nil {
-				reportImage(cfg.Out, r, dir, bytes, "in the worker's cache")
-			} else if errors.Is(err, fs.ErrNotExist) {
+			dir, bytes, err := env.FindImage(live, r)
+			if err != nil {
 				failures = errors.Join(failures, fmt.Errorf("environment %s is not in the worker's cache, so its next job builds it. The worker's log says why", r.Key))
-			} else {
-				failures = errors.Join(failures, fmt.Errorf("environment %s: %w", r.Key, err))
+				continue
 			}
+			reportImage(cfg.Out, r, dir, bytes, "in the worker's cache")
 		}
 		return failures
 	}
-	lock, err := env.LockPrepared(live)
-	if err != nil {
-		if localfs.LockBusy(err) {
-			return errors.New("another preparation or a starting worker holds the prepared environments")
-		}
-		return err
-	}
-	defer lock.Close()
 	prepared := env.PreparedRoot(live)
 	home, _ := os.UserHomeDir()
 	hidden, credentials := hiddenPaths(home, n)

@@ -444,8 +444,9 @@ already using, and again when a deploy resumes before the queue has upgraded.
 
 - The images go to `project-wheels/prepared` in the worker's environment
   cache. A worker started from the old release never lists, evicts or writes
-  that folder. The new worker checks the images and moves them into its cache
-  as it starts. The driver then runs `myce prepare --adopted NAME@VERSION...`.
+  that folder. The new worker takes other jobs while it checks each image and
+  moves it into its cache. A job that needs one checks that image first. The
+  driver runs `myce prepare --adopted NAME@VERSION...`, which waits for all of them.
   If one didn't arrive, it says so, records `environments_ready: false` in the
   receipt and exits 1. The release stays live, and the first job that needs that
   environment waits for a build.

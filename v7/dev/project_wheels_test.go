@@ -20,6 +20,7 @@ import (
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/runtime"
 )
 
@@ -201,6 +202,14 @@ entries:
 	if err != nil || !os.SameFile(before, after) || second.EnvironmentView == nil ||
 		second.EnvironmentView.Method != first.EnvironmentView.Method || !slices.Equal(first.RetainedArtifacts, second.RetainedArtifacts) {
 		t.Fatalf("repeat wheel image receipt: %+v, image status: %v", second, err)
+	}
+	// Python wrote to each job's view, never to the image.
+	vs, err := env.Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir, _, err := env.CheckImage(ctx, filepath.Join(root, "workers", "fake-1", "cache", "environments"), vs[0].Environment.SelectImage()); err != nil || dir != image {
+		t.Fatalf("the image changed after jobs used it: %s, %v", dir, err)
 	}
 	other := spec
 	other.Project = "beta"

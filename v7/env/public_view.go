@@ -510,7 +510,8 @@ func setImageHome(tree, root string) error {
 	}
 	// Images share files by hard link, so replace this one.
 	tmp := path + ".myce-home"
-	if err := os.WriteFile(tmp, homed, info.Mode().Perm()); err != nil {
+	// The digest covers the mode, and this process's umask can differ from the build's.
+	if err := errors.Join(os.WriteFile(tmp, homed, 0600), os.Chmod(tmp, info.Mode().Perm())); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

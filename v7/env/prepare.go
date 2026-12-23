@@ -3,12 +3,10 @@ package env
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -36,33 +34,39 @@ func LockPrepared(root string) (*os.File, error) {
 	return f, nil
 }
 
-// CheckImage finds a built environment under its key, and for a Python image
-// compares every file with what its build published. It returns
-// fs.ErrNotExist when this release would build the environment.
-func CheckImage(ctx context.Context, root string, r contract.EnvironmentRecipe) (dir string, bytes uint64, err error) {
+// FindImage finds a built environment under its key without reading its
+// files. It returns fs.ErrNotExist when this release would build it.
+func FindImage(root string, r contract.EnvironmentRecipe) (dir string, bytes uint64, err error) {
+	dir, m, err := findImage(root, r)
+	return dir, m.Bytes, err
+}
+
+func findImage(root string, r contract.EnvironmentRecipe) (string, marker, error) {
 	for _, parent := range append(EnvironmentEntryParents(root), filepath.Join(ProjectWheelCache(root), envsDir)) {
 		dir := filepath.Join(parent, r.Key)
-		m, err := readMarker(dir)
-		if err != nil || !m.matches(r) {
-			continue
+		if m, err := readMarker(dir); err == nil && m.matches(r) {
+			return dir, m, nil
 		}
-		if r.IsolatedImage() {
-			if err := checkImageTree(ctx, dir, m); err != nil {
-				return dir, 0, err
-			}
-		}
-		return dir, m.Bytes, nil
 	}
-	return "", 0, fs.ErrNotExist
+	return "", marker{}, fs.ErrNotExist
+}
+
+// CheckImage is FindImage that also compares every file of a Python image
+// with what its build published.
+func CheckImage(ctx context.Context, root string, r contract.EnvironmentRecipe) (dir string, bytes uint64, err error) {
+	dir, m, err := findImage(root, r)
+	if err == nil && r.IsolatedImage() {
+		err = checkImageTree(ctx, dir, m)
+	}
+	return dir, m.Bytes, err
 }
 
 // DamagedImage reports an image whose files changed since it was built.
 func DamagedImage(err error) bool { return errors.Is(err, errDamagedImage) }
 
-// adoptPrepared moves the images prepared for this release into the cache.
-// Both are on one volume, so each is a rename.
-// A failure costs a rebuild, so it never stops the worker.
-func (c *Cache) adoptPrepared(ctx context.Context) {
+// claimPrepared takes the images prepared for this release from any other
+// process. AdoptPrepared moves them into the cache.
+func (c *Cache) claimPrepared(ctx context.Context) {
 	from := PreparedRoot(c.root)
 	if !exists(from) {
 		return
@@ -72,66 +76,87 @@ func (c *Cache) adoptPrepared(ctx context.Context) {
 		log.Printf("worker: prepared environments left in place: %v", err)
 		return
 	}
-	defer lock.Close()
 	prepared := newCacheAt(from, nil, c.run, c.clock)
 	prepared.public = newCacheAt(filepath.Join(from, publicCacheDir), nil, c.run, c.clock)
 	prepared.project = newCacheAt(ProjectWheelCache(from), nil, c.run, c.clock)
 	// A preparation that was killed can leave a volume mounted here.
-	err = prepared.RecoverBuilds(ctx)
-	err = errors.Join(err, c.public.adopt(ctx, prepared.public), c.project.adopt(ctx, prepared.project))
+	if err := prepared.RecoverBuilds(ctx); err != nil {
+		log.Printf("worker: prepared environments left in place: %v", errors.Join(err, lock.Close()))
+		return
+	}
+	c.preparedLock, c.public.prepared, c.project.prepared = lock, prepared.public, prepared.project
+}
+
+// AdoptPrepared moves every image claimed at startup into the cache. Reading
+// them can take minutes, so the worker already takes other work, and a launch
+// that needs one of them adopts it first. A failure costs a rebuild.
+func (c *Cache) AdoptPrepared(ctx context.Context) {
+	if c.preparedLock == nil {
+		return
+	}
+	defer c.preparedLock.Close()
+	err := errors.Join(c.public.adoptAll(ctx), c.project.adoptAll(ctx))
 	if err == nil {
-		err = os.RemoveAll(from)
+		err = os.RemoveAll(PreparedRoot(c.root))
 	}
 	if err != nil {
 		log.Printf("worker: prepared environments left in place: %v", err)
 	}
 }
 
-func (c *Cache) adopt(ctx context.Context, prepared *Cache) error {
-	entries, err := os.ReadDir(filepath.Join(prepared.root, envsDir))
+func (c *Cache) adoptAll(ctx context.Context) error {
+	entries, err := os.ReadDir(filepath.Join(c.prepared.root, envsDir))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	// Launches wait for this, so read the images side by side.
-	damage := make([]error, len(entries))
-	var wg sync.WaitGroup
-	for i, entry := range entries {
-		if m, err := readMarker(prepared.envDir(entry.Name())); err == nil && m.IsolatedBuild && m.currentBuild() {
-			wg.Go(func() { damage[i] = checkImageTree(ctx, prepared.envDir(m.Key), m) })
-		}
-	}
-	wg.Wait()
 	var failures error
-	for i, entry := range entries {
-		key := entry.Name()
-		src, dst := prepared.envDir(key), c.envDir(key)
-		m, err := readMarker(src)
-		if err != nil || m.Key != key || !m.IsolatedBuild || !m.currentBuild() {
-			continue
-		}
-		if damage[i] != nil {
-			failures = errors.Join(failures, fmt.Errorf("environment %s: %w", short(key), damage[i]))
-			continue
-		}
-		if old, err := readMarker(dst); err == nil && old.Key == key && old.currentBuild() && checkImageTree(ctx, dst, old) == nil {
-			continue
-		}
-		if exists(dst) {
-			failures = errors.Join(failures, c.removeEnvironment(key))
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+	for _, entry := range entries {
+		unlock, err := c.lockKeyContext(ctx, entry.Name())
+		if err != nil {
 			return errors.Join(failures, err)
 		}
-		if err := setImageHome(src, dst); err != nil {
-			failures = errors.Join(failures, err)
-			continue
-		}
-		if err := c.publishEnvironment(ctx, src, func() error { return os.Rename(src, dst) }); err != nil {
-			failures = errors.Join(failures, err)
-			continue
-		}
-		failures = errors.Join(failures, c.recordBytes(key, prepared.measuredBytes(key)))
-		log.Printf("worker: environment %s was prepared before this release", short(key))
+		failures = errors.Join(failures, c.adopt(ctx, entry.Name()))
+		unlock()
 	}
 	return failures
+}
+
+// adopt moves one prepared image into the cache if this release can use it.
+// Both are on one volume, so it is a rename. It requires the key lock.
+func (c *Cache) adopt(ctx context.Context, key string) error {
+	if c.prepared == nil {
+		return nil
+	}
+	src, dst := c.prepared.envDir(key), c.envDir(key)
+	m, err := readMarker(src)
+	if err != nil || m.Key != key || !m.IsolatedBuild || !m.currentBuild() {
+		return nil
+	}
+	if err := checkImageTree(ctx, src, m); DamagedImage(err) {
+		log.Printf("worker: prepared environment %s dropped: %v", short(key), err)
+		return os.RemoveAll(src)
+	} else if err != nil {
+		return err
+	}
+	if old, err := readMarker(dst); err == nil && old.Key == key && old.currentBuild() {
+		if err := checkImageTree(ctx, dst, old); err == nil || !DamagedImage(err) {
+			return err
+		}
+	}
+	if exists(dst) {
+		if err := c.removeEnvironment(key); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
+	}
+	if err := setImageHome(src, dst); err != nil {
+		return err
+	}
+	if err := c.publishEnvironment(ctx, src, func() error { return os.Rename(src, dst) }); err != nil {
+		return err
+	}
+	log.Printf("worker: environment %s was prepared before this release", short(key))
+	return c.recordBytes(key, c.prepared.measuredBytes(key))
 }

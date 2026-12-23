@@ -81,6 +81,9 @@ type Cache struct {
 	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
+	prepared     *Cache   // images this release prepared before it took over
+	preparedLock *os.File // held until AdoptPrepared has moved them
+
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
 	viewMu      sync.Mutex // serializes capability proofs

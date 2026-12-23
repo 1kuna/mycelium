@@ -42,9 +42,19 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 	busy.Close()
 
 	c := worker()
-	if err := c.RecoverBuilds(t.Context()); err != nil {
-		t.Fatal(err)
+	if err := c.RecoverBuilds(t.Context()); err != nil || !exists(before.project.envDir(project.Key)) {
+		t.Fatalf("starting the worker waited for its images: %v", err)
 	}
+	// A launch that needs an image doesn't wait for the others, or build.
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: project, CacheOnly: true})
+	if err != nil {
+		t.Fatalf("a launch would build a prepared image: %v", err)
+	}
+	c.Release(act.Key)
+	if exists(c.public.envDir(public.Key)) {
+		t.Fatal("the launch waited for another image")
+	}
+	c.AdoptPrepared(t.Context())
 	for _, r := range []contract.EnvironmentRecipe{public, project} {
 		dir, _, err := CheckImage(t.Context(), root, r)
 		if err != nil {
@@ -93,14 +103,18 @@ func TestDamagedImageIsNeitherReadyNorAdopted(t *testing.T) {
 			if _, _, err := CheckImage(t.Context(), PreparedRoot(root), r); !DamagedImage(err) {
 				t.Fatalf("a damaged image is ready: %v", err)
 			}
-			if err := c.RecoverBuilds(t.Context()); err != nil || exists(c.public.envDir(r.Key)) {
-				t.Fatalf("the worker took a damaged image: %v", err)
+			if err := c.RecoverBuilds(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true}); err == nil {
+				t.Fatal("a launch took a damaged image")
+			}
+			c.AdoptPrepared(t.Context())
+			if exists(c.public.envDir(r.Key)) || exists(PreparedRoot(root)) {
+				t.Fatal("the worker kept a damaged image")
 			}
 
 			// A good copy replaces a damaged one in the worker's cache.
-			if err := os.RemoveAll(before.public.envDir(r.Key)); err != nil {
-				t.Fatal(err)
-			}
 			writeTestImage(t, before.public, r.Key)
 			if err := damage(writeTestImage(t, c.public, r.Key)); err != nil {
 				t.Fatal(err)
@@ -108,6 +122,7 @@ func TestDamagedImageIsNeitherReadyNorAdopted(t *testing.T) {
 			if err := c.RecoverBuilds(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			c.AdoptPrepared(t.Context())
 			if _, _, err := CheckImage(t.Context(), root, r); err != nil {
 				t.Fatalf("the worker kept its damaged image: %v", err)
 			}

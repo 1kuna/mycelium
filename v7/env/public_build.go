@@ -196,7 +196,18 @@ func (c *Cache) acquireImage(ctx context.Context, req contract.EnvRequest, logs 
 	if err := ctx.Err(); err != nil {
 		return marker{}, false, err
 	}
-	if m, err := readMarker(c.envDir(key)); err == nil && m.matches(req.Recipe) && m.IsolatedBuild && m.WheelRecordsChecked {
+	cached := func() (marker, bool) {
+		m, err := readMarker(c.envDir(key))
+		return m, err == nil && m.matches(req.Recipe) && m.IsolatedBuild && m.WheelRecordsChecked
+	}
+	m, ok := cached()
+	if !ok {
+		if err := c.adopt(ctx, key); err != nil {
+			fmt.Fprintf(logs, "environment %s: prepared image not used: %v\n", short(key), err)
+		}
+		m, ok = cached()
+	}
+	if ok {
 		c.hold(key)
 		c.offerImage(req.Recipe, m)
 		return m, true, nil
@@ -218,7 +229,7 @@ func (c *Cache) acquireImage(ctx context.Context, req contract.EnvRequest, logs 
 		c.hold(key)
 		return m, false, nil
 	}
-	m, err := c.buildIsolated(ctx, req, logs)
+	m, err = c.buildIsolated(ctx, req, logs)
 	if err != nil {
 		var pending *BuildCleanupPending
 		if errors.As(err, &pending) {
@@ -312,7 +323,7 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	err := errors.Join(c.public.recoverWheelBuilds(ctx), c.public.clearShares())
 	if c.project != nil {
 		err = errors.Join(err, c.project.recoverWheelBuilds(ctx), c.project.clearShares())
-		c.adoptPrepared(ctx)
+		c.claimPrepared(ctx)
 	}
 	return err
 }

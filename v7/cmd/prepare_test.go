@@ -102,12 +102,18 @@ variants:
 		t.Fatalf("a damaged image is ready: %q", out)
 	}
 
-	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
-		PublicImages: env.PublicImageRoot(live), PrivateWheelCache: env.ProjectWheelCache(live)})
-	cache := env.NewWithProjectWheels(live, files.NewSweeper(0), runner, nil, nil)
-	if err := cache.RecoverBuilds(t.Context()); err != nil {
-		t.Fatal(err)
+	start := func() contract.Environments {
+		t.Helper()
+		runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
+			PublicImages: env.PublicImageRoot(live), PrivateWheelCache: env.ProjectWheelCache(live)})
+		cache := env.NewWithProjectWheels(live, files.NewSweeper(0), runner, nil, nil)
+		if err := cache.RecoverBuilds(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		go cache.(*env.Cache).AdoptPrepared(t.Context())
+		return cache
 	}
+	cache := start()
 	if out := prepare("--adopted"); !strings.HasPrefix(out, key) || !strings.Contains(out, "in the worker's cache") {
 		t.Fatalf("after the switch: %q", out)
 	}
@@ -131,10 +137,14 @@ variants:
 		t.Fatal(err)
 	}
 	own := filepath.Join(root, "own")
-	for _, argv := range [][]string{{filepath.Join(dir, "venv", "bin", "python"), "-c", "import docopt, pygments"},
-		{filepath.Join(dir, "venv", "bin", "python"), "-m", "venv", "--without-pip", own}, {filepath.Join(own, "bin", "python"), "-c", "import json"}} {
+	for _, argv := range [][]string{{filepath.Join(dir, "venv", "bin", "python"), "-B", "-c", "import docopt, pygments"},
+		{filepath.Join(dir, "venv", "bin", "python"), "-B", "-m", "venv", "--without-pip", own}, {filepath.Join(own, "bin", "python"), "-c", "import json"}} {
 		if out, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput(); err != nil {
 			t.Fatalf("%q: %v\n%s", argv, err, out)
 		}
+	}
+	start()
+	if out := prepare(); !strings.HasPrefix(out, key) || !strings.Contains(out, "already present: "+dir) {
+		t.Fatalf("after use and a restart: %q", out)
 	}
 }

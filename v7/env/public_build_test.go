@@ -88,6 +88,10 @@ func writeTestImage(t *testing.T, c *Cache, key string) string {
 	t.Helper()
 	dir := c.envDir(key)
 	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+dir+"/python/cpython-3.12/bin\n"), 0600)
+	// A build can run under a wider umask than the worker's.
+	if err := os.Chmod(filepath.Join(dir, "venv", "pyvenv.cfg"), 0666); err != nil {
+		t.Fatal(err)
+	}
 	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), []byte("fixture"), 0700)
 	mustWrite(t, filepath.Join(dir, "venv", "lib", "python3.12", "site-packages", "fixture.py"), []byte("value = 1\n"), 0600)
 	tree, err := imageTree(t.Context(), dir)

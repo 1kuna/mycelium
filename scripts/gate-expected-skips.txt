@@ -11,5 +11,6 @@ linux TestWarmPublicImageRefreshesLastUsed/private_view a volume that can clone 
 any TestEphemeralSourceImageReuse public downloads
 any TestInterruptedSourceBuildIsNotReused public downloads
 any TestIsolatedUVSourceBuild public downloads
+any TestPrepareBeforeSwitch a systemd user unit and public downloads; the build-volume job runs it with both
 any TestNativeRegistryWheelSelection public downloads
 any TestPixiBuild pixi and public downloads

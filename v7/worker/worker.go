@@ -658,6 +658,13 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
+	if cache, ok := w.cfg.Envs.(interface{ AdoptPrepared(context.Context) }); ok {
+		w.wg.Go(func() {
+			cache.AdoptPrepared(logs)
+			w.requestSample() // reports what it adopted
+			w.poke()
+		})
+	}
 	if w.wheelViewProbe != nil {
 		w.wg.Go(func() { w.wheelViewLoop(logs) })
 	}

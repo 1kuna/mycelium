@@ -526,12 +526,12 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// arrived compiled carry a source time the published copy won't have.
 	phase("compile")
 	python := filepath.Join(image, "venv", "bin", "python")
-	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-qq", "-f", "-j", "0",
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-q", "-f", "-j", "0",
 		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil {
 		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
 			return marker{}, err
 		}
-		fmt.Fprintf(logs, "environment %s: some files have no bytecode\n", short(r.Key))
+		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
 	}
 	phase("verify")
 	free, _, err := localfs.Usage(volume)
@@ -636,7 +636,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 const compileImage = `import compileall, multiprocessing, sys
 if __name__ == "__main__":
     multiprocessing.set_start_method("spawn")
-    sys.exit(not compileall.main())`
+    if not compileall.main():
+        print("the files named above have no bytecode")`
 
 // startImage passes when the interpreter finds its standard library and the
 // environment's packages.
