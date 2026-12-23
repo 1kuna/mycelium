@@ -14,9 +14,6 @@ import (
 // route is one way a job can run: one variant on one machine.
 type route struct {
 	peers         int // predicted co-runners for a measured single-device route
-	fill          []uint8
-	greedy        *bool
-	available     []uint8
 	residentBlock bool
 	failedSets    map[string]bool // exact collective checks at the selected width
 	verifiedSets  [][]string      // only these sets may start a verified multi-card job
@@ -1178,108 +1175,90 @@ func clearlyBetter(a, b cost) bool {
 	return false
 }
 
-// best takes the routes no other route is clearly better than, and breaks
-// the tie by today's order. why says what decided it.
+// best takes the pick of the routes, unless another route no worse for this
+// job lets more waiting work start in rank order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
-	// Preserve ranked starts before comparing measured contention costs.
-	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
-		return r.startable() && r.est.DeviceTiming.Shared > 0
-	}) {
-		least := math.MaxInt
-		for _, r := range rs {
-			least = min(least, r.j.v.Refused[r.m.v.ID])
-		}
-		if p.shadowRoom == nil {
-			p.indexShadow()
-		}
-		best := map[bool][]uint8{}
-		for _, r := range rs {
-			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
-				continue
-			}
-			if !p.greedyFillsPrefix(r) {
-				r.fill = p.assignedFill(r)
-			}
-			if fill := r.fill; slices.Compare(fill, best[r.backfill]) > 0 {
-				best[r.backfill] = fill
-			}
-		}
-		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
-			return r.startable() && r.j.v.Refused[r.m.v.ID] == least &&
-				slices.Compare(r.fill, best[r.backfill]) < 0
-		})
-		if len(kept) == 1 {
-			return kept[0], "starts more work in rank order"
-		}
-		rs = kept
+	b, why := p.pick(rs)
+	if b == nil || !b.startable() || len(rs) == 1 {
+		return b, why
 	}
-	return p.pick(rs, p.tieKey)
+	// Starting more ranked work comes before a measured sharing cost.
+	measured := slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.est.DeviceTiming.Shared > 0 })
+	rivals := slices.DeleteFunc(p.contenders(rs, measured), func(r *route) bool {
+		return r == b || !r.startable() || r.backfill != b.backfill
+	})
+	if len(rivals) == 0 {
+		return b, why
+	}
+	later := p.startable(b.j)
+	most, full := p.fill(b, later, nil)
+	if full {
+		return b, why
+	}
+	kept := []*route{b}
+	for _, r := range rivals {
+		bits, _ := p.fill(r, later, most)
+		switch slices.Compare(bits, most) {
+		case 1:
+			most, kept = bits, []*route{r}
+		case 0:
+			kept = append(kept, r)
+		}
+	}
+	if kept[0] == b {
+		return b, why
+	}
+	b, _ = p.pick(kept)
+	return b, "starts more work in rank order"
 }
 
-func (p *pass) pick(rs []*route, tie func(a, b *route) (int, string)) (*route, string) {
-	if len(rs) == 0 {
-		return nil, ""
-	}
-	if len(rs) == 1 {
-		return rs[0], "only route"
-	}
+// contenders drops routes that refused this job more often than another did.
+// Unless slower is set, it also drops those another route clearly beats.
+func (p *pass) contenders(rs []*route, slower bool) []*route {
 	costs := make([]cost, len(rs))
-	leastRefusals := math.MaxInt
+	least := math.MaxInt
 	for i, r := range rs {
 		costs[i] = p.cost(r)
-		leastRefusals = min(leastRefusals, r.j.v.Refused[r.m.v.ID])
+		least = min(least, r.j.v.Refused[r.m.v.ID])
 	}
-	var b *route
-	dominated := 0
+	var out []*route
 	for i, r := range rs {
-		if r.j.v.Refused[r.m.v.ID] > leastRefusals {
-			continue
+		beaten := r.j.v.Refused[r.m.v.ID] > least
+		for k, o := range rs {
+			beaten = beaten || !slower && k != i && o.j.v.Refused[o.m.v.ID] == least && clearlyBetter(costs[k], costs[i])
 		}
-		beaten := false
-		for k := range rs {
-			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
-				beaten = true
-				break
-			}
-		}
-		if beaten {
-			dominated++
-			continue
-		}
-		if b == nil {
-			b = r
-		} else if c, _ := tie(r, b); c < 0 {
-			b = r
+		if !beaten {
+			out = append(out, r)
 		}
 	}
-	switch {
-	case dominated == len(rs)-1:
+	return out
+}
+
+func (p *pass) pick(rs []*route) (*route, string) {
+	switch len(rs) {
+	case 0:
+		return nil, ""
+	case 1:
+		return rs[0], "only route"
+	}
+	left := p.contenders(rs, false)
+	b := slices.MinFunc(left, p.tie)
+	if len(left) == 1 {
 		return b, "expected first to an accepted result"
 	}
-	why := "tie"
-	for _, r := range rs {
-		if r != b && r.j.v.Refused[r.m.v.ID] == leastRefusals {
-			if c, name := tie(b, r); c < 0 && name != "" {
-				why = "tie: " + name
-				break
+	for _, r := range left {
+		if r != b {
+			if c, name := p.placementTie(b, r); c < 0 && name != "" {
+				return b, "tie: " + name
 			}
 		}
 	}
-	return b, why
+	return b, "tie"
 }
 
 func (p *pass) tie(a, b *route) int {
-	c, _ := p.tieKey(a, b)
+	c, _ := p.placementTie(a, b)
 	return c
-}
-
-func (p *pass) tieKey(a, b *route) (int, string) {
-	if a.startable() && b.startable() && a.backfill == b.backfill {
-		if c := p.compareFill(a, b); c != 0 {
-			return c, "starts more work in rank order"
-		}
-	}
-	return p.placementTie(a, b)
 }
 
 // Preserve scarce machines, prefer warm routes, and use an idle card before
