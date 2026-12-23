@@ -758,8 +758,11 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func newPlanQueue(f command.Facts) *Queue {
-	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+func newPlanQueue(f command.Facts, places contract.Planner) *Queue {
+	if places == nil {
+		places = plan.New()
+	}
+	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: places, Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 	return q
 }
@@ -773,7 +776,7 @@ func loadPlanHistory(q *Queue, h planHistory) {
 }
 
 func (e *executor) controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
-	q := newPlanQueue(f)
+	q := newPlanQueue(f, e.places)
 	q.legacyPlacement = !e.returned
 	p, h := state.image(q), state.history
 	loadPlanHistory(q, h)

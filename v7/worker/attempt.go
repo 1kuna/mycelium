@@ -768,7 +768,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 	}
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
+		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
 		}
 	}
@@ -780,6 +780,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
 		Dirs:            a.dirs,
+		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),
@@ -1643,6 +1644,14 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		cached = cached && adopted
 	}
 	return out, cached, nil, nil
+}
+
+func collects(l *contract.Launch) []string {
+	names := slices.Collect(maps.Keys(l.Outputs))
+	for _, k := range l.KeepOnFailure {
+		names = append(names, filepath.ToSlash(k.Path))
+	}
+	return names
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath

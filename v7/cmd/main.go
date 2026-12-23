@@ -23,13 +23,16 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/body"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
+	"mycelium/v7/follow"
 	"mycelium/v7/install"
+	"mycelium/v7/one"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -39,6 +42,12 @@ import (
 var version = "dev"
 
 func main() {
+	one.Reexec()
+	body.Reexec()
+	if body.IsGuest() {
+		one.Guest()
+		return
+	}
 	cli.Version, dev.Version, install.Version = version, version, version
 	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -109,6 +118,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == follow.Command:
+			return follow.Main(args[1:])
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):
@@ -246,7 +257,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
+	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
@@ -287,7 +298,8 @@ func queueRole(args []string) error {
 	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
-	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil), install.Attached(q.Queue)
+	o.Bodies = api.NewBodies()
+	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, o.Bodies.Remove), install.Attached(q.Queue)
 	handler := q.HandlerWith(o)
 
 	errs := make(chan error, 3)

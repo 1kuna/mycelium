@@ -46,6 +46,7 @@ type Options struct {
 	Attach          http.Handler                                                            // /api/attach/* (package install)
 	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
 	Dev             http.Handler                                                            // /api/dev/* in myce dev only
+	Bodies          *Bodies                                                                 // who lends, when a caller outside must withdraw one
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
 	Queue           string      // this queue's own ID (contract.QueueHeader)
@@ -65,19 +66,23 @@ const maxBody = contract.RequestBodyLimit
 
 // Handler serves every route. q is the queue authority, b the file store.
 func Handler(q contract.Queue, b contract.Blobs, o Options) http.Handler {
-	s := &server{q: q, blobs: b.Handler(), o: o, mux: http.NewServeMux(), hub: &hub{q: q}, dest: parseAllow(o.NotifyAllow)}
+	if o.Bodies == nil {
+		o.Bodies = NewBodies()
+	}
+	s := &server{bodies: o.Bodies, q: q, blobs: b.Handler(), o: o, mux: http.NewServeMux(), hub: &hub{q: q}, dest: parseAllow(o.NotifyAllow)}
 	s.routes()
 	return s
 }
 
 type server struct {
-	q     contract.Queue
-	blobs http.Handler
-	o     Options
-	mux   *http.ServeMux
-	hub   *hub
-	dest  destinations
-	prog  progress
+	bodies *Bodies
+	q      contract.Queue
+	blobs  http.Handler
+	o      Options
+	mux    *http.ServeMux
+	hub    *hub
+	dest   destinations
+	prog   progress
 
 	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
@@ -86,7 +91,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"

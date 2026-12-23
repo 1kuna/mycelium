@@ -26,6 +26,7 @@ type executor struct {
 
 	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
 	returned        bool
+	places          contract.Planner   // the returned member's; nil keeps the replicated planner
 	startupEdits    map[paged.Key]bool // held by the returned member's writer
 	observations    atomic.Pointer[observationPrefix]
 	finished        finishedJobs
@@ -221,7 +222,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
-	a.returned = e.returned
+	a.returned, a.places = e.returned, e.places
 	if recipes := e.importedRecipes.Load(); recipes != nil {
 		a.importedRecipes = *recipes
 	}

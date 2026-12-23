@@ -1,0 +1,369 @@
+//go:build !windows
+
+package follow
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/gob"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/body"
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/procenv"
+)
+
+// Lend is what this machine gives to jobs that run elsewhere.
+type Lend struct {
+	Machine string
+	State   string   // where its identity and what it learned stay
+	Open    []string // besides the system: environments, and folders its owner opened to jobs
+	Hidden  []string
+	Envs    contract.Environments
+	Version string
+	Report  func(context.Context, contract.Body) error
+}
+
+type donor struct {
+	Lend
+	key     string
+	tools   env.ToolProbe
+	program struct {
+		sync.Once
+		data []byte
+		sha  string
+		err  error
+	}
+	mu sync.Mutex
+}
+
+// system is where Linux keeps programs and what they need. Nothing personal
+// belongs there, and what its owner closed to others stays closed.
+var system = []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/var/lib", "/var/cache"}
+
+// empty folders exist everywhere, and what this machine has in them is its
+// own business: a guest has its own processes, devices and temporary files.
+var empty = []string{"/proc", "/sys", "/dev", "/tmp", "/run", "/var/tmp", "/home", "/root", "/mnt"}
+
+// Serve answers for this machine's tools and environments until ctx ends.
+func Serve(ctx context.Context, l Lend) error {
+	id, err := body.LoadIdentity(filepath.Join(l.State, "donor.json"))
+	if err != nil {
+		return err
+	}
+	ln, err := id.Listen()
+	if err != nil {
+		return err
+	}
+	d := &donor{Lend: l, key: id.Key, tools: env.NativeToolProbe()}
+	m := http.NewServeMux()
+	m.HandleFunc(routeTools, d.about)
+	m.HandleFunc(routePrepare, d.prepare)
+	m.HandleFunc(routeRelease, d.release)
+	m.HandleFunc(routeList, d.list)
+	m.HandleFunc(routeFetch, d.fetch)
+	m.HandleFunc(routeHot, d.hot)
+	m.HandleFunc(routeUsed, d.used)
+	m.HandleFunc(routeProgram, d.send)
+	m.HandleFunc(routeDisk, d.disk)
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		given, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(given), []byte(d.key)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		m.ServeHTTP(w, r)
+	})}
+	context.AfterFunc(ctx, func() { srv.Close() })
+	go func() {
+		b := contract.Body{Machine: l.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH, Donor: true, Port: ln.Addr().(*net.TCPAddr).Port, Pin: id.Pin, Key: id.Key}
+		for failing := false; ; {
+			err := l.Report(ctx, b)
+			if err != nil && !failing && ctx.Err() == nil {
+				log.Printf("follow: not announced: %v", err)
+			}
+			failing = err != nil
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.BodyPeriod):
+			}
+		}
+	}()
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func ask(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := gob.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(v); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func answer(w http.ResponseWriter, v any) {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(v); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write(b.Bytes())
+}
+
+func (d *donor) about(w http.ResponseWriter, r *http.Request) {
+	var q env.ToolCheck
+	if !ask(w, r, &q) {
+		return
+	}
+	d.load()
+	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Uname: uname(), Program: d.program.sha}
+	a.Groups, _ = os.Getgroups()
+	a.Tools = d.tools.Versions(r.Context(), q)
+	for name := range a.Tools {
+		if p := d.where(name); p == "" || !d.open(p) {
+			delete(a.Tools, name) // found here, but not for others to read
+		}
+	}
+	answer(w, a)
+}
+
+func (d *donor) where(name string) string {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if p := filepath.Join(dir, name); d.runs(p) {
+			real, _ := filepath.EvalSymlinks(p)
+			return real
+		}
+	}
+	return ""
+}
+
+func (d *donor) runs(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
+}
+
+func (d *donor) load() {
+	d.program.Do(func() {
+		p, err := os.Executable()
+		if err == nil {
+			d.program.data, err = os.ReadFile(p)
+		}
+		sum := sha256.Sum256(d.program.data)
+		d.program.sha, d.program.err = hex.EncodeToString(sum[:]), err
+	})
+}
+
+func (d *donor) send(w http.ResponseWriter, _ *http.Request) {
+	d.load()
+	if d.program.err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write(d.program.data)
+}
+
+// extent is a part of a new disk that isn't zero.
+type extent struct {
+	Off  int64
+	Data []byte
+}
+
+// disk answers with an empty file system. It is as large as anyone could need
+// and takes only the room that is written to.
+func (d *donor) disk(w http.ResponseWriter, r *http.Request) {
+	es, err := newDisk(r.Context(), d.State)
+	if err != nil {
+		log.Printf("follow: no disk for a guest: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	answer(w, es)
+}
+
+func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
+	var q prepareAsk
+	if !ask(w, r, &q) {
+		return
+	}
+	var out bytes.Buffer
+	act, err := d.Envs.Prepare(r.Context(), contract.EnvRequest{Recipe: q.Recipe, Target: q.Target, Isolation: q.Isolation, CacheOnly: q.CacheOnly, SharedHost: true, Lent: true, Logs: &out})
+	p := prepared{Key: act.Key, Dir: act.Dir, Env: act.Env, Log: out.String()}
+	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
+		act.CloseViews()
+		d.Envs.Release(act.Key)
+		err = cause("needs_unsupported", "its environment is a layered image, which can't follow a job yet")
+	}
+	if err != nil {
+		p.Err = err.Error()
+		var c *contract.CauseError
+		if errors.As(err, &c) {
+			p.Cause = &c.Cause
+		}
+	}
+	answer(w, p)
+}
+
+func (d *donor) release(w http.ResponseWriter, r *http.Request) {
+	var keys []string
+	if ask(w, r, &keys) {
+		d.Envs.Release(keys...)
+		answer(w, true)
+	}
+}
+
+// open reports whether p may be read from elsewhere. Someone on their way to
+// an open folder may pass through the ones above it.
+func (d *donor) open(p string) bool {
+	for _, h := range d.Hidden {
+		if body.Under(p, h) {
+			return false
+		}
+	}
+	return slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }) || d.lent(p)
+}
+
+func (d *donor) lent(p string) bool {
+	return slices.ContainsFunc(d.Open, func(s string) bool { return body.Under(p, s) })
+}
+
+func (d *donor) above(p string) bool {
+	return slices.ContainsFunc(slices.Concat(system, d.Open), func(s string) bool { return body.Under(s, p) })
+}
+
+func (d *donor) list(w http.ResponseWriter, r *http.Request) {
+	var p string
+	if ask(w, r, &p) {
+		answer(w, d.listing(p))
+	}
+}
+
+func (d *donor) listing(p string) *body.Listing {
+	p = filepath.Clean(p)
+	l := &body.Listing{Seq: 1, Ents: map[string]*body.Meta{}}
+	if slices.Contains(empty, p) && !d.above(p) {
+		return l
+	}
+	if !d.open(p) && !d.above(p) {
+		l.Err = 2
+		return l
+	}
+	es, err := os.ReadDir(p)
+	if err != nil {
+		l.Err = errno(err)
+		return l
+	}
+	for _, e := range es {
+		q := filepath.Join(p, e.Name())
+		m := body.Lstat(q)
+		if m == nil || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+			continue
+		}
+		l.Ents[e.Name()] = m
+	}
+	return l
+}
+
+// readable also asks what the owner allows everyone, outside what this
+// worker made itself.
+func (d *donor) readable(p string, m *body.Meta) bool {
+	return m != nil && m.Regular() && d.open(p) && (d.lent(p) || m.Mode&0o004 != 0)
+}
+
+func (d *donor) fetch(w http.ResponseWriter, r *http.Request) {
+	var q fetchAsk
+	if ask(w, r, &q) {
+		answer(w, d.blob(filepath.Clean(q.Path), q.Off))
+	}
+}
+
+func (d *donor) blob(p string, off int64) (b body.Blob) {
+	real, err := filepath.EvalSymlinks(filepath.Dir(p)) // no way round through a link
+	if err != nil {
+		b.Err = err.Error()
+		return
+	}
+	p = filepath.Join(real, filepath.Base(p))
+	m := body.Lstat(p)
+	if !d.readable(p, m) {
+		b.Err = "not lent: " + p
+		return
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		b.Err = err.Error()
+		return
+	}
+	defer f.Close()
+	b.Data = make([]byte, min(body.Chunk, max(m.Size-off, 0)))
+	if _, err := f.ReadAt(b.Data, off); err != nil && err != io.EOF {
+		b.Err = err.Error()
+	}
+	if b.Sig = m.Sig(); body.Lstat(p).Sig() != b.Sig {
+		b.Err = "changed while being read: " + p
+	}
+	return
+}
+
+func (d *donor) memory(kind string) string {
+	sum := sha256.Sum256([]byte(kind))
+	return filepath.Join(d.State, "used", hex.EncodeToString(sum[:])+".json")
+}
+
+func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
+	var kind string
+	if !ask(w, r, &kind) {
+		return
+	}
+	h := hot{Dirs: map[string]*body.Listing{}}
+	b, _ := os.ReadFile(d.memory(kind))
+	_ = json.Unmarshal(b, &h.Files)
+	for _, p := range h.Files {
+		for dir := filepath.Dir(p); h.Dirs[dir] == nil; dir = filepath.Dir(dir) {
+			h.Dirs[dir] = d.listing(dir)
+		}
+	}
+	answer(w, h)
+}
+
+func (d *donor) used(w http.ResponseWriter, r *http.Request) {
+	var q usedAsk
+	if !ask(w, r, &q) {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := d.memory(q.Kind)
+	var had []string
+	b, _ := os.ReadFile(p)
+	_ = json.Unmarshal(b, &had)
+	all := slices.Compact(slices.Sorted(slices.Values(append(had, q.Files...))))
+	all = slices.DeleteFunc(all, func(p string) bool { return !d.readable(p, body.Lstat(p)) })
+	b, _ = json.Marshal(all)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
+		tmp := p + "." + strconv.Itoa(os.Getpid())
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, p)
+		}
+	}
+	answer(w, true)
+}

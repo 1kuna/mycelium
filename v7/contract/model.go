@@ -115,6 +115,8 @@ type Inventory struct {
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
+
+	Forms []string `json:"forms,omitempty"` // derived forms this worker can run (Form.Kind)
 }
 
 const NoRetainedData = "no-retained-data"
@@ -179,6 +181,8 @@ type ExecutionLane struct {
 	RAMPool         string            `json:"ram_pool,omitempty"`
 	ExclusiveGPU    bool              `json:"exclusive_gpu,omitempty"`
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
+	// From is the machine whose tools and environments follow the job here.
+	From string `json:"from,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
@@ -220,6 +224,9 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")
@@ -231,6 +238,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Network || v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // the guest has no network
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
@@ -379,6 +389,10 @@ type Sample struct {
 	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
 	Owner         OwnerPresence    `json:"owner"`
 	Attempts      []AttemptReading `json:"attempts,omitempty"`
+
+	Stall   StallSense    `json:"stall,omitzero"`
+	Devices []DeviceSense `json:"devices,omitempty"`
+	Fill    Fill          `json:"fill,omitzero"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -479,6 +493,12 @@ type AttemptReading struct {
 	Quiet      time.Duration `json:"quiet,omitempty"`
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
+
+	Cores   float64            `json:"cores,omitempty"`   // cores used over the last interval
+	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
+	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
+	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
+	Movable string             `json:"movable,omitempty"` // cheapest safe way off this machine; "" means it must not be stopped
 }
 
 // ---- Learning ----------------------------------------------------------
@@ -517,6 +537,8 @@ type Variant struct {
 
 	// Keep incompatible variants in place for grants persisted by older queues.
 	PlatformConflict bool `json:"-"`
+
+	Form *Form `json:"form,omitempty"` // nil: as the author wrote it
 }
 
 // Observation records one ended attempt or one completed background build.
@@ -866,6 +888,9 @@ func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -891,9 +916,10 @@ func (v Variant) MissingBeforeGrant(ephemeral bool, m *MachineView, ready []stri
 	return nil
 }
 
-// VariantKey is the stable variant identity: "os/arch/platform/cards".
+// VariantKey is the stable variant identity: "os/arch/platform/cards", then
+// the form if nobody wrote it, so its times, sizes and failures are its own.
 func VariantKey(v Variant) string {
-	return v.Target.OS + "/" + v.Target.Arch + "/" + v.Target.Platform + "/" + itoa(v.Cards)
+	return v.Target.OS + "/" + v.Target.Arch + "/" + v.Target.Platform + "/" + itoa(v.Cards) + v.Form.key()
 }
 
 // VariantKeyOn is the variant key of v as it runs on a machine of kind k,
@@ -920,6 +946,7 @@ type Estimate struct {
 	// answer during a first trial must not create a second submission.
 	Superseded   Comparisons   `json:"-"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
+	Sharing      Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
@@ -929,10 +956,15 @@ type Estimate struct {
 	PeakHost     uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
 	HostSource   MemorySource  `json:"-"`
 	CardSource   MemorySource  `json:"-"`
+	HostPast     uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+	FetchRate    float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
+
+	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
+	Refused string `json:"refused,omitempty"` // why this form can never run this work here
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1040,6 +1072,7 @@ type Opening struct {
 	PeakCard   uint64
 	CardSource MemorySource
 	Since      time.Time
+	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string
 	Variant    int
@@ -1126,7 +1159,20 @@ type RunningAttempt struct {
 
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
 	StopFor   string    `json:"-"` // waiter that already requested this release
+
+	Guessed  bool   `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
+	Trial    bool   `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
+	CanPause bool   `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
+	Paused   bool   `json:",omitempty"` // it is stopped in place now
+	CanMove  string `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
+	StaysWhy string `json:",omitempty"` // why CanMove is ""
+	StopTo   string `json:",omitempty"` // machine a stop in progress is carrying it to
 }
+
+const (
+	MoveProgram = "program" // frozen whole and carried on
+	MoveSaves   = "saves"   // continues from its own checkpoint
+)
 
 // JobView is one schedulable job as the planner sees it.
 // LaunchFailure ties a failed launch to the worker evidence it ran against.
@@ -1207,6 +1253,8 @@ type JobView struct {
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
+
+	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 }
 
 // PinnedOff reports a placement field that keeps the job off this slot.
@@ -1515,6 +1563,13 @@ type Plan struct {
 	PrewarmDemand  map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
 	Prewarm        map[string]*EnvironmentRecipe     // one ranked recipe per worker
 	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+
+	// Paused is a wanted state, not an event: attempt -> the job it makes
+	// room for, "" for pressure. An attempt left out runs.
+	Paused map[AttemptRef]string `json:"-"`
+	// Trials run an unproven form on capacity nothing else wants. Each is
+	// checked against the job's normal result and never delivered.
+	Trials []Start `json:",omitempty"`
 }
 
 // PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
@@ -1542,6 +1597,7 @@ const (
 	MemoryWhole     MemorySource = "whole_device"
 	MemoryMinimum   MemorySource = "minimum"
 	MemoryHardLimit MemorySource = "hard_limit"
+	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
 type Start struct {
@@ -1579,6 +1635,7 @@ const (
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
 	StopPause    StopCause = "pause" // myce pause --yield
+	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 
 type Stop struct {
@@ -1589,6 +1646,8 @@ type Stop struct {
 	For   string        // job ID the room is for, if any
 
 	Replacement bool `json:"-"` // this stop makes room around an overdue release
+
+	To string `json:",omitempty"` // where it should carry on; its own machine means give the memory back and continue here later
 }
 
 // Fence keeps room on one machine for a named head until its start.
@@ -1616,6 +1675,22 @@ type IdleSlot struct {
 // Planner is the pure placement function (package plan).
 type Planner interface {
 	Plan(s Snapshot) Plan
+}
+
+// Deliverer is a planner that also rechecks its own grants.
+type Deliverer interface {
+	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
+}
+
+// Delivery tests planned starts and builds, in grant order, against the
+// check-in that would deliver them, and charges those that still fit.
+type Delivery interface {
+	IncludePeer(MachineView)
+	ReservePeer(Start)
+	Check(Start) (lacks string, disk bool)
+	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
+	CanStage(j JobView, recipe string) bool
+	AdmitPreparation(openings []string, recipe string, disk uint64) bool
 }
 
 func itoa(n int) string {
