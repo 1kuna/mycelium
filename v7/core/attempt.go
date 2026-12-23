@@ -57,6 +57,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" && cause.Code == contract.CauseLaunchBusy {
 			launchWait, outcome = true, contract.OutcomePlanned
+		} else if cause.Code == contract.CauseContactLost {
+			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
 	ended := w.now

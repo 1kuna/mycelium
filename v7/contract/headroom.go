@@ -79,6 +79,8 @@ func (e Exit) ResourceError() error {
 		return syscall.ENOSPC
 	case e.OOM || e.Cause != nil && e.Cause.Code == CauseMemoryHeadroom:
 		return syscall.ENOMEM
+	case e.Cause != nil && e.Cause.Code == CauseContactLost:
+		return &CauseError{Cause: *e.Cause}
 	}
 	return nil
 }

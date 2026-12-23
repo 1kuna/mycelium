@@ -428,6 +428,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				}
 				return w.stillInContact()
 			}
+			spec.StartBefore = w.contactEnds
 			spec.AuthorizeStart = func(handoff func() error) error {
 				if err := w.awaitContact(a.launchCtx, a.ref); err != nil {
 					return err
@@ -900,6 +901,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		return handoff()
 	}
+	spec.StartBefore = w.contactEnds
 	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
