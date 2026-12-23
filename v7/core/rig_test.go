@@ -62,6 +62,11 @@ func (r *rig) open(t *testing.T) {
 	}
 	r.env.open()
 	q := r.env.q
+	// Plan only when the test says so, not whenever the scheduler gets to it.
+	q.wg.Wait()
+	q.mu.Lock()
+	q.planning = true
+	q.mu.Unlock()
 	r.Queue, r.closeQueue = q, func() { must(t, q.Close()) }
 }
 
@@ -86,14 +91,21 @@ func (r *rig) plan(t *testing.T) {
 }
 
 // react lets the queue plan for what it was just told. The plain engine
-// plans on its own; the paged one plans at its next tick.
+// plans at once if that asked for a plan; the paged one at its next tick.
 func (r *rig) react(t *testing.T) {
 	t.Helper()
 	if r.returned {
 		must(t, r.Tick(t.Context()))
 		return
 	}
-	r.env.q.wg.Wait()
+	q := r.env.q
+	q.mu.Lock()
+	asked := q.dirty
+	q.dirty = false
+	q.mu.Unlock()
+	if asked {
+		must(t, q.planPass())
+	}
 }
 
 func (r *rig) queue(t *testing.T, s contract.Spec) contract.Job {
