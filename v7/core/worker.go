@@ -766,6 +766,14 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(a)
 		return &d, false
 	}
+	if a.CanMove != r.CanMove || a.StaysWhy != r.StaysWhy {
+		a = w.attempt(id)
+		a.CanMove, a.StaysWhy = r.CanMove, r.StaysWhy
+	}
+	if r.StaysWhy != "" && !r.Stopping && alive && (a.Stop != nil && a.Stop.Save && !mustEnd(a.Stop.Cause) || a.Stop == nil && !a.WorkerStopAt.IsZero()) {
+		a = w.attempt(id)
+		w.withdrawStop(a)
+	}
 	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
 	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
@@ -901,6 +909,25 @@ func stopDirective(a *store.Attempt) *contract.Directive {
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
 	}
 	return nil
+}
+
+// mustEnd: these stops end an attempt whether or not its work can be saved.
+func mustEnd(c contract.StopCause) bool {
+	return c == contract.StopCancel || c == contract.StopMemory || c == contract.StopSplit
+}
+
+// withdrawStop takes back a stop that found the work can't be saved. The attempt runs on
+// where it is, and its view says why it stays.
+func (w *txn) withdrawStop(a *store.Attempt) {
+	a.Stop, a.ReleaseBy, a.Replacement, a.MemoryAtStop = nil, time.Time{}, nil, nil
+	a.WorkerStop, a.WorkerStopAt, a.WorkerStopGrace, a.WorkerSaveProgress = "", time.Time{}, 0, contract.SaveProgress{}
+	if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+		j = w.job(j.ID)
+		if j.State == contract.StateStopping {
+			j.State = contract.StateRunning
+		}
+		w.note(j.ID, "stays on "+a.Machine+": "+a.StaysWhy)
+	}
 }
 
 // releaseAttempt records exact release before settlement so cancellation
@@ -1553,12 +1580,20 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 }
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
+	program := contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
+	if s := q.jobs[p.Ref.Job].Spec; program && !s.Resumable && !s.SavesWhole() {
+		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
+	}
 	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
+			Program:     program,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
+		if j.Checkpoint.Whole() {
+			w.dropSave(j.Checkpoint)
+		}
 		if !contract.WrittenKey(a.VariantKey) {
 			j.FormSave = &store.FormSave{Checkpoint: c, Form: a.VariantKey, Version: q.machineForms(a.Machine)}
 		} else if j.Checkpoint = &c; j.FormSave != nil && j.FormSave.Generation <= c.Generation {
@@ -1814,6 +1849,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
+		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
+			l.SavesWhole = s.SavesWhole() && !ephemeral && j.NoGuest == "" && v.Form == nil
+		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target
 		}

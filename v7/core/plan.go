@@ -369,7 +369,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
+		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		v.Trial = j.Trial != nil
@@ -381,6 +381,9 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		}
 	} else {
 		v.ForecastStart = a.ForecastStart
+	}
+	if v.CanMove, v.StaysWhy = a.CanMove, a.StaysWhy; v.CanMove == contract.MoveProgram {
+		v.Resumable, v.LastSave = true, q.clock.Now() // stopping it loses nothing
 	}
 	v.Guessed = guessed(a)
 	if a.Stop != nil {
@@ -512,7 +515,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	if s := j.FormSave; s != nil {
 		v.FormSave = &contract.FormSave{Form: s.Form, Targets: q.resumeTargets(j, &s.Checkpoint, v.Variants)}
 	}
-	v.NoGuest = j.NoGuest
+	v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
@@ -836,6 +839,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
+	carried := wj.CarryTo == st.Machine
 	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
@@ -844,7 +848,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
-		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, GrantedAt: w.now,
 	}
 	if _, refused := wj.DiskRetries[st.Machine]; refused {
 		a.DiskRoom = m.sample.FreeRoom()
@@ -896,7 +900,7 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	if wa == nil || wa.Class == "production" && priorityStop(sp.Cause) {
 		return
 	}
-	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
 		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)

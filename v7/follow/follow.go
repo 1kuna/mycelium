@@ -47,6 +47,7 @@ const (
 	routeProgram = "/follow/program"
 	routeDisk    = "/follow/disk"
 	routeKernel  = "/follow/kernel"
+	routeFreezer = "/follow/freezer"
 )
 
 type prepareAsk struct {
@@ -77,10 +78,12 @@ type about struct {
 	Version  string
 	Base     map[string]string // its own part of a job's environment
 	UID, GID int
+	Umask    int // what its jobs start with
 	Groups   []int
 	Host     string
 	Program  string // digest
 	Kernel   string // digest, empty without one
+	Freezer  string // digest, empty without one
 	Tools    map[string]string
 }
 
@@ -326,16 +329,18 @@ type Plan struct {
 	Collect []string // what comes back from there
 	Notes   string   // the file it reports progress in
 	Saves   string   // the folder it saves in, which outlives the guest
+	Save    string   // where the whole job may be saved, "" if it may not
 	Disk    string
 	Network bool
 	CPUs    int
 	Limit   uint64 // the most memory it may have, 0 for what is free
 }
 
-// folder is one of this machine's that the job sees under the same name: read
-// from here, written on the guest's disk.
+// folder is one of this machine's as the job sees it: read from here, written
+// on the guest's disk.
 type folder struct {
-	Path string
+	Path string   // here
+	Seen string   // by the job, which may have started on another machine
 	Own  bool     // the job's to write in
 	Only []string // what of it the job may see, everything when empty
 }

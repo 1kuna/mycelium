@@ -693,6 +693,45 @@ that has just started. The worker logs it and lends nothing if it was built
 otherwise. Sign a Mac build with `deploy/guest.entitlements`, as the deploy
 script does, or that Mac runs no Linux jobs.
 
+### Move jobs while they run
+
+An ordinary ARM Linux CPU job can leave its machine without starting over. The
+queue has the whole program put away, with its memory and files, and it carries
+on where it was on another machine. The program needs no change. It happens when
+a machine is told to stop lending with `myce leave --now`, or when the planner
+needs its room for work that ranks higher.
+
+It is off until a machine is told to take part, with `myce install --moves-jobs`
+(`"moves_jobs": true`) beside `--linux-guests`. Such a machine runs these jobs in
+a guest from the start, on Linux too.
+
+Give the donor two more files and restart its worker. Macs fetch the first from
+it. Build `criu.cpio` with [this script](../deploy/guest-freezer.sh), and take
+`firecracker` 1.19 for ARM Linux from its
+[releases](https://github.com/firecracker-microvm/firecracker/releases). The
+donor's worker account needs access to `/dev/kvm`.
+
+```sh
+install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
+install -m 755 firecracker STATE_ROOT/follow/firecracker
+```
+
+- A job stays where it is when it uses the network, `io_uring` or a GPU, or
+  leaves processes running in the background. When putting it away fails, it
+  runs on, and `myce status` says why it stays.
+- A program only wakes on a processor that has every feature the first one
+  showed it. Guests hide the features that only some machines have.
+- A save holds the program's memory, its environment variables and the files it
+  opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are
+  never saved this way. Mark private work with one of those.
+- A machine with an owner's memory reserve (`myce host profile`) keeps nothing
+  of its jobs, so they stay there.
+- A save that takes more than half as long to send as the job ran there is
+  dropped, since starting from the save before is quicker. So a job of a few
+  seconds starts over rather than moves.
+- The queue keeps only the newest save, and deletes it after the job ends.
+- If a save can't be used, the job starts from the beginning.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

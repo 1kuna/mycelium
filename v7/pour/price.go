@@ -485,6 +485,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "production needs its tools on the machine itself", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
+	case j.Frozen && (v.Form != nil || !slices.Contains(lane.Sandbox, contract.SandboxMoves)):
+		return "it was put away while it ran, and this machine can't wake such jobs", ""
 	case v.Form != nil && v.Form.Check && j.Class == "production":
 		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):

@@ -296,7 +296,7 @@ func generationNumber(name string) (int64, bool) {
 
 // RestoreDiskBytes budgets the generation's files and both atomic markers.
 func RestoreDiskBytes(dir string, l contract.Launch) (uint64, error) {
-	if !l.Resumable || l.Resume == nil {
+	if l.Resume == nil {
 		return 0, nil
 	}
 	budget, err := localfs.NewWriteBudget(dir)
@@ -343,7 +343,7 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !l.Resumable || l.Resume == nil {
+	if l.Resume == nil {
 		return nil
 	}
 	cp := *l.Resume

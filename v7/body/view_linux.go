@@ -31,9 +31,13 @@ type View struct {
 }
 
 // Mount puts a view of home at dir/m, with changes collected in dir/u. dir must
-// be on a filesystem that supports overlay's attributes.
-func Mount(dir string, home Home) (*View, error) {
-	v := &View{home: home, dirs: map[string]*Listing{}}
+// be on a filesystem that supports overlay's attributes. known is what the job
+// has been told in an earlier guest: whatever changed since, it goes on seeing that.
+func Mount(dir string, home Home, known map[string]*Listing) (*View, error) {
+	v := &View{home: home, dirs: maps.Clone(known)}
+	if v.dirs == nil {
+		v.dirs = map[string]*Listing{}
+	}
 	for _, d := range []string{"/f", "/m", "/u", "/w"} {
 		if err := os.MkdirAll(dir+d, 0o755); err != nil {
 			return nil, err
@@ -56,6 +60,21 @@ func Mount(dir string, home Home) (*View, error) {
 		return nil, fmt.Errorf("view: overlay: %w", err)
 	}
 	return v, nil
+}
+
+// Dirs is every folder as the view has shown it.
+func (v *View) Dirs() map[string]*Listing {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return maps.Clone(v.dirs)
+}
+
+// Leave takes the view down once nothing uses it, and keeps what it collected.
+func (v *View) Leave(dir string) error {
+	if err := unix.Unmount(dir+"/m", 0); err != nil {
+		return err
+	}
+	return v.fuse.Unmount()
 }
 
 // Close takes the view down.

@@ -491,6 +491,7 @@ type ProcessSpec struct {
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
+	Save         string      // folder where the whole job may be saved, and may be waiting; "" if that isn't allowed
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job

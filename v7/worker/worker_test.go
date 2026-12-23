@@ -5923,3 +5923,46 @@ func TestUnchangedDemandStaysProtected(t *testing.T) {
 		}
 	}
 }
+
+// A frozen program can be far larger than the work in it. Its save is dropped
+// once sending it costs more than the work, but never because the queue is away.
+func TestASaveWorthLessThanSendingItIsDropped(t *testing.T) {
+	h := makeHarness(t)
+	h.publish = func(_ contract.AttemptRef, dir, _ string) Publisher {
+		return slowPublisher{fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}}
+	}
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false)
+	proc.exit(contract.Exit{})
+	h.until(func() bool { return slices.Contains(h.ev.all(), "sending") }, false)
+	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+	h.api.mu.Lock()
+	h.api.offline = true
+	h.api.mu.Unlock()
+	h.cycle()
+	h.clock.Advance(2 * time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	if results() != 0 {
+		t.Fatal("it gave up while the queue was away")
+	}
+	h.api.mu.Lock()
+	h.api.offline = false
+	h.api.mu.Unlock()
+	h.until(func() bool { return results() == 1 }, true)
+	if r := h.api.results[0]; r.Outcome != contract.OutcomePlanned || r.StopKind != contract.StopLeave {
+		t.Fatalf("result: %+v", r)
+	}
+}
+
+type slowPublisher struct{ fakePublisher }
+
+func (p slowPublisher) Final(ctx context.Context) error {
+	p.ev.add("sending")
+	<-ctx.Done()
+	return ctx.Err()
+}

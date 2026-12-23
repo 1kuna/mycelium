@@ -401,7 +401,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 	defer cancel(nil)
 	d := serveFor(ctx, Lend{State: base + "/state", Open: []string{at + "/envs"}})
 	d.Body.URL = lines(t, f, d.Body.URL)
-	p := Plan{Kind: "k", Roots: []string{at + "/envs/a"}, Dir: at + "/start", Cache: at + "/cache", Known: base + "/known", Folders: []folder{{Path: at + "/work", Own: true}}}
+	p := Plan{Kind: "k", Roots: []string{at + "/envs/a"}, Dir: at + "/start", Cache: at + "/cache", Known: base + "/known", Folders: []folder{{Path: at + "/work", Seen: at + "/work", Own: true}}}
 	launch := contract.Launch{Outputs: map[string]string{"seen.txt": "", "changed.txt": "", "same.txt": "", "made/": "", "ma*/deep/*": ""}}
 
 	if err := f.turn(true); err != nil {
@@ -421,7 +421,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 		return
 	}
 	srv := rpc.NewServer()
-	if err := srv.RegisterName("Files", &files{s, 2}); err != nil {
+	if err := srv.RegisterName("Files", &files{s, nil, 2}); err != nil {
 		t.Fatal(err)
 	}
 	mac, guest := net.Pipe()
@@ -433,7 +433,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 	var mu sync.Mutex
 	q := begin{Own: []string{at + "/work"}, Bring: slices.Collect(maps.Keys(launch.Outputs)), Saves: "/saves", Theirs: "1",
 		Child: body.Child{Path: "/bin/sh", Argv: []string{"sh", "-c", looks}, Cwd: "/", Umask: 0o022, Host: "h", Env: []string{"PATH=/usr/bin:/bin", "WORK=" + at + "/work", "ENV=" + at + "/envs/a", "SAVE=/saves"}}}
-	home := &donorFiles{rpc.NewClient(guest), base + "/shared"}
+	home := &donorFiles{c: rpc.NewClient(guest), shared: base + "/shared"}
 	in := room{base + "/shared", base + "/disk"}
 	end, _, err := in.run(home, q, gob.NewDecoder(orders), func(m said) {
 		if m.Out != nil {
@@ -441,7 +441,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 			out.Write(m.Out.Data)
 			mu.Unlock()
 		}
-	})
+	}, &said{})
 	for _, m := range []string{"/job/m", "/job/f"} {
 		_ = syscall.Unmount(base+"/disk"+m, syscall.MNT_DETACH)
 	}

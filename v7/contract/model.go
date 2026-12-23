@@ -232,6 +232,10 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 // SandboxGuest marks a lane that runs each job in a guest of its own.
 const SandboxGuest = "guest"
 
+// SandboxMoves marks a lane whose guests can put a running job away whole, and
+// wake one that was put away elsewhere (NodeConfig.MovesJobs).
+const SandboxMoves = "moves"
+
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
@@ -1324,6 +1328,7 @@ type JobView struct {
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget // where its last save as written may resume (resume_compatibility); nil: anywhere
 	FormSave      *FormSave         `json:",omitempty"` // a rebuilt form's own save, which that form goes on from instead
+	Frozen        bool              `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	NoGuest       string            `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt

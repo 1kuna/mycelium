@@ -537,11 +537,11 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	}, nil
 }
 
-// A released attempt can still fence the scarce host for the job it yielded to,
-// and knows where it meant its work to carry on.
+// A released attempt can still fence the scarce host for the job it yielded to, and
+// knows where it meant its work to carry on.
 func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
 	j := entry.job
-	if j.PlannedStops == 0 || j.Attempt == 0 {
+	if j.PlannedStops == 0 && j.Checkpoint == nil || j.Attempt == 0 {
 		return entry, nil
 	}
 	a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})

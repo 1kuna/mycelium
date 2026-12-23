@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -151,6 +152,7 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
+	answered          atomic.Int64    // lastCheckin, for those that hold no lock
 	heard             bool            // the latest check-in was confirmed, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
@@ -1032,6 +1034,7 @@ func (w *worker) cycle(ctx context.Context) {
 			return
 		}
 		w.lastCheckin, w.heard = w.clock.Now(), true
+		w.answered.Store(w.lastCheckin.UnixNano())
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -1050,6 +1053,7 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	} else {
 		w.lastCheckin, w.heard = w.clock.Now(), true
+		w.answered.Store(w.lastCheckin.UnixNano())
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
@@ -1621,7 +1625,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	read := make([]attemptFiles, len(live))
 	for i, a := range live {
 		read[i].progress = readProgress(a.dirs, w.clock.Now())
-		if a.launch.Resumable {
+		if a.keeps() {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}

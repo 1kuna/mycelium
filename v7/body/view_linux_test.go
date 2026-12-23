@@ -67,7 +67,7 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	if err := syscall.Mkfifo(work+"/pipe", 0o600); err != nil {
 		t.Fatal(err)
 	}
-	v, err := Mount(room, here{})
+	v, err := Mount(room, here{}, nil)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -103,6 +103,61 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	}
 	if _, e := run("cat pipe", 0); e.Why == "" {
 		t.Error("a pipe that nobody here writes to was taken for an answer")
+	}
+}
+
+// A job that moved keeps every file it knew, whatever happened at home
+// meanwhile, and no two of its files are ever taken for one.
+func TestFilesStayThemselvesAfterAMove(t *testing.T) {
+	asRoot(t)
+	home := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(home+"/"+n, []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look := func(known map[string]*Listing) (string, map[string]*Listing) {
+		room := t.TempDir()
+		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
+			t.Skip(err)
+		}
+		defer syscall.Unmount(room, syscall.MNT_DETACH)
+		v, err := Mount(room, here{}, known)
+		if err != nil {
+			t.Skip(err)
+		}
+		defer v.Close(room)
+		var out strings.Builder
+		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", "stat -c '%n %i %s %Y' *"}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: home, Umask: 0o022, Host: "there",
+			Emit: func(o Out) { out.Write(o.Data) }, Started: func(func(syscall.Signal)) {}})
+		if e.Code != 0 || e.Why != "" {
+			t.Fatalf("%s, %+v", out.String(), e)
+		}
+		return out.String(), v.Dirs()
+	}
+	before, known := look(nil)
+	// Home gives the numbers of files that are gone to others.
+	for _, n := range []string{"a", "b"} {
+		if err := os.Remove(home + "/" + n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"b", "a", "d"} {
+		if err := os.WriteFile(home+"/"+n, []byte("other "+n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, _ := look(known)
+	if after != before {
+		t.Errorf("before the move:\n%safter it:\n%s", before, after)
+	}
+	seen := map[string]bool{}
+	for l := range strings.Lines(after) {
+		if f := strings.Fields(l); seen[f[1]] {
+			t.Errorf("two files have one number:\n%s", after)
+		} else {
+			seen[f[1]] = true
+		}
 	}
 }
 
@@ -146,7 +201,7 @@ func TestWhatIsKeptBackEndsTheJob(t *testing.T) {
 			t.Skip(err)
 		}
 		defer syscall.Unmount(room, syscall.MNT_DETACH)
-		v, err := Mount(room, keepsBack{})
+		v, err := Mount(room, keepsBack{}, nil)
 		if err != nil {
 			t.Skip(err)
 		}
@@ -232,7 +287,7 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 			t.Skip(err)
 		}
-		v, err := Mount(room, c.home)
+		v, err := Mount(room, c.home, nil)
 		if err != nil {
 			t.Skip(err)
 		}
