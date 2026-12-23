@@ -315,7 +315,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
-          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          ./scripts/build-personal-windows.ps1 -Version $version -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
           "MYCE_MSI_VERSION=$version" >> $env:GITHUB_ENV
       - name: Inspect the built MSI and install the previous release
         if: matrix.check == 'msi'
