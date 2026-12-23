@@ -25,6 +25,7 @@ import (
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -34,6 +35,9 @@ import (
 // all build from these, so a dev session runs exactly the pieces the fleet
 // runs, with its own clock, inventory, listener and shutdown policy.
 
+// planners are the ways a queue can decide what runs where.
+var planners = map[string]func() contract.Planner{"": plan.New, "pour": pour.New}
+
 // QueueConfig is one queue node.
 type QueueConfig struct {
 	DB          string // the queue database
@@ -42,6 +46,8 @@ type QueueConfig struct {
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
+	Planner     string        // "pour" for the new planner
+	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
 }
@@ -77,7 +83,19 @@ type QueueNode struct {
 
 // NewQueue opens the queue database and its configured file store.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
+	newPlanner := planners[cfg.Planner]
+	if newPlanner == nil {
+		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
+	}
 	local := filepath.Dir(cfg.DB)
+	var watch func(contract.Snapshot, contract.Plan)
+	if cfg.Shadow != "" {
+		beside := planners[cfg.Shadow]
+		if beside == nil {
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+		}
+		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+	}
 	if err := cfg.FileStore.validate(local); err != nil {
 		return nil, err
 	}
@@ -153,7 +171,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 			return findings
 		},
-		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), Watch: watch, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,

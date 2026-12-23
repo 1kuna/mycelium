@@ -529,3 +529,23 @@ func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 		t.Fatalf("changed hardware inherited contention: %+v", d)
 	}
 }
+
+// Device faults are counted by whether the card was shared. A command that
+// failed by itself, or a run nobody watched, says nothing about the card.
+func TestSharingCountsDeviceFaults(t *testing.T) {
+	s := &State{}
+	alone, shared := time.Duration(0), time.Minute
+	for _, o := range []contract.Observation{
+		{Outcome: contract.OutcomeAccepted, DeviceOverlap: &alone},
+		{Outcome: contract.OutcomeAccepted, DeviceOverlap: &shared},
+		{Outcome: contract.OutcomeHostFault, DeviceOverlap: &shared},
+		{Outcome: contract.OutcomeJobFault, DeviceOverlap: &shared},
+		{Outcome: contract.OutcomeHostFault},
+	} {
+		o.Run, o.Variant = time.Hour, "linux/amd64/xpu/1"
+		s.foldSharing(&o)
+	}
+	if got, want := s.Clone().Sharing["xpu"], (contract.Sharing{Alone: 1, Shared: 2, SharedFaults: 1}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}

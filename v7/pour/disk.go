@@ -1,0 +1,170 @@
+package pour
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// disk is what a machine may still write. State and cache can be two roots
+// of one volume, so each charge is summed per volume. Copies share their maps.
+type disk struct {
+	state, cache string // volume IDs
+	vols         map[string]vol
+	have         map[string]bool   // cache keys already there
+	coming       map[string]uint64 // cache keys being written, at their largest size
+	private      map[contract.AttemptRef]uint64
+}
+
+type vol struct {
+	free, most, spent uint64
+	unsettled         bool // its writes are not all accounted for yet
+}
+
+// writes is what one start adds. Shared content is charged once per machine.
+type writes struct {
+	state, cache uint64
+	shared       map[string]uint64
+}
+
+func newDisk(m *contract.MachineView) disk {
+	d := disk{vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}}
+	var least *contract.DiskVolume
+	for i := range m.Sample.Disk {
+		v := &m.Sample.Disk[i]
+		if v.StateRoot {
+			d.state = v.ID
+		}
+		if v.CacheRoot {
+			d.cache = v.ID
+		}
+		if least == nil || v.RoomBytes < least.RoomBytes {
+			least = v
+		}
+	}
+	// A worker that does not name its roots writes to its smallest volume.
+	if least != nil && d.state == "" && d.cache == "" {
+		d.state, d.cache = least.ID, least.ID
+	}
+	for _, v := range m.Sample.Disk {
+		on := vol{free: v.RoomBytes, most: v.LentBytes, unsettled: v.WritesUnpaired}
+		for _, w := range v.Writes {
+			on.spent = contract.AddBytes(on.spent, w.Remaining)
+			if w.Content != "" && v.ID == d.cache {
+				d.coming[w.Content] = contract.AddBytes(d.coming[w.Content], w.Peak)
+			} else if w.Content == "" && w.Owner.Job != "" && v.ID == d.state {
+				d.private[w.Owner] = contract.AddBytes(d.private[w.Owner], w.Peak)
+			}
+		}
+		d.vols[v.ID] = on
+	}
+	for _, k := range m.Cached {
+		d.have[k] = true
+	}
+	for _, k := range m.Ready {
+		d.have["env/"+k] = true
+	}
+	if m.PreparationKey != "" && m.PreparationBytes > 0 {
+		d = d.spend(writes{shared: map[string]uint64{"env/" + m.PreparationKey: m.PreparationBytes}})
+	}
+	return d
+}
+
+// writesOf is what j writes on m as v. a is its attempt when it already runs
+// there, and private is what that attempt has reserved so far.
+func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) writes {
+	d := j.PrivateDisk
+	growth := contract.AddBytes(max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch), contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	if a != nil && !a.Launching {
+		return writes{state: growth}
+	}
+	alone := isPrivate(j, v)
+	w := writes{shared: map[string]uint64{}}
+	share := func(key string, size uint64) { w.shared[key] = max(w.shared[key], size) }
+	switch s := j.SetupDisk; {
+	case s == nil:
+		w.state = d.InputBytes
+	case alone || !m.Inventory.RetainsData(0):
+		w.state = contract.AddBytes(s.Copies, s.UnkeyedCache)
+		for _, size := range s.Cache {
+			w.state = contract.AddBytes(w.state, size)
+		}
+	default:
+		w.state, w.cache = s.Copies, s.UnkeyedCache
+		for key, size := range s.Cache {
+			share(key, size)
+		}
+	}
+	recipe := func(r *contract.EnvironmentRecipe) {
+		if r == nil {
+			return
+		}
+		size := r.BuildDisk(m.BuildStaging)
+		if !v.ReusesRecipe(r, alone, m) {
+			w.state = contract.AddBytes(w.state, size)
+		} else if !slices.Contains(m.Ready, r.Key) {
+			share("env/"+r.Key, size)
+		}
+	}
+	recipe(v.Environment)
+	for i := range v.SidecarEnvironments {
+		recipe(&v.SidecarEnvironments[i])
+	}
+	w.state = contract.AddBytes(w.state-min(private, w.state), growth)
+	return w
+}
+
+func (d disk) added(w writes, id string) uint64 {
+	var n uint64
+	if id == d.state {
+		n = w.state
+	}
+	if id == d.cache {
+		n = contract.AddBytes(n, w.cache)
+		for key, size := range w.shared {
+			if !d.have[key] {
+				n = contract.AddBytes(n, size-min(size, d.coming[key]))
+			}
+		}
+	}
+	return n
+}
+
+// fits asks for room now, or with empty for room once everything else on
+// the machine is gone.
+func (d disk) fits(w writes, empty bool) bool {
+	for id, v := range d.vols {
+		n := d.added(w, id)
+		if empty && n > v.most || !empty && n > 0 && (v.unsettled || contract.AddBytes(v.spent, n) > v.free) {
+			return false
+		}
+	}
+	return len(d.vols) > 0
+}
+
+// short says what w lacks on the first volume it does not fit.
+func (d disk) short(w writes) string {
+	for _, id := range sortedKeys(d.vols) {
+		if v := d.vols[id]; d.added(w, id) > v.free-min(v.free, v.spent) {
+			return fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", d.added(w, id), v.free-min(v.free, v.spent))
+		}
+	}
+	return "waiting for its worker to account for writes under way"
+}
+
+func (d disk) spend(w writes) disk {
+	d.vols = maps.Clone(d.vols)
+	for id, v := range d.vols {
+		v.spent = contract.AddBytes(v.spent, d.added(w, id))
+		d.vols[id] = v
+	}
+	if len(w.shared) > 0 {
+		d.coming = maps.Clone(d.coming)
+		for key, size := range w.shared {
+			d.coming[key] = max(size, d.coming[key])
+		}
+	}
+	return d
+}
