@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -260,8 +261,9 @@ type Pool struct {
 	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
 	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
 	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
-	Pressure        bool   `json:"pressure,omitempty"`
-	LegacyDiscount  bool   `json:"-" yaml:"-"` // pre-upgrade free was already discounted
+	Pressure        bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning       bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	LegacyDiscount  bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -300,18 +302,32 @@ func (s Sample) WithInteractiveReserve(gb uint64) Sample {
 	return s
 }
 
+// RAMEvidence describes the reading behind a memory decision and the room
+// calculated from it, for the log.
+func (s Sample) RAMEvidence(room uint64, attempts int) string {
+	var ram Pool
+	if i := slices.IndexFunc(s.Pools, func(p Pool) bool { return p.Name == "ram" }); i >= 0 {
+		ram = s.Pools[i]
+	}
+	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
+		ram.FreeBytes, ram.ReclaimableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
+}
+
 // AdmissionReserve protects a burst of interactive use without moving the
 // worker's memory-stop threshold.
 func (p Pool) AdmissionReserve() uint64 {
 	return max(p.ReserveBytes, p.InteractiveReserveBytes)
 }
 
-// BlocksStart includes OS pressure, which can signal stalls even with room.
+// AtAdmissionReserve reports that no measured RAM is left for work to use.
+func (p Pool) AtAdmissionReserve() bool {
+	return p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes || p.AtReserve()
+}
+
+// BlocksStart holds new starts. Work that already holds a grant keeps its
+// room through Pressure and answers only to AtAdmissionReserve.
 func (p Pool) BlocksStart() bool {
-	if p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes {
-		return true
-	}
-	return p.AtReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
+	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
 // AdmissionCapacity is the hardware and owner limit before live usage.
@@ -454,6 +470,14 @@ type AttemptReading struct {
 	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
 	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
 	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
+
+	// Quiet is how long the running command has shown no sign of work: no
+	// disk or device activity, output, progress report or save, and under a
+	// twentieth of the CPU it used while working. 0 also means a signal the
+	// worker could not read, so silence is never assumed.
+	Quiet      time.Duration `json:"quiet,omitempty"`
+	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
+	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 }
 
 // ---- Learning ----------------------------------------------------------
@@ -523,6 +547,8 @@ type Observation struct {
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
+	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
+	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
 }
 
 // A failed command consumes a trial key but gives no output verdict.

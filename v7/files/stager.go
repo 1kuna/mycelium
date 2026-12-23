@@ -41,6 +41,7 @@ import (
 // and nothing has to remember to release it.
 type Stager struct {
 	private bool
+	public  *Stager // the machine's cache, where a private stager keeps public models
 	keeper  *Keeper
 	root    string
 	nas     string
@@ -112,6 +113,9 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 				return contract.Staged{}, err
 			}
 		}
+		if !l.NoRetainedData {
+			private.public = s
+		}
 		s = private
 	}
 	out := contract.Staged{Env: map[string]string{}}
@@ -164,6 +168,9 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 			continue
 		}
 		out.Env[contract.EnvModelPrefix+strings.ToUpper(name)] = path
+		if s.private && !strings.HasPrefix(path, s.root) {
+			out.SharedModels = append(out.SharedModels, model.Repo+"@"+model.Revision)
+		}
 	}
 	return out, errors.Join(findings...)
 }

@@ -34,7 +34,7 @@ func (p *pass) testCapacityRoute(j *job, vi int, m, on *machine, cause, action s
 	old := *m
 	*m = *on
 	defer func() { *m = old }()
-	r := p.routeNow(j, vi, m)
+	r := p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
 	if !r.startable() {
 		return
 	}
@@ -57,7 +57,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 		return
 	}
 	for vi := range j.v.Variants {
-		if ruleOut(j.v, &j.v.Variants[vi], m) != "" {
+		if p.template(j, vi, m).ruled != "" {
 			continue
 		}
 		withDisk, shortage := m.withDiskRoom(j.v, j.v.Variants[vi])

@@ -19,6 +19,7 @@ import (
 )
 
 func TestJournalReclaimsOutsideQueueLock(t *testing.T) {
+	t.Parallel()
 	// Check the mutex from inside the SQLite DELETE, including any
 	// accidental reclamation by the small queue commit that expires a pin.
 	var q *Queue
@@ -82,6 +83,7 @@ func TestJournalReclaimsOutsideQueueLock(t *testing.T) {
 // Measure the pre-copy phase on a writable standalone source. Once the
 // copies are bound, only the Raft log can supply new entries.
 func TestRehearsalCopy(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.submit(spec("run"))
 	ref := e.start("worker", "s")

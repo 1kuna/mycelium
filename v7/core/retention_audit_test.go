@@ -24,6 +24,7 @@ import (
 )
 
 func TestRetentionAuditBackup(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	env.submit(spec("original"))
 	e, _, _ := migrateCommands(t, env)
@@ -40,6 +41,7 @@ func TestRetentionAuditBackup(t *testing.T) {
 }
 
 func TestRetentionAuditClosedWAL(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	env.submit(spec("backup"))
 	e, _, _ := migrateCommands(t, env)
@@ -65,6 +67,7 @@ func TestRetentionAuditClosedWAL(t *testing.T) {
 }
 
 func TestDetachedReopen(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		j := &store.Job{ID: "reopen", Notify: "done", State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, FinishedAt: tptr(t0), Spec: spec("run"), Revision: 1, Queued: t0, WaitingSince: t0}
@@ -127,6 +130,7 @@ func drainExpired(t *testing.T, e *executor) {
 }
 
 func TestFreshSeedCheckpoints(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	env.submit(spec("worker"))
 	grant := env.start("m", "s")
@@ -168,6 +172,7 @@ func TestFreshSeedCheckpoints(t *testing.T) {
 }
 
 func TestCancelledSubmissionLinks(t *testing.T) {
+	t.Parallel()
 	e, _, _ := migrateCommands(t, newEnv(t))
 	s := spec("never")
 	s.SubmissionKey = "cancel"
@@ -222,6 +227,7 @@ func longBindingFixture(t *testing.T) (*env, *executor) {
 }
 
 func TestDetachedLongBinding(t *testing.T) {
+	t.Parallel()
 	_, e := longBindingFixture(t)
 	drainExpired(t, e)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
@@ -250,6 +256,7 @@ func (c expiryPinContext) Value(key any) any {
 }
 
 func TestDetachedLongBindingLeavesWriterFree(t *testing.T) {
+	t.Parallel()
 	env, e := longBindingFixture(t)
 	must(t, e.ensureRetention(t.Context()))
 	m := readMember(t, env, e)
@@ -356,6 +363,7 @@ func (o expiryOverlapOwner) Decide(ctx context.Context, term uint64, in command.
 }
 
 func TestRetentionPacesAgainstForegroundReplies(t *testing.T) {
+	t.Parallel()
 	var pace retentionPace
 	ctx := t.Context()
 	must(t, pace.wait(ctx))
@@ -389,6 +397,7 @@ func TestRetentionPacesAgainstForegroundReplies(t *testing.T) {
 }
 
 func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
+	t.Parallel()
 	env, e := longBindingFixture(t)
 	env.clock.Advance(RecordRetention + time.Hour)
 	must(t, e.ensureRetention(t.Context()))
@@ -447,6 +456,7 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 }
 
 func TestDetachedPreUpgradeInlineJob(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	e, _, _ := migrateCommands(t, env)
 	s := spec("inline")
@@ -510,6 +520,7 @@ func TestDetachedPreUpgradeInlineJob(t *testing.T) {
 }
 
 func TestExpiryRequiresInlineCreationLedger(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"marked", "legacy-intact", "legacy-pruned"} {
 		t.Run(state, func(t *testing.T) {
 			env := newEnv(t)
@@ -582,6 +593,7 @@ func TestExpiryRequiresInlineCreationLedger(t *testing.T) {
 }
 
 func TestCompletionRetryWithOrphanReceipt(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	s := spec("accepted")
 	s.Outputs = map[string]string{"out": "out"}
@@ -633,6 +645,7 @@ func editRetentionFixture(t *testing.T, e *executor, edit func(*paged.Batch) err
 }
 
 func TestDetachedImportedHistory(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	// A cutover job already has a v7 row, but no creation ledger entry.
 	queued := t0.Add(-time.Hour)
@@ -709,6 +722,7 @@ func observeAssets(t *testing.T, e *executor) func() {
 }
 
 func TestHistoricalFamilyDoesNotBlockExpiry(t *testing.T) {
+	t.Parallel()
 	for _, ageJournal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("aged=%t", ageJournal), func(t *testing.T) {
 			env := newEnv(t)
@@ -785,6 +799,7 @@ func TestHistoricalFamilyDoesNotBlockExpiry(t *testing.T) {
 }
 
 func TestDetachedCompletionReceipts(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	past := t0.Add(-2 * RecordRetention)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
@@ -837,6 +852,7 @@ func TestDetachedCompletionReceipts(t *testing.T) {
 }
 
 func TestRetentionAuditSealedHistory(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	env := newEnv(t)
 	job := env.submit(spec("conversion"))

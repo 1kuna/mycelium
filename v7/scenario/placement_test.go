@@ -248,6 +248,47 @@ func TestPlacement(t *testing.T) {
 			t.Fatal("ran where its input must be fetched")
 		}
 	})
+	t.Run("jobs with a large input wait for its holder within a learned wait", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		far := f.machine("cpu-a")
+		corpus := contract.SharedInput{NAS: "corpus.bin", SHA256: strings.Repeat("c", 64), SizeBytes: int64(600 * gib)}
+		spec := func() contract.Spec {
+			s := sized(command("crunch"), 40) // one per machine at a time
+			s.SharedInputs = map[string]contract.SharedInput{"corpus": corpus}
+			return s
+		}
+		// The far machine learns the work's run time and its own fetch
+		// rate: 600 GiB in ten minutes.
+		warm := f.submit(spec())
+		f.until("the first run starts", far.runsAny(warm.ID))
+		a := far.attempt(warm.ID)
+		a.staged, a.staging = 600*gib, 10*time.Minute
+		if err := far.exit(warm.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		holder := f.join(cpuBox, "holder")
+		holder.cached = []string{contract.SharedInputKey(corpus)}
+		f.step()
+		first, second := f.submit(spec()), f.submit(spec())
+		f.until("the first starts", func() bool { return holder.runs(first.ID) || far.runs(first.ID) })
+		if !holder.runs(first.ID) {
+			t.Fatal("the first job fetched 600 GiB while the holder was free")
+		}
+		for range 20 {
+			f.step()
+			if far.runs(second.ID) {
+				t.Fatal("the second job fetched 600 GiB instead of waiting about a minute for the holder")
+			}
+		}
+		if got := f.reason(second.ID); got != string(contract.ReasonFasterElsewhere) {
+			t.Fatalf("second waits with %q", got)
+		}
+		if err := holder.exit(first.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("the second starts on the holder", holder.runsAny(second.ID))
+	})
 }
 
 // Never stuck (spec §2.4 items 8-10, §7.2).

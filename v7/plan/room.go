@@ -20,6 +20,7 @@ type machine struct {
 	live         map[contract.AttemptRef]*holder
 	v            *contract.MachineView
 	pools        map[string]*pool
+	index        int
 	diskCeil     int64 // smallest reservation over its volumes
 	devices      []*device
 	borrower     holder // scratch room charged while checking a fence
@@ -32,6 +33,7 @@ type machine struct {
 	startHeld    bool
 	atReserve    bool
 	released     bool // sample still includes RAM from a released attempt
+	due          bool // withheld only until that reading: room is due at its next report
 	overdueStops bool
 }
 
@@ -95,20 +97,16 @@ type holder struct {
 // ReservationBlocker returns an empty string if the held grants, including
 // the one about to launch, still fit. An exited peer's bytes still count
 // against measured free until the allocator returns them. The planner's
-// extra wait for a post-release reading applies only to new placements.
+// extra wait for a post-release reading and any OS hold (Pool.Pressure)
+// apply only to new placements.
 func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
 	m := accountMemory(mv)
 	ram := m.pools["ram"]
 	switch {
 	case ram == nil:
 		return "the worker has no host RAM reading"
-	case m.startHeld:
-		for _, p := range mv.Sample.Pools {
-			if p.BlocksStart() && p.FreeBytes <= p.AdmissionReserve() {
-				return "available RAM is at or below the launch reserve"
-			}
-		}
-		return "the operating system reports RAM pressure"
+	case slices.ContainsFunc(mv.Sample.Pools, contract.Pool.AtAdmissionReserve):
+		return "available RAM is at or below the launch reserve"
 	case ram.slack < 0:
 		return "host RAM reservations no longer fit above the launch reserve"
 	case !m.heldCUDAFits(devices):
@@ -118,6 +116,15 @@ func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []str
 		return "the guest RAM reading cannot confirm its reservations"
 	}
 	return ""
+}
+
+// Room is the host RAM left for one more reservation once every held grant
+// has its full commitment. Placement, launches and builds share its sums.
+func Room(mv *contract.MachineView) uint64 {
+	if ram := accountMemory(mv).pools["ram"]; ram != nil {
+		return uint64(max(0, ram.slack))
+	}
+	return 0
 }
 
 // accountMemory charges a single paired reading for placement and release.
@@ -296,8 +303,10 @@ func (p *pass) describe(m *machine, h *holder) {
 	// staging can change the next job's setup estimate, not this grant's.
 	if h.a.Launching && !h.job.v.LegacyPlan {
 		start = h.a.ForecastStart
-		if !start.After(p.now) {
-			return // absent or overdue: wait for evidence of a start
+		// A job with nothing to fetch is due to start at once. Its start is
+		// overdue only when the worker could have reported it and has not.
+		if start.IsZero() || p.now.After(start.Add(m.v.Allowance)) {
+			return
 		}
 	} else if start.IsZero() {
 		if e.Setup == contract.Unknown {
@@ -488,6 +497,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading to confirm available memory")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case m.released:
+		m.due = true
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a memory reading after release")
 		r.Clears, r.Next = "a new memory reading arrives", "wait for the next memory reading"

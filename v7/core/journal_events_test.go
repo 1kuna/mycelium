@@ -18,6 +18,7 @@ import (
 )
 
 func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j, err := e.q.db.StartJournal()
 	if err != nil {

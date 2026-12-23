@@ -111,6 +111,7 @@ type job struct {
 	active     *holder  // current attempt supplying downstream forecasts
 	candidates []*route // routes with room when last checked, once listed
 	listed     bool
+	templates  []*route // by machine, then variant
 	position   int
 }
 
@@ -144,7 +145,8 @@ func newPass(s *contract.Snapshot) *pass {
 		p.machines = append(p.machines, p.newMachine(&s.Machines[i]))
 	}
 	slices.SortFunc(p.machines, func(a, b *machine) int { return compareStrings(a.v.ID, b.v.ID) })
-	for _, m := range p.machines {
+	for i, m := range p.machines {
+		m.index = i
 		p.byID[m.v.ID] = m
 	}
 	p.scarcities()

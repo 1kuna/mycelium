@@ -51,7 +51,7 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
 	v := statusFixture()
 	v.Machines[1].Version = "v7.0.1"
-	v.Machines[1].Inventory.WorkerService = "pending: Delegate=memory cpu -> Delegate=memory cpu io"
+	v.Machines[1].Inventory.WorkerService = "pending: local unit differs from generated unit"
 	for _, m := range Status(v, nil).Machines {
 		if m.ID == v.Machines[1].ID {
 			if m.State != "silent" || m.Version != v.Machines[1].Version || m.WorkerService != v.Machines[1].Inventory.WorkerService {

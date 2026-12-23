@@ -112,7 +112,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.finish(j)
 				j.Revision++
 			}
-			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Next: j.Next, Hold: j.Hold, PieceHolds: j.PieceHolds, Revision: j.Revision})
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Next: j.Next, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, Revision: j.Revision})
 		}
 		send(w, reply)
 	case route == "POST /api/jobs/cancel" || len(parts) == 4 && parts[3] == "cancel":

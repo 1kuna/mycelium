@@ -14,6 +14,7 @@ import (
 // The queue and store use contract.Clock. The planner and learner take
 // the decision time as input. Scan all source files, including other builds.
 func TestClockLint(t *testing.T) {
+	t.Parallel()
 	for _, pkg := range []string{"core", "store", "plan", "learn"} {
 		t.Run(pkg, func(t *testing.T) {
 			dir := filepath.Join("..", pkg)

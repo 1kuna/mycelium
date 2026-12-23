@@ -458,8 +458,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 	s.evictionOrder(all)
 	var failed []error
 	// held collects what waiting work reads. It goes only for a write
-	// that needs the room, after everything else.
-	var held []candidate
+	// that needs the room, after everything else, and what production
+	// needs goes last of all.
+	var held, production []candidate
 	removeUnchanged := func(c candidate) error {
 		// Large content-addressed stores can check the original
 		// identity under their own key lock in a single lookup.
@@ -508,7 +509,12 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 			if guard == nil {
 				s.mu.RLock()
 				protected := protectedEntry(s.needed, c.entry)
+				first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
 				s.mu.RUnlock()
+				if first {
+					production = append(production, c)
+					return false, nil
+				}
 				if protected {
 					held = append(held, c)
 					return false, nil
@@ -533,7 +539,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		}
 	}
 	if mode == sweepWrite {
-		for _, c := range held {
+		for _, c := range append(held, production...) {
 			if err := ctx.Err(); err != nil {
 				return dev, err
 			}
