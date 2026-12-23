@@ -112,6 +112,7 @@ Test a restore before declaring `resumable`. The Python helper's single-file PyT
 - **Timing.** In `myce status ID --json` a physical attempt’s `started_at` is queue receipt and `worker_started_at` uses the worker clock. Use `worker_setup` for elapsed staging and preparation. Clocks can differ.
 - **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. For an `after:` job, `dependency.ready_at` marks when the queue bound the upstream outputs. Compare it with `queued` and `assigned_at` to separate dependency wait from time awaiting a grant. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
 - **Idle hardware with waiting work.** Run `myce health --summary` for grouped queue waits, individual repairs and device obstacles. Use `myce status --sections idle` for each slot's owner and next action. Only a verified capacity change shows what could start now. Respect project and class restrictions.
+- **Someone wants to see it.** Tell them to run `myce watch`, which opens a live, read-only picture of every computer and job. For your own checks use `myce status`.
 - **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
 - **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.
 

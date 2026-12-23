@@ -84,7 +84,7 @@ holds before enabling lending.
   matching development headers (on Ubuntu and Debian, `python3-dev` for the
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
-- **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
+- **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
 
 ### 2. Install the hub
 
@@ -140,6 +140,27 @@ and rerun it. Existing installations keep their saved settings.
 It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
+
+**Attach with a code.** With `myce` on the new Mac or Linux machine, run this there:
+
+```sh
+./myce attach
+```
+
+It finds the queue on the local network (elsewhere, pass
+`--queue HTTPS_JOINING_ORIGIN`), prints `myce attach CODE`, and waits. Run that
+line on the hub or a machine that has joined, and answer yes. The approval is the
+trust decision: an attached machine is a full member with its own credential, and
+the fleet token never leaves the hub. Neither side needs a signed release.
+`--storage-gb` sets how much disk it lends, and `--here` lends it only while the
+command runs. On Linux, jobs that bring Python packages need
+[bubblewrap](native-isolation.md).
+
+To take it back, run `./myce uninstall --role worker` on it. It finishes or moves
+its jobs and hands over any file that only it holds. For a machine that is gone or
+that you no longer trust, run `myce detach NAME` on the hub: its credential stops
+working and its jobs run elsewhere. Without `--now`, detach waits until
+files only that machine holds have been copied.
 
 **Option A: one pasted line.** On the hub, or any machine that has joined, run:
 
@@ -1530,7 +1551,10 @@ file store stay as they are, and running jobs keep running.
    and machine, reports the time it took, and removes it again.
 3. Stop the queue service and keep a [sealed copy](#return-to-the-old-queue).
    Then run `myce queue move --apply QUEUE_DB`. It repeats every check before
-   it ends the old queue, which it can't undo.
+   it ends the old queue, which it can't undo. The queue is down from the stop
+   until step 4: allow the time that the rehearsal took, plus the sealed copy.
+   About 5,500 jobs in a 10 GB projection took six and a half minutes and 0.9 GB
+   of extra disk.
 4. Start the service. `myce status --sections alerts` names each machine that
    was told to move and has not: install the release there, or switch its
    worker On.
@@ -1549,7 +1573,7 @@ and the old queue's `queue-backup.bin`.
 
 ### Return to the old queue
 
-This works only before step 4, while the new queue has never served. Its first
+This works only before step 4, while the new queue has never started. Its first
 answer tells a worker to follow, and that worker never accepts the old queue
 again. The old queue would also know nothing the new one decided.
 
@@ -1566,21 +1590,19 @@ cp member/projection/projection.db* "$SEALED/"
 Returning restores exactly this copy. If the old service has run since, seal
 again before the move, or a return loses what the old queue decided meanwhile.
 
-To return, keep the service stopped. If it has started since the move, stay on
-the new queue, even if this prints nothing but `settings`. Anything else it
-prints means that the new queue has accepted work:
-
-```sh
-sqlite3 'file:queue.db?mode=ro' 'SELECT DISTINCT tbl FROM changes'
-```
-
-Then put the old queue back, in this order, and start the service. If this is
-interrupted, run it again. It copies over the existing file, because the queue
-refuses a database that is another file:
+To return, keep the service stopped and put the old queue back with these
+steps, in the folder of `queue.db`. They refuse if the new queue has ever
+started: stay on it. If this is interrupted, run it again. It copies over the
+existing file, because the queue refuses a database that is another file. Then
+start the service:
 
 ```sh return
 set -e
-if [ -d member-ended ]; then mv member-ended member; fi
+if [ -d member-ended ]; then
+  started=$(sqlite3 'file:queue.db?mode=rw' "SELECT 1 FROM settings WHERE id='queue.move.checked'")
+  if [ -n "$started" ]; then echo 'The new queue has started: stay on it.' >&2; exit 1; fi
+  mv member-ended member
+fi
 rm -f member/moved.json
 rm -f member/projection/projection.db-wal member/projection/projection.db-shm
 cp "$SEALED"/projection.db* member/projection/

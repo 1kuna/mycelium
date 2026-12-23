@@ -291,6 +291,21 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	return due, err
 }
 
+// show passes on the committed queue as it stands. A member plans only when
+// something changed, so its plans alone would leave an idle queue's readings
+// old. It reads the published projection, outside every lock and turn.
+func (m *Member) show(f command.Facts, contact *Queue) {
+	state := m.exec.planner()
+	if m.config.Show == nil || state == nil || state.term != f.Term {
+		return
+	}
+	q, _, history := m.exec.controlPlanImage(state, f)
+	q.heardFrom(contact)
+	p := history.Plan
+	p.Starts = nil // committed with the plan: they are attempts now
+	m.config.Show(q.snapshot(), p, state.runs)
+}
+
 func restoreMachineRound(v *paged.View, host *machine) error {
 	var receipt decisionReceipt
 	key := checkinPrefix + host.rec.ID
@@ -318,7 +333,7 @@ func (m *Member) Tick(ctx context.Context) error {
 		return nil // placement awaits a complete opening projection
 	}
 	term := m.LeaderTerm()
-	_, err := m.choices(term, 0)
+	f, err := m.choices(term, 0)
 	if err != nil {
 		return err
 	}
@@ -329,6 +344,8 @@ func (m *Member) Tick(ctx context.Context) error {
 	if q == nil || current != term {
 		return shared.ErrUnavailable
 	}
+	f.Term = term
+	m.show(f, q)
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
 	if state := m.exec.planner(); state != nil && state.term == term {

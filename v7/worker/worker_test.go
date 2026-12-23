@@ -3359,6 +3359,48 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	}
 }
 
+// A worker told to stop says goodbye unless attempts keep running here for
+// the next worker process to adopt (MY-55).
+func TestStoppingWorkerSaysGoodbye(t *testing.T) {
+	for _, c := range []struct {
+		name              string
+		running           bool
+		ends, final       bool
+		notices, survives int
+	}{
+		{"nothing runs here", false, false, false, 1, 0},
+		{"a restart keeps the attempt", true, false, false, 0, 1},
+		{"the machine is switching off", true, true, false, 1, 0},
+		{"it is taken out, and the queue doesn't answer", true, false, true, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Ends = func() bool { return c.ends }
+			h.w.cfg.Final = func() bool { return c.final }
+			h.api.loseSleep = c.final
+			if c.running {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			}
+			h.cycle()
+			if c.running {
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+			}
+			h.w.goodbye()
+			h.api.mu.Lock()
+			slept := h.api.slept
+			h.api.mu.Unlock()
+			if slept != c.notices {
+				t.Fatalf("%d notices, want %d", slept, c.notices)
+			}
+			if c.running {
+				if _, killed, _, _ := h.runner.proc(0).state(); killed+c.survives != 1 {
+					t.Fatalf("killed %d times", killed)
+				}
+			}
+		})
+	}
+}
+
 // A leaving machine's worker exits only once it holds nothing: the stopped
 // attempt's result is delivered and released first (myce leave, the
 // menu-bar Off). Starting it again rejoins.

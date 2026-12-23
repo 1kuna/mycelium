@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
 	mux.HandleFunc("GET "+holdingsPath, s.serveHoldings)
+	mux.HandleFunc(contract.RouteLeaving, s.serveLeaving)
 	mux.HandleFunc(contract.RouteHolders, s.serveHolders)
 	mux.HandleFunc(contract.RouteSuspects, s.serveSuspects)
 	return mux
@@ -192,7 +194,7 @@ func (s *Store) restorePeerBlob(r *http.Request, sha string) bool {
 		if err != nil {
 			continue
 		}
-		req.Header.Set("Authorization", r.Header.Get("Authorization"))
+		req.Header.Set("Authorization", "Bearer "+cmp.Or(holder.Key, s.peerToken))
 		res, err := (&http.Client{Transport: contract.PinnedTransport(holder.Pin)}).Do(req)
 		if err != nil {
 			continue
@@ -211,7 +213,7 @@ func (s *Store) restorePeerBlob(r *http.Request, sha string) bool {
 }
 
 // relayBlob answers for a file the store handed to the machines that keep
-// it, by passing the request to one of them with the caller's own token.
+// it, by passing the request to one of them.
 // The caller verifies the digest as it does for the store's bytes.
 func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 	present, known := s.index.elsewhere(sha, -1)
@@ -239,7 +241,8 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
-			for _, name := range []string{"Authorization", "Range", "If-Range", acceptHeader} {
+			req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
+			for _, name := range []string{"Range", "If-Range", acceptHeader} {
 				if v := r.Header.Get(name); v != "" {
 					req.Header.Set(name, v)
 				}
@@ -262,6 +265,12 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			res.Body.Close()
 			return
 		}
+	}
+	if r.Method == http.MethodHead {
+		// No machine that keeps it answers. A sender asking has the bytes,
+		// and can store them again.
+		writeError(w, http.StatusNotFound, "file_unknown", "no machine that keeps this file can be reached")
+		return
 	}
 	writeFailure(w, unavailable())
 }

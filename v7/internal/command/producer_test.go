@@ -44,7 +44,7 @@ func TestCommandProducers(t *testing.T) {
 		// Read-only routes and submux mounts.
 		contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
-		contract.RouteWait, contract.RouteCheckinHint, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
+		contract.RouteWait, contract.RouteCheckinHint, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage, contract.RouteWatch,
 		contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
@@ -56,11 +56,15 @@ func TestCommandProducers(t *testing.T) {
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
-		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects,
+		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects, contract.RouteLeaving,
 		// Which computers are attached is soft state in memory too.
 		contract.RouteBody, contract.RouteBodies, contract.RouteBodyGone, contract.RouteDonor,
 		// Chunk lists are cut from stored bytes, by the store and by peers.
 		contract.RouteBlobChunks, contract.RouteBlobChunks,
+		// Attaching stores keys as settings and detaching leaves for the
+		// machine, both through the queue's own commands.
+		"/api/attach/", "POST /api/attach/knock", "POST /api/attach/pair", "GET /api/attach/self", "DELETE /api/attach/self",
+		"GET /api/attach/pending", "POST /api/attach/approve", "POST /api/attach/remove",
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {

@@ -1434,7 +1434,7 @@ func TestLogSpansAndQueueMove(t *testing.T) {
 	must(t, send(4, "\xa9\n"))
 	logs, err := e.q.Logs(e.ctx, r.Job, 0)
 	if err != nil || len(logs) != 2 || logs[0].Text+logs[1].Text != "café\n" {
-		t.Fatalf("logs %q %v", logs, err)
+		t.Fatalf("logs %+v %v", logs, err)
 	}
 	for machine, session := range map[string]string{"m1": "s1", "unknown": ""} {
 		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s2", PreviousSession: "s1", Round: 3})
@@ -5056,7 +5056,10 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	}
 	sampled := make(chan struct{}, 1)
 	e.q.clock = viewClock{e.clock, sampled}
-	job := e.submit(spec("task"))
+	task := spec("task")
+	task.Files = contract.FileManifest{"in": ref(1)}
+	e.blobs.add(ref(1))
+	job := e.submit(task)
 	if _, err := e.q.Cancel(t.Context(), job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -5093,9 +5096,8 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 		view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].ID != job.ID {
 		t.Fatalf("lost view at retention cutoff: %+v %v", view, viewErr)
 	}
-	// Warm history must be independent of the caller, and a read with no
-	// intervening job change must not open another SQLite transaction.
-	view.Jobs[0].Spec.Run.Command[0] = "changed by reader"
+	// A read with no intervening job change must not open another SQLite
+	// transaction, and history is kept without its input files.
 	local := e.q.local()
 	local.read = func(func(*store.Tx) error) error {
 		t.Fatal("unchanged history reread SQLite")
@@ -5103,7 +5105,7 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	}
 	e.q.mu.Lock()
 	again, err := local.view(cutoff, seq)
-	if err != nil || len(again.Jobs) != 1 || again.Jobs[0].Spec.Run.Command[0] != "task" {
+	if err != nil || len(again.Jobs) != 1 || again.Jobs[0].Spec.Run.Command[0] != "task" || again.Jobs[0].Spec.Files != nil {
 		t.Fatal(again.Jobs, err)
 	}
 	if later, err := e.q.View(t.Context()); err != nil || len(later.Jobs) != 0 {

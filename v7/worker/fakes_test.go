@@ -53,6 +53,7 @@ type fakeAPI struct {
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	slept         int
 	loseSleep     bool // the queue applied a sleep notice but its reply is lost
 	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
@@ -205,6 +206,9 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 }
 
 func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error {
+	f.mu.Lock()
+	f.slept++
+	f.mu.Unlock()
 	if f.loseSleep {
 		return errOffline
 	}

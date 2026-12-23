@@ -24,6 +24,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this
@@ -39,6 +40,7 @@ const (
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
 	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
 	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 

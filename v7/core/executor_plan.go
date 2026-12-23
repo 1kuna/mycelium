@@ -798,7 +798,7 @@ func (e *executor) plannerAt(v *paged.View, term uint64, placement bool) (*plann
 		return nil, err
 	}
 	state.observationCount = int(q.learned.Folded) + len(q.obs)
-	state.estimate = observations.estimate(&q)
+	state.estimate, state.runs = observations.estimate(&q), q.obs
 	return state, nil
 }
 

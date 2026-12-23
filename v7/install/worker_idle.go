@@ -21,8 +21,6 @@ import (
 	"mycelium/v7/worker"
 )
 
-var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
-
 // Hold through service activation so two installers cannot both pass the
 // idle check and replace the same files.
 func (s Setup) lockWorkerInstall() (func(), error) {

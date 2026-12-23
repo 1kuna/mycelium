@@ -5,7 +5,7 @@ job and it runs on whichever of your machines is free and has the right hardware
 
 ## Quick start
 
-Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.25.6+ on macOS or
+Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
 Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
 
 ```sh
@@ -82,6 +82,9 @@ runs jobs), and the job prints `hello`. If macOS asks to let `myce` find devices
 it. On Linux, run `sudo loginctl enable-linger $USER` once so the services keep
 running after you log out. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+Run `./myce watch` to see it live in a browser: every computer as one body, the
+work moving through it, and what happens when a computer joins or goes.
 
 To add more computers, follow [run it on two machines](docs/START-HERE.md#2-run-it-on-two-machines).
 

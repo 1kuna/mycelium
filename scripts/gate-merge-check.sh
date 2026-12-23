@@ -51,7 +51,7 @@ cleanup() {
 trap cleanup EXIT
 git worktree add -q --detach "$work" "$commit"
 cd "$work"
-export GOTOOLCHAIN=local GOTELEMETRY=off GOFLAGS=${GOFLAGS:--p=4}
+export GOTOOLCHAIN=auto GOTELEMETRY=off GOFLAGS=${GOFLAGS:--p=4}
 python3 "$repo/scripts/gate-go-cache.py" bash -e <<'CHECKS'
 go build ./...
 go vet ./...

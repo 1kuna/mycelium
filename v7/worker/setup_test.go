@@ -124,3 +124,26 @@ func TestAdaptiveSetupResourcePressure(t *testing.T) {
 		})
 	}
 }
+
+func TestATypedCommandAtHomeNeedsNoSetup(t *testing.T) {
+	h := makeHarness(t)
+	stager := gatedSetup{entered: make(chan contract.AttemptRef, 5), release: make(chan struct{})}
+	cfg := h.config()
+	cfg.Node.SetupPermits, cfg.Stager = 1, stager
+	h.bootWith(cfg)
+	h.cycle()
+	here, elsewhere := start(contract.AttemptRef{Job: "here", Attempt: 1}), start(contract.AttemptRef{Job: "elsewhere", Attempt: 1})
+	here.Launch.Typed = &contract.Typed{Call: "a", Machine: cfg.Node.Host}
+	elsewhere.Launch.Typed = &contract.Typed{Call: "b", Machine: "another"}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(contract.AttemptRef{Job: "busy", Attempt: 1}), here, elsewhere}})
+	h.cycle()
+	h.cycle()
+	if r, ok := h.report(here.Ref); ok && r.Phase == contract.PhaseRefused {
+		t.Fatalf("it was refused where it was typed: %+v", r.Cause)
+	}
+	if r, ok := h.report(elsewhere.Ref); !ok || r.Phase != contract.PhaseRefused {
+		t.Fatalf("one from elsewhere crossed the limit: %+v", r)
+	}
+	close(stager.release)
+	h.until(func() bool { return h.runner.count() == 2 }, false)
+}

@@ -732,6 +732,7 @@ const (
 	CodeSubmissionInvalid  = "submission_key_invalid"
 	CodeJobUnknown         = "job_unknown"
 	CodeJobAmbiguous       = "job_id_ambiguous"
+	CodeMachineRemoved     = "machine_removed" // the owner took this computer's access away
 	CodeMachineUnknown     = "machine_unknown" // a check-in without inventory from a machine the queue doesn't know: send it
 	CodeNoQualifiedTarget  = "no_qualified_target"
 	CodePolicyRevision     = "policy_revision_conflict"

@@ -41,10 +41,13 @@ type Options struct {
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
 	Resolve         contract.AdviceFunc
 	Portability     contract.AdviceFunc
-	Join            http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet           http.Handler // /api/fleet/* (package install)
-	Bodies          *Bodies      // who lends, when a caller outside must withdraw one
-	Dev             http.Handler // /api/dev/* in myce dev only
+	Join            http.Handler                                                            // /api/invites, /api/invites/redeem (package install)
+	Fleet           http.Handler                                                            // /api/fleet/* (package install)
+	Attach          http.Handler                                                            // /api/attach/* (package install)
+	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
+	Bodies          *Bodies                                                                 // who lends, when a caller outside must withdraw one
+	Dev             http.Handler                                                            // /api/dev/* in myce dev only
+	Watch           *Watch                                                                  // what GET / draws
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
 	Queue           string      // this queue's own ID (contract.QueueHeader)
@@ -89,7 +92,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback, contract.RouteWatch, contract.RouteStatusPage}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
@@ -122,13 +125,28 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !s.authorized(r) {
+	r.Header.Del(attachedHeader)
+	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) {
+		ok, removed := s.attachedMachine(r)
+		if removed {
+			fail(w, refusal(http.StatusUnauthorized, contract.CodeMachineRemoved))
+			return
+		}
+		if ok {
+			s.route(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}
 		fail(w, refusal(http.StatusUnauthorized, contract.CodeAuthRequired))
 		return
 	}
+	s.route(w, r)
+}
+
+// route serves a request whose sender may make it.
+func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	_, pattern := s.mux.Handler(r)
 	if pattern == "" {
 		s.unrouted(w, r)
@@ -164,11 +182,15 @@ func (s *server) unrouted(w http.ResponseWriter, r *http.Request) {
 	fail(w, &contract.APIError{Status: http.StatusMethodNotAllowed, Code: "request_method_invalid", Message: "method must be " + strings.Join(allow, " or ") + " for " + r.URL.Path})
 }
 
+// browserPaths are what a browser may open: the page, what it draws, and the
+// status document.
+var browserPaths = []string{"/", "/api/watch", "/api/status"}
+
 // authorized checks the fleet token: Bearer everywhere, and HTTP Basic with
-// user myce for the status page and status document (browsers).
+// user myce for browserPaths.
 func (s *server) authorized(r *http.Request) bool {
 	credential, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/api/status") {
+	if r.Method == http.MethodGet && slices.Contains(browserPaths, r.URL.Path) {
 		if user, password, ok := r.BasicAuth(); ok && user == "myce" {
 			credential, bearer = password, true
 		}

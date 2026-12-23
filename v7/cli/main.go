@@ -39,6 +39,7 @@ const usage = `Usage: myce ANY COMMAND       Run it on all your computers as if 
   run      Run a job
   priority Change a live job’s priority
   status   See jobs and machines
+  watch    See your computers work, live, in a browser
   health   See what would let each machine take more work
   wait     Wait for one or more jobs and fetch outputs with --out
   result   Get job outputs
@@ -60,7 +61,7 @@ var commands map[string]command
 
 func init() {
 	commands = map[string]command{
-		"run": run, "submit": submit, "status": status, "health": health, "wait": wait, "result": result, "logs": logs,
+		"run": run, "submit": submit, "status": status, "watch": watch, "health": health, "wait": wait, "result": result, "logs": logs,
 		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
 		"feedback": feedbackCmd, "init": initCmd, "version": version, "skill": skill, "extension": extension,

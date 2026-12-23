@@ -2,7 +2,7 @@
 # Route development checks before acquiring a local Go cache lock.
 set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
-export GOTOOLCHAIN=local GOTELEMETRY=off GOENV=off GOWORK=off
+export GOTOOLCHAIN=auto GOTELEMETRY=off GOENV=off GOWORK=off
 target=native
 if [[ -z ${MYCE_JOB_ID:-} && -e $scripts/../.git ]]; then
   target=${MYCE_GATE:-$(git -C "$scripts/.." config --local --default native --get mycelium.gate)}

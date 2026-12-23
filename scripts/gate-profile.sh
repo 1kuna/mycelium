@@ -35,8 +35,8 @@ done
 python3 - "$(go env GOVERSION)" <<'PYTHON'
 import re, sys
 version = re.match(r"go(\d+)\.(\d+)(?:\.(\d+))?", sys.argv[1])
-if version is None or tuple(int(part or 0) for part in version.groups()) < (1, 25, 6):
-    raise SystemExit("Go 1.25.6 or newer is required")
+if version is None or tuple(int(part or 0) for part in version.groups()) < (1, 26, 7):
+    raise SystemExit("Go 1.26.7 or newer is required")
 PYTHON
 
 go mod download

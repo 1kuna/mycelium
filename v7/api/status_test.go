@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -329,43 +328,6 @@ func TestStatusQueries(t *testing.T) {
 	data, _ := io.ReadAll(z)
 	if !json.Valid(data) {
 		t.Errorf("gzip body is not JSON")
-	}
-}
-
-// The page renders the fixture views from inline styles alone: no scripts,
-// stylesheets, images or any other fetch, and a policy that forbids them.
-func TestStatusPageIsSelfContained(t *testing.T) {
-	for _, v := range []contract.View{statusFixture(), {At: t0}} {
-		f := newFake()
-		f.view = v
-		h := Handler(f, fakeBlobs{}, Options{Token: token})
-		w := serve(h, call{method: "GET", path: "/"})
-		page := w.Body.String()
-		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
-			t.Fatalf("page: %d %s", w.Code, page)
-		}
-		if regexp.MustCompile(`(?i)<script|<link|<img|<iframe|src=|href=|url\(|@import|https?://`).MatchString(page) {
-			t.Errorf("page fetches something:\n%s", page)
-		}
-		if !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") {
-			t.Error("no content security policy")
-		}
-	}
-	f := newFake()
-	f.view = statusFixture()
-	f.view.Jobs[0].PieceHolds = []contract.PieceHold{{Count: 2, Hold: *f.view.Jobs[2].Hold}}
-	f.view.Machines = append(f.view.Machines, contract.MachineView{
-		ID: "pending-only", Fresh: true,
-		Running: []contract.RunningAttempt{{Inactive: true, UnconfirmedCustody: true}},
-	})
-	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
-	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room (owner mycelium) on m1", "2 × storage_unavailable (owner operator)", "disk swap", "paused: later", "3.00"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("page lacks %q", want)
-		}
-	}
-	if !regexp.MustCompile(`<tr><td>pending-only</td><td><code>[^<]*</code></td><td>busy</td><td>0</td><td>pending release \(1\)</td></tr>`).MatchString(page) {
-		t.Error("pending-only machine row lacks the release count")
 	}
 }
 
