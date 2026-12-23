@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -42,9 +41,9 @@ type Member struct {
 	demand          demandReader
 	retentionPass   sync.Mutex
 	retentionPace   retentionPace
-	retentionStatus atomic.Pointer[contract.RecordRetentionHealth]
-	planned         time.Time // start of the last successful plan
-	planCost        time.Duration
+	retentionHealth
+	planned  time.Time // start of the last successful plan
+	planCost time.Duration
 }
 
 // Periodic fallback for changes without an explicit placement signal.

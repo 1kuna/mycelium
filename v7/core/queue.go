@@ -58,6 +58,7 @@ const DefaultFileRetention = 72 * time.Hour
 // Queue is the queue authority.
 type Queue struct {
 	checkinHints
+	retentionHealth
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
