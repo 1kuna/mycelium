@@ -108,23 +108,6 @@ func (w *worker) acceptSeal(seal contract.TerminalSeal) error {
 	return w.persistSwitch()
 }
 
-// followMove accepts a move and restarts into it. No launch may begin
-// between the two: the next process adopts only what is on disk. A worker
-// switched Off stays, because a restart would turn it On; it moves when it
-// is next started.
-func (w *worker) followMove(moved contract.QueueMoved) error {
-	w.startMu.Lock()
-	defer w.startMu.Unlock()
-	if err := w.acceptMove(moved); err != nil {
-		return err
-	}
-	w.mu.Lock()
-	off := w.off
-	w.mu.Unlock()
-	w.reexec, w.upgraded = !off, !off
-	return nil
-}
-
 // acceptMove leaves the ended cluster for the queue that continues it. The
 // pinned record is the switch: a crash before it is replaced repeats the
 // round, and one after it starts standalone from the session file. The

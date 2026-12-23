@@ -373,14 +373,13 @@ func TestQueueMove(t *testing.T) {
 				h.w.off = true
 				h.w.mu.Unlock()
 				h.cycle() // a restart would turn it On; the move is saved for the next start
-				if to, err := MovedTo(h.root); h.w.upgraded || h.w.reexec || to != "next" || err != nil {
-					t.Fatalf("switched Off: restarting=%t, moved to %q, %v", h.w.upgraded, to, err)
+				if to, err := MovedTo(h.root); h.w.restarting() || to != "next" || err != nil {
+					t.Fatalf("switched Off: restarting=%t, moved to %q, %v", h.w.restarting(), to, err)
 				}
 				h.w.mu.Lock()
 				h.w.off = false
 				h.w.mu.Unlock()
-				h.cycle()
-				if !h.w.reexec {
+				if !h.w.restarting() || !h.w.reexec {
 					t.Fatal("a launch can still start after the move")
 				}
 				if pinned, err := PinnedCluster(h.root); !h.w.upgraded || pinned != nil || err != nil {
