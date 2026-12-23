@@ -117,7 +117,9 @@ func tableSchema(table string) string {
 	return "CREATE TABLE IF NOT EXISTS " + table + "(" + cols + sumColumn(table) + end + ")"
 }
 
-// Change is one row change inside a commit. Op is put, delete or append.
+// Change is one row change inside a commit. Op is put, delete or append. Data
+// is what the row's event says and not the row: a parent job is hundreds of
+// kilobytes and changes with each of its pieces.
 type Change struct {
 	Table string          `json:"table"`
 	ID    string          `json:"id"`
@@ -615,7 +617,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 			return err
 		}
 		if n != 0 {
-			return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
+			return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
 		}
 	}
 	set := "data=excluded.data"
@@ -628,7 +630,28 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
-	return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
+	return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
+}
+
+// changeData is what the change log keeps of a row: what its event says. The
+// paged queue's log holds whole rows, so a move to it copies them.
+func (t *Tx) changeData(v any, row []byte) json.RawMessage {
+	if t.stream != nil || t.batch != nil {
+		return row
+	}
+	var said any
+	switch v := v.(type) {
+	case Job:
+		return t.changeData(&v, row)
+	case *Job:
+		said = map[string]any{"id": v.ID, "state": v.State, "revision": v.Revision}
+	case contract.SubmissionDelivery:
+		said = map[string]any{"outcome": map[string]int{"failures": v.Outcome.Failures}}
+	default:
+		return nil
+	}
+	data, _ := json.Marshal(said) // strings and numbers always encode
+	return data
 }
 
 // Delete removes the row id of table, recorded as an explicit delete.
@@ -667,7 +690,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
+	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: t.changeData(v, data)})
 }
 
 // Exec runs a bulk statement on an append-only table (retention pruning).
@@ -685,7 +708,7 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	}
 	if n > 0 {
 		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
-		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: data})
+		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: t.changeData(nil, data)})
 	}
 	return n, nil
 }
