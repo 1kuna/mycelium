@@ -258,7 +258,9 @@ Memory is learned per frozen recipe: command, arguments, working directory,
 environment, lock or extension, sidecars and input identities. Size
 declarations, keys and job IDs aren't part of it. A revised recipe starts
 from its declaration again; a clean run of a recipe clears an earlier memory
-raise for it.
+raise for it. A preempted or cancelled attempt that used more than its charge
+raises the next one. One that used less changes nothing, because it might still
+have grown.
 
 ## Environments
 

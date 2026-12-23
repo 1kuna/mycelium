@@ -157,6 +157,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	// Voters replay ends that were committed without this evidence.
+	o.Stopped = !q.legacyPlacement && a.StartedAt != nil &&
+		(o.Outcome == contract.OutcomePlanned || o.Outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
