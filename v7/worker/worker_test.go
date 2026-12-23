@@ -2728,6 +2728,41 @@ func TestOfflineBuffersLogsInOrder(t *testing.T) {
 	}
 }
 
+// A reader shows each chunk as text, so a chunk never splits a character.
+func TestLogChunksKeepCharactersWhole(t *testing.T) {
+	s, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	write := func(text string) {
+		if _, err := s.Write([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(last bool, want string) {
+		t.Helper()
+		got, err := s.next(last)
+		if err != nil || string(got) != want {
+			t.Fatalf("chunk of %d bytes, want %d: %v", len(got), len(want), err)
+		}
+		s.sent += int64(len(got))
+	}
+	write("caf\xc3")
+	read(false, "caf")
+	read(false, "") // wait for the rest
+	write("\xa9 ")
+	read(false, "\u00e9 ")
+	long := strings.Repeat("\u20ac", contract.LogSpanLimit/3+1) // no line break, and 3 does not divide the limit
+	write(long)
+	whole := contract.LogSpanLimit / 3 * 3
+	read(true, long[:whole])
+	read(true, long[whole:])
+	write("end\xe2\x82") // not text, and nothing follows
+	read(false, "end")
+	read(true, "\xe2\x82")
+}
+
 // Round-9 B5: a production command never begins after its start cutoff:
 // the worker refuses the launch, and nothing runs. A command that begins
 // is reported started only once main itself has (after its sidecars were
