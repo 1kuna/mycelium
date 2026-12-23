@@ -149,8 +149,8 @@ func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
 	return ok
 }
 
-func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64) (ok bool) {
-	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk) })
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, replaces) })
 	return ok
 }
 
