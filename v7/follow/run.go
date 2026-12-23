@@ -37,8 +37,8 @@ type hello struct {
 type begin struct {
 	Child body.Child
 	Binds [][2]string // share number, path
-	Work  string
-	Bring []string // what to put back in share 0, the work folder
+	Own   []string    // shown through the view, written on the disk
+	Bring []string    // what to put back in share 0, the work folder
 	Notes string
 	Now   int64
 }
@@ -154,7 +154,7 @@ func Main(args []string) int {
 	if err != nil {
 		return fail("guest_failed", err)
 	}
-	q := begin{Now: time.Now().UnixNano(), Work: p.Own[0], Bring: p.Collect, Notes: p.Notes, Child: body.Child{Whole: true, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
+	q := begin{Now: time.Now().UnixNano(), Own: p.Own, Bring: p.Collect, Notes: p.Notes, Child: body.Child{Whole: true, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
 		UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}}
 	for k, v := range p.Env {
 		q.Child.Env = append(q.Child.Env, k+"="+v)

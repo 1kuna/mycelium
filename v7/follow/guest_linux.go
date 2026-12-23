@@ -134,6 +134,20 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 			}
 		}()
 	}
+	notes, at := dir+"/m", q.Notes
+	for i, o := range q.Own[1:] { // nothing in it: no need for a view
+		if l, err := home.List(o); err != nil || l.Err != 0 || len(l.Ents) != 0 {
+			continue
+		}
+		own := fmt.Sprintf("%s/own%d", disk, i)
+		if err := errors.Join(os.Mkdir(own, 0o700), os.Chown(own, c.UID, c.GID)); err != nil {
+			return fail(err)
+		}
+		c.Bind = append(c.Bind, [2]string{own, o})
+		if body.Under(q.Notes, o) {
+			notes, at = own, strings.TrimPrefix(q.Notes, o)
+		}
+	}
 	over := make(chan struct{})
 	told := make(chan struct{})
 	go func() {
@@ -145,7 +159,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 				on = false
 			case <-time.After(500 * time.Millisecond):
 			}
-			if b := small(dir+"/m", q.Notes); b != nil && !bytes.Equal(b, last) {
+			if b := small(notes, at); b != nil && !bytes.Equal(b, last) {
 				say(said{Notes: b})
 				last = b
 			}
@@ -155,7 +169,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 	close(over)
 	<-told
 	if end.Why == "" {
-		if err := bring(dir+"/m"+q.Work, dir+"/u"+q.Work, shared+"/0", q.Bring); err != nil {
+		if err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], shared+"/0", q.Bring); err != nil {
 			return fail(fmt.Errorf("bringing its outputs back: %w", err))
 		}
 	}
@@ -195,11 +209,7 @@ func bring(work, changed, back string, names []string) error {
 	brought := map[string]string{}
 	for _, name := range names {
 		name = strings.TrimSuffix(name, "/")
-		here, err := fs.Glob(from.FS(), name)
-		if err != nil {
-			continue // the worker says so
-		}
-		there, _ := fs.Glob(to.FS(), name)
+		here, there := matches(from, name), matches(to, name)
 		for _, p := range there {
 			if _, err := from.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 				if err := to.RemoveAll(p); err != nil {
@@ -214,6 +224,15 @@ func bring(work, changed, back string, names []string) error {
 		}
 	}
 	return nil
+}
+
+// matches finds what a declared name means, links themselves included.
+func matches(r *os.Root, name string) []string {
+	if !strings.ContainsAny(name, "*?[") {
+		return []string{name}
+	}
+	found, _ := fs.Glob(r.FS(), name) // the worker complains of a bad one
+	return found
 }
 
 func bringOne(from, to *os.Root, changed, p string, brought map[string]string) error {

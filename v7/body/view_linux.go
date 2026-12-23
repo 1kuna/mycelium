@@ -62,7 +62,7 @@ func Mount(dir, upper, work string, c *Cache) (*View, error) {
 		return nil, fmt.Errorf("view: %w", err)
 	}
 	v.fuse = srv
-	o := fmt.Sprintf("lowerdir=%s/f,upperdir=%s,workdir=%s,redirect_dir=off,index=off,metacopy=off,xino=off", dir, upper, work)
+	o := fmt.Sprintf("lowerdir=%s/f,upperdir=%s,workdir=%s,redirect_dir=off,index=off,metacopy=off,xino=on", dir, upper, work)
 	if err := unix.Mount("overlay", dir+"/m", "overlay", 0, o); err != nil {
 		_ = srv.Unmount()
 		return nil, fmt.Errorf("view: overlay: %w", err)
@@ -153,8 +153,17 @@ type node struct {
 	m *Meta
 }
 
+// number is the entry's inode with room above it, where the overlay says which
+// layer a file is in: a folder and what is in it are then on one device.
+func (m *Meta) number() uint64 {
+	if m.Ino>>56 == 0 {
+		return m.Ino
+	}
+	return m.Ino * 0x9e3779b97f4a7c15 >> 8
+}
+
 func fill(o *fuse.Attr, m *Meta) {
-	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), m.Ino
+	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), m.number()
 	o.Blocks, o.Blksize = uint64(m.Size+511)/512, 4096
 	o.Mtime, o.Mtimensec = uint64(m.Mtime/1e9), uint32(m.Mtime%1e9)
 	o.Ctime, o.Ctimensec = uint64(m.Ctime/1e9), uint32(m.Ctime%1e9)
@@ -182,7 +191,7 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		return nil, syscall.EIO
 	}
 	fill(&out.Attr, m)
-	return n.NewInode(ctx, &node{v: n.v, p: p, m: m}, fs.StableAttr{Mode: m.Mode & syscall.S_IFMT, Ino: m.Ino}), 0
+	return n.NewInode(ctx, &node{v: n.v, p: p, m: m}, fs.StableAttr{Mode: m.Mode & syscall.S_IFMT, Ino: m.number()}), 0
 }
 
 func (n *node) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -200,7 +209,7 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	n.v.saw("\x00"+n.p, l.Names())
 	var es []fuse.DirEntry
 	for k, m := range l.Ents {
-		es = append(es, fuse.DirEntry{Name: k, Mode: m.Mode & syscall.S_IFMT, Ino: m.Ino})
+		es = append(es, fuse.DirEntry{Name: k, Mode: m.Mode & syscall.S_IFMT, Ino: m.number()})
 	}
 	return fs.NewListDirStream(es), 0
 }
