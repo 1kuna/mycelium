@@ -22,10 +22,11 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 		return func(map[string]string) {}, nil
 	}
 	mode := anygpu.Run
-	switch l.Trial {
-	case contract.TrialCheck:
+	switch {
+	case l.Extension != nil: // its own check decides, and must see what its jobs will
+	case l.Trial == contract.TrialCheck:
 		mode = anygpu.Check
-	case contract.TrialNoise:
+	case l.Trial == contract.TrialNoise:
 		mode = anygpu.Noise
 	}
 	layer, err := anygpu.Install(formDir(d), l.Variant.Form.From, mode)

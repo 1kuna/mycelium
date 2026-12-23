@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func npy(v ...float32) []byte {
 	return b
 }
 
-func picture(v ...uint8) []byte {
+func gray(v ...uint8) []byte {
 	var b bytes.Buffer
 	_ = png.Encode(&b, &image.Gray{Pix: v, Stride: 1, Rect: image.Rect(0, 0, 1, len(v))})
 	return b.Bytes()
@@ -51,8 +52,11 @@ func TestCompare(t *testing.T) {
 		{"a value turned into nothing", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, float32(nan())), npy(1, 2, 3, 4), Unproven, "from rounding noise alone", NeedsNoise},
 		{"text table", "r.csv", []byte("a,b\nx1,0.25\n"), []byte("a,b\nx1,0.75\n"), []byte("a,b\nx1,0.75\n"), Differs, "off", NeedsNoise},
 		{"small numbers in a log beside a large one", "r.txt", []byte("loss: 0.30\naccuracy: 98.52\n"), []byte("loss: 0.31\naccuracy: 98.52\n"), []byte("loss: 0.3101\naccuracy: 98.61\n"), Differs, "loss: is off", NeedsNoise},
-		{"picture", "r.png", picture(200, 90), picture(200, 91), picture(200, 92), Same, "", NeedsNoise},
-		{"another picture", "r.png", picture(200, 90), picture(200, 99), picture(200, 100), Differs, "the image is off", NeedsNoise},
+		{"picture", "r.png", gray(200, 90), gray(200, 91), gray(200, 92), Same, "", NeedsNoise},
+		{"another picture", "r.png", gray(200, 90), gray(200, 99), gray(200, 100), Differs, "the image is off", NeedsNoise},
+		// An area moves with the shape it measures; an id does not.
+		{"a count beside its mask", "r.csv", []byte("id,area\n1,76034\n2,4332\n"), []byte("id,area\n1,76033\n2,4333\n"), []byte("id,area\n1,76035\n2,4333\n"), Same, "", NeedsNoise},
+		{"another id in a table", "r.csv", []byte("id,area\n1,76034\n"), []byte("id,area\n3,76034\n"), []byte("id,area\n3,76035\n"), Differs, "column 1 (id) is off", NeedsNoise},
 		{"unknown bytes", "r.bin", []byte{0, 1}, []byte{0, 2}, []byte{0, 2}, Unproven, "not a kind of file", Unproven},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,6 +74,44 @@ func TestCompare(t *testing.T) {
 	}
 	if v, why, _ := Compare(files("a", nil), files("b", nil), nil); v != Differs || !strings.Contains(why, "a is missing, b is extra") {
 		t.Errorf("other files = %v, %q", v, why)
+	}
+}
+
+// Noise flips a few pixels somewhere in a set of masks, rarely in the same
+// one twice. The whole set says how many are too many.
+func TestCompareMasks(t *testing.T) {
+	set := func(flips ...int) Files {
+		out := Files{}
+		for i, n := range flips {
+			v := make([]uint8, 10000)
+			for k := range v[:5000] {
+				v[k] = 255
+			}
+			for k := range n {
+				v[k] = 0
+			}
+			name := "masks/" + string(rune('0'+i)) + ".png"
+			b := gray(v...)
+			out[name] = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		got, noise Files
+		want       Verdict
+	}{
+		"flips elsewhere":    {set(0, 2, 0, 1), set(1, 2, 0, 0), Same},
+		"noise flips none":   {set(0, 1, 0, 0), set(0, 1, 0, 0), Differs},
+		"one wrong mask":     {set(0, 0, 0, 40), set(9, 9, 9, 40), Differs},
+		"wrong all over":     {set(9, 9, 9, 9), set(9, 9, 9, 11), Differs},
+		"noise ruins a mask": {set(0, 0, 0, 1), set(0, 0, 3000, 1), Unproven},
+	} {
+		if got, why, err := Compare(set(0, 0, 0, 0), tc.got, tc.noise); err != nil || got != tc.want {
+			t.Errorf("%s = %v, %q, %v; want %v", name, got, why, err, tc.want)
+		}
+	}
+	if got, _, _ := Compare(set(0, 0), set(0, 1), nil); got != NeedsNoise {
+		t.Errorf("without noise = %v", got)
 	}
 }
 
@@ -101,5 +143,32 @@ func TestInstallAndReport(t *testing.T) {
 	r, err := ReadReport(dir)
 	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+}
+
+// A program may set its own PYTHONPATH or start children with a fresh
+// environment. The layer must still load in them, or they would not see the
+// GPU the program was written for.
+func TestLayerReachesChildren(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	env, err := Install(t.TempDir(), "xpu", Check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := `import os, sys; print("sitecustomize" in sys.modules and hasattr(sys.modules["sitecustomize"], "_Hook"), os.environ.get("ANYGPU_FROM"), os.environ["PYTHONPATH"].endswith("/own"))`
+	c := exec.Command(python, "-c", `import os, subprocess, sys
+os.environ["PYTHONPATH"] = "/own"
+for env in (None, {"PYTHONPATH": "/own"}, dict(os.environ)):
+    subprocess.run([sys.executable, "-c", sys.argv[1]], env=env, check=True)`, child)
+	c.Env = os.Environ()
+	for k, v := range env {
+		c.Env = append(c.Env, k+"="+v)
+	}
+	out, err := c.CombinedOutput()
+	if want := strings.Repeat("True xpu True\n", 3); err != nil || string(out) != want {
+		t.Errorf("children = %q, %v; want %q", out, err, want)
 	}
 }

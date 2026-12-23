@@ -103,7 +103,13 @@ compares the output files, and uses the form for real work only when they agree.
 To let a form be shown, write the answer to output files as JSON, NumPy,
 safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
 make runs repeatable. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
-Declare your own variant when you have one: it is used instead.
+Declare your own variant when you have one: it is used instead. Production jobs never use a derived variant.
+
+An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
+
+- Declare every environment the program uses in `environments`. One built by hand on a machine can't be rebuilt elsewhere.
+- Bring models as declared inputs or public downloads, not a folder that must already exist on one machine.
+- Have the check write its numbers, with `measure: numeric` and a tolerance. An exact baseline, or a hash of times or confidences, passes only on the GPU it was recorded on.
 
 ## A variant per backend
 

@@ -31,3 +31,17 @@ if os.environ.get("ANYGPU"):
             return spec
 
     sys.meta_path.insert(0, _Hook())
+
+    # A program that sets its own PYTHONPATH, or gives a child process a fresh environment, must not lose the layer there.
+    import subprocess
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _keep = {k: v for k, v in os.environ.items() if k.startswith("ANYGPU")}
+    _start = subprocess.Popen.__init__
+
+    def _popen(self, *args, env=None, **kw):
+        env = dict(os.environ if env is None else env)
+        path = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != _here]
+        env.update(_keep, PYTHONPATH=os.pathsep.join([_here, *path]))
+        _start(self, *args, env=env, **kw)
+
+    subprocess.Popen.__init__ = _popen

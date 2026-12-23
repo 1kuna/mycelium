@@ -472,7 +472,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		var v contract.ExtensionVariant
 		var ok bool
 		if r.Extension != nil && recipe.Key == "" {
-			v, ok = variantFor(r.Extension, r.Target)
+			v, ok = requestVariant(r)
 		}
 		if !ok || v.Execution.Main.Environment != "" {
 			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
@@ -530,7 +530,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 // only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return invalidRecipe(invalid("extension_variant_missing",
 			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
@@ -645,7 +645,7 @@ func requestExtensionCache(r contract.EnvRequest, act contract.Activation) strin
 // leaves no record and runs again on the next launch.
 func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return nil // command reports the missing variant
 	}
@@ -1543,7 +1543,7 @@ func qualificationFailure(err error) bool {
 // req.Devices, unless a passed check already matches their fingerprints.
 func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
@@ -1553,7 +1553,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		}
 		return nil
 	}
-	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
+	key := contract.VariantKey(contract.Variant{Target: r.Target, Form: r.Form, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
 		devices[d.ID] = checkFingerprint(d)

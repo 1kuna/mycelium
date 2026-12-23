@@ -94,6 +94,76 @@ func TestRetarget(t *testing.T) {
 	}
 }
 
+// A form of an extension is its one authored variant for a GPU, with every
+// environment rebuilt. The extension's own check decides whether it may run.
+func TestExtensionForms(t *testing.T) {
+	recipe := func(lock string) contract.EnvironmentRecipe {
+		return contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{"requirements.txt": []byte(lock)}}
+	}
+	make := func(change func(*contract.Extension)) *contract.Extension {
+		x := &contract.Extension{Name: "speech", Version: "1", Digest: "d1", Variants: []contract.ExtensionVariant{{
+			Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "xpu"},
+			Environments: map[string]contract.EnvironmentRecipe{
+				"app": recipe("torch==2.10.0+xpu\n"), "nemo": recipe("torch==2.10.0+xpu\nnumpy==2.0.2\n")},
+			Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Environment: "app", Command: []string{"{env.app.python}", "run.py"}},
+				Sidecars: []contract.Sidecar{{Name: "diar", Environment: "nemo", Command: []string{"{env.nemo.python}"}}}},
+			Check: []string{"check"},
+		}}}
+		if change != nil {
+			change(x)
+		}
+		return x
+	}
+	variant := func(f func(*contract.ExtensionVariant)) func(*contract.Extension) {
+		return func(x *contract.Extension) { f(&x.Variants[0]) }
+	}
+	both := []string{"linux//cuda/1/gpu-from-xpu", "darwin/arm64/metal/1/gpu-from-xpu"}
+	for name, tc := range map[string]struct {
+		change func(*contract.Extension)
+		spec   contract.Spec
+		want   []string
+	}{
+		"ordinary work":              {nil, contract.Spec{}, both},
+		"production":                 {nil, contract.Spec{Class: "production"}, nil},
+		"its own check":              {nil, contract.Spec{ExtensionCheck: []byte(`{}`)}, nil},
+		"no check to pass":           {variant(func(v *contract.ExtensionVariant) { v.Check = nil }), contract.Spec{}, nil},
+		"setup nobody can translate": {variant(func(v *contract.ExtensionVariant) { v.Setup = []string{"make"} }), contract.Spec{}, nil},
+		"a sidecar without PyTorch":  {variant(func(v *contract.ExtensionVariant) { v.Environments["nemo"] = recipe("numpy==2.0.2\n") }), contract.Spec{}, nil},
+		"already written for NVIDIA": {func(x *contract.Extension) {
+			v := x.Variants[0]
+			v.Target = contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cuda"}
+			x.Variants = append(x.Variants, v)
+		}, contract.Spec{Targets: []contract.ExecutionTarget{{Platform: "xpu"}}}, both[1:]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := make(tc.change)
+			tc.spec.Extension = x.Name
+			vs, err := Variants(tc.spec, x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, v := range vs {
+				if v.Form == nil {
+					continue
+				}
+				got = append(got, contract.VariantKey(v))
+				if !v.Environment.Retarget || len(v.SidecarEnvironments) != 1 || !v.SidecarEnvironments[0].Retarget ||
+					v.SidecarEnvironments[0].Key == vs[0].SidecarEnvironments[0].Key || v.Extension != x.Digest {
+					t.Errorf("form = %+v", v)
+				}
+				from, ok := requestVariant(contract.EnvRequest{Extension: x, Target: v.Target, Form: v.Form})
+				if !ok || from.Target.Platform != "xpu" {
+					t.Errorf("a worker would run %+v, %v", from, ok)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("forms = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestGPUForms(t *testing.T) {
 	env := func(lock string) contract.Environment {
 		return contract.Environment{LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{"requirements.txt": []byte(lock)}}
@@ -116,6 +186,7 @@ func TestGPUForms(t *testing.T) {
 		"one exact card":       {contract.Spec{Needs: pinned, Environment: env(torch)}, nil},
 		"no locked packages":   {contract.Spec{Needs: on("cuda")}, nil},
 		"an exact comparison":  {contract.Spec{Needs: on("xpu"), Environment: env(torch), VerifiedOnly: true}, nil},
+		"production":           {contract.Spec{Needs: on("xpu"), Environment: env(torch), Class: "production"}, nil},
 		"processor work alone": {contract.Spec{Environment: env(torch)}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {

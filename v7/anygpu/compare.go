@@ -3,6 +3,7 @@ package anygpu
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -57,8 +58,9 @@ func Compare(reference, candidate, noise Files) (Verdict, string, error) {
 		return Differs, "output files differ: " + missing, nil
 	}
 	verdict, why := Same, ""
+	masks := map[string]*series{}
 	for _, name := range slices.Sorted(maps.Keys(reference)) {
-		v, reason, err := compareFile(name, reference[name], candidate[name], noise[name])
+		v, reason, err := compareFile(name, reference[name], candidate[name], noise[name], masks)
 		if err != nil {
 			return "", "", fmt.Errorf("compare %s: %w", name, err)
 		}
@@ -70,8 +72,41 @@ func Compare(reference, candidate, noise Files) (Verdict, string, error) {
 			verdict, why = v, name+": "+reason
 		}
 	}
+	for _, name := range slices.Sorted(maps.Keys(masks)) {
+		if v, reason := masks[name].judge(); v == Differs {
+			return v, name + ": " + reason, nil
+		} else if v == Unproven && verdict != Unproven {
+			verdict, why = v, name+": "+reason
+		}
+	}
 	return verdict, why, nil
 }
+
+// series is a numbered set of masks. A mask has two levels, so it changes by
+// whole pixels that flip: a few in millions, too rare in any one file to
+// measure. The set together says how often noise alone flips one.
+type series struct {
+	off, own gap
+	files    map[string]gap // each file's difference
+	widest   float64        // the largest share of one mask that noise flipped
+}
+
+func (s *series) judge() (Verdict, string) {
+	if own := s.own.share(); own >= chaotic {
+		return Unproven, fmt.Sprintf("%.2g of the masks flips from rounding noise alone", own)
+	}
+	if off, own := s.off.share(), s.own.share(); off > NoiseFactor*own {
+		return Differs, fmt.Sprintf("%.2g of the masks is different; rounding noise flips %.2g", off, own)
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.files)) {
+		if off := s.files[name].share(); off > NoiseFactor*s.widest {
+			return Differs, fmt.Sprintf("%.2g of %s is different; rounding noise flips at most %.2g of any", off, name, s.widest)
+		}
+	}
+	return Same, ""
+}
+
+var number = regexp.MustCompile(`[0-9]+`)
 
 func difference(a, b Files) string {
 	var out []string
@@ -101,7 +136,7 @@ func read(open opener) ([]byte, bool, error) {
 	return b, len(b) <= maxNumeric, err
 }
 
-func compareFile(name string, reference, candidate, noise opener) (Verdict, string, error) {
+func compareFile(name string, reference, candidate, noise opener, masks map[string]*series) (Verdict, string, error) {
 	r, whole, err := read(reference)
 	if err != nil {
 		return "", "", err
@@ -113,10 +148,14 @@ func compareFile(name string, reference, candidate, noise opener) (Verdict, stri
 	if !whole {
 		return Unproven, "too large to compare by value", nil
 	}
-	if bytes.Equal(r, c) {
+	equal := bytes.Equal(r, c)
+	if equal && (noise == nil || !picture(name)) {
 		return Same, "", nil
 	}
 	want, ok := parse(name, r)
+	if equal && !(ok && want.mask) {
+		return Same, "", nil
+	}
 	if !ok {
 		return Unproven, "not a kind of file whose values can be compared", nil
 	}
@@ -133,6 +172,18 @@ func compareFile(name string, reference, candidate, noise opener) (Verdict, stri
 		if v, ok := parse(name, n); ok {
 			moved = &v
 		}
+	}
+	if want.mask && got.mask && moved != nil && moved.mask && want.sameShape(got) && got.sameShape(*moved) {
+		key := number.ReplaceAllString(name, "#")
+		s := masks[key]
+		if s == nil {
+			s = &series{files: map[string]gap{}}
+			masks[key] = s
+		}
+		off, own := distance(want.values[pixels], got.values[pixels]), distance(got.values[pixels], moved.values[pixels])
+		s.files[name] = off
+		s.off, s.own, s.widest = s.off.add(off), s.own.add(own), max(s.widest, own.share())
+		return Same, "", nil
 	}
 	if !want.sameShape(got) {
 		if moved != nil && !got.sameShape(*moved) {
@@ -167,19 +218,35 @@ func compareFile(name string, reference, candidate, noise opener) (Verdict, stri
 }
 
 // content is a file as fixed text plus named groups of measured numbers.
-// Whole numbers count as text: they are ids, counts and choices.
+// Whole numbers count as text: they are ids, counts and choices. Only a
+// table's columns are kept as numbers, because an area or a count there moves
+// with the answer it describes. One that noise never moves must still be equal.
 type content struct {
 	text   string
 	values map[string][]float64
+	mask   bool // a picture of two levels, one of them zero
 }
 
 func (c content) sameShape(o content) bool {
 	return c.text == o.text && maps.EqualFunc(c.values, o.values, func(a, b []float64) bool { return len(a) == len(b) })
 }
 
-type gap struct{ rms, most float64 }
+type gap struct {
+	rms, most float64
+	diff, all float64 // the squares behind rms
+}
 
 func (g gap) zero() bool { return g.rms == 0 && g.most == 0 }
+
+func (g gap) add(o gap) gap { return gap{diff: g.diff + o.diff, all: g.all + o.all} }
+
+// share is how much of a mask is different, against the size of the mask.
+func (g gap) share() float64 {
+	if g.diff == 0 {
+		return 0
+	}
+	return g.diff / g.all
+}
 
 // distance is relative to the size of a's values. A value that is infinite
 // or not a number must be the same in both.
@@ -196,17 +263,17 @@ func distance(a, b []float64) gap {
 		}
 		d := math.Abs(x - y)
 		if math.IsNaN(d) || math.IsInf(d, 0) {
-			return gap{math.Inf(1), math.Inf(1)}
+			return gap{rms: math.Inf(1), most: math.Inf(1), diff: dd, all: aa}
 		}
 		dd, aa, most, big = dd+d*d, aa+x*x, max(most, d), max(big, math.Abs(x))
 	}
 	if dd == 0 {
-		return gap{}
+		return gap{all: aa}
 	}
 	if big == 0 {
-		return gap{math.Inf(1), math.Inf(1)}
+		return gap{rms: math.Inf(1), most: math.Inf(1), diff: dd, all: aa}
 	}
-	return gap{math.Sqrt(dd / aa), most / big}
+	return gap{math.Sqrt(dd / aa), most / big, dd, aa}
 }
 
 func parse(name string, b []byte) (content, bool) {
@@ -223,6 +290,16 @@ func parse(name string, b []byte) (content, bool) {
 		return parseImage(b)
 	}
 	if bytes.IndexByte(b, 0) < 0 && utf8.Valid(b) {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".csv":
+			if t, ok := parseTable(string(b), ','); ok {
+				return t, true
+			}
+		case ".tsv":
+			if t, ok := parseTable(string(b), '\t'); ok {
+				return t, true
+			}
+		}
 		return parseText(string(b)), true
 	}
 	return content{}, false
@@ -301,6 +378,38 @@ func parseText(s string) content {
 	text.WriteString(s[at:])
 	out.text = text.String()
 	return out
+}
+
+// parseTable keeps each column's numbers together, whole ones too.
+func parseTable(s string, comma rune) (content, bool) {
+	r := csv.NewReader(strings.NewReader(s))
+	r.Comma, r.FieldsPerRecord = comma, -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return content{}, false
+	}
+	out := content{values: map[string][]float64{}}
+	var text strings.Builder
+	for n, row := range rows {
+		for i, c := range row {
+			f, err := strconv.ParseFloat(strings.TrimSpace(c), 64)
+			if err != nil {
+				fmt.Fprintf(&text, "%q,", c)
+				continue
+			}
+			key := fmt.Sprintf("column %d", i+1)
+			if n > 0 && i < len(rows[0]) {
+				if _, err := strconv.ParseFloat(rows[0][i], 64); err != nil {
+					key += " (" + rows[0][i] + ")"
+				}
+			}
+			out.values[key] = append(out.values[key], f)
+			text.WriteString("#,")
+		}
+		text.WriteByte('\n')
+	}
+	out.text = text.String()
+	return out, true
 }
 
 // numbers decodes little-endian values. Whole-number types are kept as text.
@@ -467,12 +576,35 @@ func parseImage(b []byte) (content, bool) {
 	if err != nil {
 		return content{}, false
 	}
-	pixels := make([]float64, 0, 4*size.Width*size.Height)
+	out := content{text: fmt.Sprintf("%s %dx%d", kind, size.Width, size.Height), mask: true}
+	seen, solid := make([]float64, 0, 4*size.Width*size.Height), true
+	level := 0.0
 	for y := m.Bounds().Min.Y; y < m.Bounds().Max.Y; y++ {
 		for x := m.Bounds().Min.X; x < m.Bounds().Max.X; x++ {
 			r, g, b, a := m.At(x, y).RGBA()
-			pixels = append(pixels, float64(r), float64(g), float64(b), float64(a))
+			seen = append(seen, float64(r), float64(g), float64(b), float64(a))
+			solid = solid && a == 0xffff
+			if v := float64(r); r != g || g != b || v != 0 && level != 0 && v != level {
+				out.mask = false
+			} else if v != 0 {
+				level = v
+			}
 		}
 	}
-	return content{fmt.Sprintf("%s %dx%d", kind, size.Width, size.Height), map[string][]float64{"the image": pixels}}, true
+	if solid { // the same everywhere, so it says nothing
+		kept := seen[:0]
+		for i := 0; i < len(seen); i += 4 {
+			kept = append(kept, seen[i:i+3]...)
+		}
+		seen = kept
+	}
+	out.mask = out.mask && solid
+	out.values = map[string][]float64{pixels: seen}
+	return out, true
+}
+
+const pixels = "the image"
+
+func picture(name string) bool {
+	return slices.Contains([]string{".png", ".jpg", ".jpeg"}, strings.ToLower(path.Ext(name)))
 }

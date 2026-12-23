@@ -103,6 +103,9 @@ func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *con
 	if cause.Code == contract.CauseFormRefused {
 		return cmp.Or(cause.Reason, "it can't run there")
 	}
+	if cause.Code == contract.CauseQualificationFailed {
+		return "the extension's own check does not pass there"
+	}
 	if variants[a.Variant].Form.Check && outcome == contract.OutcomeJobFault && (cause.Class == "command_exit" || cause.Operation == "outputs") {
 		return cmp.Or(cause.Reason, "the program failed there")
 	}
@@ -219,6 +222,12 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	}
 	if t.Report.Mismatch != "" {
 		return refuse("a step gave a wrong answer there: " + t.Report.Mismatch)
+	}
+	if src.Spec.Extension != "" {
+		// It ran, so the extension's own check passed there first. That is
+		// the rule for its ordinary jobs, and there is no second one.
+		verdict.Shown = true
+		return verdict, false, nil
 	}
 	reference, candidate := q.outputs(ctx, src), q.outputs(ctx, run)
 	var moved anygpu.Files

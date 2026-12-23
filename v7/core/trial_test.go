@@ -292,6 +292,31 @@ func TestPourProvesThenUsesAForm(t *testing.T) {
 
 func TestTrialVerdicts(t *testing.T) {
 	t.Parallel()
+	t.Run("an extension's own check", func(t *testing.T) {
+		// Outputs may name the run, so the check that passed first decides.
+		e := newEnv(t)
+		blobs := contentBlobs{e.blobs, map[string][]byte{}}
+		e.q.cfg.Blobs = blobs
+		_, err := e.q.db.Write(func(tx *store.Tx) error {
+			for _, id := range []string{"source", "run"} {
+				j := &store.Job{ID: id, State: contract.StateSucceeded, Outputs: blobs.keep(`{"job":"` + id + `"}`)}
+				j.Spec.Extension = "speech"
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		must(t, err)
+		got, _, err := e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Report: &contract.FormReport{}})
+		if err != nil || !got.Shown {
+			t.Errorf("passed there = %+v, %v", got, err)
+		}
+		got, _, err = e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Failed: "the extension's own check does not pass there"})
+		if err != nil || got.Shown || !strings.Contains(got.Refused, "own check") {
+			t.Errorf("failed there = %+v, %v", got, err)
+		}
+	})
 	for _, tc := range []struct {
 		name, ref, got string
 		trial          store.Trial

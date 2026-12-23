@@ -431,12 +431,13 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
     torch.amp.grad_scaler.GradScaler.__init__ = sinit
 
     c = getattr(torch, SRC)
-    mem = (lambda *a, **k: backend.current_allocated_memory()) if real == "mps" else (lambda *a, **k: backend.memory_allocated())
-    total = (lambda: backend.recommended_max_memory()) if real == "mps" else (lambda: backend.get_device_properties(0).total_memory)
+    was = types.SimpleNamespace(**vars(backend))     # as they are now: a program may point one maker's function at the other's
+    mem = (lambda *a, **k: was.current_allocated_memory()) if real == "mps" else (lambda *a, **k: was.memory_allocated())
+    total = (lambda: was.recommended_max_memory()) if real == "mps" else (lambda: was.get_device_properties(0).total_memory)
     ok = dict(
         is_available=lambda: True, device_count=lambda: 1, current_device=lambda: 0, is_initialized=lambda: True, init=lambda: None,
         _lazy_init=lambda: None, set_device=lambda d: dev(torch.device(SRC, d) if isinstance(d, int) else d) and None,
-        get_device_name=lambda *a, **k: f"any-gpu ({real})", synchronize=lambda *a, **k: backend.synchronize(), empty_cache=lambda: backend.empty_cache(),
+        get_device_name=lambda *a, **k: f"any-gpu ({real})", synchronize=lambda *a, **k: was.synchronize(), empty_cache=lambda: was.empty_cache(),
         memory_allocated=mem, max_memory_allocated=mem, memory_reserved=mem, max_memory_reserved=mem, reset_peak_memory_stats=lambda *a, **k: None,
         reset_max_memory_allocated=lambda *a, **k: None, mem_get_info=lambda *a, **k: (total() - mem(), total()), ipc_collect=lambda: None,
         is_bf16_supported=lambda *a, **k: True, get_device_capability=lambda *a, **k: (8, 0), get_arch_list=lambda: [], _is_in_bad_fork=lambda: False,
@@ -448,9 +449,9 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
               "get_device_properties", "memory_stats", "synchronize"):
         if here(n): ok[n] = lambda *a, _f=getattr(backend, n), **k: _f()
     if not CHECK:
-        s = lambda x: backend.manual_seed(int(x))
-        ok.update(manual_seed=s, manual_seed_all=s, seed=lambda: backend.seed(), seed_all=lambda: backend.seed(), initial_seed=torch.initial_seed,
-                  get_rng_state=lambda *a, **k: backend.get_rng_state(), set_rng_state=lambda st, *a, **k: backend.set_rng_state(st))
+        s = lambda x: was.manual_seed(int(x))
+        ok.update(manual_seed=s, manual_seed_all=s, seed=lambda: was.seed(), seed_all=lambda: was.seed(), initial_seed=torch.initial_seed,
+                  get_rng_state=lambda *a, **k: was.get_rng_state(), set_rng_state=lambda st, *a, **k: was.set_rng_state(st))
     else:
         ok.update(manual_seed=c.manual_seed, manual_seed_all=c.manual_seed_all)
     for n in dir(c):
@@ -461,6 +462,7 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
             def gone(*a, _n=n, **k): refuse(f"it calls torch.{SRC}.{_n}, which has no equivalent here")
             setattr(c, n, functools.wraps(v)(gone))
     if SRC == "cuda": torch.version.cuda = torch.version.cuda or "0.0"
+    else: torch.__version__ = type(torch.__version__)(str(torch.__version__).split("+")[0] + "+xpu")   # as Intel's own build says
     caller = lambda: sys._getframe(2).f_globals.get("__name__", "").split(".")[0]
     hide = lambda f, answer: functools.wraps(f)(lambda *a, **k: f(*a, **k) if caller() in ("torch", *NATIVE) else answer)
     c.is_available = lambda: caller() not in NATIVE
