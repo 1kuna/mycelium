@@ -73,9 +73,20 @@ func readBackupHeader(in io.Reader, seal paged.Root) (backupHeader, paged.Root, 
 	return header, head, err
 }
 
+// backupSource is the queue being backed up, in either storage format.
+type backupSource interface {
+	name() string
+	// prior reads the published backup, if any, and refuses to replace one
+	// from another queue or a later state. current means nothing changed.
+	prior(*os.File) (at time.Time, seq uint64, current bool, err error)
+	// write streams one state through a writer it opens with the context
+	// that bounds its snapshot, and flushes it.
+	write(context.Context, func(context.Context) *bufio.Writer) (at time.Time, seq uint64, err error)
+	check() error
+}
+
 type queueBackup struct {
-	data    *paged.Store
-	seal    paged.Root
+	backupSource
 	clock   contract.Clock
 	budget  *files.NASCopyBudget
 	dir     string
@@ -149,25 +160,25 @@ func (b *queueBackup) pass(ctx context.Context, cfg backupConfig) error {
 
 func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func() error) error {
 	state := contract.QueueBackupHealth{State: "copying"}
-	var prior paged.Root
-	if f, err := dir.Open(backupName); err == nil {
+	f, err := dir.Open(b.name())
+	if err == nil {
 		info, statErr := f.Stat()
 		if statErr != nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 			f.Close()
 			return errors.Join(statErr, errors.New("previous queue backup must be a private file"))
 		}
-		header, head, readErr := readBackupHeader(f, b.seal)
-		if err := errors.Join(readErr, f.Close()); err != nil {
-			return err
-		}
-		prior = head
-		state.SnapshotAt, state.Sequence = time.Unix(0, header.At).UTC(), head.Sequence
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if head := b.data.Current(); !head.FollowsWriterSeal(b.seal) || head.Index < prior.Index || head.Index == prior.Index && head != prior {
-		return paged.ErrBase
-	} else if head == prior {
+	at, seq, current, err := b.prior(f)
+	if f != nil {
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		return err
+	}
+	state.SnapshotAt, state.Sequence = at, seq
+	if current {
 		state.State = "ready"
 		b.status.Store(&state)
 		return nil
@@ -178,30 +189,16 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	if err := dir.Remove(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := dir.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err = dir.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer dir.Remove(pending)
 	defer f.Close()
 	hash := sha256.New()
-	var captured time.Time
-	var head paged.Root
-	err = b.data.WriteBackup(ctx, func(pin context.Context, root paged.Root, snapshot func(io.Writer) error) error {
-		if !root.FollowsWriterSeal(b.seal) {
-			return paged.ErrBase
-		}
-		head, captured = root, b.clock.Now().UTC()
-		out := bufio.NewWriterSize(backupWriter{pin, b, io.MultiWriter(f, hash)}, paged.PageSize)
-		if err := binary.Write(out, binary.BigEndian, backupHeader{backupMagic, b.seal, captured.UnixNano()}); err != nil {
-			return err
-		}
-		if err := snapshot(out); err != nil {
-			return err
-		}
-		return out.Flush()
-	})
-	if err != nil {
+	if at, seq, err = b.write(ctx, func(ctx context.Context) *bufio.Writer {
+		return bufio.NewWriterSize(backupWriter{ctx, b, io.MultiWriter(f, hash)}, paged.PageSize)
+	}); err != nil {
 		return err
 	}
 	verifying := state
@@ -216,15 +213,15 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	if err := checkMount(); err != nil {
 		return err
 	}
-	if err := b.data.CheckCustody(); err != nil {
+	if err := b.check(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
-		err = localfs.RenameDurable(f.Name(), filepath.Join(dir.Name(), backupName))
-	} else if err = dir.Rename(pending, backupName); err == nil {
+		err = localfs.RenameDurable(f.Name(), filepath.Join(dir.Name(), b.name()))
+	} else if err = dir.Rename(pending, b.name()); err == nil {
 		parent, openErr := dir.Open(".")
 		if openErr != nil {
 			return openErr
@@ -234,8 +231,51 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	if err != nil {
 		return err
 	}
-	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: captured, Sequence: head.Sequence})
+	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: at, Sequence: seq})
 	return nil
+}
+
+type pagedBackup struct {
+	data  *paged.Store
+	seal  paged.Root
+	clock contract.Clock
+}
+
+func (pagedBackup) name() string   { return backupName }
+func (b pagedBackup) check() error { return b.data.CheckCustody() }
+
+func (b pagedBackup) prior(f *os.File) (at time.Time, seq uint64, current bool, err error) {
+	var prior paged.Root
+	if f != nil {
+		header, head, err := readBackupHeader(f, b.seal)
+		if err != nil {
+			return at, 0, false, err
+		}
+		prior, at = head, time.Unix(0, header.At).UTC()
+	}
+	head := b.data.Current()
+	if !head.FollowsWriterSeal(b.seal) || head.Index < prior.Index || head.Index == prior.Index && head != prior {
+		return at, prior.Sequence, false, paged.ErrBase
+	}
+	return at, prior.Sequence, head == prior, nil
+}
+
+func (b pagedBackup) write(ctx context.Context, open func(context.Context) *bufio.Writer) (at time.Time, seq uint64, err error) {
+	err = b.data.WriteBackup(ctx, func(pin context.Context, root paged.Root, snapshot func(io.Writer) error) error {
+		if !root.FollowsWriterSeal(b.seal) {
+			return paged.ErrBase
+		}
+		seq, at = root.Sequence, b.clock.Now().UTC()
+		out := open(pin)
+		if err := binary.Write(out, binary.BigEndian, backupHeader{backupMagic, b.seal, at.UnixNano()}); err != nil {
+			return err
+		}
+		if err := snapshot(out); err != nil {
+			return err
+		}
+		return out.Flush()
+	})
+	return at, seq, err
 }
 
 type backupWriter struct {

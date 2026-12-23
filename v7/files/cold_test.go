@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,9 @@ func (i *coldInventory) IndexedFile(sha string) (contract.FileRef, bool, error) 
 	return contract.FileRef{}, false, nil
 }
 
-func (i *coldInventory) OldestFiles() ([]contract.FileRef, error) { return *i, nil }
+func (i *coldInventory) OldestFiles() ([]contract.FileRef, error)   { return slices.Clone(*i), nil }
+func (*coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return nil, nil }
+func (*coldInventory) ReclaimPending(string) (bool, error)          { return false, nil }
 
 func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()
@@ -100,7 +103,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 			forceCold(s)
 			switch step {
 			case "partial write":
-				writeFile(t, filepath.Join(c.path, "tmp", "cold-tier.partial"), []byte("incomplete"))
+				writeFile(t, filepath.Join(filepath.Dir(blobPath(c.path, ref.SHA256)), partialCopy), []byte("incomplete"))
 			default:
 				runCold(t, c, 0)
 				if step != "final name" {
@@ -112,9 +115,9 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				verify := c.verify
-				c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
+				c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 					if step == "verified" {
-						if err := verify(root, path, ref, ctx); err != nil {
+						if err := verify(root, path, ref, ctx, t); err != nil {
 							return err
 						}
 					}
@@ -165,10 +168,10 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	verify := c.verify
-	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 		close(entered)
 		<-release
-		return verify(root, path, ref, ctx)
+		return verify(root, path, ref, ctx, t)
 	}
 	finished := make(chan error, 1)
 	go func() {
@@ -202,8 +205,9 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
 	c.flush = func(*os.Root, string) error { return fs.ErrPermission }
-	if n, _, err := c.demote(t.Context(), noPause); n != 0 || !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("read-only demoted %d, %v", n, err)
+	runCold(t, c, 0)
+	if _, counted := c.copies.cold(ref.SHA256); counted {
+		t.Fatal("a copy the share would not flush was counted")
 	}
 	readBlob(t, s, cold, "already in cold storage")
 	assertHot(t, s, ref, true)
@@ -249,7 +253,7 @@ func TestColdTierRequiresNewAgeAfterNASLosesCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				original := c.pending[ref.SHA256].info.ModTime()
+				original := c.copies.files[ref.SHA256].cold.info.ModTime()
 				writeFile(t, path, []byte("evil"))
 				if err := os.Chtimes(path, original, original); err != nil {
 					t.Fatal(err)
@@ -321,7 +325,10 @@ func TestColdTierStopsWhenSpaceReturnsDuringCopy(t *testing.T) {
 		return 150, 1000, nil
 	}
 	runCold(t, c, 0)
-	if len(c.pending) != 1 || c.pending[old.SHA256].info == nil {
+	if _, ok := c.copies.cold(old.SHA256); !ok {
+		t.Fatal("did not make the first copy")
+	}
+	if _, ok := c.copies.cold(newer.SHA256); ok {
 		t.Fatal("did not stop after the first copy")
 	}
 	assertHot(t, s, newer, true)
@@ -646,7 +653,7 @@ func TestColdTierRetentionAndRecoveryDuringPacedCopy(t *testing.T) {
 	go func() {
 		defer close(finished)
 		c.Run(ctx, func() bool {
-			if _, err := os.Stat(filepath.Join(c.path, "tmp", "cold-tier.partial")); err == nil {
+			if _, err := os.Stat(filepath.Join(filepath.Dir(blobPath(c.path, copying.SHA256)), partialCopy)); err == nil {
 				block.Do(func() {
 					close(started)
 					select {

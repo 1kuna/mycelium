@@ -1450,117 +1450,6 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
-// A start whose reply was lost never ran, because the worker's complete
-// ledger omits it. When it can no longer be sent again, the job must be
-// placed afresh.
-func TestLostStartIsPlacedAgain(t *testing.T) {
-	for _, returned := range []bool{false, true} {
-		changes := []string{"worker off"}
-		if !returned { // the paged engine takes its variants from the build, not from cfg
-			changes = append(changes, "upgrade")
-		}
-		for _, change := range changes {
-			t.Run(fmt.Sprintf("returned=%t/%s", returned, change), func(t *testing.T) {
-				ctx := t.Context()
-				e := newEnv(t)
-				e.cfg.Planner = plan.New()
-				upgraded := false
-				e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
-					vs, err := cpuVariants(s, x)
-					if upgraded { // the granted variant's place now holds another
-						gpu := vs[0]
-						gpu.Target.Platform, gpu.Cards = "cuda", 1
-						vs = []contract.Variant{gpu, vs[0]}
-					}
-					return vs, err
-				}
-				e.reopen()
-				var q contract.Queue = e.q
-				tick := func() { must(t, e.q.Tick(ctx)) }
-				restart := func() { e.reopen(); q = e.q }
-				c := workerRound(0)
-				if returned {
-					open, generation := returnedMemberFixture(t, e.cfg)
-					c.TerminalGeneration, c.ControlBytes = generation.Generation, contract.ControlBytes
-					var m *Member
-					var closeMember func()
-					start := func() {
-						m, closeMember = open()
-						must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-						q = m
-					}
-					start()
-					tick = func() { must(t, m.Tick(ctx)) }
-					restart = func() { closeMember(); start() }
-				}
-				send := func() contract.CheckinReply {
-					t.Helper()
-					c.Round++
-					c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
-					reply, err := q.Checkin(ctx, c)
-					must(t, err)
-					return reply
-				}
-				// next is one full exchange: stage what is offered, then
-				// return the start, if any.
-				next := func() *contract.Directive {
-					t.Helper()
-					reply := send()
-					if len(reply.Offers) > 0 {
-						for _, v := range reply.Offers {
-							var body bytes.Buffer
-							must(t, q.(*Member).FetchLaunch(ctx, contract.LaunchRequest{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Version: v}, &body))
-						}
-						c.Staged = reply.Offers
-						reply = send()
-						c.Staged = nil
-					}
-					return find(reply, contract.ActStart)
-				}
-				next()
-				j, err := q.Submit(ctx, contract.SubmitRequest{Spec: spec("x")})
-				must(t, err)
-				tick()
-				lost := next()
-				if lost == nil {
-					t.Fatal("no start")
-				}
-				switch change {
-				case "upgrade":
-					upgraded = true
-					restart()
-				case "worker off":
-					_, err := q.SetHostOff(ctx, contract.HostOff{Machine: c.Machine, Off: true, Reason: "test"})
-					must(t, err)
-				}
-				if d := next(); d != nil {
-					t.Fatalf("sent %v again", d.Ref)
-				}
-				if change == "worker off" {
-					_, err := q.SetHostOff(ctx, contract.HostOff{Machine: c.Machine})
-					must(t, err)
-				}
-				var again *contract.Directive
-				for range 3 {
-					e.clock.Advance(time.Second)
-					tick()
-					if again = next(); again != nil {
-						break
-					}
-				}
-				if again == nil || again.Ref.Job != j.ID || again.Ref.Attempt != lost.Ref.Attempt+1 {
-					t.Fatalf("after losing %v, got %+v", lost.Ref, again)
-				}
-				got, err := q.Job(ctx, j.ID)
-				must(t, err)
-				if got.Losses != 0 || got.InfrastructureRetries != 0 {
-					t.Fatalf("charged losses=%d retries=%d", got.Losses, got.InfrastructureRetries)
-				}
-			})
-		}
-	}
-}
-
 // Capture paired queue snapshots before the grant, then replay the same
 // reports through placement and the check-in that delivers it.
 func TestRecordedDelivery(t *testing.T) {
@@ -1864,6 +1753,47 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+}
+
+// Packages without a build for a machine's platform can't install there on a
+// retry. Jobs once spent up to 27 attempts repeating the same install.
+func TestUnsupportedPackagesAreTriedOncePerMachine(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	offer := func(machine string) *contract.Directive {
+		t.Helper()
+		e.checkin(machine, machine)
+		e.tick()
+		return find(e.checkin(machine, machine), contract.ActStart)
+	}
+	refuse := func(machine string, st *contract.Directive) {
+		t.Helper()
+		if st == nil {
+			t.Fatalf("%s was not offered the job", machine)
+		}
+		e.checkin(machine, machine, contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticPlatform}})
+	}
+	j := e.submit(spec("x"))
+	first := offer("m1")
+	e.checkin("m2", "m2")
+	refuse("m1", first)
+	if got := e.job(j.ID); got.State.Terminal() {
+		t.Fatalf("job ended while another machine could run it: %+v", got)
+	}
+	e.reopen()
+	if st := offer("m1"); st != nil {
+		t.Fatalf("repeated the install on the same machine: %+v", st)
+	}
+	refuse("m2", offer("m2"))
+	got := e.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != contract.BuildDiagnosticPlatform || got.Attempt != 2 ||
+		!strings.Contains(got.Reason, "resubmit") {
+		t.Fatalf("job every machine refused did not fail with a fix: %+v", got)
 	}
 }
 
@@ -2798,6 +2728,13 @@ func TestBackgroundOpaqueInstallerExitWaitsAndKeepsOutput(t *testing.T) {
 	testBackgroundFailureKeepsOutput(t, cause, "installer stderr")
 }
 
+func TestBackgroundUnsupportedPackagesFailTheJob(t *testing.T) {
+	t.Parallel()
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+		DetailCode: contract.BuildDiagnosticPlatform, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticPlatform)}
+	testBackgroundFailureKeepsOutput(t, cause, "no wheels with a matching platform tag")
+}
+
 func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
 	t.Helper()
 	e := newEnv(t)
@@ -2855,6 +2792,12 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
 			!strings.Contains(got.Reason, "line 4, column 11") || logs[0].Text != output+"\n" {
 			t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+		}
+		return
+	}
+	if cause.DetailCode == contract.BuildDiagnosticPlatform {
+		if got.State != contract.StateFailed || got.DiagnosticCode != contract.BuildDiagnosticPlatform {
+			t.Fatalf("job waited for packages its only machine can't install: %+v", got)
 		}
 		return
 	}

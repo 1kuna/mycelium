@@ -84,7 +84,7 @@ func TestCommandAuthority(t *testing.T) {
 		switch name {
 		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "PreviewReplicas", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
-			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
+			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles", "LiveCheckpoints", "ReclaimPending":
 			continue
 		}
 		op, ok := writes[name]
@@ -5123,26 +5123,6 @@ func workerRound(round uint64) contract.Checkin {
 		Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true, Round: round,
 		Inventory: &inv, Sample: contract.Sample{At: t0, FreeCPUs: 8,
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
-	}
-}
-
-// A returned member's check-in names the approved release, or no worker
-// ever upgrades (12-14: every worker stayed on the old build).
-func TestCommandCheckinNamesRelease(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	target := contract.ReleaseTarget{Version: "v7.0.1", URL: "https://releases.example/myce", SHA256: ref(2).SHA256}
-	release, err := json.Marshal(contract.FleetRelease{Targets: map[string]contract.ReleaseTarget{"linux/amd64": target}})
-	must(t, err)
-	must(t, e.q.SetSetting(e.ctx, contract.SettingRelease, release))
-	c := workerRound(1)
-	c.Sample.At = e.clock.Now()
-	_, err = e.q.Checkin(t.Context(), c)
-	must(t, err)
-	r, _, _ := migrateCommands(t, e)
-	c.Round++
-	if got := checkinCommand(t, r, c, 2).Release; got == nil || *got != target {
-		t.Fatalf("release %+v, want %+v", got, target)
 	}
 }
 

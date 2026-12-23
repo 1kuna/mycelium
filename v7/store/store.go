@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/localfs"
 
 	_ "modernc.org/sqlite"
 )
@@ -136,13 +136,18 @@ type DB struct {
 	clock contract.Clock
 	role  databaseRole
 	seed  *seedFile
-	lock  *os.File // held until Close: one process owns a standalone queue
+	lock  *localfs.HeldLock // held until Close: one process owns a standalone queue
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
+	committed    chan struct{} // wakes the checkpoint after a commit
+	checkpointed chan struct{} // closes when the checkpoint loop has ended
+	stop         context.CancelFunc
+
 	wmu      sync.Mutex // serializes writes and publication
 	seq      uint64
+	id       uint64
 	subs     []func(Commit)
 	streams  []func(Commit)
 	advanced chan struct{}
@@ -169,6 +174,9 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		return nil, err
 	}
 	d.lock = lock
+	ctx, stop := context.WithCancel(context.Background())
+	d.stop, d.committed, d.checkpointed = stop, make(chan struct{}, 1), make(chan struct{})
+	go d.checkpoint(ctx, path)
 	if err := d.Verify(context.Background()); err != nil {
 		d.Close()
 		return nil, err
@@ -176,6 +184,10 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("store completion migration: %w", err)
+	}
+	if err := d.identify(); err != nil {
+		d.Close()
+		return nil, err
 	}
 	return d, nil
 }
@@ -233,7 +245,11 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 	if file != nil {
 		pool = func(query string) (*sql.DB, error) { return file.pool(path, query) }
 	}
-	w, err := pool("mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+	query := "mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	if role == standalone {
+		query += "&_pragma=wal_autocheckpoint(0)" // see DB.checkpoint
+	}
+	w, err := pool(query)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +294,10 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 func (d *DB) Close() error {
 	d.migration.Lock()
 	defer d.migration.Unlock()
+	if d.stop != nil {
+		d.stop()
+		<-d.checkpointed
+	}
 	err := errors.Join(d.r.Close(), d.w.Close())
 	if d.seed != nil {
 		err = errors.Join(err, d.seed.Close())
@@ -350,7 +370,7 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer d.rollback(tx)
 	t := &Tx{db: d, tx: tx, write: true}
 	journal, err := d.journaling(tx)
 	if err != nil {
@@ -366,7 +386,11 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if len(t.changes) == 0 && (!journal || !t.stream.changed) {
-		return d.seq, tx.Commit()
+		err := tx.Commit()
+		if err != nil {
+			d.renewWriter()
+		}
+		return d.seq, err
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if journal {
@@ -380,9 +404,15 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		if err = d.settle(c.Seq, err); err != nil {
+			return 0, err
+		}
 	}
 	d.publish(c, journal)
+	select {
+	case d.committed <- struct{}{}:
+	default: // the checkpoint already has work
+	}
 	return c.Seq, nil
 }
 

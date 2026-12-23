@@ -247,6 +247,9 @@ the loss in its history. A command failure still ends the job.
   `execution_cause.detail_code` and `execution_cause.reason` give the
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
+  `package_platform_unsupported` means a package has no build for that machine's
+  platform. The job goes to another machine, or fails if none can run it. Use a
+  version that supports the platform and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.
