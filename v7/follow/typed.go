@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +26,8 @@ type call struct {
 	turn int
 	out  *io.PipeWriter
 	enc  *gob.Encoder
-	sent chan error // when all output has arrived
+	sent chan error  // when all output has arrived
+	done atomic.Bool // its result is on its way, so nothing more will be typed for it
 }
 
 // answerTo asks the waiting command to begin. native means it runs there itself.
@@ -34,8 +36,18 @@ func answerTo(ctx context.Context, p Plan, native bool) (*call, begun, error) {
 	var b begun
 	ctx, stop := context.WithTimeout(ctx, time.Minute)
 	defer stop()
-	if err := c.d.patient(ctx, routeBegin, beginAsk{p.Machine, native}, &b); err != nil {
-		return nil, b, gone("the command stopped waiting: " + err.Error())
+	for wait := 100 * time.Millisecond; ; wait = min(wait*2, 5*time.Second) {
+		err := c.d.call(ctx, routeBegin, beginAsk{p.Machine, native}, &b)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, contract.ErrIdentity) { // its machine is there and it is not
+			return nil, b, gone("the command stopped waiting: " + err.Error())
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
 	}
 	if b.No != "" {
 		return nil, b, gone(b.No)
@@ -103,7 +115,7 @@ func (c *call) open(ctx context.Context, give func(order), lost func(error)) {
 		for in := gob.NewDecoder(resp.Body); ; {
 			var o order
 			if err := in.Decode(&o); err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && !c.done.Load() {
 					lost(errors.New("the waiting command let go: " + err.Error()))
 				}
 				return

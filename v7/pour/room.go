@@ -266,7 +266,7 @@ func (p *pass) describe(m *machine, h *hold) {
 		h.leaves, h.stuck = !h.stuck && by.After(now), h.stuck || !by.After(now)
 		h.end = by
 	}
-	if a.Launching && !a.Exited {
+	if a.Launching && !a.Exited && !(h.j != nil && h.j.v.Typed.Home(m.v.ID)) {
 		m.setups--
 	}
 	if h.j != nil {

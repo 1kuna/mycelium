@@ -87,6 +87,7 @@ func (j *job) waits() bool { return j.v.State == contract.StateQueued && j.v.Run
 // typical is what jobs usually need, for the ones nobody has seen before.
 type typical struct {
 	run, ready time.Duration
+	away       time.Duration // getting a typed command ready on another machine than its own
 	beat       time.Duration // the shortest time anything can change: one check-in
 	ram        int64
 	card       map[string]int64   // GPU maker -> memory
@@ -152,7 +153,7 @@ func (p *pass) count(v *contract.JobView, n int) {
 
 // learnTypical takes the middle of what is measured across the queue.
 func (p *pass) learnTypical() {
-	var beats, runs, readies []time.Duration
+	var beats, runs, readies, aways []time.Duration
 	var rams []int64
 	cards, slower := map[string][]int64{}, map[string][]float64{}
 	for i := range p.s.Machines {
@@ -168,7 +169,11 @@ func (p *pass) learnTypical() {
 		for k, e := range v.Estimates {
 			best = min(best, e.Duration)
 			if e.Setup != contract.Unknown && e.Setup > 0 {
-				readies = append(readies, e.Setup)
+				if v.Typed == nil {
+					readies = append(readies, e.Setup)
+				} else if k.Machine != v.Typed.Machine {
+					aways = append(aways, e.Setup)
+				}
 			}
 			if measured(e.HostSource) {
 				ram = max(ram, clamp(e.PeakHost))
@@ -202,6 +207,7 @@ func (p *pass) learnTypical() {
 		}
 	}
 	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
+	p.typical.away = cmp.Or(middle(aways), p.typical.beat)
 	p.typical.run = max(p.typical.beat, middle(runs))
 	for maker, ns := range cards {
 		p.typical.card[maker] = middle(ns)

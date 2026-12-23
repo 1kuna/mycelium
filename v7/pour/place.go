@@ -331,7 +331,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.setups < r.setup() || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -432,7 +432,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 	h.back = c.back
 	h.end = p.endOf(h)
 	m.disk = m.disk.spend(c.r.writes)
-	m.setups--
+	m.setups -= c.r.setup()
 	j.start = h
 	p.starts = append(p.starts, h)
 	p.count(j.v, 1)
@@ -443,7 +443,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 func (p *pass) undo(h *hold) {
 	m := h.r.m
 	m.drop(h)
-	m.setups++
+	m.setups += h.r.setup()
 	m.disk = m.base
 	p.starts = slices.DeleteFunc(p.starts, func(o *hold) bool { return o == h })
 	for _, o := range p.starts {
@@ -483,7 +483,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait := contract.Unknown
 	for _, r := range routes {
-		if !r.open() || r.m.setups <= 0 && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		if !r.open() || r.m.setups < r.setup() && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			continue
 		}
 		if at, _, ok := p.opening(r, false); ok {

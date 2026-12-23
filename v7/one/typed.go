@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -178,9 +177,14 @@ func (t *typed) run() (int, error) {
 		case e := <-t.caller.Done():
 			t.raw()
 			if e.Again == "" {
-				if t.loud && e.Machine != "" {
+				switch {
+				case !t.loud:
+				case e.Machine != "":
 					t.say("ran on %s", e.Machine)
+				case runtime.GOOS == "darwin":
+					t.say("ran here: no other computer can show it this Mac's files yet")
 				}
+				t.caller.Told()
 				return e.Code, nil
 			}
 			t.say("running it again here: %s", e.Again)
@@ -400,38 +404,14 @@ func (s shown) Write(b []byte) (int, error) {
 
 // uses is the memory and processor time of a process and all it started.
 func uses(root int) (ram uint64, cpu float64) {
-	b, err := exec.Command("ps", "-A", "-o", "pid=,ppid=,rss=,time=").Output()
-	if err != nil {
-		return
-	}
+	all := follow.Processes()
 	kids := map[int][]int{}
-	rows := map[int][]string{}
-	for l := range strings.Lines(string(b)) {
-		f := strings.Fields(l)
-		if len(f) != 4 {
-			continue
-		}
-		pid, _ := strconv.Atoi(f[0])
-		up, _ := strconv.Atoi(f[1])
-		kids[up], rows[pid] = append(kids[up], pid), f
+	for p, x := range all {
+		kids[x.Up] = append(kids[x.Up], p)
 	}
 	var add func(int)
 	add = func(p int) {
-		if f := rows[p]; f != nil {
-			kb, _ := strconv.ParseUint(f[2], 10, 64)
-			ram += kb << 10
-			s := 0.0
-			days, rest, ok := strings.Cut(f[3], "-")
-			if !ok {
-				days, rest = "0", f[3]
-			}
-			for x := range strings.SplitSeq(rest, ":") {
-				v, _ := strconv.ParseFloat(x, 64)
-				s = s*60 + v
-			}
-			d, _ := strconv.ParseFloat(days, 64)
-			cpu += s + d*86400
-		}
+		ram, cpu = ram+all[p].RAM, cpu+all[p].CPU
 		for _, k := range kids[p] {
 			add(k)
 		}

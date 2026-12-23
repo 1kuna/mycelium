@@ -160,8 +160,8 @@ type keeper struct {
 	send  func(order) // to the job, nil until it runs
 	call  *call       // a typed command's side of it
 	early []order
-	g     *body.Own
-	said  string // why the waiting command did not take the result
+	pause func(bool) error // holds the job still
+	said  string           // why the waiting command did not take the result
 }
 
 func (k *keeper) tell(change func(*use)) {
@@ -272,10 +272,10 @@ func (k *keeper) pauses() {
 	for on := false; ; time.Sleep(100 * time.Millisecond) { // a person's machine should feel free at once
 		_, err := os.Stat(k.use + pauseWanted)
 		k.mu.Lock()
-		g := k.g
+		pause := k.pause
 		k.mu.Unlock()
-		if want := err == nil; g != nil && want != on {
-			if err := g.Pause(want); err != nil {
+		if want := err == nil; pause != nil && want != on {
+			if err := pause(want); err != nil {
 				fmt.Fprintln(os.Stderr, "myce: pause:", err)
 				continue
 			}
@@ -379,7 +379,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	defer disk.Close()
 	_ = os.Remove(p.Disk) // it is open where it is needed; its room is free again when that ends
 	k.mu.Lock()
-	k.g = g
+	k.pause = g.Pause
 	k.mu.Unlock()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -422,7 +422,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	}
 	k.early = nil
 	k.mu.Unlock()
-	defer func() { k.mu.Lock(); k.send, k.g = nil, nil; k.mu.Unlock() }()
+	defer func() { k.mu.Lock(); k.send, k.pause = nil, nil; k.mu.Unlock() }()
 	if k.call != nil {
 		k.call.open(ctx, k.give, func(err error) { cancel(err); g.Close() })
 	}
@@ -507,12 +507,13 @@ func (k *keeper) left(ended func(opened []string)) func(Part) error {
 	return func(p Part) error {
 		if p.End != nil {
 			code = p.End.Code
+			k.call.done.Store(true)
 			if err := k.call.flush(); err != nil {
 				return err
 			}
 			w, enc, done, said = k.call.stream(routeEnd)
 		}
-		if p.Last && p.End == nil && code == 0 {
+		if p.Last && code == 0 && ended != nil {
 			ended(p.Opened) // while there is still someone to tell
 		}
 		if err := enc.Encode(p); err != nil || !p.Last {

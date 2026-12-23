@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -60,8 +61,10 @@ type Caller struct {
 	typed   []order // from the start, so another try gets the same
 	printed map[uint32][]byte
 	at      map[uint32]int
+	once    sync.Once
 	busy    sync.WaitGroup // output on its way
 	results chan Ended
+	told    chan bool // closed when the machine's worker knows how it ended here
 }
 
 // Ended is how it ended.
@@ -110,6 +113,7 @@ type Part struct {
 func (c *Caller) init(spool string) {
 	c.changed, c.spool = sync.NewCond(&c.mu), spool
 	c.printed, c.at, c.results = map[uint32][]byte{}, map[uint32]int{}, make(chan Ended, 1)
+	c.told = make(chan bool)
 	if c.Before != nil {
 		c.Before.mu.Lock()
 		c.printed = c.Before.printed
@@ -122,6 +126,16 @@ func (c *Caller) Done() <-chan Ended { return c.results }
 
 // Begun says whether some machine has taken it, and not given it back.
 func (c *Caller) Begun() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.begun }
+
+// Told waits a moment until this machine's worker knows how it ended here.
+func (c *Caller) Told() {
+	if c.Here() {
+		select {
+		case <-c.told:
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 // Here says whether it runs on this machine.
 func (c *Caller) Here() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.here }
@@ -250,6 +264,11 @@ func (c *Caller) watch(w http.ResponseWriter, r *http.Request) {
 		x := watched{c.last, c.end}
 		return func() error { return out.Encode(x) }, x.End != nil
 	}, func() any { return [2]any{c.last, c.end != nil} })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.end != nil && r.Context().Err() == nil {
+		c.once.Do(func() { close(c.told) })
+	}
 }
 
 // input passes on what is typed here, from the start.

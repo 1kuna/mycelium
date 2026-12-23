@@ -80,7 +80,7 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using"
-	case m.setups <= 0:
+	case m.setups < r.setup():
 		return "the machine is preparing as many launches as it can"
 	case r.slot && m.slots < 1:
 		return "plain macOS job accounts are in use"

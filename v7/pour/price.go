@@ -44,7 +44,7 @@ type route struct {
 	spread time.Duration
 	works  float64 // chance that one try succeeds
 	known  bool    // run was measured, not assumed
-	away   bool    // not where its author pinned it
+	away   bool    // not where its author pinned it, or typed it
 	worse  bool    // a rebuilt form that takes longer than the job's own
 }
 
@@ -56,6 +56,15 @@ func isPrivate(j *contract.JobView, v *contract.Variant) bool {
 func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Private }
 
 func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
+
+// setup is how many of its machine's starts it takes up: none for a typed
+// command that is where it was typed, which has nothing to get ready.
+func (r *route) setup() int {
+	if r.j.v.Typed.Home(r.m.v.ID) {
+		return 0
+	}
+	return 1
+}
 
 func worse(r *route) bool { return r.worse }
 
@@ -88,8 +97,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	}
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
-	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
-	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
+	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID || j.v.Typed != nil && !j.v.Typed.Home(m.v.ID)
+	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed") && j.v.Typed == nil
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.cores = cmp.Or(est.Cores, float64(max(v.CPUCores, v.MinCPUCores)), 1)
@@ -152,6 +161,9 @@ func (p *pass) takes(r *route) {
 	if r.ready = e.Setup; r.ready == contract.Unknown {
 		if r.ready = 0; !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v) || e.MissingBytes > 0 {
 			r.ready = p.typical.ready
+		}
+		if t := r.j.v.Typed; t != nil && !t.Home(r.m.v.ID) {
+			r.ready = p.typical.away
 		}
 	}
 	// Each refusal here since its last success is one more failed try.

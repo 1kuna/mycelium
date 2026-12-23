@@ -65,7 +65,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	switch {
 	case m.tight:
 		return "RAM is short", false
-	case m.setups <= 0:
+	case m.setups < r.setup():
 		return "the machine is preparing as many launches as it can", false
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using", true
@@ -74,7 +74,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		return p.lacks(r), false
 	}
 	m.add(r, st.Devices, p.now)
-	m.setups--
+	m.setups -= r.setup()
 	m.disk = m.disk.spend(r.writes)
 	p.count(j.v, 1)
 	return "", false

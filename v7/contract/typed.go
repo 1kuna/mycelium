@@ -11,14 +11,11 @@ type Typed struct {
 	Machine string `json:"machine"`
 }
 
-// SandboxMounts marks a Mac that can show a job another Mac's folders.
-const SandboxMounts = "mounts"
-
 // Blocker says why the command can't run on this lane of machine, or "".
 func (t *Typed) Blocker(machine string, lane ExecutionLane) string {
 	switch {
 	case t == nil:
-	case t.Machine == machine && lane.From == "", slices.Contains(lane.Sandbox, SandboxGuest), slices.Contains(lane.Sandbox, SandboxMounts):
+	case t.Machine == machine && lane.From == "", slices.Contains(lane.Sandbox, SandboxGuest):
 	case t.Machine == machine:
 		return "it runs there without a guest"
 	default:
@@ -26,3 +23,6 @@ func (t *Typed) Blocker(machine string, lane ExecutionLane) string {
 	}
 	return ""
 }
+
+// Home says whether machine is the one the command was typed on.
+func (t *Typed) Home(machine string) bool { return t != nil && t.Machine == machine }
