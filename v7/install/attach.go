@@ -697,7 +697,9 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		c.Stdout, c.Stderr = log, log
 		if err = c.Start(); err == nil {
 			go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
-			err = c.Wait()
+			if err = c.Wait(); ctx.Err() != nil {
+				err = nil // Ctrl-C is how a computer lent for a while leaves
+			}
 		}
 		if err != nil { // the log goes with the rest, so show why
 			if text, e := os.ReadFile(log.Name()); e == nil {

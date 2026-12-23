@@ -728,7 +728,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
-		installed = append(installed, l.Binary(), l.Binary()+".lock")
+		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
 		}
