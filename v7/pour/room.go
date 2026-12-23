@@ -158,7 +158,7 @@ func (p *pass) account(m *machine) {
 	for i := range v.Sample.Attempts {
 		readings[v.Sample.Attempts[i].Ref] = &v.Sample.Attempts[i]
 	}
-	used, unread := 0.0, 0.0
+	used, unread, lent := 0.0, 0.0, 0.0
 	total, unlisted := map[string]int64{}, map[string]int64{}
 	for i := range v.Running {
 		a := &v.Running[i]
@@ -216,6 +216,12 @@ func (p *pass) account(m *machine) {
 		case rd != nil && rd.Cores > 0: // still getting going: part of it is not in the reading yet
 			unread += max(0, a.Cores-rd.Cores)
 		}
+		if settled && !a.Paused {
+			// Cores a command was lent beyond its charge go to new work.
+			spare := max(0, min(h.cores, float64(a.Threads))-a.Cores)
+			h.cores -= spare
+			lent += spare
+		}
 		used += h.cores
 		m.holds = append(m.holds, h)
 		p.describe(m, h)
@@ -244,7 +250,7 @@ func (p *pass) account(m *machine) {
 		}
 		pl.reclaim = max(0, pl.free-now)
 	}
-	m.idle = min(m.cores-used, v.Sample.FreeCPUs-unread)
+	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}

@@ -349,7 +349,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	inactive := !a.Executable()
 	v := contract.RunningAttempt{
 		LaunchProofSHA256: a.LaunchProofSHA256,
-		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
@@ -857,14 +857,17 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		if !q.legacyPlacement && len(p.Starts) != 0 {
 			wanted = q.wantedOutputs()
 		}
+		var granted []*store.Attempt
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
 			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
+				granted = append(granted, a)
 			}
 		}
+		q.setThreads(w, granted)
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
 		}

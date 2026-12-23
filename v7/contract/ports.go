@@ -466,6 +466,7 @@ type ProcessSpec struct {
 	Sidecars        []Sidecar
 	Devices         []Device
 	Cores           float64
+	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
 	MemoryLimit     uint64
 	Isolation       string // "" | sandboxed | ci | unsandboxed
