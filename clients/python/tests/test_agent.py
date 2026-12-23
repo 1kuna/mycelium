@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -555,7 +556,65 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
                 self.assertEqual(actual, native)
                 self.assertEqual((source / "config.toml").read_text(), caller)
-                self.assertEqual(list(home.glob("myce-codex-*")), [])
+                self.assertEqual(list(home.glob(".cache/myce/codex/*")), [])
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
+    async def test_killed_launcher_leaves_no_home(self):
+        from aiohttp.test_utils import TestServer
+        from mycelium import agent
+        from test_serving import certificates
+
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(await asyncio.to_thread(certificates, self.root), self.root / "localhost.key")
+        server = TestServer(self.gateway)
+        await server.start_server(ssl=tls)
+        self.addAsyncCleanup(server.close)
+        home = self.root / "home"
+        self.install_caller(home, server.port)
+        codex = self.root / "bin/codex"
+        codex.parent.mkdir()
+        codex.write_text('#!/bin/sh\necho "$$ $CODEX_HOME"\nexec sleep 60\n')
+        codex.chmod(0o755)
+        env = dict(os.environ, HOME=str(home), PATH=f"{codex.parent}:{os.environ['PATH']}",
+                   PYTHONPATH=str(Path(agent.__file__).resolve().parents[1]))
+
+        async def start():
+            launcher = subprocess.Popen([sys.executable, "-m", "mycelium.agent", "--batch", "test"],
+                                        env=env, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(launcher.stdout.close)
+            self.addCleanup(launcher.wait)
+            self.addCleanup(launcher.kill)
+            pid, path = (await asyncio.to_thread(launcher.stdout.readline)).split()
+            self.assertTrue(Path(path).is_dir())
+            return launcher, int(pid), Path(path)
+
+        def kill(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        killed, orphan, stale = await start()
+        self.addCleanup(kill, orphan)
+        killed.kill()
+        await asyncio.to_thread(killed.wait, 20)
+        running, first, current = await start()
+        self.addCleanup(kill, first)
+        self.assertTrue(stale.is_dir())  # its Codex still runs
+        os.kill(orphan, signal.SIGKILL)
+        await asyncio.to_thread(killed.stdout.read)  # returns once it is gone
+        stopped, second, last = await start()
+        self.addCleanup(kill, second)
+        self.assertFalse(stale.exists())
+        self.assertTrue(current.is_dir())
+        for launcher, signum in ((running, signal.SIGTERM), (stopped, signal.SIGHUP)):
+            launcher.send_signal(signum)
+            await asyncio.to_thread(launcher.wait, 20)
+        for pid in (first, second):
+            with self.assertRaises(ProcessLookupError):  # Codex stopped too
+                os.kill(pid, 0)
+        self.assertFalse(current.exists() or last.exists())
+        self.assertEqual([p for p in home.iterdir() if not p.name.startswith(".")], [])
 
     async def test_cold_turn_requests_load_then_refreshes_allocation(self):
         self.row.update(state="not_loaded", resident_allocation=None)

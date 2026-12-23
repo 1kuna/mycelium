@@ -6,7 +6,7 @@
              Platform="x64" Compressed="yes" />
     <MajorUpgrade DowngradeErrorMessage="A newer Mycelium installer is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Condition Message="Mycelium needs 64-bit Windows with WSL2 support.">Installed OR VersionNT64</Condition>
+    <Condition Message="Mycelium needs 64-bit Windows .">Installed OR VersionNT64</Condition>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLDIR" Name="Mycelium">
@@ -18,6 +18,11 @@
             <File Id="Worker" Source="$(var.Stage)\myce.exe" />
             <File Id="LinuxWorker" Source="$(var.Stage)\myce-linux-amd64" />
             <RemoveFolder Id="RemoveInstallDirectory" On="uninstall" />
+          </Component>
+          <!-- The switch is in the tray after sign-in, Off. -->
+          <Component Id="TrayAtSignIn" Guid="6B0E2C0B-0B7B-4B53-9E0D-5B0C1F2D7A44" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Mycelium"
+                           Type="string" Value="&quot;[#Tray]&quot; --tray" KeyPath="yes" />
           </Component>
         </Directory>
       </Directory>
@@ -33,17 +38,14 @@
     <CustomAction Id="RemoveRunnerAccount" BinaryKey="AccountAction"
                   ExeCommand="_personal-windows runner-remove"
                   Execute="commit" Impersonate="no" Return="check" />
-    <CustomAction Id="RemoveRetiredHostBridge" BinaryKey="AccountAction"
-                  ExeCommand="_personal-windows remove-retired-host-bridge"
-                  Execute="commit" Impersonate="yes" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="RollbackRunnerAccount" After="InstallFiles">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="CreateRunnerAccount" After="RollbackRunnerAccount">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="RemoveRunnerAccount" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="RemoveRetiredHostBridge" After="CreateRunnerAccount">NOT Installed</Custom>
     </InstallExecuteSequence>
     <Feature Id="App" Title="Mycelium" Level="1">
       <ComponentRef Id="Binaries" />
+      <ComponentRef Id="TrayAtSignIn" />
     </Feature>
 
     <!-- Welcome, Install, progress, then a finish page that offers to open

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"slices"
@@ -9,7 +10,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// The one move path (spec §2.5): owner return, sleep, leave, preemption,
+// The one move path (spec §2.5): the owner's Off, sleep, leave, preemption,
 // rank, scarce-host yield, shared-host pressure, memory stops, upgrade
 // drains and maintenance all stop an attempt here, and a tree the queue
 // let go (stale, released, slept) ends through the same stopTreeLocked. A saving job gets
@@ -92,15 +93,6 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // has no safe point we can prove, and a kill while one runs can wedge the
 // driver, so it gets SIGTERM and is waited for, even on a kill request.
 func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
-	if a.phase == contract.PhaseFrozen {
-		// A frozen tree can't reach a save point. A saving job thaws at
-		// background priority while the owner is still here (MY-65).
-		if err := a.proc.Thaw(r.save); err != nil {
-			log.Printf("worker: %v: thaw: %v", a.ref, err)
-		}
-		a.frozenAt = time.Time{}
-		a.phase = contract.PhaseRunning
-	}
 	if r.kill && !a.xpu {
 		w.killTreeLocked(a)
 		return
@@ -250,37 +242,83 @@ func (w *worker) killTreeLocked(a *attempt) {
 	}()
 }
 
-// ownerRule applies MY-65 and MY-72 to one sample. A personal machine its
-// owner switched On lends fully: the owner's own activity freezes nothing.
-// Otherwise the owner's return freezes every running attempt's tree at once;
-// if the owner leaves within their usual pause it thaws and continues. If
-// they stay a full pause, a saving job thaws at background priority, saves
-// and moves; a job that can't save stays frozen until they leave.
+// ownerRule keeps lent work out of the owner's way (MY-72). A personal
+// machine that is On keeps lending while its owner uses it, at background
+// priority. The work gets normal priority back when they step away.
 func (w *worker) ownerRule(s contract.Sample) {
-	pause := s.Owner.Pause
-	here := s.Owner.Personal && !s.Owner.LendingOn && s.Owner.OwnerHere
-	now := w.clock.Now()
+	here := s.Owner.Personal && s.Owner.OwnerHere
 	for _, a := range w.attempts {
-		if !a.live() || a.stop != nil {
+		if !a.live() || a.background == here {
 			continue
 		}
-		switch {
-		case a.phase == contract.PhaseRunning && here && !a.xpu:
-			if err := a.proc.Freeze(); err != nil {
-				log.Printf("worker: %v: freeze: %v", a.ref, err)
-				continue
-			}
-			a.phase, a.frozenAt = contract.PhaseFrozen, now
-		case a.phase == contract.PhaseFrozen && !here:
-			if err := a.proc.Thaw(false); err != nil {
-				log.Printf("worker: %v: thaw: %v", a.ref, err)
-				continue
-			}
-			a.phase, a.frozenAt = contract.PhaseRunning, time.Time{}
-		case a.phase == contract.PhaseFrozen && a.launch.Resumable && pause > 0 && now.Sub(a.frozenAt) >= pause:
-			w.haltLocked(a, stopReq{cause: contract.StopOwner, save: true})
+		a.background = here
+		if err := a.proc.Thaw(here); err != nil {
+			log.Printf("worker: %v: priority: %v", a.ref, err)
 		}
 	}
+}
+
+// watchOff applies the owner's switch.
+func (w *worker) watchOff(ctx context.Context) {
+	for first := true; ; first = false {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.cfg.Off:
+		}
+		w.mu.Lock()
+		w.off = true
+		for _, a := range w.attempts {
+			r := stopReq{cause: contract.StopLeave, kill: !first}
+			if r.save = first && a.launch.Resumable; !r.save {
+				r.grace = w.period // time to exit after SIGTERM
+			}
+			w.haltLocked(a, r)
+		}
+		w.mu.Unlock()
+		if first {
+			go w.tellOff(ctx)
+		}
+		w.poke()
+	}
+}
+
+// tellOff repeats until the queue has the news, so it stops counting on
+// this machine and moves the jobs.
+func (w *worker) tellOff(ctx context.Context) {
+	api := w.cfg.API.(interface {
+		Leave(context.Context, string, bool) (bool, error)
+	})
+	for {
+		_, err := api.Leave(ctx, w.cfg.Node.Host, true)
+		if err == nil {
+			w.poke()
+			return
+		}
+		log.Printf("worker: tell the queue this machine is off: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.clock.After(w.currentPeriod()):
+		}
+	}
+}
+
+// offIdle reports that the owner switched Off and no job runs here any more.
+func (w *worker) offIdle() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.off {
+		return false
+	}
+	for _, a := range w.attempts {
+		switch a.phase {
+		case contract.PhaseExited, contract.PhaseReleased, contract.PhaseRefused:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // memoryRule applies R4 to complete paired readings at the RAM reserve.

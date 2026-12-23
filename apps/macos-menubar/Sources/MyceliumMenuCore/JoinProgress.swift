@@ -53,7 +53,7 @@ public struct JoinProgress: Equatable, Sendable {
         JoinStep(id: "find", title: "Find the fleet"),
         JoinStep(id: "verify", title: "Verify the join code"),
         JoinStep(id: "install", title: "Install the worker"),
-        JoinStep(id: "register", title: "Register this Mac with the fleet"),
+        JoinStep(id: "register", title: "Add this Mac to the fleet, Off"),
     ])
 
     public var failed: Bool { steps.contains { $0.state == .failed } }

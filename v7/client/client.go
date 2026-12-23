@@ -48,14 +48,13 @@ type Joining struct {
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base           *url.URL
-	token          string
-	pin            string
-	hc             *http.Client
-	retryOutput    io.Writer
-	retryMu        sync.Mutex
-	storageWarning sync.Once
-	period         time.Duration // transport recovery period (RFC 6298's one second)
+	base        *url.URL
+	token       string
+	pin         string
+	hc          *http.Client
+	retryOutput io.Writer
+	retryMu     sync.Mutex
+	period      time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -419,13 +418,6 @@ func (c *Client) attempt(ctx context.Context, r request) (*http.Response, error)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, err // transport errors never carry the Authorization header
-	}
-	if resp.Header.Get("X-Myce-Storage-Warning") == "One copy · no failover" && !strings.HasPrefix(r.path, "/api/workers/") {
-		c.storageWarning.Do(func() {
-			c.retryMu.Lock()
-			defer c.retryMu.Unlock()
-			fmt.Fprintln(c.retryOutput, "One copy · no failover")
-		})
 	}
 	if resp.StatusCode < 300 {
 		return resp, nil

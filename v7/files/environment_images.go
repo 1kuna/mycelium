@@ -4,23 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/localfs"
 )
 
 // Built environment images are ordinary blobs. A small record names the
 // blob that holds the image for one recipe on one kind of machine, or
-// says that a machine of that kind wanted it (the zero record). Records
-// are store-local cache entries: losing one, or its blob expiring, only
-// makes the next machine build the image itself. A fetcher renews the
-// blob's retention with the ordinary HEAD before using it.
+// lists the machines of that kind that wanted it. Records are store-local
+// cache entries: losing one, or its blob expiring, only makes the next
+// machine build the image itself. A fetcher renews the blob's retention
+// with the ordinary HEAD before using it.
 const environmentImagesPath = "/api/files/environment-images/"
 
 func (s *Store) environmentImagePath(id string) string {
@@ -39,8 +37,9 @@ func (s *Store) serveEnvironmentImage(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &image) {
 			return
 		}
-		want := image.Archive == (contract.FileRef{}) && image.Tree == "" && len(image.Marker) == 0
-		if !want && (!validRef(image.Archive) || !validSHA(image.Tree) || len(image.Marker) == 0) {
+		want := image.Archive == (contract.FileRef{}) && image.Tree == "" && len(image.Marker) == 0 &&
+			len(image.WantedBy) > 0 && !slices.Contains(image.WantedBy, "")
+		if !want && (!validRef(image.Archive) || !validSHA(image.Tree) || len(image.Marker) == 0 || len(image.WantedBy) > 0) {
 			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid environment image")
 			return
 		}
@@ -48,16 +47,7 @@ func (s *Store) serveEnvironmentImage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "file_unknown", "upload the image archive before naming it")
 			return
 		}
-		data, err := json.Marshal(image)
-		if err == nil {
-			err = os.MkdirAll(filepath.Dir(path), 0700)
-		}
-		if err == nil && want {
-			err = createOnce(path, data) // never replaces a published image
-		} else if err == nil {
-			err = writeAtomic(path, data)
-		}
-		if err != nil {
+		if err := s.putEnvironmentImage(path, image); err != nil {
 			writeFailure(w, err)
 			return
 		}
@@ -99,18 +89,34 @@ func (s *Store) environmentImage(ctx context.Context, path string) (contract.Env
 	return image, false, os.Remove(path)
 }
 
-// createOnce writes path unless it exists, atomically.
-func createOnce(path string, data []byte) error {
-	return localfs.PublishTemp(path, ".myce-*.tmp", func(tmp *os.File) error {
-		_, err := tmp.Write(data)
-		return err
-	}, func(from, to string) error {
-		err := os.Link(from, to)
-		if errors.Is(err, fs.ErrExist) {
-			return nil
+// putEnvironmentImage records a published image, or adds a want's
+// machines to those already waiting. A want never replaces a publication.
+func (s *Store) putEnvironmentImage(path string, image contract.EnvironmentImage) error {
+	s.imageMu.Lock()
+	defer s.imageMu.Unlock()
+	if !image.Published() {
+		var old contract.EnvironmentImage
+		data, err := os.ReadFile(path)
+		if err != nil && !missing(err) {
+			return err
 		}
+		if err == nil && json.Unmarshal(data, &old) == nil {
+			if old.Published() {
+				return nil
+			}
+			image.WantedBy = append(image.WantedBy, old.WantedBy...)
+			slices.Sort(image.WantedBy)
+			image.WantedBy = slices.Compact(image.WantedBy)
+		}
+	}
+	data, err := json.Marshal(image)
+	if err != nil {
 		return err
-	})
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return writeAtomic(path, data)
 }
 
 // GetEnvironmentImage reads the record for id: a published image, whose
@@ -140,7 +146,7 @@ func (t *transfer) GetEnvironmentImage(ctx context.Context, id string) (contract
 }
 
 // PutEnvironmentImage names an uploaded archive as the image for id, or
-// with the zero record asks for one.
+// asks for one on behalf of the machines in WantedBy.
 func (t *transfer) PutEnvironmentImage(ctx context.Context, id string, image contract.EnvironmentImage) error {
 	data, err := json.Marshal(image)
 	if err != nil {

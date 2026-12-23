@@ -63,6 +63,14 @@ foreground environment work. The sum excludes queue delivery and subsequent
 sidecar readiness. Older records and attempts without valid timing omit the
 object.
 
+`disk` counts what the attempt's processes read and wrote on physical disks.
+Linux workers with the I/O controller add operations and the seconds the
+attempt was stalled on disk. `beside` is what everything else on the machine
+used during the run: busy cores, and disk bytes per second where the host
+counts them. It includes staging, builds and services as well as other jobs.
+Use both to tell a slow job from a busy machine. The last few seconds before
+exit can be missing, and very short runs omit `beside`.
+
 The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of

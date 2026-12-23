@@ -120,8 +120,6 @@ def pr_suites(paths):
                 tests.add("v7/internal/paged")
         elif directory in {"v7/contract/pinned/schemas", "v7/contract/pinned/examples"} and path.endswith(".json"):
             sources.add("v7/contract/pinned")
-        elif path == "v7/install/retired_host_bridge.ps1":
-            sources.add("v7/install")
         elif path.startswith("v7/author/testdata/"):
             tests.update(("v7/author", "v7/env"))
         elif path.startswith("v7/env/testdata/"):

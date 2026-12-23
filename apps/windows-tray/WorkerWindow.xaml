@@ -12,7 +12,7 @@
 
     <StackPanel x:Name="Enrollment" Visibility="Collapsed">
       <TextBlock x:Name="Network" TextWrapping="Wrap" Margin="0,0,0,12" Opacity="0.8" />
-      <Label Target="{Binding ElementName=Code}" Padding="0,0,0,6">_Join code from myce invite --app</Label>
+      <Label Target="{Binding ElementName=Code}" Padding="0,0,0,6">_Join code</Label>
       <TextBox x:Name="Code" Margin="0,0,0,12" FontFamily="Cascadia Mono, Consolas" FontSize="18"
                CharacterCasing="Upper" MaxLength="200" TextChanged="CodeChanged" />
       <Label Target="{Binding ElementName=StorageDrive}" Padding="0,0,0,6">_Storage drive</Label>

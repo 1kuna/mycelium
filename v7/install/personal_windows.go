@@ -91,7 +91,11 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		return err
 	case "status":
 		if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
-			_, err = fmt.Fprintln(out, "setup")
+			state := "setup"
+			if _, err := client.ReadJoining(n.JoiningFile); n.JoiningFile != "" && err == nil {
+				state = "resume" // the code is spent and accepted; the rest needs no new one
+			}
+			_, err = fmt.Fprintln(out, state)
 			return err
 		} else if err != nil {
 			return err
@@ -169,6 +173,11 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 	}
 	exe, err := os.Executable()
 	if err != nil {
+		return err
+	}
+	if err := runStep(step, "wsl", "Checking for WSL2", func() error {
+		return wsl.Enable(ctx, func(detail string) { step(Step{ID: "wsl", State: StepRunning, Detail: detail}) })
+	}); err != nil {
 		return err
 	}
 	step(Step{ID: "linux", State: StepRunning})
@@ -279,9 +288,14 @@ func OpenWindowsLending() (*WindowsLending, error) {
 
 func (l *WindowsLending) Close() { _ = l.lock.Close() }
 
-func (l *WindowsLending) Finish() error {
-	if err := worker.CheckStorageIdle(l.Node.StateRoot); err != nil {
-		return err
+// Finish shuts the WSL2 guest down, which returns its memory to the owner. A
+// worker that ended normally left no job running, though a result can still
+// wait on disk for the queue. After a failure a job may still run there.
+func (l *WindowsLending) Finish(failed error) error {
+	if failed != nil {
+		if err := worker.CheckStorageIdle(l.Node.StateRoot); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

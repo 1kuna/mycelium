@@ -131,7 +131,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with a short code from `myce invite --app`. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
@@ -174,28 +174,32 @@ loopback (a local shared-queue member) or the new machine can't reach it, pass
 `--queue HTTPS_JOINING_ORIGIN`. For workers already in the fleet, use
 [release approval](#rolling-fleet-upgrades).
 
-**Personal Mac app.** Run `myce invite --app` on a fleet machine. It prints a
-12-character join code such as `K7QM-4XHT-9RWD`. The code works once and
-expires after 15 minutes (`--expires` allows up to 1h). Open the
-[menu-bar app](../apps/macos-menubar/README.md) on the new Mac. It looks for
-the fleet on the local network, then asks only for the code. Off the fleet's
-network, pass `--queue HOST[:PORT]`; the code then ends in `@HOST:PORT`. The
-app shows each join step as it runs. It joins Off and keeps the worker Off at
-login. Use `myce status --json` to see the personal machine's state.
+**A personal Mac or Windows PC.** The app joins Off, asks for one short code,
+and has the switch.
 
-**Personal Windows app.** Install the x64 MSI from [GitHub Releases](https://github.com/1kuna/mycelium/releases)
-on Windows 11 with WSL2 and the GPU driver already available. The installer
-upgrades earlier Windows MSI releases and removes the retired r6 Host Bridge
-for the installing user. It ends on a finish page with **Launch Mycelium**.
-Enter a fresh code from `myce invite --app`. The **Storage drive** list shows
-each fixed NTFS drive's capacity and available space. Mycelium suggests the
-drive with the most free space. Keep it or select another drive, then click
-**Join fleet**. The window lists each step with its elapsed time: finding the
-fleet, verifying the code, setting up the dedicated WSL2 distro (with download
-progress), starting its runtime and job sandbox, registering, and the
-qualification checks. A failed step shows its error. Once the code is
-verified, **Join fleet** resumes from the failed step without a new code. The
-PC joins **Off**. Click **Turn On** to lend compute.
+| | Mac (Apple silicon) | Windows 11 (x64) |
+| --- | --- | --- |
+| 1. Download | [Mycelium-macOS-arm64.zip](https://github.com/1kuna/mycelium/releases/latest/download/Mycelium-macOS-arm64.zip) | [Mycelium-Windows-amd64.msi](https://github.com/1kuna/mycelium/releases/latest/download/Mycelium-Windows-amd64.msi) |
+| 2. Install | Unzip, move Mycelium to Applications, open it | Run it. The MSI is unsigned, so SmartScreen asks: **More info**, **Run anyway**. Then **Finish** opens Mycelium |
+| 3. Get a code | `myce invite --app` on any fleet machine | The same |
+| 4. Join | Type the code, click **Join**, allow Local Network access | Type the code, click **Join fleet**. A PC without WSL2 also asks for approval and one restart, then carries on by itself |
+| 5. Lend | Menu-bar icon, **On** | Tray icon, **Turn On** |
+
+A code such as `K7QM-4XHT-9RWD` works once and lasts 15 minutes (`--expires`
+allows up to 1h). The app finds the fleet on the local network. Elsewhere, use
+`--queue HOST[:PORT]`, and the code ends in `@HOST:PORT`. Each step shows its
+progress, and a failed step says what to do. Once the code is accepted, a retry
+or a restart doesn't need another.
+
+The icon comes back at sign-in, always Off. **Off** works even when the fleet is
+out of reach: jobs save and stop, and **Stop now** skips the save. On keeps
+lending while the owner uses the computer, at lower priority (MY-72). On
+Windows a GPU driver must be installed, and the **Storage drive** list suggests
+the fixed NTFS drive with the most free space.
+
+After deploying a fleet release that changes the apps, publish both with
+`python3 scripts/release-personal-apps.py --version RELEASE --notary-profile PROFILE`.
+The links above always give the latest pair.
 
 The code never carries the fleet token, pin or ticket. The app proves the code
 to the queue over the TLS connection it reaches, and the queue proves it back
