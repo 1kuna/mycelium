@@ -571,7 +571,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			}
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
-		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // evicting files may be enough
+		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })

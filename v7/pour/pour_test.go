@@ -2844,7 +2844,28 @@ func TestProductionGetsTheDiskItNeeds(t *testing.T) {
 	if len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != "low" || len(pl.Starts) > 0 {
 		t.Fatalf("stops %+v, starts %+v, reasons %+v", pl.Stops, pl.Starts, pl.Reasons)
 	}
+	// The volume is 60 below its floor, so what low wrote would not be enough.
+	disk(0, 0, half)
+	w.machines[0].Sample.Disk[0].OverBytes = 60 * gb
+	if pl = New().Plan(w.snapshot()); len(pl.Stops) > 0 {
+		t.Fatalf("stops %+v although production would still not fit", pl.Stops)
+	}
+	// Something else that ended still has to delete its files.
+	disk(0, 0, half)
+	w.machines[0].DiskLeaving = 80 * gb
+	if pl = New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v beside files about to go", pl.Stops, pl.Starts)
+	}
+	w.machines[0].DiskLeaving = 0
+	// Starting small would keep the unused file it reads, which has to go.
 	low.on, low.v.State = nil, contract.StatePaused
+	small.v.PrivateDisk, small.v.SetupDisk = contract.DiskNeeds{}, &contract.SetupDisk{Cache: map[string]uint64{"k": 30 * gb}}
+	w.machines[0].Cached = []string{"k"}
+	disk(30, 30)
+	if pl = New().Plan(w.snapshot()); len(pl.Starts) > 0 {
+		t.Fatalf("starts %+v with the file production needs evicted", pl.Starts)
+	}
+	small.v.PrivateDisk, small.v.SetupDisk = contract.DiskNeeds{ScratchBytes: 15 * gb}, nil
 	disk(80, 0)
 	pl = New().Plan(w.snapshot())
 	if len(pl.Starts) != 2 { // 50 and 15 of 80

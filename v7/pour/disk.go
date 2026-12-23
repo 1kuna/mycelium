@@ -14,13 +14,15 @@ type disk struct {
 	state, cache string // volume IDs
 	vols         map[string]vol
 	have         map[string]bool   // cache keys already there
-	coming       map[string]uint64 // cache keys being written, at their largest size
+	coming       map[string]uint64 // cache keys being written, at their largest size, or read
 	private      map[contract.AttemptRef]uint64
+	freed        uint64 // on state, by work that is gone or leaves
 }
 
 type vol struct {
 	free, most, spent uint64
 	idle              contract.IdleDisk // what evicting unused files adds to free
+	over              uint64            // what has to go before any of it is free
 	unsettled         bool              // its writes are not all accounted for yet
 }
 
@@ -31,7 +33,7 @@ type writes struct {
 }
 
 func newDisk(m *contract.MachineView) disk {
-	d := disk{vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}}
+	d := disk{freed: m.DiskLeaving, vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}}
 	var least *contract.DiskVolume
 	for i := range m.Sample.Disk {
 		v := &m.Sample.Disk[i]
@@ -51,6 +53,7 @@ func newDisk(m *contract.MachineView) disk {
 	}
 	for _, v := range m.Sample.Disk {
 		on := vol{free: v.RoomBytes, most: v.LentBytes, unsettled: v.WritesUnpaired}
+		on.over = v.OverBytes
 		if v.Idle != nil {
 			on.idle = *v.Idle
 		}
@@ -141,6 +144,16 @@ func (d disk) added(w writes, id string) uint64 {
 	return n
 }
 
+// reads is what w would take out of id's idle files by reading them.
+func (d disk) reads(w writes, id string) (n uint64) {
+	for key, size := range w.shared {
+		if id == d.cache && d.have[key] && d.coming[key] == 0 {
+			n = contract.AddBytes(n, size)
+		}
+	}
+	return n
+}
+
 // atLeast raises w to the room a refused write turned out to need.
 func (d disk) atLeast(w writes, need map[string]uint64) writes {
 	for id, bytes := range need {
@@ -168,16 +181,11 @@ func (d disk) fits(w writes, empty bool) bool {
 
 // diskAfter is m's disk once the work g marks has gone and its files with it.
 func (m *machine) diskAfter(g gone) disk {
-	d, n := m.disk, uint64(0)
+	d := m.disk
 	for _, h := range m.holds {
 		if g != nil && g(h) {
-			n = contract.AddBytes(n, h.disk)
+			d.freed = contract.AddBytes(d.freed, h.disk)
 		}
-	}
-	if v, ok := d.vols[d.state]; ok && n > 0 {
-		d.vols = maps.Clone(d.vols)
-		v.free = contract.AddBytes(v.free, n)
-		d.vols[d.state] = v
 	}
 	return d
 }
@@ -189,6 +197,14 @@ func (d disk) later(r *route, now bool) bool {
 		idle := v.idle.ForOthers
 		if r.j.v.Class == "production" {
 			idle = v.idle.ForProduction
+		}
+		idle -= min(idle, d.reads(r.writes, id))
+		if id == d.state {
+			freed := d.freed
+			if idle == 0 { // or evicting files makes up for that already
+				freed -= min(freed, v.over)
+			}
+			idle = contract.AddBytes(idle, freed)
 		}
 		if n := d.added(r.writes, id); n > 0 && (now && v.unsettled || contract.AddBytes(v.spent, n) > contract.AddBytes(v.free, idle)) {
 			return false
@@ -222,6 +238,9 @@ func (d disk) spend(w writes) disk {
 	d.vols = maps.Clone(d.vols)
 	for id, v := range d.vols {
 		v.spent = contract.AddBytes(v.spent, d.added(w, id))
+		n := d.reads(w, id)
+		v.idle.ForProduction -= min(n, v.idle.ForProduction)
+		v.idle.ForOthers -= min(n, v.idle.ForOthers)
 		d.vols[id] = v
 	}
 	if len(w.shared) > 0 {
