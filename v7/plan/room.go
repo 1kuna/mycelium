@@ -32,6 +32,7 @@ type machine struct {
 	startHeld    bool
 	atReserve    bool
 	released     bool // sample still includes RAM from a released attempt
+	due          bool // withheld only until that reading: room is due at its next report
 	overdueStops bool
 }
 
@@ -296,8 +297,10 @@ func (p *pass) describe(m *machine, h *holder) {
 	// staging can change the next job's setup estimate, not this grant's.
 	if h.a.Launching && !h.job.v.LegacyPlan {
 		start = h.a.ForecastStart
-		if !start.After(p.now) {
-			return // absent or overdue: wait for evidence of a start
+		// A job with nothing to fetch is due to start at once. Its start is
+		// overdue only when the worker could have reported it and has not.
+		if start.IsZero() || p.now.After(start.Add(m.v.Allowance)) {
+			return
 		}
 	} else if start.IsZero() {
 		if e.Setup == contract.Unknown {
@@ -488,6 +491,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading to confirm available memory")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case m.released:
+		m.due = true
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a memory reading after release")
 		r.Clears, r.Next = "a new memory reading arrives", "wait for the next memory reading"
