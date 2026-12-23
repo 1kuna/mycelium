@@ -1092,7 +1092,6 @@ func TestRefusalRefresh(t *testing.T) {
 		}
 		h.cycle()
 		api.edit = nil
-		synctest.Wait()
 		// The log loop and refusal can contend for the spool mutex.
 		// Wait for the actual flush instead of waiting for both to park.
 		<-logEntered
