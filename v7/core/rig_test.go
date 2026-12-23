@@ -31,6 +31,7 @@ type rig struct {
 func eachEngine(t *testing.T, test func(*testing.T, *rig)) {
 	for _, returned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			t.Parallel()
 			e := newEnv(t)
 			e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
 			test(t, newRig(t, e, returned))

@@ -17,6 +17,7 @@ import (
 // ledger omits it. When it can no longer be sent again, the job must be
 // placed afresh.
 func TestLostStartIsPlacedAgain(t *testing.T) {
+	t.Parallel()
 	for _, returned := range []bool{false, true} {
 		changes := []string{"worker off"}
 		if !returned { // the paged engine takes its variants from the build, not from cfg
@@ -68,6 +69,7 @@ func TestLostStartIsPlacedAgain(t *testing.T) {
 }
 
 func TestTransientLaunchRetries(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal", "policy changes before retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, r *rig) { testTransientLaunch(t, r, scenario) })
@@ -172,6 +174,7 @@ func testTransientLaunch(t *testing.T, r *rig, scenario string) {
 // Machine loss is judged from when the listener opened, not from the last
 // contact before the restart.
 func TestRestartGrace(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"adoption", "silent worker"} {
 		t.Run(scenario, func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, r *rig) { testRestartGrace(t, r, scenario == "adoption") })
@@ -240,6 +243,7 @@ func testRestartGrace(t *testing.T, r *rig, adopt bool) {
 // Device observations must survive restart. The same work can then use the
 // second card instead of packing the first.
 func TestLearnsDeviceOverlap(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		w := r.station("worker")
 		w.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
@@ -304,6 +308,7 @@ func TestLearnsDeviceOverlap(t *testing.T) {
 // Price the producer's accepted cache receipt before either worker sends
 // another inventory. A cold tie would select the alphabetically first peer.
 func TestProducerLocality(t *testing.T) {
+	t.Parallel()
 	for _, gather := range []bool{false, true} {
 		t.Run(fmt.Sprintf("gather=%t", gather), func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, r *rig) {
@@ -345,6 +350,7 @@ func TestProducerLocality(t *testing.T) {
 // limit instead of everything it could use, so more jobs fit. Losing the
 // containment takes that promise back before anything starts.
 func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name           string
@@ -435,6 +441,7 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 // A worker reporting that its setup finished frees a permit, and the next
 // job gets it without waiting for the periodic plan.
 func TestFreedPermitStartsNextJob(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		w := r.station("worker")
 		w.SetupPermits = 1
@@ -461,6 +468,7 @@ func TestFreedPermitStartsNextJob(t *testing.T) {
 // An approved release reaches a worker in its check-in, or no worker ever
 // upgrades (12-14: every worker stayed on the old build).
 func TestCheckinNamesRelease(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		target := contract.ReleaseTarget{Version: "v7.0.1", URL: "https://releases.example/myce", SHA256: ref(2).SHA256}
 		release, err := json.Marshal(contract.FleetRelease{Targets: map[string]contract.ReleaseTarget{"linux/amd64": target}})
@@ -480,6 +488,7 @@ func TestCheckinNamesRelease(t *testing.T) {
 // Request validation and commit must both price a build at the size a
 // worker measured, not at the larger cold estimate.
 func TestPipelineMeasuredStaging(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		ctx := t.Context()
 		stage := isolatedStagingSpec(t)
@@ -518,6 +527,7 @@ func TestPipelineMeasuredStaging(t *testing.T) {
 // Reusing a registered name and version for other files is the caller's
 // mistake, reported as a conflict.
 func TestExtensionVersionConflict(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		if r.returned {
 			return // it answers 500, which goes when the engine does

@@ -18,6 +18,7 @@ import (
 )
 
 func TestPipeline(t *testing.T) {
+	t.Parallel()
 	for _, failures := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failures=%t", failures), func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, r *rig) { testPipeline(t, r, failures) })
@@ -35,6 +36,7 @@ func previewSpec(t *testing.T, view contract.View, s contract.Spec) environment.
 }
 
 func TestPipelineProductionRank(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		ctx := t.Context()
 		w := r.station("worker")

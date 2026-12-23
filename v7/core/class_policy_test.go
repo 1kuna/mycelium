@@ -62,6 +62,7 @@ func TestProjectClassPolicyValidation(t *testing.T) {
 }
 
 func TestProjectClassPolicy(t *testing.T) {
+	t.Parallel()
 	eachEngine(t, func(t *testing.T, r *rig) {
 		ctx := t.Context()
 		w, peer := r.station("worker"), r.station("peer")
@@ -139,6 +140,7 @@ func TestProjectClassPolicy(t *testing.T) {
 // a policy or a parity ruling takes the machine away, and start again when
 // it comes back.
 func TestStagingWithdrawal(t *testing.T) {
+	t.Parallel()
 	for _, by := range []string{"policy", "parity"} {
 		t.Run(by, func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, r *rig) { testStagingWithdrawal(t, r, by == "parity") })
