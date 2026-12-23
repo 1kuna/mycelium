@@ -633,7 +633,7 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	prod := spec(t, "sleep 30")
 	prod.Share, prod.Background = contract.Share("production", "low"), true
 	for p, want := range map[contract.Process]string{
-		sibling: "default 1", start(t, r, urgent): "default 50", start(t, r, prod): "default 300",
+		sibling: "default 1", start(t, r, urgent): "default 3", start(t, r, prod): "default 100",
 	} {
 		weight, err := os.ReadFile(filepath.Join(strings.TrimPrefix(p.Custody().Group, "cgroup:"), "io.weight"))
 		if errors.Is(err, fs.ErrNotExist) {
