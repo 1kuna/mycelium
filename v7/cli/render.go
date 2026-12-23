@@ -60,6 +60,9 @@ func statusLine(j contract.Job) string {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
 	head := clauses(" on ", clauses(" · ", displayState(j.State), attempt), j.Machine)
+	if from := j.Spec.Typed.From(); from != "" && from != j.Machine {
+		head += ", typed on " + from
+	}
 	environment := ""
 	if p := j.EnvironmentPreparation; p != nil {
 		environment = fmt.Sprintf("Environment %s on %s", p.State, p.Machine)

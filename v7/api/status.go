@@ -147,7 +147,7 @@ func rankState(s contract.JobState) int {
 func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
-		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
+		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine, TypedOn: j.Spec.Typed.From(),
 		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall,
 	}
 	if j.Batch != nil {

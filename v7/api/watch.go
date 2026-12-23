@@ -253,7 +253,8 @@ type watchedJob struct {
 	Name  string    `json:"name"`
 	Phase string    `json:"phase,omitempty"` // starting | paused | stopping | lost; empty: running
 	Since time.Time `json:"since"`
-	To    string    `json:"to,omitempty"` // the computer it is being carried to
+	To    string    `json:"to,omitempty"`   // the computer it is being carried to
+	From  string    `json:"from,omitempty"` // the computer it was typed on, when that is another one
 }
 
 type watchedWaiting struct {
@@ -351,7 +352,11 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	}
 	row := func(id, phase, to string, since time.Time) {
 		out.Running++
-		out.Jobs = append(out.Jobs, watchedJob{ID: id, Name: watchName(jobs[id]), Phase: phase, To: to, Since: since})
+		from := ""
+		if j := jobs[id]; j != nil && !j.Typed.Home(m.ID) {
+			from = j.Typed.From()
+		}
+		out.Jobs = append(out.Jobs, watchedJob{ID: id, Name: watchName(jobs[id]), Phase: phase, To: to, From: from, Since: since})
 	}
 	for _, a := range m.Running {
 		phase := ""

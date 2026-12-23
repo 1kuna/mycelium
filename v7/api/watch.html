@@ -234,7 +234,7 @@ const phases={starting:'starting',paused:'paused for now',stopping:'making way',
 function listJobs(r){
   if(!r.el.open)return;
   const m=r.last;
-  r.jobs.replaceChildren(...(m.jobs.length?m.jobs.map(j=>{const li=make('li');li.append(make('b','',work(j.name)),' '+(phases[j.phase]||'for '+span(Math.max(0,(r.at-Date.parse(j.since))/1000))));return li}):[make('li','','No jobs on it.')]),...(m.running>m.jobs.length?[make('li','','and '+num(m.running-m.jobs.length)+' more')]:[]));
+  r.jobs.replaceChildren(...(m.jobs.length?m.jobs.map(j=>{const li=make('li');li.append(make('b','',work(j.name)),' '+(phases[j.phase]||'for '+span(Math.max(0,(r.at-Date.parse(j.since))/1000)))+(j.from?', typed on '+pc(j.from):''));return li}):[make('li','','No jobs on it.')]),...(m.running>m.jobs.length?[make('li','','and '+num(m.running-m.jobs.length)+' more')]:[]));
 }
 function side(p,at){
   const w=p.waiting;

@@ -24,5 +24,13 @@ func (t *Typed) Blocker(machine string, lane ExecutionLane) string {
 	return ""
 }
 
+// From is the machine it was typed on, "" for any other job.
+func (t *Typed) From() string {
+	if t == nil {
+		return ""
+	}
+	return t.Machine
+}
+
 // Home says whether machine is the one the command was typed on.
 func (t *Typed) Home(machine string) bool { return t != nil && t.Machine == machine }

@@ -610,6 +610,7 @@ type CompactJob struct {
 	State         JobState    `json:"state"`
 	Attempt       int         `json:"attempt,omitempty"`
 	Machine       string      `json:"machine,omitempty"`
+	TypedOn       string      `json:"typed_on,omitempty"` // where its person waits, for a typed command
 	Since         *time.Time  `json:"since,omitempty"`
 	Reason        string      `json:"reason,omitempty"`
 	Next          string      `json:"next,omitempty"`
