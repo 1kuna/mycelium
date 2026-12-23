@@ -80,18 +80,19 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 			flip(t, path, c.old, c.new)
-			// Nothing reads the row: the check beside the queue finds it.
-			d = openTest(t, path)
-			select {
-			case <-d.Damaged():
-			case <-time.After(20 * time.Second):
-				t.Error("the damage was not found")
+			// Nothing reads the row: the check beside the queue finds it, at
+			// the earliest while the queue is still opening.
+			d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
+			if err == nil {
+				select {
+				case <-d.Damaged():
+				case <-time.After(20 * time.Second):
+					t.Error("the damage was not found")
+				}
+				err = errors.Join(d.Err(), d.Close())
 			}
-			if err := d.Err(); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "row") {
-				t.Errorf("damage: %v", err)
-			}
-			if err := d.Close(); err != nil {
-				t.Fatal(err)
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "row") {
+				t.Fatalf("damage: %v", err)
 			}
 			// It does not serve again until the database is sound.
 			if _, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrCorrupt) {

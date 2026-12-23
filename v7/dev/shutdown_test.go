@@ -98,10 +98,15 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Nothing reads the row: the check beside the queue finds it.
-	n = open()
+	// Nothing reads the row: the check beside the queue finds it, at the
+	// earliest while the queue is still opening.
 	done := make(chan error, 1)
-	go func() { done <- n.Run(t.Context()) }()
+	n, err = NewQueue(cfg)
+	if err != nil {
+		done <- err
+	} else {
+		go func() { done <- n.Run(t.Context()) }()
+	}
 	select {
 	case err := <-done:
 		if !errors.Is(err, store.ErrCorrupt) {
@@ -110,8 +115,10 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the damaged queue kept running")
 	}
-	if err := n.Close(); err != nil {
-		t.Fatal(err)
+	if n != nil {
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n, err := NewQueue(cfg); !errors.Is(err, store.ErrCorrupt) {
 		if err == nil {
