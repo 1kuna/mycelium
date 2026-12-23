@@ -231,7 +231,7 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 		known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
 		key := contract.RouteKey{Machine: m.ID}
 		e := j.Estimates[key]
-		e.Duration, e.Slowdown = 8*time.Second, contract.Pressure{Device: math.Log(4)}
+		e.Duration, e.Slowdown, e.SlowdownRange = 8*time.Second, contract.Pressure{Device: math.Log(4)}, contract.Pressure{Device: 1}
 		j.Estimates[key] = e
 		return j
 	}
@@ -338,7 +338,7 @@ func TestMeasuredFillKeepsNextRankInShadow(t *testing.T) {
 				known(&j, id, 0, solo, time.Second, 1)
 				key := contract.RouteKey{Machine: id}
 				e := j.Estimates[key]
-				e.Slowdown = contract.Pressure{Device: math.Log(4), Cores: 0.01}
+				e.Slowdown, e.SlowdownRange = contract.Pressure{Device: math.Log(4), Cores: 0.01}, contract.Pressure{Device: 1, Cores: 8}
 				j.Estimates[key] = e
 			}
 			jobs = append(jobs, j)
@@ -376,7 +376,7 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 			known(&j, id, 0, solo, time.Second, 1)
 			key := contract.RouteKey{Machine: id}
 			e := j.Estimates[key]
-			e.Slowdown = contract.Pressure{Device: 0.2, Cores: 0.01}
+			e.Slowdown, e.SlowdownRange = contract.Pressure{Device: 0.2, Cores: 0.01}, contract.Pressure{Device: 1, Cores: 8}
 			j.Estimates[key] = e
 		}
 		jobs = append(jobs, j)

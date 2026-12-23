@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func TestDiskContentionSpreadsWorkWithoutHoldingIt(t *testing.T) {
 		j := install
 		j.Allowed, j.Estimates = allowed, map[contract.RouteKey]contract.Estimate{}
 		for k, e := range install.Estimates {
-			e.Slowdown = contract.Pressure{Disk: cost}
+			e.Slowdown, e.SlowdownRange = contract.Pressure{Disk: cost}, contract.Pressure{Disk: 1}
 			j.Estimates[k] = e
 		}
 		return startOf(planChecked(t, snapshot([]contract.MachineView{busy, quiet}, j)), j.ID)
@@ -45,7 +46,7 @@ func TestDelayToRunningWorkCounts(t *testing.T) {
 	a, b := node("a", 8, 32), node("b", 8, 32)
 	slow := func(j *contract.JobView) {
 		for k, e := range j.Estimates {
-			e.Slowdown = contract.Pressure{Cores: 0.05}
+			e.Slowdown, e.SlowdownRange = contract.Pressure{Cores: 0.05}, contract.Pressure{Cores: 8}
 			e.Usual.Cores = 4
 			j.Estimates[k] = e
 		}
@@ -60,5 +61,32 @@ func TestDelayToRunningWorkCounts(t *testing.T) {
 	slow(&j)
 	if st := startOf(planChecked(t, snapshot([]contract.MachineView{a, b}, long, j)), j.ID); st == nil || st.Machine != "b" {
 		t.Fatalf("want the machine whose work it doesn't delay: %+v", st)
+	}
+
+	// Six delays too long to count must not add up to a saving.
+	for _, cores := range []float64{0.05, 5, 50, 500} {
+		slow := func(j *contract.JobView) {
+			for _, id := range []string{"a", "b"} {
+				known(j, id, 0, 10*time.Minute, 10*time.Second, 1)
+				k := contract.RouteKey{Machine: id}
+				e := j.Estimates[k]
+				e.Slowdown, e.SlowdownRange = contract.Pressure{Cores: cores}, contract.Pressure{Cores: 24}
+				j.Estimates[k] = e
+			}
+		}
+		busy, empty := node("a", 32, 128), node("b", 32, 128)
+		var jobs []contract.JobView
+		for i := range 6 {
+			long := cpuJob(fmt.Sprint("long", i), 4, 1)
+			slow(&long)
+			known(&long, "a", 0, 10*time.Hour, time.Minute, 1)
+			run(&busy, &long, t0)
+			jobs = append(jobs, long)
+		}
+		j := cpuJob("new", 4, 1)
+		slow(&j)
+		if st := startOf(planChecked(t, snapshot([]contract.MachineView{busy, empty}, append(jobs, j)...)), j.ID); st == nil || st.Machine != "b" {
+			t.Errorf("at %v a core, want the empty machine: %+v", cores, st)
+		}
 	}
 }

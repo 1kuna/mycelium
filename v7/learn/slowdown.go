@@ -34,6 +34,7 @@ type slowdown struct {
 	XX          [3]resources `json:"xx"`
 	XY          resources    `json:"xy"`
 	YY          float64      `json:"yy"`
+	Range       resources    `json:"range"` // the largest change compared
 }
 
 func (s *State) observeSlowdown(r *route, o *contract.Observation) {
@@ -61,6 +62,7 @@ func (s *State) observeSlowdown(r *route, o *contract.Observation) {
 	for i := range x {
 		dx[i] = x[i] - u.X[i]
 		u.X[i] += dx[i] / u.W
+		c.Range[i] = max(c.Range[i], math.Abs(dx[i]))
 	}
 	u.Log += dy / u.W
 	for i := range dx {

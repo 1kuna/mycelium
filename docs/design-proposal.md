@@ -219,7 +219,8 @@ start the fence already computes.
 Among routes that can start now, `T` also counts contention: how much longer
 this run takes beside what is there now than beside its usual company, plus the
 delay it causes the runs already there. The machine's learned slowdown prices
-both, for cores, disk and cards alike. Contention picks where a job starts,
+both, for cores, disk and cards alike. It counts a change in load no
+larger than the largest its runs covered, since a cost beyond that is a guess. Contention picks where a job starts,
 after rank, and never whether it may start. An unknown slowdown adds nothing, so
 new combinations still run and get measured.
 

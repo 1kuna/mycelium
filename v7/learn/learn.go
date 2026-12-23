@@ -570,7 +570,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.DiskRate = exact.Disk.mean()
 	}
 	if c := e.Slowdown[m.ID]; c.Fingerprint == m.Inventory.Fingerprint {
-		out.Slowdown = c.supported()
+		out.Slowdown, out.SlowdownRange = c.supported(), c.Range.pressure()
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes

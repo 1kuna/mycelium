@@ -498,4 +498,15 @@ func TestSlowdownLearnedAcrossKinds(t *testing.T) {
 	if s := price(BuildCommitted(nil, series(2)[:12]), "fp1").Slowdown; s.Cores > 0.2 {
 		t.Fatalf("noise established a penalty: %+v", s)
 	}
+	// Runs at almost the same load fit a steep cost. It must not predict
+	// more at a load they never saw than the slowest of them took.
+	var close []contract.Observation
+	for k, run := range []float64{100, 120, 140} {
+		o := obs(k, "a", contract.OutcomeAccepted, secs(run))
+		o.Work, o.Beside = "3", &contract.Load{Cores: 4 + float64(k)/100, DiskBytesPerSecond: 1}
+		close = append(close, o)
+	}
+	if g := price(BuildCommitted(nil, close), "fp1").Growth(contract.Pressure{Cores: 12}); g < 1 || g > 1.4 {
+		t.Fatalf("a run beside 12 more cores was priced at %v times as long", g)
+	}
 }

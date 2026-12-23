@@ -26,13 +26,14 @@ func (r *route) diskRate() float64 {
 // against the conditions its duration was measured in, and to the runs
 // already there, from when its command starts. Runs forecast to end before
 // then don't share a card with it. An unknown is no known delay.
-func (p *pass) contention(r *route) (own, others time.Duration) {
+func (p *pass) contention(r *route) (time.Duration, time.Duration) {
 	if r.est.Slowdown == (contract.Pressure{}) || r.j.v.LegacyPlan || !r.fits {
 		return 0, 0 // one machine's runs share one slowdown
 	}
+	var own, others float64
 	command := p.command(r)
 	if d := r.est.Duration; d != contract.Unknown {
-		own = stretch(d, r.est.Slowdown.Growth(p.pressure(r)))
+		own = stretch(d, r.est.Growth(p.pressure(r)))
 	}
 	adds := contract.Pressure{Cores: r.cores, Disk: r.diskRate()}
 	for _, h := range r.m.holders {
@@ -43,9 +44,9 @@ func (p *pass) contention(r *route) (own, others time.Duration) {
 		if len(r.devices) > 0 && slices.ContainsFunc(r.devices, h.usesDevice) && p.alone(r.m, h) {
 			extra.Device = 1
 		}
-		others += stretch(h.end.Sub(maxTime(command, h.start)), r.est.Slowdown.Growth(extra))
+		others += stretch(h.end.Sub(maxTime(command, h.start)), r.est.Growth(extra))
 	}
-	return own, others
+	return knownTime(own), knownTime(others)
 }
 
 // pressure is what r would run beside, less what it usually runs beside.
@@ -70,8 +71,17 @@ func (p *pass) alone(m *machine, h *holder) bool {
 	return !slices.ContainsFunc(h.devices, func(id string) bool { return m.devicePeers(id, nil) > 1 })
 }
 
-func stretch(d time.Duration, growth float64) time.Duration {
-	return time.Duration(min(float64(d)*(growth-1), float64(math.MaxInt64/4)))
+func stretch(d time.Duration, growth float64) float64 {
+	return float64(d) * min(growth-1, math.MaxInt64)
+}
+
+// knownTime keeps a known time below Unknown however large it is, so more
+// contention never wraps round to look cheap.
+func knownTime(d float64) time.Duration {
+	if d >= float64(contract.Unknown) {
+		return contract.Unknown - 1
+	}
+	return time.Duration(d)
 }
 
 // priced is a route's cost with the contention it meets and causes.
@@ -79,12 +89,13 @@ func (p *pass) priced(r *route) cost {
 	c := p.cost(r)
 	own, others := p.contention(r)
 	if c.t != contract.Unknown {
+		run := float64(own)
 		if c.s > 0 {
-			own = time.Duration(float64(own) / c.s)
+			run /= c.s
 		}
-		c.t += own + others
+		c.t = knownTime(float64(c.t) + run + float64(others))
 	}
-	c.fixed += others
+	c.fixed = knownTime(float64(c.fixed) + float64(others))
 	return c
 }
 
@@ -123,7 +134,7 @@ func (p *pass) explainContention(r *route) string {
 		if own < 0 {
 			word = "saves"
 		}
-		d, s := p.pressure(r), r.est.Slowdown
+		d, s := p.pressure(r).Within(r.est.SlowdownRange), r.est.Slowdown
 		cause, most := "CPU", math.Abs(d.Cores*s.Cores)
 		if v := math.Abs(d.Disk * s.Disk); v > most {
 			cause, most = "disk", v

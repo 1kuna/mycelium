@@ -910,10 +910,10 @@ type Pressure struct {
 	Device float64 `json:"device,omitempty"` // share of the time a card is shared
 }
 
-// Growth is how many times longer a run takes under extra pressure, where p
-// is what each unit costs.
-func (p Pressure) Growth(extra Pressure) float64 {
-	return math.Exp(p.Cores*extra.Cores + p.Disk*extra.Disk + p.Device*extra.Device)
+// Within limits p to changes no larger than r in either direction.
+func (p Pressure) Within(r Pressure) Pressure {
+	limit := func(v, most float64) float64 { return max(-most, min(v, most)) }
+	return Pressure{Cores: limit(p.Cores, r.Cores), Disk: limit(p.Disk, r.Disk), Device: limit(p.Device, r.Device)}
 }
 
 // Estimate is the one estimate per (work, variant, machine).
@@ -938,9 +938,19 @@ type Estimate struct {
 
 	// Duration was measured beside the Usual pressure. Slowdown is what each
 	// further unit costs on this machine; zero until runs there show a cost.
-	Slowdown Pressure `json:"slowdown,omitzero"`
-	Usual    Pressure `json:"usual,omitzero"`
-	DiskRate float64  `json:"disk_rate,omitempty"` // GiB/s the work itself moves
+	// SlowdownRange is the largest change those runs covered.
+	Slowdown      Pressure `json:"slowdown,omitzero"`
+	SlowdownRange Pressure `json:"slowdown_range,omitzero"`
+	Usual         Pressure `json:"usual,omitzero"`
+	DiskRate      float64  `json:"disk_rate,omitempty"` // GiB/s the work itself moves
+}
+
+// Growth is how many times longer a run takes under extra pressure. Beyond
+// the changes the runs covered, the cost per unit is a guess, so it adds no
+// more than the largest of them.
+func (e Estimate) Growth(extra Pressure) float64 {
+	x, c := extra.Within(e.SlowdownRange), e.Slowdown
+	return math.Exp(c.Cores*x.Cores + c.Disk*x.Disk + c.Device*x.Device)
 }
 
 // OnDevices uses the timing of the exact cards a verified result ran on.

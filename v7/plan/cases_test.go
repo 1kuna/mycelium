@@ -200,7 +200,7 @@ func TestVerifiedContentionTie(t *testing.T) {
 			e := j.Estimates[k]
 			e.Comparisons = contract.Comparisons{{Fingerprint: "fp", Matched: true, Devices: []string{"one"}}}
 			if host == m.ID {
-				e.Slowdown = contract.Pressure{Device: 5}
+				e.Slowdown, e.SlowdownRange = contract.Pressure{Device: 5}, contract.Pressure{Device: 1}
 				e.Comparisons = append(e.Comparisons, contract.Comparison{Fingerprint: "fp", Matched: true,
 					Devices: []string{"two"}, Timing: &contract.RunTiming{Duration: time.Millisecond, Spread: 100 * time.Millisecond}})
 			}
