@@ -132,11 +132,11 @@ func TestDemandEnvelope(t *testing.T) {
 	t.Parallel()
 	// Keep two demand pages and shared-file fan-out here. The release
 	// envelope still covers the largest fan-out and final demand.
-	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {16, 512, 1}, {0, 16, 7}}, true)
+	testDemandEnvelope(t, []bool{true, false}, [][3]int{{1, 0, 1}, {16, 512, 1}, {0, 16, 7}}, true)
 }
 
-func testDemandEnvelope(t *testing.T, sizes [][3]int, compareEachRound bool) {
-	for _, migrated := range []bool{true, false} {
+func testDemandEnvelope(t *testing.T, seeds []bool, sizes [][3]int, compareEachRound bool) {
+	for _, migrated := range seeds {
 		for _, size := range sizes {
 			pieces, files, submissions := size[0], size[1], size[2]
 			t.Run(fmt.Sprintf("seed=%t/%dx%dx%d", migrated, pieces, files, submissions), func(t *testing.T) {
