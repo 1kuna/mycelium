@@ -85,18 +85,34 @@ const smallCapacity = 16 << 30
 
 // buildCapacity is the most a volume that starts at staging can grow to. Don't
 // size it by the machine's room. fuse2fs works on the whole volume's block maps
-// for every file it closes: at 200 GiB, six times as long as at 1 GiB. A build
-// that outgrows it records its size, and the next one starts there.
+// for every file it closes: at 200 GiB, six times as long as at 1 GiB. Growing
+// also makes room by evicting, so what is free now is no limit either.
 //
-// The published copy needs as much again, so half the room there is now also
-// bounds it. A sparse image on macOS shows no more than that anyway.
+// On macOS the free space now does bound it. A volume there never shows more
+// than its disk has free, so ballast can't fill more, and an installer could
+// write to whatever is freed later.
 func (c *Cache) buildCapacity(staging uint64) (uint64, error) {
+	capacity := max(smallCapacity, contract.AddBytes(staging, staging))
+	if runtime.GOOS != "darwin" {
+		return capacity, nil
+	}
 	free, total, err := localfs.Usage(c.root)
 	if err != nil {
 		return 0, err
 	}
-	room := (free - min(free, files.Floor(total))) / 2
-	return min(room, max(smallCapacity, contract.AddBytes(staging, staging))), nil
+	// The published copy needs as much again.
+	return min(capacity, (free-min(free, files.Floor(total)))/2), nil
+}
+
+// outgrown is the size to start the next try at, once a build filled its whole
+// volume. That gives only a lower bound, so the next volume is four times as
+// large. Above smallCapacity, half of that is growth. A size the machine can't
+// make room for would never start, so take at most three quarters of what it
+// could free for the volume and its copy, and go on in small steps from there.
+func outgrown(staging uint64, hold contract.DiskReservation) uint64 {
+	twice := contract.AddBytes(staging, staging)
+	next := max(twice, min(contract.AddBytes(twice, twice), smallCapacity))
+	return max(contract.AddBytes(staging, staging/4), min(next, files.Attainable(hold)/8*3))
 }
 
 // fill leaves only the granted bytes free. The image's own metadata counts

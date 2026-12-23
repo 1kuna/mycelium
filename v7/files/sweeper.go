@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -301,6 +302,37 @@ func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]ui
 	h.reservation.receipt.Remaining += extra.receipt.Remaining
 	h.reservation.receipt.Peak += extra.receipt.Remaining
 	return nil
+}
+
+// Attainable is about the largest reservation hold's volume could give once
+// hold is released and every entry that no work is using or waiting for is
+// evicted.
+func Attainable(hold contract.DiskReservation) uint64 {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return math.MaxUint64
+	}
+	s := h.sweep
+	s.mu.RLock()
+	owners, needed := s.owners, s.needed
+	s.mu.RUnlock()
+	var idle uint64
+	for _, c := range s.count(owners) {
+		if c.entry.InUse || protectedEntry(needed, c.entry) {
+			continue
+		}
+		if dev, err := device(c.entry.Volume); err == nil && dev == h.device {
+			idle = contract.AddBytes(idle, c.entry.Bytes)
+		}
+	}
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	free, total, err := s.disk(existing(h.volume))
+	if err != nil {
+		return 0
+	}
+	room, _, _ := s.roomLocked(h.device, free, total)
+	return room - min(room, s.pendingLocked(h.device)) + h.reservation.receipt.Peak + idle
 }
 
 func (h *heldDiskReservation) Finish() {
