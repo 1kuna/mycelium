@@ -747,8 +747,8 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 }
 
 // chunkList lists the file's chunks from offset on while the caller fetches,
-// one window ahead. It ends early when src can't list them or there is
-// nothing to reuse.
+// one window ahead. It ends early when src can't list them or the first
+// window resembles nothing here.
 func (t *transfer) chunkList(ctx context.Context, src source, ref contract.FileRef, cache *chunkIndex, offset int64) <-chan []chunkAt {
 	list := make(chan []chunkAt)
 	if cache == nil || ref.SizeBytes <= minChunk || !cache.ready() {
@@ -767,6 +767,9 @@ func (t *transfer) chunkList(ctx context.Context, src source, ref contract.FileR
 				return
 			}
 			found.locate(window)
+			if len(found.at) == 0 {
+				return // unlike anything here: spare the source listing the rest
+			}
 			select {
 			case list <- window:
 			case <-ctx.Done():

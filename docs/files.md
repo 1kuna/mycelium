@@ -119,9 +119,11 @@ that file.
 Only the bytes a machine lacks cross the network. The source lists the
 file's content-defined chunks, one stretch at a time and just ahead of what
 it sends. The worker copies the chunks its cached files already hold,
-checking each one, and requests the ranges between them. It cuts its own
-list from the bytes as they arrive, so a job never waits for it, and keeps
-one chunk in 16 in memory to notice a file that resembles a cached one. A new version of a source or dependency archive therefore
+checking each one, and requests the ranges between them. A file whose first
+stretch resembles nothing cached comes whole, without further lists. The
+worker cuts its own list from the bytes as they arrive, so a job never waits
+for it, and keeps one chunk in 16 in memory to notice a file that resembles
+a cached one. A new version of a source or dependency archive therefore
 moves little more than what changed. Bodies cross as zstd in both
 directions, which passes data that doesn't shrink through unchanged. Chunk
 lists are derived data: cache and queue still hold only whole files, and the
