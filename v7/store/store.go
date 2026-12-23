@@ -147,6 +147,7 @@ type DB struct {
 
 	wmu      sync.Mutex // serializes writes and publication
 	seq      uint64
+	id       uint64
 	subs     []func(Commit)
 	streams  []func(Commit)
 	advanced chan struct{}
@@ -183,6 +184,10 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("store completion migration: %w", err)
+	}
+	if err := d.identify(); err != nil {
+		d.Close()
+		return nil, err
 	}
 	return d, nil
 }
