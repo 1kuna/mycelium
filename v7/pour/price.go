@@ -1,0 +1,466 @@
+package pour
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// route is one way to run one job: a form of it on a machine, with its price.
+type route struct {
+	j   *job
+	m   *machine
+	vi  int
+	v   *contract.Variant
+	est contract.Estimate
+
+	never   string                      // why it can never run here
+	block   *contract.Reason            // why it cannot start now, other than room
+	missing *contract.EnvironmentRecipe // has to be built before a start
+	trial   bool                        // unproven: may only run beside the normal route
+
+	ram      int64
+	guest    string // RAM pool of the guest it runs in
+	card     int64  // on each card
+	rest     bool   // nothing says how much of a card it needs
+	guessed  bool   // its size is a try, not evidence
+	squeezed bool   // its author said it needs more than this machine has
+	width    int
+	cards    []*card
+	whole    bool // its cards
+	host     bool // the whole machine
+	slot     bool
+	cores    float64
+	writes   writes
+
+	ready  time.Duration // getting ready, once it has room
+	run    time.Duration
+	spread time.Duration
+	works  float64 // chance that one try succeeds
+	known  bool    // run was measured, not assumed
+	away   bool    // not where its author pinned it
+}
+
+// isPrivate says whether everything the attempt touches is deleted after it.
+func isPrivate(j *contract.JobView, v *contract.Variant) bool {
+	return j.Ephemeral || v.Form != nil && v.Form.Private
+}
+
+func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
+
+// route prices form vi of j on m, once per pass.
+func (p *pass) route(j *job, vi int, m *machine) *route {
+	if j.routes == nil {
+		j.routes = make([]*route, len(p.s.Machines)*len(j.v.Variants))
+	}
+	r := &j.routes[m.i*len(j.v.Variants)+vi]
+	if *r == nil {
+		*r = p.price(j, vi, m)
+	}
+	return *r
+}
+
+func (p *pass) price(j *job, vi int, m *machine) *route {
+	v := &j.v.Variants[vi]
+	if v.HasEnvironment() {
+		on := j.v.VariantForInventory(*v, m.v.Inventory)
+		v = &on
+	}
+	est, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
+	if !ok {
+		est = noHistory(v, m)
+	}
+	r := &route{j: j, m: m, vi: vi, v: v, est: est}
+	var pending string
+	if r.never, pending = p.never(r); r.never != "" {
+		return r
+	}
+	lane, _ := m.v.Inventory.Lane(v.Target)
+	r.trial = (v.Form != nil && v.Form.Check || lane.From != "") && !est.Shown
+	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
+	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
+	r.host = v.Exclusive && v.Cards == 0
+	r.guest = lane.RAMPool
+	r.cores = cmp.Or(est.Cores, float64(max(v.CPUCores, v.MinCPUCores)), 1)
+	if r.never = p.size(r, lane); r.never != "" {
+		return r
+	}
+	if v.Cards == 0 && !r.allows(nil) {
+		r.never = est.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
+		return r
+	}
+	r.writes = writesOf(j.v, v, m.v, nil, 0)
+	if len(m.disk.vols) > 0 && !m.disk.fits(r.writes, true) {
+		r.never = "its files need more disk than this machine lends"
+		return r
+	}
+	p.takes(r)
+	r.block = p.blocked(r, lane, pending)
+	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	return r
+}
+
+func noHistory(v *contract.Variant, m *machine) contract.Estimate {
+	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
+	e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Setup: contract.Unknown, SaveTime: contract.Unknown, Success: 1,
+		Cores: float64(v.CPUCores), PeakHost: host, PeakCard: device, HostSource: contract.MemoryDeclared, CardSource: contract.MemoryDeclared}
+	if host == 0 {
+		e.HostSource = contract.MemoryCapacity
+	}
+	if device == 0 {
+		e.CardSource = contract.MemoryCapacity
+	}
+	return e
+}
+
+// takes prices time. What was measured here comes first, then what the same
+// job takes elsewhere, then what jobs usually take. Every route has a price.
+func (p *pass) takes(r *route) {
+	e := r.est
+	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
+	if !r.known {
+		r.run = cmp.Or(r.j.usual, p.typical.run)
+		r.spread = r.run
+	} else if r.spread == contract.Unknown {
+		r.spread = r.run
+	}
+	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
+		r.run = min(r.run, v.WallTime)
+	}
+	if r.ready = e.Setup; r.ready == contract.Unknown {
+		if r.ready = 0; !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v) || e.MissingBytes > 0 {
+			r.ready = p.typical.ready
+		}
+	}
+	// Each refusal here since its last success is one more failed try.
+	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refused[r.m.v.ID])
+}
+
+// size turns what is known about memory into what to set aside. Evidence is
+// a limit. A declaration, or nothing at all, only decides how much to try.
+func (p *pass) size(r *route, lane contract.ExecutionLane) string {
+	v, m := r.v, r.m
+	tried := func(s contract.MemorySource) bool {
+		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
+	}
+	ram := m.pools["ram"]
+	most := clamp(m.v.Inventory.RAMBytes)
+	if ram != nil {
+		most = ram.cap
+	}
+	if g := m.pools[r.guest]; r.guest != "" && g != nil {
+		most = min(most, g.cap)
+	}
+	r.ram = clamp(r.est.PeakHost)
+	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
+		// Nobody knows: it gets the memory that comes with the cores it uses.
+		r.guessed, r.ram = true, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
+		if t := p.typical.ram; t > 0 {
+			r.ram = min(r.ram, t)
+		}
+	}
+	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
+	if r.ram > most {
+		if !tried(r.est.HostSource) {
+			return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(most))
+		}
+		r.ram, r.guessed, r.squeezed = most, true, true
+	}
+	if v.Cards == 0 {
+		return ""
+	}
+	r.whole = v.Exclusive || lane.ExclusiveGPU
+	hard := r.j.v.CheckIdentity != "" || r.j.v.PlacementCost.HostLimit() > 0
+	var caps []uint64
+	unnamed := false
+	for _, c := range m.cards {
+		pin := ""
+		if hard {
+			pin = r.j.v.PinDevice
+		}
+		if !lane.DeviceFor(*v, *c.d, pin) {
+			continue
+		}
+		if r.j.v.ResidentStage && (c.d.Identity == "" || c.d.Fingerprint == "") {
+			unnamed = true
+			continue
+		}
+		r.cards = append(r.cards, c)
+		caps = append(caps, c.d.MemoryBytes)
+	}
+	if len(caps) == 0 {
+		if unnamed {
+			return "resident stage needs a device identity and fingerprint"
+		}
+		return "no " + v.Target.Platform + " GPU"
+	}
+	unified := lane.Kind.MemoryLayout == "unified" || r.cards[0].d.Unified
+	total := r.est.PeakCard
+	switch {
+	case unified:
+		total = 0 // it is part of RAM
+	case r.est.CardSource == contract.MemoryCapacity || total == 0:
+		r.guessed = true
+		if total = uint64(p.typical.card[v.Target.Platform]); total == 0 || r.whole {
+			r.rest, total = true, 0
+		}
+	}
+	width, share := contract.DeviceWidth(caps, total, v.Shardable && !unified)
+	if width == 0 {
+		if !tried(r.est.CardSource) {
+			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
+		}
+		width, share, r.squeezed, r.guessed = 1, slices.Max(caps), true, true
+	}
+	r.width, r.card = width, clamp(share)
+	r.cards = slices.DeleteFunc(r.cards, func(c *card) bool { return clamp(c.d.MemoryBytes) < r.card })
+	if m.fitsEmpty(r) {
+		return ""
+	}
+	if why := r.est.Comparisons.For([]string{r.cards[0].d.ID}).Blocker(r.j.v.VerifiedOnly); why != "" && r.width == 1 {
+		return why
+	}
+	return failedCheck(r.j.v, v)
+}
+
+// fitsEmpty reports a card set this job may use, whatever is on it now.
+func (m *machine) fitsEmpty(r *route) bool {
+	var set []string
+	var walk func(int) bool
+	walk = func(from int) bool {
+		if len(set) == r.width {
+			return r.allows(slices.Sorted(slices.Values(set)))
+		}
+		for i := from; i <= len(r.cards)-(r.width-len(set)); i++ {
+			set = append(set, r.cards[i].d.ID)
+			if walk(i + 1) {
+				return true
+			}
+			set = set[:len(set)-1]
+		}
+		return false
+	}
+	return walk(0)
+}
+
+// allows applies what was proved or disproved about these exact cards.
+func (r *route) allows(ids []string) bool {
+	j := r.j.v
+	if r.est.Comparisons.For(ids).Blocker(j.VerifiedOnly) != "" {
+		return false
+	}
+	if r.v.Extension == "" || j.Recheck || len(ids) == 0 {
+		return true
+	}
+	if len(ids) == 1 {
+		return !j.FailedDevice(*r.v, r.m.v.Ready, ids[0])
+	}
+	on := *r.v
+	on.Cards = len(ids)
+	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
+}
+
+// never is the short list of things no amount of waiting or work changes.
+// pending names a tool its worker has not looked for yet.
+func (p *pass) never(r *route) (why, pending string) {
+	j, v, m := r.j.v, r.v, r.m.v
+	inv := &m.Inventory
+	lane, ok := inv.Lane(v.Target)
+	switch {
+	case r.est.Refused != "":
+		return r.est.Refused, ""
+	case !inv.CanRunForm(*v):
+		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
+	case !ok:
+		return "no form for " + inv.Kind.OS + "/" + inv.Kind.Arch, ""
+	case v.PlatformConflict:
+		return "it asks for a platform this form does not use", ""
+	case lane.From != "" && j.Class == "production":
+		return "production needs its tools on the machine itself", ""
+	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
+		return "its worker does not support resident stages", ""
+	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
+		return "its locked packages do not cover this system", ""
+	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
+		return "its worker has no verified wheel images", ""
+	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
+		return "it cannot protect a read-only npm cache", ""
+	case !lane.Allows(*v):
+		return "this guest runs plain commands only", ""
+	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
+		return "no sandbox", ""
+	case slices.Contains(j.Excluded, m.ID):
+		return "its author excluded it", ""
+	}
+	// A pin or an allow-list says where a job's data may live. A private form
+	// keeps nothing, so it may run anywhere.
+	if !isPrivate(j, v) {
+		if j.PinHost != "" && j.PinHost != m.ID {
+			return "its data stays on " + j.PinHost, ""
+		}
+		if j.Allowed != nil && !slices.Contains(j.Allowed, m.ID) {
+			return "its project does not keep data there", ""
+		}
+	}
+	if j.PlacementCost.HostLimit() > 0 {
+		row := j.PlacementCost.Rows[0]
+		if len(j.Variants) != 1 || !v.Exclusive || v.Cards != 1 || j.PinDevice != row.Device || m.ID != row.Machine || inv.Fingerprint != row.Inventory ||
+			!slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == row.Device && d.Fingerprint == row.Fingerprint }) {
+			return "its measured machine or GPU changed", ""
+		}
+	}
+	if j.ResumeTargets != nil && !slices.ContainsFunc(j.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+		return "its checkpoint cannot resume on this system", ""
+	}
+	for _, t := range v.Tools {
+		if slices.Contains(lane.Tools, t) {
+			continue
+		}
+		if slices.Contains(lane.ToolsAsked, t) {
+			return "missing tool " + t, ""
+		}
+		pending = cmp.Or(pending, t)
+	}
+	if pending == "" {
+		if why := inv.ToolBlocker(*v); why != "" {
+			return why, ""
+		}
+	}
+	if !j.Recheck && v.Extension != "" && slices.Contains(m.Ready, contract.FailedKey(*v)) {
+		return failedCheck(j, v), ""
+	}
+	return "", pending
+}
+
+func failedCheck(j *contract.JobView, v *contract.Variant) string {
+	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v)
+}
+
+// blocked is what keeps a route from starting now although it could later.
+func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *contract.Reason {
+	j, v, m := r.j.v, r.v, r.m
+	soon := p.soon(m)
+	say := func(code string, by *time.Time, detail string) *contract.Reason {
+		x := p.reason(code, m.v.ID, by, detail)
+		return &x
+	}
+	target := v.Target.On(lane.Kind)
+	if j.ParityKinds != nil && !target.ApprovedBy(j.ParityKinds) {
+		return say(contract.ReasonParityRequired, nil, fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform))
+	}
+	if m.block != nil {
+		return m.block
+	}
+	if v.UsesWheelImages() && !m.v.Inventory.WheelImages || v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
+		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
+	}
+	f := j.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]
+	if f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now) {
+		return say(contract.ReasonLaunchFailure, nil, f.Detail)
+	}
+	if t, ok := j.DiskRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
+		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
+	}
+	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
+		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)
+	}
+	if pending != "" {
+		if lane.ToolProbeFailed {
+			return say(contract.ReasonLaunchFailure, nil, lane.Kind.OS+" lane did not answer the PATH check for "+pending)
+		}
+		return say(contract.ReasonPreparing, &soon, "waiting for the worker to check PATH for "+pending)
+	}
+	if r.slot && len(m.v.Sample.DarwinJobsUnavailable) >= m.v.Inventory.DarwinJobSlots {
+		if next := m.v.DarwinCleanupNext(); next != "" {
+			x := say(contract.ReasonDarwinJobCleanup, nil, m.v.DarwinCleanupDetail())
+			x.Next = next
+			return x
+		}
+		return say(contract.ReasonDarwinRepair, &soon, m.v.DarwinCleanupDetail())
+	}
+	if r.width > 0 {
+		off := ""
+		live := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool {
+			why := c.off
+			if why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v) {
+				why = "extension held on " + c.d.ID
+			}
+			if why == "" && !c.d.Unified && c.pool == nil {
+				why = "no memory reading of " + c.d.ID
+			}
+			off = cmp.Or(off, why)
+			return why != ""
+		})
+		if len(live) < r.width {
+			switch {
+			case strings.HasPrefix(off, "extension held"):
+				return say(contract.ReasonExtensionDeviceHold, nil, off)
+			case strings.HasPrefix(off, "no memory reading"):
+				return say(contract.ReasonMemoryReading, &soon, off)
+			}
+			return say(contract.ReasonMachineOff, nil, off)
+		}
+		r.cards = live
+	}
+	return nil
+}
+
+// blockOf is what keeps any new work off a machine now.
+func (p *pass) blockOf(m *machine) *contract.Reason {
+	v, soon := m.v, p.soon(m)
+	var r contract.Reason
+	switch {
+	case v.Off != "":
+		r = p.reason(contract.ReasonMachineOff, v.ID, nil, v.Off)
+	case v.Silent || !v.Fresh:
+		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
+	case v.CustodyIncomplete:
+		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
+	case v.Sample.DiskStale:
+		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
+	case m.pools["ram"] == nil || v.Sample.MemoryStale:
+		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
+	case v.AwaitingRAM:
+		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
+	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
+		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
+	default:
+		return nil
+	}
+	return &r
+}
+
+// finish is when r's job should have a result if it starts now, as a time
+// from now. Sharing slows it, and failures repeat it.
+func (r *route) finish(devs []string, g gone) time.Duration {
+	run := float64(r.est.OnDevices(devs).Duration)
+	if !r.known || run <= 0 || run >= float64(contract.Unknown) {
+		run = float64(r.run)
+	}
+	if d := r.est.DeviceTiming; d.Shared > 0 && len(devs) == 1 {
+		run = float64(d.Solo)
+		for _, c := range r.cards {
+			if c.d.ID == devs[0] && r.m.peers(c, g) > 0 {
+				run = float64(d.Shared)
+			}
+		}
+	}
+	idle := r.m.idle
+	if g != nil {
+		for _, h := range r.m.holds {
+			if g(h) {
+				idle += h.cores
+			}
+		}
+	}
+	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
+		run *= (r.m.cores - idle + want) / r.m.cores
+	}
+	return r.ready + time.Duration(min(run/r.works, float64(contract.Unknown)/4))
+}
+
+func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

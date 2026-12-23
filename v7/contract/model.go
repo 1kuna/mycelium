@@ -1060,6 +1060,7 @@ type Opening struct {
 	PeakCard   uint64
 	CardSource MemorySource
 	Since      time.Time
+	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string
 	Variant    int
