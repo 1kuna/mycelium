@@ -253,9 +253,7 @@ func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.reopen()
-			s := spec("x")
-			s.Resumable = true
-			j := e.submit(s)
+			j := e.submit(spec("x"))
 			session := "s1"
 			offer := func() *contract.Directive {
 				e.checkin("m1", session)
