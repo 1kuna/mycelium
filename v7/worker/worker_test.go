@@ -1508,6 +1508,16 @@ func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
 	check()
 }
 
+// upgradeTo repeats a check-in's release step until its fetch is settled.
+func upgradeTo(w *worker, t *contract.ReleaseTarget) {
+	reply := contract.CheckinReply{Release: t}
+	w.upgrade(context.Background(), reply, false)
+	if f := w.fetching; f != nil {
+		f.done <- <-f.done // settled, and still there to read
+		w.upgrade(context.Background(), reply, false)
+	}
+}
+
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -1532,6 +1542,9 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if h.w.upgraded {
 		t.Fatal("upgrade without a received release")
 	}
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	h.w.fetching.done <- <-h.w.fetching.done // the release is here
 	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
 	h.cycle()
 	if !h.w.upgraded {
@@ -1724,7 +1737,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
-				h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+				upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 				close(upgraded)
 			}()
 			select {
@@ -1858,7 +1871,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 				t.Fatal("qualification did not start")
 			}
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+			upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 			var exited atomic.Bool
 			probed := make(chan contract.Custody, 1)
 			h.runner.exited = func(c contract.Custody) bool {
@@ -2029,7 +2042,7 @@ func testUpgradeDuringAttachment(t *testing.T, by string) {
 		if by == "queue" {
 			replaced.Store(true)
 		} else {
-			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+			upgradeTo(h.w, &contract.ReleaseTarget{Version: "v7-next"})
 		}
 		close(upgraded)
 	}()
@@ -2182,7 +2195,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		t.Cleanup(func() { cancel(); releaseCleanup(); w.wg.Wait() })
-		h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+		h.api.approved = &contract.ReleaseTarget{Version: "v7-next"}
 		done := make(chan error, 1)
 		go func() { done <- w.run(ctx) }()
 		select {
@@ -3463,19 +3476,57 @@ func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 			}
 			return nil
 		}}}
-		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
-		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
+		upgradeTo(w, target)
+		upgradeTo(w, target)
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 		}
 		if c.wantCalls == 1 {
 			corrected := *target
 			corrected.SHA256 = "corrected"
-			w.upgrade(context.Background(), contract.CheckinReply{Release: &corrected}, false)
+			upgradeTo(w, &corrected)
 			if calls != 2 || !w.upgraded {
 				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 			}
 		}
+	}
+}
+
+// While the download server is down, the worker keeps its contact, its jobs
+// and its place for new ones, and moves on once the release arrives.
+func TestDownloadOutageKeepsTheWorkerWorking(t *testing.T) {
+	h := newHarness(t)
+	up := make(chan struct{})
+	var canceled atomic.Int32
+	h.w.cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
+		select {
+		case <-up:
+			return nil
+		case <-ctx.Done():
+			canceled.Add(1)
+			return ctx.Err()
+		}
+	}
+	named := func(version string, d ...contract.Directive) {
+		h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: version}, Directives: d})
+		h.cycle()
+	}
+	settled := func() { f := h.w.fetching; f.done <- <-f.done }
+	named("v2")
+	named("v2", start(ref1))
+	h.wait(h.phase(ref1, contract.PhaseRunning), false, func() {})
+	named("v3") // a newer one replaces it
+	settled()
+	named("v3")
+	named("v3")
+	if f := h.w.fetching; canceled.Load() != 1 || f == nil || f.target.Version != "v3" || h.w.upgraded {
+		t.Fatalf("canceled=%d fetching=%+v upgraded=%t", canceled.Load(), f, h.w.upgraded)
+	}
+	close(up)
+	settled()
+	named("v3")
+	if !h.w.upgraded {
+		t.Fatal("the release arrived and the worker stayed on its old one")
 	}
 }
 
@@ -5109,10 +5160,19 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		return !w.inventory.WheelImageProbePending
 	}, false)
 	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err == nil {
-		t.Fatal("accepted a wheel job while the only worker could not create a view")
-	} else if api := (*contract.APIError)(nil); !errors.As(err, &api) || api.Code != contract.CodeNoQualifiedTarget {
-		t.Fatalf("submit before storage recovery: %v", err)
+	early, err := q.Submit(ctx, submit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func() bool {
+		if err := q.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.Job(ctx, early.ID)
+		return err == nil && got.Hold != nil && got.Hold.Kind == contract.ReasonCantRunAnywhere
+	}
+	if !held() {
+		t.Fatal("the only worker cannot create a view, but the job does not say so")
 	}
 	if err := os.Chmod(attempts, 0700); err != nil {
 		t.Fatal(err)
@@ -5123,8 +5183,8 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		return w.wheelViewsProven
 	}, true)
 	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err != nil {
-		t.Fatalf("submit after storage recovery in the same session: %v", err)
+	if held() {
+		t.Fatal("the job still cannot run after storage recovered in the same session")
 	}
 }
 

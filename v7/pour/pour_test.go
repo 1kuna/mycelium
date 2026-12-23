@@ -1589,3 +1589,23 @@ func TestLentRoomComesBackInTime(t *testing.T) {
 		}
 	}
 }
+
+// A command lent the cores nobody wanted gives them back to new work without
+// being stopped for them.
+func TestLentCoresGoToNewWork(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 10, 64, "linux"))
+	lent := work("lent", time.Hour, 9.8, 4, "linux")
+	lent.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "lent", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 10,
+		Expected: map[string]uint64{"ram": 4 * gb}, StartedAt: t0.Add(-time.Minute), LastSave: t0.Add(-time.Minute)}
+	lent.n = 1
+	w.submit(lent)
+	p := work("prod", time.Minute, 1, 1, "linux")
+	p.v.Class = "production"
+	p.v.Variants[0].FirstRunHost = gb
+	w.submit(p)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Stops) != 0 || len(pl.Starts) != 1 || pl.Starts[0].Job != "prod" {
+		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
+	}
+}

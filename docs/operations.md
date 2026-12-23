@@ -159,8 +159,8 @@ command runs. On Linux, jobs that bring Python packages need
 To take it back, run `./myce uninstall --role worker` on it. It finishes or moves
 its jobs and hands over any file that only it holds. For a machine that is gone or
 that you no longer trust, run `myce detach NAME` on the hub: its credential stops
-working and its jobs run elsewhere. Without `--now`, detach waits until
-files only that machine holds have been copied.
+working and its jobs run elsewhere. Without `--now`, both wait until files
+only that machine holds have been copied.
 
 **Option A: one pasted line.** On the hub, or any machine that has joined, run:
 
@@ -395,7 +395,8 @@ Running attempts keep running. The command performs these steps in order.
    queue enables worker downloads.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
-   already received.
+   already received. While the publisher is down, a worker keeps its jobs and
+   takes new ones on the release it has, then updates once the download works.
 7. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
@@ -1343,7 +1344,8 @@ and rejoin later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
-`--now` stops it and restarts it elsewhere. Then uninstall stops the service and
+`--now` stops it and restarts it elsewhere. `--now` also deletes files that only
+this machine holds without waiting for copies. Then uninstall stops the service and
 deletes the binary, configuration, credential copy, log and worker state.
 External data directories and NAS data stay in place. Keep the queue reachable
 until it finishes. If it stops partway through, run it again.

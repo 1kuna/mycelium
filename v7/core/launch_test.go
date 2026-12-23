@@ -248,13 +248,18 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 // A restarted worker is tried at once, and a launch that works starts afresh.
 func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 	t.Parallel()
-	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed"} {
+	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed",
+		"staging_failed", contract.CauseEnvironmentBuildFailed} {
 		t.Run(code, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.reopen()
 			j := e.submit(spec("x"))
 			session := "s1"
+			cause := &contract.Cause{Operation: "launch", Class: "host", Code: code}
+			if code == contract.CauseEnvironmentBuildFailed {
+				cause.Operation, cause.DetailCode = "environment", contract.BuildDiagnosticMissingTool
+			}
 			offer := func() *contract.Directive {
 				e.checkin("m1", session)
 				e.tick()
@@ -267,14 +272,15 @@ func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 					t.Fatal("the route was not tried")
 				}
 				e.checkin("m1", session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-					Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
+					Cause: cause})
 				e.reopen()
 				e.clock.Advance(wait - time.Second)
 				if early := offer(); early != nil {
 					t.Fatalf("tried again before %s", wait)
 				}
 				if got := e.job(j.ID); got.State != contract.StateQueued || got.Hold == nil || got.Hold.Code != contract.ReasonRetrying ||
-					got.Hold.Owner != contract.OwnerMycelium || !strings.Contains(got.Hold.Detail, "Last completed step") {
+					got.Hold.Owner != contract.OwnerMycelium || !strings.Contains(got.Hold.Detail, "Last completed step") &&
+					!strings.Contains(got.Hold.Detail, "environment build failed: "+contract.BuildDiagnosticMissingTool) {
 					t.Fatalf("hold %+v", got.Hold)
 				}
 				e.clock.Advance(time.Second)
@@ -290,7 +296,7 @@ func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 
 			start := offer()
 			e.checkin("m1", session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
+				Cause: cause})
 			inv := inventory
 			if _, err := e.q.Checkin(e.ctx, contract.Checkin{
 				Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv,

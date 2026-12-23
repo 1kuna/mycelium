@@ -237,6 +237,22 @@ func attemptDirs(stateRoot, name string) contract.AttemptDirs {
 	}
 }
 
+// shortTemp is a job's temp folder by its short path. macOS empties /tmp,
+// so each launch checks the link, and a job keeps the long path without it.
+func (w *worker) shortTemp(tmp string) string {
+	link, attempts := w.cfg.TempLink, attemptsDir(w.cfg.Node.StateRoot)
+	rel, err := filepath.Rel(attempts, tmp)
+	if link == "" || err != nil || !filepath.IsLocal(rel) {
+		return tmp
+	}
+	if err := os.Symlink(attempts, link); err != nil {
+		if target, err := os.Readlink(link); err != nil || target != attempts {
+			return tmp
+		}
+	}
+	return filepath.Join(link, rel)
+}
+
 func qualificationRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "qualification")
 }

@@ -3,6 +3,8 @@ package dev
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -621,6 +623,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Final: cfg.Final, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
+		if goruntime.GOOS == "darwin" {
+			sum := sha256.Sum256([]byte(n.StateRoot))
+			wc.TempLink = "/tmp/myce-" + hex.EncodeToString(sum[:4])
+		}
 		profile, err := worker.PinnedCluster(n.StateRoot)
 		if err != nil {
 			return err
