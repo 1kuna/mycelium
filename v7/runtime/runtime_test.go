@@ -88,6 +88,9 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		json.NewEncoder(os.Stdout).Encode(proc.Custody())
+		if s.WithWorker {
+			select {} // until the test kills this worker
+		}
 		os.Exit(0)
 	}
 	os.Exit(testhost.Run(m))
