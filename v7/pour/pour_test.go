@@ -2775,3 +2775,39 @@ func TestAFormThatCannotHelpIsNoHope(t *testing.T) {
 		}
 	}
 }
+
+// Production of unknown size beside other production needs its own room, not
+// that of everything that might still grow.
+func TestUnsizedProductionStopsOnlyWhatIsInItsWay(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		ram   uint64
+		stops int
+	}{{256, 0}, {48, 1}} {
+		w := newWorld(box("a", 32, tc.ram, "linux"))
+		add := func(id, class string) *truth {
+			j := work(id, time.Hour, 1, 4, "linux")
+			j.v.Class, j.v.Preemptible = class, true
+			w.submit(j)
+			return j
+		}
+		for i := range 11 {
+			class := "experiment"
+			if i == 0 {
+				class = "production"
+			}
+			j := add(fmt.Sprint("on", i), class)
+			j.n = 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1, Guessed: true,
+				Expected: map[string]uint64{"ram": 4 * gb}, StartedAt: t0.Add(-10 * time.Minute)}
+		}
+		next := add("next", "production")
+		stops := 0
+		for range 6 {
+			stops += len(w.step(t, 5*time.Second).Stops)
+		}
+		if stops > tc.stops || next.on == nil {
+			t.Errorf("%d GiB: %d stops, started %t", tc.ram, stops, next.on != nil)
+		}
+	}
+}
