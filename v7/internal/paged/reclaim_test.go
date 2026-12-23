@@ -232,6 +232,57 @@ func TestReclaimBetweenPrivateSteps(t *testing.T) {
 	}
 }
 
+// A decision selects values under private Work keys, then links the lasting
+// keys to them and drops the Work keys. Marking that begins in between must
+// not cost the published record its value.
+func TestReclaimKeepsValuesLinkedFromPrivateWork(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, t.TempDir())
+	update(t, s, func(b *Batch) error { return put(b, Key{Space: Fact, Owner: 1}, "seed") })
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	work, lasting := Key{Space: Work, Owner: 1}, Key{Space: Dependency, Owner: 1}
+	binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("link"))}
+	for done, marking := false, false; !done; {
+		var seal Seal
+		var err error
+		seal, done, err = s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+			c.Ordinal++
+			if c.Ordinal == 1 {
+				return false, put(b, work, "selected")
+			}
+			if err := b.Link(lasting, 0, work); err != nil {
+				return false, err
+			}
+			return true, b.Delete(work)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !marking && scalar(t, s, "SELECT count(*) FROM facts WHERE gen<0") == 1 {
+			if err := s.reclaimPiece(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if marking = s.reclaim.phase == markReachable; !marking {
+				t.Fatal("marking did not begin")
+			}
+		}
+		if done {
+			if !marking {
+				t.Fatal("marking never saw the private row")
+			}
+			if err := s.Publish(ctx, binding, seal); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.CollectCycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, lasting, "selected")
+}
+
 type waitingColdScan struct {
 	context.Context
 	waiting chan struct{}
