@@ -213,18 +213,19 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
 		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
-		if r.blind {
-			r.ram = max(r.ram, min(most, m.seen)) // or what those running there are on their way to
-		} else {
+		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
+	}
+	if r.guessed || r.est.HostSource == contract.MemoryMedian {
+		r.guessed = true
+		r.ram = max(r.ram, min(most, m.seenLike(r.j, r.blind))) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
 	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
-	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:

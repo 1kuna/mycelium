@@ -30,16 +30,17 @@ type machine struct {
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
 	build   build
-	empty   int64 // RAM there would be with none of this work there
-	short   bool  // memory is at the reserve
-	under   bool  // and below it
-	stalled bool  // its memory stalls, though it is not at the reserve
-	tight   bool  // too short of something for any start until work leaves
-	coming  int64 // RAM kept for work on its way here
-	lagged  bool  // the reading still includes an attempt that has gone
-	large   int64 // what a job of unknown size may turn out to take; zero when nothing says
-	seen    int64 // the most RAM a running job of unknown size is on its way to there
-	agreed  bool  // its starts were weighed when they were planned
+	empty   int64     // RAM there would be with none of this work there
+	short   bool      // memory is at the reserve
+	under   bool      // and below it
+	stalled bool      // its memory stalls, though it is not at the reserve
+	asOf    time.Time // when a forecast looks at it, if later than now
+	tight   bool      // too short of something for any start until work leaves
+	coming  int64     // RAM kept for work on its way here
+	lagged  bool      // the reading still includes an attempt that has gone
+	large   int64     // what a job of unknown size may turn out to take; zero when nothing says
+	seen    int64     // the most RAM a running job of unknown size is on its way to there
+	agreed  bool      // its starts were weighed when they were planned
 }
 
 type pool struct {
@@ -68,6 +69,7 @@ type hold struct {
 	slot   bool
 	tier   int
 	start  time.Time         // when its command started or will
+	begins time.Time         // the same, but still what was forecast once that has passed
 	end    time.Time         // best guess; zero for work that never ends by itself
 	sure   time.Time         // when a hard limit ends it; zero without one
 	leaves bool              // its stop is under way and on time
@@ -362,7 +364,9 @@ func (p *pass) describe(m *machine, h *hold) {
 		return
 	}
 	h.start = a.StartedAt.Add(-a.RunBeforeReport)
+	h.begins = h.start
 	if a.Launching {
+		h.begins = later(a.StartedAt, a.ForecastStart)
 		if h.start = a.ForecastStart; h.start.Before(now) {
 			h.start = now
 		}
@@ -453,12 +457,12 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 }
 
 // bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large.
+// job of unknown size beside it turns out large, as one like it may have.
 func (m *machine) bears(r *route, g gone) bool {
-	left, serves := m.free("ram", g)-r.ram, false
-	var guesses []int64
-	if r.guessed {
-		guesses = append(guesses, r.ram)
+	left, most := m.free("ram", g)-r.ram, m.reach(g)
+	serves, guess := false, r.guessed
+	if guess {
+		left -= max(0, most-r.ram)
 	}
 	for _, h := range m.holds {
 		switch {
@@ -466,39 +470,45 @@ func (m *machine) bears(r *route, g gone) bool {
 		case h.serves():
 			serves = true
 		case h.guesses():
-			guesses = append(guesses, h.need["ram"])
+			guess = true
+			left -= max(0, max(most, m.seenLike(h.j, false))-h.need["ram"])
 		}
 	}
-	if !serves || len(guesses) == 0 || !r.guessed && urgent(r.j) {
-		return true
-	}
-	most := m.reach(g)
-	for _, n := range guesses {
-		left -= max(0, most-n)
-	}
-	return left >= 0
+	return !serves || !guess || !r.guessed && urgent(r.j) || left >= 0
 }
 
-// widens says whether one more job of unknown size may start where nothing
-// yet says how large such jobs get. The first starts alone. It climbs before
-// those that start after it, so it is the warning: each time it has stayed
-// level for as long as news of it may take, one more joins. So does one for
-// each that ended without trouble since the first of them. While they climb,
+// widens says whether one more job of unknown size may start. What others have
+// used says little about it, unless they are like it. The first starts alone.
+// It climbs before those that start after it, so it is the warning: each time
+// it has stayed level for as long as news of it may take, one more joins. So
+// does one for each like it that ended without trouble. While they climb,
 // another joins only after as long again as it took to add the last, and only
 // if all of them fit once they get as large as the largest is on its way to.
+// Beside what someone waits on, only the same work counts as like it.
 // Work is never stopped to hurry this along: what g marks still counts.
 func (m *machine) widens(r *route, g gone) bool {
-	if !r.blind || urgent(r.j) {
+	if !r.guessed || urgent(r.j) {
 		return true
 	}
-	left, there, now := m.free("ram", g)-r.ram, 0, m.v.Sample.At
+	left, there, now := m.free("ram", g)-r.ram, 0, later(m.v.Sample.At, m.asOf)
+	serves := false
 	var oldest, first, last time.Time // first of those that climb
+	starts, unheard, late := now.Add(r.ready), 0, 0
 	for _, h := range m.holds {
 		if !h.guesses() {
+			serves = serves || h.serves() && (g == nil || !g(h))
 			continue
+		}
+		if !h.begins.Before(starts.Add(m.word())) {
+			continue // it only has a place kept for later, and will hear of r
 		}
 		there++
 		last = later(last, h.start)
+		if starts.Before(m.news(h)) {
+			unheard++
+		} else if h.a != nil && h.a.Launching && !h.begins.After(m.v.Sample.At) {
+			late++ // its setup overran, so it may begin any moment
+		}
 		if oldest.IsZero() || h.start.Before(oldest) {
 			oldest = h.start
 		}
@@ -509,21 +519,66 @@ func (m *machine) widens(r *route, g gone) bool {
 			}
 		}
 	}
-	allowance, ended := max(m.v.Allowance, time.Second), 0
-	if m.v.Unsized > 0 && oldest.Sub(m.v.UnsizedLast) <= allowance {
-		ended = m.v.Unsized
+	if there == 0 {
+		return true
+	}
+	ended, next := 0, oldest
+	for _, x := range slices.Backward(m.v.Unsized) {
+		if x.Over || next.Sub(x.End) > m.word() {
+			break // trouble, or a pause longer than news may take, starts it over
+		}
+		if x.Start.Before(next) {
+			next = x.Start
+		}
+		if x.Well && (x.Work == r.j.v.Work || !serves && alike(r.j, x)) {
+			ended++
+		}
 	}
 	switch {
-	case there == 0:
-		return true
 	case left < 0 && !first.IsZero():
 		return false
 	case there <= ended:
 		return true
 	case !first.IsZero():
-		return now.Sub(last) >= last.Sub(first)
+		return now.Sub(last) >= max(2*m.word(), last.Sub(first)) // two readings show how fast it climbs
 	}
-	return now.Sub(oldest) >= time.Duration(there-ended)*allowance
+	if serves {
+		return unheard+late == 0
+	}
+	return unheard == 0 || unheard < there-unheard
+}
+
+// word is how long news of how a job does at first may take, and news when
+// that of h has come.
+func (m *machine) word() time.Duration    { return max(m.v.Allowance, time.Second) }
+func (m *machine) news(h *hold) time.Time { return h.begins.Add(m.word()) }
+
+// alike says whether x tells how large j may get: it is the same work, or
+// ran since j began to wait.
+func alike(j *job, x contract.UnsizedRun) bool {
+	return x.Work == j.v.Work || !x.Start.Before(j.v.Queued)
+}
+
+// seenLike is what nearly every job there of unknown size took, or is on its
+// way to, among those like j: the same work, or started since j began to wait.
+// So one large job among many small ones does not make each of them wait for
+// that much.
+func (m *machine) seenLike(j *job, any bool) int64 {
+	if j == nil || urgent(j) { // production starts whatever others took
+		return 0
+	}
+	var took []int64
+	for _, x := range m.v.Unsized {
+		if alike(j, x) {
+			took = append(took, clamp(x.RAM))
+		}
+	}
+	for _, h := range m.holds {
+		if h.read && h.guesses() && (any || !h.start.Before(j.v.Queued) || h.j != nil && h.j.v.Work == j.v.Work) {
+			took = append(took, h.need["ram"])
+		}
+	}
+	return nearlyAll(took)
 }
 
 // climbs says whether h, whose size nobody knew, still grows: at its present
@@ -535,7 +590,7 @@ func (h *hold) climbs() bool { return h.read && h.grows > (h.need["ram"]-h.grows
 func (m *machine) reach(g gone) int64 {
 	room := m.free("ram", func(h *hold) bool { return g != nil && g(h) || !h.serves() })
 	if m.large > 0 {
-		room = min(room, m.large)
+		room = min(room, max(m.large, m.seen))
 	}
 	return room
 }
@@ -813,7 +868,7 @@ func falseFirst(a, b bool) int {
 
 // add charges r on its machine. The returned hold can be dropped again.
 func (m *machine) add(r *route, devs []string, start time.Time) *hold {
-	h := &hold{j: r.j, r: r, need: r.need(devs), cores: min(r.cores, m.cores), devs: devs, whole: r.whole, host: r.host, slot: r.slot, tier: r.j.tier, start: start}
+	h := &hold{j: r.j, r: r, need: r.need(devs), cores: min(r.cores, m.cores), devs: devs, whole: r.whole, host: r.host, slot: r.slot, tier: r.j.tier, start: start, begins: start}
 	m.restore(h)
 	return h
 }

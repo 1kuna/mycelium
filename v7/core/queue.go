@@ -202,8 +202,7 @@ type machine struct {
 	reported int    // attempts listed by the last check-in
 	lost     bool
 
-	unsized     int // see contract.MachineView
-	unsizedLast time.Time
+	unsized []contract.UnsizedRun // see contract.MachineView
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
@@ -927,7 +926,16 @@ func (w *txn) install() {
 			q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
 		}
 		if m := q.machines[a.Machine]; m != nil {
-			m.countUnsized(q.attempts[id], a)
+			m.noteUnsized(q.attempts[id], a, func() contract.WorkKey {
+				j := w.jobs[a.Ref.Job]
+				if j == nil {
+					j = q.jobs[a.Ref.Job]
+				}
+				if j == nil {
+					return ""
+				}
+				return q.work(j)
+			})
 		}
 		if a.Live() {
 			q.attempts[id] = a
@@ -958,27 +966,25 @@ func (w *txn) install() {
 	}
 }
 
-// countUnsized keeps how many jobs of unknown size ended here without trouble
-// over memory. Trouble, or a pause longer than news may take, starts it over.
-func (m *machine) countUnsized(was, a *store.Attempt) {
-	if !guessed(a) {
+// unsizedKept is how many ended jobs of unknown size a machine remembers: more
+// than any runs side by side, which is all the planner compares them with.
+const unsizedKept = 256
+
+// noteUnsized remembers how a job of unknown size that ended here did.
+func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKey) {
+	if !guessed(a) || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
 		return
 	}
 	code := ""
 	if a.Cause != nil {
 		code = a.Cause.Code
 	}
-	switch {
-	case a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
-		code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom:
-		m.unsized, m.unsizedLast = 0, time.Time{}
-	case was != nil && was.EndedAt == nil && a.EndedAt != nil && a.StartedAt != nil &&
-		(a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault):
-		if a.StartedAt.Sub(m.unsizedLast) > m.allowance() {
-			m.unsized = 0
-		}
-		m.unsized, m.unsizedLast = m.unsized+1, *a.EndedAt
-	}
+	run := contract.UnsizedRun{Work: work(), Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+		Over: a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
+			code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom}
+	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
+	// A new slice each time: a plan may still read the old one.
+	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
 }
 
 // guessed says whether nobody knew how much memory a would take.
