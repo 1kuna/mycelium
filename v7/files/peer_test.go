@@ -26,7 +26,7 @@ func peerHolding(t *testing.T, q *queueSide, machine string, data []byte) *Peers
 	cache := t.TempDir()
 	ref := refOf(data)
 	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
-	p, err := ServePeers(cache, "secret-token", &meter{})
+	p, err := ServePeers(cache, &meter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,6 @@ func TestGetReadsFromAPeerNotTheQueue(t *testing.T) {
 
 func TestVerifyCheckpointRepairsCorruptQueueCopyFromPeer(t *testing.T) {
 	q := newQueueSide(t)
-	q.store.peerToken = "secret-token"
 	data := []byte("saved state")
 	ref, err := putBytes(t, q, data)
 	if err != nil {
@@ -160,7 +159,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	}
 }
 
-// Peers refuse a caller without the fleet token, and a fetcher trusts only
+// Peers answer only to the key the queue hands out, not the fleet token, and a fetcher trusts only
 // the pin the queue handed it.
 func TestPeersAuthenticate(t *testing.T) {
 	q := newQueueSide(t)
@@ -169,7 +168,7 @@ func TestPeersAuthenticate(t *testing.T) {
 	p := peerHolding(t, q, "holder", data)
 	url := "https://127.0.0.1:" + strconv.Itoa(p.Endpoint().Port) + blobsPath + ref.SHA256
 	hc := &http.Client{Transport: contract.PinnedTransport(p.Endpoint().Pin)}
-	for token, want := range map[string]int{"": 401, "wrong": 401, "secret-token": 200} {
+	for token, want := range map[string]int{"": 401, "secret-token": 401, p.key: 200} {
 		req, _ := http.NewRequest(http.MethodGet, url, nil)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -321,6 +320,13 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 		if len(got) != 2 || got[1].URL != want || got[0].URL != "https://10.0.0.7:9" {
 			t.Fatalf("fetcher at %s: %+v", queueHost, got)
 		}
+	}
+	// The holder heard from last comes first: one that just vanished falls
+	// behind those still there.
+	r.Machine = "queue-host"
+	x.report(r, "10.0.0.8")
+	if got := x.Holders(a.SHA256, ""); got[0].Machine != "queue-host" {
+		t.Fatalf("order %+v", got)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = "[fd00::5]:8443"

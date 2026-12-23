@@ -391,6 +391,88 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("a machine that said goodbye can be forgotten at once", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("moved"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown || !custodyHeld(e, original) {
+			t.Fatalf("leave did not forget just the machine: %v", err)
+		}
+		e.checkin("m2", "t1")
+		e.tick()
+		if next := find(e.checkin("m2", "t1"), contract.ActStart); next == nil || next.Ref.Job != j.ID || next.Ref.Attempt != 2 {
+			t.Fatalf("its job did not move: %+v", next)
+		}
+	})
+
+	t.Run("a cancel does not wait for a machine that is gone", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("cancelled"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1", Gone: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateQueued || custodyHeld(e, original) {
+			t.Fatalf("its job is %s, reservation held: %t", got.State, custodyHeld(e, original))
+		}
+		if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateCancelled {
+			t.Fatalf("cancelled job is %s", got.State)
+		}
+	})
+
+	t.Run("a machine returns at once for work its first reading opens", func(t *testing.T) {
+		e := newEnv(t)
+		send := func(cpus float64) time.Duration {
+			t.Helper()
+			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: cpus}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.Period
+		}
+		send(0)
+		if got := send(0); got != idlePeriod {
+			t.Fatalf("still without a reading: %v", got)
+		}
+		if got := send(8); got != busyPeriod {
+			t.Fatalf("first reading: %v", got)
+		}
+		if got := send(8); got != idlePeriod {
+			t.Fatalf("nothing new: %v", got)
+		}
+	})
+
+	t.Run("machines that left earlier are no outage", func(t *testing.T) {
+		e := newEnv(t)
+		e.checkin("gone1", "g1")
+		e.checkin("gone2", "g2")
+		e.clock.Advance(2 * machineLossGrace)
+		e.tick()
+		j := e.submit(spec("later"))
+		e.start("m1", "s1")
+		e.checkin("m2", "t1")
+		e.clock.Advance(machineLossGrace - time.Second)
+		e.checkin("m2", "t1")
+		e.clock.Advance(time.Second)
+		e.tick()
+		if j := e.job(j.ID); j.Attempt != 2 {
+			t.Fatalf("a lost machine's job waited an outage's window: attempt %d", j.Attempt)
+		}
+	})
+
 	t.Run("result verification crosses an offer", func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("blocked result"))

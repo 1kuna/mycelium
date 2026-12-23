@@ -58,6 +58,9 @@ type machineLoss struct {
 
 // lossDeadlines takes one transport snapshot. A majority outage gets one
 // extra recovery window, for both expiry and an unrelated session's bind.
+// A machine already overdue while another overdue one still reported left on
+// its own, so it isn't part of the outage: counting it would double the wait
+// for every later loss in a fleet that machines join and leave.
 func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
@@ -66,18 +69,27 @@ func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 
 func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 	deadlines := make(map[string]machineLoss, len(q.machines))
-	past := 0
+	var newest time.Time // the last word of any overdue machine
 	for id, m := range q.machines {
 		arrived := q.contacts[id].arrived
-		deadline := maxTime(q.openedAt, m.lastSeen, arrived).Add(machineLossGrace)
-		deadlines[id] = machineLoss{id, m.lastSeen, arrived, deadline}
-		if !now.Before(deadline) {
-			past++
+		heard := maxTime(q.openedAt, m.lastSeen, arrived)
+		deadlines[id] = machineLoss{id, m.lastSeen, arrived, heard.Add(machineLossGrace)}
+		if !now.Before(heard.Add(machineLossGrace)) && heard.After(newest) {
+			newest = heard
 		}
 	}
-	if len(deadlines) >= 2 && 2*past > len(deadlines) {
-		for id, l := range deadlines {
+	past, all := 0, 0
+	for _, l := range deadlines {
+		if l.deadline.After(newest) {
+			all++
 			if !now.Before(l.deadline) {
+				past++
+			}
+		}
+	}
+	if all >= 2 && 2*past > all {
+		for id, l := range deadlines {
+			if !now.Before(l.deadline) && l.deadline.After(newest) {
 				l.deadline = l.deadline.Add(machineLossGrace)
 				deadlines[id] = l
 			}

@@ -41,10 +41,12 @@ type Options struct {
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
 	Resolve         contract.AdviceFunc
 	Portability     contract.AdviceFunc
-	Join            http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet           http.Handler // /api/fleet/* (package install)
-	Dev             http.Handler // /api/dev/* in myce dev only
-	Watch           *Watch       // what GET / draws
+	Join            http.Handler                                                            // /api/invites, /api/invites/redeem (package install)
+	Fleet           http.Handler                                                            // /api/fleet/* (package install)
+	Attach          http.Handler                                                            // /api/attach/* (package install)
+	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
+	Dev             http.Handler                                                            // /api/dev/* in myce dev only
+	Watch           *Watch                                                                  // what GET / draws
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
 	Queue           string      // this queue's own ID (contract.QueueHeader)
@@ -118,13 +120,28 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !s.authorized(r) {
+	r.Header.Del(attachedHeader)
+	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) {
+		ok, removed := s.attachedMachine(r)
+		if removed {
+			fail(w, refusal(http.StatusUnauthorized, contract.CodeMachineRemoved))
+			return
+		}
+		if ok {
+			s.route(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}
 		fail(w, refusal(http.StatusUnauthorized, contract.CodeAuthRequired))
 		return
 	}
+	s.route(w, r)
+}
+
+// route serves a request whose sender may make it.
+func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	_, pattern := s.mux.Handler(r)
 	if pattern == "" {
 		s.unrouted(w, r)
