@@ -82,6 +82,13 @@ type Config struct {
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	// Replaced reports that another role or the CLI put a different binary at
+	// this worker's path. Launches stop and Run restarts into it. When the
+	// queue shares that file, Run first waits for it to answer from OnDisk's
+	// version: a release that can't run the queue must not take this worker
+	// down too.
+	Replaced func() bool
+	OnDisk   func(context.Context) (version string, err error)
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
 	// Disposable workers have no successor to adopt their attempts.
@@ -883,6 +890,8 @@ func (w *worker) cycle(ctx context.Context) {
 	w.rounds.delivery++
 	c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
 	started, sent := w.clock.Now(), contract.SinceBoot(w.clock)
+	// Read first: a queue sharing this file then knows of the change too.
+	replaced := w.replaced()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
@@ -1116,7 +1125,7 @@ func (w *worker) cycle(ctx context.Context) {
 	case w.logWake <- struct{}{}:
 	default:
 	}
-	w.upgrade(ctx, reply.Release)
+	w.upgrade(ctx, reply, replaced)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
 	w.mu.Unlock()
@@ -1285,25 +1294,56 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names. Running work
-// keeps running: the restarted worker adopts it.
-func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
+// upgrade applies a release the queue names, or takes over the binary another
+// role or an install put here. Running work keeps running: the restarted
+// worker adopts it. replaced was read before the check-in reply answers.
+func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, replaced bool) {
+	t := reply.Release
 	if t == nil {
 		w.refusedRelease = contract.ReleaseTarget{}
+	}
+	if w.upgraded || w.isOff() {
 		return
 	}
-	if w.isOff() || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
-		return
-	}
-	w.refusedRelease = contract.ReleaseTarget{}
-	if err := w.cfg.Upgrade(ctx, *t); err != nil {
-		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		if errors.Is(err, ErrReleaseRefused) {
-			w.refusedRelease = *t
+	var disk string
+	var unusable error
+	if replaced {
+		if disk, unusable = w.cfg.OnDisk(ctx); unusable == nil && disk == reply.QueueRelease {
+			w.restartInto()
+			return
 		}
+	}
+	if t != nil && w.cfg.Upgrade != nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
+		w.refusedRelease = contract.ReleaseTarget{}
+		err := w.cfg.Upgrade(ctx, *t)
+		if err == nil {
+			w.restartInto()
+			return
+		}
+		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		if !errors.Is(err, ErrReleaseRefused) {
+			return
+		}
+		w.refusedRelease = *t
+	}
+	if !replaced {
 		return
 	}
-	w.restartInto()
+	// A queue whose own file is unchanged does not share this one: somebody
+	// installed it for this machine. Otherwise the queue must run it first.
+	if unusable == nil && !reply.QueueReplaced {
+		w.restartInto()
+		return
+	}
+	state := fmt.Sprintf("not starting jobs: the installed myce is %s and the queue runs %s; run myce install queue again on the queue's machine", disk, reply.QueueRelease)
+	if unusable != nil {
+		state = "not starting jobs: the installed myce does not run; install it again"
+	}
+	w.mu.Lock()
+	if w.inventory.WorkerService != state {
+		w.inventory.WorkerService, w.sentInv = state, false
+	}
+	w.mu.Unlock()
 }
 
 // restartInto ends launches, and the loop once restarting allows it, so that a
@@ -1323,6 +1363,15 @@ func (w *worker) isOff() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.off
+}
+
+func (w *worker) replaced() bool { return w.cfg.Replaced != nil && w.cfg.Replaced() }
+
+// leavingLocked reports that no launch may start in this process. A launch runs the
+// installed binary as its supervisor, so it must not follow a replacement
+// this process has not taken over from yet. Callers hold startMu.
+func (w *worker) leavingLocked() bool {
+	return w.reexec || w.replaced()
 }
 
 // observe takes one sample, or with full false only the memory reading, and

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"mycelium/v7/runtime"
 )
 
 func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
@@ -42,10 +44,7 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 			t.Cleanup(func() { installProbe, Service = previousProbe, previousService })
 			installProbe = workerProbe{cgroups: root, output: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "/bin/ps" {
-					if tc.manual {
-						return []byte("100 " + s.Binary() + "\n"), nil
-					}
-					return nil, nil
+					return sharedBinaryPS(s.Layout, tc.manual, args), nil
 				}
 				if name != "systemctl" || args[0] != "--user" {
 					t.Fatalf("unexpected probe: %s %v", name, args)
@@ -121,21 +120,36 @@ func TestInstallWorkerChecksMacAgentAndDetachedProcesses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
-			p := workerProbe{output: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			p := workerProbe{output: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "/bin/launchctl" {
 					return []byte("PID Status Label\n" + tc.agents), nil
 				}
 				if name != "/bin/ps" {
 					t.Fatalf("unexpected probe: %s", name)
 				}
-				if tc.detached {
-					return []byte("100 " + l.Binary() + "\n"), nil
-				}
-				return nil, nil
+				return sharedBinaryPS(l, tc.detached, args), nil
 			}}
 			if err := p.macIdle(t.Context(), l); tc.busy && !errors.Is(err, errWorkerBusy) || !tc.busy && err != nil {
 				t.Fatalf("macOS idle check returned %v, want busy %t", err, tc.busy)
 			}
 		})
 	}
+}
+
+// sharedBinaryPS is ps on a machine whose queue and CLI always run from the
+// shared binary, plus a supervisor when one is left.
+func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
+	commands := map[string]string{
+		"100": l.Binary() + " queue --config " + l.Config(),
+		"101": l.Binary() + " wait job-1",
+		"102": l.Binary() + " " + runtime.ChildArg + " supervise plan.json",
+	}
+	if i := slices.Index(args, "-p"); i >= 0 {
+		return []byte(commands[args[i+1]] + "\n")
+	}
+	out := "100 " + l.Binary() + "\n101 " + l.Binary() + " (deleted)\n"
+	if supervisor {
+		out += "102 " + l.Binary() + "\n"
+	}
+	return []byte(out)
 }

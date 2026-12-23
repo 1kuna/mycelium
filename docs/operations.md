@@ -409,14 +409,6 @@ the sealed sequence. It reports gaps without modifying either copy.
 myce queue upgrade --dry-run COPY_DIR HISTORY_DIR
 ```
 
-The deploy driver also supports explicit offline approval for a returned
-single writer. If you configure it, give the private `queue_upgrade` object a
-queue-host `shell`, absolute or `~/` paths for `member` and `binary`, the
-qualified release `artifact` name, and idempotent `stop` and `start` command
-arrays. The driver stages and verifies the executable before pausing the
-service. A restart guard selects the executable matching the committed
-release approval and restarts the queue after interruption.
-
 ### Deploy configuration
 
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
@@ -439,6 +431,26 @@ publisher's TLS certificate when it uses a private CA. The approving `myce`
 reads this Mac's installed config. Set `myce_config` to point it at another
 queue, for example a shadow queue for a rehearsal.
 
+A machine has one `myce`, at `~/.local/share/mycelium/worker/myce`. Its queue,
+its worker and the CLI on its owner's `PATH` all run that file, and a release
+replaces it once for all of them. The queue restarts into it. Once the queue
+runs it, the worker re-executes and adopts its running jobs, unless its owner
+has it Off. A newer build installed on a machine without the queue is taken over
+at once. If `myce status` says a machine is `not starting jobs`, its install
+stopped halfway: follow the instruction beside it. No machine is sent a release its queue does not run, and a release
+never replaces a newer one. The queue refuses a release dated after its own
+clock, because every later release would then count as older.
+
+A queue that can't start can't upgrade itself. Publish a release that fixes it
+with `--prepare-only`, and `--outage` if the configuration has a `prepare`
+list, because preparing needs the queue. Copy that release's executable to the
+queue host and run `./myce install queue` there. The queue comes back on its
+own database and keeps the newer build, and the failed release stays with it:
+other workers and invited machines get nothing until you deploy the same
+commit as usual, which approves it and brings the workers along. This also
+replaces a damaged `myce`. On a Mac the new build must then carry the
+published signing identifier.
+
 #### Prepare environments before a release takes over
 
 Some releases change how environments are built or named, so the first job to
@@ -450,13 +462,15 @@ machine that runs them:
              "extensions": ["NAME@VERSION"]}]
 ```
 
-The driver sends the new binary to that machine and runs
+The driver sends the new binary to that machine as a temporary copy, which
+leaves the installed `myce` and what runs it alone, and runs
 `myce prepare NAME@VERSION...`, which you can also run by hand. It prints one
 line, with the image's path, for each environment that is present and whose
 files all match the digest recorded when it was built. A repeat checks them
 again and builds only what is missing or damaged. The driver repeats it right
 before it asks for approval, because the old worker can evict an image it was
-already using, and again when a deploy resumes before the queue has upgraded.
+already using. A resumed deploy prepares again unless its approval already
+reached the queue.
 
 - The images go to `project-wheels/prepared` in the worker's environment
   cache. A worker started from the old release never lists, evicts or writes
@@ -500,10 +514,6 @@ Without the `prepare` list a deploy never waits for builds. `--outage` skips
 the preparation too, so you never edit the list in an emergency. Production
 may then rebuild its environments after the release takes over, and the driver
 says so.
-
-A queue still running a build from before #2916 has no self-upgrade.
-Install the deployed build on it once with `myce install queue`. Every later
-deploy converges on its own.
 
 ### Dedicate a Mac
 
@@ -1826,7 +1836,7 @@ On macOS, a launch agent needs Mycelium allowed once under System Settings >
 Privacy & Security > Local Network; until then every LAN address gives "no
 route to host", and the worker log says so. The approval belongs to the
 signing identifier `io.github.1kuna.mycelium` at the installed path
-(`~/.local/share/mycelium/ROLE/myce`). After an in-place upgrade, macOS sees
+(`~/.local/share/mycelium/worker/myce`). After an in-place upgrade, macOS sees
 the new binary, finds that approval and re-reads the binary from the path,
 with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under

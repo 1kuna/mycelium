@@ -5,9 +5,11 @@
 If `command -v myce` finds nothing, add the default install paths:
 
 ```sh
-export PATH="$HOME/.local/bin:$HOME/.local/share/mycelium/worker:$HOME/.local/share/mycelium/queue:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.local/share/mycelium/worker:$PATH"
 command -v myce
 ```
+
+The queue and every worker keep that file on the fleet's release. On a computer that only submits jobs, run `myce upgrade` to bring it to the same release.
 
 Ask the owner for custom install paths. Leave credential files private.
 

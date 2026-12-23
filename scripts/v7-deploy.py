@@ -292,44 +292,22 @@ def deploy(cfg, timeout, *, prepare_only=False, outage=False):
         return deploy_locked(cfg, timeout, root, prepare_only=prepare_only, outage=outage)
 
 
-def release_binary(cfg, out, target, artifact):
-    # On resume, fetch the exact qualified bytes from the immutable release.
-    binary = out / artifact
-    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != target['artifacts'][artifact]:
-        with binary.open('wb') as dst:
-            remote = cfg['publisher_dir'] + '/' + shlex.quote(target['version'] + '/' + artifact)
-            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
-    return binary
-
-
 def prepare_environments(cfg, out, target, *flags):
     """Build what the named extensions need under the new release's keys, beside each running worker.
     What is already built is only checked. With --adopted, check that the new worker took it over."""
     for spec in cfg.get('prepare', []):
-        # The remote binary goes away with the shell. The images it built stay.
+        # On resume, fetch the exact qualified bytes from the immutable release.
+        artifact = spec['artifact']
+        binary = out / artifact
+        if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != target['artifacts'][artifact]:
+            with binary.open('wb') as dst:
+                remote = cfg['publisher_dir'] + '/' + shlex.quote(target['version'] + '/' + artifact)
+                subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
+        # A temporary copy, never the machine's installed myce. The images it built stay.
         script = ('t=$(mktemp "$HOME/.myce-prepare.XXXXXX") && trap \'rm -f "$t"\' EXIT && cat > "$t" && chmod 700 "$t" && "$t" prepare '
                   + shlex.join([*flags, *spec['extensions']]))
         subprocess.run(shlex.split(spec['shell']) + [script], stdout=sys.stderr, check=True,
-                       input=release_binary(cfg, out, target, spec['artifact']).read_bytes())
-
-
-def upgrade_queue(cfg, out, target):
-    spec = cfg['queue_upgrade']
-    artifact = spec['artifact']
-    version = target['version']
-    request = dict(previous=target['upgrade_from'], version=version,
-                   origin=target['publisher'] + '/' + version,
-                   signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
-                   digest=target['artifacts'][artifact])
-    run_queue_step(spec, request, release_binary(cfg, out, target, artifact))
-
-
-def run_queue_step(spec, request, binary):
-    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
-    header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
-    result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
-                            input=header + binary.read_bytes(), stdout=sys.stderr)
-    result.check_returncode()
+                       input=binary.read_bytes())
 
 
 def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
@@ -398,60 +376,44 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
         save(intent, target)
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
-        # An interrupted queue upgrade must finish first: preparing needs the queue.
-        # It hasn't begun while the queue still reports the old release.
-        preparing = cfg.get('prepare') and not outage and not target.get('upgraded') and (
-            not target.get('upgrading') or (status(cli, auth) or {}).get('queue_release') == target['upgrade_from'])
+        preparing = cfg.get('prepare') and not outage
+        if preparing:
+            queue = status(cli, auth)
+            if queue is None:
+                raise ValueError(f'{version} published, preparation stopped: restore queue authority and rerun')
+            # Once the queue runs an approved release, the workers are taking over what was prepared.
+            preparing = not (target.get('approving') and queue.get('queue_release') == version)
         if preparing:
             prepare_environments(cfg, out, target)
             t = mark('prepare', t)
         elif cfg.get('prepare'):
             print('prepare: skipped by --outage. PRODUCTION MAY REBUILD ITS ENVIRONMENTS after this release takes over'
-                  if outage else 'prepare: skipped, the queue upgrade has already begun', file=sys.stderr, flush=True)
+                  if outage else 'prepare: skipped, the queue already runs this release', file=sys.stderr, flush=True)
         if prepare_only:
             print(json.dumps(dict(version=version, commit=commit, log=str(log))))
             return 0
-        if 'upgrade_from' not in target:
-            before = status(cli, auth)
-            if before is None:
-                raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
-            running = before.get('queue_release')
-            if before.get('hyphas') and not before.get('machines'):
-                raise ValueError('queue omitted machine freshness before approval')
-            roster = target.setdefault('roster', {})
-            expected = set(target.get('expected', [])) | fresh_workers(before)
-            target['expected'] = sorted(expected)
-            for name, row in machine_rows(before).items():
-                inv = row.get('inventory', {})
-                roster[name] = dict(version=row.get('version'), state=row.get('state'),
-                                    inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
-            if 'queue_upgrade' in cfg and running != version:
-                if not running:
-                    raise ValueError('queue upgrade requires the current release identity')
-                target.update(upgrade_from=running,
-                              upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
-            save(intent, target)
         if preparing:
             # The running workers may have evicted an image during a long build elsewhere.
             prepare_environments(cfg, out, target)
             t = mark('recheck', t)
-        if 'upgrade_from' in target:
-            roster, expected = target['roster'], set(target['expected'])
-            if not target.get('upgraded'):
-                config_hash = hashlib.sha256(json.dumps(cfg.get('queue_upgrade'), sort_keys=True).encode()).hexdigest()
-                if config_hash != target['upgrade_config']:
-                    raise ValueError('restore the original queue upgrade configuration to resume')
-                target['upgrading'] = True
-                save(intent, target)
-                upgrade_queue(cfg, out, target)
-                target['upgraded'] = True
-                save(intent, target)
-                t = mark('queue_upgrade', t)
-        else:
-            try:
-                run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
-            except subprocess.CalledProcessError as exc:
-                raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
+        before = status(cli, auth)
+        if before is None:
+            raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
+        if before.get('hyphas') and not before.get('machines'):
+            raise ValueError('queue omitted machine freshness before approval')
+        roster = target.setdefault('roster', {})
+        expected = set(target.get('expected', [])) | fresh_workers(before)
+        target['expected'] = sorted(expected)
+        for name, row in machine_rows(before).items():
+            inv = row.get('inventory', {})
+            roster[name] = dict(version=row.get('version'), state=row.get('state'),
+                                inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
+        target['approving'] = True
+        save(intent, target)
+        try:
+            run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
 
         receipt = convergence(cli, auth, version, expected, start, approved + timeout,

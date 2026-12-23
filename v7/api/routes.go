@@ -518,6 +518,7 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	out.QueueRelease, out.QueueReplaced = s.o.Release, s.o.Replaced != nil && s.o.Replaced()
 	s.checkTools(c.Machine, &out)
 	reply(w, out)
 }
