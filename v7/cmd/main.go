@@ -406,7 +406,7 @@ func workerRole(args []string) error {
 	}
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
-		hc.Transport = contract.PinnedTransport(pin)
+		hc.Transport = install.FollowQueue(configPath, n.Queue, pin)
 	}
 	moved, err := worker.MovedTo(n.StateRoot)
 	if err != nil {
