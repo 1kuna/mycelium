@@ -1161,7 +1161,7 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	}
 }
 
-// Two builds together took the last RAM. A job a byte over its estimate was
+// Builds together took the last RAM. A job a byte over its estimate was
 // killed for it by the same reading that asked the first build to stop.
 func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 	const gib = 1 << 30
@@ -1169,7 +1169,7 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 		stuck := mode == "stuck"
 		h := newHarness(t)
 		w := h.w
-		entered, release := make(chan struct{}, 2), make(chan struct{})
+		entered, release := make(chan struct{}, 3), make(chan struct{})
 		w.cfg.Envs = stalledEnvs{entered: entered}
 		if stuck {
 			w.cfg.Envs = stuckEnvs{entered: entered, release: release}
@@ -1195,7 +1195,7 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 		h.cycle()
 		h.until(h.phase(ref1, contract.PhaseRunning), false)
 		read(0)
-		for _, key := range []string{"older", "newer"} {
+		for _, key := range []string{"oldest", "older", "newer"} {
 			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
 			select {
 			case <-entered:
@@ -1205,7 +1205,7 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			h.clock.Advance(time.Millisecond)
 		}
 		w.mu.Lock()
-		older, newer := w.preparations["older"], w.preparations["newer"]
+		oldest, older, newer := w.preparations["oldest"], w.preparations["older"], w.preparations["newer"]
 		w.mu.Unlock()
 		read(2)
 		if newer.ctx.Err() == nil || older.ctx.Err() != nil || killed() {
@@ -1218,8 +1218,8 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			}
 			h.clock.Advance(yieldTime)
 			read(2)
-			if older.ctx.Err() == nil || killed() {
-				t.Fatalf("older build stopped %t beside a stuck one, job killed %t", older.ctx.Err() != nil, killed())
+			if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 			}
 			h.clock.Advance(buildWait)
 			read(2)
@@ -1230,10 +1230,11 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			<-newer.done
 			if mode == "all are needed" { // the others grew meanwhile
 				read(2)
-				if older.ctx.Err() == nil || killed() {
-					t.Fatalf("still short: older build stopped %t, job killed %t", older.ctx.Err() != nil, killed())
+				if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+					t.Fatalf("still short: older build stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 				}
 				<-older.done
+				<-oldest.done
 				read(0)
 				if killed() {
 					t.Fatal("the job was killed though the builds gave their RAM back")
@@ -1243,8 +1244,8 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 				continue
 			}
 			read(1)
-			if killed() || onlyBuild(w) == nil {
-				t.Fatalf("job killed %t, or the older build stopped with room for both", killed())
+			if killed() || older.ctx.Err() != nil || oldest.ctx.Err() != nil {
+				t.Fatalf("job killed %t, or another build stopped though one was enough", killed())
 			}
 		}
 		close(release)
