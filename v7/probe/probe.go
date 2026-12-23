@@ -141,7 +141,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
+	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -225,24 +225,33 @@ func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 
 type cpuTicks struct{ busy, total uint64 }
 
+// cpuInterval is the shortest stretch a reading of the processors may cover.
+// Counters move once every 10 ms on each core, and a queue that has just
+// granted work asks for a report at once. A reading over those few
+// milliseconds is chance: on a steady machine it swung by half its cores, and
+// each swing took the grant back and asked again, over a thousand times for
+// one job. Half a second is fifty ticks of every core, and short enough that
+// each of a busy worker's reports, one a second, brings a new reading.
+const cpuInterval = 500 * time.Millisecond
+
 // cpuMeter turns cumulative tick counters into the idle fraction of the
 // latest measured interval.
 type cpuMeter struct {
-	base cpuTicks // the reading the next interval is measured from
-	last float64  // idle fraction of the last measured interval
+	base cpuTicks  // the reading the next interval is measured from
+	at   time.Time // when base was read
+	last float64   // idle fraction of the last measured interval
 }
 
-// idle folds in a reading. Counters that haven't advanced since the base
-// measured no interval: the base stays, so the next reading spans the whole
-// gap, and the last measured fraction stands. Counters that went backwards
-// (a reset) start a new base.
-func (m *cpuMeter) idle(now cpuTicks) float64 {
+// idle folds in a reading. Until an interval is long enough to measure, the
+// base stays, so the next reading spans the whole gap, and the last measured
+// fraction stands. Counters that went backwards (a reset) start a new base.
+func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 	switch {
 	case m.base.total == 0 || now.total < m.base.total || now.busy < m.base.busy:
-		m.base = now
-	case now.total > m.base.total:
+		m.base, m.at = now, at
+	case now.total > m.base.total && (at.Sub(m.at) >= cpuInterval || at.Before(m.at)):
 		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
-		m.base = now
+		m.base, m.at = now, at
 	}
 	return m.last
 }
