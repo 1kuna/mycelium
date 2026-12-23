@@ -1685,11 +1685,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
-	if _, ok := q.cfg.Planner.(contract.Deliverer); ok && !q.legacyPlacement {
-		// Their presence asks the worker to hold and put back jobs when
-		// memory runs short. Without them it only stops what outgrew E.
-		l.MemorySources = a.MemorySources
-	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
 	}
@@ -1731,6 +1726,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 			l.Variant.Target = a.Target
 		}
 		l.Interruption = q.interruption(m)
+	}
+	if _, ok := q.cfg.Planner.(contract.Deliverer); ok && !q.legacyPlacement {
+		// Their presence asks the worker to hold and put back jobs when
+		// memory runs short. Without them it only stops what outgrew E.
+		l.MemorySources = a.MemorySources
 	}
 	return l
 }
