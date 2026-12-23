@@ -865,6 +865,14 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Print("worker: oversized control reply")
 			return
 		}
+		if reply.Moved != nil {
+			if err := w.acceptMove(*reply.Moved); err != nil {
+				log.Printf("worker: queue move: %v", err)
+				return
+			}
+			w.upgraded = true
+			return
+		}
 		if reply.Seal != nil {
 			if err := w.acceptSeal(*reply.Seal); err != nil {
 				log.Printf("worker: terminal seal: %v", err)

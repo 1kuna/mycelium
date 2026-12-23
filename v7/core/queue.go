@@ -87,6 +87,7 @@ type Queue struct {
 	plan         contract.Plan
 	portAdvice   plan.PortAdvice
 	fleet        contract.FleetRelease
+	moved        *contract.QueueMove // the replicated queue this one continues
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call
 	fence        map[string]uint64 // file -> epoch of its last condemnation change
@@ -455,6 +456,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}
 	p.Revision = doc.Revision
 	q.policy, q.policyDoc = p, doc
+	if _, err := tx.Get(store.Settings, contract.SettingQueueMove, &q.moved); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 		return err
 	}

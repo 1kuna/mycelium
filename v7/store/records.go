@@ -384,6 +384,7 @@ type LogRow struct {
 	At      time.Time `json:"at"`
 	Text    string    `json:"text"`
 	Raw     []byte    `json:"raw,omitempty"` // preserve non-UTF-8 and split code points
+	End     int64     `json:"end,omitempty"` // worker's stream offset after this chunk
 }
 
 func (r LogRow) Contents() string {

@@ -1368,6 +1368,39 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 }
 
+// A chunk continues the log exactly where it ends, whatever the worker lost,
+// and an ended cluster's worker learns which of its sessions the queue holds.
+func TestLogSpansAndQueueMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	r := e.start("m1", "s1")
+	send := func(offset int64, data string) error {
+		return e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r,
+			Span: &contract.LogSpan{Stream: "combined", Offset: offset, Count: int64(len(data)), Data: []byte(data)}}}})
+	}
+	must(t, send(0, "caf\xc3"))
+	for _, offset := range []int64{0, 9} { // a lost reply, and a gap
+		var refusal *contract.APIError
+		if err := send(offset, "caf\xc3"); !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil || *refusal.LogOffset != 4 {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+	}
+	must(t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, []byte(`{"cluster":"old","term":7,"queue":"new"}`)))
+	e.reopen()
+	must(t, send(4, "\xa9\n"))
+	logs, err := e.q.Logs(e.ctx, r.Job, 0)
+	if err != nil || len(logs) != 2 || logs[0].Text+logs[1].Text != "café\n" {
+		t.Fatalf("logs %q %v", logs, err)
+	}
+	for machine, session := range map[string]string{"m1": "s1", "unknown": ""} {
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s2", PreviousSession: "s1", Round: 3})
+		if err != nil || reply.Moved == nil || reply.Moved.Cluster != "old" || reply.Moved.Session != session {
+			t.Fatalf("%s: %+v %v", machine, reply.Moved, err)
+		}
+	}
+	must(t, send(6, "still s1\n"))
+}
+
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

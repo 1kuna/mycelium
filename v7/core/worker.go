@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
@@ -151,6 +152,15 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
+	}
+	if c.Round != 0 && q.moved != nil {
+		// The worker still follows the queue this one continues. Its round
+		// is for that queue: report only what became of the last one.
+		moved := contract.QueueMoved{QueueMove: *q.moved}
+		if m := q.machines[c.Machine]; m != nil {
+			moved.Session = m.rec.Session
+		}
+		return contract.CheckinReply{Moved: &moved}, nil
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
@@ -1451,7 +1461,8 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 }
 
 // AppendLogs stores log chunks of attempts this session holds. A batch
-// naming anything else is refused whole, so a retry never duplicates.
+// naming anything else is refused whole. A chunk with a span continues the
+// stream exactly where the stored log ends, so a retry never duplicates.
 func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -1460,6 +1471,9 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 		if a == nil || a.Machine != b.Machine || a.Session != b.Session {
 			return contract.ErrStale
 		}
+		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {
+			return fieldErr(contract.CodeRequestInvalid, "chunks", "log span is invalid")
+		}
 	}
 	if len(b.Chunks) == 0 {
 		return nil
@@ -1467,7 +1481,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	return q.tx(func(w *txn) error {
 		w.extra = append(w.extra, func(tx *store.Tx) error {
 			for _, c := range b.Chunks {
-				if _, err := tx.Append(store.Logs, store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: w.now, Text: c.Text}, c.Ref.Job, w.now.UnixNano()); err != nil {
+				if err := appendLog(tx, c, w.now); err != nil {
 					return err
 				}
 			}
@@ -1475,6 +1489,33 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 		})
 		return nil
 	})
+}
+
+func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
+	row := store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: now, Text: c.Text}
+	if c.Span != nil {
+		var last *store.LogRow
+		if err := tx.Scan(store.Logs, "job=? AND json_extract(data,'$.attempt')=? ORDER BY n DESC LIMIT 1", []any{c.Ref.Job, c.Ref.Attempt},
+			func(_ string, data []byte) error { return unmarshal(data, &last) }); err != nil {
+			return err
+		}
+		// A row stored without an offset can't say where the stream stands.
+		if last == nil || last.End != 0 {
+			var end int64
+			if last != nil {
+				end = last.End
+			}
+			if c.Span.Offset != end {
+				return &contract.APIError{Status: 409, Code: contract.LogCursorConflict, Message: "log offset differs from the stored log", LogOffset: &end}
+			}
+		}
+		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
+		if !utf8.ValidString(row.Text) {
+			row.Text, row.Raw = "", c.Span.Data
+		}
+	}
+	_, err := tx.Append(store.Logs, row, row.Job, now.UnixNano())
+	return err
 }
 
 // Sleep treats a sleeping machine's attempts as moved now: they resume
