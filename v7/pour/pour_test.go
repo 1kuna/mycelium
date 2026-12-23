@@ -2255,6 +2255,67 @@ func TestGPUWorkWaitsForItsServer(t *testing.T) {
 	}
 }
 
+// A GPU job that couldn't start yet held 90 GiB of an idle machine for an
+// hour, and running work was stopped for it. It takes its turn once there is a
+// GPU server for it. Production keeps its place meanwhile, lent to work
+// that gives it back at once.
+func TestNoRoomIsHeldForWorkWithoutAGPUServer(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name, class string
+		runs        bool // a low job of 60 GiB is running, instead of waiting
+		restarts    bool // that one can start over
+		starts      bool // it starts while there is no server
+	}{
+		{"others start", "experiment", false, false, true},
+		{"nothing stops", "experiment", true, true, false},
+		{"nothing stops for production", "production", true, true, false},
+		{"production keeps its place", "production", false, false, false},
+		{"production lends its place", "production", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 20, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			ram := &m.Sample.Pools[0]
+			ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.NoGPUServer = 110*gb, 20*gb, 20*gb, true
+			w := newWorld(m)
+			job := func(id, class string, need uint64) *truth {
+				j := work(id, time.Hour, 1, need, "linux")
+				j.v.Class, j.v.Variants[0].FirstRunHost = class, need*gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+				return j
+			}
+			big, low := job("big", tc.class, 90), job("low", "experiment", 60)
+			onGPU(big, "cuda", 0)
+			if big.v.Priority = "normal"; tc.class == "production" {
+				big.v.Priority = "urgent"
+			}
+			low.v.Priority, low.v.Preemptible, low.v.Queued = "low", tc.restarts, t0.Add(time.Second)
+			if tc.runs {
+				low.n = 1
+				low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+					Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-time.Minute)}
+			}
+			w.submit(big, low)
+			s := w.snapshot()
+			pl := New().Plan(s)
+			mustHold(t, s, pl)
+			if (len(pl.Starts) == 1) != tc.starts || len(pl.Stops) > 0 {
+				t.Fatalf("starts %+v, stops %+v; reasons %+v", pl.Starts, pl.Stops, pl.Reasons)
+			}
+			if held := pl.Openings["big"] != nil; held != (tc.class == "production") {
+				t.Errorf("holds room for it: %t", held)
+			}
+			s.Machines[0].Sample.Pools[0].NoGPUServer = false
+			if pl := New().Plan(s); len(pl.Starts)+len(pl.Stops) != 1 || len(pl.Starts) == 1 && pl.Starts[0].Job != "big" {
+				t.Errorf("not its turn once there is a server: starts %+v, stops %+v; reasons %+v", pl.Starts, pl.Stops, pl.Reasons)
+			}
+		})
+	}
+}
+
 // crowded is a machine whose every core has a small job on it that would
 // start over. Its reading of free cores says none, whatever has just left.
 func crowded(free uint64) *world {

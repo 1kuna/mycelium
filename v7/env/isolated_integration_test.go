@@ -525,6 +525,51 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	}
 }
 
+// Wheels install on the machine's own disk, where an installer that outlives
+// its cancel may still write what it was granted. The room stays reserved
+// until it exits.
+func TestIsolatedWheelInstallHoldsRoomUntilLateExit(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: errors.New("stop failed")}
+	c := newCacheAt(t.TempDir(), files.NewSweeper(256<<20), runner, nil)
+	c.fixedStaging = 96 << 20
+	r := uvLockRecipe(nil)
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, err := c.acquirePublic(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+		if running {
+			cancel()
+		}
+	}}, io.Discard)
+	var pending *BuildCleanupPending
+	if !errors.As(err, &pending) || pending.Settled() {
+		t.Fatalf("expected pending stop, got %v", err)
+	}
+	other := func() error {
+		hold, err := c.sweep.Need(t.Context(), c.root, 128<<20)
+		if err == nil {
+			hold.Release()
+		}
+		return err
+	}
+	if err := other(); !errors.Is(err, files.ErrNoRoom) {
+		t.Fatalf("room granted to a running installer was given away: %v", err)
+	}
+	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+	runner.done <- contract.Exit{Signaled: true}
+	select {
+	case <-pending.Exited:
+	case <-testhost.LastCall(t):
+		t.Fatal("late exit did not settle")
+	}
+	if err := other(); err != nil {
+		t.Fatalf("room is still held after the installer exited: %v", err)
+	}
+}
+
 func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
@@ -812,13 +857,13 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 				return nil
 			}}
 			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
-			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
 			if evicted() != (class == "production") {
 				t.Errorf("evicted=%t", evicted())
 			}
 			// The next try reserves more from the start.
 			c.recordBytes(r.Key, 2*first)
-			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
 			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
 				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
 			}
