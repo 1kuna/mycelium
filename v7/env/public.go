@@ -1,7 +1,6 @@
 package env
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"iter"
 	"net/url"
@@ -9,8 +8,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 var (
@@ -27,12 +27,16 @@ type directWheel struct {
 }
 
 // Public package provenance is opt-in by proof. A project lock must name
-// registry packages and immutable public artifacts, apart from the root
+// registry packages and immutable public wheels, apart from the root
 // project that uv sync omits. Requirements can use pinned registry entries
-// and public index directives. Other formats or sources stay attempt-local.
+// and public index directives. A wheel lock was checked at submission and is
+// public unless it names uploaded wheels. Any other source stays in its project.
 func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
-	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) {
+	if !r.PythonLock() || !publicPython.MatchString(r.Python) {
 		return false
+	}
+	if r.LockedWheels() {
+		return r.WheelProject == ""
 	}
 	if path.Base(r.LockFile) == "requirements.txt" && len(r.Files) == 1 {
 		return publicRequirements(string(r.Files["requirements.txt"]))
@@ -80,8 +84,6 @@ func registryRequirements(requirements string, hashed bool) bool {
 				return false
 			}
 		default:
-			// Ordinary retained installs and prewarm use uv directly.
-			// Require an authored digest at that boundary too.
 			if !pinnedRequirement.MatchString(line) || hashed && !strings.Contains(line, "--hash=sha256:") {
 				return false
 			}
@@ -100,7 +102,7 @@ func publicUVLock(lock, manifest []byte) bool {
 		Package []struct {
 			Name   string
 			Source map[string]string
-			SDist  *artifact
+			SDist  *artifact // building from source can read anything
 			Wheels []artifact
 		}
 	}
@@ -120,8 +122,7 @@ func publicUVLock(lock, manifest []byte) bool {
 			// uv sync --no-install-project excludes this exact root.
 			continue
 		}
-		if !publicRegistryURL(p.Source["registry"]) || len(p.Wheels) == 0 ||
-			p.SDist != nil && !valid(*p.SDist) {
+		if !publicRegistryURL(p.Source["registry"]) || len(p.Wheels) == 0 || p.SDist != nil {
 			return false
 		}
 		for _, a := range p.Wheels {
@@ -134,46 +135,6 @@ func publicUVLock(lock, manifest []byte) bool {
 }
 
 func publicRegistryURL(raw string) bool { return parsePublicRegistryURL(raw) != nil }
-
-// publicWheelFinding explains when a recipe cannot be resolved into a
-// wheel-only plan. Requirements use the default registry. The offline
-// uv.lock export can also select direct wheel artifacts.
-func publicWheelFinding(r contract.EnvironmentRecipe) string {
-	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) {
-		return "verified wheel images require uv and an explicit Python version"
-	}
-	if len(r.Assets) != 0 || len(r.Build) != 0 || r.Binary != "" {
-		return "verified wheel images cannot use custom build steps, staged assets or a binary"
-	}
-	switch path.Base(r.LockFile) {
-	case "requirements.txt":
-		raw := r.Files["requirements.txt"]
-		if len(r.Files) != 1 || len(raw) == 0 {
-			return "verified requirements images need a standalone requirements.txt"
-		}
-		for line := range requirementLines(string(raw)) {
-			if !pinnedRequirement.MatchString(line) {
-				return "verified requirements images need exact registry pins without index, include or source directives"
-			}
-		}
-		return ""
-	case "uv.lock", "pyproject.toml":
-		if len(r.Files) != 2 || len(r.Files["uv.lock"]) == 0 || len(r.Files["pyproject.toml"]) == 0 {
-			return "verified uv.lock images need both uv.lock and pyproject.toml"
-		}
-		return ""
-	default:
-		return "the lock format does not support verified Python wheel images"
-	}
-}
-
-func publicRecipeKey(r contract.EnvironmentRecipe) string {
-	r.PublicPackages = false
-	if r.WheelProject != "" {
-		return hash(struct{ Project, Recipe string }{r.WheelProject, "wheel-image-v2:" + RecipeKey(r)})
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte("public-wheel-image-v2:"+RecipeKey(r))))
-}
 
 func publicWheel(source, digest string) (directWheel, error) {
 	digest = strings.ToLower(digest)

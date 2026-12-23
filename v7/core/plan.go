@@ -332,13 +332,13 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		PreparationHeld:   m.preparing,
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(),
-		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
+		BuildRAM:          m.buildRAM, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
 	if p := m.rec.Preparation; p != nil && m.preparing {
 		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes
 	}
 	if !inv.RetainsData(0) {
-		v.Prewarm, v.PublicEnvironments = false, false
+		v.Prewarm = false
 		v.Ready, v.Cached = nil, nil
 		// Negative check evidence excludes a route and grants no cache credit.
 		if !q.legacyPlacement {

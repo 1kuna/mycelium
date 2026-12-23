@@ -43,10 +43,6 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		// read-only publication before linking to them from staged source.
 		return npmCachePrefix + key
 	}
-	if r.PublicPackages {
-		// A verified reuse key must never activate an earlier source build.
-		return hash("public-packages-v2:" + key)
-	}
 	return key
 }
 
@@ -68,7 +64,6 @@ func BindExtensionRecipes(v contract.Variant, x *contract.Extension) contract.Va
 // lock and companions it names, plus the whole bundle under extension/ when
 // a build step or binary refers to it.
 func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) contract.EnvironmentRecipe {
-	r.PublicPackages = false
 	if len(r.Files) > 0 {
 		return r
 	}
@@ -114,7 +109,6 @@ func LockFiles(backend, lock string) ([]string, error) {
 type buildStep struct {
 	argv     []string
 	activate map[string]string // paths this step makes available to later steps and jobs
-	python   string            // the interpreter this step installs requirements.txt for
 	pixi     string            // the Pixi environment this step installs; Pixi reports its activation
 }
 
@@ -142,34 +136,6 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		}
 		add(map[string]string{"PATH": filepath.Join("node_modules", ".bin"), "NODE_PATH": "node_modules"},
 			"npm", "ci", "--cache", filepath.Join(root, "downloads", "npm"), "--prefer-offline", "--no-audit", "--no-fund")
-	case r.Backend == "" || r.Backend == "uv":
-		if r.Python == "" {
-			return nil, errors.New("a Python lock file requires a python version")
-		}
-		bin := "bin"
-		python := "python"
-		if runtime.GOOS == "windows" {
-			bin, python = "Scripts", "python.exe"
-		}
-		venv := map[string]string{"PATH": filepath.Join("venv", bin), "VIRTUAL_ENV": "venv"}
-		if r.Files["uv.lock"] != nil {
-			add(venv, "uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
-		} else {
-			add(venv, "uv", "venv", "--python", r.Python, filepath.Join(dir, "venv"))
-			target := filepath.Join(dir, "venv", bin, python)
-			add(nil, "uv", "pip", "sync", "--python", target, "requirements.txt")
-			steps[len(steps)-1].python = target
-		}
-		if r.PublicPackages {
-			for i := range steps {
-				steps[i].argv = append(steps[i].argv, "--no-config")
-			}
-			install := &steps[len(steps)-1].argv
-			*install = append(*install, "--no-build")
-			if r.Files["uv.lock"] == nil {
-				*install = append(*install, "--require-hashes")
-			}
-		}
 	default:
 		return nil, fmt.Errorf("unsupported environment backend %q", r.Backend)
 	}

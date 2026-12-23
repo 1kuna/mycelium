@@ -70,12 +70,11 @@ type Checkin struct {
 	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
-	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
-	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
-	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
-	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
-	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
-	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`        // active shared builder's reservation
+	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"` // reports the build request and typed failure
+	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`     // active and failed builds by recipe key
+	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`  // private to the receipt's job logs, never a planner input
+	BuildStaging       map[string]uint64                 `json:"build_staging"`              // measured build sizes by recipe key; absent on older workers
 }
 
 // CheckinWire preserves the frozen JSON object, including fields which
@@ -831,8 +830,7 @@ type Launch struct {
 	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
-	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
-	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	CacheOnly bool `json:"cache_only,omitempty"` // this grant cannot build required shared recipes
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

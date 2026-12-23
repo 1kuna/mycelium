@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,10 +73,9 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 }
 
 // PruneRetired removes builds and partial downloads the current cache can
-// never reuse. It also checks Python caches published by workers that
-// resumed partial installs.
+// never reuse.
 func (c *Cache) PruneRetired(ctx context.Context) error {
-	checked := c.checkCachedEnvironments(ctx, log.Writer())
+	var checked error
 	if protection, ok := c.run.(interface {
 		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
 	}); ok && c.public != nil {

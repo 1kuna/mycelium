@@ -210,7 +210,7 @@ esac
 		var retained string
 		act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: *selected, CacheOnly: true,
 			ViewRoot: view, PrivateRoot: attempt,
-			RecordPublicEnvironment: func(key string) error { retained = key; return nil }})
+			RecordReusedImageView: func(key string) error { retained = key; return nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +311,7 @@ func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
 	}
 	req := contract.EnvRequest{Recipe: recipe}
 	full := newCacheAt(t.TempDir(), files.NewSweeper(1), nil, nil)
-	_, err := full.preparePublic(t.Context(), req)
+	_, err := full.prepareImage(t.Context(), req)
 	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil ||
 		cause.Code != contract.CauseDiskHeadroom || files.ReservationRoom(err, 2) > 1 {
 		t.Fatalf("pinned tool reservation did not return the sweeper's disk refusal: %v (%+v)", err, cause)
@@ -328,7 +328,7 @@ func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
 	}
 	check := func(want uint64) {
 		t.Helper()
-		_, err := c.preparePublic(t.Context(), req)
+		_, err := c.prepareImage(t.Context(), req)
 		cause := preparationHeadroom(err)
 		if !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom || sweep.want != want {
 			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
@@ -468,7 +468,7 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, _, err := c.acquirePublic(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+	_, _, err := c.acquireImage(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
 		if running {
 			cancel()
 		}
@@ -507,7 +507,7 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, &stepRunner{}, nil)
 	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
-	r.Key = isolatedImageKey(r, "fixture")
+	r.Key = imageKey(r, "fixture")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	installerFinished := false
@@ -547,7 +547,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			c := newCacheAt(t.TempDir(), nil, runner, nil)
 			c.fixedStaging = 96 << 20
 			r := sourceLockFixture(t, "registry")
-			r.Key = isolatedImageKey(r, "fixture")
+			r.Key = imageKey(r, "fixture")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var phase string
@@ -627,7 +627,7 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 		t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", cold)
 	}
 	req := contract.EnvRequest{Recipe: r}
-	_, err := c.preparePublic(t.Context(), req)
+	_, err := c.prepareImage(t.Context(), req)
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 		failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Cause.Class != contract.BuildReservationGrew {
@@ -645,7 +645,7 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	if measured <= payloadBytes || measured >= payloadBytes+(1<<20) {
 		t.Fatalf("expected measured publication bytes near %d, got %d", payloadBytes, measured)
 	}
-	act, err := c.preparePublic(t.Context(), req)
+	act, err := c.prepareImage(t.Context(), req)
 	if err != nil || act.Key != r.Key {
 		t.Fatalf("measured retry failed: %+v, %v", act, err)
 	}
@@ -708,14 +708,14 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
 	req := contract.EnvRequest{Recipe: r}
-	_, err := c.preparePublic(t.Context(), req)
+	_, err := c.prepareImage(t.Context(), req)
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
 		failure.Cause.Class != contract.BuildReservationGrew {
 		t.Fatalf("full staging did not request a larger reservation: %v", err)
 	}
 	got := c.measuredBytes(r.Key)
-	act, err := c.preparePublic(t.Context(), req)
+	act, err := c.prepareImage(t.Context(), req)
 	if err != nil {
 		t.Fatalf("build needed another corrective retry after reserving %d staging bytes: %v", got, err)
 	}
@@ -737,7 +737,7 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(narrowLoanScratch), contract.SystemClock{})
 	}
 	req := contract.EnvRequest{Recipe: r}
-	_, err := cache().preparePublic(t.Context(), req)
+	_, err := cache().prepareImage(t.Context(), req)
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
 		t.Fatalf("expected installer overflow, got %v", err)
@@ -752,7 +752,7 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 	if got := c.IsolatedStaging()[r.Key]; got != lent/2 {
 		t.Fatalf("retry needs %d MiB per copy, want 768", got>>20)
 	}
-	act, err := c.preparePublic(t.Context(), req)
+	act, err := c.prepareImage(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,7 +780,7 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
 	}
 	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
-	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
+	act, err := baseline.prepareImage(t.Context(), contract.EnvRequest{Recipe: all})
 	if err != nil {
 		t.Fatalf("the all-platform build must fit the reservation: %v", err)
 	}
@@ -788,7 +788,7 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	root := t.TempDir()
 	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	req := contract.EnvRequest{Recipe: r}
-	_, err = c.preparePublic(t.Context(), req)
+	_, err = c.prepareImage(t.Context(), req)
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
 		failure.Cause.Class != contract.BuildReservationGrew {
@@ -800,7 +800,7 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	}
 	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
-	act, err = c.preparePublic(t.Context(), req)
+	act, err = c.prepareImage(t.Context(), req)
 	if err != nil || act.Key != r.Key {
 		t.Fatalf("retry with %d MiB staging and %d MiB total against a %d MiB loan: %v",
 			corrected>>20, (2*corrected)>>20, lent>>20, err)
@@ -846,7 +846,7 @@ func TestIsolatedBuildUsesExactCopyAfterInstallerGrowth(t *testing.T) {
 	for _, mibNeeded := range []uint64{2048, 2304, 2432} {
 		payload = int64(mibNeeded*mib) - mib/2
 		c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
-		_, err := c.preparePublic(t.Context(), req)
+		_, err := c.prepareImage(t.Context(), req)
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
 			t.Fatalf("underestimate did not request a retry at %d MiB: %v", mibNeeded, err)
@@ -859,7 +859,7 @@ func TestIsolatedBuildUsesExactCopyAfterInstallerGrowth(t *testing.T) {
 		}
 	}
 	c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
-	act, err := c.preparePublic(t.Context(), req)
+	act, err := c.prepareImage(t.Context(), req)
 	if err != nil || act.Key != r.Key {
 		t.Fatalf("correctly sized retry failed: %+v, %v", act, err)
 	}

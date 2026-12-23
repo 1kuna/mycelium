@@ -6,13 +6,11 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
 	stdhash "hash"
 	"io"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,65 +19,6 @@ import (
 
 	"mycelium/v7/confine"
 )
-
-func (m marker) needsWheelCheck() bool {
-	return !m.WheelRecordsChecked && (m.Backend == "" || m.Backend == "uv") && m.Activation["VIRTUAL_ENV"] != ""
-}
-
-// readCheckedWheels reads the publication under its key lock and verifies
-// legacy uv markers once. An unreferenced, invalid tree can be evicted.
-func (c *Cache) readCheckedWheels(ctx context.Context, key string, logs io.Writer) (marker, error) {
-	dir := c.envDir(key)
-	m, err := readMarker(dir)
-	if err != nil || m.Key != key {
-		return marker{}, nil
-	}
-	if !m.needsWheelCheck() {
-		return m, nil
-	}
-	if err := checkWheelRecords(ctx, dir, m); err != nil {
-		if ctx.Err() != nil {
-			return marker{}, ctx.Err()
-		}
-		log.Printf("worker: environment %q: cached wheel verification: %.1024q", short(key), err.Error())
-		if removeErr := c.removeEnvironment(key); removeErr != nil {
-			return marker{}, fmt.Errorf("environment %s has invalid wheel records: %w", short(key), errors.Join(err, removeErr))
-		}
-		fmt.Fprintf(logs, "environment %s: evicted incomplete wheel install\n", short(key))
-		return marker{}, nil
-	}
-	m.WheelRecordsChecked = true
-	b, err := json.Marshal(m)
-	if err != nil {
-		return marker{}, err
-	}
-	return m, writeFile(filepath.Join(dir, markerFile), b)
-}
-
-func (c *Cache) checkCachedEnvironments(ctx context.Context, logs io.Writer) error {
-	dirs, err := os.ReadDir(filepath.Join(c.root, envsDir))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var failures error
-	for _, d := range dirs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
-			continue
-		}
-		if unlock, ok := c.tryLockKey(d.Name()); ok {
-			_, err := c.readCheckedWheels(ctx, d.Name(), logs)
-			failures = errors.Join(failures, err)
-			unlock()
-		}
-	}
-	return failures
-}
 
 // Public installs contain only admitted wheels, so their installed payload
 // must match RECORD. Private builds can legitimately patch shared files.

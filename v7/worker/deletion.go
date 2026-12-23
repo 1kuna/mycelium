@@ -181,10 +181,6 @@ func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Unlock()
 	if rec.Deletion == nil {
 		receipt := &contract.DeletionReceipt{EnvironmentView: rec.EnvironmentView}
-		if rec.Launch.RetainEnvironment && !rec.Launch.Variant.UsesWheelImages() && !rec.Launch.Variant.UsesIsolatedImages() &&
-			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
-			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
-		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}

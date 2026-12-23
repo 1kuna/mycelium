@@ -202,7 +202,6 @@ type machine struct {
 	supportsSharedHost bool
 	preparing          bool // offered or still held, including cancellation
 	buildRAM           uint64
-	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
 	stagingRoot        *contract.WorkerVersion

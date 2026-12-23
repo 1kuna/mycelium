@@ -263,7 +263,7 @@ func (b *besideUse) load() *contract.Load {
 func privateLaunch(l *contract.Launch) {
 	l.NoRetainedData = true
 	l.WorkerData = contract.WorkerDataEphemeral
-	l.RetainEnvironment, l.CacheOnly = false, false
+	l.CacheOnly = false
 }
 
 // startLocked takes a start directive. The custody record is written before
@@ -440,7 +440,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		a.rec.ImageViews = appendUnique(a.rec.ImageViews, []string{key})
 		return w.writeRecordLocked(a, a.rec)
 	}
-	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
+	if a.launch.Variant.UsesIsolatedImages() {
 		views := environmentViewsRoot(a.dirs)
 		if err := removeAttemptTree(views); err != nil {
 			reason := "the worker could not clear the previous environment view"
@@ -462,49 +462,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
-	reason := "the worker data policy uses an ordinary environment"
-	switch {
-	case req.Extension != nil || req.Check || req.Recipe.LockFile == "":
-		reason = ""
-		if req.PrivateRoot != "" {
-			reason = privateInstallReason(a.launch.Variant)
-		}
-	case a.rec.PrivateData && !req.ForceImageCopy:
-		view := req
-		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
-		if err := removeAttemptTree(view.ViewRoot); err != nil {
-			return contract.Activation{}, err
-		}
-		view.RecordPublicEnvironment = func(key string) error {
-			w.lockRecord(a)
-			defer w.mu.Unlock()
-			a.rec.PublicEnvironment = key
-			return w.writeRecordLocked(a, a.rec)
-		}
-		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
-		if err == nil {
-			if act.View == nil && req.PrivateRoot == "" {
-				return act, nil // shared preparation used the ordinary activation
-			}
-			ownsView := act.Dir == view.ViewRoot ||
-				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
-			if act.View == nil || !ownsView {
-				act.CloseViews()
-				w.cfg.Envs.Release(act.Key)
-				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
-			}
-			return act, nil
-		}
-		if a.launchCtx.Err() != nil {
-			return contract.Activation{}, a.launchCtx.Err()
-		}
-		reason = env.WheelImageReason(err)
-		if reason == "" {
-			return contract.Activation{}, err
-		}
+	var reason string
+	if req.PrivateRoot != "" {
+		reason = privateInstallReason(a.launch.Variant)
 	}
 	// An attempt-owned install reports the reason while it runs.
-	if req.PrivateRoot != "" && reason != "" {
+	if reason != "" {
 		w.lockRecord(a)
 		a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
 		err := w.writeRecordLocked(a, a.rec)
@@ -553,7 +516,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
 	// A resumed attempt may choose a view after its previous worker fell
 	// back to an attempt-local install. Settle the old writer first.
-	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+	if a.installsHere() && !w.settlePrivateInstall(a) {
 		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
@@ -689,7 +652,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
 			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
-		if a.rec.PrivateData && !l.RetainEnvironment {
+		if a.installsHere() {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
 				req.PrivateRoot = privateNPMRoot(a.dirs)
@@ -704,7 +667,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
-		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
+		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages()
 		if !l.NoRetainedData && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
 			a.envKeys = append(a.envKeys, act.Key)
@@ -796,19 +759,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
 		// The overlay's one writable view is mounted over its lower path.
 		spec.ReadOnly = []string{filepath.Join(w.cfg.Node.CacheRoot, "environments")}
-	}
-	if l.RetainEnvironment && act.View == nil {
-		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		// Unix sandboxes grant only the interpreter selected by each environment.
-		if runtime.GOOS == "windows" || spec.Isolation == "" || spec.Isolation == "unsandboxed" {
-			python := filepath.Join(cache, "python")
-			spec.ReadRoots = withRoot(spec.ReadRoots, python)
-			spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		}
-		spec.ReadOnly = []string{cache}
-		if !slices.Contains(act.ImageCopies, act.Dir) {
-			spec.ReadOnly = append(spec.ReadOnly, act.Dir)
-		}
 	}
 	if act.ExtensionRoot != "" {
 		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)
@@ -1856,6 +1806,11 @@ func privateInstallReason(v contract.Variant) string {
 	return ""
 }
 
+// installsHere reports an attempt whose environments are its own.
+func (a *attempt) installsHere() bool {
+	return a.rec.PrivateData || a.launch.Variant.InstallsInAttempt()
+}
+
 func privateEnvironmentRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "environment")
 }
@@ -1869,7 +1824,7 @@ func privateNPMRoot(d contract.AttemptDirs) string {
 func (w *worker) privateReplayGrant(a *attempt) time.Time {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if a.replay && a.rec.PrivateData && a.rec.Ref == a.ref && a.rec.Custody == nil && a.rec.StartedAt.IsZero() {
+	if a.replay && a.installsHere() && a.rec.Ref == a.ref && a.rec.Custody == nil && a.rec.StartedAt.IsZero() {
 		return a.rec.Granted
 	}
 	return time.Time{}
@@ -1913,7 +1868,7 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
-	if private && noProcess && !w.settlePrivateInstall(a) {
+	if a.installsHere() && noProcess && !w.settlePrivateInstall(a) {
 		return
 	}
 	// The queue accepted the result, or released the attempt knowing it

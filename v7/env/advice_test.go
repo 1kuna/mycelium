@@ -543,9 +543,6 @@ func TestPrivateEnvironmentSetup(t *testing.T) {
 	} else if *r.ReadyCost != 823 {
 		t.Errorf("private install plus run cost %gs, want 823s", *r.ReadyCost)
 	}
-	if len(report.Notes) != 1 || !strings.Contains(report.Notes[0], "SHA-256") || strings.Contains(report.Notes[0], "packages.example.org") {
-		t.Errorf("want a private, actionable setup note, got %q", report.Notes)
-	}
 	raw, err = Portability(t.Context(), body, view)
 	if err != nil {
 		t.Fatal(err)
@@ -553,13 +550,6 @@ func TestPrivateEnvironmentSetup(t *testing.T) {
 	h := raw.(PortabilityReport).Targets[0].Hosts[0]
 	if h.Prepared != "prepares each attempt" || h.Builds[v.Environment.Key] != "attempt" {
 		t.Errorf("unexpected cache credit: %+v", h)
-	}
-	// An exact default-registry pin can still acquire verified wheels
-	// after grant. Never recommend changing a usable lock.
-	s.Environment.Files["requirements.txt"] = []byte("idna==3.10\n")
-	body, _ = json.Marshal(resolveRequest{Spec: s})
-	if raw, err = Resolve(t.Context(), body, view); err != nil || len(raw.(ResolveReport).Notes) != 0 {
-		t.Errorf("unexpected reuse warning: %v %v", raw, err)
 	}
 }
 

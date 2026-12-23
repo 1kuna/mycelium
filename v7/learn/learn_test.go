@@ -177,14 +177,6 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	if cost := old.Estimate(in, v, m); cost.Setup != contract.Unknown {
 		t.Errorf("ambiguous setup became a private build: %v", cost.Setup)
 	}
-	// A public lock is only shareable on a worker able to expose it
-	// read-only. Gaining that capability cannot validate past timings.
-	public, capable := v, m
-	public.Environment = &contract.EnvironmentRecipe{Key: "env", PublicPackages: true}
-	capable.PublicEnvironments, capable.Inventory.Sandbox = true, []string{"bwrap"}
-	if got := old.Estimate(in, public, capable).Setup; got != 0 {
-		t.Errorf("public environment inherited an ambiguous install: %v", got)
-	}
 	in.Ephemeral = false
 	in.LegacyPlan = true
 	if got := old.Estimate(in, v, m).Setup; got != 820*time.Second {
@@ -194,11 +186,15 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	warm.ReadyEnvironment = true
 	est = Build(prior, []contract.Observation{built, warm}, t0.Add(time.Hour))
 	in.Ephemeral = true
-	if got := est.Estimate(in, public, capable).Setup; got != 30*time.Second {
-		t.Errorf("confirmed wheel reuse: got %v", got)
+	image := v
+	image.Environment = &contract.EnvironmentRecipe{Key: "env", ImageKey: "env", LockFile: "requirements.txt"}
+	if got := est.Estimate(in, image, m).Setup; got != 30*time.Second {
+		t.Errorf("confirmed image reuse: got %v", got)
 	}
-	if got := est.Estimate(in, public, m).Setup; got != built.Setup {
-		t.Errorf("worker without wheel views used the warm price: got %v", got)
+	inAttempt := v
+	inAttempt.Environment = &contract.EnvironmentRecipe{Key: "env", LockFile: "requirements.txt"}
+	if got := est.Estimate(in, inAttempt, m).Setup; got != built.Setup {
+		t.Errorf("an install in the attempt used the warm price: got %v", got)
 	}
 	in.Ephemeral = false
 	in.CompleteSizes, in.MissingBytes = true, 20

@@ -104,8 +104,8 @@ type Inventory struct {
 	SliceGB      float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores   float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
-	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
-	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
+	WheelImages               bool   `json:"wheel_images,omitempty"`                // proved image views and hides project caches from other jobs
+	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has an image view runtime, proof in progress
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
@@ -121,6 +121,13 @@ const (
 	IsolatedBuildProbePending = "pending isolated build probe"
 	IsolatedViewsPending      = "waiting for protected copy-on-write views"
 )
+
+// ImageSupportPending reports a worker still proving that it can build
+// images and attach them. A Python job waits rather than installing its own.
+func (inv Inventory) ImageSupportPending() bool {
+	return inv.IsolatedEnvironmentBuilds == IsolatedBuildProbePending ||
+		inv.IsolatedEnvironmentBuilds == IsolatedViewsPending && inv.WheelImageProbePending
+}
 
 func (inv Inventory) SupportsTargetedStaging() bool {
 	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
@@ -592,7 +599,7 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 		return ""
 	}
 	base := i.Fingerprint + "/" + i.BinarySHA256
-	// The same lock can run as an isolated image or as a local
+	// The same lock can run as an image or as the attempt's own
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
@@ -697,7 +704,14 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 // ReusesRecipe is the boundary between an attempt-owned install and a
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
-	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
+	return m.Inventory.RetainsData(0) && !v.InstallsInAttempt() && (!ephemeral || r.IsolatedImage())
+}
+
+// InstallsInAttempt reports a Python environment with no image selected.
+// Its worker installs everything the launch needs in the attempt's folder.
+func (v Variant) InstallsInAttempt() bool {
+	inAttempt := func(r *EnvironmentRecipe) bool { return r.PythonLock() && !r.IsolatedImage() }
+	return inAttempt(v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return inAttempt(&r) })
 }
 
 func (v Variant) HasEnvironment() bool {
@@ -812,45 +826,28 @@ func (r EnvironmentRecipe) withTargetStaging(target ExecutionTarget) Environment
 	return r
 }
 
-func (v Variant) UsesWheelImages() bool {
-	return v.Environment.LockedWheels() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
-		return r.LockedWheels()
-	})
-}
-
 func (v Variant) UsesIsolatedImages() bool {
 	return v.Environment.IsolatedImage() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
 		return r.IsolatedImage()
 	})
 }
 
-// RetainsPublicEnvironment requires a worker that can expose the public
-// recipe read-only, including when the job runs without a full sandbox.
-func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
-	if !m.Inventory.RetainsData(0) || !m.PublicEnvironments || v.Extension != "" || v.Environment == nil || !v.Environment.PublicPackages {
-		return false
-	}
-	lane, ok := m.Inventory.Lane(v.Target)
-	return ok && (slices.Contains(lane.Sandbox, "bwrap") || slices.Contains(lane.Sandbox, "seatbelt"))
-}
-
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
-	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
-		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
+	return v.UsesIsolatedImages() || v.SharedGPUEnvironment() && !ephemeral && !v.InstallsInAttempt()
 }
 
 func (v Variant) MissingBeforeGrant(ephemeral bool, m *MachineView, ready []string) *EnvironmentRecipe {
 	if !v.PreparesBeforeGrant(ephemeral, m) {
 		return nil
 	}
-	if !ephemeral || !(v.UsesIsolatedImages() || v.UsesWheelImages()) {
+	if !ephemeral {
 		return v.missingEnvironment(ephemeral, m, ready)
 	}
 	missingImage := func(r *EnvironmentRecipe) bool {
-		return (r.LockedWheels() || r.IsolatedImage()) && !slices.Contains(ready, r.Key)
+		return r.IsolatedImage() && !slices.Contains(ready, r.Key)
 	}
 	if missingImage(v.Environment) {
 		return v.Environment
@@ -1062,14 +1059,13 @@ type MachineView struct {
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
-	BuildCleanup       *BuildCleanupHold `json:",omitempty"`
-	BuildRAM           uint64            `json:",omitempty"` // shared builder holds this RAM until cleanup
-	SetupPermits       int               `json:",omitempty"`
-	PreparationHeld    bool              `json:",omitempty"` // includes an outstanding recipe offer
-	Prewarm            bool              // worker supports environment builds outside a grant
-	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
-	Environments       map[string]EnvironmentPreparation
-	BuildStaging       map[string]uint64
+	BuildCleanup    *BuildCleanupHold `json:",omitempty"`
+	BuildRAM        uint64            `json:",omitempty"` // shared builder holds this RAM until cleanup
+	SetupPermits    int               `json:",omitempty"`
+	PreparationHeld bool              `json:",omitempty"` // includes an outstanding recipe offer
+	Prewarm         bool              // worker supports environment builds outside a grant
+	Environments    map[string]EnvironmentPreparation
+	BuildStaging    map[string]uint64
 }
 
 type RunningAttempt struct {

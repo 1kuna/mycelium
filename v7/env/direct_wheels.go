@@ -227,10 +227,6 @@ func (w *wheelServer) downloadFailures() error {
 	return failures
 }
 
-func (w *wheelServer) origin() string {
-	return "http://" + w.listener.Addr().String()
-}
-
 func (w *wheelServer) release() {
 	_ = w.close()
 	for _, entry := range w.wheels {

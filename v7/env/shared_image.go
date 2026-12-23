@@ -246,7 +246,7 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if err := json.Unmarshal(published.Marker, &m); err != nil {
 		return marker{}, err
 	}
-	if m.Key != r.Key || !m.WheelRecordsChecked || m.IsolatedBuild != r.IsolatedImage() || !m.IsolatedBuild && !m.Public {
+	if !m.matches(r) || !m.WheelRecordsChecked || !m.IsolatedBuild {
 		return marker{}, errors.New("published marker does not describe this recipe's image")
 	}
 	hold, err := c.reserveBuild(ctx, uint64(published.Archive.SizeBytes)+m.Bytes)

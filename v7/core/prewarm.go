@@ -57,7 +57,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 }
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" {
+	if v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" || v.InstallsInAttempt() && inv.ImageSupportPending() {
 		return false
 	}
 	if !v.UsesLockedNPM() {
@@ -218,7 +218,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 	r := q.plan.Prewarm[m.ID]
 	demand, ok := q.plan.PrewarmDemand[m.ID]
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !ok || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
-		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
+		slices.Contains(c.Ready, r.Key) {
 		return "", nil
 	}
 	if r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging() {

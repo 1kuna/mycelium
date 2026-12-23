@@ -139,8 +139,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	r := reply.Recipe
 	if w.noRetainedData || r == nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
-		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
-		r.IsolatedImage() && !w.isolatesBuilds {
+		r.IsolatedImage() && (!w.wheelImagesReadyLocked() || !w.isolatesBuilds) {
 		return
 	}
 	report := w.prepReports[r.Key]

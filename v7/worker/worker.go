@@ -1663,7 +1663,6 @@ func (w *worker) checkin() contract.Checkin {
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
-		PublicEnvironments: retain,
 		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},

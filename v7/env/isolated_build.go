@@ -24,53 +24,37 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
-// PrivateInstallReason says why an attempt that keeps its worker data
-// private installs this recipe into its own folder instead of copying a
-// reusable image. It is empty when the recipe has an image.
+// PrivateInstallReason says why an attempt installs this recipe into its
+// own folder instead of using a reusable image. It is empty when the recipe
+// has an image.
 func PrivateInstallReason(r *contract.EnvironmentRecipe) string {
-	reason := ""
 	switch {
-	case r == nil || r.LockedWheels() || r.IsolatedImage():
+	case r == nil || r.IsolatedImage():
 		return ""
-	case r.ImageKey != "":
-		reason = "this worker cannot build environment images"
-	case r.Backend != "" && r.Backend != "uv" || r.LockFile == "":
-		reason = "environment images need a uv lock or requirements.txt"
-	case len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0:
-		reason = "environment images cannot include build steps, binaries or assets"
-	default:
-		var api *contract.APIError
-		if _, err := imageRecipeScope(*r); errors.As(err, &api) {
-			reason = api.Message
-		}
+	case r.PythonLock():
+		return "installing the environment for this attempt only: this worker cannot build environment images"
 	}
-	if reason == "" {
-		return ""
-	}
-	return "installing the environment for this attempt only: " + reason
+	return "installing the environment for this attempt only: environment images need a Python lock"
 }
 
-func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
-	if r.LockedWheels() || r.Backend != "" && r.Backend != "uv" ||
-		r.LockFile == "" || len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0 {
+// imageKey names a Python recipe's image. Only a lock whose every package is
+// a hashed wheel from a public registry is shared between projects.
+func imageKey(r contract.EnvironmentRecipe, project string) string {
+	if !r.PythonLock() {
 		return ""
 	}
-	public, err := imageRecipeScope(r)
-	if err != nil || !public && project == "" {
-		return ""
-	}
-	if public {
+	if publicPythonRecipe(r) {
 		project = ""
 	}
-	r.PublicPackages = false
-	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v3:" + RecipeKey(r)})
+	return hash(struct{ Project, Recipe string }{project, "python-image-v4:" + RecipeKey(r)})
 }
 
 // The queue compiles every live job's recipes on each plan; parsing the same
@@ -116,7 +100,7 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 }
 
 func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
-	r.ImageKey = isolatedImageKey(*r, project)
+	r.ImageKey = imageKey(*r, project)
 	if r.ImageKey == "" {
 		return
 	}
@@ -228,11 +212,8 @@ func wheelPlatforms(raw string) []contract.ExecutionTarget {
 	return platforms
 }
 
-var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
 var localRequirement = regexp.MustCompile(`(?i)(?:(?:^|[\s=@])(?:[.]{0,2}[/\\]|~[/\\]|[a-z]:[/\\])|(?:^|[\s=@+])file:)`)
 var requirementDirective = regexp.MustCompile(`^(?:-[rcef]|--(?:requirement|constraint|editable|find-links)(?:\s|=|$))`)
-var sourceArchiveHash = regexp.MustCompile(`(?i)^sha256:[a-f0-9]{64}$`)
-var requirementsDirect = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?\s*@\s*)?(\S+?)(?:\s*;[^@/\\]*?)?((?:\s+--hash=sha256:[a-fA-F0-9]{64})*)$`)
 var pythonPackageSeparators = regexp.MustCompile(`[-_.]+`)
 
 func localLockSource(r contract.EnvironmentRecipe) bool {
@@ -276,70 +257,6 @@ func localLockSource(r contract.EnvironmentRecipe) bool {
 	return false
 }
 
-func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
-	if !publicPython.MatchString(r.Python) || localLockSource(r) {
-		return false, invalid("job_environment_invalid", "isolated Python images require an explicit Python version and remote dependencies")
-	}
-	switch path.Base(r.LockFile) {
-	case "requirements.txt":
-		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 && frozenRequirements(string(raw)) {
-			// A public requirements image installs wheels only. Author an
-			// explicit archive URL or uv.lock for source builds.
-			return publicPythonRecipe(r), nil
-		}
-	case "uv.lock", "pyproject.toml":
-		if len(r.Files) == 2 {
-			return frozenUVLock(r)
-		}
-	}
-	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
-}
-
-func frozenRequirements(requirements string) bool {
-	for line := range requirementLines(requirements) {
-		if line[0] == '-' {
-			at := strings.IndexAny(line, " =\t")
-			if at < 0 {
-				return false
-			}
-			switch line[:at] {
-			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
-					continue
-				}
-			}
-			return false
-		}
-		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
-			continue
-		}
-		m := requirementsDirect.FindStringSubmatch(line)
-		if len(m) == 0 {
-			return false
-		}
-		if raw, git := strings.CutPrefix(m[1], "git+"); git {
-			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
-				return false
-			}
-			at := strings.LastIndex(u.Path, "@")
-			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
-				return false
-			}
-			continue
-		}
-		u := networkArtifact(m[1])
-		if u == nil {
-			return false
-		}
-		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
-		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
-			return false
-		}
-	}
-	return true
-}
-
 func networkArtifact(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -363,62 +280,6 @@ type uvImageLock struct {
 	}
 }
 
-func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
-	var lock uvImageLock
-	var manifest struct {
-		Project struct{ Name string }
-	}
-	bad := invalid("job_environment_invalid", "uv.lock image requires a frozen project with exact versions, SHA-256 artifacts and full Git commits")
-	if toml.Unmarshal(r.Files["pyproject.toml"], &manifest) != nil || len(r.Files["pyproject.toml"]) == 0 ||
-		toml.Unmarshal(r.Files["uv.lock"], &lock) != nil || lock.Version != 1 || len(lock.Package) == 0 {
-		return false, bad
-	}
-	name := strings.ToLower(pythonPackageSeparators.ReplaceAllString(manifest.Project.Name, "-"))
-	public := publicPythonRecipe(r)
-	valid := func(a uvImageArtifact) bool {
-		return networkArtifact(a.URL) != nil && sourceArchiveHash.MatchString(a.Hash)
-	}
-	for _, p := range lock.Package {
-		if len(p.Source) != 1 || p.Name == "" || p.Version == "" || !pinnedRequirement.MatchString("package=="+p.Version) {
-			return false, bad
-		}
-		if p.Name == name && (p.Source["editable"] == "." || p.Source["virtual"] == ".") {
-			continue // uv sync omits this project
-		}
-		if raw := p.Source["git"]; raw != "" {
-			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") || !fullCommit.MatchString(u.Fragment) {
-				return false, bad
-			}
-			public = false
-			continue
-		}
-		if networkArtifact(p.Source["registry"]) == nil && networkArtifact(p.Source["url"]) == nil {
-			return false, bad
-		}
-		if len(p.Wheels) == 0 && p.SDist == nil {
-			return false, bad
-		}
-		if p.SDist != nil {
-			// uv puts a direct archive's URL in source.url and only its
-			// digest in sdist. Registry archives carry both under sdist.
-			if p.SDist.URL == "" {
-				p.SDist.URL = p.Source["url"]
-			}
-			if !valid(*p.SDist) {
-				return false, bad
-			}
-			public = false
-		}
-		for _, wheel := range p.Wheels {
-			if !valid(wheel) {
-				return false, bad
-			}
-		}
-	}
-	return public, nil
-}
-
 // buildIsolated uses the same per-key lease and atomic publication as a wheel
 // image. The supervisor's plan and custody never sit in the writable subtree.
 func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
@@ -430,10 +291,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}()
 	r := req.Recipe
-	public, err := imageRecipeScope(r)
-	if err != nil {
-		return marker{}, invalidRecipe(err)
-	}
 	lock := readInstallerLock(r, "uv")
 	if err := lock.preflight(pinnedUVVersion); err != nil {
 		return marker{}, err
@@ -504,13 +361,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	environ := buildEnv(work, work)
-	environ["HOME"] = work
-	environ["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
-	environ["UV_PROJECT_ENVIRONMENT"] = filepath.Join(image, "venv")
-	environ["UV_PYTHON_PREFERENCE"] = "only-managed"
-	environ["UV_NO_CONFIG"] = "true"
-	environ["GIT_CONFIG_NOSYSTEM"] = "1"
-	environ["GIT_TERMINAL_PROMPT"] = "0"
+	pythonBuildEnv(environ, image)
+	environ["UV_PYTHON_PREFERENCE"] = "only-managed" // the image carries its interpreter
 	if runtime.GOOS == "linux" {
 		// Both trees live on the same private staging volume. Copying
 		// unpacked wheels again can exhaust it during installation.
@@ -533,45 +385,22 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	start := time.Now()
-	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
-		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	m := pythonMarker(r)
+	m.RecipeKey, m.IsolatedBuild = RecipeKey(r), true
 	phase := func(name string) {
 		if req.BuildPhase != nil {
 			req.BuildPhase(name)
 		}
 	}
-	runWith := func(environ map[string]string, args ...string) error {
+	run := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
-	run := func(args ...string) error { return runWith(environ, args...) }
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
-	// uv sync keeps an environment that already matches, so both kinds of
-	// lock install into one whose launchers work from any directory.
-	err = run("venv", "--relocatable", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
-	if err == nil {
-		switch path.Base(r.LockFile) {
-		case "uv.lock", "pyproject.toml":
-			err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
-		case "requirements.txt":
-			python := filepath.Join(image, "venv", "bin", "python")
-			var installed bool
-			if public {
-				installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-					unsized: staging, logs: logs, run: runWith})
-			}
-			if err == nil && !installed {
-				args := []string{"pip", "sync", "--python", python}
-				if public {
-					args = append(args, "--only-binary", ":all:")
-				}
-				err = run(append(args, "requirements.txt")...)
-			}
-		}
-	}
+	err = c.installPython(ctx, req, pythonInstall{dir: work, scratch: stage, env: environ, unsized: staging, logs: logs, run: run})
 	if err != nil {
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
@@ -671,6 +500,103 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
+func pythonMarker(r contract.EnvironmentRecipe) marker {
+	bin := "bin"
+	if runtime.GOOS == "windows" {
+		bin = "Scripts"
+	}
+	// Every file of a wheel-only install must still match its RECORD.
+	return marker{Key: r.Key, Backend: r.Backend, Public: r.LockedWheels(), WheelRecordsChecked: true,
+		ImageBuildVersion: imageBuildVersion,
+		Activation:        map[string]string{"PATH": filepath.Join("venv", bin), "VIRTUAL_ENV": "venv"}}
+}
+
+func pythonBuildEnv(environ map[string]string, dir string) {
+	environ["UV_PYTHON_INSTALL_DIR"] = filepath.Join(dir, "python")
+	environ["UV_PROJECT_ENVIRONMENT"] = filepath.Join(dir, "venv")
+	environ["UV_NO_CONFIG"] = "true"
+	environ["GIT_CONFIG_NOSYSTEM"] = "1"
+	environ["GIT_TERMINAL_PROMPT"] = "0"
+}
+
+// installInAttempt is the Python builder on a worker that cannot build or
+// attach images. It runs the same install at the attempt's own path, where
+// it stays: nothing is copied, shared or reported ready.
+func (c *Cache) installInAttempt(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
+	r := req.Recipe
+	dir := c.envDir(r.Key)
+	if err := c.settle(ctx, dir, true, logs); err != nil {
+		return marker{}, err
+	}
+	// uv trusts a wheel's metadata, which it can write before the payload.
+	if err := os.RemoveAll(dir); err != nil {
+		return marker{}, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return marker{}, err
+	}
+	// uv replaces an environment whose path goes through a link.
+	work, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return marker{}, err
+	}
+	for name, data := range r.Files {
+		if err := os.WriteFile(filepath.Join(work, name), data, 0600); err != nil {
+			return marker{}, err
+		}
+	}
+	environ := buildEnv(work, work)
+	pythonBuildEnv(environ, work)
+	m := pythonMarker(r)
+	uv, err := c.tool(ctx, "uv", environ["PATH"])
+	if err != nil {
+		return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
+	}
+	lock := readInstallerLock(r, "uv")
+	version, err := c.preflightInstaller(ctx, uv, work, environ, req, lock)
+	if err != nil {
+		return marker{}, err
+	}
+	start := time.Now()
+	fmt.Fprintf(logs, "environment %s: installing for this attempt\n", short(r.Key))
+	err = c.installPython(ctx, req, pythonInstall{dir: work, scratch: work, env: environ, logs: logs,
+		run: func(environ map[string]string, args ...string) error {
+			argv := append([]string{uv, "--no-progress"}, args...)
+			reading, output, err := runInstaller(ctx, req, true, environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, work, environ, nil, nil, true, req, 0, output, filepath.Join(work, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil {
+				return installerFailure(r.Key, err, output, lock, version)
+			}
+			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+			m.CPUSeconds += reading.CPUSeconds
+			return nil
+		}})
+	if err != nil {
+		return marker{}, err
+	}
+	if err := os.RemoveAll(filepath.Join(work, "downloads")); err != nil {
+		return marker{}, err
+	}
+	if err := checkWheelRecords(ctx, dir, m); err != nil {
+		if ctx.Err() != nil {
+			return marker{}, ctx.Err()
+		}
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+	}
+	m.measure(req, start)
+	m.Bytes = treeBytes(dir)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return marker{}, err
+	}
+	if err := writeFile(filepath.Join(dir, markerFile), b); err != nil {
+		return marker{}, err
+	}
+	c.recordBytes(r.Key, m.Bytes)
+	return m, nil
+}
+
 func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, reserve func(int64, func() (bool, error)) (bool, error)) error {
 	if r, ok := c.run.(interface {
 		CopyBuildPublication(context.Context, int, string, string, func(int64, func() (bool, error)) (bool, error)) error
@@ -738,7 +664,7 @@ func (source isolatedUVSource) stage(ctx context.Context, volume string) (string
 }
 
 func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock) (contract.AttemptReading, error) {
-	reading, output, err := runInstaller(ctx, req, argv[0] == uv, "", environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
+	reading, output, err := runInstaller(ctx, req, argv[0] == uv, environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
 		tmp := environ["TMPDIR"]
 		spec := contract.ProcessSpec{
 			// A delayed kill must keep targeting the old build's cgroup even

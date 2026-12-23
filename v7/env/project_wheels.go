@@ -1,7 +1,6 @@
 package env
 
 import (
-	"context"
 	"fmt"
 	"net/url"
 	"path"
@@ -18,29 +17,6 @@ const projectWheelHost = "myce.invalid"
 // public image tree. The worker masks this entire root for other attempts.
 func ProjectWheelCache(root string) string {
 	return filepath.Join(root, "project-wheels")
-}
-
-func (c *Cache) prepareLockedWheels(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
-	r := req.Recipe
-	if err := wheelRecipeFindings(r); err != nil {
-		return contract.Activation{}, invalidRecipe(err)
-	}
-	refs, err := ProjectWheelFiles(r.LockFile, r.Files)
-	if err != nil {
-		return contract.Activation{}, invalidRecipe(err)
-	}
-	if (len(refs) > 0) != (r.WheelProject != "") {
-		return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "wheel plan has no matching project scope"))
-	}
-	if !c.SupportsWheelImages() {
-		return contract.Activation{}, contract.ErrPublicViewUnavailable
-	}
-	cache := c.public
-	if r.WheelProject != "" {
-		cache = c.project
-	}
-	req.Recipe.Key = publicRecipeKey(r)
-	return cache.preparePublic(ctx, req)
 }
 
 func wheelRecipeFindings(r contract.EnvironmentRecipe) error {

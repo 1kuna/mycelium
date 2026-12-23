@@ -676,12 +676,12 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	}
 }
 
-func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
+func TestPythonJobWaitsForImageSupportProof(t *testing.T) {
 	m := node("a", 8, 32)
 	m.Prewarm = true
-	m.Inventory.WheelImageProbePending = true
-	j := cpuJob("wheel job", 1, 1)
-	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wheel image", LockFile: "pylock.toml"}
+	m.Inventory.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
+	j := cpuJob("python job", 1, 1)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe", ImageKey: "image", LockFile: "pylock.toml"}
 	if _, why := StaticFit(&j, &j.Variants[0], &m); why != "" {
 		t.Fatalf("pending proof failed admission: %s", why)
 	}
@@ -689,11 +689,15 @@ func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
 	if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.Reasons[j.ID].Code != contract.ReasonPreparing {
 		t.Fatalf("pending proof should hold the route: %+v", p)
 	}
-	m.Inventory.WheelImageProbePending = false
-	m.Inventory.WheelImages = true
+	m.Inventory.IsolatedEnvironmentBuilds = "ready"
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if p.Prewarm[m.ID] != j.Variants[0].Environment {
+	if got := p.Prewarm[m.ID]; got == nil || got.Key != "image" {
 		t.Fatalf("the verified route should prepare the image: %+v", p)
+	}
+	// A worker that proved it has no image support installs in the attempt.
+	m.Inventory.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
+	if p = planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("a worker without image support should start the job: %+v", p)
 	}
 }
 

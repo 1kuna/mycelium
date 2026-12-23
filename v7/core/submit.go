@@ -703,10 +703,7 @@ func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) erro
 	}
 	reasons := map[string]bool{}
 	if len(q.machines) == 0 {
-		if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return v.Environment.LockedWheels() }) {
-			return nil
-		}
-		reasons["no worker registered with verified wheel image support"] = true
+		return nil
 	}
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)

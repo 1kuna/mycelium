@@ -69,18 +69,16 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if e := s.Environment; e.LockFile != "" {
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
 		findings = append(findings, LockFindings(r)...)
-		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
-		selectIsolatedRecipe(&r, s.Project)
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
 			if len(refs) > 0 {
 				r.WheelProject = s.Project
 			}
-			r.Key = publicRecipeKey(r)
 		}
+		selectIsolatedRecipe(&r, s.Project)
 		recipe = &r
 	}
 	var out []contract.Variant
@@ -146,10 +144,13 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 				fmt.Sprintf("environment lock %q is missing %q; submit it from the project", r.LockFile, name)))
 		}
 	}
-	if (r.Backend == "" || r.Backend == "uv") && r.Python == "" {
+	if r.PythonLock() && (len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0) {
+		findings = append(findings, invalid("job_environment_invalid", "a Python lock cannot be combined with build steps, a binary or assets; declare them as a separate environment or package them in the lock"))
+	}
+	if r.PythonLock() && r.Python == "" {
 		findings = append(findings, invalid("job_environment_invalid", fmt.Sprintf("environment lock %q requires a Python version", r.LockFile)))
 	}
-	if (r.Backend == "" || r.Backend == "uv") && localLockSource(r) {
+	if r.PythonLock() && localLockSource(r) {
 		findings = append(findings, invalid("job_environment_invalid", "environment locks cannot refer to job or local filesystem paths"))
 	}
 	if r.Backend == "npm" {
@@ -322,9 +323,6 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	// for the current cache format, as preparation does.
 	if r.Key == "" || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
-	}
-	if r.LockedWheels() {
-		r.Key = publicRecipeKey(r)
 	}
 	return r
 }

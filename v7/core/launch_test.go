@@ -478,11 +478,11 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
-			CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}}}, nil
+			CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: "recipe", ImageKey: "image", Backend: "uv", LockFile: "pylock.toml"}}}, nil
 	}
 	e.reopen()
 	inv := inventory
-	inv.WheelImages = true
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
 	c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Ready: []string{"image"},
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
@@ -498,11 +498,12 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	j := e.submit(spec("x"))
 	e.tick()
 	first := find(check(), contract.ActStart)
-	if first == nil {
+	if first == nil || first.Launch.Variant.Environment.Key != "image" {
 		t.Fatal("verified image route did not start")
 	}
 	const reason = "the worker could not verify access to the protected environment copy"
-	inv.WheelImages, inv.WheelImageViewFailure = false, reason
+	inv.WheelImages, inv.WheelImageViewFailure, inv.IsolatedEnvironmentBuilds = false, reason, contract.IsolatedViewsPending
+	inv.WheelImageProbePending = true
 	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
 		DetailCode: contract.EnvironmentViewWithdrawn, Reason: reason}
 	c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause}}
@@ -515,7 +516,8 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	if got.State != contract.StateQueued || got.ExecutionCause == nil || *got.ExecutionCause != *cause || got.Losses != 0 {
 		t.Fatalf("capability withdrawal lost the job or its reason: %+v", got)
 	}
-	inv.WheelImages, inv.WheelImageViewFailure = true, ""
+	inv.WheelImages, inv.WheelImageViewFailure, inv.IsolatedEnvironmentBuilds = true, "", "ready"
+	inv.WheelImageProbePending = false
 	c.Attempts = nil
 	check()
 	e.tick()

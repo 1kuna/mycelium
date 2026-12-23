@@ -3977,20 +3977,20 @@ func TestNoRetainedDataCrashDuringCleanup(t *testing.T) {
 	ref := h.xfer.ref("input")
 	launch := start(ref1, func(l *contract.Launch) {
 		l.Inputs = contract.FileManifest{"file": ref}
-		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env", LockFile: "requirements.txt", PublicPackages: true}
-		l.RetainEnvironment, l.CacheOnly = true, true
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env", LockFile: "requirements.txt"}
+		l.CacheOnly = true
 	})
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{launch},
 		PrepareKey: "env", Recipe: launch.Launch.Variant.Environment, Needed: map[string]string{"env": "production"}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	spec := h.runner.spec(0)
-	if c := w.checkin(); c.PublicEnvironments || c.Prewarm || len(c.Ready)+len(c.Cached) != 0 || len(envs.requests) != 1 {
+	if c := w.checkin(); c.Prewarm || len(c.Ready)+len(c.Cached) != 0 || len(envs.requests) != 1 {
 		t.Fatalf("cache or prewarm advertised: %+v, prepares: %d", c, len(envs.requests))
 	}
 	req := envs.requests[0]
 	if req.PrivateRoot != privateEnvironmentRoot(spec.Dirs) || !req.AttemptOnly || req.CacheOnly || req.ViewRoot != "" {
-		t.Fatalf("ordinary public packages escaped the attempt: %+v", req)
+		t.Fatalf("the install escaped the attempt: %+v", req)
 	}
 	output := filepath.Join(spec.Dirs.Work, "output")
 	if err := os.WriteFile(output, []byte("pending"), 0600); err != nil {
@@ -4198,58 +4198,6 @@ func (e *unavailableViewEnvs) Prepare(ctx context.Context, req contract.EnvReque
 	return e.fakeEnvs.Prepare(ctx, req)
 }
 
-func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
-	for _, shared := range []bool{false, true} {
-		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
-			h := newHarness(t)
-			envs := &unavailableViewEnvs{}
-			h.w.cfg.Envs = envs
-			req := contract.EnvRequest{
-				CacheOnly: shared, Recipe: contract.EnvironmentRecipe{LockFile: "requirements.txt", PublicPackages: shared},
-			}
-			dirs := attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1")
-			if !shared {
-				req.PrivateRoot = privateEnvironmentRoot(dirs)
-			}
-			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
-			act, err := h.w.prepareEnvironment(a, req)
-			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
-				act.Key != "env" || len(envs.requests) != 2 {
-				t.Fatalf("fallback = %+v, %v, requests=%+v", act, err, envs.requests)
-			}
-			first, fallback := envs.requests[0], envs.requests[1]
-			if first.ViewRoot == "" || fallback.ViewRoot != "" || fallback.RecordPublicEnvironment != nil ||
-				fallback.PrivateRoot != req.PrivateRoot || fallback.CacheOnly != req.CacheOnly ||
-				fallback.Recipe.PublicPackages != req.Recipe.PublicPackages {
-				t.Fatalf("ordinary request changed in fallback: %+v", fallback)
-			}
-		})
-	}
-}
-
-func TestRetainedEnvironmentInterpreterGrants(t *testing.T) {
-	for _, isolation := range []string{"sandboxed", "ci", "unsandboxed"} {
-		t.Run(isolation, func(t *testing.T) {
-			h := newHarness(t)
-			h.w.cfg.Node.CacheRoot = t.TempDir()
-			entry := start(ref1, func(l *contract.Launch) {
-				l.RetainEnvironment = true
-				l.Variant.Isolation = isolation
-				l.Variant.Environment = &contract.EnvironmentRecipe{LockFile: "requirements.txt", PublicPackages: true}
-			})
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-			h.cycle()
-			h.until(func() bool { return h.runner.count() == 1 }, false)
-			spec := h.runner.spec(0)
-			python := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "python")
-			want := runtime.GOOS == "windows" || isolation == "unsandboxed"
-			if slices.Contains(spec.ReadRoots, python) != want || slices.Contains(spec.ExecRoots, python) != want {
-				t.Fatalf("interpreter cache grants: read %v exec %v", spec.ReadRoots, spec.ExecRoots)
-			}
-		})
-	}
-}
-
 func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
@@ -4430,7 +4378,7 @@ func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
 			h.w.setWheelViewsProven(true)
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				l.WorkerData = contract.WorkerDataEphemeral
-				recipe := contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				recipe := contract.EnvironmentRecipe{Key: "image", ImageKey: "image", LockFile: "pylock.toml"}
 				if tc.sidecar {
 					l.Variant.SidecarEnvironments = []contract.EnvironmentRecipe{recipe}
 					l.Extension = &contract.Extension{}
@@ -4503,7 +4451,7 @@ func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
 			h.w.setWheelViewsProven(true)
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				l.WorkerData = contract.WorkerDataEphemeral
-				l.Variant.Environment = &contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				l.Variant.Environment = &contract.EnvironmentRecipe{Key: "image", ImageKey: "image", LockFile: "pylock.toml"}
 				l.Extension = &contract.Extension{}
 				l.Check, l.CheckOnly = true, true
 			})}})
@@ -4582,8 +4530,8 @@ func (e gatedEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contra
 	return e.fakeEnvs.Prepare(ctx, req)
 }
 
-// An ephemeral attempt whose lock cannot become a reusable image installs
-// into its own folder. Status names that while the install runs (a
+// An attempt on a worker without image support installs into its own
+// folder. Status names that while the install runs (a
 // production start window once expired with no explanation) and the
 // deletion receipt keeps it.
 func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
@@ -4602,7 +4550,7 @@ func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
 	h.cycle()
 	r, _ := h.report(ref1)
 	if r.Phase != contract.PhasePreparing || r.EnvironmentView == nil ||
-		!strings.Contains(r.EnvironmentView.Reason, "for this attempt only") || !strings.Contains(r.EnvironmentView.Reason, "SHA-256 hashes") {
+		!strings.Contains(r.EnvironmentView.Reason, "for this attempt only") || !strings.Contains(r.EnvironmentView.Reason, "cannot build environment images") {
 		t.Fatalf("preparing report = phase %s, view %+v", r.Phase, r.EnvironmentView)
 	}
 	want := *r.EnvironmentView
@@ -4630,7 +4578,7 @@ func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := contract.Launch{
-		Ref: ref1, RetainEnvironment: true,
+		Ref:     ref1,
 		Variant: contract.Variant{Environment: &contract.EnvironmentRecipe{LockFile: "uv.lock", ImageKey: strings.Repeat("a", 64), Key: strings.Repeat("a", 64)}},
 	}
 	view := contract.EnvironmentView{Reason: "the worker could not create a copy-on-write environment view"}
@@ -4794,29 +4742,17 @@ func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	if err := w.start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	submit := contract.SubmitRequest{Spec: contract.Spec{
-		Name: "wheel job", Project: "fixture", Run: contract.RunSpec{Command: []string{"python"}},
-		Environment: contract.Environment{LockFile: "pylock.toml", Python: "3.12", Files: map[string][]byte{
-			"pylock.toml": fmt.Appendf(nil, `lock-version = "1.0"
-created-by = "uv"
-[[packages]]
-name = "fixture"
-version = "1.0"
-archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", hashes = {sha256 = "%s"}}
-`, strings.Repeat("a", 64)),
-		}},
-	}}
 	worker := &harness{t: t, w: w, ctx: ctx, clock: h.clock}
 	worker.until(func() bool {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		return !w.inventory.WheelImageProbePending
 	}, false)
-	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err == nil {
-		t.Fatal("accepted a wheel job while the only worker could not create a view")
-	} else if api := (*contract.APIError)(nil); !errors.As(err, &api) || api.Code != contract.CodeNoQualifiedTarget {
-		t.Fatalf("submit before storage recovery: %v", err)
+	w.mu.Lock()
+	views := w.inventory.WheelImages
+	w.mu.Unlock()
+	if views {
+		t.Fatal("reported image views on storage that refused them")
 	}
 	if err := os.Chmod(attempts, 0700); err != nil {
 		t.Fatal(err)
@@ -4827,8 +4763,11 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		return w.wheelViewsProven
 	}, true)
 	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err != nil {
-		t.Fatalf("submit after storage recovery in the same session: %v", err)
+	w.mu.Lock()
+	views = w.inventory.WheelImages
+	w.mu.Unlock()
+	if !views {
+		t.Fatal("storage recovery in the same session was not reported")
 	}
 }
 

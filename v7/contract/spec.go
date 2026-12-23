@@ -493,10 +493,9 @@ type ExtensionVariant struct {
 // equal keys build equal environments on equal targets.
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
-	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`        // identity of the isolated image
+	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`        // identity of a Python recipe's image
 	StagingEstimate  uint64            `json:"staging_estimate,omitempty" yaml:"-"` // estimated isolated build volume bytes from the lock
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
-	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
@@ -525,8 +524,14 @@ type TargetStagingEstimate struct {
 	Bytes  uint64          `json:"bytes"`
 }
 
+// PythonLock recipes install as an image, or into their attempt on a worker
+// that cannot build images.
+func (r *EnvironmentRecipe) PythonLock() bool {
+	return r != nil && r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
+}
+
 func (r *EnvironmentRecipe) LockedWheels() bool {
-	return r != nil && (r.Backend == "" || r.Backend == "uv") && path.Base(r.LockFile) == "pylock.toml"
+	return r.PythonLock() && path.Base(r.LockFile) == "pylock.toml"
 }
 
 func (r *EnvironmentRecipe) IsolatedImage() bool {
@@ -536,7 +541,6 @@ func (r *EnvironmentRecipe) IsolatedImage() bool {
 func (r EnvironmentRecipe) SelectImage() EnvironmentRecipe {
 	if r.ImageKey != "" {
 		r.Key = r.ImageKey
-		r.PublicPackages = false
 	}
 	return r
 }

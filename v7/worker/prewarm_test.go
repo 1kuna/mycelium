@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -540,32 +539,15 @@ func (p installerWithReadingHook) Reading() (contract.AttemptReading, error) {
 	return p.Process.Reading()
 }
 
-func TestPreparationWheelVerificationCanceledForPressureWaitsForHeadroom(t *testing.T) {
+func TestPreparationCanceledAfterItsInstallerWaitsForHeadroom(t *testing.T) {
 	h := newHarness(t)
-	bin := t.TempDir()
-	uv, python, site := "uv", "venv/bin/python", "venv/lib/python3.12/site-packages"
-	if runtime.GOOS == "windows" {
-		uv, python, site = "uv.exe", "venv/Scripts/python.exe", "venv/Lib/site-packages"
-	}
-	if err := os.WriteFile(filepath.Join(bin, uv), nil, 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithCancelCause(t.Context())
 	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
 	p.exit(contract.Exit{Code: 0})
 	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: installerWithReadingHook{
 		Process: p, afterExit: func() { cancel(errPreparationPressure) },
 	}})
-	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{
-		Key: "ordinary", Backend: "uv", LockFile: "uv.lock", Python: "3.12",
-		Files: map[string][]byte{
-			"uv.lock":                          []byte("version = 1\n"),
-			"pyproject.toml":                   []byte("[project]\nname = 'fixture'\nversion = '0.0.0'\n"),
-			python:                             nil,
-			site + "/fixture.dist-info/RECORD": []byte("fixture.dist-info/RECORD,,\n"),
-		},
-	})
+	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture/build"}})
 }
 
 func checkPreparationWaitsForHeadroom(t *testing.T, w *worker, ctx context.Context, cancel context.CancelCauseFunc, recipe contract.EnvironmentRecipe) {

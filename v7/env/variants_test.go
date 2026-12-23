@@ -3,6 +3,7 @@ package env
 import (
 	"errors"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -10,7 +11,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-func TestEphemeralPublicPackageRecipes(t *testing.T) {
+func TestPublicPythonRecipes(t *testing.T) {
 	for _, tt := range []struct {
 		name, requirements string
 		public             bool
@@ -37,8 +38,11 @@ func TestEphemeralPublicPackageRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !publicUVLock(lock, manifest) {
-		t.Fatal("the cross-platform PyPI and PyTorch lock should be eligible")
+	if publicUVLock(lock, manifest) {
+		t.Fatal("a lock that can build from source must stay in its project")
+	}
+	if wheels := regexp.MustCompile(`(?m)^sdist = .*\n`).ReplaceAll(lock, nil); !publicUVLock(wheels, manifest) {
+		t.Fatal("the cross-platform PyPI and PyTorch wheels should be shared")
 	}
 	local := []byte("version = 1\n[[package]]\nname = 'payload'\nsource = {directory = 'input'}\n")
 	if publicUVLock(local, manifest) {
@@ -149,8 +153,8 @@ func TestExtensionVariants(t *testing.T) {
 	}
 }
 
-func TestEphemeralSourceDistributionIsAttemptLocal(t *testing.T) {
-	s := contract.Spec{WorkerData: contract.WorkerDataEphemeral, Environment: contract.Environment{
+func TestSourceDistributionImageBelongsToItsProject(t *testing.T) {
+	s := contract.Spec{Project: "project-a", Environment: contract.Environment{
 		Backend: "uv", Python: "3.12", LockFile: "uv.lock", Files: map[string][]byte{
 			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
 			"uv.lock": []byte(`version = 1
@@ -162,11 +166,16 @@ sdist = {url = "https://files.pythonhosted.org/fixture-1.0.tar.gz", hash = "sha2
 `),
 		},
 	}}
-	vs, err := Variants(s, nil)
-	if err != nil {
-		t.Fatal(err)
+	keys := make(map[string]bool)
+	for _, project := range []string{"project-a", "project-b"} {
+		s.Project = project
+		vs, err := Variants(s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[vs[0].Environment.ImageKey] = true
 	}
-	if vs[0].Environment.PublicPackages {
-		t.Fatal("an sdist-only project lock qualified for a retained environment")
+	if len(keys) != 2 || keys[""] {
+		t.Fatalf("a package built from source was shared between projects: %v", keys)
 	}
 }

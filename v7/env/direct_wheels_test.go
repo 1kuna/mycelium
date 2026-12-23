@@ -16,9 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type wheelTransport func(*http.Request) (*http.Response, error)
@@ -165,12 +166,10 @@ func TestDirectWheelRedirectsContinueUntilDownloadOrCycle(t *testing.T) {
 	}
 }
 
-func TestPublicFallbackRetainsOnlyVerifiedWheels(t *testing.T) {
+func TestFailedInstallRetainsOnlyVerifiedWheels(t *testing.T) {
 	const first = "https://files.pythonhosted.org/first-1.0-py3-none-any.whl"
 	const second = "https://files.pythonhosted.org/second-1.0-py3-none-any.whl"
 	const payload = "verified first download"
-	req := uvRecipe(t)
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
 	other := strings.Repeat("b", 64)
 	original := http.DefaultTransport
@@ -181,13 +180,8 @@ func TestPublicFallbackRetainsOnlyVerifiedWheels(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 	})
-	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
-		if len(s.Command) < 5 || s.Command[3] != "pip" {
-			return nil
-		}
-		report := filepath.Join(s.Workdir, wheelPlanFile)
-		if s.Command[4] == "compile" {
-			return os.WriteFile(report, []byte(fmt.Sprintf(`
+	recipe := testImageRecipe(contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
+		Files: map[string][]byte{wheelPlanFile: fmt.Appendf(nil, `
 lock-version = "1.0"
 created-by = "uv"
 [[packages]]
@@ -198,39 +192,45 @@ archive = {url = %q, hashes = {sha256 = %q}}
 name = "second"
 version = "1.0"
 archive = {url = %q, hashes = {sha256 = %q}}
-`, first, digest, second, other)), 0600)
-		}
-		b, err := os.ReadFile(report)
-		if err != nil {
-			return err
-		}
-		var plan struct {
-			Packages []struct {
-				Archive struct{ URL string }
+`, first, digest, second, other)}})
+	sweep := files.NewSweeper(0)
+	cache := newCacheWithClock(t.TempDir(), sweep, &stepRunner{}, contract.SystemClock{})
+	stage := t.TempDir()
+	mustWrite(t, filepath.Join(stage, wheelPlanFile), recipe.Files[wheelPlanFile], 0600)
+	err := cache.public.installPython(t.Context(), contract.EnvRequest{Recipe: recipe}, pythonInstall{
+		dir: stage, scratch: stage, logs: io.Discard,
+		env: map[string]string{"UV_PROJECT_ENVIRONMENT": filepath.Join(stage, "venv")},
+		run: func(_ map[string]string, args ...string) error {
+			if args[0] != "pip" {
+				return nil
 			}
-		}
-		if err := toml.Unmarshal(b, &plan); err != nil {
-			return err
-		}
-		client := http.Client{Transport: original}
-		for _, p := range plan.Packages {
-			resp, err := client.Get(p.Archive.URL)
+			b, err := os.ReadFile(filepath.Join(stage, wheelPlanFile))
 			if err != nil {
 				return err
 			}
-			resp.Body.Close()
-		}
-		return nil
-	}}
-	sweep := files.NewSweeper(0)
-	cache := newCacheWithClock(t.TempDir(), sweep, runner, contract.SystemClock{})
-	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
-		t.Fatalf("public build did not fall back: %v", err)
+			var plan struct {
+				Packages []struct {
+					Archive struct{ URL string }
+				}
+			}
+			if err := toml.Unmarshal(b, &plan); err != nil {
+				return err
+			}
+			client := http.Client{Transport: original}
+			for _, p := range plan.Packages {
+				resp, err := client.Get(p.Archive.URL)
+				if err != nil {
+					return err
+				}
+				resp.Body.Close()
+			}
+			return &buildStepExit{exit: contract.Exit{Code: 1}}
+		},
+	})
+	if !errors.Is(err, contract.ErrPublicEnvironment) {
+		t.Fatalf("install did not report the wheel the registry refused: %v", err)
 	}
-	if stage := filepath.Join(cache.public.root, publicBuilds, req.Recipe.Key); exists(stage) {
-		t.Fatal("failed public build left its staging directory")
-	}
-	scopes, artifacts, err := PublicRetention(cache.root, req.Recipe.Key)
+	scopes, artifacts, err := PublicRetention(cache.root, recipe.Key)
 	if err != nil || !slices.Equal(scopes, []string{contract.RetainedPublicDownloads}) ||
 		!slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
 		t.Fatalf("partial retention: %v, %v, %v", scopes, artifacts, err)
@@ -242,7 +242,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	if err := sweep.Trim(t.Context(), cache.root, true); err != nil {
 		t.Fatal(err)
 	}
-	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
+	_, artifacts, err = PublicRetention(cache.root, recipe.Key)
 	if err != nil || !slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
 		t.Fatalf("sweep lost the surviving wheel from its receipt: %v, %v", artifacts, err)
 	}
@@ -252,8 +252,8 @@ archive = {url = %q, hashes = {sha256 = %q}}
 			t.Fatal(err)
 		}
 	}
-	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
-	if err != nil || len(artifacts) != 0 || exists(filepath.Join(cache.public.root, wheelUsesDir, req.Recipe.Key)) {
+	_, artifacts, err = PublicRetention(cache.root, recipe.Key)
+	if err != nil || len(artifacts) != 0 || exists(filepath.Join(cache.public.root, wheelUsesDir, recipe.Key)) {
 		t.Fatalf("removed wheel left retention evidence: %v, %v", artifacts, err)
 	}
 }
@@ -303,7 +303,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	defer broker.release()
 	done := make(chan error, 1)
 	for path := range broker.wheels {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, broker.origin()+path, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+broker.listener.Addr().String()+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

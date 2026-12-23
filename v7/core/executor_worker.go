@@ -222,7 +222,7 @@ func (m *machine) restoreSampleFrom(v *paged.View, term uint64, planning bool, i
 	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
-	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
+	m.supportsSharedHost = c.SupportsSharedHost
 	return nil
 }
 

@@ -347,9 +347,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &b
 		return r
 	}
-	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
+	if v.InstallsInAttempt() && m.v.Inventory.ImageSupportPending() {
 		by := p.soon(m)
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to verify wheel image support")
+		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to verify that it can build environment images")
 		r.block = &reason
 		return r
 	}
@@ -958,8 +958,6 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "needs.platform excludes " + v.Target.Platform
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
-	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
-		return "worker has no verified wheel image support"
 	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return "the execution target cannot protect a read-only npm cache"
 	case !lane.Allows(*v):

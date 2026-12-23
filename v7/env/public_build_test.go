@@ -13,7 +13,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,52 +20,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
-
-func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
-	need(t, "uv")
-	need(t, "python3")
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
-	python := run(t, home, "python3", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))")
-	var hits atomic.Int32
-	index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(index.Close)
-	r := &execRunner{}
-	cache := newCacheWithClock(t.TempDir(), nil, r, contract.SystemClock{})
-	for _, option := range []string{"--index-url=", "--extra-index-url ", " --find-links ", "-i", "-f ", "--index ", "-r ", "-c ", "fixture @ "} {
-		t.Run(option, func(t *testing.T) {
-			req := contract.EnvRequest{ViewRoot: filepath.Join(home, "view"), Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: python,
-				LockFile: "requirements.txt",
-				Files:    map[string][]byte{"requirements.txt": []byte(option + index.URL + "/simple/\nfixture==1.0\n")}}}
-			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
-				!strings.Contains(WheelImageReason(err), "without index, include or source directives") {
-				t.Fatalf("requirements with an index or include directive: %v", err)
-			}
-			if hits.Load() != 0 || len(r.started()) != 0 {
-				t.Fatalf("public resolver ran before admission: %d requests, %d starts", hits.Load(), len(r.started()))
-			}
-		})
-	}
-	req := contract.EnvironmentRecipe{Backend: "uv", Python: python, LockFile: "requirements.txt",
-		Files: map[string][]byte{"requirements.txt": []byte("fixture==1.0 " + "\\\n --hash=sha256:" + strings.Repeat("a", 64))}}
-	if reason := publicWheelFinding(req); reason != "" {
-		t.Fatalf("ordinary multiline hash pin was rejected: %s", reason)
-	}
-}
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	if _, err := parseWheelPlan([]byte("incomplete output"), false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
@@ -95,47 +55,47 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	}
 }
 
-func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
-	req := uvRecipe(t)
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
-	entered := make(chan contract.ProcessSpec, 1)
-	block := make(chan struct{})
-	run := &stepRunner{block: block, install: func(s contract.ProcessSpec) error { entered <- s; return nil }}
-	t.Cleanup(func() { close(block) })
+func TestImageBuildRecoveryStopsAnOrphanedInstaller(t *testing.T) {
+	run := &stepRunner{orphan: &scriptedProc{done: make(chan contract.Exit, 1)}}
 	cache := newCacheWithClock(t.TempDir(), nil, run, contract.SystemClock{})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := cache.public.preparePublic(ctx, req)
-		done <- err
-	}()
-	step := <-entered
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled build: %v", err)
-	}
-	stage := step.Workdir
-	if _, err := os.Stat(stage); !os.IsNotExist(err) {
-		t.Fatalf("build after cancellation: %v", err)
-	}
-
-	// Model a dead worker whose supervised uv step is still alive.
+	stage := filepath.Join(cache.public.root, publicBuilds, strings.Repeat("a", 64))
 	mustWrite(t, filepath.Join(stage, "partial"), []byte("unverified"), 0600)
-	rec := contract.Custody{Dirs: step.Dirs}
-	b, err := json.Marshal(rec)
+	b, err := json.Marshal(contract.Custody{Dirs: contract.AttemptDirs{Root: stage}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
-	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
-	reopened := newCacheWithClock(cache.root, nil, run, contract.SystemClock{})
-	if err := reopened.RecoverBuilds(t.Context()); err != nil {
+	if err := cache.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(stage); !os.IsNotExist(err) || len(run.adopted) != 1 {
 		t.Fatalf("startup left build state: stat=%v adopted=%d", err, len(run.adopted))
 	}
+}
+
+// testImageRecipe selects a recipe's image as a capable worker's grant does.
+func testImageRecipe(r contract.EnvironmentRecipe) contract.EnvironmentRecipe {
+	selectIsolatedRecipe(&r, "fixture")
+	return r.SelectImage()
+}
+
+func emptyWheelLock() contract.EnvironmentRecipe {
+	return contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
+		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
+}
+
+func writeTestImage(t *testing.T, c *Cache, key string) string {
+	t.Helper()
+	dir := c.envDir(key)
+	b, err := json.Marshal(marker{Key: key, IsolatedBuild: true, ImageBuildVersion: imageBuildVersion, WheelRecordsChecked: true,
+		Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), []byte("fixture"), 0700)
+	return dir
 }
 
 func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
@@ -163,26 +123,39 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(wheel)), ContentLength: int64(len(wheel))}, nil
 	})
-	req := contract.EnvRequest{Recipe: fixturePublicLock(pythonVersion, source, wheel), Logs: &bytes.Buffer{}}
+	recipe := testImageRecipe(contract.EnvironmentRecipe{Backend: "uv", LockFile: wheelPlanFile, Python: pythonVersion,
+		Files: map[string][]byte{wheelPlanFile: fmt.Appendf(nil, `lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "fixture"
+version = "1.0"
+wheels = [{url = %q, hashes = {sha256 = "%x"}}]
+`, source, sha256.Sum256(wheel))}})
+	req := contract.EnvRequest{Recipe: recipe, Logs: &bytes.Buffer{}, CacheOnly: true}
 	runner := &execRunner{}
 	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
-	cache := newCacheWithClock(filepath.Join(home, "cache-root"), nil, runner, clock)
+	cache := NewWithProjectWheels(filepath.Join(home, "cache-root"), nil, &isolatingExecRunner{execRunner: runner}, nil, nil).(*Cache)
+	cache.public.clock = clock
 	cache.public.cloneTree = testCopyView(t)
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
-
+	// The sandboxed volume needs a real worker. Install the same way in
+	// place, then publish the result as the image.
+	m, err := cache.public.installInAttempt(t.Context(), req, req.Logs)
+	if err != nil {
+		t.Fatalf("install: %v\n%s", err, req.Logs)
+	}
 	shared := cache.public.envDir(req.Recipe.Key)
-	var before string
-	var builds int
+	m.IsolatedBuild = true
+	stamp, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(shared, markerFile), stamp, 0600)
+	before, builds := testTreeDigest(t, shared), len(runner.started())
 	for _, name := range []string{"first", "repeat"} {
 		req.ViewRoot = filepath.Join(home, name, "environment")
 		view, err := cache.Prepare(t.Context(), req)
 		if err != nil {
 			t.Fatalf("prepare %s: %v\n%s", name, err, req.Logs)
-		}
-		if name == "first" {
-			before = testTreeDigest(t, shared)
-			builds = len(runner.started())
-			req.CacheOnly = true
 		}
 		prefix := filepath.Join(req.ViewRoot, "venv")
 		if view.View == nil || view.View.Method != "test-copy" || view.Env["VIRTUAL_ENV"] != prefix || view.Dir != req.ViewRoot {
@@ -223,32 +196,12 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("installed module = %v, %v", files, err)
 	}
-	t.Run("unlisted file", func(t *testing.T) {
-		extra := filepath.Join(filepath.Dir(files[0]), "extra.py")
-		mustWrite(t, extra, []byte("unexpected payload"), 0600)
-		defer os.Remove(extra)
-		digest := fmt.Sprintf("%x", sha256.Sum256(wheel))
-		f, err := os.Open(filepath.Join(cache.public.root, publicWheelDir, digest))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		w := &servedWheel{wheel: directWheel{digest: digest, filename: wheelName}, file: f}
-		if err := checkArchiveRecords(t.Context(), filepath.Join(shared, "venv"), map[string]*servedWheel{digest: w}); err == nil ||
-			!strings.Contains(err.Error(), "extra.py") {
-			t.Fatalf("unlisted installed file passed verification: %v", err)
-		}
-	})
 	contents, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	contents[0] ^= 1
 	mustWrite(t, files[0], contents, 0600)
-	m, err := readMarker(shared)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := checkWheelRecords(t.Context(), shared, m); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 		t.Fatalf("altered wheel passed RECORD verification: %v", err)
 	}
@@ -279,29 +232,6 @@ func testCopyView(t *testing.T) func(context.Context, string, string) string {
 		}
 		return "test-copy"
 	}
-}
-
-func fixturePublicLock(python, source string, wheel []byte) contract.EnvironmentRecipe {
-	return contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: python,
-		Files: map[string][]byte{
-			"pyproject.toml": []byte(fmt.Sprintf("[project]\nname='job'\nversion='1.0'\nrequires-python='>=3.8'\ndependencies=['fixture @ %s']\n", source)),
-			"uv.lock": []byte(fmt.Sprintf(`version = 1
-revision = 1
-requires-python = ">=3.8"
-
-[[package]]
-name = "fixture"
-version = "1.0"
-source = {url = %q}
-wheels = [{url = %q, hash = "sha256:%x", size = %d}]
-
-[[package]]
-name = "job"
-version = "1.0"
-source = {virtual = "."}
-dependencies = [{name = "fixture"}]
-`, source, source, sha256.Sum256(wheel), len(wheel))),
-		}}
 }
 
 func fixtureWheel(t *testing.T, name string) []byte {
@@ -383,88 +313,12 @@ func testTreeDigest(t *testing.T, path string) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func TestPublicRequirementPinsUseUV(t *testing.T) {
-	need(t, "uv")
-	need(t, "python3")
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
-	uv, err := exec.LookPath("uv")
-	if err != nil {
-		t.Fatal(err)
-	}
-	python := strings.TrimSpace(run(t, home, "python3", "-c", "import sys; print(sys.executable)"))
-	const name = "fixture-1.0-py3-none-any.whl"
-	const source = "https://files.pythonhosted.org/packages/" + name
-	payload := fixtureWheel(t, "fixture")
-	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
-	cached := filepath.Join(home, digest)
-	mustWrite(t, cached, payload, 0400)
-	file, err := os.Open(cached)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, cached)
-	}))
-	t.Cleanup(fixture.Close)
-	complete := make(chan struct{})
-	close(complete)
-	server := &wheelServer{listener: fixture.Listener, wheels: map[string]*servedWheel{
-		"/" + name: {wheel: directWheel{source: source, filename: name, digest: digest}, file: file, done: complete},
-	}}
-	for _, tt := range []struct {
-		name, line string
-		valid      bool
-	}{
-		{"direct pin", "fixture @ " + source + "#sha256=" + digest, true},
-		{"different direct hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
-		{"registry pin", "fixture==1.0 --hash=sha256:" + digest, true},
-		{"broker supplies missing hash", "fixture==1.0", true},
-		{"different version", "fixture==2.0", false},
-		{"unresolved registry pin", "missing==1.0", false},
-		{"wrong authored registry hash", "fixture==1.0 \\\n --hash=sha256:" + strings.Repeat("0", 64), false},
-		{"mixed duplicate with wrong hash", "fixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
-		{"comment cannot hide a hash", "# comment \\\nfixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
-		{"bare CR after comment", "# comment\rfixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\rfixture==1.0\r", false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			stage := t.TempDir()
-			uvRun := func(network bool, args ...string) error {
-				direct := strings.Contains(tt.line, " @ ")
-				if network != direct || slices.Contains(args, "--offline") == direct {
-					t.Fatal("only direct URL pin verification needs the local broker")
-				}
-				cmd := exec.CommandContext(t.Context(), uv, append([]string{"--no-config"}, args...)...)
-				cmd.Dir = stage
-				cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "UV_CACHE_DIR=" + filepath.Join(stage, "uv-cache")}
-				if out, err := cmd.CombinedOutput(); err != nil {
-					return fmt.Errorf("%w: %s", err, out)
-				}
-				return nil
-			}
-			if err := verifyRequirementPins(stage, []byte(tt.line), server, uvRun, python); (err == nil) != tt.valid {
-				t.Fatalf("uv pin validation: %v", err)
-			}
-		})
-	}
-}
-
 func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 	req := uvRecipe(t)
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
+	req.Recipe = testImageRecipe(req.Recipe)
 	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
 	cache := newCacheWithClock(t.TempDir(), nil, nil, clock)
-	dir := cache.public.envDir(req.Recipe.Key)
-	b, err := json.Marshal(marker{Key: req.Recipe.Key, Public: true, WheelRecordsChecked: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
-	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), nil, 0700)
+	dir := writeTestImage(t, cache.public, req.Recipe.Key)
 	stamp := filepath.Join(dir, markerFile)
 	if err := os.Chtimes(stamp, clock.Now(), clock.Now()); err != nil {
 		t.Fatal(err)
@@ -477,7 +331,7 @@ func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 				req.ViewRoot = filepath.Join(t.TempDir(), "view")
 				req.CacheOnly = true
 			}
-			act, err := cache.public.preparePublic(t.Context(), req)
+			act, err := cache.public.prepareImage(t.Context(), req)
 			if errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Skip("test volume cannot clone or reflink files")
 			}
@@ -489,58 +343,6 @@ func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 			if len(entries) != 1 || !entries[0].LastUsed.Equal(clock.Now()) {
 				t.Fatalf("sweep entries = %+v, want LastUsed %s", entries, clock.Now())
 			}
-		})
-	}
-}
-
-func TestPublicBuildCanRetryUVFailuresWithCleanPinInterpreter(t *testing.T) {
-	for _, fail := range []string{"compile", "install", "pins.txt"} {
-		t.Run(fail, func(t *testing.T) {
-			req := uvRecipe(t)
-			req.Recipe.Key = publicRecipeKey(req.Recipe)
-			temporary := errors.New("temporary package tool failure")
-			failed, checkedPins := false, false
-			failOnce := func(step string) error {
-				if fail == step && !failed {
-					failed = true
-					return temporary
-				}
-				return nil
-			}
-			runner := &stepRunner{install: func(s contract.ProcessSpec) error {
-				switch {
-				case slices.Contains(s.Command, "venv"):
-					prefix := s.Command[len(s.Command)-1]
-					mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
-					mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-					return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
-				case slices.Contains(s.Command, "compile"):
-					if err := failOnce("compile"); err != nil {
-						return err
-					}
-					return os.WriteFile(filepath.Join(s.Workdir, wheelPlanFile),
-						[]byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"), 0600)
-				case slices.Contains(s.Command, "pins.txt"):
-					checkedPins = true
-					i := slices.Index(s.Command, "--python")
-					if i < 0 || s.Command[i+1] != filepath.Join(s.Workdir, "pin-venv", "bin", "python") {
-						return errors.New("pin validation probed the built image")
-					}
-					return failOnce("pins.txt")
-				case slices.Contains(s.Command, "sync"):
-					return failOnce("install")
-				}
-				return nil
-			}}
-			cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
-			if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, temporary) || errors.Is(err, contract.ErrPublicEnvironment) {
-				t.Fatalf("temporary failure must allow image building to retry: %v", err)
-			}
-			act, err := cache.public.preparePublic(t.Context(), req)
-			if err != nil || !checkedPins {
-				t.Fatalf("retried requirements build: checked pins=%v, err=%v", checkedPins, err)
-			}
-			cache.Release(act.Key)
 		})
 	}
 }
@@ -566,8 +368,8 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	} else {
 		t.Log("test filesystem refused a real clone")
 	}
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
-	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+	req.Recipe = testImageRecipe(req.Recipe)
+	if _, err := cache.public.prepareImage(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
 		t.Fatalf("prepare returned %v", err)
 	}
 	if exists(req.ViewRoot) || called || len(runner.record()) != 0 {
@@ -588,141 +390,13 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	}
 	for _, scope := range []*Cache{cache.public, cache.project, cache.attemptCache(t.TempDir()).public} {
 		probes = nil
-		if _, err := scope.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		if _, err := scope.prepareImage(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
 			t.Fatalf("disposable probe lost fallback: %v", err)
 		}
 		want := ViewProbe{scope.root, req.ViewRoot, req.ViewLeaseRoot, req.Isolation}
 		if len(probes) != 1 || probes[0] != want || called || len(runner.record()) != 0 {
 			t.Fatalf("want only probe %+v, got %+v, journal=%t runs=%v", want, probes, called, runner.record())
 		}
-	}
-}
-
-func TestCacheOnlyPublicViewDoesNotWaitOnBuild(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		req := uvRecipe(t)
-		req.CacheOnly = true
-		req.ViewRoot = filepath.Join(t.TempDir(), "view")
-		cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
-		unlock := cache.public.lockKey(publicRecipeKey(req.Recipe))
-		defer unlock()
-		result := make(chan error, 1)
-		go func() {
-			_, err := cache.Prepare(t.Context(), req)
-			result <- err
-		}()
-		synctest.Wait()
-		select {
-		case err := <-result:
-			if !errors.Is(err, contract.ErrPublicViewUnavailable) {
-				t.Fatalf("cache-only view returned %v", err)
-			}
-		default:
-			t.Fatal("cache-only view waited for the build lock")
-		}
-	})
-}
-
-func TestColdViewFailureExplainsOrdinaryInstall(t *testing.T) {
-	req := uvRecipe(t)
-	req.ViewRoot = filepath.Join(t.TempDir(), "view")
-	runner := &stepRunner{}
-	c := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
-	c.public.cloneTree = func(context.Context, string, string) string { return "" }
-	act, err := c.Prepare(t.Context(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Release(act.Key)
-	if act.View != nil || act.Dir != c.envDir(RecipeKey(req.Recipe)) || len(runner.record()) == 0 {
-		t.Fatalf("expected an ordinary install, got %+v", act)
-	}
-	if want := WheelImageReason(contract.ErrPublicViewUnavailable); want == "" || act.ViewReason != want {
-		t.Fatalf("missing view failure reason: got %q, want %q", act.ViewReason, want)
-	}
-}
-
-func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
-	for _, scope := range []string{"attempt-local", "shared-warm", "shared-cold"} {
-		t.Run(scope, func(t *testing.T) {
-			req := uvRecipe(t)
-			req.ViewRoot = filepath.Join(t.TempDir(), "view")
-			key := RecipeKey(req.Recipe)
-			need := &sweeper{}
-			runner := &stepRunner{}
-			cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
-			runner.install = func(s contract.ProcessSpec) error {
-				if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
-					if !slices.Equal(need.needs, []uint64{123}) {
-						t.Errorf("public installer disk admission = %v, want [123]", need.needs)
-					}
-					return errors.New("public installer refused the recipe")
-				}
-				return nil
-			}
-			req.RecordPublicEnvironment = func(string) error {
-				if scope != "shared-cold" {
-					t.Errorf("unexpected public build in %s", scope)
-				}
-				return nil
-			}
-			cache.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
-			cache.recordBytes(key, 123)
-			switch scope {
-			case "attempt-local":
-				req.PrivateRoot = filepath.Join(t.TempDir(), "private")
-			case "shared-warm":
-				b, err := json.Marshal(marker{Key: key})
-				if err != nil {
-					t.Fatal(err)
-				}
-				mustWrite(t, filepath.Join(cache.envDir(key), markerFile), b, 0600)
-			}
-			var wantErr error
-			if scope == "attempt-local" {
-				wantErr = contract.ErrPublicViewUnavailable
-			}
-			act, err := cache.Prepare(t.Context(), req)
-			if !errors.Is(err, wantErr) {
-				t.Errorf("prepare returned %v, want %v", err, wantErr)
-			}
-			if scope != "attempt-local" && act.Dir != cache.envDir(key) {
-				t.Errorf("ordinary shared activation = %+v", act)
-			}
-			var want []uint64
-			if scope == "shared-cold" {
-				want = []uint64{123, 123}
-			}
-			if !slices.Equal(need.needs, want) {
-				t.Fatalf("disk admission = %v, want %v", need.needs, want)
-			}
-		})
-	}
-}
-
-func TestPublicImageSizeCountsForRebuildAdmission(t *testing.T) {
-	req := uvRecipe(t)
-	req.ViewRoot = filepath.Join(t.TempDir(), "view")
-	need := &sweeper{}
-	runner := &stepRunner{}
-	cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
-	runner.install = func(s contract.ProcessSpec) error {
-		if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
-			return errors.New("public installer refused the recipe")
-		}
-		return nil
-	}
-	cache.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
-	// The image was published and later evicted; no ordinary build exists.
-	if err := os.MkdirAll(cache.public.root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	cache.public.recordBytes(publicRecipeKey(req.Recipe), 32298)
-	if _, err := cache.Prepare(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(need.needs, []uint64{32298, 32298}) {
-		t.Fatalf("rebuild admission = %v, want [32298 32298]", need.needs)
 	}
 }
 
@@ -736,21 +410,19 @@ func (r overlayViewRunner) PrepareOverlay(_ context.Context, view *contract.Envi
 }
 
 func TestWarmPublicViewSelection(t *testing.T) {
-	mountErr := errors.New("mount environment overlay: invalid argument")
 	for _, tt := range []struct {
 		name, clone, want string
-		overlay           bool
 	}{
-		{name: "prefer reflink", clone: "reflink", want: "reflink", overlay: true},
-		{name: "try overlay after failed reflink", want: "overlayfs", overlay: true},
-		{name: "use ordinary path when both fail"},
+		{name: "prefer reflink", clone: "reflink", want: "reflink"},
+		{name: "try overlay after failed reflink", want: "overlayfs"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := uvRecipe(t)
 			req.CacheOnly = true
 			req.Isolation = "sandboxed"
 			req.ViewRoot = filepath.Join(t.TempDir(), "view")
-			key := publicRecipeKey(req.Recipe)
+			req.Recipe = testImageRecipe(req.Recipe)
+			key := req.Recipe.Key
 			var calls []string
 			runner := overlayViewRunner{probe: func(view contract.EnvironmentOverlay, isolation string) error {
 				calls = append(calls, "overlay")
@@ -758,19 +430,10 @@ func TestWarmPublicViewSelection(t *testing.T) {
 					t.Fatalf("overlay did not receive a fresh attempt-owned root: %+v", view)
 				}
 				mustWrite(t, filepath.Join(view.Root, "upper", "sample"), nil, 0600)
-				if !tt.overlay {
-					return mountErr
-				}
 				return nil
 			}}
 			cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
-			image := cache.public.envDir(key)
-			stamp, err := json.Marshal(marker{Key: key, Public: true, WheelRecordsChecked: true,
-				Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+			image := writeTestImage(t, cache.public, key)
 			cache.public.cloneTree = func(_ context.Context, from, to string) string {
 				calls = append(calls, "clone")
 				if from != image || to != req.ViewRoot {
@@ -780,19 +443,13 @@ func TestWarmPublicViewSelection(t *testing.T) {
 				mustWrite(t, filepath.Join(to, "venv", "bin", "python"), nil, 0700)
 				return tt.clone
 			}
-			act, err := cache.Prepare(t.Context(), req)
+			act, err := cache.public.prepareImage(t.Context(), req)
 			if tt.clone != "" {
 				if !slices.Equal(calls, []string{"clone"}) {
 					t.Fatalf("reflink calls: %v", calls)
 				}
 			} else if !slices.Equal(calls, []string{"clone", "overlay"}) {
 				t.Fatalf("view selection calls: %v", calls)
-			}
-			if tt.want == "" {
-				if !errors.Is(err, contract.ErrPublicViewUnavailable) || !errors.Is(err, mountErr) || exists(req.ViewRoot) {
-					t.Fatalf("no view = %+v, %v", act, err)
-				}
-				return
 			}
 			if err != nil || act.View == nil || act.View.Method != tt.want {
 				t.Fatalf("activation = %+v, %v", act, err)
@@ -811,165 +468,64 @@ func TestWarmPublicViewSelection(t *testing.T) {
 }
 
 func TestReadyImageUsesProtectedCopyWhenViewUnavailable(t *testing.T) {
-	for _, isolated := range []bool{false, true} {
-		t.Run(fmt.Sprintf("isolated=%t", isolated), func(t *testing.T) {
-			cacheRoot := t.TempDir()
-			c := newCacheAt(filepath.Join(cacheRoot, publicCacheDir), nil, nil, contract.SystemClock{})
-			c.cloneTree = func(context.Context, string, string) string { return "" }
-			r := contract.EnvironmentRecipe{Key: strings.Repeat("a", 64), LockFile: "pylock.toml"}
-			if isolated {
-				r.ImageKey, r.LockFile = r.Key, "uv.lock"
-			}
-			image := c.envDir(r.Key)
-			stamp, err := json.Marshal(marker{Key: r.Key, Public: !isolated, IsolatedBuild: isolated,
-				WheelRecordsChecked: true, Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
-			mustWrite(t, filepath.Join(image, "venv", "bin", "python"), []byte("fixture"), 0700)
-			mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = "+image+"\n"), 0600)
-			view := filepath.Join(t.TempDir(), "view")
-			copyRoot := filepath.Join(ProjectWheelCache(cacheRoot), contract.ImageCopiesDir, "attempt")
-			var reported string
-			var journaled bool
-			act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true, ViewRoot: view, ImageCopyRoot: copyRoot,
-				ViewFailed: func(reason string) { reported = reason }, RecordPublicEnvironment: func(string) error { journaled = true; return nil }})
-			dest := filepath.Join(copyRoot, filepath.Base(view))
-			if err != nil || act.Dir != dest || !slices.Equal(act.ImageCopies, []string{dest}) || act.Overlay != nil || act.View != nil ||
-				act.ViewReason == "" || reported != act.ViewReason {
-				t.Fatalf("attempt-local activation = %+v, %v", act, err)
-			}
-			if journaled {
-				t.Error("fallback journaled a pre-existing image as a retained launch artifact")
-			}
-			mustWrite(t, filepath.Join(dest, "venv", "bin", "python"), []byte("changed"), 0700)
-			original, err := os.ReadFile(filepath.Join(image, "venv", "bin", "python"))
-			if err != nil || string(original) != "fixture" {
-				t.Fatalf("copy changed retained image = %q, %v", original, err)
-			}
-			c.Release(act.Key)
-		})
+	cacheRoot := t.TempDir()
+	c := newCacheAt(filepath.Join(cacheRoot, publicCacheDir), nil, nil, contract.SystemClock{})
+	c.cloneTree = func(context.Context, string, string) string { return "" }
+	r := testImageRecipe(emptyWheelLock())
+	image := writeTestImage(t, c, r.Key)
+	view := filepath.Join(t.TempDir(), "view")
+	copyRoot := filepath.Join(ProjectWheelCache(cacheRoot), contract.ImageCopiesDir, "attempt")
+	var reported string
+	var journaled bool
+	act, err := c.prepareImage(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true, ViewRoot: view, ImageCopyRoot: copyRoot,
+		ViewFailed: func(reason string) { reported = reason }, RecordPublicEnvironment: func(string) error { journaled = true; return nil }})
+	dest := filepath.Join(copyRoot, filepath.Base(view))
+	if err != nil || act.Dir != dest || !slices.Equal(act.ImageCopies, []string{dest}) || act.Overlay != nil || act.View != nil ||
+		act.ViewReason == "" || reported != act.ViewReason {
+		t.Fatalf("attempt-local activation = %+v, %v", act, err)
 	}
+	if journaled {
+		t.Error("fallback journaled a pre-existing image as a retained launch artifact")
+	}
+	mustWrite(t, filepath.Join(dest, "venv", "bin", "python"), []byte("changed"), 0700)
+	original, err := os.ReadFile(filepath.Join(image, "venv", "bin", "python"))
+	if err != nil || string(original) != "fixture" {
+		t.Fatalf("copy changed retained image = %q, %v", original, err)
+	}
+	c.Release(act.Key)
 }
 
-func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
-	req := uvRecipe(t)
-	req.Recipe.LockFile = wheelPlanFile
-	req.Recipe.Files = map[string][]byte{
-		wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"),
-	}
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
-	req.ViewRoot = filepath.Join(t.TempDir(), "view")
-	var events []string
-	req.RecordPublicEnvironment = func(key string) error {
-		if key != req.Recipe.Key {
-			t.Fatalf("journaled image %q", key)
-		}
-		events = append(events, "journal")
-		return nil
-	}
-	req.ViewFailed = func(string) { events = append(events, "withdraw") }
-	req.ResetImageCopies = func() error {
-		events = append(events, "clear previous copies")
-		return nil
-	}
-	installerError := errors.New("installer failed")
-	var buildError error
-	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
-		if slices.Contains(s.Command, "venv") {
-			prefix := s.Command[len(s.Command)-1]
-			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
-			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
-		}
-		events = append(events, "install")
-		return buildError
-	}}
-	cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
-	req.ImageCopyRoot = filepath.Join(ProjectWheelCache(cache.root), contract.ImageCopiesDir, "attempt")
-	cache.public.cloneTree = func(context.Context, string, string) string {
-		events = append(events, "view")
-		return ""
-	}
-	req.CacheOnly = true
-	_, err := cache.public.preparePublic(t.Context(), req)
-	if err == nil || len(events) != 0 {
-		t.Fatalf("missing cache-only image produced events %v and error %v", events, err)
-	}
-	req.CacheOnly, buildError = false, installerError
-	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, installerError) ||
-		!slices.Equal(events, []string{"journal", "install"}) {
-		t.Fatalf("failed build produced events %v and error %v", events, err)
-	}
-	events, buildError = nil, nil
-	act, err := cache.public.preparePublic(t.Context(), req)
-	if err != nil || len(act.ImageCopies) != 1 || !slices.Equal(events, []string{"journal", "install", "view", "withdraw", "clear previous copies"}) {
-		t.Fatalf("successful build and fallback produced %+v, events %v and error %v", act, events, err)
-	}
-	defer cache.Release(act.Key)
-	_, artifacts, err := PublicRetention(cache.root, act.Key)
-	if err != nil || !slices.Equal(artifacts, []string{"environment:sha256:" + act.Key}) {
-		t.Fatalf("published image retention evidence = %v, %v", artifacts, err)
-	}
-	synctest.Test(t, func(t *testing.T) {
-		req := contract.EnvRequest{Recipe: req.Recipe, CacheOnly: true}
-		// Open the published cache in the bubble so the key gate belongs
-		// to the same scheduler as the waiter.
-		warmCache := newCacheAt(cache.public.root, nil, nil, contract.SystemClock{})
-		unlock := warmCache.lockKey(req.Recipe.Key)
-		result := make(chan error, 1)
-		go func() {
-			warm, err := warmCache.preparePublic(t.Context(), req)
-			if err == nil {
-				warmCache.Release(warm.Key)
+// A worker without image support installs every Python lock into each
+// attempt, and never offers what it installed to another one.
+func TestPythonInstallsInTheAttemptWithoutImageSupport(t *testing.T) {
+	uv, locked := uvRecipe(t).Recipe, emptyWheelLock()
+	for _, recipe := range []contract.EnvironmentRecipe{uv, locked} {
+		recipe.Key = RecipeKey(recipe)
+		builds := 0
+		runner := &stepRunner{install: func(s contract.ProcessSpec) error {
+			if slices.Contains(s.Command, "venv") {
+				builds++
+				prefix := s.Command[len(s.Command)-1]
+				mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+				return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
 			}
-			result <- err
-		}()
-		synctest.Wait()
-		select {
-		case err := <-result:
-			unlock()
-			t.Fatalf("required cache-only image returned before lock release: %v", err)
-		default:
+			return nil
+		}}
+		cache := NewWithProjectWheels(t.TempDir(), nil, runner, nil, nil).(*Cache)
+		if _, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe}); err == nil || builds != 0 {
+			t.Fatalf("installed outside an attempt: %v", err)
 		}
-		unlock()
-		if err := <-result; err != nil {
-			t.Fatalf("required image unavailable after lock release: %v", err)
-		}
-	})
-}
-
-func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {
-	req := uvRecipe(t)
-	req.Recipe.LockFile = wheelPlanFile
-	req.Recipe.Files = map[string][]byte{
-		wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"),
-	}
-	req.Recipe.Key = publicRecipeKey(req.Recipe)
-	runner := &wheelSupportRunner{}
-	builds := 0
-	runner.install = func(s contract.ProcessSpec) error {
-		if slices.Contains(s.Command, "venv") {
-			builds++
-			prefix := s.Command[len(s.Command)-1]
-			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
-			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
-		}
-		return nil
-	}
-	cache := NewWithProjectWheels(t.TempDir(), nil, runner, func(context.Context, string, contract.FileRef, string) error {
-		return errors.New("unexpected project wheel download")
-	}, nil).(*Cache)
-	for i := 1; i <= 2; i++ {
-		req.AttemptOnly, req.PrivateRoot = true, t.TempDir()
-		act, err := cache.Prepare(t.Context(), req)
-		if err != nil || builds != i || act.Dir != filepath.Join(req.PrivateRoot, publicCacheDir, envsDir, req.Recipe.Key) || act.View != nil {
-			t.Fatalf("private image %d: %+v, builds %d, %v", i, act, builds, err)
-		}
-		if len(cache.Ready(contract.Inventory{})) != 0 || len(cache.public.Entries()) != 0 || len(cache.project.Entries()) != 0 {
-			t.Fatal("published an attempt image or its downloads to another job")
+		for i := 1; i <= 2; i++ {
+			req := contract.EnvRequest{Recipe: recipe, PrivateRoot: t.TempDir()}
+			for range 2 { // a retried launch reuses its own finished install
+				act, err := cache.Prepare(t.Context(), req)
+				if err != nil || builds != i || act.Dir != filepath.Join(req.PrivateRoot, envsDir, recipe.Key) || act.View != nil {
+					t.Fatalf("%s attempt %d: %+v, builds %d, %v", recipe.LockFile, i, act, builds, err)
+				}
+			}
+			if len(cache.Ready(contract.Inventory{})) != 0 || len(cache.Entries())+len(cache.public.Entries())+len(cache.project.Entries()) != 0 {
+				t.Fatal("published an attempt's install or its downloads to another job")
+			}
 		}
 	}
 }
@@ -977,6 +533,11 @@ func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {
 type wheelSupportRunner struct{ stepRunner }
 
 func (*wheelSupportRunner) ProtectsWheelImages() bool { return true }
+func (*wheelSupportRunner) IsolatesBuilds() bool      { return true }
+
+type isolatingExecRunner struct{ *execRunner }
+
+func (isolatingExecRunner) IsolatesBuilds() bool { return true }
 
 type lateViewStepRunner struct {
 	wheelSupportRunner
@@ -1016,13 +577,8 @@ func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
 				return errors.New("unexpected wheel download")
 			}, nil).(*Cache)
 			c.public.cloneTree = func(context.Context, string, string) string { return "" }
-			recipe := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
-				Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
-			key := publicRecipeKey(recipe)
-			image := c.public.envDir(key)
-			mustWrite(t, filepath.Join(image, markerFile), fmt.Appendf(nil, `{"key":%q,"public":true,"wheel_records_checked":true}`, key), 0600)
-			mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-			mustWrite(t, filepath.Join(image, "venv", "bin", "python"), nil, 0700)
+			recipe := testImageRecipe(emptyWheelLock())
+			writeTestImage(t, c.public, recipe.Key)
 			x := fixtureExtension(t, "")
 			x.Variants[0].Setup = []string{"setup"}
 			x.Variants[0].Check = []string{"check"}
@@ -1175,13 +731,8 @@ func TestSidecarFallbackCarriesViewReason(t *testing.T) {
 			return errors.New("unexpected download")
 		}, nil).(*Cache)
 	c.public.cloneTree = func(context.Context, string, string) string { return "" }
-	sidecar := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
-		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
-	sidecar.Key = publicRecipeKey(sidecar)
-	image := c.public.envDir(sidecar.Key)
-	mustWrite(t, filepath.Join(image, markerFile), []byte(`{"key":"`+sidecar.Key+`","public":true,"wheel_records_checked":true}`), 0600)
-	mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-	mustWrite(t, filepath.Join(image, "venv", "bin", "python"), nil, 0700)
+	sidecar := testImageRecipe(emptyWheelLock())
+	writeTestImage(t, c.public, sidecar.Key)
 	target := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
 	extension := &contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{
 		Target: target, Environments: map[string]contract.EnvironmentRecipe{"helper": sidecar},
@@ -1205,32 +756,6 @@ func TestSidecarFallbackCarriesViewReason(t *testing.T) {
 		t.Fatalf("sidecar launch = %+v, withdrawal %q, error %v", act, reported, err)
 	}
 	c.Release(append(act.SidecarKeys, act.Key)...)
-}
-
-func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
-	for _, tc := range []struct {
-		lock, reason string
-		files        map[string][]byte
-	}{
-		{"requirements.txt", "shared requirements builds need sha-256 pins", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
-		{"uv.lock", "shared uv.lock builds need verified public registry wheels", map[string][]byte{
-			"uv.lock":        []byte("version = 1\n[[package]]\nname = 'fixture'\nsource = {registry = 'https://pypi.org/simple'}\nsdist = {url = 'https://files.pythonhosted.org/fixture.tar.gz', hash = 'sha256:" + strings.Repeat("a", 64) + "'}\n"),
-			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
-		}},
-	} {
-		t.Run(tc.lock, func(t *testing.T) {
-			cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
-			req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: tc.lock, Files: tc.files},
-				ViewRoot: filepath.Join(t.TempDir(), "view"), PrivateRoot: t.TempDir()}
-			if publicPythonRecipe(req.Recipe) {
-				t.Fatal("the recipe qualified for an ordinary retained install")
-			}
-			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
-				!strings.Contains(strings.ToLower(WheelImageReason(err)), tc.reason) {
-				t.Fatalf("image decision: %v", err)
-			}
-		})
-	}
 }
 
 func TestWheelViewProofTracksCacheAndAttemptStorage(t *testing.T) {
@@ -1264,27 +789,6 @@ func TestWheelViewProofTracksCacheAndAttemptStorage(t *testing.T) {
 		}
 		check(4 + 2*i)
 		check(4 + 2*i)
-	}
-}
-
-func TestFailedOrdinaryBuildKeepsWheelImageReason(t *testing.T) {
-	req := uvRecipe(t)
-	req.ViewRoot = filepath.Join(t.TempDir(), "view")
-	viewErr, ordinaryErr := errors.New("image build refused"), errors.New("ordinary build refused")
-	runner := &stepRunner{}
-	c := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
-	c.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
-	attemptedImage := false
-	runner.install = func(s contract.ProcessSpec) error {
-		if strings.HasPrefix(s.Workdir, filepath.Join(c.public.root, publicBuilds)+string(os.PathSeparator)) {
-			attemptedImage = true
-			return viewErr
-		}
-		return ordinaryErr
-	}
-	act, err := c.Prepare(t.Context(), req)
-	if !attemptedImage || !errors.Is(err, ordinaryErr) || act.ViewReason != "verified wheel preparation failed. Check the attempt log" {
-		t.Fatalf("tried image = %t, ordinary build error = %v, view reason = %q", attemptedImage, err, act.ViewReason)
 	}
 }
 

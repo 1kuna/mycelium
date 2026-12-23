@@ -27,7 +27,7 @@ func TestIsolatedBuildRejectsLinksOutsideWheelCache(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, runner, nil)
 	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
-	r.Key = isolatedImageKey(r, "fixture")
+	r.Key = imageKey(r, "fixture")
 	_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticIntegrity ||
@@ -181,7 +181,7 @@ func TestPrepareWithdrawsIsolationWhenFuse2fsDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := sourceLockFixture(t, "registry")
-	r.ImageKey = isolatedImageKey(r, "fixture")
+	r.ImageKey = imageKey(r, "fixture")
 	r.Key = r.ImageKey
 	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
 	var failure *contract.CauseError
@@ -206,7 +206,7 @@ func TestPrepareWithdrawsIsolationWithoutFuseAccess(t *testing.T) {
 	t.Setenv("PATH", bin)
 	c := NewWithProjectWheels(t.TempDir(), nil, isolatedProbeRunner{}, nil, nil).(*Cache)
 	r := sourceLockFixture(t, "registry")
-	r.ImageKey = isolatedImageKey(r, "fixture")
+	r.ImageKey = imageKey(r, "fixture")
 	r.Key = r.ImageKey
 	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
 	var failure *contract.CauseError

@@ -43,7 +43,7 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 	mustWrite(t, filepath.Join(site, "pkg", "__init__.py"), module, 0644)
 	mustWrite(t, filepath.Join(site, "pkg-1.0.dist-info", "RECORD"),
 		[]byte(record("pkg/__init__.py", module)+record("../../../bin/tool", launcher)+"pkg-1.0.dist-info/RECORD,,\n"), 0644)
-	m := marker{Key: r.Key, Public: true, WheelRecordsChecked: true, Build: time.Minute,
+	m := marker{Key: r.Key, IsolatedBuild: true, ImageBuildVersion: imageBuildVersion, WheelRecordsChecked: true, Build: time.Minute,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
 	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
@@ -95,9 +95,7 @@ func sharingCache(t *testing.T, root string, share adoptingShare, run contract.R
 // other machine asked for.
 func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	share := queueImageShare(t)
-	recipe := contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
-		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
-	recipe.Key = publicRecipeKey(recipe)
+	recipe := testImageRecipe(emptyWheelLock())
 	id := sharedImageID(recipe)
 
 	builder := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, &stepRunner{})
@@ -120,7 +118,7 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 		t.Fatalf("miss did not ask for the image: %+v, %v", record, found)
 	}
 	// The builder's next job using the image publishes it in the background.
-	use, err := builder.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
+	use, err := builder.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +136,7 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	admission := &sweeper{}
 	peer.public.sweep = admission
 	logs := &bytes.Buffer{}
-	act, err := peer.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs})
+	act, err := peer.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs})
 	if err != nil {
 		t.Fatalf("prepare: %v\n%s", err, logs)
 	}

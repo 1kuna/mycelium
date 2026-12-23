@@ -1,7 +1,6 @@
 package env
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -175,7 +174,8 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(s.Workdir, payload), []byte("complete\n"), 0600)
 	}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	req.PrivateRoot = t.TempDir()
+	c := New(t.TempDir(), nil, r).(*Cache).privateCache(req.PrivateRoot)
 	key := RecipeKey(req.Recipe)
 	dir := c.envDir(key)
 	if err := os.MkdirAll(filepath.Join(dir, dist), 0700); err != nil {
@@ -199,94 +199,6 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(act.Dir, payload)); err != nil || string(got) != "complete\n" {
 		t.Fatalf("published environment with incomplete wheel: %q, %v", got, err)
 	}
-	if entries := c.Entries(); len(entries) != 1 || entries[0].Key != act.Key {
-		t.Fatalf("entries %+v", entries)
-	}
-}
-
-func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
-	c, _, _ := newCache(t)
-	const key = "fixture"
-	dir := c.envDir(key)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(marker{Key: key, Activation: map[string]string{"VIRTUAL_ENV": "private-wheel-path"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFile(filepath.Join(dir, markerFile), data); err != nil {
-		t.Fatal(err)
-	}
-	var logs bytes.Buffer
-	if _, err := c.readCheckedWheels(t.Context(), key, &logs); err != nil {
-		t.Fatal(err)
-	}
-	if got := logs.String(); got != "environment fixture: evicted incomplete wheel install\n" {
-		t.Fatalf("job log contains private wheel diagnostics: %q", got)
-	}
-}
-
-func TestPublishedUVCacheMigration(t *testing.T) {
-	req := uvRecipe(t)
-	r := &stepRunner{}
-	c := New(t.TempDir(), nil, r).(*Cache)
-	key := RecipeKey(req.Recipe)
-	valid := strings.Repeat("a", 64)
-	for _, id := range []string{key, valid} {
-		dir := c.envDir(id)
-		dist := filepath.Join(dir, "venv/lib/python3.12/site-packages/example-1.0.dist-info")
-		bin := filepath.Join(dir, "venv/bin")
-		for _, subdir := range []string{dist, bin} {
-			if err := os.MkdirAll(subdir, 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(filepath.Join(bin, "python"), nil, 0700); err != nil {
-			t.Fatal(err)
-		}
-		record := []byte("../../../bin/tool,sha256=test,1\nexample-1.0.dist-info/RECORD,,\nexample/__pycache__/mod.pyc,,\n")
-		if err := os.WriteFile(filepath.Join(dist, "RECORD"), record, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if id == valid {
-			if err := os.WriteFile(filepath.Join(bin, "tool"), []byte("x"), 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		data, _ := json.Marshal(marker{Key: id, Activation: map[string]string{"VIRTUAL_ENV": "venv", "PATH": "venv/bin"}})
-		if err := writeFile(filepath.Join(dir, markerFile), data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	req.CacheOnly = true
-	release := c.HoldRecovered()
-	if err := c.PruneRetired(t.Context()); err == nil {
-		t.Fatal("migration should defer eviction of a potentially held environment")
-	}
-	if got := c.Ready(contract.Inventory{}); !slices.Equal(got, []string{valid}) {
-		t.Fatalf("ready environments = %v, want only verified key", got)
-	}
-	if _, err := c.Prepare(t.Context(), req); err == nil {
-		t.Fatal("cache-only launch acquired an incomplete environment")
-	}
-	if _, err := os.Stat(c.envDir(key)); err != nil {
-		t.Fatal("migration removed the held tree", err)
-	}
-	release()
-	if err := c.PruneRetired(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(c.envDir(key)); !os.IsNotExist(err) {
-		t.Fatalf("the incomplete environment survived migration: %v", err)
-	}
-	req.CacheOnly = false
-	if _, err := c.Prepare(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.Ready(contract.Inventory{}); !slices.Contains(got, key) {
-		t.Fatalf("rebuilt environment not ready: %v", got)
-	}
 }
 
 // Each build step's custody is on disk before the step runs, so a worker
@@ -294,12 +206,13 @@ func TestPublishedUVCacheMigration(t *testing.T) {
 // for, never one it can't see and builds beside.
 func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
 	req := uvRecipe(t)
+	req.PrivateRoot = t.TempDir()
 	r := &stepRunner{}
 	c := New(t.TempDir(), nil, r).(*Cache)
 	if _, err := c.Prepare(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.record()) != 3 || len(r.blind) != 0 {
+	if len(r.record()) != 2 || len(r.blind) != 0 {
 		t.Fatalf("steps %q ran without custody on disk: %q", r.record(), r.blind)
 	}
 }
@@ -307,7 +220,11 @@ func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
 // A step a previous worker process left running is waited for, never run
 // beside a second copy in the same folder.
 func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
-	req := uvRecipe(t)
+	bin := t.TempDir()
+	mustWrite(t, filepath.Join(bin, "npm"), nil, 0o700)
+	t.Setenv("PATH", bin)
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+		"package.json": []byte(`{}`), "package-lock.json": []byte(`{"lockfileVersion":3,"requires":true,"packages":{}}`)}}}
 	orphan := &scriptedProc{done: make(chan contract.Exit, 1)}
 	r := &stepRunner{orphan: orphan}
 	c := New(t.TempDir(), nil, r).(*Cache)
@@ -331,7 +248,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if r.adopted[0].Leader != 7 || len(r.record()) != 3 {
+	if r.adopted[0].Leader != 7 || len(r.record()) == 0 {
 		t.Fatalf("adopted %+v, steps %q", r.adopted, r.record())
 	}
 }
@@ -339,7 +256,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 // A failed step starts the next build clean; until then, and for a stopped
 // build no one resumes, the sweep sees the folder as rebuildable.
 func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
-	req := uvRecipe(t)
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Build: []string{"/fixture/build"}}}
 	r := &stepRunner{fail: true}
 	c := New(t.TempDir(), nil, r).(*Cache)
 	if _, err := c.Prepare(t.Context(), req); err == nil {

@@ -2,22 +2,14 @@ package env
 
 import (
 	"context"
-	"errors"
 	"io"
-	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/localfs"
 )
-
-var uvLockTimeout = regexp.MustCompile("Timeout \\([0-9]+s\\) when waiting for lock on `[^`\\n]*` at `([^`\\n]+)`, is another uv process running\\?")
 
 // uv's request chain uses a plain "Caused by" prefix for index resolution
 // and a branch marker when it adds a package name to a download error.
@@ -46,9 +38,8 @@ func failedUVRegistryRequest(output []byte) bool {
 	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output) || uvRegistryConnectRefused.Match(output)
 }
 
-// Keep the same uv operation through a proven registry outage or shared
-// cache lock wait. Waiting time does not count as installer progress.
-func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoot string, env map[string]string, run func(*installerOutput, map[string]string) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
+// Keep the same uv operation through a proven registry outage. Waiting time does not count as installer progress.
+func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, env map[string]string, run func(*installerOutput, map[string]string) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
 	if uv && req.BackgroundRAM > 0 {
 		// A background preparation holds one setup permit. uv otherwise
 		// sizes its install pool to every CPU on the host, and extracts up
@@ -76,7 +67,6 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 	if !uv {
 		return reading, output, err
 	}
-	released := map[string]bool{}
 	registryWait := false
 	var readSeconds int64
 	defer func() {
@@ -134,26 +124,7 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 			case <-timer.C:
 			}
 		} else {
-			if lockRoot == "" {
-				break // this installer owns its cache
-			}
-			match := uvLockTimeout.FindSubmatch(output.tail)
-			if match == nil {
-				break
-			}
-			name := uvLockName(lockRoot, string(match[1]), env)
-			if name == "" {
-				break
-			}
-			available, waited := waitForUVLock(ctx, lockRoot, name)
-			if ctx.Err() != nil && waited {
-				return reading, output, context.Cause(ctx)
-			}
-			if ctx.Err() != nil || !available || released[name] && !waited {
-				// A repeat on an already available lock keeps its finding.
-				break
-			}
-			released[name] = true
+			break
 		}
 		next, nextErr := execute()
 		next.CPUSeconds += reading.CPUSeconds
@@ -168,74 +139,4 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 		reading, err = next, nextErr
 	}
 	return reading, output, err
-}
-
-// Installer text is untrusted. Only examine files under the uv directories
-// selected by the worker. The subsequent rooted open also confines symlinks.
-func uvLockName(root, path string, env map[string]string) string {
-	if !filepath.IsAbs(path) {
-		return ""
-	}
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return ""
-	}
-	name, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(name) || name == "." {
-		return ""
-	}
-	for _, key := range []string{"UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PROJECT_ENVIRONMENT"} {
-		dir := env[key]
-		if dir == "" {
-			continue
-		}
-		dir, err := filepath.Abs(dir)
-		if err != nil {
-			continue
-		}
-		part, err := filepath.Rel(dir, path)
-		if err == nil && filepath.IsLocal(part) && part != "." {
-			return name
-		}
-	}
-	return ""
-}
-
-func waitForUVLock(ctx context.Context, root, name string) (available, waited bool) {
-	dir, err := os.OpenRoot(root)
-	if err != nil {
-		return false, false
-	}
-	defer dir.Close()
-	for ctx.Err() == nil {
-		available, busy := probeUVLock(dir, name)
-		if !busy {
-			return available, waited
-		}
-		waited = true
-		// Advisory locks have no cancellable blocking call. The timer
-		// controls sampling only. Release or cancellation ends the wait.
-		timer := time.NewTimer(50 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return false, waited
-		case <-timer.C:
-		}
-	}
-	return false, waited
-}
-
-func probeUVLock(dir *os.Root, name string) (available, busy bool) {
-	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return errors.Is(err, fs.ErrNotExist), false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return false, false
-	}
-	err = localfs.TryLock(f)
-	return err == nil, localfs.LockBusy(err)
 }

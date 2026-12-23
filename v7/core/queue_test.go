@@ -3757,7 +3757,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	r := check()
 	d := find(r, contract.ActStart)
 	if !r.NoRetainedData || d == nil || !d.Launch.NoRetainedData || d.Launch.WorkerData != contract.WorkerDataEphemeral ||
-		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() ||
+		d.Launch.CacheOnly || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() ||
 		d.Launch.Variant.Environment.StagingEstimate != 2<<30 {
 		t.Fatalf("wanted a private, on-demand build: %+v", r)
 	}
@@ -4620,44 +4620,6 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 	}
 	if got := e.job(pieces[0]).Reason; got != "paused: verify the inputs" {
 		t.Fatalf("pause reason = %q", got)
-	}
-}
-
-func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
-	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, plan.New()
-	e.reopen()
-	s := spec("python")
-	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "pylock.toml", Files: map[string][]byte{
-		"pylock.toml": []byte("lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\narchive = {url = 'https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl', hashes = {sha256 = '" + strings.Repeat("a", 64) + "'}}\n"),
-	}}
-	refuses := func() {
-		t.Helper()
-		if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeNoQualifiedTarget ||
-			!strings.Contains(err.Error(), "verified wheel image support") {
-			t.Fatalf("submit without wheel image support: %v", err)
-		}
-	}
-	refuses()
-	e.checkin("m1", "s1")
-	refuses()
-	inv := inventory
-	inv.WheelImages = true
-	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inv,
-		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8}}); err != nil {
-		t.Fatal(err)
-	}
-	s.ExcludedMachines = []string{"m2"}
-	refuses()
-	s.ExcludedMachines = nil
-	got := e.submit(s)
-	if got.State != contract.StateQueued {
-		t.Fatalf("job with a capable worker: %+v", got)
-	}
-	e.checkin("m2", "s2")
-	e.tick()
-	if job := e.job(got.ID); job.Hold == nil || job.Hold.Kind != contract.ReasonCantRunAnywhere {
-		t.Fatalf("job after the last worker lost wheel image support: %s", job.Reason)
 	}
 }
 

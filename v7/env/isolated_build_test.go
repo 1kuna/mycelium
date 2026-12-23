@@ -284,7 +284,7 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 	}
 	v := variants[0]
 	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment}
-	key := isolatedImageKey(r, "fixture")
+	key := imageKey(r, "fixture")
 	const common = 25901 + 7<<20
 	const all = common + 9<<30 + 3<<20
 	for _, tc := range []struct {
@@ -358,8 +358,8 @@ func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 	for _, kind := range []string{"direct", "registry", "git"} {
 		t.Run(kind, func(t *testing.T) {
 			r := sourceLockFixture(t, kind)
-			first := isolatedImageKey(r, "project-a")
-			if first == "" || first != isolatedImageKey(r, "project-a") || first == isolatedImageKey(r, "project-b") {
+			first := imageKey(r, "project-a")
+			if first == "" || first != imageKey(r, "project-a") || first == imageKey(r, "project-b") {
 				t.Fatalf("expected a reusable project-scoped image key, got %q", first)
 			}
 		})
@@ -419,7 +419,7 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 
 func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	r := pythonRequirements("example==1 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
-	if a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b"); a == "" || a != b {
+	if a, b := imageKey(r, "project-a"), imageKey(r, "project-b"); a == "" || a != b {
 		t.Fatalf("pinned public recipe has separate or missing image keys: %q, %q", a, b)
 	}
 }
@@ -441,25 +441,13 @@ func TestPipCompileRequirements(t *testing.T) {
 			t.Fatalf("submit preflight rejected pip-compile output with %q endings: %v", ending, err)
 		}
 		r = *variants[0].Environment
-		if reason := publicWheelFinding(r); reason != "" {
-			t.Fatalf("wheel resolution rejected pip-compile output: %s", reason)
-		}
-		if !r.PublicPackages || r.ImageKey == "" {
+		if r.ImageKey == "" || r.ImageKey != imageKey(r, "another project") {
 			t.Fatal("pip-compile pins must qualify for public reuse")
 		}
 		// uv treats bare CR as a line ending, including after a comment.
 		withInclude := pythonRequirements(lock + "# generated" + ending + "-r other.txt" + ending)
-		if len(LockFindings(withInclude)) == 0 || publicWheelFinding(withInclude) == "" ||
-			publicPythonRecipe(withInclude) || isolatedImageKey(withInclude, "fixture") != "" {
+		if len(LockFindings(withInclude)) == 0 || publicPythonRecipe(withInclude) {
 			t.Errorf("an include after a comment escaped validation with %q endings", ending)
-		}
-	}
-}
-
-func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
-	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
-		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
-			t.Errorf("%q selected retained image %s", line, key)
 		}
 	}
 }
@@ -538,7 +526,7 @@ func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 func TestEvictedIsolatedImageRequiresPrewarm(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, nil, nil)
 	recipe := contract.EnvironmentRecipe{Key: "isolated", ImageKey: "isolated"}
-	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true, PrivateRoot: t.TempDir()})
+	_, err := c.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true, PrivateRoot: t.TempDir()})
 	var failure *contract.CauseError
 	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentNotReady {
 		t.Fatalf("evicted image must requeue for preparation, got %v", err)
@@ -572,12 +560,18 @@ func TestPythonLocksRefuseJobPaths(t *testing.T) {
 func TestIsolatedImageKeyUsesProjectAndFrozenRecipe(t *testing.T) {
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	r := pythonRequirements("example @ https://example.invalid/example-1.tar.gz#sha256=" + digest + "\n")
-	key := isolatedImageKey(r, "project-a")
-	if key == "" || key == RecipeKey(r) || key == isolatedImageKey(r, "project-b") {
+	key := imageKey(r, "project-a")
+	if key == "" || key == RecipeKey(r) || key == imageKey(r, "project-b") {
 		t.Fatal("isolated key must be distinct from the legacy key and from another project's key")
 	}
+	for _, line := range []string{"example>=1", "example==1", "example @ git+https://example.invalid/example@main"} {
+		loose := pythonRequirements(line + "\n")
+		if a := imageKey(loose, "project-a"); a == "" || a == imageKey(loose, "project-b") {
+			t.Fatalf("%q must have an image of its own project", line)
+		}
+	}
 	r.Files["requirements.txt"] = []byte("example @ https://example.invalid/example-2.tar.gz#sha256=" + digest + "\n")
-	if next := isolatedImageKey(r, "project-a"); next == "" || next == key {
+	if next := imageKey(r, "project-a"); next == "" || next == key {
 		t.Fatal("changing a frozen lock must change its image digest")
 	}
 }

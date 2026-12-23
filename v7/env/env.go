@@ -102,10 +102,15 @@ const npmBuildVersion = 1
 // builds put only bin/ on PATH, which hid tools packages install elsewhere.
 const pixiBuildVersion = 1
 
+// imageBuildVersion 1 images run from any directory. During a release an
+// older worker can build an image under its new key in the old layout.
+const imageBuildVersion = 1
+
 // marker is written last into a built environment: the build is complete.
 type marker struct {
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
+	ImageBuildVersion   int               `json:"image_build_version,omitempty"`
 	Key                 string            `json:"key"`
 	Backend             string            `json:"backend"`
 	Activation          map[string]string `json:"activation"`          // values relative to the environment dir
@@ -116,7 +121,6 @@ type marker struct {
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
-	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
 	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
@@ -327,6 +331,9 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 func (c *Cache) privateCache(root string) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
+	if c.project != nil {
+		private.getProjectWheel = c.project.getProjectWheel
+	}
 	return private
 }
 
@@ -368,36 +375,11 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		c.packages.RLock()
 		defer c.packages.RUnlock()
 	}
-	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
-	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
-	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {
-		if c.public == nil {
-			return contract.Activation{}, contract.ErrPublicViewUnavailable
-		}
-		if reason := publicWheelFinding(r.Recipe); reason != "" {
-			return contract.Activation{}, viewUnavailable(reason)
-		}
-		runner, protects := c.run.(interface{ ProtectsPublicImages() bool })
-		if protects && !runner.ProtectsPublicImages() {
-			return contract.Activation{}, viewUnavailable("the worker cannot protect the shared wheel image cache")
-		}
-		view := r
-		view.Recipe.Key = publicRecipeKey(r.Recipe)
-		// Exact registry pins can acquire their hashes from the wheel broker.
-		// The ordinary installer still owns only attempt-private storage.
-		canResolve := r.PrivateRoot != "" && protects && c.sweep != nil &&
-			r.RecordPublicEnvironment != nil && len(r.Recipe.Files["requirements.txt"]) != 0
-		view.CacheOnly = r.CacheOnly || !canResolve
-		act, err := c.public.preparePublic(ctx, view)
-		if !errors.Is(err, contract.ErrPublicViewUnavailable) || r.CacheOnly || r.PrivateRoot != "" {
-			return act, err
-		}
-		// A cold image can replace a cold shared install after its usual admission.
-	}
+	image := r.Recipe.IsolatedImage()
+	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, func(r contract.EnvironmentRecipe) bool { return r.IsolatedImage() })
 	if r.PrivateRoot != "" && !image && !imageSidecar {
 		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
-		r.Recipe.PublicPackages = false
 	}
 	logs := r.Logs
 	if logs == nil {
@@ -482,43 +464,27 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		recipe.Key = RecipeKey(recipe)
 	}
 	r.Recipe = recipe
-	switch {
-	case recipe.LockedWheels():
-		return c.prepareLockedWheels(ctx, r)
-	case recipe.IsolatedImage():
+	if recipe.IsolatedImage() {
 		// A cache-only activation uses a published image and needs no build volume.
 		if failure := c.isolatedBuildPrerequisite(!r.CacheOnly); failure != nil {
 			return contract.Activation{}, failure
 		}
-		cache, err := c.isolatedImageCache(recipe)
-		if err != nil {
-			return contract.Activation{}, invalidRecipe(err)
-		}
-		return cache.preparePublic(ctx, r)
-	default:
-		if r.ForceImageCopy {
-			r.ViewRoot = "" // ordinary recipes retry through their regular installer
-		}
-		if r.PrivateRoot != "" {
-			private := c.privateCache(r.PrivateRoot)
-			r.CacheOnly = false
-			r.ViewRoot = ""
-			recipe.PublicPackages = false
-			return private.acquire(ctx, recipe, r, logs)
-		}
-		return c.acquire(ctx, recipe, r, logs)
+		return c.imageCache(recipe).prepareImage(ctx, r)
 	}
+	if r.PrivateRoot != "" {
+		c, r.CacheOnly = c.privateCache(r.PrivateRoot), false
+	}
+	if recipe.PythonLock() && !c.attemptOwned(r) {
+		return contract.Activation{}, errors.New("a Python environment without an image needs its attempt's own root")
+	}
+	return c.acquire(ctx, recipe, r, logs)
 }
 
-func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, error) {
-	public, err := imageRecipeScope(recipe)
-	if err != nil {
-		return nil, err
+func (c *Cache) imageCache(r contract.EnvironmentRecipe) *Cache {
+	if publicPythonRecipe(r) {
+		return c.public
 	}
-	if public {
-		return c.public, nil
-	}
-	return c.project, nil
+	return c.project
 }
 
 // command resolves an extension variant's main command and sidecars for
@@ -564,7 +530,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
-		if isImageRecipe(recipe) {
+		if recipe.IsolatedImage() {
 			act.ViewReason = cmp.Or(sa.ViewReason, act.ViewReason)
 		}
 		if err != nil {
@@ -625,8 +591,6 @@ func extensionCache(x *contract.Extension, act contract.Activation) string {
 	}
 	return filepath.Join(act.Dir, ".myce-extension", x.Name+"@"+x.Version)
 }
-
-func isImageRecipe(r contract.EnvironmentRecipe) bool { return r.IsolatedImage() || r.LockedWheels() }
 
 func requestExtensionCache(r contract.EnvRequest, act contract.Activation) string {
 	if r.ExtensionCache != "" {
@@ -768,7 +732,8 @@ func (m marker) currentBuild() bool {
 	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
 	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
 	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
-		(!pixi || m.PixiBuildVersion == pixiBuildVersion)
+		(!pixi || m.PixiBuildVersion == pixiBuildVersion) &&
+		(!m.IsolatedBuild || m.ImageBuildVersion == imageBuildVersion)
 }
 
 // env is the marker's activation for the environment at dir.
@@ -798,20 +763,14 @@ func cacheMiss(key string) error {
 // Claim it under the key lock so the sweep cannot evict it before launch.
 func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
 	dir := c.envDir(r.Key)
-	var viewReason string
-	if req.ViewRoot != "" {
-		viewReason = "a shared environment is already ready"
-	}
 	if req.CacheOnly {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if m, err := readMarker(dir); err == nil && m.matches(r) && !m.needsWheelCheck() {
+		if m, err := readMarker(dir); err == nil && m.matches(r) {
 			c.inUse[r.Key]++
 			files.Read(c.sweep, r.Key, 0, m.Bytes)
 			c.touch(r.Key)
-			act := activation(dir, m)
-			act.ViewReason = viewReason
-			return act, nil
+			return activation(dir, m), nil
 		}
 		return contract.Activation{}, cacheMiss(r.Key)
 	}
@@ -820,10 +779,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		return contract.Activation{}, err
 	}
 	defer unlock()
-	m, err := c.readCheckedWheels(ctx, r.Key, logs)
-	if err != nil {
-		return contract.Activation{}, err
-	}
+	m, _ := readMarker(dir) // an unreadable marker is an unfinished build
 	c.mu.Lock()
 	c.inUse[r.Key]++
 	c.mu.Unlock()
@@ -840,9 +796,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
 		}
-		act := activation(dir, m)
-		act.ViewReason = viewReason
-		return act, nil
+		return activation(dir, m), nil
 	}
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
@@ -852,28 +806,8 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}
 	need := c.measuredBytes(r.Key)
-	if req.ViewRoot != "" && c.public != nil {
-		// A public image may have replaced this recipe's ordinary build,
-		// so its last published size counts too.
-		need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
-	}
 	if need == 0 {
 		need = r.BuildDisk(nil)
-	}
-	if req.ViewRoot != "" {
-		req.Recipe.Key = publicRecipeKey(r)
-		req.Recipe.StagingEstimate = need
-		act, viewErr := c.public.preparePublic(ctx, req)
-		if viewErr == nil {
-			c.mu.Lock()
-			c.release(r.Key)
-			c.mu.Unlock()
-			return act, nil
-		}
-		viewReason = WheelImageReason(viewErr)
-		if viewReason == "" {
-			return contract.Activation{}, viewErr
-		}
 	}
 	hold, err := c.reserveBuild(c.buildWrite(ctx, r.Key, req.AttemptOnly), need)
 	if err != nil {
@@ -882,16 +816,19 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if hold != nil {
 		defer hold.Release()
 	}
-	m, err = c.build(ctx, r, req, logs, hold)
+	if r.PythonLock() {
+		req.Recipe = r
+		m, err = c.installInAttempt(ctx, req, logs)
+	} else {
+		m, err = c.build(ctx, r, req, logs, hold)
+	}
 	if err != nil {
-		return contract.Activation{ViewReason: viewReason}, err
+		return contract.Activation{}, err
 	}
 	if req.BackgroundRAM == 0 {
 		files.Read(c.sweep, r.Key, m.Build, m.Bytes)
 	}
-	act := activation(dir, m)
-	act.ViewReason = viewReason
-	return act, nil
+	return activation(dir, m), nil
 }
 
 func (c *Cache) hold(key string) {
@@ -1050,21 +987,13 @@ func writeFile(p string, b []byte) error {
 	}, os.Rename)
 }
 
-// build installs into the path jobs will run from and publishes only the
-// marker. Launchers and package metadata can embed absolute install paths.
-// uv can write a wheel's installed metadata before it finishes copying
-// the payload. A later sync trusts the metadata, so an unpublished uv
-// install must start clean. Shared package downloads survive the reset.
+// build installs a Pixi, npm or custom environment into the path jobs will
+// run from and publishes only the marker. Their launchers and metadata can
+// embed absolute install paths. Python environments never come here.
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer, hold contract.DiskReservation) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
-	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
-	if uv {
-		if err := validateUVLock(r.Files["uv.lock"]); err != nil {
-			return marker{}, err
-		}
-	}
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
@@ -1079,8 +1008,8 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	// A stale published tree carries the published ACL on macOS. Files a
 	// rebuild creates beneath it inherit entries in an order chmod refuses
-	// to extend, so a rebuild starts clean like an unpublished uv install.
-	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
+	// to extend, so a rebuild starts clean.
+	if custom || npm || exists(filepath.Join(dir, markerFile)) {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
@@ -1112,9 +1041,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if r.Binary != "" || custom && r.LockFile == "" {
 		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}
-	if r.PublicPackages {
-		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
-	}
 	for _, step := range steps {
 		argv := step.argv
 		tool := argv[0]
@@ -1133,41 +1059,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
-		run := func(argv []string, stepEnv map[string]string, lockRoot string) error {
-			reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
-				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-			})
-			if err != nil {
-				return installerFailure(r.Key, err, output, lock, version)
-			}
-			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-			m.CPUSeconds += reading.CPUSeconds
-			return nil
-		}
-		var lockRoot string
-		if tool == "uv" && !req.AttemptOnly && req.PrivateRoot == "" && c.measurements == nil {
-			lockRoot = c.root
-		}
-		var installed bool
-		if step.python != "" {
-			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: dir, scratch: dir, python: step.python, env: stepEnv,
-				unsized: r.BuildDisk(nil), logs: logs,
-				// uv would key its own copies by this broker's address. Use a
-				// cache that goes away with the step's temporary directory.
-				cache: filepath.Join(dir, ".tmp", "uv-wheels"),
-				run: func(env map[string]string, args ...string) error {
-					return run(append([]string{argv[0]}, args...), env, lockRoot)
-				}})
-		}
-		if err == nil && !installed {
-			err = run(argv, stepEnv, lockRoot)
-		}
+		reading, output, err := runInstaller(ctx, req, tool == "uv", stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+		})
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
-			return marker{}, err
+			return marker{}, installerFailure(r.Key, err, output, lock, version)
 		}
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
 		layer := step.activate
 		if step.pixi != "" {
 			var vars map[string]string
@@ -1188,16 +1090,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if err := os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755); err != nil {
 			return marker{}, err
 		}
-	}
-	if uv {
-		if err := checkWheelRecords(ctx, dir, m); err != nil {
-			_ = os.RemoveAll(dir)
-			if errors.Is(err, ctx.Err()) {
-				return marker{}, err
-			}
-			return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
-		}
-		m.WheelRecordsChecked = true
 	}
 	if req.BackgroundRAM > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1542,15 +1434,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if r.ExtensionCache != "" {
 		switch {
 		case r.Recipe.IsolatedImage():
-			cache, err := c.isolatedImageCache(r.Recipe)
-			if err != nil {
-				return err
-			}
-			recorded = filepath.Join(cache.root, imageChecksDir, act.Key, id+".json")
-		case r.Recipe.WheelProject != "":
-			recorded = filepath.Join(c.project.root, imageChecksDir, act.Key, id+".json")
-		case r.Recipe.LockedWheels():
-			recorded = filepath.Join(c.public.root, imageChecksDir, act.Key, id+".json")
+			recorded = filepath.Join(c.imageCache(r.Recipe).root, imageChecksDir, act.Key, id+".json")
 		default:
 			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
 		}
@@ -1849,7 +1733,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
 		m, err := readMarker(dir)
-		if err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
+		if err != nil || m.Key != d.Name() || !m.currentBuild() {
 			continue
 		}
 		if builds != nil && m.PrepareID != "" && m.Build > 0 {

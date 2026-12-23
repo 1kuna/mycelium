@@ -7,8 +7,10 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -17,17 +19,96 @@ import (
 
 var authoredHash = regexp.MustCompile(`--hash=sha256:([a-fA-F0-9]{64})`)
 
-// pinnedInstall is one requirements.txt installation into a clean venv.
-type pinnedInstall struct {
-	recipe  contract.EnvironmentRecipe
-	dir     string // holds requirements.txt, the installer's working directory
+// pythonInstall is one Python environment being installed at
+// UV_PROJECT_ENVIRONMENT by whichever process supervisor runs uv.
+type pythonInstall struct {
+	dir     string // holds the lock, uv's working directory
 	scratch string // worker-owned, on the wheel cache's volume
-	python  string
 	env     map[string]string
-	cache   string // uv cache for the served wheels; empty keeps env's
-	unsized uint64 // bytes to reserve for a wheel of unknown length
+	unsized uint64 // bytes to reserve for a wheel of unknown length; 0 when already reserved
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
+}
+
+// installPython runs the frozen install for every kind of Python lock. The
+// environment's launchers work from any directory.
+func (c *Cache) installPython(ctx context.Context, req contract.EnvRequest, in pythonInstall) error {
+	r := req.Recipe
+	if err := validateUVLock(r.Files["uv.lock"]); err != nil {
+		return err
+	}
+	venv := in.env["UV_PROJECT_ENVIRONMENT"]
+	// uv sync keeps an environment that already matches, so every kind of
+	// lock installs into this one.
+	if err := in.run(in.env, "venv", "--relocatable", "--no-project", "--python", r.Python, venv); err != nil {
+		return err
+	}
+	python := filepath.Join(venv, "bin", "python")
+	if runtime.GOOS == "windows" {
+		python = filepath.Join(venv, "Scripts", "python.exe")
+	}
+	switch path.Base(r.LockFile) {
+	case wheelPlanFile:
+		plan, err := readWheelPlan(in.dir, true)
+		if err != nil {
+			return invalidRecipe(invalid("job_environment_invalid", err.Error()))
+		}
+		wheelErr, err := c.syncWheels(ctx, req, in, python, plan)
+		return cmp.Or(wheelErr, err)
+	case "requirements.txt":
+		installed, err := c.syncPinnedWheels(ctx, req, in, python)
+		if err != nil || installed {
+			return err
+		}
+		args := []string{"pip", "sync", "--python", python}
+		if publicPythonRecipe(r) {
+			args = append(args, "--only-binary", ":all:")
+		}
+		return in.run(in.env, append(args, "requirements.txt")...)
+	}
+	return in.run(in.env, "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
+}
+
+// attemptOwned caches are deleted with their attempt, so they keep no wheels.
+func (c *Cache) attemptOwned(req contract.EnvRequest) bool {
+	return req.AttemptOnly || c.measurements != nil
+}
+
+// syncWheels installs exactly the plan's wheels. The worker's broker
+// downloads and verifies each one, and is the only origin uv may use.
+// wheelErr is a wheel the broker could not supply.
+func (c *Cache) syncWheels(ctx context.Context, req contract.EnvRequest, in pythonInstall, python string, plan wheelPlan) (wheelErr, err error) {
+	r := req.Recipe
+	var recipe string // empty: keep no wheels
+	if !c.attemptOwned(req) {
+		recipe = r.Key
+		wheels := cmp.Or(c.sharedWheels, c)
+		wheels.mu.Lock()
+		wheels.inUse[recipe]++ // keeps the record of which wheels this recipe used
+		wheels.mu.Unlock()
+		defer wheels.Release(recipe)
+	}
+	lock, server, err := c.serveWheels(ctx, in.scratch, recipe, r.WheelProject, in.unsized, plan)
+	if err != nil {
+		return nil, err
+	}
+	defer server.release()
+	if err := os.WriteFile(filepath.Join(in.dir, wheelPlanFile), lock, 0600); err != nil {
+		return nil, err
+	}
+	env := maps.Clone(in.env)
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		env[key] = strings.Trim(env[key]+",127.0.0.1", ",")
+	}
+	// The broker replies once a whole archive is verified, and it watches
+	// the registry's progress itself.
+	env["UV_HTTP_TIMEOUT"] = "86400"
+	fmt.Fprintf(in.logs, "environment %s: installing verified wheels\n", short(r.Key))
+	err = in.run(env, "pip", "sync", "--python", python, "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
+	if err != nil && ctx.Err() == nil && IsInstallerExit(err) {
+		wheelErr = server.close()
+	}
+	return wheelErr, err
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -40,25 +121,19 @@ type pinnedInstall struct {
 // It reports false with no error when uv should install directly: for a
 // source build, another registry, no room to keep the archives or a wheel
 // the registry refused. The venv is still clean then.
-func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pinnedInstall) (bool, error) {
-	r := in.recipe
+func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pythonInstall, python string) (bool, error) {
+	r := req.Recipe
 	raw := string(r.Files["requirements.txt"])
-	// An attempt-owned cache is deleted with its attempt.
-	if req.AttemptOnly || c.measurements != nil || len(r.Files) != 1 || !registryRequirements(raw, false) {
+	if c.attemptOwned(req) || len(r.Files) != 1 || !registryRequirements(raw, false) {
 		return false, nil
 	}
 	direct := func(reason string) (bool, error) {
 		fmt.Fprintf(in.logs, "environment %s: uv is installing directly: %s\n", short(r.Key), reason)
 		return false, nil
 	}
-	planFile := filepath.Join(in.dir, wheelPlanFile)
-	defer os.Remove(planFile)
-	compile := []string{"pip", "compile", "--no-build", "--no-deps", "--python", in.python,
-		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"}
-	if r.PublicPackages {
-		compile = append(compile, "--no-config")
-	}
-	if err := in.run(in.env, compile...); err != nil {
+	defer os.Remove(filepath.Join(in.dir, wheelPlanFile))
+	if err := in.run(in.env, "pip", "compile", "--no-build", "--no-deps", "--python", python,
+		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"); err != nil {
 		if ctx.Err() != nil || !IsInstallerExit(err) {
 			return false, err
 		}
@@ -68,38 +143,11 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
 	}
-	wheels := cmp.Or(c.public, c)
-	wheels.mu.Lock()
-	wheels.inUse[r.Key]++ // keeps the record of which wheels this recipe used
-	wheels.mu.Unlock()
-	defer wheels.Release(r.Key)
-	lock, server, err := wheels.serveWheels(ctx, in.scratch, r.Key, "", in.unsized, plan)
-	if err != nil {
-		return false, err
+	wheelErr, err := c.syncWheels(ctx, req, in, python, plan)
+	if wheelErr != nil {
+		return direct("the worker could not keep a wheel this install needs")
 	}
-	defer server.release()
-	if err := os.WriteFile(planFile, lock, 0600); err != nil {
-		return false, err
-	}
-	env := maps.Clone(in.env)
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		env[key] = strings.Trim(env[key]+",127.0.0.1", ",")
-	}
-	// The broker replies once a whole archive is verified, and it watches
-	// the registry's progress itself.
-	env["UV_HTTP_TIMEOUT"] = "86400"
-	if in.cache != "" {
-		env["UV_CACHE_DIR"] = in.cache
-	}
-	fmt.Fprintf(in.logs, "environment %s: installing verified wheels\n", short(r.Key))
-	err = in.run(env, "pip", "sync", "--python", in.python, "--no-config", "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
-	if err == nil {
-		return true, nil
-	}
-	if failure := server.close(); failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
-		return false, err
-	}
-	return direct("the worker could not keep a wheel this install needs")
+	return err == nil, err
 }
 
 // readPinnedPlan parses uv's plan and drops every candidate the author's

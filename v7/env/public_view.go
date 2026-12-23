@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -363,58 +362,6 @@ func removePartialView(dest string) error {
 		return err
 	}
 	return os.RemoveAll(dest)
-}
-
-// Make internal links relative once at publication. The links remain valid
-// when the image moves into the shared cache or into a worker's attempt.
-func normalizeImageLinks(ctx context.Context, image string) error {
-	return filepath.WalkDir(image, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.Type()&fs.ModeSymlink == 0 {
-			return nil
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return err
-		}
-		absolute := target
-		if !filepath.IsAbs(absolute) {
-			absolute = filepath.Join(filepath.Dir(path), absolute)
-		}
-		rel, err := filepath.Rel(image, absolute)
-		if err != nil || !filepath.IsLocal(rel) {
-			venvBin := filepath.Join(image, "venv", "bin")
-			// uv may use an interpreter installed outside the recipe. Only
-			// its venv launchers may link outside the image.
-			if filepath.Dir(path) == venvBin && filepath.IsAbs(target) && strings.HasPrefix(filepath.Base(path), "python") {
-				resolved, err := filepath.EvalSymlinks(path)
-				if err != nil {
-					return err
-				}
-				if strings.HasPrefix(resolved, filepath.Dir(image)+string(os.PathSeparator)) {
-					return fmt.Errorf("Python launcher points into disposable build storage")
-				}
-				return nil
-			}
-			return fmt.Errorf("environment link escapes the image: %s", filepath.Base(path))
-		}
-		if !filepath.IsAbs(target) {
-			return nil
-		}
-		internal, err := filepath.Rel(filepath.Dir(path), absolute)
-		if err != nil {
-			return err
-		}
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-		return os.Symlink(internal, path)
-	})
 }
 
 // uv makes the launchers of a relocatable environment relative, so a finished

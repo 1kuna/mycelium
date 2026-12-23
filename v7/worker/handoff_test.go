@@ -1478,7 +1478,7 @@ func TestReplicatedStagedStart(t *testing.T) {
 		}
 		records, err := readRecords(h.root)
 		if err != nil || len(records) != 1 || !records[0].Launch.NoRetainedData ||
-			records[0].Launch.WorkerData != contract.WorkerDataEphemeral || records[0].Launch.CacheOnly || records[0].Launch.RetainEnvironment {
+			records[0].Launch.WorkerData != contract.WorkerDataEphemeral || records[0].Launch.CacheOnly {
 			t.Fatalf("lost installed retention policy on pinned restart: %v", err)
 		}
 		if err := w.writeRecord(record{Ref: ref1, Session: w.session, Pin: &version, Released: true}); err != nil {

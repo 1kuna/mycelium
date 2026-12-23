@@ -27,12 +27,12 @@ archive = {url = "https://myce.invalid/wheels/123/fixture-1.0-py3-none-any.whl",
 	}
 
 	a, b := recipe("alpha", lock), recipe("beta", lock)
-	if a.Key == b.Key || a.WheelProject != "alpha" || b.WheelProject != "beta" {
-		t.Fatalf("private images must keep the supplying project's scope: alpha %s, beta %s", a.Key, b.Key)
+	if a.ImageKey == b.ImageKey || a.WheelProject != "alpha" || b.WheelProject != "beta" {
+		t.Fatalf("private images must keep the supplying project's scope: alpha %s, beta %s", a.ImageKey, b.ImageKey)
 	}
 	public := strings.Replace(lock, "myce.invalid/wheels/123", "files.pythonhosted.org/packages", 1)
 	a, b = recipe("alpha", public), recipe("beta", public)
-	if a.Key != b.Key || a.WheelProject != "" || b.WheelProject != "" {
-		t.Fatalf("public wheel image must be shared across projects: alpha %s, beta %s", a.Key, b.Key)
+	if a.ImageKey != b.ImageKey || a.WheelProject != "" || b.WheelProject != "" {
+		t.Fatalf("public wheel image must be shared across projects: alpha %s, beta %s", a.ImageKey, b.ImageKey)
 	}
 }

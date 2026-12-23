@@ -259,7 +259,7 @@ type kind struct {
 	devices        []contract.Device
 	unified        bool
 	sandbox        []string
-	isolatedBuilds bool
+	noImages       bool // cannot build or attach environment images
 	residentStages bool
 }
 
@@ -293,7 +293,7 @@ func (k kind) inventory(id string) contract.Inventory {
 	inv := contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
 		LogicalCPUs: k.cpus, RAMBytes: uint64(k.ramGB * float64(gib)), Devices: k.devices, Chassis: "server",
 		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox, ResidentStages: k.residentStages}
-	if k.isolatedBuilds {
+	if !k.noImages {
 		inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
 	}
 	return inv
@@ -328,8 +328,7 @@ type machine struct {
 	starts      int
 	sessions    int
 
-	environments       map[string]contract.EnvironmentPreparation
-	publicEnvironments bool
+	environments map[string]contract.EnvironmentPreparation
 }
 
 // held is one attempt on a machine double.
@@ -410,7 +409,7 @@ func (m *machine) checkin() contract.CheckinReply {
 func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
-		Sample: m.sample(), Ready: m.ready, Prewarm: true, PrewarmReceipts: true, PublicEnvironments: m.publicEnvironments,
+		Sample: m.sample(), Ready: m.ready, Prewarm: true, PrewarmReceipts: true,
 		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)

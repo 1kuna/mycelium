@@ -140,7 +140,7 @@ func TestInterruptedSharedInstallKeepsDownloadedBytes(t *testing.T) {
 			}
 			recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "requirements.txt", Python: python,
 				Files: map[string][]byte{"requirements.txt": []byte(pins)}}
-			recipe.PublicPackages = publicPythonRecipe(recipe)
+			recipe.Key = RecipeKey(recipe)
 			root := t.TempDir()
 			var saved int
 			// Two interruptions, each with a fresh worker process.
@@ -149,7 +149,7 @@ func TestInterruptedSharedInstallKeepsDownloadedBytes(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				done := make(chan error, 1)
 				go func() {
-					_, err := cache.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1 << 30})
+					_, err := cache.public.installInAttempt(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1 << 30}, io.Discard)
 					done <- err
 				}()
 				select {
@@ -181,10 +181,11 @@ func TestInterruptedSharedInstallKeepsDownloadedBytes(t *testing.T) {
 			registry.stall[large] = false
 			sweep := files.NewSweeper(0)
 			cache := New(root, sweep, &registryRunner{plan: registryPlan(registry.files)}).(*Cache)
-			act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+			m, err := cache.public.installInAttempt(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
+			act := activation(cache.public.envDir(m.Key), m)
 			got, sent := registry.take()
 			if !slices.Equal(got, []string{fmt.Sprintf("%s bytes=%d-", large, saved)}) || sent != size-saved {
 				t.Fatalf("resumed install requested %q and %d bytes, want the last %d", got, sent, size-saved)
@@ -200,8 +201,8 @@ func TestInterruptedSharedInstallKeepsDownloadedBytes(t *testing.T) {
 					t.Fatalf("published environment contains %s", leftover)
 				}
 			}
-			cache.Release(act.Key)
-			entries := cache.public.Entries()
+			// The image itself is also an entry; only its archives matter here.
+			entries := slices.DeleteFunc(cache.public.Entries(), func(e contract.CacheEntry) bool { return e.Key == m.Key })
 			if len(entries) != 2 || slices.ContainsFunc(entries, func(e contract.CacheEntry) bool {
 				return e.InUse || e.Bytes == 0 || strings.HasSuffix(e.Key, partialWheel)
 			}) {
@@ -344,7 +345,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 				continue
 			}
 			for range 2 {
-				res, err := client.Get(server.origin() + path)
+				res, err := client.Get("http://" + server.listener.Addr().String() + path)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -418,14 +419,14 @@ func TestUnwritableWheelCacheInstallsDirectly(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archives, 0700) })
 	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "requirements.txt", Python: python,
 		Files: map[string][]byte{"requirements.txt": []byte("small==1.0\nlarge==1.0\n")}}
-	recipe.PublicPackages = publicPythonRecipe(recipe)
+	recipe.Key = RecipeKey(recipe)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	act, err := cache.Prepare(ctx, contract.EnvRequest{Recipe: recipe})
+	m, err := cache.public.installInAttempt(ctx, contract.EnvRequest{Recipe: recipe}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cache.Release(act.Key)
+	act := activation(cache.public.envDir(m.Key), m)
 	if runner.direct != 1 {
 		t.Fatalf("uv installed directly %d times", runner.direct)
 	}
@@ -695,4 +696,27 @@ esac
 	if err != nil || !bytes.Equal(payload, append(bytes.Clone(registry.files[small]), registry.files[large]...)) {
 		t.Fatalf("published payload has %d bytes: %v", len(payload), err)
 	}
+}
+
+// Stand in for the registry resolution only. Real uv installs the plan.
+type registryRunner struct {
+	execRunner
+	plan        []byte
+	resolutions int
+}
+
+func (r *registryRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if !slices.Contains(spec.Command, "compile") {
+		return r.execRunner.Start(ctx, spec)
+	}
+	r.resolutions++
+	if r.plan == nil {
+		return nil, errors.New("registry unavailable")
+	}
+	if err := os.WriteFile(filepath.Join(spec.Workdir, wheelPlanFile), r.plan, 0600); err != nil {
+		return nil, err
+	}
+	p := &scriptedProc{done: make(chan contract.Exit, 1)}
+	p.end(contract.Exit{})
+	return p, nil
 }

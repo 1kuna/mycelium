@@ -204,8 +204,16 @@ func locked(name string) (contract.Spec, string) {
 	s := command(name)
 	s.Environment = contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12",
 		Files: map[string][]byte{"uv.lock": []byte("version = 1\n"), "pyproject.toml": []byte("[project]\nname = \"x\"\n")}}
-	r := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: s.Environment.Files}
-	return s, env.RecipeKey(r)
+	return s, imageKey(s)
+}
+
+// imageKey names the image a capable worker builds for the spec.
+func imageKey(s contract.Spec) string {
+	variants, err := env.Variants(s, nil)
+	if err != nil {
+		panic(err)
+	}
+	return variants[0].Environment.ImageKey
 }
 
 // Placement (spec §2.4): hard facts veto, everything else is cost; with no

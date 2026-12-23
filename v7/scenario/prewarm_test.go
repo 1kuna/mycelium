@@ -27,7 +27,6 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	gpuHost.sandbox = []string{"bwrap"}
 	f := newFleet(t, gpuHost)
 	m := f.machine("small-gpu-a")
-	m.publicEnvironments = true
 	holder := sized(gpu("holder", 16), 2)
 	holder.ExclusiveDevice = true
 	occupied := f.submit(holder)
@@ -37,11 +36,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	s.WorkerData = contract.WorkerDataEphemeral
 	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
 		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")}}
-	variants, err := env.Variants(s, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := variants[0].Environment.Key
+	key := imageKey(s)
 	first := f.submit(s)
 	s.Name, s.Args = "sibling piece", []string{"second"}
 	second := f.submit(s)
@@ -78,7 +73,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	for _, id := range []string{first.ID, second.ID} {
 		a := m.attempt(id)
 		granted := f.job(id).AssignedAt
-		if !a.launch.RetainEnvironment || !a.launch.CacheOnly || granted == nil || a.began.Sub(*granted) > time.Second || a.began.Sub(freed) > 2*time.Second {
+		if !a.launch.CacheOnly || granted == nil || a.began.Sub(*granted) > time.Second || a.began.Sub(freed) > 2*time.Second {
 			t.Fatalf("expected cached launch within one check-in of grant, got release=%s grant=%v start=%v", freed, granted, a.began)
 		}
 	}
@@ -187,11 +182,7 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	production, _ := gpuLock("production build")
 	production.Class = "production"
 	production.Environment.Files["uv.lock"] = []byte("version = 1\n# production\n")
-	variants, err := env.Variants(production, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	higher := variants[0].Environment.Key
+	higher := imageKey(production)
 	f.submit(production)
 	f.step()
 	if m.reply.PrepareKey != higher || m.reply.Recipe != nil {
@@ -210,52 +201,40 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 
 func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 	t.Parallel()
-	for _, isolated := range []bool{false, true} {
-		name := "job scratch"
-		if isolated {
-			name = "isolated staging"
-		}
-		t.Run(name, func(t *testing.T) {
-			host := smallGPU
-			host.isolatedBuilds, host.sandbox = isolated, []string{"bwrap"}
-			f := newFleet(t, host)
-			m := f.machine("small-gpu-a")
-			experiment, _ := gpuLock("experiment build")
-			f.submit(experiment)
-			f.until("offer the lower build", func() bool { return m.reply.Recipe != nil })
-			lower := m.reply.Recipe.Key
-			m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
-			m.diskFree = 48 * gib
-			m.checkin()
-			production, _ := gpuLock("needs more disk")
-			production.Class = "production"
-			// Its scratch needs more room than 48 GiB free leaves above the
-			// floor. An isolated build has no fixed size ceiling, so its own
-			// staging estimate is small.
-			production.Disk = &contract.DiskNeeds{MinScratchBytes: 32 * gib}
-			if isolated {
-				production.WorkerData = contract.WorkerDataEphemeral
-				production.Environment.LockFile = "requirements.txt"
-				production.Environment.Files = map[string][]byte{"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n")}
-			} else {
-				production.Environment.Files["uv.lock"] = []byte("version = 1\n# production\n")
-			}
-			f.submit(production)
-			f.step()
-			if m.reply.PrepareKey != lower || m.reply.Recipe != nil {
-				t.Errorf("disk-blocked job displaced the experiment in the plan: %q", m.reply.PrepareKey)
-			}
-			m.diskFree = 96 * gib
-			m.checkin()
-			f.tick()
-			if r := m.checkin(); r.PrepareKey == "" || r.PrepareKey == lower || r.Recipe != nil {
-				t.Fatalf("sufficient headroom did not select a yield for the production build: %q", r.PrepareKey)
-			}
-			m.diskFree = 48 * gib
-			if r := m.checkin(); r.PrepareKey != "" && r.PrepareKey != lower {
-				t.Errorf("check-in sent a yield based on stale disk headroom: %q", r.PrepareKey)
-			}
-		})
+	host := smallGPU
+	host.sandbox = []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("small-gpu-a")
+	experiment, _ := gpuLock("experiment build")
+	f.submit(experiment)
+	f.until("offer the lower build", func() bool { return m.reply.Recipe != nil })
+	lower := m.reply.Recipe.Key
+	m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
+	m.diskFree = 48 * gib
+	m.checkin()
+	production, _ := gpuLock("needs more disk")
+	production.Class = "production"
+	// Its scratch needs more room than 48 GiB free leaves above the
+	// floor. An isolated build has no fixed size ceiling, so its own
+	// staging estimate is small.
+	production.Disk = &contract.DiskNeeds{MinScratchBytes: 32 * gib}
+	production.WorkerData = contract.WorkerDataEphemeral
+	production.Environment.LockFile = "requirements.txt"
+	production.Environment.Files = map[string][]byte{"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n")}
+	f.submit(production)
+	f.step()
+	if m.reply.PrepareKey != lower || m.reply.Recipe != nil {
+		t.Errorf("disk-blocked job displaced the experiment in the plan: %q", m.reply.PrepareKey)
+	}
+	m.diskFree = 96 * gib
+	m.checkin()
+	f.tick()
+	if r := m.checkin(); r.PrepareKey == "" || r.PrepareKey == lower || r.Recipe != nil {
+		t.Fatalf("sufficient headroom did not select a yield for the production build: %q", r.PrepareKey)
+	}
+	m.diskFree = 48 * gib
+	if r := m.checkin(); r.PrepareKey != "" && r.PrepareKey != lower {
+		t.Errorf("check-in sent a yield based on stale disk headroom: %q", r.PrepareKey)
 	}
 }
 
@@ -431,7 +410,7 @@ func TestPreparationFailureSpendsOneRetry(t *testing.T) {
 func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
 	t.Parallel()
 	host := cpuBox
-	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	host.sandbox = []string{"bwrap"}
 	f := newFleet(t, host)
 	m := f.machine("cpu-a")
 	s := command("source build")
@@ -446,7 +425,7 @@ func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
 	}
 	// A worker that loses build isolation withdraws the capability and
 	// settles that receipt without a job cause in the same check-in.
-	m.k.isolatedBuilds, m.sentInv = false, false
+	m.k.noImages, m.sentInv = true, false
 	m.environments = map[string]contract.EnvironmentPreparation{key: {
 		State: contract.EnvironmentFailed, PrepareID: receipt, Detail: "isolated build sandbox unavailable",
 	}}
@@ -464,7 +443,7 @@ func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
 func TestExtensionPrewarmsEveryNamedSourceImageBeforeGrant(t *testing.T) {
 	t.Parallel()
 	host := cpuBox
-	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	host.sandbox = []string{"bwrap"}
 	f := newFleet(t, host)
 	m := f.machine("cpu-a")
 	ext := contract.Extension{Files: map[string][]byte{
@@ -539,7 +518,7 @@ variants:
 func TestExtensionTrimProtectsLatestAndDemandedProductionVersions(t *testing.T) {
 	t.Parallel()
 	host := cpuBox
-	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	host.sandbox = []string{"bwrap"}
 	f := newFleet(t, host)
 	m := f.machine("cpu-a")
 	const name = "versioned-source"

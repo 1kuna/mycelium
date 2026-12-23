@@ -281,7 +281,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
-		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
+		envMachine := contract.MachineView{Inventory: admissionInventory(rec), BuildStaging: c.BuildStaging}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
@@ -434,7 +434,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
-		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
+		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete ||
 		!sameEnvironments(m.environments, c.Environments, m.sample, c.Sample) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
 		q.kickLocked()
@@ -455,7 +455,6 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	m.prewarm, m.environments = c.Prewarm, c.Environments
 	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
-	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
@@ -907,7 +906,7 @@ func compareGrants(a, b *store.Attempt) int {
 // admission. Pending first offers are replayed in durable grant order.
 func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv contract.Inventory, pending map[contract.AttemptRef]bool, heads []string) (*plan.Delivery, []*store.Attempt, map[string][]*store.Attempt, *contract.MachineView) {
 	sample := c.Sample
-	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
+	mv := &contract.MachineView{Inventory: inv, BuildStaging: c.BuildStaging}
 	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
 	if p := rec.Preparation; p != nil && (c.BuildCleanup || c.BuildRAM > 0 || c.Environments[p.Key].State == contract.EnvironmentBuilding) {
 		mv.PreparationKey, mv.PreparationBytes = p.Key, p.DiskBytes
@@ -1600,7 +1599,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.WorkerData = contract.WorkerDataEphemeral
 	}
 	ephemeral := l.WorkerData == contract.WorkerDataEphemeral
-	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)
 	l.CacheOnly = v.PreparesBeforeGrant(ephemeral, mv)
 	l.Check = a.Prepare && v.Extension != ""
 	if len(s.ExtensionCheck) > 0 && v.Extension != "" {

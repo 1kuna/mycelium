@@ -1271,12 +1271,17 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			e := demandOracle(t)
 			e.q.cfg.Planner = plan.New()
 			e.q.cfg.Learn = learn.Build
+			var registered string // the latest registration's cache protection
 			register := func(n int) string {
 				bundle := demandBundle(n)
 				bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
 				_, err := e.q.AddExtension(t.Context(), bundle)
 				must(t, err)
-				return e.q.exts[e.q.latestExt["shared"]].Variants[0].Environments["one"].Key
+				x := e.q.exts[e.q.latestExt["shared"]]
+				registered = contract.RegisteredImageProtection(x.Variants[0].Environments["one"].Key)
+				variants, err := environment.Variants(contract.Spec{Project: spec().Project, Extension: fmt.Sprintf("shared@%d", n)}, &x)
+				must(t, err)
+				return variants[0].Environment.ImageKey
 			}
 			target := register(2)
 			active := register(1)
@@ -1299,6 +1304,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			c := workerRound(1)
 			c.Prewarm, c.PrewarmReceipts = true, true
 			c.Inventory.Sandbox = []string{"bwrap"}
+			c.Inventory.WheelImages, c.Inventory.IsolatedEnvironmentBuilds = true, "ready"
 			c.SupportsSharedHost = true
 			c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
 			c.Inventory.Kind.MemoryLayout = "discrete"
@@ -1345,7 +1351,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			if root != nil {
 				must(t, r.primePlanner(t.Context(), 2))
 			}
-			if local.Needed[active] != "production" {
+			if local.Needed[registered] != "production" {
 				t.Fatal("registration missing")
 			}
 			clock := workerChoices(r, 2).Clock

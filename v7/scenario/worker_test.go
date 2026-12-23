@@ -49,11 +49,10 @@ func runTests(m *testing.M) int {
 	defer os.RemoveAll(bin)
 	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(`#!/bin/sh
 set -eu
+[ "$1" != --no-progress ] || shift
 if [ "$1 $2" = "pip compile" ]; then
     exit 1 # no registry to plan from, so the worker installs directly
 elif [ "$1" = pip ]; then
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
 else
     mkdir -p venv/bin venv/lib/python3.12/site-packages
@@ -824,16 +823,11 @@ func testPrivateResult(t *testing.T, shared bool) {
 	})
 }
 
-func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
+func TestScenarioPythonInstallsInsideTheAttempt(t *testing.T) {
 	t.Parallel()
-	sandboxes := runtime.Sandboxes()
-	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
-		t.Skip("this host cannot expose a read-only cache to a plain command")
-	}
 	l := newLive(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Exercise the existing read-only public cache on an older worker
-			// inventory. Workers with isolated builds use a writable view.
+			// This worker cannot build images, whatever this host supports.
 			if r.URL.Path == "/api/workers/checkin" {
 				var checkin contract.Checkin
 				if err := json.NewDecoder(r.Body).Decode(&checkin); err != nil {
@@ -843,7 +837,7 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 				}
 				r.Body.Close()
 				if checkin.Inventory != nil {
-					checkin.Inventory.IsolatedEnvironmentBuilds = ""
+					checkin.Inventory.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 				}
 				data, err := json.Marshal(checkin)
 				if err != nil {
@@ -858,54 +852,23 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	})
 	s := contract.Spec{
 		Project: "proj", WorkerData: contract.WorkerDataEphemeral,
-		AllowedMachines: []string{"fake-1"},
-		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
+		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
 		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
 			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")}},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
-			mkdir -p "$XDG_CACHE_HOME"
-			echo private > "$XDG_CACHE_HOME/data"
-			if (cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data") 2>/dev/null; then
-				exit 99
-			fi
-			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$XDG_CACHE_HOME/data" > result.txt
+			test "${MYCE_ENVIRONMENT_DIR#"$MYCE_SCRATCH_DIR"/}" != "$MYCE_ENVIRONMENT_DIR"
+			cat "$MYCE_ENVIRONMENT_DIR/installed-package" > result.txt
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
-	m := l.workers["fake-1"]
-	for _, name := range []string{"first", "repeat"} {
-		s.Name = name
-		j := l.submit(s)
-		l.eventually("first attempt finishes", time.Minute, func() bool { return l.job(j.ID).State.Terminal() })
-		j = l.job(j.ID)
-		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
-			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
+	// fake-1 keeps data for other jobs and fake-2 shares its host with
+	// someone else. Neither may keep what an attempt installed.
+	for i, host := range []string{"fake-1", "fake-1", "fake-2", "fake-2"} {
+		if i == 2 {
+			l.shareWorker(host)
 		}
-		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
-			return l.job(j.ID).WorkerDataDeletions[1].Verified
-		})
-		receipt := l.job(j.ID).WorkerDataDeletions[1]
-		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
-			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
-		}
-		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
-			t.Fatalf("%s: attempt tree remains: %v", name, err)
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv-wheels", "package"))
-	if err != nil || string(data) != "download\n" {
-		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
-	}
-	// The same verified public recipe builds within each shared-host
-	// attempt. A warm reader on the other worker keeps its own cache.
-	l.shareWorker("fake-2")
-	s.AllowedMachines = []string{"fake-2"}
-	s.Run.Command = []string{"sh", "-ec", `
-		test "${MYCE_ENVIRONMENT_DIR#"$MYCE_SCRATCH_DIR"/}" != "$MYCE_ENVIRONMENT_DIR"
-		cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$MYCE_SCRATCH_DIR/environment/downloads/public-uv-wheels/package" > result.txt
-	`, l.marker}
-	m = l.workers["fake-2"]
-	for _, name := range []string{"private-first", "private-repeat"} {
+		m, name := l.workers[host], host
+		s.AllowedMachines = []string{host}
 		s.Name = name
 		j := l.submit(s)
 		l.eventually("private release", time.Minute, func() bool {
@@ -913,9 +876,9 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 		})
 		j = l.job(j.ID)
 		receipt := j.WorkerDataDeletions[1]
-		if j.State != contract.StateSucceeded || l.result(j) != "locked package\ndownload\n" ||
+		if j.State != contract.StateSucceeded || l.result(j) != "locked package\n" ||
 			len(receipt.Retained)+len(receipt.RetainedArtifacts)+len(receipt.IsolatedEnvironments) != 0 {
-			t.Fatalf("private build %s: %s %+v", name, j.State, receipt)
+			t.Fatalf("private build %s: %s, %s, %+v", name, j.State, j.Reason, receipt)
 		}
 		for _, path := range []string{filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1"),
 			filepath.Join(m.node.CacheRoot, "environments", "downloads"), filepath.Join(m.node.CacheRoot, "environments", "envs-v2")} {

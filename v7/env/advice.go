@@ -141,16 +141,6 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	if slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
 		variants = slices.DeleteFunc(variants, func(v contract.Variant) bool { return v.PlatformConflict })
 	}
-	// Plain variants share one lock. Explain an unavoidable private install
-	// once, without echoing the submitter's package sources or credentials.
-	if job.Ephemeral && len(variants) != 0 && variants[0].Extension == "" {
-		r := variants[0].Environment
-		if r != nil && r.ImageKey == "" && !r.PublicPackages && len(r.Files["requirements.txt"]) != 0 {
-			if why := publicWheelFinding(*r); why != "" {
-				report.Notes = append(report.Notes, "Each attempt installs privately because "+why+". To prepare before a grant on workers with isolated builds, specify the Python version and pin every package with a SHA-256 hash.")
-			}
-		}
-	}
 	job.Work = s.SiblingRecipe()
 	if v.Estimator != nil {
 		job.MemoryWork = s.MemoryRecipe()
