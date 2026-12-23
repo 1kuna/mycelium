@@ -219,6 +219,23 @@ func (f *releaseWorkers) role(cmd *exec.Cmd, home, logName string) *exec.Cmd {
 	return cmd
 }
 
+// explain logs why the queue holds the job and what the workers are doing.
+func (f *releaseWorkers) explain() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+	f.check(err)
+	job, err := c.Job(ctx, f.job.ID, "")
+	view, _ := json.Marshal(job)
+	f.t.Logf("job: %s (%v)", view, err)
+	processes, _ := exec.CommandContext(ctx, "ps", "-axo", "pid,ppid,stat,etime,time,command").Output()
+	for line := range strings.Lines(string(processes)) {
+		if strings.Contains(line, f.root) {
+			f.t.Log(strings.TrimSpace(line))
+		}
+	}
+}
+
 func (f *releaseWorkers) eventually(ctx context.Context, reason string, done func() bool) {
 	f.t.Helper()
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -226,6 +243,7 @@ func (f *releaseWorkers) eventually(ctx context.Context, reason string, done fun
 	for !done() {
 		select {
 		case <-ctx.Done():
+			f.explain()
 			f.t.Fatalf("%s: %v", reason, ctx.Err())
 		case <-tick.C:
 		}

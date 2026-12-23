@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"mycelium/v7/contract"
 )
@@ -15,7 +14,7 @@ func TestLaunchFullCustodyDisk(t *testing.T) {
 		t.Skip("requires /dev/full to fail the first custody write with ENOSPC")
 	}
 	l := newLive(t)
-	l.eventually("workers registered", 10*time.Second, func() bool {
+	l.eventually("workers registered", func() bool {
 		view, err := l.node.Queue.View(l.ctx)
 		return err == nil && len(view.Machines) == 2
 	})
@@ -43,7 +42,7 @@ func checkFullCustodyDisk(t *testing.T, l *live) {
 	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: machine}); err != nil {
 		t.Fatal(err)
 	}
-	l.eventually("first custody write settles", 20*time.Second, func() bool {
+	l.eventually("first custody write settles", func() bool {
 		j = l.job(j.ID)
 		return j.State.Terminal() || j.Attempt > 1 || j.Hold != nil && j.Hold.Kind == contract.ReasonDiskHeadroom && j.Hold.Scope == machine && j.ExecutionCause != nil
 	})
@@ -55,7 +54,7 @@ func checkFullCustodyDisk(t *testing.T, l *live) {
 	}
 	// Release can already be writing a new journal at the same path. The
 	// failed write must have removed the symlink before reporting refusal.
-	l.eventually("custody temporary file retired", 10*time.Second, func() bool {
+	l.eventually("custody temporary file retired", func() bool {
 		info, err := os.Lstat(tmp)
 		if os.IsNotExist(err) {
 			return true

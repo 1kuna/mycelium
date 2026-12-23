@@ -280,7 +280,7 @@ fi
 				}
 				s.Env["VIRTUAL_ENV"] = view
 			}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("write to the published image was not refused: %+v\n%s", exit, logs.String())
 			}
 		})
@@ -356,7 +356,7 @@ if (printf new > "${PAYLOAD%/*}/new") 2>/dev/null; then exit 53; fi
 				}
 				return evict.Remove(t.Context(), "idle")
 			}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("plain launch during eviction failed: %+v", exit)
 			}
 			if _, err := os.Stat(idle); !os.IsNotExist(err) {
@@ -393,7 +393,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	}
 	before := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -lt 1073741824`)
 	before.PlainPayload = true
-	if exit := waitExitOf(t, start(t, runner, before), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, before)); exit.Code != 0 {
 		t.Fatalf("Seatbelt launch during migration failed: %+v", exit)
 	}
 	// The previous installer settles and the incomplete entry can be evicted.
@@ -409,7 +409,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	after := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -ge 1073741824 && "$TOOL"`)
 	after.PlainPayload = true
 	after.ExecRoots, after.Env["TOOL"] = []string{tools}, tool
-	if exit := waitExitOf(t, start(t, runner, after), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, after)); exit.Code != 0 {
 		t.Fatalf("UID launch with an explicit cache tool grant failed: %+v", exit)
 	}
 }
@@ -458,7 +458,7 @@ test ! -x "$ABANDONED"
 `)
 	s.PlainPayload, s.Env["ABANDONED"], s.Env["READY"] = true, leftovers[0], marker
 	s.ReadRoots = []string{ready}
-	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 		t.Fatalf("abandoned cache visible to a UID job: %+v", exit)
 	}
 }
@@ -505,7 +505,7 @@ if (printf changed > "$INTERPRETER") 2>/dev/null; then exit 51; fi
 	s.PlainPayload, s.Env["PYTHON"], s.Env["INTERPRETER"] = true, filepath.Join(act.Dir, "venv", "bin", "python"), bin
 	s.ReadRoots = []string{act.Dir, python}
 	s.ReadOnly = []string{cacheRoot}
-	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 		t.Fatalf("retained environment could not run its late interpreter read-only: %+v", exit)
 	}
 }
@@ -612,7 +612,7 @@ test "$(/bin/cat "$PAYLOAD")" = published
 `)
 			s.PlainPayload = true
 			s.Env["PAYLOAD"], s.ReadRoots = filepath.Join(final, "payload"), []string{final}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("migration interfered with the published entry: %+v", exit)
 			}
 		})
@@ -709,7 +709,7 @@ exec "$INTERPRETER"
 	s.Isolation, s.Logs = "sandboxed", &logs
 	r := New(Config{StateRoot: state, Hide: []string{install}, Credentials: []string{credential, protected},
 		EnvironmentCache: environments, EnvironmentEntryParents: parents})
-	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
+	if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 || exit.Signaled {
 		t.Fatalf("sandboxed input and runtime access: %+v\n%s", exit, logs.String())
 	}
 }
@@ -737,7 +737,7 @@ func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 			s := spec(t, "")
 			s.Command, s.Isolation, s.Logs = probe, c.isolation, &logs
 			s.PlainPayload = c.payload
-			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s), 20*time.Second)
+			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s))
 			if e.Code != 71 || e.Cause != nil || !strings.Contains(logs.String(), "sandbox_apply: Operation not permitted") {
 				t.Fatalf("expected payload's second profile to be refused, got exit %+v\n%s", e, logs.String())
 			}
@@ -855,16 +855,14 @@ done
 	proc := start(t, New(Config{Installed: true, StateRoot: state, Credentials: []string{credential}}), s)
 	pidFile := filepath.Join(s.Dirs.Work, "pids")
 	done := proc.Done()
-	for deadline := time.Now().Add(10 * time.Second); len(readPids(t, pidFile)) == 0; time.Sleep(20 * time.Millisecond) {
+	waitFor(t, "a detached child", func() bool {
 		select {
 		case e := <-done:
 			t.Fatalf("job exited before detaching a child: %+v\n%s", e, logs.String())
 		default:
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("detached child did not start\n%s", logs.String())
-		}
-	}
+		return len(readPids(t, pidFile)) != 0
+	})
 	pid := readPids(t, pidFile)[0]
 	if reading, err := proc.Reading(); err != nil || reading.Footprint["ram"] == 0 {
 		t.Fatalf("plain job memory reading %+v: %v", reading, err)
@@ -891,7 +889,7 @@ done
 	if err := os.WriteFile(filepath.Join(s.Dirs.Checkpoint, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, proc); e.Code != 0 {
 		t.Fatalf("plain job exit %+v\n%s", e, logs.String())
 	}
 	if alive(pid) {
@@ -928,7 +926,7 @@ func TestDarwinPlainJobLaunchesAgainInTheSameFolder(t *testing.T) {
 	s.Logs = &logs
 	runner := New(Config{Installed: true, StateRoot: darwinTestRoot(t)})
 	for launch := range 2 {
-		if e := waitExitOf(t, start(t, runner, s), 15*time.Second); e.Code != 0 {
+		if e := waitExitOf(t, start(t, runner, s)); e.Code != 0 {
 			t.Fatalf("launch %d: %+v\n%s", launch+1, e, logs.String())
 		}
 	}
@@ -1089,7 +1087,7 @@ func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
 	s.Env["PRIVATE_WHEEL"] = wheel
 	var logs logBuf
 	s.Logs = &logs
-	if exit := waitExitOf(t, start(t, r, s), 10*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
 		t.Fatalf("migrated Pixi environment did not launch under the job UID: %+v\n%s", exit, logs.String())
 	}
 }
@@ -1224,11 +1222,11 @@ done
 	if err := exec.Command("/bin/chmod", "-N", credential).Run(); err != nil {
 		t.Fatal(err)
 	}
-	if exit := waitExitOf(t, start(t, runner, next), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, next)); exit.Code != 0 {
 		t.Fatalf("second job could not use the staged input: %+v", exit)
 	}
 	checkActive("secure")
-	if exit := waitExitOf(t, active, 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, active); exit.Code != 0 {
 		t.Fatalf("credential became readable in the running job: %+v", exit)
 	}
 }
@@ -1284,7 +1282,7 @@ printf private > previous-result
 `)
 	first.PlainPayload = true
 	old := start(t, runner, first)
-	if e := waitExitOf(t, old, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, old); e.Code != 0 {
 		t.Fatalf("first attempt: %+v", e)
 	}
 	if _, err := os.Stat(first.Dirs.Tmp); !os.IsNotExist(err) {
@@ -1323,7 +1321,7 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, stale, 5*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, stale); e.Code != 0 {
 		t.Fatalf("retired custody lost its recorded exit: %+v", e)
 	}
 	if len(pool.uids) > 1 {
@@ -1355,14 +1353,14 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 		if sibling.(*process).plan.Policy.JobUID == after.JobUID {
 			t.Fatal("overlapping attempts shared a job account")
 		}
-		if e := waitExitOf(t, sibling, 15*time.Second); e.Code != 0 {
+		if e := waitExitOf(t, sibling); e.Code != 0 {
 			t.Fatalf("concurrent leased account: %+v", e)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(second.Dirs.Work, "finished"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, active, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, active); e.Code != 0 {
 		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
 	}
 }
@@ -1436,7 +1434,7 @@ func TestSharedHostThaw(t *testing.T) {
 	if err := proc.Thaw(false); err != nil {
 		t.Fatal(err)
 	}
-	exit := waitExitOf(t, proc, 15*time.Second)
+	exit := waitExitOf(t, proc)
 	if _, err := os.Stat(file("after")); err != nil || exit.Code != 0 {
 		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}

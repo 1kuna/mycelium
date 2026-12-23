@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/install"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
@@ -101,7 +102,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		workers = buildReleaseWorkers(t, release)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
@@ -458,6 +459,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	for i, node := range nodes {
 		if node.routes.member.LeaderTerm() != 0 {
 			restart, err := node.routes.release.Converge(ctx, node.Queue)
+			// The voter that restarted last may still be rejoining.
+			for err != nil && ctx.Err() == nil {
+				time.Sleep(50 * time.Millisecond)
+				restart, err = node.routes.release.Converge(ctx, node.Queue)
+			}
 			check(err)
 			if restart {
 				t.Fatal("extra restart")
