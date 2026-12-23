@@ -247,7 +247,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
 		}
-		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve && !*idOnly {
+		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve {
 			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")
 		}
 		if *resolve {
@@ -373,7 +373,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
-	if sent := author.JobSource(job.ID); sent != nil && !opts.idOnly {
+	if sent := author.JobSource(job.ID); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
 		}
