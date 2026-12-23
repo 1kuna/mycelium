@@ -14,35 +14,35 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v            *contract.MachineView
-	i            int
-	pools        map[string]*pool
-	cards        []*card
-	cores        float64 // most it lends
-	idle         float64 // cores nothing uses; negative once more is asked than it has
-	slots        int     // plain macOS job accounts left
-	setups       int     // launches its worker will still prepare at once
-	disk         disk
-	base         disk // before this pass's starts
-	holds        []*hold
-	claims       []*claim
-	queued       map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted       map[bool]bool          // work waits for it that nobody can say when it fits
-	block        *contract.Reason       // nothing new may start here now
-	build        build
-	empty        int64 // RAM there would be with none of this work there
-	short        bool  // memory is at the reserve
-	under        bool  // and below it
-	noSpare      bool  // it has no GPU server ready for the next job
-	noSpareSince time.Time
-	asOf         time.Time             // when a forecast looks at it, if later than now
-	tight        bool                  // too short of something for any start until work leaves
-	coming       int64                 // RAM kept for work on its way here
-	lagged       bool                  // the reading still includes an attempt that has gone
-	large        int64                 // what a job of unknown size may turn out to take; zero when nothing says
-	agreed       bool                  // its starts were weighed when they were planned
-	took         []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
-	likes        map[*job]sizes
+	v       *contract.MachineView
+	i       int
+	pools   map[string]*pool
+	cards   []*card
+	cores   float64 // most it lends
+	idle    float64 // cores nothing uses; negative once more is asked than it has
+	slots   int     // plain macOS job accounts left
+	setups  int     // launches its worker will still prepare at once
+	disk    disk
+	base    disk // before this pass's starts
+	holds   []*hold
+	claims  []*claim
+	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
+	block   *contract.Reason       // nothing new may start here now
+	build   build
+	empty   int64                 // RAM there would be with none of this work there
+	short   bool                  // memory is at the reserve
+	under   bool                  // and below it
+	noSpare bool                  // it has no GPU server ready for the next job
+	failing time.Time             // since when its worker finds none
+	asOf    time.Time             // when a forecast looks at it, if later than now
+	tight   bool                  // too short of something for any start until work leaves
+	coming  int64                 // RAM kept for work on its way here
+	lagged  bool                  // the reading still includes an attempt that has gone
+	large   int64                 // what a job of unknown size may turn out to take; zero when nothing says
+	agreed  bool                  // its starts were weighed when they were planned
+	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
+	likes   map[*job]sizes
 }
 
 type pool struct {
@@ -129,7 +129,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
 		if pl.NoGPUServer {
-			m.noSpare, m.noSpareSince = true, pl.NoGPUServerSince
+			m.noSpare, m.failing = true, pl.NoGPUServerSince
 		}
 		m.tight = m.tight || pl.BlocksStart()
 	}

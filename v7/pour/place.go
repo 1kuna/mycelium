@@ -551,10 +551,10 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		outs := p.leavers(j, r)
 		if r.m.noServer(r) {
-			if !urgent(j) || p.now.Sub(r.m.noSpareSince) < serverTries {
+			if !urgent(j) || p.now.Sub(r.m.failing) < serverTries {
 				continue
 			}
-			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.noSpareSince) })
+			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
 		o := option{r: r, tier: trialTier + 1}
 		removed := func(h *hold) bool {
