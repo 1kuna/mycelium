@@ -161,6 +161,9 @@ func (a *attempt) pausedFor(now time.Time) time.Duration {
 	return a.paused + now.Sub(a.pausedAt)
 }
 
+// carried: the command runs whole in the guest, which can freeze it.
+func (a *attempt) carried() bool { return slices.Equal(a.launch.Command, carry.Job) }
+
 // leaving says what this attempt can do about giving up its room, and if its work can't
 // leave, why.
 func (a *attempt) leaving() (pause bool, move, why string) {
@@ -171,7 +174,7 @@ func (a *attempt) leaving() (pause bool, move, why string) {
 	switch {
 	case a.stays != "":
 		return pause, "", a.stays
-	case slices.Equal(a.launch.Command, carry.Job):
+	case a.carried():
 		return pause, contract.MoveProgram, ""
 	case a.launch.Resumable:
 		return pause, contract.MoveSaves, ""

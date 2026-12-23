@@ -1,6 +1,7 @@
 package carry
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,6 +31,8 @@ type Home struct {
 	mu     sync.Mutex
 	outs   [3]*os.File
 	at     [3]int64
+	shown  [3]*os.File // what it has printed, to check a part that is run again
+	unlike bool        // a part run again printed something else
 	ended  chan End
 	closed bool
 	close  func()
@@ -71,6 +74,12 @@ func Open(argv []string, addr string) (*Home, Address, error) {
 		return nil, Address{}, err
 	}
 	h := &Home{cmd: c, dev: root.Dev, stage: stage, outs: [3]*os.File{nil, os.Stdout, os.Stderr}, ended: make(chan End, 1)}
+	for fd := 1; fd <= 2 && err == nil; fd++ {
+		h.shown[fd], err = os.Create(filepath.Join(stage, fmt.Sprint("shown-", fd)))
+	}
+	if err != nil {
+		return nil, Address{}, err
+	}
 	l, at, err := listen(addr)
 	if err != nil {
 		os.RemoveAll(stage)
@@ -182,8 +191,20 @@ func (a *homeAPI) Out(q OutReq, _ *int) error {
 	if skip < 0 {
 		return errors.New("output is missing before this")
 	}
+	if skip > 0 { // it carried on from before this was shown
+		b := make([]byte, min(skip, int64(len(q.Data))))
+		if _, err := h.shown[q.FD].ReadAt(b, q.Off); err != nil {
+			return err
+		}
+		if !bytes.Equal(b, q.Data[:len(b)]) {
+			h.unlike = true
+		}
+	}
 	if skip >= int64(len(q.Data)) {
 		return nil
+	}
+	if _, err := h.shown[q.FD].WriteAt(q.Data[skip:], h.at[q.FD]); err != nil {
+		return err
 	}
 	n, err := h.outs[q.FD].Write(q.Data[skip:])
 	h.at[q.FD] += int64(n)

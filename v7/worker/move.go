@@ -121,6 +121,11 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 				grace = 2 * a.launch.SaveTime
 			}
 		}
+		if a.carried() && r.cause != contract.StopMemory {
+			// What a frozen program saves is its memory now, so its last save
+			// says nothing of this one. It answers by itself: saved or refused.
+			grace = max(grace, contract.FirstSaveGrace)
+		}
 		if a.launch.CheckpointGrace > 0 {
 			saveCap = now.Add(a.launch.CheckpointGrace)
 		}

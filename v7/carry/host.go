@@ -162,7 +162,7 @@ func host(stderr io.Writer) (int, error) {
 					return 0, fmt.Errorf("the guest did not close cleanly: %w", err)
 				}
 				froze := time.Since(asked)
-				n, err := keep(saves, disk, last+1)
+				n, err := keep(saves, disk, last+1, asked)
 				if err != nil {
 					return 0, fmt.Errorf("save the frozen command: %w", err)
 				}
@@ -234,8 +234,7 @@ func restore(saves, disk string) (int64, bool, error) {
 	return m.Myce.Generation, true, unpack(f, disk)
 }
 
-func keep(saves, disk string, n int64) (int64, error) {
-	t0 := time.Now()
+func keep(saves, disk string, n int64, asked time.Time) (int64, error) {
 	rel := fmt.Sprintf("generation-%d", n)
 	at := filepath.Join(saves, rel, contract.CheckpointProgramFile)
 	if err := os.MkdirAll(filepath.Dir(at), 0o700); err != nil {
@@ -256,7 +255,7 @@ func keep(saves, disk string, n int64) (int64, error) {
 	}
 	var m marker
 	m.Protocol = contract.CheckpointProtocolFiles
-	m.Myce.Generation, m.Myce.SaveSeconds = n, time.Since(t0).Seconds()
+	m.Myce.Generation, m.Myce.SaveSeconds = n, time.Since(asked).Seconds()
 	m.Myce.Files = contract.FileManifest{rel + "/" + contract.CheckpointProgramFile: {SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: c.n}}
 	b, err := json.Marshal(m)
 	if err != nil {

@@ -49,6 +49,9 @@ func Run(ctx context.Context, c *client.Client, argv []string, say func(string))
 			c.Cancel(ctx, job.ID)
 			return 0, h.Here()
 		}
+		if h.unlike {
+			say("part of it was run twice and printed something else the second time; both are partly shown")
+		}
 		return e.Code, nil
 	case why := <-lost:
 		return 0, errors.New(why)
