@@ -134,21 +134,7 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 	}
 	must(os.RemoveAll(member))
 
-	// Until the new queue has served, the runbook returns to the old one.
-	accepted := func() string {
-		raw, err := sql.Open("sqlite", "file:"+db+"?mode=ro")
-		must(err)
-		defer raw.Close()
-		var tables string
-		must(raw.QueryRow("SELECT group_concat(DISTINCT tbl) FROM changes").Scan(&tables))
-		return tables
-	}
-	n, err = open()
-	must(err)
-	must(n.Close())
-	if got := accepted(); got != "settings" {
-		t.Fatalf("a queue nobody used changed %s", got)
-	}
+	// Until the new queue starts, the runbook returns to the old one.
 	if err := follow("return", filepath.Join(sealed, "none")); err == nil {
 		t.Fatal("returned without a sealed copy")
 	}
@@ -180,7 +166,6 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 
 	n, err = open()
 	must(err)
-	defer n.Close()
 	if j, err := n.Queue.Job(ctx, job.ID); err != nil || j.State != contract.StateQueued {
 		t.Fatalf("the job after the move: %+v %v", j, err)
 	}
@@ -194,9 +179,11 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(root, moveNext+"*")); len(left) != 0 {
 		t.Fatalf("left behind: %v", left)
 	}
-	_, err = n.Queue.Submit(ctx, contract.SubmitRequest{Spec: contract.Spec{Name: "u", Project: "p", Run: contract.RunSpec{Command: []string{"true"}}}})
-	must(err)
-	if got := accepted(); !strings.Contains(got, "jobs") {
-		t.Fatalf("a submitted job changed only %s", got)
+	must(n.Close())
+	if err := follow("return", sealed); err == nil || !strings.Contains(err.Error(), "has started") {
+		t.Fatalf("returned to the old queue after the new one served: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, moveEnded)); err != nil {
+		t.Fatalf("a refused return changed something: %v", err)
 	}
 }
