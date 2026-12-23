@@ -212,6 +212,7 @@ type worker struct {
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
+	setupsSampled     int // launches in setup when the last full sample was taken
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -1603,7 +1604,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
-		w.sample = s
+		w.sample, w.setupsSampled = s, w.setupUsedLocked()
 		w.diskFailed = false
 		if w.awaitingHost || w.reportFreshHost {
 			w.awaitingHost, w.reportFreshHost = false, false

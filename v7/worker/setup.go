@@ -31,5 +31,8 @@ func (w *worker) setupLimitLocked() int {
 	if w.cfg.Node.Role == "interactive" && w.cfg.Node.SliceCores > 0 {
 		cores = min(cores, w.cfg.Node.SliceCores)
 	}
-	return max(1, int(min(cores, s.FreeCPUs)))
+	// The cores used by launches that were in setup at the reading are missing
+	// from FreeCPUs, and each of those launches also counts against this limit.
+	seen := min(w.setupsSampled, w.setupUsedLocked())
+	return max(1, int(min(cores, float64(seen)+s.FreeCPUs)))
 }

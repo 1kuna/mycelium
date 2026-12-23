@@ -2213,7 +2213,7 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		}
 	}
 	h.prober.set(func(s *contract.Sample) {
-		s.FreeCPUs = 1
+		s.FreeCPUs = 0
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
 	})
@@ -2223,8 +2223,8 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.cycle()
-	if h.api.last().SetupPermits != 1 || h.freeSetups() != -1 {
-		t.Fatal("both recovered setups should count against the smaller window")
+	if h.api.last().SetupPermits != 2 || h.freeSetups() != 0 {
+		t.Fatal("the recovered setups should fill the window")
 	}
 	if h.api.last().LedgerComplete || h.runner.count() != 0 {
 		t.Fatal("incomplete check-in admitted a recovered launch")

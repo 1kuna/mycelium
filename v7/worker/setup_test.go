@@ -59,7 +59,14 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 			}
 
 			// Withdraw spare capacity while these attempts still own setup.
+			// What they use is not free, but it is theirs: with a core still
+			// free there is room for one more.
 			h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 1 })
+			h.cycle()
+			if got := h.api.last().SetupPermits; tc.cap == 0 && got != len(starts)+1 {
+				t.Fatalf("%d launches in setup and a free core make a window of %d", len(starts), got)
+			}
+			h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 0 })
 			h.cycle()
 			pressured := h.api.last().SetupPermits
 			extra := start(contract.AttemptRef{Job: "late-offer", Attempt: 1})
@@ -77,7 +84,7 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 				h.until(h.phase(d.Ref, contract.PhaseRunning), false)
 			}
 			t.Logf("busy setup limit: %d; launched together after staging: %d", pressured, h.runner.count())
-			if h.runner.count() != tc.firstRun || tc.cap == 0 && pressured != 1 {
+			if h.runner.count() != tc.firstRun || tc.cap == 0 && pressured != len(starts) {
 				t.Fatalf("want %d concurrent launches and automatic backoff", tc.firstRun)
 			}
 
