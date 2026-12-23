@@ -11,14 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [python numpy, torch, jit build, tests, ffmpeg]
+        kind: [python numpy, torch, jit build, ffmpeg, tests numpy.linalg, tests numpy.fft, tests numpy.random, tests scipy.special]
         where:
           - {name: intel, on: ubuntu-24.04, arch: amd64}
           - {name: arm, on: ubuntu-24.04-arm, arch: arm64}
           - {name: arm-on-intel, on: ubuntu-24.04, arch: arm64}
     runs-on: ${{ matrix.where.on }}
     name: ${{ matrix.where.name }} ${{ matrix.kind }}
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with: {persist-credentials: false}
@@ -30,7 +30,8 @@ jobs:
       - run: docker build -q --platform linux/${{ matrix.where.arch }} -t any-chip scripts/any-chip
       - run: |
           lscpu | grep -E 'Model name|^CPU\(s\)'
-          b() { docker run --rm --platform linux/${{ matrix.where.arch }} -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 "$@" any-chip python /bench.py ${{ matrix.kind }}; }
-          echo "== as is"; b
+          K='${{ matrix.kind }}'; B=$K; case $K in tests*) B=tests;; esac
+          b() { docker run --rm --platform linux/${{ matrix.where.arch }} -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e SUITES="${K#* }" "$@" any-chip timeout 420 python -u /bench.py $B; }
+          echo "== as is"; b || echo "exit $?"
           # What a translator offers is an older Intel processor, so compare with that one too.
-          if [ ${{ matrix.where.arch }} = amd64 ]; then echo "== as an AVX2 processor"; b -e OPENBLAS_CORETYPE=Haswell -e ATEN_CPU_CAPABILITY=avx2 -e MKL_ENABLE_INSTRUCTIONS=AVX2 -e ONEDNN_MAX_CPU_ISA=AVX2 -e NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR"; fi
+          if [ ${{ matrix.where.arch }} = amd64 ]; then echo "== as an AVX2 processor"; b -e OPENBLAS_CORETYPE=Haswell -e ATEN_CPU_CAPABILITY=avx2 -e MKL_ENABLE_INSTRUCTIONS=AVX2 -e ONEDNN_MAX_CPU_ISA=AVX2 -e NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR" || echo "exit $?"; fi

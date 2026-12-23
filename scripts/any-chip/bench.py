@@ -57,9 +57,9 @@ def build():
     step("run what was built", lambda: sh("zstd-1.5.7/programs/zstd -q -T1 -12 -c data > data.zst && zstd-1.5.7/programs/zstd -dc data.zst | cmp - data && sha256sum data.zst"))
 
 def tests():
-    for m in ("numpy.linalg", "numpy.fft", "numpy.random", "scipy.special"):
+    for m in os.environ["SUITES"].split():
         def f():
-            p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x" if 0 else "-q", "--tb=no", "-rf", "--pyargs", m], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd="/tmp")
+            p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=no", "-rf", "--pyargs", m], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd="/tmp")
             tail = [l for l in p.stdout.splitlines() if l.startswith("FAILED")] + p.stdout.splitlines()[-1:]
             print("  " + "\n  ".join(l[:200] for l in tail[-12:]), flush=True)
             return re.sub(r" in [\d.]+s.*", "", "\n".join(tail)).encode()
