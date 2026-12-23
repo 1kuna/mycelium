@@ -11,8 +11,12 @@ import Testing
 @Suite("Popover snapshots")
 struct PopoverSnapshotTests {
     static func render(_ state: PopoverState, dark: Bool, name: String) throws -> NSBitmapImageRep {
+        try render(PopoverView(state: state, choose: { _ in }, quit: {}), dark: dark, name: name)
+    }
+
+    static func render(_ content: some View, dark: Bool, name: String) throws -> NSBitmapImageRep {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let view = NSHostingView(rootView: PopoverView(state: state, choose: { _ in }, quit: {})
+        let view = NSHostingView(rootView: content
             .background(Color(nsColor: .windowBackgroundColor)))
         view.appearance = appearance
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
@@ -59,6 +63,21 @@ struct PopoverSnapshotTests {
     @Test func notSetUpHasNoControlInUse() throws {
         let rep = try Self.render(PopoverState(phase: .notSetUp, laptop: false), dark: false, name: "not-set-up")
         #expect(Self.greenPixels(rep) == 0)
+    }
+
+    /// Off while a job saves offers a way to stop at once.
+    @Test func stoppingOffersStopNow() throws {
+        let stopping = try Self.render(PopoverState(phase: .stopping, laptop: true, busy: true), dark: false, name: "stopping")
+        let off = try Self.render(.previewOff, dark: false, name: "off")
+        #expect(stopping.size.height > off.size.height + 20)
+    }
+
+    @Test(arguments: [false, true])
+    func enrolling(dark: Bool) throws {
+        let rep = try Self.render(EnrollmentView(code: .constant("K7QM-4XHT-9RWD"), folder: "~/Library/Application Support/Mycelium Worker Data",
+                                                 fleetNearby: true, joining: nil, busy: false, error: nil, chooseFolder: {}, join: {}),
+                                  dark: dark, name: "join")
+        #expect(rep.size.width == PopoverView.width)
     }
 
     @Test func menuBarRing() {
