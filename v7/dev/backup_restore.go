@@ -20,9 +20,17 @@ import (
 )
 
 // RestoreQueueBackup reconstructs a terminal owner's projection in a private
-// member directory. The operator supplies the independently preserved member
+// member directory. A plain queue's backup instead restores
+// queue.db into an empty state directory. The operator supplies the independently preserved member
 // identity and retirement receipt. An existing projection fences restore.
 func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Writer) error {
+	if in, err := os.Open(backup); err != nil {
+		return err
+	} else if h, err := readPlainHeader(in); err == nil {
+		return errors.Join(restorePlain(ctx, in, h, member, out), in.Close())
+	} else {
+		in.Close()
+	}
 	file, record, err := readBackupOwner(member)
 	if err != nil {
 		return err

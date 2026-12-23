@@ -763,7 +763,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	spells := projectIdleSlots(p, q.capacitySpells)
 	err := q.change(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
-		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
+		recordClosedCapacitySpells(w, q.plan.At, p.At, q.capacitySpells, spells)
 		q.settleBuilds(w)
 		var wanted map[outputSource]bool
 		if !q.legacyPlacement && len(p.Starts) != 0 {

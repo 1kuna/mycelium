@@ -282,6 +282,11 @@ func (q *Queue) StartServing() {
 	q.openedAt = q.clock.Now()
 }
 
+// Backup copies one committed state to a new local file and checks it.
+func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
+	return q.db.Backup(ctx, path)
+}
+
 // resolveOpened decides every waiting consumer as the queue opens. A stage
 // imported, or written by an earlier build, whose producer has already
 // finished settles now instead of waiting on it for good.

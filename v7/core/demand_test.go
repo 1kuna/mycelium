@@ -91,6 +91,7 @@ func demandOracle(t *testing.T) *env {
 	e := newEnv(t)
 	e.q.mu.Lock()
 	e.q.planning = true
+	e.q.legacyPlacement = true // the replicated executor plans by the committed rules
 	e.q.cfg.Variants = environment.Variants
 	e.q.cfg.Register = environment.Register
 	e.q.mu.Unlock()

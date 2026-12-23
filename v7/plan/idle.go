@@ -21,7 +21,7 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 	var ledger []contract.IdleSlot
 	var reports []contract.DeviceFit
 	for _, m := range p.machines {
-		if m.memoryUnavailable() {
+		if m.memoryUnavailable() && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
 		slot := func(id string, d *device, idle bool) idleSlot {
@@ -51,12 +51,14 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 			s := &slots[i]
 			opportunity := opportunities[m][s.report.Slot]
 			switch {
+			case m.memoryUnavailable(): // the reading is missing, so no slot can be called idle by mistake
 			case s.ledger.Job != "" && (!s.ledger.Legitimate || !opportunity.Opportunity):
 				ledger = append(ledger, s.ledger)
 			case opportunity.Opportunity:
 				ledger = append(ledger, opportunity)
 			}
-			if s.idle {
+			// Without a memory reading only the reason is worth reporting.
+			if s.idle && (!m.memoryUnavailable() || s.report.Reason != "") {
 				for i := range p.out.Capacity {
 					a := &p.out.Capacity[i]
 					if a.Machine == m.v.ID && slices.Contains(a.Slots, s.report.Slot) {
@@ -112,6 +114,9 @@ func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
 	if best == nil && (s.device == nil || !slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 })) {
 		return
 	}
+	if !j.v.LegacyPlan && j.v.Reason == nil && j.v.Ready && s.roomy(m) {
+		s.report.Reason = contract.NearerIdleReason(s.report.Reason, p.idleReason(s, j, best, physical))
+	}
 	if why := p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID); why != "" {
 		s.addObstacle(j, contract.DeviceConstraint, "", why)
 		return
@@ -124,15 +129,67 @@ func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
 		s.addObstacle(j, contract.DeviceDependency, contract.ReasonUpstream, p.out.Reasons[j.v.ID].Detail)
 	case best == nil:
 		detail := "no variant for " + platform
-		if j.v.PinHost != "" && j.v.PinHost != m.v.ID ||
-			j.v.PinDevice != "" && j.v.PinDevice != s.report.Slot ||
-			j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID) || slices.Contains(j.v.Excluded, m.v.ID) {
+		if j.v.PinnedOff(m.v.ID, s.report.Slot) {
 			detail += "; placement is also restricted"
 		}
 		s.addObstacle(j, contract.DeviceBackend, missingVariant, detail)
 	default:
 		p.inspectFit(s, best, physical)
 	}
+}
+
+// roomy reports a slot with enough left to be worth measuring: an unused
+// device, or a whole core.
+func (s *idleSlot) roomy(m *machine) bool {
+	return s.idle && (s.device != nil || m.cpu >= 1)
+}
+
+// idleReason names what kept ready job j off the slot. r is its best route
+// there, or nil when no variant uses the slot's backend.
+func (p *pass) idleReason(s *idleSlot, j *job, r *route, physical bool) string {
+	if r == nil {
+		return contract.IdleOtherGPU
+	}
+	m := r.m
+	_, runs := m.v.Inventory.Lane(r.v.Target)
+	switch {
+	case !runs:
+		return contract.CapacityVariant
+	case p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "", j.v.PinnedOff(m.v.ID, s.report.Slot):
+		return contract.CapacityPin
+	case r.ruled != "":
+		return contract.IdleRequirement
+	case r.block != nil && r.diskBlocked:
+		return contract.CapacityDisk
+	case r.block != nil && m.startHeld && r.block.Code == contract.ReasonWaitingForRoom:
+		return contract.CapacityMemory
+	case r.block != nil:
+		return r.block.Code
+	case p.limit(j) != "":
+		return contract.ReasonProjectLimit
+	case !physical:
+		switch {
+		case m.slack("ram", nil) < r.host:
+			return contract.CapacityMemory
+		case m.cpu+1e-9 < r.cores:
+			return contract.IdleCores
+		case r.jobSlot && m.jobSlots < 1 && m.v.DarwinCleanupDetail() != "":
+			return contract.CapacityDarwinCleanup
+		}
+		return contract.IdleDevice
+	case r.missing != nil:
+		return contract.ReasonPreparing
+	case r.fence != nil:
+		return contract.ReasonBehindHigher
+	}
+	switch code := p.out.Reasons[j.v.ID].Code; code {
+	case contract.ReasonFasterElsewhere, contract.ReasonPreparing, contract.ReasonReleasing, contract.ReasonRetrying:
+		return code
+	}
+	if s.device != nil && !slices.Contains(r.devices, s.report.Slot) && !slices.Contains(p.opportunityCards(r), s.device) {
+		return contract.ReasonBehindHigher
+	}
+	return contract.IdleSeemedToFit
 }
 
 func (p *pass) inspectFit(s *idleSlot, r *route, physical bool) {
