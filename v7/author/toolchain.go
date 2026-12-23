@@ -28,7 +28,7 @@ var packages = map[string]string{
 	"uv": "uv", "uvx": "uv", "node": "nodejs", "npm": "nodejs", "npx": "nodejs", "pnpm": "pnpm", "yarn": "yarn",
 	"bun": "bun", "deno": "deno", "go": "go", "cargo": "rust", "rustc": "rust", "java": "openjdk", "ruby": "ruby",
 	"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "magick": "imagemagick", "sqlite3": "sqlite", "jq": "jq", "rg": "ripgrep",
-	"pdfinfo": "poppler", "pdftotext": "poppler", "pdftoppm": "poppler",
+	"pdfinfo": "poppler", "pdftotext": "poppler", "pdftoppm": "poppler", "nginx": "nginx",
 	"cmake": "cmake", "ninja": "ninja", "just": "just", "python": "python",
 }
 
@@ -209,7 +209,7 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 		return lock, nil
 	}
 	if _, err := exec.LookPath("pixi"); err != nil {
-		return nil, errors.New("this project uses tools the workers may not have. Install pixi here so Mycelium can lock them, or commit a pixi.toml and pixi.lock that list them")
+		return nil, errors.New("this project uses tools the workers may not have. Install pixi here so Mycelium can lock them, or commit a pixi.toml and pixi.lock that list them, or add --lock none before -- to use only the worker's own tools")
 	}
 	work, err := os.MkdirTemp("", "myce-tools-")
 	if err != nil {
@@ -263,6 +263,7 @@ type suite struct {
 	environment environment
 	targets     []target
 	supplied    []string // generated tools, nil when the project declares its own
+	undeclared  []string // tools the source names that the project's own lock leaves out
 	git         bool
 }
 
@@ -302,6 +303,31 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 			return s, err
 		}
 		s.targets = lockTargets(manifest)
+		var declared struct {
+			Dependencies map[string]any
+			Target       map[string]struct{ Dependencies map[string]any }
+			Feature      map[string]struct{ Dependencies map[string]any }
+		}
+		if err := toml.Unmarshal(manifest, &declared); err != nil {
+			return s, err
+		}
+		for _, group := range []map[string]struct{ Dependencies map[string]any }{declared.Target, declared.Feature} {
+			for _, g := range group {
+				for name := range g.Dependencies {
+					if declared.Dependencies == nil {
+						declared.Dependencies = map[string]any{}
+					}
+					declared.Dependencies[name] = true
+				}
+			}
+		}
+		for _, tool := range slices.Sorted(maps.Keys(tools)) {
+			pkg := packages[tool]
+			if _, err := exec.LookPath(tool); err != nil || pkg == "" || declared.Dependencies[pkg] != nil {
+				continue
+			}
+			s.undeclared = append(s.undeclared, tool+" (package "+pkg+")")
+		}
 	}
 	return s, nil
 }

@@ -75,6 +75,7 @@ type attempt struct {
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
 	saveAdvancedAt  time.Time
+	quiet           quiet
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
@@ -1584,6 +1585,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Setup:           a.rec.Setup,
 		Staging:         a.rec.Staging,
 		StagedBytes:     a.rec.Staged,
+		Quiet:           a.quiet.longest,
 		Peaks:           peaks(a.reading, a.launch.Expected),
 		PeakSamples:     a.reading.HighWater,
 		StartedAt:       a.mainStarted(),

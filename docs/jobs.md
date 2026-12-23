@@ -305,8 +305,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 `myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
-or cancellation, 2 on a usage or API error, 3 on `--timeout` and 4 on
-interruption. A timeout or interruption leaves the jobs running. Resume the
+or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
+interruption and 5 for a hold you need to fix or when only
+[stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 

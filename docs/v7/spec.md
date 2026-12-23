@@ -182,6 +182,12 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   memory or device capacity, rank, an upstream result, or an explicit
   pause. Extension qualification runs on the assigned worker if it is
   needed. A job sends no completion while it is waiting, moving or retrying.
+- **Stalls.** The worker reports how long each running command has shown no
+  CPU, disk, GPU, output or save activity. The queue calls that a stall when
+  it exceeds the longest accepted run of the same project and name times
+  `max(2, 20/n)`, where `n` is the number of those runs it retains. A stall
+  is derived on read, sends nothing and never stops a job. No accepted run,
+  the `interactive` class or an unmeasured GPU means no judgment.
 
 ### 2.3 Files, results and checkpoints
 
@@ -519,8 +525,8 @@ less on stderr, never different stdout.
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
 | `myce portability [--adapter PATH] [--entry NAME] [--extension NAME@VER] [--project P] [--json]` | read-only advice | 0/1 |
-| `myce status [JOB] [--json] [--history] [--sections LIST]` | default: state, one sentence, next action | 0/1 |
-| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 otherwise |
+| `myce status [JOB] [--json] [--history] [--sections LIST]`, `myce status --project P [--since D]` | default: state, one sentence, next action; `--project`: counts, then what failed or stalled | 0/1 |
+| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |

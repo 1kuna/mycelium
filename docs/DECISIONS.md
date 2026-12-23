@@ -58,7 +58,7 @@ approve individual workloads for production or change shared model defaults.
 
 - Owner-fixable launch refusals end the job as failed with the cause and the action to take. Waits for memory, capacity, inventory and rank keep their existing behavior. (MY-75)
 - Check every independent prerequisite available at submission and recheck mutable prerequisites before launch. Return all known submission errors together before queuing. On any terminal failure, send one completion to the submitting agent's registered receiver with the known errors and what to fix. A move, retry or hold that keeps the job alive sends no completion. (MY-75)
-- An agent learns that its work is over in the most token-efficient way: one signal when the entire job finishes, fails, or fails because it stalled. Waiting in the queue is not a stall. No wake per job or per event by default. Detect stalls without hardcoded limits. The method is open ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
+- An agent learns that its work is over in the most token-efficient way: one signal when the entire job finishes, fails, or fails because it stalled. Waiting in the queue is not a stall. No wake per job or per event by default. Detect stalls without hardcoded limits. Method, the implementer's reading rather than Zach's ruling: silence is compared with earlier finished runs of the same job, and a stalled job is reported but keeps running ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
 
 <details><summary>Sources</summary>
 

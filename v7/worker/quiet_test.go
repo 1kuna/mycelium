@@ -1,0 +1,49 @@
+package worker
+
+import (
+	"testing"
+	"time"
+)
+
+// A hung gate kept polling at a trickle of CPU for an hour (#1504). Real
+// but slow work must not look like it.
+func TestQuietTellsPollingFromSlowWork(t *testing.T) {
+	start := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		step func(n *signs) // each second after ten busy ones
+		want time.Duration
+	}{
+		{"no signs at all", func(*signs) {}, time.Minute},
+		{"polling", func(n *signs) { n.cpu += 0.01 }, time.Minute},
+		{"slower computing", func(n *signs) { n.cpu += 0.1 }, 0},
+		{"disk only", func(n *signs) { n.disk++ }, 0},
+		{"GPU only", func(n *signs) { n.devices++ }, 0},
+		{"output only", func(n *signs) { n.output++ }, 0},
+		{"progress file only", func(n *signs) { n.progress = n.at }, 0},
+		{"saving only", func(n *signs) { n.save.Generation++ }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var q quiet
+			n := signs{at: start}
+			q.observe(n)
+			for range 10 {
+				n.at, n.cpu = n.at.Add(time.Second), n.cpu+1
+				q.observe(n)
+			}
+			var got time.Duration
+			for range 60 {
+				n.at = n.at.Add(time.Second)
+				tc.step(&n)
+				got = q.observe(n)
+			}
+			if got != tc.want || q.longest != tc.want {
+				t.Fatalf("quiet for %v, longest %v, want %v", got, q.longest, tc.want)
+			}
+			n.at, n.cpu = n.at.Add(time.Second), n.cpu+1
+			if got := q.observe(n); got != 0 {
+				t.Fatalf("still quiet for %v after working again", got)
+			}
+		})
+	}
+}

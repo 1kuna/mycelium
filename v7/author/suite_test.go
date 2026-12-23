@@ -154,9 +154,9 @@ func TestSuiteTools(t *testing.T) {
 	}
 	// The lock beside the script wins over another one in the repository.
 	pixi := "[workspace]\nplatforms = ['linux-64', 'osx-arm64']\n"
-	dir, _ = checkout(t, map[string]string{"ci/pixi.lock": "a", "ci/pixi.toml": pixi, "qa/env/pixi.lock": "b", "qa/env/pixi.toml": pixi, "qa/run.sh": "git status\n"})
+	dir, _ = checkout(t, map[string]string{"ci/pixi.lock": "a", "ci/pixi.toml": pixi, "qa/env/pixi.lock": "b", "qa/env/pixi.toml": pixi, "qa/run.sh": "git status\nffmpeg -version\n"})
 	s = suiteFor(dir, "bash", "qa/run.sh")
-	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []target{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git {
+	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []target{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git || !slices.Equal(s.undeclared, []string{"ffmpeg (package ffmpeg)"}) {
 		t.Fatalf("declared: %+v", s)
 	}
 	if mac, err := narrowTargets(s.targets, "macos"); err != nil || !slices.Equal(mac, []target{{OS: "darwin", Arch: "arm64"}}) {

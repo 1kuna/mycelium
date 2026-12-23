@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -258,6 +259,10 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve {
 			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")
+		}
+		if missing := cmd.Discovery.Inferred.Undeclared; len(missing) > 0 && !*resolve {
+			fmt.Fprintf(s.err, "Tests can skip or fail without %s. The worker may lack them. Add what the suite needs to %s and run pixi lock.\n",
+				shortList(missing), path.Join(path.Dir(sub.Spec.Environment.LockFile), "pixi.toml"))
 		}
 		if *resolve {
 			applyPriority(&sub.Spec, o)

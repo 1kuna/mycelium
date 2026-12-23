@@ -197,7 +197,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
-	cmd.Discovery.Inferred.Supplied = suite.supplied
+	cmd.Discovery.Inferred.Supplied, cmd.Discovery.Inferred.Undeclared = suite.supplied, suite.undeclared
 	cmd.Discovery.detectedLock = ""
 	if cmd.Lock == "" {
 		cmd.Discovery.detectedLock = e.Environment.LockFile

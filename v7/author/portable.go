@@ -83,6 +83,7 @@ type Discovery struct {
 	} `json:"observed"`
 	Inferred struct {
 		Supplied      []string            `json:"supplied_tools,omitempty"`
+		Undeclared    []string            `json:"undeclared_tools,omitempty"`
 		Tools         []string            `json:"tools,omitempty"`
 		Imports       []string            `json:"imports,omitempty"`
 		UnstagedReads []string            `json:"unstaged_reads,omitempty"`

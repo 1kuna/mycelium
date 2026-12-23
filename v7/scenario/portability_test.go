@@ -49,7 +49,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	if !strings.Contains(strings.Join(j.Portability.Comparisons, " "), impact) {
 		t.Fatalf("submit missing ranked comparison: %v", j.Portability.Comparisons)
 	}
-	id, runLine := call("run", "--project", "beta", "--gpu", "cuda", "--detach", "--", "echo", "hello")
+	id, runLine := call("run", "--project", "beta", "--gpu", "cuda", "--name", "hello", "--detach", "--", "echo", "hello")
 	beta := strings.TrimSpace(id)
 	if strings.Count(runLine, "\n") != 1 || !strings.Contains(runLine, "1 of 3 fleet machines eligible") ||
 		!strings.Contains(runLine, "darwin/arm64/metal") || !strings.Contains(runLine, "linux/amd64/cpu") {
