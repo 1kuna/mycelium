@@ -350,6 +350,8 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`
+	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
+	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
@@ -419,6 +421,28 @@ type OwnerPresence struct {
 	Pause time.Duration `json:"usual_pause,omitempty"`
 }
 
+// DiskUse is what one process tree has moved to and from physical disks.
+type DiskUse struct {
+	ReadBytes    uint64  `json:"read_bytes"`
+	WriteBytes   uint64  `json:"write_bytes"`
+	Reads        uint64  `json:"reads,omitempty"`  // operations, where the kernel counts them
+	Writes       uint64  `json:"writes,omitempty"` // operations, where the kernel counts them
+	StallSeconds float64 `json:"stall_seconds,omitempty"`
+}
+
+func (d *DiskUse) Bytes() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.ReadBytes + d.WriteBytes
+}
+
+// Load is what a machine's shared resources carried, averaged over a time.
+type Load struct {
+	Cores              float64 `json:"cores"`                           // busy CPU cores
+	DiskBytesPerSecond float64 `json:"disk_bytes_per_second,omitempty"` // zero where the host has no counter
+}
+
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
 	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
@@ -427,8 +451,9 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
-	Incomplete bool              `json:"-"`     // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"` // every counter read for the whole run so far
+	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
+	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
+	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
 }
 
 // ---- Learning ----------------------------------------------------------
@@ -495,6 +520,8 @@ type Observation struct {
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
+	Disk        *DiskUse            `json:"disk,omitempty"`
+	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 }
 
