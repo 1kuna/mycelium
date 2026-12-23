@@ -25,7 +25,7 @@ const keptSuffix = ".before-shrink"
 
 // triedSuffix names the file that marks a rebuild that has not succeeded. It
 // spares the next starts from repeating one that fails or kills the process.
-const triedSuffix = ".shrink-tried"
+const triedSuffix = ".rebuild-tried"
 
 // shrink rebuilds a closed database that is mostly waste: pages nothing uses,
 // and change log rows of releases that stored whole rows there. It copies

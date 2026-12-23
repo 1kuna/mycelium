@@ -1478,7 +1478,7 @@ complete: after a crash, while `queue.db.damaged` exists, if a table has no
 index to count its rows by, or while another process reads the database. It also
 does so without free space for twice the rows kept. Damage found by the rebuild
 is handled as described above. An interrupted or failed rebuild leaves the old database
-untouched and `queue.db.shrink-tried` beside it. Starts within the next hour
+untouched and `queue.db.rebuild-tried` beside it. Starts within the next hour
 serve at the old size. A later start after a clean stop tries again; remove
 that file to try sooner.
 
