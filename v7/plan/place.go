@@ -79,6 +79,14 @@ func (p *pass) place(j *job) {
 		}
 	}
 	var preparing *route
+	if i := slices.IndexFunc(routes, func(r *route) bool {
+		return r.missing != nil && r.m.block != nil && r.m.v.StillBuilding(r.missing.Key)
+	}); i >= 0 {
+		preparing, cold = routes[i], nil
+		state := preparing.m.v.Environments[preparing.missing.Key]
+		state.Machine = preparing.m.v.ID
+		p.out.Environments[id] = state
+	}
 	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
 		preparing = p.prewarm(j, cold)
 	}

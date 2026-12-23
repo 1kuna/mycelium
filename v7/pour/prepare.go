@@ -18,6 +18,12 @@ type build struct {
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
 	for _, r := range routes {
+		if r.missing != nil && r.m.block != nil && r.m.v.StillBuilding(r.missing.Key) {
+			state := r.m.v.Environments[r.missing.Key]
+			state.Machine = r.m.v.ID
+			p.out.Environments[j.v.ID] = state
+			return
+		}
 		if r.never != "" || r.trial || r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}

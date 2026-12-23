@@ -1641,6 +1641,12 @@ type Build struct {
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
+// StillBuilding says whether m has key under way but owes a fresh report. Its
+// build goes on meanwhile, so it is no reason to begin another elsewhere.
+func (m *MachineView) StillBuilding(key string) bool {
+	return !m.Silent && m.Off == "" && m.Environments[key].State == EnvironmentBuilding
+}
+
 // Build finds what p wants of key on machine, if anything.
 func (p *Plan) Build(machine, key string) *Build {
 	for _, b := range p.Builds[machine] {

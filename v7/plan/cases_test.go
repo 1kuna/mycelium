@@ -2773,7 +2773,14 @@ func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
 	if e := p.Environments[j.ID]; len(p.Builds) != 0 || e.Machine != open.ID || e.Detail != stopped.Detail {
 		t.Fatalf("while the build waits: %+v, %+v", e, p.Builds)
 	}
-	open.Environments = nil
+	// Nor is a late report a reason to begin again elsewhere.
+	open.Environments = map[string]contract.EnvironmentPreparation{"image": {State: contract.EnvironmentBuilding}}
+	open.Sample.MemoryStale = true
+	p = planChecked(t, snapshot([]contract.MachineView{open, full}, j))
+	if e := p.Environments[j.ID]; len(p.Builds) != 0 || e.Machine != open.ID || e.State != contract.EnvironmentBuilding {
+		t.Fatalf("while a report is due: %+v, %+v", e, p.Builds)
+	}
+	open.Environments, open.Sample.MemoryStale = nil, false
 	if p := planChecked(t, snapshot([]contract.MachineView{open, full}, j)); buildOn(p, open.ID) == nil || buildOn(p, full.ID) != nil {
 		t.Fatalf("the build did not resume where the copy fits: %+v", p.Builds)
 	}
