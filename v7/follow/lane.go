@@ -663,10 +663,12 @@ type use struct {
 	Cause *contract.Cause
 }
 
-// Beside the use file: the worker wants the guest to stand still, and it does.
+// Beside the use file: the worker wants the guest to stand still, and it does,
+// or to give way to the owner's programs.
 const (
 	pauseWanted = ".pause"
 	pausedNow   = ".paused"
+	yieldWanted = ".yield"
 )
 
 type followed struct {
@@ -729,6 +731,11 @@ func (f *followed) Thaw(background bool) error {
 		err = f.held(false)
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
+	}
+	if background {
+		err = errors.Join(err, os.WriteFile(f.file+yieldWanted, nil, 0o600))
+	} else if low := os.Remove(f.file + yieldWanted); !errors.Is(low, os.ErrNotExist) {
+		err = errors.Join(err, low)
 	}
 	return errors.Join(err, f.Process.Thaw(background))
 }

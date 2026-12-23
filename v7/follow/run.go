@@ -162,6 +162,7 @@ type keeper struct {
 	early []order
 	pause func(bool) error // holds the job still
 	said  string           // why the waiting command did not take the result
+	yield func(bool) error // lets the owner's programs go first
 }
 
 func (k *keeper) tell(change func(*use)) {
@@ -258,14 +259,21 @@ func (k *keeper) hear(sig chan os.Signal) {
 	}
 }
 
-// pauses holds the guest while the worker asks for that. Its processors are
-// not this process's, so stopping this one would not stop them.
+// pauses holds the guest and lets others go first, while the worker asks
+// for that. Its processors are not this process's, so doing it to this one
+// isn't enough.
 func (k *keeper) pauses() {
-	for on := false; ; time.Sleep(100 * time.Millisecond) { // a person's machine should feel free at once
+	for on, low := false, false; ; time.Sleep(100 * time.Millisecond) { // a person's machine should feel free at once
 		_, err := os.Stat(k.use + pauseWanted)
 		k.mu.Lock()
-		pause := k.pause
+		pause, yield := k.pause, k.yield
 		k.mu.Unlock()
+		if _, err := os.Stat(k.use + yieldWanted); yield != nil && (err == nil) != low {
+			low = !low
+			if err := yield(low); err != nil {
+				fmt.Fprintln(os.Stderr, "myce: priority:", err)
+			}
+		}
 		if want := err == nil; pause != nil && want != on {
 			if err := pause(want); err != nil {
 				fmt.Fprintln(os.Stderr, "myce: pause:", err)
@@ -371,7 +379,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	defer disk.Close()
 	_ = os.Remove(p.Disk) // it is open where it is needed; its room is free again when that ends
 	k.mu.Lock()
-	k.pause = g.Pause
+	k.pause, k.yield = g.Pause, g.Yield
 	k.mu.Unlock()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)

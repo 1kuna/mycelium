@@ -126,6 +126,9 @@ func (o *Own) Close() { o.g.close() }
 // Pause stops or restarts the guest's processors.
 func (o *Own) Pause(on bool) error { return o.g.pause(on) }
 
+// Yield makes the guest's processors give way to all else here, or not.
+func (o *Own) Yield(on bool) error { return o.g.yield(on) }
+
 // Firecracker starts guests on Linux. It has no folders to share and, without
 // the owner's help, no network, so a guest there gets its files over its socket.
 const Firecracker = "firecracker"

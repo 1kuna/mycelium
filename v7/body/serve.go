@@ -72,6 +72,7 @@ type guest interface {
 	wait()
 	close()
 	pause(on bool) error
+	yield(on bool) error
 }
 
 const (
