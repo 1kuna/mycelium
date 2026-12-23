@@ -2,9 +2,11 @@ package carry
 
 import (
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,4 +24,18 @@ func start(g guestConfig, console io.Writer) (*exec.Cmd, error) {
 	}
 	_ = in
 	return c, c.Start()
+}
+
+// holds pauses the guest while the worker's note is there.
+func holds(note string, vm *os.Process) {
+	for held := false; ; time.Sleep(100 * time.Millisecond) {
+		if _, err := os.Stat(note); (err == nil) != held {
+			held = !held
+			if held {
+				vm.Signal(unix.SIGUSR1)
+			} else {
+				vm.Signal(unix.SIGUSR2)
+			}
+		}
+	}
 }

@@ -46,7 +46,7 @@ func TestARefusedSave(t *testing.T) {
 	for cause, ends := range map[contract.StopCause]bool{contract.StopMove: false, contract.StopOff: false, contract.StopMemory: true, contract.StopCancel: true} {
 		t.Run(string(cause), func(t *testing.T) {
 			h := newHarness(t)
-					h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
 			p := h.runner.proc(0)

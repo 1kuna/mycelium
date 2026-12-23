@@ -140,6 +140,7 @@ const (
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
 	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
+	CheckpointPause         = ".myce-pause"         // worker: a guest outside its job's process tree stops while this is here
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 

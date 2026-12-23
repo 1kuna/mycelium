@@ -125,6 +125,7 @@ func host(stderr io.Writer) (int, error) {
 	gone := make(chan error, 1)
 	go func() { gone <- vm.Wait() }()
 	defer vm.Process.Kill()
+	go holds(filepath.Join(saves, contract.CheckpointPause), vm.Process)
 
 	said := ""
 	var asked time.Time

@@ -161,6 +161,24 @@ func (a *attempt) pausedFor(now time.Time) time.Duration {
 	return a.paused + now.Sub(a.pausedAt)
 }
 
+// hold stops or restarts the tree's processors.
+func (a *attempt) hold(on bool) error {
+	if a.carried() && runtime.GOOS == "darwin" {
+		// macOS runs a guest in a process of its own, so stopping the tree leaves it running.
+		note := filepath.Join(a.dirs.Checkpoint, contract.CheckpointPause)
+		if on {
+			return os.WriteFile(note, nil, 0o600)
+		}
+		if err := os.Remove(note); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if on {
+		return a.proc.Freeze()
+	}
+	return a.proc.Thaw(a.background)
+}
+
 // carried: the command runs whole in the guest, which can freeze it.
 func (a *attempt) carried() bool { return slices.Equal(a.launch.Command, carry.Job) }
 
@@ -194,9 +212,9 @@ func (w *worker) pauseLocked(a *attempt, on bool) {
 		a.phase = contract.PhaseRunning
 		return
 	}
-	if err := a.proc.Freeze(); err != nil {
+	if err := a.hold(true); err != nil {
 		log.Printf("worker: %v: pause: %v", a.ref, err)
-		if err := a.proc.Thaw(a.background); err != nil {
+		if err := a.hold(false); err != nil {
 			log.Printf("worker: %v: resume: %v", a.ref, err)
 		}
 		return
@@ -208,7 +226,7 @@ func (w *worker) thawLocked(a *attempt) {
 	if a.pausedAt.IsZero() {
 		return
 	}
-	if err := a.proc.Thaw(a.background); err != nil {
+	if err := a.hold(false); err != nil {
 		log.Printf("worker: %v: resume: %v", a.ref, err)
 	}
 	a.paused, a.pausedAt = a.pausedFor(w.clock.Now()), time.Time{}

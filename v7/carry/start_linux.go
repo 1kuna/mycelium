@@ -44,3 +44,6 @@ func start(g guestConfig, console io.Writer) (*exec.Cmd, error) {
 	c.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
 	return c, c.Start()
 }
+
+// holds has nothing to do: the guest is in the job's own process tree, and stops with it.
+func holds(string, *os.Process) {}

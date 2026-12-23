@@ -71,6 +71,18 @@ let ends = Ends(), port = Port(), listener = VZVirtioSocketListener()
 vm.delegate = ends
 listener.delegate = port
 (vm.socketDevices[0] as! VZVirtioSocketDevice).setSocketListener(listener, forPort: 6000)
+// The host's pause and run-on. A process that only stops this one would leave the guest running.
+signal(SIGUSR1, SIG_IGN)
+signal(SIGUSR2, SIG_IGN)
+let pause = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main), runOn = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+var held = false
+func settle() {
+  if held && vm.canPause { vm.pause { _ in settle() } } else if !held && vm.canResume { vm.resume { _ in settle() } }
+}
+pause.setEventHandler { held = true; settle() }
+runOn.setEventHandler { held = false; settle() }
+pause.resume()
+runOn.resume()
 vm.start { if case .failure(let e) = $0 { fail("start: \(e)") } }
 Thread.detachNewThread { var b = [UInt8](repeating: 0, count: 64); while read(0, &b, 64) > 0 {}; exit(1) }
 RunLoop.main.run()
