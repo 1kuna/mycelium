@@ -101,6 +101,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		if q.cfg.Watch != nil {
 			q.cfg.Watch(snap, p)
 		}
+		if q.cfg.Show != nil {
+			q.cfg.Show(snap, p, q.obs)
+		}
 	}, hints, nil
 }
 

@@ -39,6 +39,7 @@ type plannerState struct {
 	learned          *learn.State
 	obs              map[int64]contract.Observation
 	estimate         contract.Estimator
+	runs             []contract.Observation // what estimate learned from, in row order
 	observationCount int
 	staging          stagingPages
 	ordered          []contract.WorkerSession // workers this publication gave a new order
@@ -251,7 +252,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 		for _, row := range slices.Sorted(maps.Keys(next.obs)) {
 			rows = append(rows, next.obs[row])
 		}
-		next.estimate = learn.BuildCommitted(next.learned, rows)
+		next.estimate, next.runs = learn.BuildCommitted(next.learned, rows), rows
 		next.observationCount = int(next.learned.Folded) + len(next.obs)
 	}
 	if len(attempts) > 0 {

@@ -1,0 +1,210 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func watchedMachineView(id string, cores int, free float64, running ...contract.RunningAttempt) contract.MachineView {
+	return contract.MachineView{ID: id, Fresh: true, Lending: true, Running: running,
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin"}, LogicalCPUs: cores, RAMBytes: 16 << 30, Devices: []contract.Device{{ID: "metal:0", Platform: "metal", Unified: true}}},
+		Sample:    contract.Sample{At: t0, FreeCPUs: free, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}}
+}
+
+func attempt(job string) contract.RunningAttempt {
+	return contract.RunningAttempt{Ref: contract.AttemptRef{Job: job, Attempt: 1}, StartedAt: t0}
+}
+
+func seePicture(t *testing.T, w *Watch, s contract.Snapshot, p contract.Plan, runs []contract.Observation) picture {
+	t.Helper()
+	w.last.Store(&seen{s, p, runs})
+	w.note()
+	_, plain, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out picture
+	if err := json.Unmarshal(plain, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A computer that goes takes its cores out of the whole, and its note counts
+// only the jobs really seen elsewhere since.
+func TestWatchFollowsWorkOffAComputerThatGoes(t *testing.T) {
+	w := &Watch{}
+	jobs := []contract.JobView{{ID: "a", Entry: "render", State: contract.StateRunning}, {ID: "b", Entry: "render", State: contract.StateRunning}, {ID: "c", Entry: "tests", State: contract.StateQueued}}
+	one, two := watchedMachineView("Kims-Mac-mini.local-459f076b7394", 10, 2, attempt("a"), attempt("b")), watchedMachineView("tower", 8, 8)
+	plan := contract.Plan{Ranked: []string{"c"}, Reasons: map[string]contract.Reason{"c": {Code: contract.ReasonWaitingForRoom}}}
+	p := seePicture(t, w, contract.Snapshot{Now: t0, Machines: []contract.MachineView{one, two}, Jobs: jobs}, plan, []contract.Observation{})
+	if m := p.Machines[0]; m.Name != "Kims Mac mini" || m.Running != 2 || *m.Used != 8 || *m.MemUsed != 4<<30 || m.Graphics[0].Busy != nil {
+		t.Fatalf("machine drawn as %+v", m)
+	}
+	if p.Waiting.Total != 1 || p.Waiting.Next[0].Why != "every computer that can run it is full" || len(p.Notes) != 0 {
+		t.Fatalf("waiting %+v, notes %+v", p.Waiting, p.Notes)
+	}
+
+	one.Silent, one.Fresh = true, false
+	p = seePicture(t, w, contract.Snapshot{Now: t0.Add(10 * time.Second), Machines: []contract.MachineView{one, two}, Jobs: jobs}, plan, []contract.Observation{})
+	if n := p.Notes[0]; n.Kind != "quiet" || n.Jobs != 2 || n.Moved != 0 {
+		t.Fatalf("note %+v", n)
+	}
+	if h := p.History[len(p.History)-1]; h.Cores != 8 || h.Computers != 1 {
+		t.Fatalf("the whole is %+v", h)
+	}
+	if p.Machines[0].Jobs[0].Phase != "lost" || p.Machines[0].Used != nil {
+		t.Fatalf("a silent computer is drawn as working: %+v", p.Machines[0])
+	}
+
+	// Once the queue gives up on it, its old reservations are nobody's work.
+	one.Running[0].Inactive, one.Running[1].Inactive = true, true
+	two.Running = []contract.RunningAttempt{attempt("a")}
+	p = seePicture(t, w, contract.Snapshot{Now: t0.Add(20 * time.Second), Machines: []contract.MachineView{one, two}, Jobs: jobs}, plan,
+		[]contract.Observation{{Job: "b", Machine: "tower", Outcome: contract.OutcomeAccepted, At: t0.Add(15 * time.Second), Run: 5 * time.Second}})
+	if p.Machines[0].Running != 0 || p.Machines[1].Running != 1 {
+		t.Fatalf("a job is drawn on two computers: %+v", p.Machines)
+	}
+	if p.Notes[0].Moved != 2 || p.Done.Today != 1 {
+		t.Fatalf("note %+v, done %+v", p.Notes[0], p.Done)
+	}
+}
+
+// Runs count by when they finished, though a computer long out of touch
+// reports old ones late. Paused jobs and jobs held to one full computer say so.
+func TestWatchCountsLateReportsAndExplainsTiedJobs(t *testing.T) {
+	run := func(job string, ago time.Duration) contract.Observation {
+		return contract.Observation{Job: job, Machine: "tower", Outcome: contract.OutcomeAccepted, At: t0.Add(-ago), Run: time.Second}
+	}
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{watchedMachineView("tower", 8, 0)}, Jobs: []contract.JobView{
+		{ID: "tied", PinHost: "tower", State: contract.StateQueued}, {ID: "only", Allowed: []string{"tower"}, State: contract.StateQueued}, {ID: "off", State: contract.StatePaused}}}
+	full := contract.Reason{Code: contract.ReasonWaitingForRoom, Machine: "tower"}
+	p := seePicture(t, &Watch{}, s, contract.Plan{Reasons: map[string]contract.Reason{"tied": full, "only": full}},
+		[]contract.Observation{run("a", time.Hour), run("late", 30*time.Hour), run("b", time.Minute)})
+	if p.Done.Today != 2 || p.Done.By["tower"] != 2 {
+		t.Errorf("finished %+v", p.Done)
+	}
+	if p.Waiting.Total != 2 || p.Waiting.Paused != 1 || len(p.Waiting.Why) != 1 || p.Waiting.Why[0].Text != "it's tied to tower, which is full" {
+		t.Errorf("waiting %+v", p.Waiting)
+	}
+}
+
+// The saving compares measured runs, and one computer is credited with the
+// most jobs it ever ran at once.
+func TestWatchComparesWithTheQuickestComputerAlone(t *testing.T) {
+	var runs []contract.Observation
+	add := func(machine string, start, run int) {
+		runs = append(runs, contract.Observation{Job: fmt.Sprint(len(runs)), Work: "w", Name: "p/render", Machine: machine, Outcome: contract.OutcomeAccepted,
+			Run: time.Duration(run) * time.Second, At: t0.Add(time.Duration(start+run) * time.Second)})
+	}
+	for i := range 4 { // two at once on a, one at a time on b
+		add("a", i*10, 10)
+		add("a", i*10, 10)
+		add("b", i*10, 10)
+	}
+	b := largestBatch(runs)
+	if b == nil || b.Jobs != 12 || b.Shared != 2 || b.Took != 40 || b.Machine != "a" || b.Alone != 60 || b.Name != "render" {
+		t.Fatalf("batch %+v", b)
+	}
+	if one := largestBatch(runs[:2]); one != nil {
+		t.Fatalf("a saving from one computer: %+v", one)
+	}
+}
+
+func TestWatchNeedsTheFleetTokenAndAnswersOncePerPlan(t *testing.T) {
+	w := &Watch{}
+	h := Handler(&fakeQueue{}, fakeBlobs{}, Options{Token: "secret", Watch: w})
+	get := func(path, tag string, auth bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		if auth {
+			r.SetBasicAuth("myce", "secret")
+		}
+		if tag != "" {
+			r.Header.Set("If-None-Match", tag)
+		}
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, r)
+		return out
+	}
+	for _, path := range []string{"/", "/api/watch"} {
+		if got := get(path, "", false).Code; got != http.StatusUnauthorized {
+			t.Fatalf("%s without the token: %d", path, got)
+		}
+	}
+	if got := get("/api/watch", "", true).Code; got != http.StatusServiceUnavailable {
+		t.Fatalf("before the first plan: %d", got)
+	}
+	w.last.Store(&seen{snap: contract.Snapshot{Now: t0}})
+	first := get("/api/watch", "", true)
+	if first.Code != http.StatusOK || get("/api/watch", first.Header().Get("ETag"), true).Code != http.StatusNotModified {
+		t.Fatal("an unchanged picture was sent twice")
+	}
+	page := get("/", "", true)
+	if page.Code != http.StatusOK || !strings.Contains(page.Header().Get("Content-Security-Policy"), "connect-src 'self'") {
+		t.Fatalf("page %d %v", page.Code, page.Header())
+	}
+	body := strings.ReplaceAll(page.Body.String(), "http://www.w3.org/2000/svg", "")
+	if found := regexp.MustCompile(`(?i)<script[^>]+src|<iframe|@import|url\(|https?://`).FindString(body); found != "" {
+		t.Errorf("the page fetches from outside: %q", found)
+	}
+}
+
+func bigQueue(jobs int) (contract.Snapshot, contract.Plan, []contract.Observation) {
+	s, p := contract.Snapshot{Now: t0}, contract.Plan{Reasons: map[string]contract.Reason{}}
+	for i := range 20 {
+		m := watchedMachineView(fmt.Sprintf("machine-%02d", i), 16, 1)
+		for k := range 12 {
+			id := fmt.Sprintf("run-%02d-%02d", i, k)
+			m.Running = append(m.Running, attempt(id))
+			s.Jobs = append(s.Jobs, contract.JobView{ID: id, Entry: "render", State: contract.StateRunning})
+		}
+		s.Machines = append(s.Machines, m)
+	}
+	var runs []contract.Observation
+	for i := range jobs {
+		id := fmt.Sprintf("job-%05d", i)
+		s.Jobs = append(s.Jobs, contract.JobView{ID: id, Entry: "render", State: contract.StateQueued, Queued: t0})
+		p.Ranked, p.Reasons[id] = append(p.Ranked, id), contract.Reason{Code: contract.ReasonWaitingForRoom}
+		runs = append(runs, contract.Observation{Job: "done-" + id, Work: "w", Name: "p/render", Machine: fmt.Sprintf("machine-%02d", i%20), Outcome: contract.OutcomeAccepted, Run: time.Minute, At: t0.Add(time.Duration(i-jobs) * time.Second)})
+	}
+	return s, p, runs
+}
+
+// What the queue pays inside its lock, and what one picture costs outside it.
+func BenchmarkWatch5000(b *testing.B) {
+	s, p, runs := bigQueue(5000)
+	b.Run("under-the-lock", func(b *testing.B) {
+		w := &Watch{}
+		b.ReportAllocs()
+		for b.Loop() {
+			w.See(s, p, runs)
+		}
+	})
+	b.Run("notebook", func(b *testing.B) {
+		w := &Watch{}
+		w.last.Store(&seen{s, p, runs})
+		for b.Loop() {
+			w.note()
+		}
+	})
+	b.Run("picture", func(b *testing.B) {
+		w := &Watch{}
+		b.ReportAllocs()
+		var plain, zipped []byte
+		for b.Loop() {
+			w.last.Store(&seen{s, p, runs})
+			w.batchLen = 0
+			_, plain, zipped, _ = w.picture()
+		}
+		b.ReportMetric(float64(len(plain)), "bytes")
+		b.ReportMetric(float64(len(zipped)), "zipped-bytes")
+	})
+}
