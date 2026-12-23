@@ -134,26 +134,24 @@ action, `next` points to the job's status. `idle.devices` diagnoses
 unoccupied cards and CPU pools with free cores. A card in use can also appear
 in `idle.slots` when its remaining share can fit more work.
 
-`myce health` labels the fleet's `idle_slot_hours` as current-plan
-estimates. JSON identifies their scope as `idle_slot_hours_scope: current_plan`.
-The separate 24-hour `idle_opportunities_observed` list gives the first and last
-recorded observations in the window for each card or CPU pool on a machine.
-The same slot appears once even when several projects could use it. A slot
-can still appear after demand clears. Project and job identities are omitted
-from these observations. Project-scoped `idle_slot_hours.opportunity`
-continues to summarize that project's recorded spans in the last 24 hours.
+`myce health` adds up idle hours from the queue's records. An hour counts
+when a CPU pool had a whole core free, or a device had no job, while ready
+work waited. A device in use with room to share is left out. `--since` sets
+the length of the period (24 hours by default) and `--until` its end, so two
+calls compare the time before and after a change. Records are kept for 7 days.
+JSON reports the period as `from` and `through`.
 
-The retained planner spells cover opportunities that an author could open
-by adding a compatible variant or relaxing a restrictive pin. They store
-the first and last plans that saw the opportunity. The last timestamp is
-the final observation before a spell closes. The queue also retains job-level block
-observations and attempt times. These records cannot establish continuous
-usable capacity between observations, which decisions missed a feasible
-start, or how much time slots spent busy, held, idle without demand, or
-unobserved. An empty observation list means the queue has no evidence for
-that machine in the window. Historical fleet idle hours require collection
-of slot fit and classification over time, with explicit coverage across
-missing samples and restarts.
+Several jobs can wait for different reasons. Each hour is charged to one, the
+reason nearest to being solved: something Mycelium can clear, then a shortage,
+then a limit or requirement of the job, then a pin, a missing variant and
+finally a job that needs another GPU type. `idle_hours_by_reason` lists them
+for each machine and slot. `seemed_to_fit` means the planner found no reason
+at all, which points at a fault in Mycelium.
+
+`myce health --project PROJECT` reports `project_opportunity_hours`: the
+hours a compatible variant or a relaxed pin would have opened for that
+project. Projects can share an opportunity, so these do not add up to the
+fleet's idle hours.
 
 ## Attempt publication timings
 

@@ -182,6 +182,36 @@ func TestIdleDeviceSeparatesPolicyAndDependenciesFromMissingBackends(t *testing.
 	}
 }
 
+func TestIdleSlotReasonIsTheNearestToSolved(t *testing.T) {
+	big := cpuJob("big", 2, 60)
+	pinned := cpuJob("pinned", 1, 1)
+	pinned.Allowed = []string{"other"}
+	mac := cpuJob("mac", 1, 1)
+	mac.Variants[0].Target.OS, mac.Variants[0].Target.Arch = "darwin", "arm64"
+	other := cardJob("other-gpu", "cuda", 1, 1, 1, 4)
+	blocked := cpuJob("blocked", 1, 1)
+	blocked.Ready = false
+	for _, c := range []struct {
+		name     string
+		jobs     []contract.JobView
+		cpu, gpu string
+	}{
+		{"nothing ready", []contract.JobView{blocked}, "", ""},
+		{"another GPU type", []contract.JobView{other}, "", contract.IdleOtherGPU},
+		{"another system", []contract.JobView{mac}, contract.CapacityVariant, ""},
+		{"pin before variant", []contract.JobView{mac, pinned}, contract.CapacityPin, ""},
+		{"memory before pin", []contract.JobView{mac, pinned, big, other}, contract.CapacityMemory, contract.IdleOtherGPU},
+	} {
+		m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24})
+		holder := cpuJob("holder", 2, 10)
+		run(&m, &holder, t0.Add(-time.Minute))
+		p := planChecked(t, snapshot([]contract.MachineView{m}, append([]contract.JobView{holder}, c.jobs...)...))
+		if got := p.DeviceFits; len(got) != 2 || got[0].Reason != c.cpu || got[1].Reason != c.gpu {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+}
+
 func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
 	holder := cardJob("holder", "xpu", 1, 1, 2, 4)
@@ -201,6 +231,9 @@ func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 	if card.Job != high.ID || len(card.Obstacles) != 2 || card.Obstacles[0].Code != contract.ReasonProjectLimit ||
 		card.Obstacles[1].Kind != contract.DeviceDefect || card.Obstacles[1].Job != high.ID {
 		t.Fatalf("omitted start should name the highest-ranked feasible job: %+v", card)
+	}
+	if card.Reason != contract.IdleSeemedToFit {
+		t.Errorf("a missed start was charged to %q", card.Reason)
 	}
 	if len(ledger) != 2 {
 		t.Fatalf("expected idle and shareable slots: %+v", ledger)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -20,8 +21,14 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := s.q.View(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	from, through, err := healthPeriod(r.URL.Query(), v.At)
 	if err == nil {
-		v.CapacityHistory, err = s.q.CapacityHistory(v.At.Add(-contract.CapacityWindow), v.At)
+		// A spell that ends after the period may have begun inside it.
+		v.CapacityHistory, err = s.q.CapacityHistory(from, v.At)
 	}
 	var webhooks *contract.WebhookFailures
 	if err == nil && project == "" {
@@ -33,7 +40,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	report := healthOf(v, project)
+	report := healthOf(v, project, from, through)
 	report.Webhooks = webhooks
 	if s.o.RecordRetention != nil {
 		state := s.o.RecordRetention()
@@ -44,6 +51,25 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		report.QueueBackup = &state
 	}
 	_ = json.NewEncoder(w).Encode(report)
+}
+
+// healthPeriod reads since (a duration) and until (a time, now by default).
+func healthPeriod(q url.Values, now time.Time) (from, through time.Time, err error) {
+	since, through := contract.HealthWindow, now
+	if text := q.Get("until"); text != "" {
+		if through, err = time.Parse(time.RFC3339, text); err != nil || through.After(now) {
+			return from, through, refusal(http.StatusBadRequest, "health_period_invalid")
+		}
+	}
+	if text := q.Get("since"); text != "" {
+		if since, err = time.ParseDuration(text); err != nil || since <= 0 {
+			return from, through, refusal(http.StatusBadRequest, "health_period_invalid")
+		}
+	}
+	if from = through.Add(-since); from.Before(now.Add(-contract.CapacityWindow)) {
+		return from, through, refusal(http.StatusBadRequest, "health_period_expired")
+	}
+	return from, through, nil
 }
 
 type actionKey struct{ cause, text string }
@@ -119,8 +145,8 @@ func readyProgress(v contract.View, out *contract.HealthReport) {
 	})
 }
 
-func healthOf(v contract.View, project string) contract.HealthReport {
-	out := contract.HealthReport{Pipelines: pipelineStatus(v, project), From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
+func healthOf(v contract.View, project string, from, through time.Time) contract.HealthReport {
+	out := contract.HealthReport{Pipelines: pipelineStatus(v, project), From: from, Through: through, Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {
@@ -135,7 +161,6 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	projects := map[string]string{}
 	if project == "" {
-		out.IdleHoursScope = contract.IdleHoursCurrentPlan
 		for _, alert := range v.Alerts {
 			switch alert.Code {
 			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
@@ -148,26 +173,15 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		for _, d := range v.Plan.DeviceFits {
 			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)
 		}
-		for _, s := range idleSpells(v) {
-			idle := &machine(s.machine).row.Idle
-			switch {
-			case s.defect:
-				idle.Defect += s.hours
-			case s.opportunity:
-				idle.Opportunity += s.hours
-			default:
-				idle.Legitimate += s.hours
-			}
-		}
-		for id, observations := range idleObservations(v, out.From) {
-			machine(id).row.IdleObserved = observations
+		for id, rows := range v.IdleBy(from, through) {
+			machine(id).row.IdleBy = rows
 		}
 	} else {
 		for _, j := range v.Jobs {
 			projects[j.ID] = j.Spec.Project
 		}
-		for id, hours := range v.OpportunityHours(project, out.From) {
-			machine(id).row.Idle.Opportunity = hours
+		for id, hours := range v.OpportunityHours(project, from, through) {
+			machine(id).row.Opportunity = hours
 		}
 	}
 	inScope := func(job, observedProject, cause string) bool {
@@ -175,7 +189,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			(cause == contract.CapacityVariant || cause == contract.CapacityPin)
 	}
 	for _, miss := range v.CapacityHistory {
-		if miss.Slot != "" || miss.At.Before(out.From) || miss.At.After(out.Now) || !inScope(miss.Job, miss.Project, miss.Cause) {
+		if miss.Slot != "" || miss.At.Before(out.From) || miss.At.After(through) || !inScope(miss.Job, miss.Project, miss.Cause) {
 			continue
 		}
 		m := machine(miss.Machine)
@@ -229,7 +243,9 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			continue
 		}
 		m := machine(a.Machine)
-		m.miss(a.Cause, a.Job)
+		if through.Equal(v.At) { // what blocks a job now says nothing about an earlier period
+			m.miss(a.Cause, a.Job)
+		}
 		k := actionKey{a.Cause, a.Action}
 		if m.actions[k] == nil {
 			m.actions[k] = map[string]uint64{}
@@ -267,45 +283,6 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			return cmp.Or(cmp.Compare(a.Cause, b.Cause), cmp.Compare(a.Action, b.Action))
 		})
 		out.Machines = append(out.Machines, m.row)
-	}
-	return out
-}
-
-// Only project opportunity spells carry both a slot and an observation
-// time. Use their recorded endpoints and collapse projects and duplicate
-// open/closed records onto one row per machine and slot. At is the time
-// of the last plan that saw the opportunity, including for a closed spell.
-func idleObservations(v contract.View, from time.Time) map[string][]contract.IdleObservation {
-	byMachine := map[string]map[string]contract.IdleObservation{}
-	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
-		for _, e := range evidence {
-			if e.Project == "" || e.Slot == "" || e.Since.IsZero() || e.At.Before(e.Since) {
-				continue
-			}
-			for _, at := range [...]time.Time{e.Since, e.At} {
-				if at.Before(from) || at.After(v.At) {
-					continue
-				}
-				if byMachine[e.Machine] == nil {
-					byMachine[e.Machine] = map[string]contract.IdleObservation{}
-				}
-				row := byMachine[e.Machine][e.Slot]
-				if row.First.IsZero() || at.Before(row.First) {
-					row.First = at
-				}
-				if at.After(row.Last) {
-					row.Last = at
-				}
-				row.Slot = e.Slot
-				byMachine[e.Machine][e.Slot] = row
-			}
-		}
-	}
-	out := map[string][]contract.IdleObservation{}
-	for id, slots := range byMachine {
-		for _, slot := range slices.Sorted(maps.Keys(slots)) {
-			out[id] = append(out[id], slots[slot])
-		}
 	}
 	return out
 }
