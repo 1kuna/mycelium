@@ -637,6 +637,10 @@ func (m *mac) checkWorkerAccess(ctx context.Context) error {
 		return err
 	}
 	defer run(ctx, "/bin/launchctl", "bootout", domain+"/"+id)
+	// launchd may put off a RunAtLoad job until something asks for it.
+	if _, err := run(ctx, "/bin/launchctl", "kickstart", domain+"/"+id); err != nil {
+		return err
+	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -785,9 +789,12 @@ func Hold(ctx context.Context, c *client.Client, host string) error {
 
 func (m *mac) lending(ctx context.Context, action string, flags ...string) (contract.HostState, error) {
 	var st contract.HostState
-	out, err := m.asUser(ctx, m.Binary, append(append([]string{"host", action}, flags...), m.Host)...)
+	// Retry notices go to standard error, so only standard output is read.
+	cmd := command(ctx, "/usr/bin/sudo", append(append([]string{"-n", "-H", "-u", m.User, m.Binary, "host", action}, flags...), m.Host)...)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
 	if err == nil {
-		err = json.Unmarshal([]byte(out), &st)
+		err = json.Unmarshal(out, &st)
 	}
 	return st, err
 }

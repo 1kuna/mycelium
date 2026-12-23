@@ -63,7 +63,7 @@ func init() {
 }
 
 // summed lists the tables whose rows carry a checksum.
-var summed = slices.DeleteFunc(slices.Clone(sourceTables), func(table string) bool {
+var summed = slices.DeleteFunc(append(slices.Clone(sourceTables), manifests), func(table string) bool {
 	return columns(table, false) == nil
 })
 
@@ -104,7 +104,8 @@ func corruptRow(table, id string) error {
 	return fmt.Errorf("%w: %s row %q does not match its checksum", ErrCorrupt, table, id)
 }
 
-// check remembers the first corruption, from a checksum or from SQLite.
+// check remembers the first error that must stop the queue: corruption, from
+// a checksum or from SQLite, or a commit whose result cannot be read back.
 func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
@@ -113,7 +114,7 @@ func (d *DB) check(err error) error {
 	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
-	if errors.Is(err, ErrCorrupt) && d.damage.CompareAndSwap(nil, &err) {
+	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
 		close(d.damaged)
 	}
 	return err
@@ -126,10 +127,10 @@ func (d *DB) usable() error {
 	return nil
 }
 
-// Damaged closes when the database is found corrupt. Err then says where.
+// Damaged closes when the database can no longer be trusted. Err says why.
 func (d *DB) Damaged() <-chan struct{} { return d.damaged }
 
-// Err is the corruption that stopped this database, if any.
+// Err is the error that stopped this database, if any.
 func (d *DB) Err() error { return d.usable() }
 
 // Verify reads the whole database: its structure, then every row.
@@ -218,7 +219,7 @@ func addChecksums(tx *sql.Tx) error {
 // lockDatabase makes this process the queue's only owner until it exits.
 // The lock is a file of its own: closing any descriptor of the database
 // would drop SQLite's own locks on it.
-func lockDatabase(path string) (*os.File, error) {
+func lockDatabase(path string) (*localfs.HeldLock, error) {
 	real, err := filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
 		real = path
@@ -236,5 +237,5 @@ func lockDatabase(path string) (*os.File, error) {
 		}
 		return nil, err
 	}
-	return lock, nil
+	return &localfs.HeldLock{File: lock}, nil
 }

@@ -953,7 +953,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			e.cfg = e.q.cfg
 			e.reopen()
 			e.q.mu.Lock()
-			e.q.planning = true
+			e.q.planning, e.q.legacyPlacement = true, true
 			e.q.mu.Unlock()
 			peer := workerRound(1)
 			peer.Machine = "peer"
@@ -1135,7 +1135,7 @@ func TestCommandPlanningDevices(t *testing.T) {
 						t.Fatal("spell count")
 					}
 					for _, m := range h.Spells {
-						if m.Since != e.q.capacitySpells[projectSlot{capacitySlot{m.Machine, m.Slot}, m.Project}] {
+						if m.Since != e.q.capacitySpells[projectSlot{capacitySlot{m.Machine, m.Slot}, m.Project, m.Cause}] {
 							t.Fatal("spell start")
 						}
 					}
@@ -1685,6 +1685,30 @@ func TestClosedIdleSpellKeepsLastObservationTime(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected one closed spell in %+v", history)
+	}
+}
+
+func TestIdleReasonSpellRunsUntilThePlanThatChangesIt(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for _, step := range []struct {
+		after  time.Duration
+		reason string
+	}{{0, contract.CapacityMemory}, {3 * time.Second, contract.CapacityMemory}, {4 * time.Second, contract.IdleCores}, {9 * time.Second, ""}} {
+		e.clock.Advance(t0.Add(step.after).Sub(e.clock.Now()))
+		e.q.mu.Lock()
+		publish, err := e.q.local().apply(contract.Plan{At: t0.Add(step.after), DeviceFits: []contract.DeviceFit{{Machine: "worker", Slot: "cpu", Reason: step.reason}}})
+		must(t, err)
+		publish()
+		e.q.mu.Unlock()
+	}
+	end := t0.Add(9 * time.Second)
+	history, err := e.q.CapacityHistory(t0, end)
+	must(t, err)
+	v := contract.View{At: end, CapacityHistory: history}
+	want := []contract.IdleReason{{Slot: "cpu", Reason: contract.IdleCores, Hours: 5.0 / 3600}, {Slot: "cpu", Reason: contract.CapacityMemory, Hours: 4.0 / 3600}}
+	if got := v.IdleBy(t0, end)["worker"]; !slices.Equal(got, want) {
+		t.Fatalf("idle hours %+v, want %+v", got, want)
 	}
 }
 

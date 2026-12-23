@@ -211,7 +211,6 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
-		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
 	if q, ok := n.Queue.(*core.Queue); ok {
@@ -219,6 +218,11 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	}
 	if n.routes == nil || !n.routes.remoteStore() {
 		o.FeedbackDir = state.InboxDir(n.cfg.DB)
+	}
+	if q, ok := n.Queue.(interface {
+		RecordRetentionHealth() contract.RecordRetentionHealth
+	}); ok {
+		o.RecordRetention = q.RecordRetentionHealth
 	}
 	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
 	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)

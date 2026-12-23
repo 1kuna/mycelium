@@ -538,7 +538,10 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 	if j.Dependency != nil {
 		deps = j.Dependency.Files
 	}
-	d := j.Spec.StagingDisk(j.PagedFileBytes, deps, setup)
+	spec := j.Spec
+	shared, files := ownFiles(j)
+	spec.Files = files
+	d := spec.StagingDisk(j.PagedFileBytes, shared, deps, setup)
 	if j.Checkpoint != nil {
 		restore := j.PagedCheckpointBytes
 		for _, f := range j.Checkpoint.Files {
@@ -556,7 +559,7 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 // inputKeys are the input cache keys a job's attempt stages (its uploaded
 // and dependency files, shared inputs and model snapshots).
 func inputKeys(j *store.Job) []string {
-	files := j.Spec.Files
+	shared, files := ownFiles(j)
 	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
 		files = maps.Clone(files)
 		if files == nil {
@@ -564,7 +567,40 @@ func inputKeys(j *store.Job) []string {
 		}
 		maps.Copy(files, j.Dependency.Files)
 	}
-	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	keys := contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	if shared == nil {
+		return keys
+	}
+	if len(keys) == 0 {
+		return shared.Keys()
+	}
+	all := slices.Clone(shared.Keys())
+	for _, key := range keys {
+		if i, ok := slices.BinarySearch(all, key); !ok {
+			all = slices.Insert(all, i, key)
+		}
+	}
+	return all
+}
+
+// ownFiles are the files a job adds to the list it shares with its
+// fan-out, or all its files when one of them takes a shared file's place.
+func ownFiles(j *store.Job) (*contract.SharedFiles, contract.FileManifest) {
+	if j.Common == nil {
+		return nil, j.Spec.Files
+	}
+	replaced := func(files contract.FileManifest) bool {
+		for name := range files {
+			if _, ok := j.Common.Files[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if replaced(j.OwnInputs) || j.Dependency != nil && replaced(j.Dependency.Files) {
+		return nil, j.Spec.Files
+	}
+	return j.Common, j.OwnInputs
 }
 
 // coreReason describes an explicit pause or a pause already recorded by an
@@ -727,7 +763,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	spells := projectIdleSlots(p, q.capacitySpells)
 	err := q.change(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
-		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
+		recordClosedCapacitySpells(w, q.plan.At, p.At, q.capacitySpells, spells)
 		q.settleBuilds(w)
 		var wanted map[outputSource]bool
 		if !q.legacyPlacement && len(p.Starts) != 0 {
@@ -831,6 +867,30 @@ func demandRank(class string) int {
 	return len(demandClasses)
 }
 
+// demand is every cache key live work needs, kept until a job or an
+// extension changes. Its maps are never edited once published, and a
+// version names one set of keys for this queue process.
+type demand struct {
+	version string
+	live    map[string]string // what jobs need
+	needed  map[string]string // live, and what registered extensions keep
+	stale   bool
+}
+
+func (q *Queue) currentDemand() demand {
+	if q.demand.version != "" && !q.demand.stale {
+		return q.demand
+	}
+	var live map[string]string
+	needed := q.collectDemand(true, func(jobs map[string]string) { live = maps.Clone(jobs) })
+	version := q.demand.version
+	if version == "" || !maps.Equal(needed, q.demand.needed) {
+		version = newID()
+	}
+	q.demand = demand{version: version, live: live, needed: needed}
+	return q.demand
+}
+
 func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]string)) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {
@@ -844,12 +904,26 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 			protected[digest] = true
 		}
 	}
+	type group struct{ inputs, class string }
+	walked := map[group]bool{} // pieces share a manifest and a class
 	for _, j := range q.jobs {
 		if !needsInputs(j.State) {
 			continue
 		}
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
 			protected[j.Spec.ExtensionDigest] = true
+		}
+		if j.Inputs != "" {
+			g := group{j.Inputs, j.Spec.Class}
+			if !walked[g] {
+				walked[g] = true
+				for _, k := range j.Common.Keys() {
+					need(k, j.Spec.Class)
+				}
+			}
+			own := *j
+			own.Common, own.Spec.Files = nil, j.OwnInputs
+			j = &own
 		}
 		for _, k := range inputKeys(j) {
 			need(k, j.Spec.Class)
