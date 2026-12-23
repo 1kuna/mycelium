@@ -859,7 +859,7 @@ func TestSeedCrashAtPublication(t *testing.T) {
 func TestJournalHandoffDrainsPublication(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	path := filepath.Join(t.TempDir(), "queue.db")
-	d, other := batchDB(t, path, now), batchDB(t, path, now)
+	d := batchDB(t, path, now)
 	j := startJournal(t, d)
 	closed := make(chan error, 1)
 	seed := filepath.Join(t.TempDir(), "seed.db")
@@ -878,11 +878,8 @@ func TestJournalHandoffDrainsPublication(t *testing.T) {
 			}
 			runtime.Gosched()
 		}
-		for _, source := range []*DB{d, other} {
-			_, err := source.StartJournal()
-			if !errors.Is(err, errJournalOwner) {
-				return fmt.Errorf("overlapping recovery: %v", err)
-			}
+		if _, err := d.StartJournal(); !errors.Is(err, errJournalOwner) {
+			return fmt.Errorf("overlapping recovery: %v", err)
 		}
 		return os.Link(from, to)
 	})

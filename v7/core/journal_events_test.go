@@ -35,9 +35,10 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	path := filepath.ToSlash(e.cfg.DB)
 	name := "observe_change_" + newID()
 	started, release := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool // opening checks every row; that is not the read to pause
 	var reads atomic.Int64
 	sqlite.MustRegisterScalarFunction(name, 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		if reads.Add(1) == 1 {
+		if armed.Load() && reads.Add(1) == 1 {
 			close(started)
 			select {
 			case <-release:
@@ -52,11 +53,12 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 			return nil
 		}
 		_, err := conn.ExecContext(context.Background(), `PRAGMA query_only=OFF;
-			CREATE TEMP VIEW changes AS SELECT rowid AS rowid,seq,n,at,tbl,id,op,`+name+`(data) AS data FROM main.changes;
+			CREATE TEMP VIEW changes AS SELECT rowid AS rowid,seq,n,at,tbl,id,op,`+name+`(data) AS data,sum FROM main.changes;
 			PRAGMA query_only=ON`, nil)
 		return err
 	})
 	e.reopen()
+	armed.Store(true)
 	q := e.q
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()

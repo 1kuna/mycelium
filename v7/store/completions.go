@@ -174,9 +174,12 @@ func (t *Tx) CompletionHeads(now time.Time, retention time.Duration) ([]Completi
 		if row == 0 {
 			continue
 		}
-		var rawJob, rawOutcome []byte
-		if err := t.tx.QueryRow(`SELECT j.data, d.data FROM completion_deliveries d
-			JOIN jobs j ON j.id = d.id WHERE d.rowid = ?`, row).Scan(&rawJob, &rawOutcome); err != nil {
+		rawOutcome, err := t.row(CompletionDeliveries, "rowid = ?", row)
+		if err != nil {
+			return nil, next, err
+		}
+		rawJob, err := t.row(Jobs, "id = (SELECT id FROM completion_deliveries WHERE rowid = ?)", row)
+		if err != nil {
 			return nil, next, err
 		}
 		var head CompletionHead
