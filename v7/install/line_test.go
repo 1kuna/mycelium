@@ -15,19 +15,28 @@ import (
 	"time"
 
 	"mycelium/v7/client"
+	"mycelium/v7/contract"
 )
 
 var printedLine = regexp.MustCompile(`curl .* \| sh -s ([0-9]{8})`)
 
 // lineServer is a queue whose program is a script that says how it was run.
 func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, string) {
-	q, srv, pin := attachServer(t)
-	exe := filepath.Join(t.TempDir(), "myce")
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"ran: $*\"\n"), 0o755); err != nil {
+	id, pin, err := testIdentity(IdentityPath(t.TempDir()))
+	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := PublicKey(srv.TLS.Certificates[0])
+	served, key, err := ServeIdentity(id)
 	if err != nil {
+		t.Fatal(err)
+	}
+	q := &attachQueue{kv: map[string][]byte{}}
+	srv := httptest.NewUnstartedServer(AttachHandler(q, pin, nil, nil))
+	srv.TLS = served
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	exe := filepath.Join(t.TempDir(), "myce")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"ran: $*\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
@@ -38,7 +47,7 @@ func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, s
 	}
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })
 	srv.Config.Handler = mux
-	c, err := client.New(client.Config{Queue: srv.URL, Token: "t", HTTP: srv.Client()})
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "t", HTTP: &http.Client{Transport: contract.PinnedTransport(pin)}})
 	if err != nil {
 		t.Fatal(err)
 	}

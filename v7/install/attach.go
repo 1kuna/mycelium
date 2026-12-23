@@ -681,7 +681,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	}
 	if prev.Queue != "" {
 		if !prev.Attached || !detached(ctx, l) {
-			return errors.New("this computer is already attached. Run the line on the new one (myce uninstall takes this one out)")
+			return errors.New("this computer is already attached. Run the line on the new one (" + commandHere() + " uninstall takes this one out)")
 		}
 		// Its owner detached it. What is left here is only its own.
 		if err := l.end(ctx); err != nil {
@@ -762,17 +762,23 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" {
-		if u, err := user.Current(); err == nil {
-			if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil && Service(ctx, "loginctl", "enable-linger") != nil {
-				fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
-			}
-		}
-		if !slices.Contains(inv.Sandbox, "bwrap") {
-			fmt.Fprintf(stderr, "It can't take jobs that bring their own Python packages until bubblewrap works here. Set that up once: %s\n", bubblewrapHelp)
+	stayOn(ctx, stderr)
+	for _, d := range inv.Devices {
+		if d.Fault == "driver_unavailable" {
+			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", strings.ToUpper(d.Platform))
+			break
 		}
 	}
-	return s.firstWork(ctx, stdout)
+	if runtime.GOOS == "linux" {
+		if !slices.Contains(inv.Sandbox, "bwrap") {
+			fmt.Fprintf(stderr, "Jobs that bring their own Python packages go to other computers until you set up bubblewrap here: %s\n", bubblewrapHelp)
+		}
+	}
+	if err := s.firstWork(ctx, stdout); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "To take it out again: %s uninstall\n", commandHere())
+	return err
 }
 
 const bubblewrapHelp = "https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#optional-administrator-action-per-host-apparmor-user-namespaces"
@@ -805,6 +811,18 @@ func (l Layout) takeBack(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// stayOn keeps a Linux user's services running after they log out.
+func stayOn(ctx context.Context, stderr io.Writer) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if u, err := user.Current(); err == nil {
+		if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil && Service(ctx, "loginctl", "enable-linger") != nil {
+			fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
+		}
+	}
 }
 
 // goodbye bounds how long leaving waits for a queue that doesn't answer:

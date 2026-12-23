@@ -288,12 +288,13 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
+	var joiningTLS *tls.Config
 	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
 		door := install.Door{}
 		if door.Port, err = net.LookupPort("tcp", port); err != nil {
 			return err
 		}
-		if door.Key, err = install.PublicKey(cert); err != nil {
+		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
 		}
 		o.Line = install.LineHandler(q.Queue, door, exe)
@@ -328,7 +329,7 @@ func queueRole(args []string) error {
 		go serve(plain)
 	}
 	if joining != nil {
-		go serve(tls.NewListener(joining, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		go serve(tls.NewListener(joining, joiningTLS))
 		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
 			defer unadvertise()
 		} else {

@@ -13,6 +13,8 @@ package install
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -27,6 +29,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
@@ -48,17 +51,48 @@ const (
 // Door is where new computers reach this queue.
 type Door struct {
 	Port int    `json:"port"`
-	Key  string `json:"key"` // curl's --pinnedpubkey
+	Key  string `json:"key"` // for curl --pinnedpubkey
 }
 
-// PublicKey is the queue identity's key as curl pins it.
-func PublicKey(c tls.Certificate) (string, error) {
-	leaf, err := x509.ParseCertificate(c.Certificate[0])
+// ServeIdentity is how the queue presents itself to new computers, and the
+// keys curl may accept. Myce itself knows the queue by its Ed25519 identity.
+// The curl on a Mac can't use that kind of key, and neither can browsers, so
+// they get a P-256 key that lasts as long as this process.
+func ServeIdentity(id tls.Certificate) (*tls.Config, string, error) {
+	leaf, err := x509.ParseCertificate(id.Certificate[0])
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	return "sha256//" + base64.StdEncoding.EncodeToString(sum[:]), nil
+	keys := curlKey(leaf.RawSubjectPublicKeyInfo)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{id}}
+	if leaf.PublicKeyAlgorithm != x509.Ed25519 {
+		return cfg, keys, nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, id.PrivateKey)
+	if err != nil {
+		return nil, "", err
+	}
+	public, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return nil, "", err
+	}
+	common := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if slices.Contains(hello.SignatureSchemes, tls.Ed25519) {
+			return nil, nil // cfg itself
+		}
+		return common, nil
+	}
+	return cfg, keys + ";" + curlKey(public), nil
+}
+
+func curlKey(public []byte) string {
+	sum := sha256.Sum256(public)
+	return "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // LineHandler serves the script and the program. exe is this queue's own
@@ -220,7 +254,7 @@ func approveOne(ctx context.Context, c *client.Client, code string, w pendingCom
 	if err := c.Call(ctx, http.MethodPost, routeAttachApprove, req, &out); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(stdout, "Attached: %s. See it work: myce watch\n", out["attached"])
+	_, err := fmt.Fprintf(stdout, "Attached: %s. See it work: %s watch\n", out["attached"], commandHere())
 	return err
 }
 
@@ -256,4 +290,26 @@ func isMember(ctx context.Context) bool {
 	l.Role = "queue"
 	_, err = os.Stat(l.Config())
 	return err == nil
+}
+
+// commandHere is how to run the installed myce from this shell: a Mac doesn't
+// look in ~/.local/bin by itself.
+func commandHere() string {
+	l, err := localLayout("", "worker")
+	if err != nil {
+		return "myce"
+	}
+	if found, err := exec.LookPath("myce"); err == nil && sameFile(found, l.Command()) {
+		return "myce"
+	}
+	if _, err := os.Stat(l.Command()); err == nil {
+		return "~/.local/bin/myce"
+	}
+	return "myce"
+}
+
+func sameFile(a, b string) bool {
+	x, err := os.Stat(a)
+	y, err2 := os.Stat(b)
+	return err == nil && err2 == nil && os.SameFile(x, y)
 }
