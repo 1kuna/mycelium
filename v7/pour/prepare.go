@@ -116,7 +116,7 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
+	case m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
 		return false
 	}
 	if other := contract.OtherPreparation(v.Environments, r.missing.Key); other != "" {

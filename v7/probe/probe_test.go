@@ -2,9 +2,6 @@ package probe
 
 import (
 	"context"
-	"fmt"
-	"math/bits"
-	"os"
 	goruntime "runtime"
 	"slices"
 	"testing"
@@ -175,36 +172,26 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	}
 }
 
-func TestOSWarningHoldsStartsOnlyWhereItMeansNoRoom(t *testing.T) {
-	linux := goruntime.GOOS == "linux"
-	if noStartRoom(false, true) || !noStartRoom(true, true) || noStartRoom(true, false) == linux {
-		t.Fatal("a Linux stall must hold starts only where a CUDA context has no room; other warnings hold everywhere")
+// Putting a block together can take the kernel tens of milliseconds, so a
+// machine without one doesn't spend its time asking.
+func TestGPUBlockIsAskedForSparingly(t *testing.T) {
+	now, asked, has := t0(), 0, 0
+	var g gpuBlockReading
+	read := func() bool {
+		return g.missing(func() time.Time { return now }, func(int) int { asked++; now = now.Add(20 * time.Millisecond); return has })
+	}
+	if !read() || !read() || asked != 1 {
+		t.Fatalf("asked %d times at once, or found a block", asked)
+	}
+	has = 1
+	now = now.Add(199 * time.Millisecond)
+	if !read() || asked != 1 {
+		t.Fatal("asked again too soon")
+	}
+	now = now.Add(time.Millisecond)
+	if read() || asked != 2 {
+		t.Fatal("did not find the block that came back")
 	}
 }
 
-// A new context needs one large free block. How much is free in smaller ones,
-// or in a zone the driver can't use, does not help it.
-func TestContextNeedsOneLargeFreeBlock(t *testing.T) {
-	order := bits.Len(uint(contextBlock/os.Getpagesize())) - 1 // the smallest block that is enough
-	zone := func(name string, largest int) string {
-		s := "Node 0, zone " + name
-		for i := range 14 {
-			s += fmt.Sprintf(" %6d", max(0, 1+largest-i)*4000)
-		}
-		return s + "\n"
-	}
-	for _, tc := range []struct {
-		name, blocks string
-		fits         bool
-	}{
-		{"large enough", zone("DMA", 2) + zone("Normal", order), true},
-		{"larger", zone("Normal", order+2), true},
-		{"plenty, all small", zone("Normal", order-1), false},
-		{"large only where the driver can't go", zone("DMA", 13) + zone("Normal", order-1), false},
-		{"unknown", "", false},
-	} {
-		if contextFits([]byte(tc.blocks)) != tc.fits {
-			t.Errorf("%s: want %t from\n%s", tc.name, tc.fits, tc.blocks)
-		}
-	}
-}
+func t0() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }

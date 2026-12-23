@@ -452,6 +452,28 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
+	for _, planner := range []string{"", "pour"} {
+		t.Run("a GPU job waits for a large piece of RAM and others don't "+planner, func(t *testing.T) {
+			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+			f := newFleet(t, unified)
+			f.planner = planner
+			f.restart()
+			m := f.machine("unified-a")
+			m.noGPUBlock = true
+			m.checkin()
+			card, plain := f.submit(gpu("card", 20)), f.submit(sized(command("plain"), 1))
+			f.until("the plain command starts", m.runsAny(plain.ID))
+			for range 8 {
+				f.step()
+			}
+			if j := f.job(card.ID); j.Attempt != 0 || j.State != contract.StateQueued || j.Hold == nil || !strings.Contains(j.Hold.Detail, contract.NoGPUBlockDetail) {
+				t.Fatalf("GPU job: attempt %d, state %s, hold %+v", j.Attempt, j.State, j.Hold)
+			}
+			m.noGPUBlock = false
+			f.until("the GPU job starts", m.runsAny(card.ID))
+		})
+	}
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}

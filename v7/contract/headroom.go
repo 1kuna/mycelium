@@ -15,6 +15,9 @@ var ErrLaunchRAM = &CauseError{Cause: Cause{
 	Reason:     "current RAM readings do not confirm room for the reservation",
 }}
 
+// NoGPUBlockDetail is what a GPU job waits for on a machine with NoGPUBlock.
+const NoGPUBlockDetail = "the RAM its GPU shares is in pieces too small to start GPU work: the worker keeps asking the kernel to join them"
+
 // DetailCacheNotFreed marks a reservation that still lacked RAM after the
 // worker gave back its own file cache for it.
 const DetailCacheNotFreed = "cache_not_freed"

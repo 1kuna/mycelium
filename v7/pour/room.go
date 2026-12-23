@@ -33,7 +33,7 @@ type machine struct {
 	empty   int64 // RAM there would be with none of this work there
 	short   bool  // memory is at the reserve
 	under   bool  // and below it
-	stalled bool  // its memory stalls, though it is not at the reserve
+	noBlock bool  // its RAM has no piece large enough for a new GPU context
 	tight   bool  // too short of something for any start until work leaves
 	coming  int64 // RAM kept for work on its way here
 	lagged  bool  // the reading still includes an attempt that has gone
@@ -124,8 +124,8 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.stalled = m.stalled || pl.Stalled()
-		m.tight = m.tight || pl.BlocksStart() && !pl.Stalled()
+		m.noBlock = m.noBlock || pl.NoGPUBlock
+		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
 		d := &v.Inventory.Devices[i]
@@ -639,21 +639,10 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	return false
 }
 
-// stalls says whether a memory stall there holds r now. It holds what would
-// add to it: work that doesn't fit in RAM that is wholly free, and all work
-// for a unified CUDA card, whose driver has failed to allocate during stalls
-// whatever was free (#3812). A job of unknown size counts at its guess here;
-// bears still keeps what serves someone safe from it turning out large.
-func (m *machine) stalls(r *route) bool {
-	return m.stalled && (r.ram > m.bare() || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
-}
-
-// forBuilds is the RAM a new build may use.
-func (m *machine) forBuilds() int64 {
-	if m.stalled {
-		return m.bare()
-	}
-	return m.free("ram", nil)
+// noContext says whether r would find no room for its GPU context. A job that
+// starts then fails, however much RAM is free in smaller pieces (#3812).
+func (m *machine) noContext(r *route) bool {
+	return m.noBlock && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
 // bare is the RAM that is free without freeing any cache.

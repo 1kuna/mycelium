@@ -835,6 +835,12 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 	return false
 }
 
+// noContext says whether d could not start more GPU work for want of one
+// large enough piece of RAM. Work that leaves need not bring one back.
+func (m *machine) noContext(d *device) bool {
+	return d.d.UnifiedCUDA() && slices.ContainsFunc(m.v.Sample.Pools, func(p contract.Pool) bool { return p.NoGPUBlock })
+}
+
 // A resend or local launch is already in holders and charged to slack.
 func (m *machine) heldCUDAFits(devices []string) bool {
 	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
@@ -852,6 +858,9 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
+	if m.noContext(d) {
+		return false
+	}
 	for _, h := range m.holders {
 		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
 			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {

@@ -263,6 +263,9 @@ type Pool struct {
 	// The part of ReclaimableBytes that is the worker's own file cache. The
 	// worker frees what a shared CUDA launch needs of it before the launch.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
+	// NoGPUBlock is a unified CUDA host whose RAM has no piece large enough
+	// for a new GPU context, and whose kernel could not put one together.
+	NoGPUBlock bool `json:"no_gpu_block,omitempty"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
@@ -345,13 +348,6 @@ func (p Pool) AtAdmissionReserve() bool {
 // room through Pressure and answers only to AtAdmissionReserve.
 func (p Pool) BlocksStart() bool {
 	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
-}
-
-// Stalled reports a memory stall on a machine that also measured how much RAM
-// is wholly free. The kernel stalls to free cache or join pages too, so the
-// stall alone is no shortage. Where nothing measured that, BlocksStart decides.
-func (p Pool) Stalled() bool {
-	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
 }
 
 // Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.

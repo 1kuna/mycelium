@@ -16,7 +16,7 @@ func (w *worker) setupLimitLocked() int {
 	s := w.sample
 	ram := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 	if w.memoryFailed || w.diskFailed || s.MemoryStale || s.DiskStale ||
-		ram >= 0 && s.Pools[ram].BlocksStart() && !s.Pools[ram].Stalled() ||
+		ram >= 0 && s.Pools[ram].BlocksStart() ||
 		slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 			return v.StateRoot && (v.WritesUnpaired || v.RoomBytes == 0)
 		}) {

@@ -797,7 +797,6 @@ func (r *cacheRunner) FreeCache(_ context.Context, n uint64) error {
 		s.Pools = slices.Clone(s.Pools)
 		s.Pools[0].ReclaimableBytes -= got
 		s.Pools[0].ReleasableBytes -= got
-		s.Pools[0].Pressure = true // a stall while freeing must not hold the launch it is for
 	})
 	if got < n {
 		return errors.New("resource temporarily unavailable")
@@ -853,6 +852,60 @@ func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
 				t.Fatalf("offers %d GiB afterwards, want %d", got/gib, tt.offered)
 			}
 		})
+	}
+}
+
+type blockRunner struct {
+	*fakeRunner
+	free int
+}
+
+func (r *blockRunner) GPUBlocks(n int) int { return min(n, r.free) }
+
+// Each GPU context takes one block. Jobs that start together must not count on
+// the same one, and one that computes has already taken its own.
+func TestGPULaunchNeedsItsOwnBlock(t *testing.T) {
+	h := newHarness(t)
+	runner := &blockRunner{fakeRunner: h.runner}
+	h.w.cfg.Runner = runner
+	h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 << 30, FreeBytes: 72 << 30, ReserveBytes: 4 << 30}}
+	})
+	h.w.observe(h.ctx, false)
+	add := func(ref contract.AttemptRef, devices ...string) *attempt {
+		d := start(ref)
+		d.Launch.Expected["ram"], d.Launch.Devices = 4<<30, devices
+		a := &attempt{ref: ref, launch: *d.Launch, launchCtx: h.ctx}
+		h.w.mu.Lock()
+		h.w.attempts[ref] = a
+		h.w.mu.Unlock()
+		t.Cleanup(func() { h.w.mu.Lock(); delete(h.w.attempts, ref); h.w.mu.Unlock() })
+		return a
+	}
+	a, peer := add(ref1, "cuda:0"), add(contract.AttemptRef{Job: "peer", Attempt: 1}, "cuda:0")
+	plain := add(contract.AttemptRef{Job: "plain", Attempt: 1})
+	peer.proc, peer.phase = &fakeProc{}, contract.PhaseRunning
+	for _, tc := range []struct {
+		name   string
+		a      *attempt
+		free   int
+		worked uint64 // how far the peer's GPU counter has moved
+		starts bool
+	}{
+		{"none left", a, 0, 1, false},
+		{"one, and the peer has its own", a, 1, 1, true},
+		{"one, which the peer may take", a, 1, 0, false},
+		{"one each", a, 2, 0, true},
+		{"no GPU", plain, 0, 0, true},
+	} {
+		h.w.mu.Lock()
+		runner.free, peer.reading.DeviceWork = tc.free, tc.worked
+		h.w.mu.Unlock()
+		h.w.findGPUBlock(h.ctx, tc.a)
+		if err := h.w.admitStart(tc.a); (err == nil) != tc.starts || err != nil && !causeOf(err, "").ReservationSuperseded() {
+			t.Errorf("%s: %v, want it to start: %t", tc.name, err, tc.starts)
+		}
 	}
 }
 
