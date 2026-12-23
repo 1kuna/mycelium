@@ -463,6 +463,7 @@ and after each worker update. It keeps:
 - Remote Login, Screen Sharing and Wi-Fi on;
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
+- Spotlight indexing and Apple's search and photo analysis off;
 - the job accounts, the worker service and the helper's own release.
 
 `myce dedicate --status` lists each item. `myce status` shows a machine that

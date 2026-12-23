@@ -47,9 +47,10 @@ const (
 	loginWindow  = "/Library/Preferences/com.apple.loginwindow.plist"
 	localNetwork = "/Library/Preferences/com.apple.network.local-network.plist"
 	updates      = "/Library/Preferences/com.apple.SoftwareUpdate.plist"
-	fullDisk     = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
-	interval     = 5 * time.Minute
-	restartHold  = "Restarting to apply macOS settings"
+	// macOS 27.3 dropped the link that opened Full Disk Access directly.
+	privacy     = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+	interval    = 5 * time.Minute
+	restartHold = "Restarting to apply macOS settings"
 
 	// Command is the hidden first argument of this package's entry points.
 	Command = "__machine"
@@ -301,7 +302,7 @@ func (m *mac) items(ctx context.Context) []Item {
 				return errors.New("FileVault is on, so this Mac stops at a password screen whenever it starts")
 			}
 			return nil
-		}, Person: "Turn FileVault off in System Settings > Privacy & Security", Pane: "x-apple.systempreferences:com.apple.preference.security?FileVault"},
+		}, Person: "Turn FileVault off in System Settings > Privacy & Security", Pane: privacy},
 		{Name: "automatic login", Check: m.checkLogin, Repair: func(ctx context.Context) error {
 			// Without a working saved password only the person can fix it.
 			password, err := savedLogin()
@@ -364,7 +365,36 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/bin/defaults", "write", updates, "AutomaticallyInstallMacOSUpdates", "-bool", "false")
 			return err
 		}},
-		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: fullDisk},
+		{Name: "no search index", Check: func(ctx context.Context) error {
+			out, err := run(ctx, "/usr/bin/mdutil", "-a", "-s")
+			if err == nil && strings.Contains(out, "Indexing enabled") {
+				err = errors.New("Spotlight indexes the files jobs write")
+			}
+			return err
+		}, Repair: func(ctx context.Context) error {
+			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
+			return err
+		}},
+		{Name: "no search or photo analysis", Check: func(ctx context.Context) error {
+			out, err := run(ctx, "/bin/launchctl", "print-disabled", "gui/"+m.uid)
+			if err != nil {
+				return err
+			}
+			for _, id := range analysis {
+				if !strings.Contains(out, `"`+id+`" => disabled`) {
+					return errors.New(id + " is on")
+				}
+			}
+			return nil
+		}, Repair: func(ctx context.Context) error {
+			for _, id := range analysis {
+				if _, err := run(ctx, "/bin/launchctl", "disable", "gui/"+m.uid+"/"+id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: privacy},
 		{Name: "worker service", Check: func(ctx context.Context) error {
 			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
 			return err
@@ -380,7 +410,7 @@ func (m *mac) items(ctx context.Context) []Item {
 	if jobAccounts(ctx) != nil {
 		// Creating them edits the at and cron lists, which macOS protects.
 		list = append(list, Item{Name: "helper's Full Disk Access", Check: func(context.Context) error { return diskAccess() },
-			Person: addAccess + "job-helper", Pane: fullDisk})
+			Person: addAccess + "job-helper", Pane: privacy})
 	}
 	list = append(list, Item{Name: "job accounts", Check: jobAccounts, Repair: m.provisionJobs})
 	if _, err := os.Stat("/Applications/Xcode.app"); err == nil {
@@ -395,6 +425,12 @@ func (m *mac) items(ctx context.Context) []Item {
 	}
 	return list
 }
+
+// analysis lists the Apple services that spend real time studying a user's
+// files and photos. macOS won't stop a running one, so turning them off
+// takes effect at the next start, which is soon enough.
+var analysis = []string{"com.apple.corespotlightd", "com.apple.spotlightknowledged", "com.apple.spotlightknowledged.importer",
+	"com.apple.spotlightknowledged.updater", "com.apple.mediaanalysisd", "com.apple.photoanalysisd"}
 
 func jobAccounts(context.Context) error {
 	for _, path := range []string{support + "/job-pool", support + "/job-leases", support + "/job-scheduler-policy"} {
@@ -807,6 +843,10 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	do("/usr/bin/defaults", "delete", loginWindow, "autoLoginUser")
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
+	do("/usr/bin/mdutil", "-a", "-i", "on")
+	for _, id := range analysis {
+		do("/bin/launchctl", "enable", "gui/"+m.uid+"/"+id)
+	}
 	for _, path := range []string{loginSecret, localNetwork, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
