@@ -190,8 +190,10 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 			return
 		}
 		if raw, err := q.Setting(r.Context(), contract.SettingRelease); err == nil && len(raw) > 0 {
-			inv.Release = new(Release)
-			json.Unmarshal(raw, inv.Release)
+			var r Release
+			if json.Unmarshal(raw, &r) == nil && len(r.Targets) > 0 { // this queue runs it
+				inv.Release = &r
+			}
 		}
 		reply(w, inv)
 	})
