@@ -150,8 +150,11 @@ func (m *Memory) Short(p contract.Pool) bool {
 }
 
 // Gone reports that running jobs could take all that is left before the
-// worker could act.
-func (m *Memory) Gone(p contract.Pool) bool { return p.FreeBytes <= m.margin(p.Name) }
+// worker could act. A pool that is low while nothing grows is only full.
+func (m *Memory) Gone(p contract.Pool) bool {
+	margin := m.margin(p.Name)
+	return margin > 0 && p.FreeBytes <= margin
+}
 
 // Job is one running attempt as a candidate for relief.
 type Job struct {

@@ -107,6 +107,119 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	}
 }
 
+func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
+	for _, kind := range []string{"reserve", "xpu"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newHarness(t)
+			const expected, reserve = 84 * memoryGiB, 4 * memoryGiB
+			over := uint64(8439 * memoryGiB / 100)
+			h.prober.set(func(s *contract.Sample) {
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: 117 * memoryGiB, ReserveBytes: reserve}}
+			})
+			inside := contract.AttemptRef{Job: "inside", Attempt: 1}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
+				start(ref1, func(l *contract.Launch) {
+					l.Expected["ram"] = expected
+					if kind == "xpu" {
+						l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+						l.Devices = []string{"fake:0"}
+					}
+				}),
+				start(inside),
+			}})
+			h.cycle()
+			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(inside, contract.PhaseRunning)() }, false)
+			set := func(free uint64, pressure bool, incomplete bool) {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
+					r := ramReading(ref1, over)
+					r.Incomplete = incomplete
+					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
+				})
+			}
+			a, b := h.runner.proc(0), h.runner.proc(1)
+			if a.ref != ref1 {
+				a, b = b, a
+			}
+			for _, reading := range []struct {
+				free       uint64
+				pressure   bool
+				incomplete bool
+			}{{reserve + 17*memoryGiB, false, false}, {reserve + 17*memoryGiB, true, false}, {reserve, false, true}} {
+				set(reading.free, reading.pressure, reading.incomplete)
+				h.cycle()
+				if term, kill, _, _ := a.state(); term != 0 || kill != 0 {
+					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
+				}
+			}
+			set(reserve, true, false)
+			h.clock.Advance(contract.MemoryPeriod)
+			h.w.observe(h.ctx, false)
+			if kind != "xpu" {
+				h.until(func() bool { _, kill, _, _ := a.state(); return kill == 1 }, false)
+			}
+			term, kill, _, _ := a.state()
+			if kind == "xpu" {
+				if term != 1 || kill != 0 {
+					t.Fatalf("XPU memory stop: TERM=%d KILL=%d", term, kill)
+				}
+				h.clock.Advance(3 * h.w.currentPeriod())
+				h.cycle()
+				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
+					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)
+				}
+				a.exit(contract.Exit{Code: 143, Signaled: true})
+			} else if kill != 1 {
+				t.Fatalf("over-E attempt kept running on short RAM: TERM=%d KILL=%d", term, kill)
+			}
+			if term, kill, _, _ := b.state(); term != 0 || kill != 0 {
+				t.Fatalf("within-E attempt stopped: TERM=%d KILL=%d", term, kill)
+			}
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			res, _ := h.api.result()
+			if p := res.Peaks["ram"]; !p.OverE || p.Bytes != over || p.Expected != expected {
+				t.Fatalf("wrong exit peak: %+v", p)
+			}
+			if res.StopKind != contract.StopMemory || res.MemoryAtStop == nil {
+				t.Fatalf("result missing stop reading: %+v", res)
+			}
+			if p := res.MemoryAtStop.Pools["ram"]; p.FootprintBytes == nil || *p.FootprintBytes != over ||
+				p.FreeBytes != reserve || p.ReserveBytes != reserve || !p.Pressure {
+				t.Fatalf("wrong stop reading: %+v", p)
+			}
+			if res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !res.Cause.RAMAtReserve ||
+				!strings.Contains(res.Cause.Reason, "footprint 84.39 GiB over its expected 84.00 GiB (free ") ||
+				!strings.Contains(res.Cause.Reason, "reserve 4.00 GiB") {
+				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
+			}
+		})
+	}
+}
+
+func TestMemoryStopWaitsForCommandStart(t *testing.T) {
+	h := newHarness(t)
+	h.runner.waiting = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 4 * memoryGiB, ReserveBytes: 4 * memoryGiB}}
+		s.Attempts = []contract.AttemptReading{ramReading(ref1, 60*memoryGiB)}
+	})
+	h.clock.Advance(contract.MemoryPeriod)
+	h.w.observe(h.ctx, false)
+	p := h.runner.proc(0)
+	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+		t.Fatalf("stopped a launch whose command had not started: TERM=%d KILL=%d", term, kill)
+	}
+	p.mu.Lock()
+	p.started = h.clock.Now()
+	p.mu.Unlock()
+	h.clock.Advance(contract.MemoryPeriod)
+	h.w.observe(h.ctx, false)
+	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+}
+
 // easingHarness runs one attempt per ref and lets a test set the machine's
 // memory reading.
 func easingHarness(t *testing.T, launch func(*contract.Launch), refs ...contract.AttemptRef) (*harness, func(free uint64, foot ...uint64), map[contract.AttemptRef]*fakeProc) {
@@ -249,10 +362,91 @@ func TestJobTooBigForTheMachineTeachesItsSize(t *testing.T) {
 	}
 }
 
+// The owner keeps memory free for something of their own, such as a live
+// model service. Work nobody has sized may not grow into it, and what it
+// reached is remembered. Production stops only once it passes what it was
+// promised, as it always has.
+func TestOwnersFloorHoldsAgainstUnsizedWork(t *testing.T) {
+	const capacity, floor, chat = 64 * memoryGiB, 8 * memoryGiB, 40 * memoryGiB
+	for _, tc := range []struct {
+		name, class string
+		expected    uint64
+		stops       bool
+	}{
+		{"an unsized job", "experiment", 4 * memoryGiB, true},
+		{"a job within its size", "experiment", 30 * memoryGiB, false},
+		{"production within its size", "production", 30 * memoryGiB, false},
+		{"production past its size", "production", 4 * memoryGiB, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prober.set(func(s *contract.Sample) {
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: capacity, FreeBytes: capacity, ReserveBytes: floor}}
+			})
+			set := func(foot uint64) {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: capacity, FreeBytes: capacity - chat - foot, ReserveBytes: floor}}
+					s.Attempts = []contract.AttemptReading{ramReading(ref1, foot)}
+				})
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Class, l.Expected["ram"] = tc.class, tc.expected
+				l.MemorySources = map[string]contract.MemorySource{"ram": contract.MemoryGuess}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			killed := func() bool { _, kill, _, _ := h.runner.proc(0).state(); return kill == 1 }
+			for foot := uint64(4); foot <= 18; foot += 2 {
+				set(foot * memoryGiB)
+				h.clock.Advance(h.w.currentPeriod())
+				h.readMemory()
+				if foot < 14 && killed() {
+					t.Fatalf("stopped at %d GiB with %d GiB above the floor", foot, 16-foot)
+				}
+			}
+			if !tc.stops {
+				if term, kill, frozen, _ := h.runner.proc(0).state(); term != 0 || kill != 0 || frozen {
+					t.Fatalf("TERM=%d KILL=%d frozen=%t", term, kill, frozen)
+				}
+				return
+			}
+			h.until(killed, false)
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			if res, _ := h.api.result(); res.Cause == nil || !res.Cause.RAMAtReserve || res.Peaks["ram"].Bytes < 16*memoryGiB {
+				t.Fatalf("its size was not reported: %+v", res)
+			}
+		})
+	}
+}
+
+// A guess that no longer fits above the owner's floor does not start.
+func TestGuessDoesNotStartAcrossTheOwnersFloor(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	a := &attempt{ref: ref1, launch: contract.Launch{Ref: ref1, Expected: map[string]uint64{"ram": 6 * memoryGiB}, InteractiveReserveGB: 8,
+		MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryGuess}}, launchCtx: h.ctx}
+	h.w.mu.Lock()
+	h.w.attempts[ref1] = a
+	h.w.mu.Unlock()
+	for free, starts := range map[uint64]bool{15: true, 13: false, 7: false} {
+		h.w.mu.Lock()
+		h.w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: free * memoryGiB}}
+		h.w.mu.Unlock()
+		if err := h.w.admitStart(a); (err == nil) != starts {
+			t.Errorf("%d GiB free, 8 kept for the owner, a guess of 6: %v", free, err)
+		}
+	}
+	h.w.mu.Lock()
+	delete(h.w.attempts, ref1)
+	h.w.mu.Unlock()
+}
+
 func TestMemoryReliefWaitsForCommandStart(t *testing.T) {
 	h := newHarness(t)
 	h.runner.waiting = true
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.MemorySources = map[string]contract.MemorySource{"ram": contract.MemoryGuess}
+	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.prober.set(func(s *contract.Sample) {

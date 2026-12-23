@@ -1237,10 +1237,15 @@ func (w *worker) admitStart(a *attempt) error {
 		return nil
 	}
 	if a.launch.MemorySources["ram"] == contract.MemoryGuess {
-		// Nothing is known about its size, so only a real shortage counts.
-		for _, p := range w.sample.Pools {
-			if p.Name == "ram" && w.meter.Memory.Short(p) {
-				return w.refuseRAMLocked(a, "memory is short now: "+gib(p.FreeBytes)+" free")
+		// Nothing is known about its size, so only a real shortage counts,
+		// unless the owner keeps memory free here: then the guess must fit too.
+		for _, p := range w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).Pools {
+			if p.Name != "ram" {
+				continue
+			}
+			free := aboveFloor(p)
+			if w.meter.Memory.Short(free) || p.AdmissionReserve() > 0 && w.meter.Memory.Room(free) < a.launch.Expected["ram"] {
+				return w.refuseRAMLocked(a, fmt.Sprintf("memory is short now: %s free, %s kept free", gib(p.FreeBytes), gib(p.AdmissionReserve())))
 			}
 		}
 		return nil

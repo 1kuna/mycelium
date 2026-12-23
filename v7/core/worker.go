@@ -1685,7 +1685,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
-	if !q.legacyPlacement {
+	if _, ok := q.cfg.Planner.(contract.Deliverer); ok && !q.legacyPlacement {
+		// Their presence asks the worker to hold and put back jobs when
+		// memory runs short. Without them it only stops what outgrew E.
 		l.MemorySources = a.MemorySources
 	}
 	if pipelineResident(j) {

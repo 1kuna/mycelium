@@ -324,6 +324,38 @@ func (w *worker) offIdle() bool {
 	return true
 }
 
+// memoryRule applies R4 to complete paired readings at the RAM reserve. While
+// work here can be held or put back instead (ease), that goes first.
+func (w *worker) memoryRule(s contract.Sample) bool {
+	for _, a := range w.attempts {
+		if a.live() && a.mainStarted() != nil && a.eased() {
+			return false
+		}
+	}
+	stopped := false
+	for _, p := range s.Pools {
+		if !p.AtReserve() {
+			continue
+		}
+		for _, r := range s.Attempts {
+			a := w.attempts[r.Ref]
+			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
+				continue
+			}
+			e, ok := a.launch.Expected[p.Name]
+			fp := r.Footprint[p.Name]
+			if !ok || fp <= e {
+				continue
+			}
+			stopped = true
+			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
+				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
+					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
+		}
+	}
+	return stopped
+}
+
 func (w *worker) ramPoolName() string {
 	if slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }) {
 		return "unified memory"

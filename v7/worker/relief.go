@@ -11,7 +11,8 @@ import (
 	"mycelium/v7/fill"
 )
 
-// The worker answers a memory shortage itself, because seconds matter: it
+// The worker answers a memory shortage itself, because seconds matter. For
+// attempts whose launch says where their expected memory came from, it
 // holds the jobs that lose least by waiting, continues them when there is
 // room again, and puts one back in the queue only when holding was not
 // enough. Card memory has no such answer: a held job keeps every byte, so
@@ -22,6 +23,10 @@ type easing struct {
 	at    time.Time // the last hold or continue took effect
 	since time.Time // the current shortage began; zero while there is none
 }
+
+// eased reports that the planner that placed the attempt counts on the worker
+// to hold it or put it back. Every other attempt answers to memoryRule alone.
+func (a *attempt) eased() bool { return a.launch.MemorySources != nil && a.movable() != "" }
 
 // movable is the cheapest safe way to take a running attempt off this
 // machine. Production, live services and Intel GPU work are left alone: the
@@ -67,11 +72,21 @@ func (a *attempt) known() map[string]uint64 {
 
 // ease applies one memory reading. It returns true when it stopped a job.
 func (w *worker) ease(s contract.Sample) bool {
+	reserve, eased := uint64(0), false
+	for _, a := range w.attempts {
+		if a.live() && a.launch.MemorySources != nil {
+			reserve, eased = max(reserve, a.launch.InteractiveReserveGB), true
+		}
+	}
+	if !eased {
+		return false
+	}
+	s = s.WithInteractiveReserve(reserve)
 	i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 	if i < 0 {
 		return false
 	}
-	p := s.Pools[i]
+	p := aboveFloor(s.Pools[i])
 	var jobs []fill.Job
 	var running []*attempt
 	growth := 0.0
@@ -80,8 +95,11 @@ func (w *worker) ease(s contract.Sample) bool {
 		if a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil || r.Incomplete {
 			continue
 		}
-		jobs = append(jobs, fill.Job{Ref: a.ref, Footprint: r.Footprint["ram"], Growth: r.Growth["ram"],
-			Work: a.ran(s.At).Seconds(), Movable: a.movable(), Frozen: a.frozen})
+		j := fill.Job{Ref: a.ref, Footprint: r.Footprint["ram"], Growth: r.Growth["ram"], Work: a.ran(s.At).Seconds(), Frozen: a.frozen}
+		if a.eased() {
+			j.Movable = a.movable()
+		}
+		jobs = append(jobs, j)
 		if !a.frozen {
 			running = append(running, a)
 			growth += r.Growth["ram"]
@@ -118,7 +136,7 @@ func (w *worker) ease(s contract.Sample) bool {
 		return false
 	}
 	if len(jobs) == 1 {
-		return w.outgrown(p, s, jobs[0])
+		return w.outgrown(s.Pools[i], s, jobs[0])
 	}
 	if len(running) == 0 {
 		// The job it was waiting for has ended. Someone must move.
@@ -152,14 +170,23 @@ func (w *worker) ease(s contract.Sample) bool {
 
 // outgrown ends a job that needs more memory than this machine has, with
 // nothing else of ours running. What it reached teaches the queue its size.
+// Where the owner keeps a floor for something else, such as a live model
+// service, passing it beyond its own expected size is enough.
 func (w *worker) outgrown(p contract.Pool, s contract.Sample, j fill.Job) bool {
 	a := w.attempts[j.Ref]
-	if j.Growth <= 0 || j.Footprint < p.CapacityBytes/2 {
+	crossed := p.AdmissionReserve() > 0 && p.AtAdmissionReserve() && j.Footprint > a.launch.Expected["ram"]
+	if j.Movable == "" || j.Growth <= 0 || j.Footprint < p.CapacityBytes/2 && !crossed {
 		return false // it is level, or something other than our job holds the memory
 	}
 	w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(j.Ref),
 		reason: fmt.Sprintf("%s: it reached %s alone on a machine with %s (free %s)", w.ramPoolName(), gib(j.Footprint), gib(p.CapacityBytes), gib(p.FreeBytes))})
 	return true
+}
+
+// aboveFloor is a pool without the memory its owner keeps free.
+func aboveFloor(p contract.Pool) contract.Pool {
+	p.FreeBytes -= min(p.FreeBytes, p.AdmissionReserve())
+	return p
 }
 
 // hold stops an attempt's tree in place, or lets it continue. The tree's

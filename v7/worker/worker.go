@@ -1537,7 +1537,7 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		known[ref] = a.known()
 	}
 	w.meter.Memory.Observe(&s, known)
-	if w.ease(s) {
+	if w.ease(s) || w.memoryRule(s) {
 		w.poke()
 	}
 	// A relay can still be draining after its supervisor has exited.

@@ -43,6 +43,7 @@ type machine struct {
 type pool struct {
 	free, cap int64
 	owner     int64 // part of what it could lend that its owner's programs usually take
+	floor     int64 // what its owner keeps free
 	reclaim   int64 // part of free that has to be reclaimed first (unified CUDA)
 }
 
@@ -116,7 +117,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	}
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
-		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
+		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()), floor: clamp(pl.AdmissionReserve()),
 			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
 		m.tight = m.tight || pl.BlocksStart()
@@ -239,7 +240,7 @@ func (p *pass) account(m *machine) {
 		now := pl.free - pl.reclaim
 		pl.free = min(pl.free, pl.cap-total[name])
 		if room, ok := v.Sample.Fill.Room[name]; ok {
-			pl.free = min(pl.free, clamp(room)-unlisted[name])
+			pl.free = min(pl.free, clamp(room)-pl.floor-unlisted[name])
 		}
 		pl.reclaim = max(0, pl.free-now)
 	}
@@ -482,9 +483,8 @@ func (m *machine) gains(r *route, g gone) bool {
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
-	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	if want <= idle+1e-9 {
-		return r.width > 0 || !sated
+		return true // it has room, whatever the output reading says
 	}
 	if outranked {
 		return false
@@ -493,6 +493,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return true
 	}
 	busy := m.cores - idle
+	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
 }
 

@@ -276,6 +276,53 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	})
 }
 
+// The worker put a job back because memory ran short. It starts again with
+// room for what it had reached, not on the guess that was too small.
+func TestPourRemembersTheSizeOfAJobPutBack(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		const reached = 11 << 30
+		w := r.station("worker")
+		w.Sample.Pools[0].FreeBytes, w.Sample.Pools[0].CapacityBytes, w.Inventory.RAMBytes = 16<<30, 16<<30, 16<<30
+		w.report(t)
+		s := spec("grows")
+		s.Needs.CPUCores = 4
+		id := r.queue(t, s).ID
+		start := func() (contract.AttemptRef, uint64, contract.MemorySource) {
+			t.Helper()
+			for range 3 {
+				r.plan(t)
+				for _, d := range w.exchange(t).Directives {
+					if d.Action == contract.ActStart {
+						l := w.launch(t, &d)
+						sources := l.MemorySources
+						if d.Permit != nil {
+							sources = d.Permit.MemorySources
+						}
+						return d.Ref, l.Expected["ram"], sources["ram"]
+					}
+				}
+			}
+			t.Fatalf("it did not start: %+v", r.read(t, id).Reason)
+			return contract.AttemptRef{}, 0, ""
+		}
+		ref, expected, source := start()
+		if source != contract.MemoryGuess || expected >= reached {
+			t.Fatalf("first start expects %d from %q", expected, source)
+		}
+		w.report(t, running(ref))
+		w.finish(t, contract.AttemptResult{Ref: ref, Released: true, Outcome: contract.OutcomePlanned, StopKind: contract.StopMemory, Run: 60e9,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: reached, Expected: expected, OverE: true, Clean: true}}})
+		w.report(t)
+		if j := r.read(t, id); j.State.Terminal() {
+			t.Fatalf("a job put back is %s: %+v", j.State, j.Reason)
+		}
+		if _, expected, _ := start(); expected < reached {
+			t.Fatalf("it reached 11 GiB and starts again expecting %d", expected)
+		}
+	})
+}
+
 // A chat model's preview comes from the planner that would place it. Today's
 // planner keeps a machine to itself for work nobody has sized, and would say
 // that this one has no room.
