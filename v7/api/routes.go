@@ -86,6 +86,9 @@ func (s *server) routes() {
 	if s.o.Fleet != nil {
 		m.Handle("/api/fleet/", s.o.Fleet)
 	}
+	if s.o.Attach != nil {
+		m.Handle("/api/attach/", s.o.Attach)
+	}
 	if s.o.Dev != nil {
 		m.Handle("/api/dev/", s.o.Dev)
 	}

@@ -41,9 +41,11 @@ type Options struct {
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
 	Resolve         contract.AdviceFunc
 	Portability     contract.AdviceFunc
-	Join            http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet           http.Handler // /api/fleet/* (package install)
-	Dev             http.Handler // /api/dev/* in myce dev only
+	Join            http.Handler                                    // /api/invites, /api/invites/redeem (package install)
+	Fleet           http.Handler                                    // /api/fleet/* (package install)
+	Attach          http.Handler                                    // /api/attach/* (package install)
+	Machine         func(ctx context.Context, bearer string) string // the attached computer a credential belongs to
+	Dev             http.Handler                                    // /api/dev/* in myce dev only
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
 	Queue           string      // this queue's own ID (contract.QueueHeader)
@@ -117,7 +119,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !s.authorized(r) {
+	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) && !s.attachedMachine(w, r) {
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}
@@ -169,6 +171,60 @@ func (s *server) authorized(r *http.Request) bool {
 		}
 	}
 	return bearer && s.o.Token != "" && subtle.ConstantTimeCompare([]byte(credential), []byte(s.o.Token)) == 1
+}
+
+func attachOpen(path string) bool {
+	return path == "/api/attach/knock" || path == "/api/attach/pair"
+}
+
+// attachedMachine admits an attached computer's own credential to what a
+// worker needs and nothing else: it can't submit, list, read or cancel jobs,
+// change policy, speak for another machine, or publish an environment that
+// other machines would run. Files are named by SHA-256, so it reads only
+// what a job it was given names.
+func (s *server) attachedMachine(w http.ResponseWriter, r *http.Request) bool {
+	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || s.o.Machine == nil || r.TLS == nil || !workerRoute(r.Method, r.URL.Path) {
+		return false
+	}
+	machine := s.o.Machine(r.Context(), bearer)
+	if machine == "" {
+		return false
+	}
+	if r.URL.Path == "/api/attach/self" {
+		r.Header.Set("X-Myce-Attached", machine)
+		return true
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/workers/") {
+		return true
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var claimed struct {
+		Machine string `json:"machine"`
+	}
+	if err != nil || json.Unmarshal(data, &claimed) != nil || claimed.Machine != machine {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	return true
+}
+
+func workerRoute(method, path string) bool {
+	switch path {
+	case "/api/ping", "/api/attach/self", "/api/fleet/release", "/api/fleet/artifact":
+		return method == http.MethodGet
+	case "/api/files/preflight", "/api/files/input-claims":
+		return method == http.MethodPost
+	}
+	if strings.HasPrefix(path, "/api/workers/") {
+		return method == http.MethodPost && !strings.HasSuffix(path, "/leave")
+	}
+	for _, p := range []string{"/api/files/blobs/", "/api/files/checkpoint/resume/", "/api/files/holders/", "/api/files/environment-images/"} {
+		if strings.HasPrefix(path, p) {
+			return method == http.MethodGet || method == http.MethodHead
+		}
+	}
+	return strings.HasPrefix(path, "/api/files/uploads/")
 }
 
 // ---- progress: GET /api/ping's queue_progress --------------------------
