@@ -107,12 +107,25 @@ jobs:
       go: ${{ steps.select.outputs.go || 'true' }}
       python: ${{ steps.select.outputs.python }}
       shards: ${{ steps.select.outputs.shards }}
+      windows: ${{ steps.windows.outputs.checks }}
     steps:
-      - if: github.event_name == 'pull_request'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
           fetch-depth: 2
+      - name: Test the Windows installer only when its own code changes
+        id: windows
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          # Uninstalling it sometimes stops the whole runner (#3895).
+          installer=(apps/windows-tray 'scripts/*-personal-windows.ps1' v7/winaccount v7/install
+            'v7/cmd/*windows*' .github/workflows/main-quick.yml ':!*_test.go' ':!*_darwin.go')
+          msi=', "msi"'
+          if [[ $GITHUB_EVENT_NAME == push ]]; then git fetch --quiet --depth=1 origin "$BASE" || :; fi
+          # A base that can't be read counts as a change.
+          if [[ -n $BASE ]] && git diff --quiet "$BASE" HEAD -- "${installer[@]}"; then msi=; fi
+          echo "checks=[\"runtime\", \"commands\", \"storage\"$msi]" | tee -a "$GITHUB_OUTPUT"
       - if: github.event_name == 'pull_request'
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
@@ -276,7 +289,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [runtime, commands, storage, msi]
+        check: ${{ fromJSON(needs.affected.outputs.windows) }}
     needs: affected
     if: needs.affected.outputs.go == 'true'
     runs-on: windows-2025
