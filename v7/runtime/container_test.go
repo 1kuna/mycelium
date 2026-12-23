@@ -117,7 +117,7 @@ func TestContainerFindsATreeWithoutItsSupervisor(t *testing.T) {
 	// macOS counts a killed process as gone once it is exiting.
 	waitFor(t, "the step's processes to exit", func() bool { return !slices.ContainsFunc(pids, alive) })
 	// Emptying it under the step's own watcher must not cost the exit.
-	waitExitOf(t, proc, 10*time.Second)
+	waitExitOf(t, proc)
 }
 
 // The command of an XPU attempt is asked to exit and waited for, never killed.

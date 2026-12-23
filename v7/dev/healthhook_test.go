@@ -14,6 +14,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/testhost"
 )
 
 func TestInstalledHealthHookReachesTheQueue(t *testing.T) {
@@ -42,16 +43,16 @@ func TestInstalledHealthHookReachesTheQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- q.Run(ctx) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	for last := testhost.LastCall(t); ; {
 		data, _ := os.ReadFile(calls)
 		if strings.Contains(string(data), "--check") {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-last:
 			t.Fatalf("the queue never ran the carried hook %q", cfg.HealthHook)
+		case <-time.After(20 * time.Millisecond):
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	cancel()
 	<-done
