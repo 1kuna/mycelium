@@ -48,7 +48,7 @@ while [ ! -f ready ] || [ ! -f child-ready ]; do sleep 0.01; done
 exit 7`)
 	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
 	p := start(t, New(Config{}), s)
-	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 {
+	if exit := waitExitOf(t, p); exit.Code != 7 {
 		t.Fatalf("exit %+v", exit)
 	}
 	if data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "saved")); err != nil || string(data) != "saved" {
@@ -92,7 +92,7 @@ exec perl -e 'use POSIX;
 	if err := p.Terminate(); err != nil {
 		t.Fatal(err)
 	}
-	exit := waitExitOf(t, p, 10*time.Second)
+	exit := waitExitOf(t, p)
 	_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-saved"))
 	if exit.Code == 143 && os.IsNotExist(err) {
 		t.Fatal("worker checkpoint interrupted by a second TERM")
@@ -130,7 +130,7 @@ perl -e 'use POSIX;
 	}'
 while [ ! -f ready ]; do sleep 0.01; done
 exit 4`, unix.SYS_PRCTL, unix.PR_SET_DUMPABLE))
-	if exit := waitExitOf(t, start(t, r, s), 10*time.Second); exit.Code != 4 {
+	if exit := waitExitOf(t, start(t, r, s)); exit.Code != 4 {
 		t.Fatalf("exit %+v", exit)
 	}
 	waitFor(t, "non-dumpable child sees cgroup.kill", func() bool {
@@ -216,7 +216,7 @@ func TestReapSupervisorAfterWorkerReexec(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(custody.Dirs.Work, "go"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 || e.Signaled {
+	if e := waitExitOf(t, proc); e.Code != 7 || e.Signaled {
 		t.Fatalf("adopted exit: %+v", e)
 	}
 	for _, pid := range []int{custody.Leader, fixture.Zombie} {
@@ -291,7 +291,7 @@ func TestSidecarPGIDReservedUntilLastSignal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if exit := waitExitOf(t, p, 10*time.Second); exit.Cause == nil || exit.Cause.Code != faultSidecar {
+	if exit := waitExitOf(t, p); exit.Cause == nil || exit.Cause.Code != faultSidecar {
 		t.Fatalf("sidecar failure lost: %+v", exit)
 	}
 }
