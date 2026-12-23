@@ -3,11 +3,13 @@ package scenario
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func replicaSpec(key string) contract.Spec {
@@ -281,10 +283,6 @@ func TestSpareReplicaLeavesTheOnlyUsableCard(t *testing.T) {
 			t.Fatalf("%s: preview disagrees with admission: %s", key, body)
 		}
 	}
-	if status, body := f.call("POST", "/api/jobs/replicas/queue", model("queued", true)); status != 400 {
-		t.Fatalf("a queued replica asked for spare room: %d %s", status, body)
-	}
-
 	short.ownerRAM = 200 * gib
 	batch := sized(class(gpu("batch", 8), "experiment"), 100)
 	batch.AllowedMachines = []string{short.id}
@@ -310,6 +308,96 @@ func TestSpareReplicaLeavesTheOnlyUsableCard(t *testing.T) {
 	}
 	f.step()
 	load("free-again", true, short)
+}
+
+// Two cards of three are busy and a job waits for two. The open card is one of
+// the two it will use, so a spare replica leaves it until both are secure.
+func TestSpareReplicaLeavesEnoughCardsForAWaitingJob(t *testing.T) {
+	t.Parallel()
+	three := twoGPU
+	three.name = "three-gpu"
+	three.devices = append(slices.Clone(three.devices), contract.Device{ID: "cuda:2", Platform: "cuda", Selector: "2", Fingerprint: "c4", MemoryBytes: 24 * gib})
+	f := newFleet(t, three)
+	m := f.machine("three-gpu-a")
+	job := func(name string, gb float64) contract.Spec {
+		s := sized(class(gpu(name, gb), "experiment"), 8)
+		s.ExclusiveDevice, s.Needs.GPU = true, &contract.GPUSelection{Shardable: gb > 24}
+		return s
+	}
+	var busy []string
+	for _, name := range []string{"one", "two"} {
+		busy = append(busy, f.submit(job(name, 20)).ID)
+		f.until(name+" running", m.runsAny(busy[len(busy)-1]))
+	}
+	f.step()
+	pair := f.submit(job("pair", 40)).ID
+	f.step()
+
+	spare := replicaSpec("spare")
+	spare.FanOut.Pieces = spare.FanOut.Pieces[:1]
+	spare.Needs.Platform.Required = []string{"cuda"}
+	spare.ExclusiveDevice, spare.ReplicaDrainSeconds, spare.ReplicaSpare = true, 1800, true
+	engine := queueReplica(t, f, spare).FanOut.Children[0]
+	f.wait(10 * time.Second)
+	if m.runs(engine) || !strings.Contains(f.job(engine).Hold.Detail, "kept for "+pair) {
+		t.Fatalf("spare replica: running %v, %s", m.runs(engine), f.job(engine).Hold.Detail)
+	}
+	if err := m.exit(busy[0], 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("the pair takes the open card and the released one", m.runsAny(pair))
+	if m.stopped(busy[1]) != nil || m.runs(engine) {
+		t.Fatal("the spare replica took part in placing the pair")
+	}
+	if err := m.exit(busy[1], 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("the spare replica takes the card nobody waits for", m.runsAny(engine))
+}
+
+// An added engine must be able to ask for its environment, and a model's own
+// waiting load must not count against the recipe that would replace it.
+func TestSpareReplicaPreparesAndReplacesAWaitingLoad(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	m.publicEnvironments = true
+	locked, _ := gpuLock("serve")
+	spare := keyed(class(locked, "interactive"), "spare")
+	spare.Preemptible, spare.ExclusiveDevice, spare.ReplicaSpare = true, true, true
+	spare.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "only"}}}
+	variants, err := env.Variants(spare, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := variants[0].Environment.Key
+	engine := queueReplica(t, f, spare).FanOut.Children[0]
+	f.step()
+	if m.reply.PrepareKey != key || f.job(engine).Hold.Kind != contract.ReasonPreparing {
+		t.Fatalf("no build requested: %q, %+v", m.reply.PrepareKey, f.job(engine).Hold)
+	}
+
+	small := spare
+	small.SubmissionKey, small.Environment, small.Needs.MemoryGB = "preview", contract.Environment{}, 4
+	ready := func(replaces string) bool {
+		t.Helper()
+		_, body := f.call("POST", "/api/resolve?replica_preview=1",
+			contract.ReplicaPreviewRequest{Sets: []contract.Spec{small}, Queued: true, Replaces: replaces})
+		var q contract.ReplicaPreview
+		if json.Unmarshal(body, &q) != nil || len(q.Sets) != 1 {
+			t.Fatalf("preview: %s", body)
+		}
+		return q.Sets[0][0].Ready
+	}
+	if ready("") || !ready(engine) {
+		t.Fatal("only the load being replaced should hold the card against its replacement")
+	}
+	m.ready = []string{key}
+	f.until("the engine starts once its environment is built", m.runsAny(engine))
+	f.step()
+	if ready(engine) {
+		t.Fatal("a running engine still holds its card")
+	}
 }
 
 func TestReplicaResizeBeforeRelease(t *testing.T) {

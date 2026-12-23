@@ -160,6 +160,9 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		sequence = q.writerSeq()
 	}
 	base := q.snapshot()
+	base.Jobs = slices.DeleteFunc(base.Jobs, func(j contract.JobView) bool {
+		return j.ID == request.Replaces && j.State == contract.StateQueued && j.Running == nil
+	})
 	est := q.estimatesAt(base.Now)
 	q.mu.Unlock()
 

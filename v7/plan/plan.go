@@ -100,7 +100,7 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
-	onlyCards     map[*device]string // the waiting job that can use no other card
+	extra         map[*device]extraCards // cards that waiting jobs can give a spare replica
 }
 
 type job struct {

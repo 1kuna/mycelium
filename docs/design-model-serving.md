@@ -410,7 +410,7 @@ holdout. These are proposed release thresholds.
   idleness and closes admission in the same operation. If busy, refuse
   without changing admission. When the queue asks for an idle engine, journal
   the waiting job and a deadline with the fence. Until then that backend
-  loads only on room no waiting job depends on, including across a gateway
+  loads only on room that waiting jobs can spare, including across a gateway
   restart. Fence just the expired child, retain
   the model identity and ceiling across restart, and retry uncertain
   cancellations before reuse. Fresh demand can reload the last copy.

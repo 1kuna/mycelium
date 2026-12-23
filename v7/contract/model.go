@@ -32,8 +32,9 @@ type IdleRelease struct {
 // Each set is an alternative on the same snapshot. Pieces within one
 // set compete for room, just as they do on admission.
 type ReplicaPreviewRequest struct {
-	Sets   []Spec `json:"sets"`
-	Queued bool   `json:"queued,omitempty"`
+	Sets     []Spec `json:"sets"`
+	Queued   bool   `json:"queued,omitempty"`
+	Replaces string `json:"replaces,omitempty"` // a queued job that leaves when one of these is chosen
 }
 
 type ReplicaPreview struct {

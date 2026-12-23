@@ -203,7 +203,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             (base, dict(keys={"known": ["child"]})),
             (Path(str(base) + ".extra"), dict(keys={"unknown": None})),
             (Path(str(base) + ".extra11"), dict(retiring={"pending"})),
-            (models / "alias.json", dict(holds={"operator": 10**10})),
+            (models / "alias.json", dict(holds={"queue-waiting": 10**10})),
             (models / "leased.json", dict(workflow_leases={"w": dict(model="Chat", used=True, until=10**10)})),
         ):
             with self.subTest(path=path.name):
