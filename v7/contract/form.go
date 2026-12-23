@@ -80,9 +80,11 @@ type FormResult struct {
 	From    string  `json:"from,omitempty"` // the lane's From, for files that follow a job
 	Shown   bool    `json:"shown,omitempty"`
 	Refused string  `json:"refused,omitempty"`
-	// A proof made on some jobs is only a sample of its kind. Each check that
-	// matches lets twice as many results through before the next one is due,
-	// so what an unseen mismatch could touch stays in step with the evidence.
+	// A proof made on some jobs is only a sample of its kind. The first check
+	// that matches lets two results through before the next one is due, and
+	// every later one four. The number must not keep growing: where one input
+	// in ten differs, doubling lets ever more wrong answers out before a check
+	// meets one, while a fixed number lets out about that number.
 	Checks int `json:"checks,omitempty"` // that matched
 	Used   int `json:"used,omitempty"`   // results since the last of them
 	// Unsettled is why a try showed nothing either way, such as a download that
@@ -98,7 +100,7 @@ func (f FormResult) Left() int {
 	if !f.Shown {
 		return 0
 	}
-	return max(0, 1<<min(f.Checks, 30)-f.Used)
+	return max(0, 2*min(f.Checks, 2)-f.Used)
 }
 
 const maxFormRetry = 24 * time.Hour

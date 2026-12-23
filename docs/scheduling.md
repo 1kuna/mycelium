@@ -45,8 +45,8 @@ derived variant is never first choice by default: it has to be shown.
 A kind of work is one program with its words, option values, precision,
 settings files, environment and models. Plain numbers, such as a seed or a
 count, and data files may differ. Pieces of one run that do different work are
-different kinds. A match lets two results through before the form is tried
-again, the next match four, then eight, counting jobs still running. The first
+different kinds. The first match lets two results through before the form
+is tried again, and every later one four, counting jobs still running. One
 mismatch refuses the form for the whole kind, and jobs still running in it go
 back to run as written. Proofs belong to the version of the translation that
 ran: a new version starts again.

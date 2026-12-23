@@ -56,14 +56,14 @@ func TestProgramRecipe(t *testing.T) {
 
 // Each check that matches carries twice as many results as the one before, and
 // the first refusal of a version stands.
-func TestFormProofGrowsWithItsChecks(t *testing.T) {
+func TestFormsAreCheckedForGood(t *testing.T) {
 	use, ok, no := FormResult{Version: "1"}, FormResult{Version: "1", Shown: true}, FormResult{Version: "1", Refused: "differs"}
 	var f FormResult
 	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
 	if f = f.Then(use, at); f.Left() > 0 {
 		t.Fatal("holds without a check")
 	}
-	for _, want := range []int{2, 4, 8} {
+	for _, want := range []int{2, 4, 4, 4} {
 		f = f.Then(ok, at)
 		got := 0
 		for ; f.Left() > 0; got++ {
