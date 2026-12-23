@@ -479,9 +479,13 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stage, stepFile)); err != nil {
 		t.Error(err)
 	}
-	if unlock, ok := c.tryLockKey(r.Key); ok {
+	if unlock, ok := c.tryLockKey(r.Key); !ok {
+		t.Error("an installer that has not exited holds every build of its recipe")
+	} else {
 		unlock()
-		t.Error("released the recipe before its installer exited")
+	}
+	if c.buildStage(r.Key) == stage {
+		t.Error("a new build would share the folder of an installer that has not exited")
 	}
 	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
 	runner.done <- contract.Exit{Signaled: true}
@@ -493,10 +497,8 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging volume remains after exit: %v", err)
 	}
-	if unlock, ok := c.tryLockKey(r.Key); !ok {
-		t.Fatal("recipe still held after cleanup")
-	} else {
-		unlock()
+	if c.buildStage(r.Key) != stage {
+		t.Fatal("the folder is still held after cleanup")
 	}
 }
 

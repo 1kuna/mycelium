@@ -21,3 +21,5 @@ func (v *buildVolume) extend(context.Context, uint64) (bool, error) {
 }
 
 func unmountBuildVolume(context.Context, string) error { return errBuildVolumeUnsupported }
+
+func abortBuildVolume(string) error { return nil }

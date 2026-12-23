@@ -44,7 +44,12 @@ func TestReadyJobsStartBesideSetups(t *testing.T) {
 	w := newWorld(m)
 	next := onGPU(work("next", time.Minute, 1, 2, "linux"), "cuda", 1)
 	next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "three", StagingEstimate: gb}
-	w.submit(next, work("ready-1", time.Minute, 1, 2, "linux"), work("ready-2", time.Minute, 1, 2, "linux"), work("ready-3", time.Minute, 1, 2, "linux"))
+	w.submit(next)
+	for _, id := range []string{"ready-1", "ready-2", "ready-3"} {
+		ready := work(id, time.Minute, 1, 2, "linux")
+		ready.v.Variants[0].FirstRunHost = 2 * gb
+		w.submit(ready)
+	}
 	if p := New().Plan(w.snapshot()); len(p.Starts) != 2 || len(p.Builds["a"]) != 0 {
 		t.Fatalf("%d starts and builds %v in 2 permits", len(p.Starts), p.Builds["a"])
 	}

@@ -398,6 +398,10 @@ type MachineHealth struct {
 	BlockedJobs    map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
+
+	Down     bool              `json:"down,omitempty"` // it should be working and has stopped checking in
+	LastSeen time.Time         `json:"last_seen,omitzero"`
+	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
 }
 
 // IdleReason is how long a CPU pool with a whole core free, or an unused

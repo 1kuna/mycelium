@@ -232,11 +232,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, err
 		}
 	}
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
+	defer func() { unlock() }()
 	if err := ctx.Err(); err != nil {
 		return marker{}, false, err
 	}
@@ -288,18 +284,6 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	if req.Recipe.IsolatedImage() {
 		m, err := c.buildIsolated(ctx, req, logs)
 		if err != nil {
-			var pending *BuildCleanupPending
-			if errors.As(err, &pending) {
-				release := unlock
-				pending.cleanup = func(ctx context.Context) error {
-					if err := removeBuildStage(ctx, filepath.Join(c.root, publicBuilds, recipe)); err != nil {
-						return err
-					}
-					release()
-					return nil
-				}
-				unlock = nil // the late exit owns the recipe through detach
-			}
 			return marker{}, false, err
 		}
 		c.hold(m.Key)
@@ -370,7 +354,7 @@ func (c *Cache) holdReadyImage(r contract.EnvironmentRecipe, key string, install
 func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan) (m marker, reused bool, err error) {
 	recipe := req.Recipe.Key
 	start := time.Now()
-	stage := filepath.Join(c.root, publicBuilds, recipe)
+	stage := c.buildStage(recipe)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, false, err
 	}
@@ -515,7 +499,7 @@ func readWheelPlan(stage string, authored bool) (wheelPlan, error) {
 
 func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ wheelPlan, err error) {
 	r := req.Recipe
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	stage := c.buildStage(r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return wheelPlan{}, err
 	}
@@ -767,41 +751,6 @@ func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
 	return removeBuildStage(ctx, dir)
 }
 
-// RecoverBuilds runs before the worker can accept launches or start prewarm.
-func (c *Cache) RecoverBuilds(ctx context.Context) error {
-	if c.public == nil {
-		return nil
-	}
-	err := errors.Join(c.public.recoverWheelBuilds(ctx), c.public.clearShares())
-	if c.project != nil {
-		err = errors.Join(err, c.project.recoverWheelBuilds(ctx), c.project.clearShares())
-	}
-	return err
-}
-
-func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
-	root := filepath.Join(c.root, publicBuilds)
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.Name() == buildVolumeProbeKey {
-			continue // recovered by the background isolated build probe
-		}
-		path := filepath.Join(root, entry.Name())
-		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
-			err = errors.Join(err, c.cleanPublicBuild(ctx, path))
-		} else if entry.IsDir() && strings.HasPrefix(entry.Name(), ".view-probe-") {
-			err = errors.Join(err, os.RemoveAll(path))
-		}
-	}
-	return err
-}
-
 // SettlePrivateBuilds accounts for supervised installers that outlived the
 // worker, including a fallback installer whose attempt will not be replayed.
 // Only a pre-start grant recovered under the worker ledger lock has a replay time.
@@ -812,8 +761,10 @@ func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, 
 	}
 	for _, dir := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
 		cache := Cache{root: dir, run: run, replayGrant: replayGrant}
-		if err := cache.recoverWheelBuilds(ctx); err != nil {
-			return err
+		for path, clear := range cache.abandonedStages() {
+			if err := clear(ctx); err != nil {
+				return fmt.Errorf("build folder %s: %w", filepath.Base(path), err)
+			}
 		}
 	}
 	parent := filepath.Join(root, envsDir)
