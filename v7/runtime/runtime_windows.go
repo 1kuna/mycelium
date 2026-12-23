@@ -380,8 +380,9 @@ func (p *windowsProcess) Kill() error {
 	return terminateJob(p.job)
 }
 
-func (p *windowsProcess) Freeze() error   { return windows.ERROR_NOT_SUPPORTED }
-func (p *windowsProcess) Thaw(bool) error { return nil } // every job already runs below normal priority
+func (p *windowsProcess) Freeze() error         { return windows.ERROR_NOT_SUPPORTED }
+func (p *windowsProcess) Thaw(bool) error       { return nil } // every job already runs below normal priority
+func (p *windowsProcess) Background(bool) error { return nil }
 
 func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	p.mu.Lock()
