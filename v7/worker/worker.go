@@ -142,7 +142,6 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
-	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
 	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
@@ -199,10 +198,9 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
-	custodyProofs     bool      // learned from a successful queue check-in
-	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool      // this session is on disk for the next worker process
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -1250,8 +1248,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
-	setupRead := w.setupRead
-	began := w.clock.Now()
 	w.memoryProbes++
 	if full {
 		w.hostProbes++
@@ -1306,14 +1302,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
-			w.setupPSIUntil = time.Time{}
-		}
 		w.applyLocked(s, idle && generation == w.owners.generation)
-		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
-			close(setupRead)
-			w.setupRead = nil
-		}
 	}
 	var s contract.Sample
 	var err error
@@ -1403,9 +1392,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
-			if p.Pressure && w.inventory.Kind.OS == "linux" {
-				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
-			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
@@ -1413,14 +1399,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s)
-	// Hold launches and new builds until a paired probe clears the event.
-	if !w.setupPSIUntil.IsZero() {
-		for i := range s.Pools {
-			if s.Pools[i].Name == "ram" {
-				s.Pools[i].Pressure = true
-			}
-		}
-	}
 	if w.memoryRule(s) {
 		w.poke()
 	}
@@ -1917,13 +1895,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.releaseLocked(a)
 			}
 		default:
-			if d.FallbackAction != contract.ActStop {
-				log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
-				continue
-			}
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
-			}
+			log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
 		}
 	}
 }
