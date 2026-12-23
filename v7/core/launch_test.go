@@ -283,7 +283,7 @@ func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 				refuse(minutes * time.Minute)
 			}
 			ref := e.start("m1", session)
-			if err := e.complete("m1", session, ref, true, contract.OutcomePlanned, nil); err != nil {
+			if err := e.complete("m1", session, ref, false, contract.OutcomeHostFault, nil); err != nil {
 				t.Fatal(err)
 			}
 			refuse(time.Minute)
