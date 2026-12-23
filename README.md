@@ -114,7 +114,8 @@ kestrel (linux/arm64, 8 CPUs, 16 GB)
 Attach it? [Y/n]
 ```
 
-Say yes, and the new computer starts taking work. The line gets `myce` from your
+Say yes, and the new computer starts taking work. If a Mac asks to let `myce` find
+devices on your local network, click Allow. The line gets `myce` from your
 hub, not from the internet, and works only with your hub's key. The new computer
 needs `curl`, which Macs and most Linux systems have, and nothing else.
 

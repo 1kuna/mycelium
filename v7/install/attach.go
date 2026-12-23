@@ -857,6 +857,17 @@ type AttachedSelf struct {
 	Finished int  `json:"finished"`
 }
 
+// unseenHint is several check-in periods: a service that works is seen in one.
+const unseenHint = 10 * time.Second
+
+// unseen says why a computer that was let in may still not be there.
+func (s Setup) unseen() string {
+	if s.OS == "darwin" {
+		return "Approved, but macOS may be keeping myce off your network. If it asks to find devices on your local network, click Allow.\nNo question? Turn on myce in System Settings > Privacy & Security > Local Network. Still waiting..."
+	}
+	return "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u " + filepath.Base(s.Unit()) + "\nStill waiting..."
+}
+
 // firstWork waits until this computer has finished its first piece of work,
 // or the queue has seen it and has nothing for it.
 func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
@@ -865,7 +876,7 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 	said, idle := false, 0
-	for {
+	for started, hinted := time.Now(), false; ; {
 		var me AttachedSelf
 		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); err != nil {
 			return err
@@ -873,6 +884,10 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		if me.Seen && !said {
 			said = true
 			fmt.Fprintln(stdout, "Attached.")
+		}
+		if !me.Seen && !hinted && time.Since(started) > unseenHint {
+			hinted = true
+			fmt.Fprintln(stdout, s.unseen())
 		}
 		if me.Finished > 0 {
 			fmt.Fprintln(stdout, "First piece of work finished. You can walk away.")
