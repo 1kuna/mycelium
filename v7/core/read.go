@@ -36,17 +36,22 @@ func (q queueView) find(id string) (*store.Job, error) {
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
-	var row []byte
+	var found *store.Job
 	var ambiguous bool
 	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
 			if matched == "" {
-				matched, row = jid, data
+				matched = jid
 			} else {
 				ambiguous = matched != id
 			}
 			return nil
-		})
+		}); err != nil || matched == "" || ambiguous {
+			return err
+		}
+		var err error
+		found, err = tx.Job(matched)
+		return err
 	})
 	if err != nil {
 		return nil, apiErr(503, "status_unavailable", "the queue could not read the job, retry with the same ID")
@@ -59,10 +64,7 @@ func (q queueView) find(id string) (*store.Job, error) {
 	}
 	j := q.jobs[matched]
 	if j == nil {
-		j = new(store.Job)
-		if err := json.Unmarshal(row, j); err != nil {
-			return nil, err
-		}
+		j = found
 	}
 	if j.ID != matched {
 		return nil, errors.New("stored job ID does not match its row")
@@ -695,7 +697,12 @@ type retainedJobs struct {
 
 	mu     sync.Mutex
 	cutoff int64
-	rows   map[string][]byte
+	rows   map[string]retainedRow
+}
+
+type retainedRow struct {
+	data   []byte
+	common contract.FileManifest // shared inputs the data only names
 }
 
 func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
@@ -720,11 +727,14 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				cache.rows[id] = data
-				return nil
+				j, err := tx.DecodeJob(data)
+				if err == nil {
+					cache.rows[id] = retainedRow{data, j.CommonInputs}
+				}
+				return err
 			}
 			if cache.rows == nil {
-				cache.rows = make(map[string][]byte)
+				cache.rows = make(map[string]retainedRow)
 				return tx.Scan(store.Jobs, where, []any{cutoff}, save)
 			}
 			for id := range dirty {
@@ -741,17 +751,20 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 		}
 	}
 	var retainedBytes int
-	for id, data := range cache.rows {
+	for id, row := range cache.rows {
 		var j store.Job
-		if err := json.Unmarshal(data, &j); err != nil {
+		if err := json.Unmarshal(row.data, &j); err != nil {
 			cache.rows = nil
 			return err
+		}
+		if row.common != nil {
+			j.TakeInputs(store.SharedInputs{ID: j.Inputs, Files: row.common}, j.Spec.Files)
 		}
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		retainedBytes += len(data)
+		retainedBytes += len(row.data)
 		if err := visit(&j); err != nil {
 			return err
 		}

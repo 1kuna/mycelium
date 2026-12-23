@@ -183,9 +183,11 @@ func (t *Tx) CompletionHeads(now time.Time, retention time.Duration) ([]Completi
 			return nil, next, err
 		}
 		var head CompletionHead
-		if err := json.Unmarshal(rawJob, &head.Job); err != nil {
+		j, err := t.DecodeJob(rawJob)
+		if err != nil {
 			return nil, next, err
 		}
+		head.Job = *j
 		if err := json.Unmarshal(rawOutcome, &head.Outcome); err != nil {
 			return nil, next, err
 		}

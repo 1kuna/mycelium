@@ -2237,6 +2237,16 @@ func TestCommandDifferential(t *testing.T) {
 					key    string
 					digest [32]byte
 				}
+				// It also renews a finished piece's shared inputs at once. The
+				// plain queue leaves them to the piece's live parent.
+				parentHolds := map[string]bool{}
+				for _, j := range source.q.jobs {
+					if len(j.Children) > 0 {
+						for _, f := range stored(j.Spec) {
+							parentHolds[f.SHA256] = true
+						}
+					}
+				}
 				want := map[effect]int{}
 				changeKey := func(table, id, op string) string { return table + "/" + id + "/" + op }
 				for _, commit := range commits {
@@ -2250,9 +2260,29 @@ func TestCommandDifferential(t *testing.T) {
 							receiver.Registration = derivedID(f.Seed, "receiver", 0)
 							data, _ = json.Marshal(receiver)
 						}
+						if ch.Table == store.Jobs && ch.Op == "put" {
+							// The paged engine gives each job its own copy of the
+							// inputs it shares.
+							must(t, source.q.db.Read(func(tx *store.Tx) error {
+								j, err := tx.DecodeJob(data)
+								if err != nil || j.Inputs == "" {
+									return err
+								}
+								j.Inputs = ""
+								data, err = json.Marshal(j)
+								return err
+							}))
+						}
 						want[effect{changeKey(ch.Table, ch.ID, ch.Op), sha256.Sum256(data)}]++
 					}
 				}
+				// The plain queue renews files without logging a change for each.
+				must(t, source.q.db.Read(func(tx *store.Tx) error {
+					return tx.Scan(store.Files, "seen=?", []any{f.Clock}, func(id string, data []byte) error {
+						want[effect{changeKey(store.Files, id, "put"), sha256.Sum256(data)}] = 1
+						return nil
+					})
+				}))
 				x, _, err := engine.begin(ctx, in, bytes.NewReader(wire), f, false)
 				if err != nil {
 					t.Fatal(err)
@@ -2365,7 +2395,9 @@ func TestCommandDifferential(t *testing.T) {
 						}
 						key := changeKey(table, id, action)
 						entry := effect{key, sha256.Sum256(data)}
-						if want[entry] == 0 {
+						if want[entry] == 0 && table == store.Files && action == "put" && parentHolds[id] {
+							continue
+						} else if want[entry] == 0 {
 							t.Errorf("unexpected %.100s (%.240s)", key, data)
 						} else if want[entry] == 1 {
 							delete(want, entry)
@@ -3412,6 +3444,7 @@ func TestCommandDifferential(t *testing.T) {
 			if typ == reflect.TypeFor[store.Job]() {
 				j := e.stored(id)
 				inflate(&j)
+				j.Inputs = "" // names a stored manifest
 				if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
 					// An uploaded archive uses its SHA256 as a file-store
 					// identity. Keep oversized metadata on a NAS input.

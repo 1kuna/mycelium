@@ -429,13 +429,13 @@ func (t *Tx) Job(id string) (*Job, error) {
 	if !ok || err != nil {
 		return nil, err
 	}
-	return t.decodeJob(data)
+	return t.DecodeJob(data)
 }
 
 // Jobs calls fn for each job matching where.
 func (t *Tx) Jobs(where string, args []any, fn func(*Job) error) error {
 	return t.Scan(Jobs, where, args, func(_ string, data []byte) error {
-		j, err := t.decodeJob(data)
+		j, err := t.DecodeJob(data)
 		if err != nil {
 			return err
 		}
