@@ -5,10 +5,25 @@ on:
   workflow_dispatch:
   push:
     branches: [night/any-chip]
-    paths: ['scripts/any-chip/**', 'deploy/translator/**', '.github/workflows/any-chip.yml']
+    paths: ['scripts/any-chip/**', 'deploy/translator/**', 'v7/body/**', 'v7/follow/**', '.github/workflows/any-chip.yml']
 permissions:
   contents: read
 jobs:
+  guest:
+    strategy:
+      matrix:
+        on: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with: {go-version-file: go.mod}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap fuse3 e2fsprogs >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go test ./v7/follow ./v7/body -count=1 -v 2>&1 | grep -E '^(---|ok|FAIL|panic|    )'; go test ./v7/follow -count=1 >/dev/null
   translator:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40

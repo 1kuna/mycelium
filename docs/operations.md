@@ -604,6 +604,25 @@ A Mac also runs Intel Linux CPU jobs when an Intel Linux worker is attached to
 lend its files. Guests still start from the ARM donor's kernel, and Apple's
 Rosetta, which must be installed on the Mac, translates the programs.
 
+An ARM Linux worker runs them too, with a translator in its state folder. There
+the guest is a sandbox (`bwrap`) on the worker's own kernel, 6.7 or later, so it
+needs no virtual machine, donor kernel or change to the system. The worker tries
+one when it starts and logs why if it can't. Build the translator on any ARM
+machine with Docker, put it in place and restart the worker:
+
+```sh
+docker build --target files --output out deploy/translator
+mv out STATE_ROOT/follow/translator
+```
+
+It is FEX (MIT) with corrections in `deploy/translator/fex.patch`: without them
+NumPy misses floating-point errors such as a singular matrix, and some 80-bit
+functions are wrong for infinity, NaN and very small numbers. After changing it,
+run the `any-chip` workflow, which compares it with an Intel machine. Most
+programs take 1.5 to 3 times as long as on Intel; compilers, and programs that
+compile as they run, 5 to 15 times. ARM jobs are not offered to Intel machines:
+the best translator for that direction made them 6 to 125 times slower.
+
 - Before a job starts, its whole environment is on the Mac, and so is whatever
   jobs of its kind used elsewhere. A first job of a new kind may still fetch a
   few system files while it runs.
@@ -611,7 +630,7 @@ Rosetta, which must be installed on the Mac, translates the programs.
   matches an Intel Haswell because the lane sets `OPENBLAS_CORETYPE=Haswell`
   unless the job sets it. Results still differ where they depend on the
   processor model, as they do between two Intel machines.
-- A translated program ends at once if it asks for an impossible amount of
+- On a Mac a translated program ends at once if it asks for an impossible amount of
   memory, and may end when signals arrive inside signal handlers.
 - Not run this way: GPU jobs, sidecars, extensions, unsandboxed jobs and
   production.
