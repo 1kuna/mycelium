@@ -3,6 +3,28 @@
 `myce status` shows current work, machines, holds and health. For one job:
 `myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`.
 
+<a id="watching-it-work"></a>
+
+## Watching it work
+
+`myce watch` opens a live picture of every computer as one body. Each cell is a
+computer, sized by its processor cores and filled to how busy they are, with a
+ring for memory and a small cell for graphics. Every dot inside a cell is a job.
+You see work arrive, get a place, move and finish, and the whole grow or heal
+as computers come and go. Below it the same facts are plain lists, with why
+anything waits. It only looks: it can't change anything.
+
+- `--phone` lets a phone on your network open it too. Anyone with the printed
+  address can look while the command runs.
+- `--no-open` prints the address without opening a browser.
+- **Hide names** on the page replaces computer and job names before you share it.
+
+The page is part of the queue, at `/watch`, and draws `/api/watch`. That comes
+from the plan the queue finished last, so looking never takes the queue's lock.
+A reading nobody takes is shown as not measured, never guessed. The comparison
+with one computer uses finished runs only, and credits the quickest computer
+with the most jobs it ever ran at once. Its history starts when the queue does.
+
 <a id="reading-myce-status"></a>
 
 ## Reading `myce status`

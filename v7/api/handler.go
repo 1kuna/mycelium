@@ -46,6 +46,7 @@ type Options struct {
 	Attach          http.Handler                                                            // /api/attach/* (package install)
 	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
 	Dev             http.Handler                                                            // /api/dev/* in myce dev only
+	Watch           *Watch                                                                  // GET /watch; nil leaves it out
 	Bodies          *Bodies                                                                 // who lends, when a caller outside must withdraw one
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
@@ -92,7 +93,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback, contract.RouteWatch, contract.RouteWatchPage}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
@@ -135,7 +136,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.route(w, r)
 			return
 		}
-		if r.URL.Path == "/" {
+		if r.URL.Path == "/" || r.URL.Path == "/watch" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}
 		fail(w, refusal(http.StatusUnauthorized, contract.CodeAuthRequired))
@@ -181,11 +182,14 @@ func (s *server) unrouted(w http.ResponseWriter, r *http.Request) {
 	fail(w, &contract.APIError{Status: http.StatusMethodNotAllowed, Code: "request_method_invalid", Message: "method must be " + strings.Join(allow, " or ") + " for " + r.URL.Path})
 }
 
+// browserPaths are the pages a browser may open, and the documents they read.
+var browserPaths = []string{"/", "/api/status", "/watch", "/api/watch"}
+
 // authorized checks the fleet token: Bearer everywhere, and HTTP Basic with
-// user myce for the status page and status document (browsers).
+// user myce for browserPaths.
 func (s *server) authorized(r *http.Request) bool {
 	credential, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/api/status") {
+	if r.Method == http.MethodGet && (slices.Contains(browserPaths, r.URL.Path)) {
 		if user, password, ok := r.BasicAuth(); ok && user == "myce" {
 			credential, bearer = password, true
 		}

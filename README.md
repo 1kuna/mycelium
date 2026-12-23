@@ -83,6 +83,9 @@ it. On Linux, run `sudo loginctl enable-linger $USER` once so the services keep
 running after you log out. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
 
+Run `./myce watch` to see it live in a browser: every computer as one body, the
+work moving through it, and what happens when a computer joins or goes.
+
 To add more computers, follow [run it on two machines](docs/START-HERE.md#2-run-it-on-two-machines).
 
 ### Or let your coding agent do it

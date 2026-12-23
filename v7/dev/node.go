@@ -77,6 +77,7 @@ type QueueNode struct {
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
+	pictures     *api.Watch            // what the watch page draws from
 	store        *files.Store
 	host         string // this machine, as its worker reports its holdings
 }
@@ -88,13 +89,18 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
-	var watch func(contract.Snapshot, contract.Plan)
+	pictures := &api.Watch{}
+	watch := pictures.See
 	if cfg.Shadow != "" {
 		beside := planners[cfg.Shadow]
 		if beside == nil {
 			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
 		}
-		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+		second := &shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}
+		watch = func(snap contract.Snapshot, plan contract.Plan, runs []contract.Observation) {
+			pictures.See(snap, plan, runs)
+			second.watch(snap, plan)
+		}
 	}
 	if err := cfg.FileStore.validate(local); err != nil {
 		return nil, err
@@ -109,7 +115,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			root = cfg.FileStore.Root
 		}
 	}
-	n := &QueueNode{cfg: cfg}
+	n := &QueueNode{cfg: cfg, pictures: pictures}
 	host := "queue"
 	if cfg.API.Local != nil && cfg.API.Local.Host != "" {
 		host = cfg.API.Local.Host
@@ -221,6 +227,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	o.Watch = n.pictures
 	if n.backup != nil {
 		o.QueueBackup = n.backup.health
 	}

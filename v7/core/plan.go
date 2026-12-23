@@ -99,7 +99,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
 		if q.cfg.Watch != nil {
-			q.cfg.Watch(snap, p)
+			q.cfg.Watch(snap, p, q.obs)
 		}
 	}, hints, nil
 }

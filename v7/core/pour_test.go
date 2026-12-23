@@ -22,7 +22,7 @@ func TestPourRunsTheQueue(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
 			watched := 0
-			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) { watched += len(p.Starts) }
+			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan, _ []contract.Observation) { watched += len(p.Starts) }
 			r := newRig(t, e, returned)
 			w := r.station("worker")
 			w.report(t)
