@@ -189,6 +189,8 @@ type Attempt struct {
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
+	Disk              *contract.DiskUse            `json:"disk,omitempty"`
+	Beside            *contract.Load               `json:"beside,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`

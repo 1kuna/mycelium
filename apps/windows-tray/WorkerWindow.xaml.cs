@@ -25,6 +25,8 @@ public partial class WorkerWindow : Window
     private bool stopping;
     private bool stoppingNow;
     private bool quitting;
+    private bool accepted; // the join code is spent; the rest of the join needs none
+    private bool checksDue; // checks wait until the owner opens the window
 
     public WorkerWindow()
     {
@@ -45,7 +47,6 @@ public partial class WorkerWindow : Window
         tray.DoubleClick += (_, _) => Dispatcher.InvokeAsync(Reveal);
         Steps.ItemsSource = steps;
         clock.Tick += (_, _) => { foreach (var s in steps) s.Tick(); };
-        Loaded += async (_, _) => await LoadStatus();
         Closed += (_, _) => { tray.Dispose(); menu.Dispose(); };
     }
 
@@ -59,12 +60,22 @@ public partial class WorkerWindow : Window
         }
     }
 
-    private void Reveal()
+    /// At sign-in only the tray icon appears, unless a join waits to finish.
+    public async void Open(bool inTray)
+    {
+        if (!inTray)
+            Show();
+        await LoadStatus();
+    }
+
+    public async void Reveal()
     {
         Show();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
         Activate();
+        if (checksDue && !busy && worker == null)
+            await Qualify(false);
     }
 
     private void Quit()
@@ -86,14 +97,17 @@ public partial class WorkerWindow : Window
         try
         {
             string value = await Call("status");
-            bool enrolled = value != "setup";
+            bool enrolled = value != "setup" && value != "resume";
+            accepted = value == "resume";
             Enrollment.Visibility = enrolled ? Visibility.Collapsed : Visibility.Visible;
             Controls.Visibility = enrolled ? Visibility.Visible : Visibility.Collapsed;
             Storage.Text = enrolled ? value : "";
             if (enrolled)
             {
                 SetState("Off", "");
-                await Qualify(false);
+                checksDue = true;
+                if (IsVisible)
+                    await Qualify(false);
             }
             else
             {
@@ -101,7 +115,13 @@ public partial class WorkerWindow : Window
                 SetState("Join the fleet", StorageDrive.Items.Count == 0
                     ? "Mycelium needs a fixed local NTFS drive for worker data."
                     : "");
-                _ = LookForFleet();
+                if (accepted)
+                {
+                    Reveal();
+                    await Join();
+                }
+                else
+                    _ = LookForFleet();
             }
         }
         catch (Exception err)
@@ -116,8 +136,8 @@ public partial class WorkerWindow : Window
         try
         {
             Network.Text = await Call("discover") == "found"
-                ? "A Mycelium fleet is on this network. Enter the code from myce invite --app."
-                : "No fleet answered on this network. Ask for a code with an address (myce invite --app --queue HOST).";
+                ? "Your fleet is on this network. Run myce invite --app on one of its machines and type the code here."
+                : "No fleet found on this network. Connect to its network, or get a code that includes its address: myce invite --app --queue HOST.";
         }
         catch (Exception err)
         {
@@ -134,9 +154,9 @@ public partial class WorkerWindow : Window
         Detail.Visibility = detail.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         tray.Text = "Mycelium · " + state;
         // Once the code is verified a retry resumes from the saved enrollment.
-        bool claimed = steps.Any(s => s.Id == "verify" && s.State == "done");
+        bool claimed = accepted || steps.Any(s => s.Id == "verify" && s.State == "done");
         JoinButton.IsEnabled = !busy && StorageDrive.Items.Count > 0 && (claimed || Code.Text.Trim().Length > 0);
-        Code.IsEnabled = !busy;
+        Code.IsEnabled = !busy && !claimed;
         StorageDrive.IsEnabled = !busy;
         MoveButton.IsEnabled = !busy && worker == null;
         RetryButton.IsEnabled = !busy && worker == null;
@@ -181,7 +201,9 @@ public partial class WorkerWindow : Window
         return Path.Combine(dialog.FolderName, "Mycelium");
     }
 
-    private async void Join(object sender, RoutedEventArgs e)
+    private async void Join(object sender, RoutedEventArgs e) => await Join();
+
+    private async Task Join()
     {
         if (StorageDrive.SelectedItem is not StorageOption drive)
             return;
@@ -197,8 +219,8 @@ public partial class WorkerWindow : Window
             steps.Clear();
             foreach (var (id, title) in new[] {
                 ("find", "Find the fleet"), ("verify", "Verify the join code"),
-                ("linux", "Set up the Linux (WSL2) environment"), ("sandbox", "Start the runtime and check its job sandbox"),
-                ("register", "Register this PC with the fleet"), ("checks", "Check the GPU, storage and runtimes") })
+                ("wsl", "Turn on WSL2 in Windows"), ("linux", "Set up a private Linux space for jobs"), ("sandbox", "Check that jobs stay inside it"),
+                ("register", "Add this PC to the fleet, Off"), ("checks", "Test the GPU and drive") })
                 steps.Add(new JoinStep(id, title));
         }
         Steps.Visibility = Visibility.Visible;
@@ -217,10 +239,10 @@ public partial class WorkerWindow : Window
             busy = false;
             if (steps.FirstOrDefault(s => s.Running) is JoinStep running)
                 running.Apply(new StepEvent(running.Id, "failed", err.Message, 0, 0));
-            bool claimed = steps.Any(s => s.Id == "verify" && s.State == "done");
+            bool claimed = accepted || steps.Any(s => s.Id == "verify" && s.State == "done");
             SetState("Setup incomplete", claimed
-                ? "The code is already accepted. Fix the step below, then click Join fleet to continue."
-                : "Check the step below. A spent or expired code needs a new one from myce invite --app.");
+                ? "Your code still counts. Follow the note below, then click Join fleet to carry on."
+                : "See the note below. If the code was used or expired, run myce invite --app for a new one.");
             Reveal();
         }
         finally
@@ -239,7 +261,7 @@ public partial class WorkerWindow : Window
     {
         string? path = ChooseStorage();
         if (path != null)
-            await Configure("move", path, null, "Moving storage", "Keep Mycelium open while it moves the data and WSL2 disk.");
+            await Configure("move", path, null, "Moving storage", "Keep Mycelium open while it moves its files.");
     }
 
     private async Task Configure(string action, string path, string? input, string state, string detail)
@@ -264,10 +286,11 @@ public partial class WorkerWindow : Window
     private async Task Qualify(bool retry)
     {
         busy = true;
-        Qualification.Text = "Checking the storage drive and Windows and WSL2 runtimes.";
+        checksDue = false;
+        Qualification.Text = "Testing the GPU and drive. This takes up to two minutes.";
         SetState("Off", "");
         var checks = Steps.IsVisible ? steps.FirstOrDefault(s => s.Id == "checks") : null;
-        checks?.Apply(new StepEvent("checks", "running", "Checking the storage drive and Windows and WSL2 runtimes", 0, 0));
+        checks?.Apply(new StepEvent("checks", "running", "Up to two minutes", 0, 0));
         clock.Start();
         try
         {
@@ -276,7 +299,7 @@ public partial class WorkerWindow : Window
         }
         catch (Exception err)
         {
-            Qualification.Text = "Qualification unavailable. " + err.Message;
+            Qualification.Text = "The checks could not run. " + err.Message;
             checks?.Apply(new StepEvent("checks", "failed", err.Message, 0, 0));
         }
         finally
@@ -303,11 +326,11 @@ public partial class WorkerWindow : Window
         {
             using var proc = Start("run");
             worker = proc;
-            SetState("Connecting", "Starting the Windows worker and WSL2 runtime.");
+            SetState("Starting", "Getting this PC ready for jobs.");
             var errors = LastError(proc);
             while (await proc.StandardOutput.ReadLineAsync() is string line)
                 if (line == "ready" && !stopping)
-                    SetState("On", "Windows and WSL2 can accept fleet jobs.");
+                    SetState("On", "This PC is taking jobs from your fleet.");
             await proc.WaitForExitAsync();
             string lastError = await errors;
             detail = proc.ExitCode == 0 ? "" : lastError;

@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 func processCapacityError(err error) bool {
@@ -285,17 +287,18 @@ type rusageInfoV2 struct {
 // timebase is the mach absolute tick rate rusage times are counted in.
 var timebase = sync.OnceValues(func() (uint64, error) { return unix.SysctlUint64("hw.tbfrequency") })
 
-// procUsage is one process's phys_footprint (which counts Metal buffers and
-// compressed pages one for one) and CPU seconds.
-func procUsage(pid int) (uint64, float64, error) {
+// procUsage reads one process: phys_footprint (which counts Metal buffers
+// and compressed pages one for one), CPU seconds and disk bytes.
+func procUsage(pid int) (usage, error) {
 	hz, err := timebase()
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
 	var ri rusageInfoV2
 	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDRusage, uintptr(pid), rusageInfoV2Flav, 0, uintptr(unsafe.Pointer(&ri)), 0)
 	if errno != 0 {
-		return 0, 0, errno
+		return usage{}, errno
 	}
-	return ri.PhysFootprint, float64(ri.UserTime+ri.SystemTime) / float64(hz), nil
+	return usage{ram: ri.PhysFootprint, cpu: float64(ri.UserTime+ri.SystemTime) / float64(hz),
+		disk: &contract.DiskUse{ReadBytes: ri.DiskRead, WriteBytes: ri.DiskWrite}}, nil
 }

@@ -120,6 +120,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
+		o.Disk, o.Beside = res.Disk, res.Beside
+		a.Disk, a.Beside = res.Disk, res.Beside
 		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
 			a.WorkerSetup = &contract.WorkerSetup{
 				StagingSeconds:     res.Staging.Seconds(),
@@ -170,6 +172,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	holdEnvironment := environmentWait && cause.DetailCode != contract.EnvironmentCacheMiss && !w.viewWithdrawn(a.Machine, cause)
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
+	}
+	// Staging refuses before launch, and nothing the worker reports shows the
+	// input's storage is back. Pace that route instead of offering it again.
+	stagingRefused := !q.legacyPlacement && outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
+		cause != nil && cause.Operation == "input_staging"
+	if stagingRefused {
+		lastLaunchStep = "received the launch grant"
 	}
 	switch {
 	case j.CancelledAt != nil:
@@ -235,6 +244,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
 			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
+		}
+		if stagingRefused {
+			hold.Until = tptr(w.now.Add(contract.EnvironmentRetryDelay))
 		}
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {

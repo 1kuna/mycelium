@@ -616,6 +616,8 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
 		ExecutionCause:  &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticBackend, BuildSeconds: &buildSeconds, ExitCode: &code},
 		WorkerSetup:     &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
+		Disk:            &contract.DiskUse{ReadBytes: 1, WriteBytes: 2, Reads: 3, Writes: 4, StallSeconds: 0.5},
+		Beside:          &contract.Load{Cores: 1.5, DiskBytesPerSecond: 2.5},
 		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
 		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
