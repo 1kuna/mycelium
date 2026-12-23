@@ -99,7 +99,7 @@ var ErrReleaseRefused = errors.New("release refused")
 // in-place upgrade keeps the approval only while no Local Network alert for
 // the binary's signing identifier is waiting unanswered on the Mac's screen
 // (docs/operations.md#network-and-discovery, #2904).
-const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it or restart the Mac; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
+const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it, or on a headless Mac run killall UserNotificationCenter; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
