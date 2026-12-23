@@ -40,6 +40,11 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    that stops ready work from starting now. Pack occupied hosts by tightest
    fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
+A job with nothing to fetch is due to start when it is granted, so its end is
+known from the grant. If the worker's report is overdue, the end is unknown
+again. Room that a release just returned is due at the machine's next memory
+reading: a known wait to weigh, though no start uses it before then.
+
 For inputs with known sizes, estimate staging from the distinct bytes
 missing on each worker and its measured staging rate. Count an archive at
 its transfer size and reserve disk for expansion separately. Include
