@@ -27,13 +27,15 @@ type machine struct {
 	claims []*claim
 	block  *contract.Reason // nothing new may start here now
 	build  build
-	short  bool // memory is at the reserve
-	tight  bool // too short of something for any start until work leaves
-	lagged bool // the reading still includes an attempt that has gone
+	empty  int64 // RAM there would be with none of this work there
+	short  bool  // memory is at the reserve
+	tight  bool  // too short of something for any start until work leaves
+	lagged bool  // the reading still includes an attempt that has gone
 }
 
 type pool struct {
 	free, cap int64
+	owner     int64 // part of what it could lend that its owner's programs usually take
 	reclaim   int64 // part of free that has to be reclaimed first (unified CUDA)
 }
 
@@ -89,7 +91,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
-			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
+			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
 		m.short = m.short || pl.AtReserve()
 		m.tight = m.tight || pl.BlocksStart()
 	}
@@ -113,6 +115,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.setups--
 	}
 	p.account(m)
+	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)
 	return m
@@ -187,7 +190,7 @@ func (p *pass) account(m *machine) {
 		now := pl.free - pl.reclaim
 		pl.free = min(pl.free, pl.cap-total[name])
 		if room, ok := v.Sample.Fill.Room[name]; ok {
-			pl.free = min(clamp(room)-unlisted[name], pl.cap)
+			pl.free = min(pl.free, clamp(room)-unlisted[name])
 		}
 		pl.reclaim = max(0, pl.free-now)
 	}

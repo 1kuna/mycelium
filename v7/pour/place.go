@@ -718,10 +718,11 @@ func (p *pass) move() {
 }
 
 // relieve takes one attempt off a machine whose memory is at the reserve,
-// if its own work is why.
+// if its own work is why. Work that is there alone stays, unless someone
+// uses the machine: stopping it would give the room to nobody.
 func (p *pass) relieve() {
 	for _, m := range p.machines {
-		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
+		if len(m.holds) == 1 && m.v.Role != "interactive" && !m.v.Sample.Owner.Personal || !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
 		}

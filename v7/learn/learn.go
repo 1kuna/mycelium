@@ -661,6 +661,9 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
+	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {
+		out.HostPast = w.From
+	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
 	}
