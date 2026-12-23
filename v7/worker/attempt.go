@@ -58,6 +58,7 @@ type attempt struct {
 	rec             record
 	phase           contract.AttemptPhase
 	deviceUse       deviceUse
+	beside          besideUse
 	mainAt          *time.Time     // when the command itself began (Process.Started); nil until it has
 	firstRunReport  *time.Duration // command age in this worker's first running report
 	cause           *contract.Cause
@@ -228,6 +229,35 @@ func (w *worker) changeDevicePeers(a *attempt, delta int, now time.Time) {
 			}
 		}
 	}
+}
+
+// besideUse averages what the rest of the machine did while a tree ran. It
+// subtracts the tree's own use from the host's counters, so staging, builds
+// and services count as well as other attempts.
+type besideUse struct {
+	at             time.Time
+	cpu            float64
+	own, host      uint64
+	seconds, cores float64 // observed time, and busy core-seconds of the others
+	bytes          float64
+}
+
+func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus int) {
+	next := *b
+	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
+	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {
+		next.seconds += dt
+		next.cores += max(0, (float64(cpus)-s.FreeCPUs)*dt-(next.cpu-b.cpu))
+		next.bytes += max(0, float64(next.host-b.host)-float64(next.own-min(next.own, b.own)))
+	}
+	*b = next
+}
+
+func (b *besideUse) load() *contract.Load {
+	if b.seconds == 0 {
+		return nil
+	}
+	return &contract.Load{Cores: b.cores / b.seconds, DiskBytesPerSecond: b.bytes / b.seconds}
 }
 
 func privateLaunch(l *contract.Launch) {
@@ -1393,7 +1423,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		copy := *a.stop
 		stop = &copy
 	}
-	reading, pipelineFault := a.reading, a.pipelineFault
+	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.RAMRetry
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
 		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
@@ -1421,6 +1451,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
 	}
+	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {
 		code := exit.Code
 		res.ExitCode = &code

@@ -5308,3 +5308,28 @@ func TestReclaimedPreservedEphemeralAttemptSendsReceipt(t *testing.T) {
 		t.Fatalf("acknowledged deletion record left: %v", err)
 	}
 }
+
+// Only the rest of the machine counts as beside an attempt, whichever
+// process did it: a peer, a staging copy or a service.
+func TestBesideExcludesOwnUse(t *testing.T) {
+	var b besideUse
+	at := time.Unix(100, 0)
+	see := func(cpu, free float64, own, host uint64) {
+		at = at.Add(10 * time.Second)
+		b.observe(contract.Sample{At: at, FreeCPUs: free, DiskBytes: host},
+			contract.AttemptReading{CPUSeconds: cpu, Disk: &contract.DiskUse{WriteBytes: own}}, 8)
+	}
+	see(5, 0, 50, 1000) // the first reading only starts the interval
+	if b.load() != nil {
+		t.Fatal("reported a load before observing an interval")
+	}
+	see(25, 2, 150, 1400) // 6 busy, 2 its own; 400 bytes, 100 its own
+	see(25, 8, 150, 1400) // idle machine
+	if got, want := *b.load(), (contract.Load{Cores: 2, DiskBytesPerSecond: 15}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	see(25, 8, 150, 10) // host counters restarted
+	if got := b.load(); got.DiskBytesPerSecond != 15 {
+		t.Fatalf("a counter reset changed the average: %+v", got)
+	}
+}

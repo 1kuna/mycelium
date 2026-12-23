@@ -167,6 +167,8 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
+	diskAt            time.Time // previous host reading, for the disk rate
+	diskBytes         uint64
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
@@ -1450,6 +1452,15 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 // applyHostLocked takes the rest of a full sample. Its memory part was
 // applied when it was read, and newer readings may have followed.
 func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
+	for _, r := range s.Attempts {
+		if a := w.attempts[r.Ref]; a != nil && a.phase == contract.PhaseRunning && !r.Incomplete {
+			a.beside.observe(s, r, w.inventory.LogicalCPUs)
+		}
+	}
+	if dt := s.At.Sub(w.diskAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.diskAt.IsZero() {
+		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
+	}
+	w.diskAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.preparation; p != nil && !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {

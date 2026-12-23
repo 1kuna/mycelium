@@ -29,6 +29,13 @@ type host interface {
 	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
+// usage is what a tree holds and has used so far.
+type usage struct {
+	ram  uint64            // footprint by the counting rule
+	cpu  float64           // seconds
+	disk *contract.DiskUse // nil without a kernel counter
+}
+
 // group is an attempt's whole tree: a cgroup, or a session plus every
 // descendant seen in it.
 type group interface {
@@ -37,10 +44,10 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error                      // success proves no member remains
-	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
-	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
-	contained() bool                  // the kernel enforces the attempt's memory cap
+	kill() error // success proves no member remains
+	usage() (usage, error)
+	peak() uint64    // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
+	contained() bool // the kernel enforces the attempt's memory cap
 	oomKilled() (killed, atLimit bool)
 	close()
 }
@@ -234,8 +241,8 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 }
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
-	ram, cpu, err := p.g.memory()
-	foot := map[string]uint64{"ram": ram}
+	use, err := p.g.usage()
+	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
 	var dev map[string]uint64
 	var derr error
@@ -266,7 +273,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: cpu, Clean: p.clean}
+	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean}
 	if err == nil {
 		err = perr
 	}
@@ -518,10 +525,10 @@ func (p *process) enforceCap() {
 			return
 		case <-time.After(capPeriod):
 		}
-		ram, _, err := p.g.memory()
-		if err == nil && ram > p.plan.MemoryLimit {
+		use, err := p.g.usage()
+		if err == nil && use.ram > p.plan.MemoryLimit {
 			p.mu.Lock()
-			p.capRAM = ram
+			p.capRAM = use.ram
 			p.mu.Unlock()
 			if err := p.Kill(); err != nil {
 				p.retain(err)

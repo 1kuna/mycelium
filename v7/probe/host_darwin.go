@@ -51,6 +51,26 @@ static int myce_cpu(unsigned long long *busy, unsigned long long *total) {
 	return 0;
 }
 
+// Bytes moved by every block storage driver since boot.
+static unsigned long long myce_disk(void) {
+	io_iterator_t drivers;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &drivers) != KERN_SUCCESS) return 0;
+	unsigned long long moved = 0;
+	for (io_object_t d; (d = IOIteratorNext(drivers)); IOObjectRelease(d)) {
+		CFDictionaryRef stats = IORegistryEntryCreateCFProperty(d, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+		if (!stats) continue;
+		CFStringRef keys[] = {CFSTR("Bytes (Read)"), CFSTR("Bytes (Write)")};
+		for (int i = 0; i < 2; i++) {
+			long long n = 0;
+			CFNumberRef v = CFDictionaryGetValue(stats, keys[i]);
+			if (v && CFNumberGetValue(v, kCFNumberSInt64Type, &n)) moved += n;
+		}
+		CFRelease(stats);
+	}
+	IOObjectRelease(drivers);
+	return moved;
+}
+
 // Seconds since the last keyboard, mouse or trackpad input; -1 if unknown.
 static double myce_idle(void) {
 	io_service_t hid = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
@@ -173,6 +193,8 @@ func readCPU() (uint64, uint64, error) {
 	}
 	return uint64(busy), uint64(total), nil
 }
+
+func diskBytes() uint64 { return uint64(C.myce_disk()) }
 
 func osVersion() string {
 	v, _ := unix.Sysctl("kern.osproductversion")
