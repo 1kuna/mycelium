@@ -30,7 +30,10 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	cmd := exec.Command("/proc/self/exe")
 	cmd.Args = []string{insideName}
 	cmd.Env = []string{}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC | syscall.CLONE_NEWNET}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC}
+	if !c.Net {
+		cmd.SysProcAttr.Cloneflags |= syscall.CLONE_NEWNET
+	}
 	sr, sw, err := os.Pipe()
 	if err != nil {
 		return Ending{Why: "here: " + err.Error()}

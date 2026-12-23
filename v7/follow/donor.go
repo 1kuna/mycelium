@@ -45,14 +45,25 @@ type donor struct {
 	Lend
 	key     string
 	tools   env.ToolProbe
-	program struct {
-		sync.Once
-		data []byte
-		sha  string
-		err  error
-	}
-	mu sync.Mutex
+	files   sync.Once
+	program file
+	kernel  file
+	mu      sync.Mutex
 }
+
+type file struct {
+	path, sha string
+}
+
+func (f *file) read(p string) {
+	b, err := os.ReadFile(p)
+	if err == nil {
+		sum := sha256.Sum256(b)
+		*f = file{p, hex.EncodeToString(sum[:])}
+	}
+}
+
+func (f *file) ServeHTTP(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, f.path) }
 
 // system is where Linux keeps programs and what they need. Nothing personal
 // belongs there, and what its owner closed to others stays closed.
@@ -81,7 +92,8 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeFetch, d.fetch)
 	m.HandleFunc(routeHot, d.hot)
 	m.HandleFunc(routeUsed, d.used)
-	m.HandleFunc(routeProgram, d.send)
+	m.Handle(routeProgram, &d.program)
+	m.Handle(routeKernel, &d.kernel)
 	m.HandleFunc(routeDisk, d.disk)
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		given, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -136,7 +148,7 @@ func (d *donor) about(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.load()
-	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Uname: uname(), Program: d.program.sha}
+	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Uname: uname(), Program: d.program.sha, Kernel: d.kernel.sha}
 	a.Groups, _ = os.Getgroups()
 	a.Tools = d.tools.Versions(r.Context(), q)
 	for name := range a.Tools {
@@ -162,24 +174,15 @@ func (d *donor) runs(p string) bool {
 	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
 }
 
+// load finds what every guest starts from: this program, which can't be
+// another version than the donor, and a kernel.
 func (d *donor) load() {
-	d.program.Do(func() {
-		p, err := os.Executable()
-		if err == nil {
-			d.program.data, err = os.ReadFile(p)
+	d.files.Do(func() {
+		if p, err := os.Executable(); err == nil {
+			d.program.read(p)
 		}
-		sum := sha256.Sum256(d.program.data)
-		d.program.sha, d.program.err = hex.EncodeToString(sum[:]), err
+		d.kernel.read(filepath.Join(d.State, body.Kernel))
 	})
-}
-
-func (d *donor) send(w http.ResponseWriter, _ *http.Request) {
-	d.load()
-	if d.program.err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	_, _ = w.Write(d.program.data)
 }
 
 // extent is a part of a new disk that isn't zero.

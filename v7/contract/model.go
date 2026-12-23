@@ -238,8 +238,8 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
-	if l.From != "" && (v.Network || v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
-		return false // the guest has no network
+	if l.From != "" && (v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // its guest has one command and is always a sandbox
 	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }

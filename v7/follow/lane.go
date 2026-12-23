@@ -27,7 +27,7 @@ import (
 type Lane struct {
 	Machine string
 	Arch    string
-	State   string // plans and usage of running jobs, the kernel
+	State   string // what guests start from
 	Cache   string // the donor's files
 	Exe     string
 	Call    func(ctx context.Context, method, path string, in, out any) error
@@ -77,7 +77,10 @@ func (l *Lane) look(ctx context.Context) bool {
 		if d == nil {
 			d = Open(b)
 		}
-		if a, err = d.about(ctx, env.ToolCheck{}); err != nil {
+		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
+			err = l.kernel(d, a.Kernel)
+		}
+		if err != nil {
 			d = nil
 		}
 	}
@@ -86,6 +89,24 @@ func (l *Lane) look(ctx context.Context) bool {
 	changed := (d == nil) != (l.donor == nil) || d != nil && d.Body.Machine != l.donor.Body.Machine
 	l.donor, l.about = d, a
 	return changed
+}
+
+// kernel makes sure guests here start from the donor's kernel.
+func (l *Lane) kernel(d *Donor, sha string) error {
+	if sha == "" {
+		return errors.New("it has no guest kernel")
+	}
+	var f file
+	at := filepath.Join(l.State, body.Kernel)
+	if f.read(at); f.sha == sha {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := os.MkdirAll(l.State, 0o700); err != nil {
+		return err
+	}
+	return d.bring(ctx, routeKernel, sha, at)
 }
 
 func (l *Lane) now() (*Donor, about) {
@@ -224,15 +245,15 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return r.Runner.Start(ctx, s)
 	}
 	l := r.Lane
-	if len(s.Sidecars) != 0 || len(s.Devices) != 0 || s.Network {
-		return nil, cause("needs_unsupported", "a job in the guest can't have a GPU, sidecars or the network yet")
+	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
+		return nil, cause("needs_unsupported", "a job in the guest can't have a GPU or sidecars yet")
 	}
 	d, a := l.now()
 	if d == nil {
 		return nil, cause("donor_lost", "no attached machine has the tools of this system now")
 	}
 	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
-		Env: translate(s.Env, a.Base, s.Dirs), CPUs: max(int(s.Cores+0.999), 1), Limit: s.MemoryLimit}
+		Env: translate(s.Env, a.Base, s.Dirs), CPUs: max(int(s.Cores+0.999), 1), Limit: s.MemoryLimit, Network: s.Network}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
 	p.Own, p.Collect, p.Notes, p.Disk = []string{s.Dirs.Work, s.Dirs.Tmp}, s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk")
 	if s.Dirs.Scratch != "" {

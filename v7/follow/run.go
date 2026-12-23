@@ -129,7 +129,7 @@ func Main(args []string) int {
 	if err := clone(filepath.Join(p.Dir, blank), p.Disk); err != nil {
 		return fail("guest_failed", err)
 	}
-	g, err := body.Boot(p.Dir, program, p.CPUs, memory&^(1<<21-1), shares, p.Disk)
+	g, err := body.Boot(p.Dir, program, p.CPUs, memory&^(1<<21-1), shares, p.Disk, p.Network)
 	_ = os.Remove(p.Disk) // the guest has it open; its room is free again when it ends
 	if err != nil {
 		return fail("guest_failed", err)
@@ -154,7 +154,7 @@ func Main(args []string) int {
 	if err != nil {
 		return fail("guest_failed", err)
 	}
-	q := begin{Now: time.Now().UnixNano(), Own: p.Own, Bring: p.Collect, Notes: p.Notes, Child: body.Child{Whole: true, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
+	q := begin{Now: time.Now().UnixNano(), Own: p.Own, Bring: p.Collect, Notes: p.Notes, Child: body.Child{Whole: true, Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
 		UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}}
 	for k, v := range p.Env {
 		q.Child.Env = append(q.Child.Env, k+"="+v)

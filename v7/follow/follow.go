@@ -15,12 +15,16 @@ package follow
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"mycelium/v7/body"
@@ -39,6 +43,7 @@ const (
 	routeUsed    = "/follow/used"
 	routeProgram = "/follow/program"
 	routeDisk    = "/follow/disk"
+	routeKernel  = "/follow/kernel"
 )
 
 type prepareAsk struct {
@@ -63,6 +68,7 @@ type about struct {
 	Groups   []int
 	Uname    [3]string
 	Program  string // digest
+	Kernel   string // digest, empty without one
 	Tools    map[string]string
 }
 
@@ -132,13 +138,27 @@ func (d *Donor) about(ctx context.Context, tools env.ToolCheck) (a about, err er
 	return a, d.call(ctx, routeTools, tools, &a)
 }
 
-func (d *Donor) program(ctx context.Context) ([]byte, error) {
-	resp, err := d.post(ctx, routeProgram, nil)
+// bring keeps at p the donor's file with this digest.
+func (d *Donor) bring(ctx context.Context, route, sha, p string) error {
+	resp, err := d.post(ctx, route, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	w, err := os.CreateTemp(filepath.Dir(p), ".new-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(w.Name())
+	sum := sha256.New()
+	_, err = io.Copy(io.MultiWriter(w, sum), resp.Body)
+	if err = errors.Join(err, w.Close()); err != nil {
+		return err
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != sha {
+		return errors.New("what arrived does not match its digest")
+	}
+	return os.Rename(w.Name(), p)
 }
 
 // patient asks until the donor answers: a job already under way waits for a
@@ -176,6 +196,7 @@ type Plan struct {
 	Notes   string   // the file it reports progress in
 	Shares  []body.Share
 	Disk    string
+	Network bool
 	CPUs    int
 	Memory  uint64 // the least it needs
 	Limit   uint64 // the most it may have, 0 for what is free

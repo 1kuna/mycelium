@@ -134,6 +134,11 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 			}
 		}()
 	}
+	if c.Net {
+		if err := resolver(dir + "/m/etc/resolv.conf"); err != nil {
+			return fail(err)
+		}
+	}
 	notes, at := dir+"/m", q.Notes
 	for i, o := range q.Own[1:] { // nothing in it: no need for a view
 		if l, err := home.List(o); err != nil || l.Err != 0 || len(l.Ents) != 0 {
@@ -175,6 +180,26 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 	}
 	_, opened, _, _ := v.Seen()
 	return end, opened
+}
+
+// resolver makes names resolve as the network this guest is on says. The
+// donor's own answer is about the donor.
+func resolver(at string) error {
+	b, err := os.ReadFile("/proc/net/pnp") // what the kernel was told when it started
+	if err != nil {
+		return err
+	}
+	var out []byte
+	for l := range strings.Lines(string(b)) {
+		if strings.HasPrefix(l, "nameserver ") && !strings.Contains(l, "0.0.0.0") {
+			out = append(out, l...)
+		}
+	}
+	if len(out) == 0 {
+		return errors.New("the guest got no network")
+	}
+	_ = os.Remove(at)
+	return os.WriteFile(at, out, 0o644)
 }
 
 // small reads a short regular file below root, nil if there is none.

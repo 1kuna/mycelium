@@ -17,7 +17,7 @@ import (
 )
 
 // lend makes this worker part of package follow: a Linux machine serves its
-// tools and environments, and a Mac with a guest kernel runs Linux jobs with
+// tools and environments, and a Mac runs Linux jobs with
 // another machine's.
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
@@ -48,7 +48,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		native, ok := r.(*runtime.Runner)
 		environments, ok2 := cache.(*env.Cache)
 		exe, err := os.Executable()
-		if _, kerr := os.Stat(filepath.Join(state, body.Kernel)); !ok || !ok2 || err != nil || kerr != nil {
+		if !ok || !ok2 || err != nil {
 			return r, cache, p
 		}
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}

@@ -209,25 +209,9 @@ func fetchAll(ctx context.Context, d *Donor, a about, p Plan) error {
 	prune(p.Cache)
 	at := programPath(p.Dir, a.Program)
 	if _, err := os.Stat(at); err != nil {
-		b, err := d.program(ctx)
-		if err != nil {
-			return err
-		}
-		if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != a.Program {
-			return errors.New("the guest's program does not match its digest")
-		}
 		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
 		old = slices.DeleteFunc(old, func(o string) bool { return o == at }) // another job's start may have just put it here
-		w, err := os.CreateTemp(p.Dir, ".new-*")
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(b)
-		if err = errors.Join(err, w.Close()); err == nil {
-			err = os.Rename(w.Name(), at)
-		}
-		if err != nil {
-			_ = os.Remove(w.Name())
+		if err := d.bring(ctx, routeProgram, a.Program, at); err != nil {
 			return err
 		}
 		for _, o := range old { // a running guest has its program in memory

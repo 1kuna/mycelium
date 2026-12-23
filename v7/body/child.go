@@ -26,6 +26,7 @@ type Child struct {
 	// nobody else can run it again, so it gets this guest's own answers and
 	// its result counts however it ends.
 	Whole bool
+	Net   bool      // uses the guest's own network
 	Emit  func(Out) `json:"-"` // output as it comes, instead of in Ending
 	// Started gets a way to signal the job.
 	Started func(func(syscall.Signal)) `json:"-"`
