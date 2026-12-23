@@ -1685,6 +1685,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
+	if !q.legacyPlacement {
+		l.MemorySources = a.MemorySources
+	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
 	}

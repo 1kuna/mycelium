@@ -842,6 +842,8 @@ type LaunchPermit struct {
 	PlannedOn    PlanSample    `json:"planned_on"`
 	StartBy      *time.Time    `json:"start_by,omitempty"`
 	Interruption time.Duration `json:"interruption"`
+	// MemorySources is decided with the grant, so work staged before is still good.
+	MemorySources map[string]MemorySource `json:"memory_sources,omitempty"`
 }
 
 // Launch is everything a worker needs to run one exact attempt.
@@ -870,7 +872,8 @@ type Launch struct {
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
-	Expected         map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
+	Expected         map[string]uint64        `json:"expected"`                 // pool -> E; the worker's own stop rule uses it
+	MemorySources    map[string]MemorySource  `json:"memory_sources,omitempty"` // where each Expected came from
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`

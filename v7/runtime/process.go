@@ -26,7 +26,7 @@ type host interface {
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)
-	devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, error)
+	devices(p *plan, pids []int, gpu computeMemory) (deviceUsage, error)
 }
 
 // usage is what a tree holds and has used so far.
@@ -34,6 +34,9 @@ type usage struct {
 	ram  uint64            // footprint by the counting rule
 	cpu  float64           // seconds
 	disk *contract.DiskUse // nil without a kernel counter
+
+	instructions uint64
+	wait         *float64 // seconds ready to run without a core; nil without a counter
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -108,6 +111,7 @@ type process struct {
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
 	started    time.Time
+	engines    engineMeter
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -205,19 +209,19 @@ func (p *process) Thaw(background bool) error {
 // the platform counts it, plus device memory per discrete card, or added to
 // RAM on a unified device.
 func (p *process) Reading() (contract.AttemptReading, error) {
-	var cuda computeMemory
-	if p.plan.readsCUDAProcesses() {
-		cuda = readComputeMemory(context.Background())
+	var gpu computeMemory
+	if p.plan.readsGPUProcesses() {
+		gpu = readComputeMemory(context.Background())
 	}
-	return p.reading(cuda)
+	return p.reading(gpu)
 }
 
 // Readings shares one device query across the real processes in a sample.
 func Readings(ctx context.Context, attempts []contract.Process) []contract.AttemptReading {
-	var cuda computeMemory
+	var gpu computeMemory
 	for _, attempt := range attempts {
-		if p, ok := attempt.(*process); ok && p.plan.readsCUDAProcesses() {
-			cuda = readComputeMemory(ctx)
+		if p, ok := attempt.(*process); ok && p.plan.readsGPUProcesses() {
+			gpu = readComputeMemory(ctx)
 			break
 		}
 	}
@@ -226,7 +230,7 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 		var r contract.AttemptReading
 		var err error
 		if p, ok := attempt.(*process); ok {
-			r, err = p.reading(cuda)
+			r, err = p.reading(gpu)
 		} else {
 			r, err = attempt.Reading()
 		}
@@ -246,17 +250,19 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 type deviceUsage struct {
 	memory  map[string]uint64
 	work    uint64
+	seconds map[string]float64    // GPU time used per Device.ID; nil without a counter
+	engines map[string]engineTime // where the kernel counts engine time per client instead
 	metered bool
 }
 
-func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
+func (p *process) reading(gpu computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
 	var dev deviceUsage
 	var derr error
 	if perr == nil {
-		dev, derr = p.host.devices(p.plan, pids, cuda)
+		dev, derr = p.host.devices(p.plan, pids, gpu)
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
@@ -275,6 +281,9 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	}
 	complete := err == nil && perr == nil && derr == nil
 	p.clean = p.clean && complete
+	if derr == nil && dev.engines != nil {
+		dev.seconds = p.engines.read(time.Now(), dev.engines)
+	}
 	high := map[string]uint64{}
 	if complete {
 		for k, v := range foot {
@@ -283,6 +292,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		}
 	}
 	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean,
+		Instructions: use.instructions, WaitSeconds: use.wait, DeviceSeconds: dev.seconds,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr

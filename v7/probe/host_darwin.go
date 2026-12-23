@@ -30,6 +30,16 @@ static int myce_memory(unsigned long long *avail) {
 	return 0;
 }
 
+// Bytes written to swap since boot.
+static unsigned long long myce_swapped(void) {
+	mach_port_t host = mach_host_self();
+	vm_statistics64_data_t vm;
+	mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+	kern_return_t r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
+	mach_port_deallocate(mach_task_self(), host);
+	return r == KERN_SUCCESS ? (unsigned long long)vm.swapouts * vm_kernel_page_size : 0;
+}
+
 // CPU ticks summed over the per-core counters. The host-wide
 // HOST_CPU_LOAD_INFO total is a cached aggregate that stays flat for most
 // sub-second intervals; the per-core counters advance with every tick.
@@ -54,15 +64,16 @@ static int myce_cpu(unsigned long long *busy, unsigned long long *total) {
 	return 0;
 }
 
-// Bytes moved by every block storage driver since boot.
-static unsigned long long myce_disk(void) {
+// Bytes moved by every block storage driver since boot, or with waited set
+// the nanoseconds their requests took.
+static unsigned long long myce_disk(int waited) {
 	io_iterator_t drivers;
 	if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &drivers) != KERN_SUCCESS) return 0;
 	unsigned long long moved = 0;
 	for (io_object_t d; (d = IOIteratorNext(drivers)); IOObjectRelease(d)) {
 		CFDictionaryRef stats = IORegistryEntryCreateCFProperty(d, CFSTR("Statistics"), kCFAllocatorDefault, 0);
 		if (!stats) continue;
-		CFStringRef keys[] = {CFSTR("Bytes (Read)"), CFSTR("Bytes (Write)")};
+		CFStringRef keys[] = {waited ? CFSTR("Total Time (Read)") : CFSTR("Bytes (Read)"), waited ? CFSTR("Total Time (Write)") : CFSTR("Bytes (Write)")};
 		for (int i = 0; i < 2; i++) {
 			long long n = 0;
 			CFNumberRef v = CFDictionaryGetValue(stats, keys[i]);
@@ -197,7 +208,7 @@ func readCPU() (uint64, uint64, error) {
 	return uint64(busy), uint64(total), nil
 }
 
-func diskBytes() uint64 { return uint64(C.myce_disk()) }
+func diskBytes() uint64 { return uint64(C.myce_disk(0)) }
 
 func osVersion() string {
 	v, _ := unix.Sysctl("kern.osproductversion")
@@ -275,6 +286,18 @@ func ownerSignals() owner {
 	o.cool = t >= 0 && t < 2 // nominal or moderate
 	return o
 }
+
+// readStalls: macOS keeps no system-wide wait time for CPU or memory; its
+// jobs' own waits stand in for CPU, and its pressure level for memory. Disk
+// is the time requests took, which counts requests side by side twice.
+func readStalls() waits {
+	disk := float64(C.myce_disk(1)) / 1e9
+	return waits{disk: &disk}
+}
+
+func waitedForCPU() *float64 { return nil }
+
+func swappedOut() uint64 { return uint64(C.myce_swapped()) }
 
 type pressureReading struct{}
 

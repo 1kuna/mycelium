@@ -51,7 +51,7 @@ func (q *quiet) observe(n signs) time.Duration {
 // observeQuiet updates the attempt from a reading taken at now. An owner's
 // freeze, a stop or an unmetered signal is never silence. Caller holds w.mu.
 func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Duration {
-	if a.phase != contract.PhaseRunning || a.mainStarted() == nil || a.stop != nil || !r.Metered {
+	if a.phase != contract.PhaseRunning || a.mainStarted() == nil || a.stop != nil || a.frozen || !r.Metered {
 		a.quiet = quiet{longest: a.quiet.longest}
 		return 0
 	}

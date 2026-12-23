@@ -49,6 +49,7 @@ type Options struct {
 	MemoryGB float64 // per fake worker, and per card
 	Unified  bool    // fake unified memory on one worker
 	Dev      http.Handler
+	Here     bool   // one worker on this machine's real hardware instead of fakes
 	Joining  string // TLS fingerprint; empty without app invitations
 }
 
@@ -113,6 +114,9 @@ func start(o Options) (Running, error) {
 				StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")}
 			devices := slices.Repeat([]probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}, max(1, o.Cards))
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
+			if o.Here {
+				prober = probe.Local(node)
+			}
 			go func() {
 				// Each worker has its own transfer, as each machine's process does.
 				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
@@ -148,7 +152,7 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
+	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--here] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o := Options{Clock: &Clock{}}
@@ -156,6 +160,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	f.IntVar(&o.Cards, "fake-cards", 1, "cards per fake worker")
 	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker, and per card, in GiB")
 	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
+	f.BoolVar(&o.Here, "here", false, "one worker that measures this machine's real memory, processors and GPUs")
 	withJoining := f.Bool("joining", false, "serve pinned TLS invites for testing the personal app")
 	if err := f.Parse(args); err != nil {
 		return 2, err
@@ -163,6 +168,10 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	cmdArgs := f.Args()
 	if dash := len(args) - len(cmdArgs); dash == 0 || args[dash-1] != "--" || len(cmdArgs) == 0 || o.Workers < 1 || o.Cards < 1 || o.MemoryGB <= 0 {
 		return 2, errors.New(usage)
+	}
+	kind := "fake workers"
+	if o.Here {
+		o.Workers, kind = 1, "worker on this machine"
 	}
 	root, err := os.MkdirTemp("", "myce-dev-")
 	if err != nil {
@@ -214,7 +223,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
-	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
+	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d %s · stops when the command exits\n", o.Workers, kind)
 	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
 }
 

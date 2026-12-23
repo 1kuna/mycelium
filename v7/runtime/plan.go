@@ -99,6 +99,12 @@ func (p *plan) readsCUDAProcesses() bool {
 	return slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == "cuda" && !d.Guest })
 }
 
+// readsGPUProcesses is true when a sample needs the driver's list of what
+// each process does on the GPU.
+func (p *plan) readsGPUProcesses() bool {
+	return p.readsCUDAProcesses() || slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == "metal" })
+}
+
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }
 
 // secretEnv never reaches any process of an attempt (MY-23).

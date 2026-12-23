@@ -145,7 +145,7 @@ func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 		}
 	}
 	out := map[string]uint64{}
-	work, err := drmUse(proc, map[string]string{"a": "first", "b": "second"}, out)
+	work, err := drmUse(proc, map[string]string{"a": "first", "b": "second"}, out, map[string]engineTime{})
 	if err != nil || out["first"] != 2048 || out["second"] != 2048 || work != 10 {
 		t.Fatal(out, work, err)
 	}

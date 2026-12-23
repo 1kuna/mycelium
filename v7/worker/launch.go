@@ -99,6 +99,7 @@ func (p launchPin) materialize(l contract.Launch) contract.Launch {
 		privateLaunch(&out)
 	}
 	out.PlannedOn, out.StartBy, out.Interruption = l.PlannedOn, l.StartBy, l.Interruption
+	out.MemorySources = l.MemorySources
 	return out
 }
 
@@ -170,7 +171,7 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 		if pin.version != c.Staged[p.Ordinal] || d.Ref != pin.version.Ref || p.Digest != pin.version.Digest || !pin.current() {
 			continue
 		}
-		l := pin.materialize(contract.Launch{PlannedOn: p.PlannedOn, StartBy: p.StartBy, Interruption: p.Interruption})
+		l := pin.materialize(contract.Launch{PlannedOn: p.PlannedOn, StartBy: p.StartBy, Interruption: p.Interruption, MemorySources: p.MemorySources})
 		d.Launch = &l
 		used = append(used, pin.version)
 	}

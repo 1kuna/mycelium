@@ -134,7 +134,7 @@ const (
 	procInfoPIDInfo   = 2   // PROC_INFO_CALL_PIDINFO
 	procInfoPIDRusage = 9   // PROC_INFO_CALL_PIDRUSAGE
 	pidUniqueInfo     = 17  // PROC_PIDUNIQIDENTIFIERINFO
-	rusageInfoV2Flav  = 2
+	rusageInfoV4Flav  = 4
 )
 
 func uniqueIDs(pid int) (uniqueInfo, error) {
@@ -268,8 +268,8 @@ func setBackground(pid int, background bool) error {
 	return unix.Setpriority(prioDarwinProcess, pid, prio)
 }
 
-// rusageInfoV2 is struct rusage_info_v2 from <sys/resource.h>.
-type rusageInfoV2 struct {
+// rusageInfoV4 is struct rusage_info_v4 from <sys/resource.h>.
+type rusageInfoV4 struct {
 	UUID                      [16]byte
 	UserTime, SystemTime      uint64
 	PkgIdleWkups, InterruptWk uint64
@@ -282,23 +282,32 @@ type rusageInfoV2 struct {
 	ChildPkgIdle, ChildInt    uint64
 	ChildPageins, ChildElapse uint64
 	DiskRead, DiskWrite       uint64
+	_                         [9]uint64 // CPU time by QoS, billed and serviced time
+	LogicalWrites             uint64
+	LifetimeMaxFootprint      uint64
+	Instructions, Cycles      uint64
+	BilledEnergy, ServedEnerg uint64
+	IntervalMaxFootprint      uint64
+	RunnableTime              uint64 // running or waiting for a core
 }
 
 // timebase is the mach absolute tick rate rusage times are counted in.
 var timebase = sync.OnceValues(func() (uint64, error) { return unix.SysctlUint64("hw.tbfrequency") })
 
 // procUsage reads one process: phys_footprint (which counts Metal buffers
-// and compressed pages one for one), CPU seconds and disk bytes.
+// and compressed pages one for one), CPU seconds, instructions and disk bytes.
 func procUsage(pid int) (usage, error) {
 	hz, err := timebase()
 	if err != nil {
 		return usage{}, err
 	}
-	var ri rusageInfoV2
-	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDRusage, uintptr(pid), rusageInfoV2Flav, 0, uintptr(unsafe.Pointer(&ri)), 0)
+	var ri rusageInfoV4
+	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDRusage, uintptr(pid), rusageInfoV4Flav, 0, uintptr(unsafe.Pointer(&ri)), 0)
 	if errno != 0 {
 		return usage{}, errno
 	}
-	return usage{ram: ri.PhysFootprint, cpu: float64(ri.UserTime+ri.SystemTime) / float64(hz),
+	ran := ri.UserTime + ri.SystemTime
+	wait := float64(ri.RunnableTime-min(ri.RunnableTime, ran)) / float64(hz)
+	return usage{ram: ri.PhysFootprint, cpu: float64(ran) / float64(hz), instructions: ri.Instructions, wait: &wait,
 		disk: &contract.DiskUse{ReadBytes: ri.DiskRead, WriteBytes: ri.DiskWrite}}, nil
 }

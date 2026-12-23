@@ -289,6 +289,9 @@ type darwinUsage struct {
 	RAM  uint64
 	CPU  float64
 	Disk *contract.DiskUse `json:",omitempty"` // nil from an older installed helper
+
+	Instructions uint64   `json:",omitempty"`
+	Wait         *float64 `json:",omitempty"`
 }
 
 func (g *darwinUIDGroup) usage() (usage, error) {
@@ -319,7 +322,7 @@ func (g *darwinUIDGroup) usageOwned() (usage, error) {
 	}
 	now := make(map[int]usage, len(readings))
 	for _, r := range readings {
-		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk}
+		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk, instructions: r.Instructions, wait: r.Wait}
 	}
 	return g.used.total(now), nil
 }
@@ -369,7 +372,7 @@ func darwinJobProcesses(action, rawUID string) error {
 			if err != nil {
 				return err
 			}
-			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk})
+			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk, Instructions: u.instructions, Wait: u.wait})
 		}
 		return json.NewEncoder(os.Stdout).Encode(usage)
 	}

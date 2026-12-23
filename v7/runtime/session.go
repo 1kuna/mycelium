@@ -368,6 +368,13 @@ func (l *usageLedger) total(now map[int]usage) usage {
 // spend adds what u has used up. RAM is held, not used up.
 func (total *usage) spend(u usage) {
 	total.cpu += u.cpu
+	total.instructions += u.instructions
+	if u.wait != nil {
+		if total.wait == nil {
+			total.wait = new(float64)
+		}
+		*total.wait += *u.wait
+	}
 	if u.disk != nil {
 		if total.disk == nil {
 			total.disk = &contract.DiskUse{}

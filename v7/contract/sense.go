@@ -28,6 +28,7 @@ type Fill struct {
 	Why     string            `json:"why,omitempty"`    // plain reason, e.g. "output stopped rising at 9 jobs"
 	Limit   string            `json:"limit,omitempty"`  // what binds: "cpu", "ram", "disk", a device ID or ""
 	Output  float64           `json:"output,omitempty"` // the machine's total rate of work now
+	Starts  int               `json:"starts,omitempty"` // jobs of unknown size that may start before the next reading; doubles while the machine takes them
 	Room    map[string]uint64 `json:"room,omitempty"`   // pool -> bytes safe to hand out now: free, less growth still expected
 }
 
