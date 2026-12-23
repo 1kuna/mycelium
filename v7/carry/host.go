@@ -63,6 +63,17 @@ func host(stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	disk := filepath.Join(dir, "disk")
+	// Until the guest starts there is nothing new to save, so a stop just leaves. The last
+	// save stands.
+	started := make(chan bool)
+	go func() {
+		select {
+		case <-stops:
+			os.RemoveAll(dir)
+			os.Exit(moved)
+		case <-started:
+		}
+	}()
 
 	a := &hostAPI{freeze: make(chan bool, 1), tell: make(chan State, 64)}
 	a.home = &link{dial: at.dial, lost: func(err error) {
@@ -104,6 +115,7 @@ func host(stderr io.Writer) (int, error) {
 			go s.ServeConn(c)
 		}
 	}()
+	close(started)
 	var console bytes.Buffer
 	vm, err := start(guestConfig{dir: dir, kernel: filepath.Join(Kit(), "Image"), initrd: initrd, disk: disk, sock: sock,
 		memory: guestMemory(), cpus: min(runtime.NumCPU(), 32)}, &console)
@@ -155,7 +167,7 @@ func host(stderr io.Writer) (int, error) {
 					return 0, fmt.Errorf("save the frozen command: %w", err)
 				}
 				fmt.Fprintf(stderr, "myce: frozen in %.1fs and saved (%.0f MiB) in %.1fs\n", froze.Seconds(), float64(n)/(1<<20), (time.Since(asked) - froze).Seconds())
-				return 75, nil // stopped to be carried on elsewhere
+				return moved, nil
 			}
 		case err := <-gone:
 			select { // its last word can arrive with its end
@@ -169,6 +181,8 @@ func host(stderr io.Writer) (int, error) {
 		}
 	}
 }
+
+const moved = 75 // stopped, to be carried on
 
 func tailOf(b []byte) []byte { return b[max(0, len(b)-4000):] }
 
@@ -191,8 +205,6 @@ func (a *hostAPI) Finish(e End, n *int) error      { return a.home.Call("Home.Fi
 
 // --- saves, in the layout every resumable job uses (docs/files.md) ---
 
-const programFile = "program.zst"
-
 type marker struct {
 	Protocol string `json:"protocol"`
 	Myce     struct {
@@ -214,7 +226,7 @@ func restore(saves, disk string) (int64, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	f, err := os.Open(filepath.Join(saves, fmt.Sprintf("generation-%d", m.Myce.Generation), programFile))
+	f, err := os.Open(filepath.Join(saves, fmt.Sprintf("generation-%d", m.Myce.Generation), contract.CheckpointProgramFile))
 	if err != nil {
 		return 0, false, err
 	}
@@ -225,7 +237,7 @@ func restore(saves, disk string) (int64, bool, error) {
 func keep(saves, disk string, n int64) (int64, error) {
 	t0 := time.Now()
 	rel := fmt.Sprintf("generation-%d", n)
-	at := filepath.Join(saves, rel, programFile)
+	at := filepath.Join(saves, rel, contract.CheckpointProgramFile)
 	if err := os.MkdirAll(filepath.Dir(at), 0o700); err != nil {
 		return 0, err
 	}
@@ -245,7 +257,7 @@ func keep(saves, disk string, n int64) (int64, error) {
 	var m marker
 	m.Protocol = contract.CheckpointProtocolFiles
 	m.Myce.Generation, m.Myce.SaveSeconds = n, time.Since(t0).Seconds()
-	m.Myce.Files = contract.FileManifest{rel + "/" + programFile: {SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: c.n}}
+	m.Myce.Files = contract.FileManifest{rel + "/" + contract.CheckpointProgramFile: {SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: c.n}}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return 0, err

@@ -268,7 +268,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
+		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
@@ -278,7 +278,9 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
+	v.CanPause, v.Paused, v.CanMove, v.StaysWhy = a.CanPause, a.Phase == contract.PhaseFrozen, a.CanMove, a.StaysWhy
 	if a.Stop != nil {
+		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
 		v.StopFor = a.Stop.For
 	} else {
@@ -424,6 +426,15 @@ func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contr
 		return []contract.ExecutionTarget{} // never fill an unknown writer from the destination
 	}
 	targets := []contract.ExecutionTarget{writer}
+	if contract.ProgramCheckpoint(c.Generation, c.Files) {
+		for _, os := range []string{"linux", "darwin", "windows"} {
+			if t := writer; os != writer.OS {
+				t.OS = os
+				targets = append(targets, t)
+			}
+		}
+		return targets
+	}
 	rc := j.Spec.ResumeCompatibility
 	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants) != nil {
 		return targets
@@ -476,7 +487,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work = q.work(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.YieldTo = j.YieldTo
+	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
@@ -650,7 +661,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
-	wj.YieldTo = ""
+	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
@@ -708,7 +719,10 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 		return
 	}
 	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
+	if sp.To != "" {
+		w.job(j.ID).CarryTo = sp.To
+	}
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {
@@ -779,6 +793,16 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
+		}
+		for id, a := range q.attempts {
+			why, want := p.Paused[a.Ref]
+			want = want && a.CanPause && a.Executable()
+			if want != (a.Pause != nil) || want && *a.Pause != why {
+				wa := w.attempt(id)
+				if wa.Pause = nil; want {
+					wa.Pause = &why
+				}
+			}
 		}
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only

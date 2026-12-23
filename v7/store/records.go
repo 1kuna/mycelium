@@ -39,7 +39,8 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
+	CarryTo         string    `json:"carry_to,omitempty"` // where its last stop meant it to carry on, until the next grant
+	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
@@ -188,6 +189,10 @@ type Attempt struct {
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
 	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
 	Stop              *StopOrder                   `json:"stop,omitempty"`
+	Pause             *string                      `json:"pause,omitempty"` // the job it is paused for, "" for pressure; nil: it runs
+	CanPause          bool                         `json:"can_pause,omitempty"`
+	CanMove           string                       `json:"can_move,omitempty"`
+	StaysWhy          string                       `json:"stays_why,omitempty"`
 	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
@@ -227,6 +232,7 @@ type StopOrder struct {
 	At           time.Time          `json:"at"`
 	For          string             `json:"for,omitempty"`
 	Kill         bool               `json:"kill,omitempty"`
+	To           string             `json:"to,omitempty"`             // the machine it is meant to carry on at
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }
 

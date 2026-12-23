@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -97,6 +99,12 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		w.killTreeLocked(a)
 		return
 	}
+	w.thawLocked(a) // a paused tree can't act on a signal
+	mine := a.stop
+	if r.save {
+		a.stays = ""
+		os.Remove(filepath.Join(a.dirs.Checkpoint, contract.CheckpointRefused))
+	}
 	if err := a.proc.Terminate(); err != nil {
 		log.Printf("worker: %v: terminate: %v", a.ref, err)
 	}
@@ -134,7 +142,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 			select {
 			case <-due:
 				w.mu.Lock()
-				if !a.live() || a.killing {
+				if !a.live() || a.killing || a.stop != mine {
 					w.mu.Unlock()
 					return
 				}
@@ -176,6 +184,23 @@ func (w *worker) watchSaving(a *attempt) {
 		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
 		w.mu.Lock()
 		if !a.live() || a.killing || a.phase != contract.PhaseSaving {
+			w.mu.Unlock()
+			return
+		}
+		if why, refused := saveRefused(a.dirs.Checkpoint); refused {
+			a.stays = why
+			switch a.stop.cause {
+			case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+				w.killTreeLocked(a)
+			default:
+				if a.stop.wall {
+					w.killTreeLocked(a)
+					break
+				}
+				log.Printf("worker: %v: stays here: %s", a.ref, why)
+				a.stop, a.phase, a.saveAdvancedAt = nil, contract.PhaseRunning, time.Time{}
+				w.poke()
+			}
 			w.mu.Unlock()
 			return
 		}
@@ -252,6 +277,9 @@ func (w *worker) ownerRule(s contract.Sample) {
 			continue
 		}
 		a.background = here
+		if !a.pausedAt.IsZero() {
+			continue
+		}
 		if err := a.proc.Thaw(here); err != nil {
 			log.Printf("worker: %v: priority: %v", a.ref, err)
 		}

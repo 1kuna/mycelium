@@ -482,7 +482,7 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 		if !now && !a.Unsent && cause == contract.StopOff {
 			continue
 		}
-		if !now && !a.Unsent && !j.Spec.Resumable {
+		if !now && !a.Unsent && (!j.Spec.Resumable || a.StaysWhy != "") {
 			waiting = true
 			continue
 		}

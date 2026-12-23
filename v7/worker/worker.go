@@ -2015,6 +2015,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			if a != nil {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
 			}
+		case contract.ActPause, contract.ActResume:
+			if a != nil {
+				w.pauseLocked(a, d.Action == contract.ActPause)
+			}
 		case contract.ActKill:
 			if a == nil {
 				continue

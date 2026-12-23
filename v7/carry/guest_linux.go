@@ -203,7 +203,7 @@ func guest() (err error) {
 		if err := files.Call("Host.Finish", e, new(int)); err != nil {
 			return fmt.Errorf("home did not take the result: %w", err)
 		}
-		end = State{Kind: "done", Code: e.Code, Text: e.Why}
+		end = State{Kind: "done"} // home has the command's own code
 	}
 	in.Process.Kill()
 	in.Wait()
@@ -344,7 +344,7 @@ type world struct {
 
 func inside() {
 	link := os.NewFile(3, "guest")
-	unix.CloseOnExec(3)
+	unix.CloseRange(3, 1<<30, unix.CLOSE_RANGE_CLOEXEC) // the command gets only what it had at home
 	w := &world{news: gob.NewEncoder(link), waits: map[int]chan syscall.WaitStatus{}, early: map[int]syscall.WaitStatus{}}
 	d := gob.NewDecoder(link)
 	fail := func(what string, err error) {
