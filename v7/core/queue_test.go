@@ -1756,6 +1756,47 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 }
 
+// Packages without a build for a machine's platform can't install there on a
+// retry. Jobs once spent up to 27 attempts repeating the same install.
+func TestUnsupportedPackagesAreTriedOncePerMachine(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	offer := func(machine string) *contract.Directive {
+		t.Helper()
+		e.checkin(machine, machine)
+		e.tick()
+		return find(e.checkin(machine, machine), contract.ActStart)
+	}
+	refuse := func(machine string, st *contract.Directive) {
+		t.Helper()
+		if st == nil {
+			t.Fatalf("%s was not offered the job", machine)
+		}
+		e.checkin(machine, machine, contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticPlatform}})
+	}
+	j := e.submit(spec("x"))
+	first := offer("m1")
+	e.checkin("m2", "m2")
+	refuse("m1", first)
+	if got := e.job(j.ID); got.State.Terminal() {
+		t.Fatalf("job ended while another machine could run it: %+v", got)
+	}
+	e.reopen()
+	if st := offer("m1"); st != nil {
+		t.Fatalf("repeated the install on the same machine: %+v", st)
+	}
+	refuse("m2", offer("m2"))
+	got := e.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != contract.BuildDiagnosticPlatform || got.Attempt != 2 ||
+		!strings.Contains(got.Reason, "resubmit") {
+		t.Fatalf("job every machine refused did not fail with a fix: %+v", got)
+	}
+}
+
 func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -2687,6 +2728,13 @@ func TestBackgroundOpaqueInstallerExitWaitsAndKeepsOutput(t *testing.T) {
 	testBackgroundFailureKeepsOutput(t, cause, "installer stderr")
 }
 
+func TestBackgroundUnsupportedPackagesFailTheJob(t *testing.T) {
+	t.Parallel()
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+		DetailCode: contract.BuildDiagnosticPlatform, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticPlatform)}
+	testBackgroundFailureKeepsOutput(t, cause, "no wheels with a matching platform tag")
+}
+
 func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
 	t.Helper()
 	e := newEnv(t)
@@ -2745,6 +2793,12 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
 			!strings.Contains(got.Reason, "line 4, column 11") || logs[0].Text != output+"\n" {
 			t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+		}
+		return
+	}
+	if cause.DetailCode == contract.BuildDiagnosticPlatform {
+		if got.State != contract.StateFailed || got.DiagnosticCode != contract.BuildDiagnosticPlatform {
+			t.Fatalf("job waited for packages its only machine can't install: %+v", got)
 		}
 		return
 	}

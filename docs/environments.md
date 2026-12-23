@@ -252,7 +252,10 @@ A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.
 The reason includes the installer exit code when available. If the worker
-recognizes only the exit, it reports `installer_exit`. The worker logs the
+recognizes only the exit, it reports `installer_exit`. When a package has no
+build for the machine's platform, it reports `package_platform_unsupported`.
+That machine isn't offered the job again. The job runs on a machine that can
+install the packages, or fails with that code when there is none. The worker logs the
 last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to

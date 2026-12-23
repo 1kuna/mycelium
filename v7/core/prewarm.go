@@ -180,6 +180,17 @@ func (q *Queue) settleBuilds(w *txn) {
 				}
 				w.job(jid).Cause = failure
 				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
+			case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+				var refused []string
+				inv := q.machines[id].rec.Inventory
+				for _, v := range q.variants[jid] {
+					needs := v.ForInventory(inv)
+					if needs.Environment != nil && needs.Environment.Key == p.Key ||
+						slices.ContainsFunc(needs.SidecarEnvironments, func(r contract.EnvironmentRecipe) bool { return r.Key == p.Key }) {
+						refused = append(refused, contract.VariantKeyOn(v, inv.KindFor(v.Target)))
+					}
+				}
+				q.refuseEnvironment(w, w.job(jid), id, refused, failure)
 			case failure.Code == contract.CauseEnvironmentBuildFailed:
 				if detail := failure.BuildRepairDetail(); detail != "" {
 					w.job(jid).Cause = failure
