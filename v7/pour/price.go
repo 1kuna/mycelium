@@ -516,8 +516,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			return say(contract.ReasonLaunchFailure, nil, f.Detail)
 		}
 	}
-	if t, ok := j.DiskRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
-		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
+	if why := r.refuses(j); why != "" {
+		return say(contract.ReasonDiskHeadroom, nil, why)
 	}
 	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
 		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)

@@ -583,12 +583,14 @@ func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, r
 		j.DiskRetries = make(map[string]contract.DiskRetry)
 	}
 	reason := cmp.Or(cause.Reason, causeText(cause))
-	if refused == nil || refused.At.IsZero() {
-		j.DiskRetries[machine] = w.refusalSample(machine).DiskRetry(reason)
-		return
+	retry := w.refusalSample(machine).DiskRetry(reason)
+	if refused != nil && !refused.At.IsZero() {
+		retry = *refused
+		retry.Reason = reason
 	}
-	retry := *refused
-	retry.Reason = reason
+	if last, again := j.DiskRetries[machine]; again {
+		retry = retry.Following(last)
+	}
 	j.DiskRetries[machine] = retry
 }
 

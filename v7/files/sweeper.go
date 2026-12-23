@@ -34,6 +34,8 @@ type sweeper struct {
 	refused   atomic.Uint64     // the write the reservation last had no room for
 	stored    uint64            // entries' bytes at the last count, plus cache writes released since
 	counted   bool              // stored counts every registered owner
+	idle      idleFiles         // at the last count, less what went since: what production's writes may evict
+	spare     idleFiles         // the same for other writes, which leave what waiting production reads
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
@@ -386,23 +388,15 @@ func Attainable(hold contract.DiskReservation) uint64 {
 	s.mu.RLock()
 	owners, needed := s.owners, s.needed
 	s.mu.RUnlock()
-	var idle uint64
-	for _, c := range s.count(owners) {
-		if c.entry.InUse || protectedEntry(needed, c.entry) {
-			continue
-		}
-		if dev, err := device(c.entry.Volume); err == nil && dev == h.device {
-			idle = contract.AddBytes(idle, c.entry.Bytes)
-		}
-	}
+	idle := idleBytes(s.count(owners), func(e contract.CacheEntry) bool { return !protectedEntry(needed, e) })
 	s.spaceMu.Lock()
 	defer s.spaceMu.Unlock()
 	free, total, err := s.disk(existing(h.volume))
 	if err != nil {
 		return 0
 	}
-	room, _, _ := s.roomLocked(h.device, free, total)
-	return room - min(room, s.pendingLocked(h.device)) + h.reservation.receipt.Peak + idle
+	room := s.reachLocked(h.device, free, total, idle)
+	return room - min(room, s.pendingLocked(h.device)) + h.reservation.receipt.Peak
 }
 
 func (h *heldDiskReservation) Finish() {
@@ -457,6 +451,51 @@ func (s *sweeper) roomLocked(dev uint64, free, total uint64) (room, lent uint64,
 	}
 	used := s.usedLocked(dev)
 	return min(room, s.lent-min(s.lent, used)), min(lent, s.lent), over || used > s.lent
+}
+
+// idleFiles is what evicting entries would free, per device and in all.
+type idleFiles struct {
+	on  map[uint64]uint64
+	all uint64
+}
+
+func idleBytes(all []candidate, take func(contract.CacheEntry) bool) idleFiles {
+	idle := idleFiles{on: map[uint64]uint64{}}
+	devices := map[string]uint64{}
+	for _, c := range all {
+		if c.entry.InUse || !take(c.entry) {
+			continue
+		}
+		dev, ok := devices[c.entry.Volume]
+		if !ok {
+			var err error
+			if dev, err = device(c.entry.Volume); err != nil {
+				continue
+			}
+			devices[c.entry.Volume] = dev
+		}
+		idle.on[dev] = contract.AddBytes(idle.on[dev], c.entry.Bytes)
+		idle.all = contract.AddBytes(idle.all, c.entry.Bytes)
+	}
+	return idle
+}
+
+func (i *idleFiles) drop(dev, bytes uint64) {
+	i.all -= min(i.all, bytes)
+	i.on[dev] -= min(i.on[dev], bytes)
+}
+
+// reachLocked is roomLocked's room once the idle entries are gone.
+// Caller holds spaceMu.
+func (s *sweeper) reachLocked(dev, free, total uint64, idle idleFiles) uint64 {
+	free = contract.AddBytes(free, idle.on[dev])
+	room := free - min(free, Floor(total))
+	if s.lent == 0 {
+		return room
+	}
+	used := s.usedLocked(dev)
+	used -= min(used, idle.all)
+	return min(room, s.lent-min(s.lent, used))
 }
 
 // usedLocked is what the store holds against the reservation, leaving
@@ -573,6 +612,26 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		}
 		return d == dev
 	}
+	if bytes > 0 {
+		// Evicting for a write that still won't fit only costs other work.
+		spare, _ := ctx.Value(spareKey{}).(bool)
+		s.mu.RLock()
+		needed := s.needed
+		s.mu.RUnlock()
+		idle := idleBytes(all, func(e contract.CacheEntry) bool {
+			return mode == sweepWrite && !(spare && productionReads(needed, e)) || !protectedEntry(needed, e)
+		})
+		s.spaceMu.Lock()
+		free, total, err := s.disk(path)
+		possible := err == nil && contract.AddBytes(s.pendingLocked(dev), bytes) <= s.reachLocked(dev, free, total, idle)
+		s.spaceMu.Unlock()
+		if err != nil {
+			return dev, err
+		}
+		if !possible {
+			return dev, fail("disk", "storage_full", "", &refusal)
+		}
+	}
 	all = slices.DeleteFunc(all, func(c candidate) bool { return c.entry.InUse })
 	s.evictionOrder(all)
 	var failed []error
@@ -627,7 +686,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		ok, err := evict(c, func(c candidate) (bool, error) {
 			s.mu.RLock()
 			protected := protectedEntry(s.needed, c.entry)
-			first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
+			first := productionReads(s.needed, c.entry)
 			s.mu.RUnlock()
 			if guard == nil {
 				if first {
@@ -703,16 +762,31 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 			all = append(all, candidate{owner, e})
 		}
 	}
+	s.mu.RLock()
+	needed := s.needed
+	s.mu.RUnlock()
+	idle := idleBytes(all, func(contract.CacheEntry) bool { return true })
+	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !productionReads(needed, e) })
 	s.spaceMu.Lock()
-	s.stored, s.counted = stored, true
+	s.stored, s.counted, s.idle, s.spare = stored, true, idle, spare
 	s.spaceMu.Unlock()
 	s.remember(all)
 	return all
 }
 
 func (s *sweeper) forget(e contract.CacheEntry) {
+	dev, err := device(e.Volume)
+	s.mu.RLock()
+	production := productionReads(s.needed, e)
+	s.mu.RUnlock()
 	s.spaceMu.Lock()
 	s.stored -= min(s.stored, e.Bytes)
+	if err == nil {
+		s.idle.drop(dev, e.Bytes)
+		if !production {
+			s.spare.drop(dev, e.Bytes)
+		}
+	}
 	s.spaceMu.Unlock()
 }
 
@@ -739,6 +813,10 @@ func (s *sweeper) evictionOrder(all []candidate) {
 		}
 		return a.Key < b.Key
 	})
+}
+
+func productionReads(needed map[string]string, e contract.CacheEntry) bool {
+	return needed[e.Key] == "production" || e.ProtectionKey != "" && needed[e.ProtectionKey] == "production"
 }
 
 func protectedEntry(needed map[string]string, e contract.CacheEntry) bool {

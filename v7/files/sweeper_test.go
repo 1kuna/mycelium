@@ -377,7 +377,10 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	if got := causeCode(t, err); got.Operation != "input_staging" || got.Class != "storage_full" || got.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("staging lost the sweep's disk refusal: %+v", got)
 	}
-	if len(cache.entries) != 1 || cache.entries[0].Key != "live" {
+	if len(cache.removed) != 4 {
+		t.Fatalf("writes that can never fit evicted %v", cache.removed[4:])
+	}
+	if err := CheckHeadroom(context.Background(), s, vol, 6*gb); err != nil || len(cache.entries) != 1 || cache.entries[0].Key != "live" {
 		t.Fatalf("a write that needs the room takes waiting work's entries, never a running one's: %v", cache.entries)
 	}
 }
@@ -399,6 +402,9 @@ func TestProductionEntriesAreEvictedLast(t *testing.T) {
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, 1000 * gb, nil }
 	if err := CheckHeadroom(t.Context(), s, vol, gb); err != nil || !reflect.DeepEqual(cache.removed, []string{"queued-input"}) {
 		t.Fatalf("removed %v, %v", cache.removed, err)
+	}
+	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 3*gb); !errors.Is(err, ErrNoRoom) || len(cache.removed) != 1 {
+		t.Fatalf("other work took what production reads: removed %v, %v", cache.removed, err)
 	}
 }
 
@@ -519,6 +525,14 @@ func TestFullReservationAdmitsNewWorkByEvictingCache(t *testing.T) {
 	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "too-big"), Bytes: 70 * gb}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a write larger than everything evictable was admitted: %v", err)
 	}
+	if len(cache.removed) != 3 {
+		t.Fatalf("a write that can never fit evicted %v", cache.removed[3:])
+	}
+	rest, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "fits"), Bytes: 60 * gb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest.Release()
 	if len(cache.entries) != 1 || cache.entries[0].Key != "input-9" {
 		t.Fatalf("lost the running attempt's input: %v", cache.entries)
 	}

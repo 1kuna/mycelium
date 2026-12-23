@@ -308,7 +308,12 @@ func (p *pass) admit(template route) *route {
 		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
 	}
 	retry, refused := r.j.v.DiskRetries[m.v.ID]
-	refused = refused && r.ruled == "" && r.block == nil && retry.Waiting(m.v.Sample)
+	why := ""
+	if refused && retry.Waiting(m.v.Sample) {
+		why = retry.Reason
+	}
+	why = cmp.Or(r.diskShort(), why)
+	refused = why != "" && r.ruled == "" && r.block == nil
 	if refused {
 		r.missing = nil
 	}
@@ -317,7 +322,7 @@ func (p *pass) admit(template route) *route {
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
 	if refused {
-		b := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
+		b := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, why)
 		b.Clears = "a fresh worker sample shows more disk room"
 		b.Next = "wait for the worker to free idle files, or free room on its volume"
 		r.block, r.diskBlocked = &b, true

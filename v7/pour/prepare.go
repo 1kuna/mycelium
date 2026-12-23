@@ -149,19 +149,13 @@ func (p *pass) replaces(j *job, r *route) string {
 // wantDisk tells the machine's sweep how much room a waiting job needs.
 func (p *pass) wantDisk(r *route) {
 	id := r.m.v.ID
-	for name, v := range r.m.disk.vols {
-		need := contract.AddBytes(v.spent, r.m.disk.added(r.writes, name))
+	for _, on := range r.m.v.Sample.Disk {
+		v := r.m.disk.vols[on.ID]
+		need := contract.AddBytes(v.spent, r.m.disk.added(r.writes, on.ID))
 		if need <= v.free && !v.unsettled {
 			continue
 		}
-		if p.out.VolumeNeed == nil {
-			p.out.VolumeNeed = map[string]map[string]uint64{}
-		}
-		if p.out.VolumeNeed[id] == nil {
-			p.out.VolumeNeed[id] = map[string]uint64{}
-		}
-		p.out.VolumeNeed[id][name] = max(p.out.VolumeNeed[id][name], need)
-		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
+		p.out.WantDisk(id, on, need, r.j.v.Class == "production")
 	}
 }
 

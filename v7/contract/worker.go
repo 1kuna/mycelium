@@ -506,21 +506,22 @@ type CheckinReply struct {
 	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
 	NoRetainedData bool            `json:"no_retained_data,omitempty"` // effective host policy, including a live shared profile
 
-	Binding       *CheckinBinding   `json:"binding,omitempty"`
-	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
-	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
-	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
-	Directives    []Directive       `json:"directives"`
-	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off           string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
-	Release       *ReleaseTarget    `json:"release,omitempty"`
-	Stale         []AttemptRef      `json:"stale,omitempty"`          // reported attempts the queue does not own: stop and clean
-	Needed        map[string]string `json:"needed,omitempty"`         // protected cache key -> highest class or extension
-	NeededVersion string            `json:"needed_version,omitempty"` // names Needed, which is left out when the worker already has it
-	Prefetch      string            `json:"prefetch,omitempty"`       // a waiting job expected here: stage its inputs now (#3378)
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"`      // volume ID -> room wanted in the storage reservation
-	Tools         []string          `json:"tools,omitempty"`          // every needs.tools name of live jobs; the worker reports checked and found names in inventory
+	Binding        *CheckinBinding   `json:"binding,omitempty"`
+	ReleaseAcks    []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
+	CustodyProofs  bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
+	DeletionAcks   []AttemptRef      `json:"deletion_acks,omitempty"`
+	Directives     []Directive       `json:"directives"`
+	Period         time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off            string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving        bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Release        *ReleaseTarget    `json:"release,omitempty"`
+	Stale          []AttemptRef      `json:"stale,omitempty"`           // reported attempts the queue does not own: stop and clean
+	Needed         map[string]string `json:"needed,omitempty"`          // protected cache key -> highest class or extension
+	NeededVersion  string            `json:"needed_version,omitempty"`  // names Needed, which is left out when the worker already has it
+	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here: stage its inputs now (#3378)
+	DiskNeed       map[string]uint64 `json:"disk_need,omitempty"`       // volume ID -> room wanted in the storage reservation
+	ProductionDisk map[string]uint64 `json:"production_disk,omitempty"` // the same, for waiting production: it may take files that production reads
+	Tools          []string          `json:"tools,omitempty"`           // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// QueueRelease is the release the answering queue runs. QueueReplaced: its
 	// file has changed since it started, so it has yet to prove the new one. A
@@ -548,6 +549,7 @@ type WorkerDetails struct {
 	Session             string             `json:"session"`
 	Ledger              string             `json:"ledger"`
 	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
+	ProductionDisk      map[string]uint64  `json:"production_disk,omitempty"`
 	Tools               []string           `json:"tools,omitempty"`
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
