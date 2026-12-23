@@ -476,6 +476,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			pending.cleanup = func(ctx context.Context) error {
 				err := removeBuildStage(ctx, stage)
 				if err == nil {
+					finished() // before a new build can have this folder
 					done()
 				}
 				return err

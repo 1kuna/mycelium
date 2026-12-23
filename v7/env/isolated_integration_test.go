@@ -500,6 +500,19 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	if c.buildStage(r.Key) != stage {
 		t.Fatal("the folder is still held after cleanup")
 	}
+	if goruntime.GOOS != "linux" {
+		return
+	}
+	// The next build of the recipe gets the same folder, before the canceled
+	// one would have given up on its disk.
+	volume, err := c.mountBuildVolume(t.Context(), stage, c.fixedStaging, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(leftoverRetry + time.Second)
+	if err := os.WriteFile(filepath.Join(volume, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("a canceled build aborted the disk of the build after it: %v", err)
+	}
 }
 
 func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
