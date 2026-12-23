@@ -27,9 +27,8 @@ lanes that require exclusive access hold their assigned cards whole.
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
 footprint leaves the full commitment held. Available slack is
-`min(free − R − Σh, capacity − R − P − Σc)`. `R` is the RAM reserve and
-`P` is the largest observed owner footprint in the last 24 hours,
-measured only when the worker has no attempts. A pool admits an attempt
+`min(free − R − Σh, capacity − R − Σc)`. `R` is the RAM reserve. Memory other
+programs use counts while they use it, through `free`. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory

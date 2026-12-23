@@ -223,7 +223,6 @@ type worker struct {
 	probeGeneration   uint64 // changes invalidate a probe in flight
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
-	owners            ownersPeak
 	meter             fill.Meter
 	easing            easing
 	period            time.Duration
@@ -1446,7 +1445,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	unlock := sync.OnceFunc(w.memoryRead.Unlock)
 	defer unlock()
 	w.mu.Lock()
-	idle, generation := len(w.attempts) == 0, w.owners.generation
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
@@ -1504,7 +1502,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		w.applyLocked(s, idle && generation == w.owners.generation)
+		w.applyLocked(s)
 	}
 	var s contract.Sample
 	var err error
@@ -1585,21 +1583,10 @@ func (w *worker) observe(ctx context.Context, full bool) {
 
 // applyLocked takes a memory reading's pools and attempts and applies the
 // memory rule. It leaves the last host reading in place.
-func (w *worker) applyLocked(s contract.Sample, idle bool) {
+func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
-	hasRAM := false
-	for i := range s.Pools {
-		p := &s.Pools[i]
-		if p.Name == "ram" {
-			hasRAM = true
-			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
-		}
-	}
-	if !hasRAM {
-		w.owners.paired = false
-	}
 	w.checkPreparation(s)
 	known := make(map[contract.AttemptRef]map[string]uint64, len(w.attempts))
 	for ref, a := range w.attempts {

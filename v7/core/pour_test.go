@@ -329,25 +329,112 @@ func TestPourRemembersTheSizeOfAJobPutBack(t *testing.T) {
 }
 
 // The queue tells the planner how fast each job's memory grows, from two
-// readings of a worker that does not say so itself.
+// readings of a worker that does not say so itself. Memory a job had before is
+// no growth, nor is a reading that could not measure it.
 func TestGrowthComesFromTwoReadings(t *testing.T) {
 	t.Parallel()
-	a, b, c := contract.AttemptRef{Job: "a", Attempt: 1}, contract.AttemptRef{Job: "b", Attempt: 1}, contract.AttemptRef{Job: "c", Attempt: 1}
-	reading := func(at time.Duration, rs ...contract.AttemptReading) contract.Sample {
-		return contract.Sample{At: t0.Add(at), Attempts: rs}
+	reading := func(job string, foot, peak uint64, said map[string]float64) contract.AttemptReading {
+		r := contract.AttemptReading{Ref: contract.AttemptRef{Job: job, Attempt: 1}, HighWater: map[string]uint64{"ram": peak}, Growth: said}
+		if foot > 0 {
+			r.Footprint = map[string]uint64{"ram": foot}
+		}
+		return r
 	}
 	said := map[string]float64{"ram": 7}
-	first := reading(0, contract.AttemptReading{Ref: a, Footprint: map[string]uint64{"ram": 100}}, contract.AttemptReading{Ref: b, Footprint: map[string]uint64{"ram": 100}})
-	next := reading(2*time.Second, contract.AttemptReading{Ref: a, Footprint: map[string]uint64{"ram": 300}},
-		contract.AttemptReading{Ref: b, Footprint: map[string]uint64{"ram": 300}, Growth: said}, contract.AttemptReading{Ref: c, Footprint: map[string]uint64{"ram": 300}})
+	first := contract.Sample{At: t0, Attempts: []contract.AttemptReading{reading("a", 100, 100, nil), reading("b", 100, 100, nil), reading("back", 100, 300, nil), reading("unread", 0, 300, nil)}}
+	next := contract.Sample{At: t0.Add(2 * time.Second), Attempts: []contract.AttemptReading{reading("a", 300, 300, nil), reading("b", 300, 300, said),
+		reading("back", 300, 300, nil), reading("unread", 300, 300, nil), reading("new", 300, 300, nil)}}
+	check := func(got contract.Sample) {
+		t.Helper()
+		for i, want := range []float64{100, 7, 0, 0} {
+			if g, ok := got.Attempts[i].Growth["ram"]; !ok || g != want {
+				t.Errorf("%s grows %v, want %v", got.Attempts[i].Ref.Job, got.Attempts[i].Growth, want)
+			}
+		}
+		if got.Attempts[4].Growth != nil {
+			t.Errorf("one reading says it grows %v", got.Attempts[4].Growth)
+		}
+	}
 	got := withGrowth(first, next)
-	if got.Attempts[0].Growth["ram"] != 100 || got.Attempts[1].Growth["ram"] != 7 || got.Attempts[2].Growth != nil || next.Attempts[0].Growth != nil {
-		t.Fatalf("%+v", got.Attempts)
+	check(got)
+	if next.Attempts[0].Growth != nil {
+		t.Error("it changed the worker's own reading")
 	}
 	next.Attempts[1].Growth = nil
-	if again := withGrowth(got, next); again.Attempts[0].Growth["ram"] != 100 || again.Attempts[1].Growth["ram"] != 7 {
-		t.Fatalf("the same reading again: %+v", again.Attempts)
+	check(withGrowth(got, next)) // the same reading again
+}
+
+// Long jobs whose size was a guess each load a little more for a moment, again
+// and again, on a machine that has room for all of it. None is put back.
+func TestBurstsDoNotPutJobsBack(t *testing.T) {
+	t.Parallel()
+	const gib = uint64(1) << 30
+	sample := func(at time.Time, bursting bool) contract.Sample {
+		s := contract.Sample{At: at, FreeCPUs: 4, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 128 * gib, FreeBytes: 21 * gib}}}
+		for i := range 17 {
+			foot := 54 * gib / 10
+			if bursting {
+				foot = 69 * gib / 10
+			}
+			s.Attempts = append(s.Attempts, contract.AttemptReading{Ref: contract.AttemptRef{Job: fmt.Sprint(i), Attempt: 1}, Cores: 1, Clean: true,
+				Footprint: map[string]uint64{"ram": foot}, HighWater: map[string]uint64{"ram": 69 * gib / 10}})
+		}
+		return s
 	}
+	m := contract.MachineView{ID: "a", Session: "a", Role: "node", Fresh: true, Lending: true, Allowance: 5 * time.Second, SetupPermits: 8,
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64"}, LogicalCPUs: 20, RAMBytes: 128 * gib},
+		Sample:    withGrowth(sample(t0, false), sample(t0.Add(2*time.Second), true))}
+	snap := contract.Snapshot{Now: t0.Add(2 * time.Second)}
+	for i := range 17 {
+		v := contract.JobView{ID: fmt.Sprint(i), Project: "p", Class: "experiment", State: contract.StateRunning, Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux"}, CPUCores: 1}}}
+		a := contract.RunningAttempt{Ref: contract.AttemptRef{Job: v.ID, Attempt: 1}, Machine: "a", Class: v.Class, Cores: 1, Threads: 1, Guessed: true,
+			Expected: map[string]uint64{"ram": 5 * gib}, StartedAt: t0.Add(-30 * time.Minute)}
+		v.Running = &a
+		m.Running, snap.Jobs = append(m.Running, a), append(snap.Jobs, v)
+	}
+	snap.Machines = []contract.MachineView{m}
+	if pl := pour.New().Plan(snap); len(pl.Stops) != 0 {
+		t.Fatalf("%d of 17 put back with 21 GiB free: %+v", len(pl.Stops), pl.Stops[0])
+	}
+}
+
+// The queue hears that a step has ended before it accepts the result. The
+// step after it still gets the room, ahead of work nobody has begun, also when
+// it waits for a job split into pieces.
+func TestPourStartsTheNextStepFirst(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		r.blobs.add(ref(1))
+		w := r.station("worker")
+		w.report(t)
+		first := spec("first")
+		first.Needs.CPUCores = 8
+		first.Outputs = map[string]string{"out": "out"}
+		first.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "only"}}}
+		begun := r.queue(t, first)
+		r.plan(t)
+		run := w.start(t)
+		w.report(t, running(run))
+		other, next := spec("other"), spec("next")
+		other.Needs.CPUCores, next.Needs.CPUCores = 8, 8
+		next.After = &contract.PieceDependency{Job: begun.ID, Outputs: map[string]string{"in": "only/out"}}
+		r.queue(t, other)
+		id := r.queue(t, next).ID
+		ended := running(run)
+		ended.Phase = contract.PhaseExited
+		w.report(t, ended)
+		r.plan(t)
+		if d := find(w.exchange(t, ended), contract.ActStart); d != nil {
+			t.Fatalf("%s started while the next step's turn was coming", d.Ref.Job)
+		}
+		exit := 0
+		w.finish(t, contract.AttemptResult{Ref: run, Released: true, Success: true, ExitCode: &exit, Run: 60e9, Outputs: contract.FileManifest{"out": ref(1)}})
+		w.report(t)
+		r.plan(t)
+		if d := w.start(t); d.Job != id {
+			t.Fatalf("%s started, want the next step", d.Job)
+		}
+	})
 }
 
 // A chat model's preview comes from the planner that would place it. Today's
