@@ -613,7 +613,6 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
-	w.granted = append(w.granted, contract.WorkerSession{Machine: st.Machine, Session: m.rec.Session})
 	wj.ReplacementRelease = nil
 	wj.YieldTo = ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
@@ -629,7 +628,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
 	a.ReadyEnvironment = !w.q.legacyPlacement && !st.Prepare && v.HasEnvironment()
-	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
+	if !w.q.legacyPlacement {
 		a.ForecastStart = st.ForecastStart
 	}
 	// Bind physical identity when granting, before a new inventory can

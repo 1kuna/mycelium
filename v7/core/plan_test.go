@@ -15,6 +15,7 @@ import (
 )
 
 func TestPortableReferencePlacement(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
 	e.reopen()
@@ -138,6 +139,7 @@ func TestPortableReferencePlacement(t *testing.T) {
 }
 
 func TestPortableTrialRetryAfterRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
 	e.reopen()
@@ -177,6 +179,7 @@ func TestPortableTrialRetryAfterRestart(t *testing.T) {
 }
 
 func TestPortableTrialChangedInFlight(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -241,6 +244,7 @@ func TestPortableTrialChangedInFlight(t *testing.T) {
 }
 
 func TestCommandAgeAtFirstReport(t *testing.T) {
+	t.Parallel()
 	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
 		t.Run(elapsed.String(), func(t *testing.T) {
 			e := newEnv(t)
@@ -279,6 +283,7 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 }
 
 func TestPreparedLaunchSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("plain", func(t *testing.T) { checkPreparedRestart(t, false) })
 	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
 }
@@ -346,6 +351,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 }
 
 func TestPlacementPricesMissingInputs(t *testing.T) {
+	t.Parallel()
 	big, small, other := ref(1), ref(2), ref(3)
 	big.SizeBytes, small.SizeBytes, other.SizeBytes = 10_000<<20, 10<<20, 10<<20
 	source := &store.Job{}
@@ -461,6 +467,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 }
 
 func TestPlacementPricesSnapshotTransfers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	const mb = 1 << 20
 	file := ref(1)
@@ -530,6 +537,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 }
 
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
+	t.Parallel()
 	source := &store.Job{}
 	source.Spec.SharedInputs = map[string]contract.SharedInput{"data": {
 		Archive: "tar.gz", SHA256: ref(1).SHA256, SizeBytes: 100, UnpackedBytes: 900,
@@ -553,6 +561,7 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 }
 
 func TestRankStopHistory(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	low := spec("long")
 	low.JobPriority, low.Preemptible = "low", true
@@ -578,6 +587,7 @@ func TestRankStopHistory(t *testing.T) {
 }
 
 func TestPriorityStopCannotCommitForProduction(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	prod := spec("prod")
 	prod.Class, prod.Resumable, prod.CheckpointPolicy = "production", true, "local_files"
@@ -649,6 +659,7 @@ func (m *midPass) during(s contract.Snapshot) {
 // priority edit, a device taken off and a beneficiary cancelled. No
 // start or stop the pass would make commits after that change landed.
 func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
+	t.Parallel()
 	// The start cases arm before submitting their lower-ranked job, the one
 	// job of project "x", so no pass places it unarmed.
 	queuedIdle := func(s contract.Snapshot) bool {
@@ -796,6 +807,7 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 }
 
 func TestPreparedOpeningRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -860,6 +872,7 @@ func TestPreparedOpeningRestart(t *testing.T) {
 }
 
 func TestOpeningBuilderDelivery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {

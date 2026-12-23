@@ -59,6 +59,7 @@ func renewalChoices(t *testing.T, e *executor) command.Facts {
 }
 
 func TestCommandFileRenewalRecovery(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	s := spec("run")
 	s.Files = contract.FileManifest{}
@@ -165,6 +166,7 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 }
 
 func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	live, failed, blocked, checkpoint, expiredCheckpoint := ref(1), ref(2), ref(3), ref(4), ref(5)
 	s := spec("run")
@@ -346,6 +348,7 @@ func resumeExpiryFixture(t *testing.T, recentMarker bool) (*Member, contract.Fil
 }
 
 func TestMemberResumeChecksExpiredUploadedInput(t *testing.T) {
+	t.Parallel()
 	m, input, marker := resumeExpiryFixture(t, true)
 	ctx := t.Context()
 	must(t, m.ExpireFiles(ctx, m.clock.Now().Add(-DefaultFileRetention)))
@@ -364,6 +367,7 @@ func TestMemberResumeChecksExpiredUploadedInput(t *testing.T) {
 }
 
 func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
+	t.Parallel()
 	m, _, marker := resumeExpiryFixture(t, false)
 	ctx := t.Context()
 	m.config.Blobs = expiryOnStat{Blobs: m.config.Blobs, expire: func() error {
@@ -382,6 +386,7 @@ func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
 }
 
 func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
+	t.Parallel()
 	m, input, marker := resumeExpiryFixture(t, false)
 	ctx := t.Context()
 	// Renew the two job references. Leave a separate upload at its old age
@@ -413,6 +418,7 @@ func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
 }
 
 func TestMemberResumeRefusesSameSizeCorruptCheckpoint(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	ctx := t.Context()
 	data := []byte("saved state")
@@ -452,6 +458,7 @@ func TestMemberResumeRefusesSameSizeCorruptCheckpoint(t *testing.T) {
 }
 
 func TestMemberResumeCannotAdvanceProofAcrossLeadershipTerms(t *testing.T) {
+	t.Parallel()
 	m, input, _ := resumeExpiryFixture(t, false)
 	ctx := t.Context()
 	owner := m.memberOwner.(*terminalOwner)
@@ -500,6 +507,7 @@ func TestMemberResumeCannotAdvanceProofAcrossLeadershipTerms(t *testing.T) {
 }
 
 func TestMemberResumesWith32000Inputs(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	spec := spec("checkpoint")
 	spec.Files = make(contract.FileManifest, 32_000)

@@ -542,7 +542,6 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
-	granted         []contract.WorkerSession // notify only after publication
 	frontier        *[]jobTask
 	family          *familyFold
 	q               *Queue
@@ -611,7 +610,6 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.install()
-	q.wake(w.granted)
 	return nil
 }
 
@@ -880,6 +878,9 @@ func (w *txn) install() {
 		}
 	}
 	for id, a := range w.attempts {
+		if newOrder(q.attempts[id], a) {
+			q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
+		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {

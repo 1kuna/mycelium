@@ -909,8 +909,9 @@ launch without a separate round trip.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
 longer when nothing does, measured from queue load. A v8 worker can also
-wait for an authenticated, session-specific hint that a grant, new build,
-prefetch or tool check needs its attention. The hint only requests an early
+wait for an authenticated, session-specific hint that a new order for one of
+its attempts (start, stop, cancel or kill), new build, prefetch or tool check
+needs its attention. The hint only requests an early
 check-in. It carries no job data, renews no lease and authorizes no action.
 An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the

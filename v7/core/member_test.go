@@ -428,6 +428,7 @@ func (r *checkpointCopyReader) Read(p []byte) (int, error) {
 }
 
 func TestMemberMirrorRenewsDuringCopy(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	job := spec("mirror")
 	job.Resumable, job.CheckpointPolicy = true, "local_files"
