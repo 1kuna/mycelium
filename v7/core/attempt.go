@@ -463,9 +463,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	if j.Parent != "" && j.Inputs != "" {
-		// The parent is still live. It holds what its pieces share, and
-		// keeps it for retention when it finishes.
+	if inputsHeld(j, w.view(j.Parent)) {
 		w.see = append(w.see, refs(j.OwnInputs)...)
 	} else {
 		w.see = append(w.see, refs(stored(j.Spec))...)
