@@ -32,8 +32,12 @@ type machine struct {
 	build  build
 	empty  int64 // RAM there would be with none of this work there
 	short  bool  // memory is at the reserve
+	under  bool  // and below it
 	tight  bool  // too short of something for any start until work leaves
+	coming int64 // RAM kept for work on its way here
 	lagged bool  // the reading still includes an attempt that has gone
+	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
+	agreed bool  // its starts were weighed when they were planned
 }
 
 type pool struct {
@@ -61,12 +65,15 @@ type hold struct {
 	host   bool // the whole machine
 	slot   bool
 	tier   int
-	start  time.Time // when its command started or will
-	end    time.Time // best guess; zero for work that never ends by itself
-	leaves bool      // its stop is under way and on time
-	stuck  bool      // nobody can say when it will be gone
-	over   int64     // RAM used past what it was granted
-	back   bool      // started to be put back when a bigger job is ready
+	start  time.Time         // when its command started or will
+	end    time.Time         // best guess; zero for work that never ends by itself
+	sure   time.Time         // when a hard limit ends it; zero without one
+	leaves bool              // its stop is under way and on time
+	stuck  bool              // nobody can say when it will be gone
+	over   int64             // RAM used past what it was granted
+	known  map[string]uint64 // the size its guess has turned out to have
+	beside string            // the job whose gathering it was let in beside, to stay
+	back   bool              // started to be put back when a bigger job is ready
 }
 
 func (h *hold) id() string {
@@ -103,7 +110,7 @@ func (h *hold) serves() bool {
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: float64(v.Inventory.LogicalCPUs)}
+	m := &machine{v: v, i: i, large: p.typical.large, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: float64(v.Inventory.LogicalCPUs)}
 	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
 		m.cores = min(m.cores, v.Inventory.SliceCores)
 	}
@@ -111,7 +118,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
-		m.short = m.short || pl.AtReserve()
+		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
 		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
@@ -159,17 +166,20 @@ func (p *pass) account(m *machine) {
 		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
-		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill}
+		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy}
 		ran := p.now.Sub(a.StartedAt)
-		learned := map[string]int64{}
-		if a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
-			if r := p.price(h.j, a.Variant, m); r.never == "" && !r.guessed {
-				learned = r.need(a.Devices) // the guess has been answered since, by a run like it
+		h.known = a.Known
+		if h.known == nil && a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
+			if r := p.price(h.j, a.Variant, m); r.never == "" && !r.guessed { // answered since, by a run like it
+				h.known = map[string]uint64{}
+				for name, n := range r.need(a.Devices) {
+					h.known[name] = uint64(n)
+				}
 			}
 		}
 		for name, e := range a.Expected {
-			if n, ok := learned[name]; ok {
-				e = min(e, uint64(n))
+			if n, ok := h.known[name]; ok {
+				e = min(e, n)
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
@@ -180,7 +190,7 @@ func (p *pass) account(m *machine) {
 				need = max(need, foot, peak)
 				held = need - foot
 				if name == "ram" {
-					h.over = max(0, peak-clamp(e))
+					h.over = max(0, peak-clamp(a.Expected[name]))
 				}
 			} else {
 				unlisted[name] += need
@@ -241,16 +251,44 @@ func (p *pass) account(m *machine) {
 	for _, o := range p.s.Machines {
 		for i := range o.Running {
 			a := &o.Running[i]
-			if j := p.jobs[a.Ref.Job]; a.StopTo == v.ID && o.ID != v.ID && j != nil {
+			// Until its old machine has let go: one that is gone or late may
+			// never do so, and then the job queues for this room like any other.
+			if j := p.jobs[a.Ref.Job]; a.StopTo == v.ID && o.ID != v.ID && j != nil && !j.waits() && !o.Silent && o.Fresh && (a.ReleaseBy.IsZero() || a.ReleaseBy.After(p.now)) {
 				for name, e := range a.Expected {
 					if pl := m.pools[name]; name == "ram" && pl != nil {
 						pl.free -= clamp(e)
+						m.coming += clamp(e)
 					}
 				}
 				m.idle -= a.Cores
 			}
 		}
 	}
+}
+
+// overdrawn says whether the RAM m's work was granted, or has used where that
+// is more, no longer fits there.
+func (m *machine) overdrawn() bool {
+	i := slices.IndexFunc(m.v.Sample.Pools, func(pl contract.Pool) bool { return pl.Name == "ram" })
+	if i < 0 {
+		return false
+	}
+	pl := &m.v.Sample.Pools[i]
+	free, most := clamp(pl.FreeBytes)-clamp(pl.AdmissionReserve())-clamp(m.v.BuildRAM), clamp(pl.Ceiling())-clamp(m.v.BuildRAM)
+	for _, h := range m.holds {
+		e, ok := h.a.Expected["ram"]
+		if !ok {
+			continue
+		}
+		all, rest := e, e
+		for _, rd := range m.v.Sample.Attempts {
+			if rd.Ref == h.a.Ref {
+				all, rest = rd.MemoryCharge("ram", e)
+			}
+		}
+		free, most = free-clamp(rest), most-clamp(all)
+	}
+	return min(free, most) < 0
 }
 
 // describe finds what a live attempt is and when it should end.
@@ -304,6 +342,9 @@ func (p *pass) describe(m *machine, h *hold) {
 		}
 	}
 	h.end = p.endOf(h)
+	if h.j != nil {
+		h.sure = p.hardEnd(h)
+	}
 }
 
 // endOf guesses when work ends. With no history, or once it has outlasted
@@ -375,7 +416,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) {
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !m.bears(r, g) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -383,6 +424,51 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	}
 	devs := m.chooseCards(r, g)
 	return devs, devs != nil
+}
+
+// bears says whether what someone is waiting on keeps its room even if every
+// job of unknown size beside it turns out large.
+func (m *machine) bears(r *route, g gone) bool {
+	left, serves := m.free("ram", g)-r.ram, false
+	var guesses []int64
+	if r.guessed {
+		guesses = append(guesses, r.ram)
+	}
+	for _, h := range m.holds {
+		switch {
+		case g != nil && g(h):
+		case h.serves():
+			serves = true
+		case h.guesses():
+			guesses = append(guesses, h.need["ram"])
+		}
+	}
+	if !serves || len(guesses) == 0 || !r.guessed && urgent(r.j) {
+		return true
+	}
+	most := m.reach(g)
+	for _, n := range guesses {
+		left -= max(0, most-n)
+	}
+	return left >= 0
+}
+
+// reach is how large a job of unknown size may get there: as large as nearly
+// any, or all that what serves someone leaves.
+func (m *machine) reach(g gone) int64 {
+	room := m.free("ram", func(h *hold) bool { return g != nil && g(h) || !h.serves() })
+	if m.large > 0 {
+		room = min(room, m.large)
+	}
+	return room
+}
+
+// guesses says whether nobody knows yet how much memory h will take.
+func (h *hold) guesses() bool {
+	if h.a != nil {
+		return h.a.Guessed && h.known == nil
+	}
+	return h.r != nil && h.r.guessed
 }
 
 // gains says whether adding r's use of the processors is worth it. While
@@ -393,6 +479,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
+	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
+		return false
+	}
 	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
@@ -455,20 +544,21 @@ func (m *machine) peers(c *card, g gone) int {
 
 // cardFits says whether r can use c beside what stays on it.
 func (m *machine) cardFits(c *card, r *route, g gone) bool {
-	peers, risk, customers := 0, r.run, r.j.v.Class == "production"
+	peers, risk, customers, serves := 0, r.run, r.j.v.Class == "production", false
 	for _, h := range m.holds {
 		if !slices.Contains(h.devs, c.d.ID) || g != nil && g(h) {
 			continue
 		}
 		risk += max(0, h.end.Sub(h.start))
 		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
+		serves = serves || h.serves()
 		if peers++; !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
 			return false
 		}
 	}
 	if peers > 0 {
-		if c.d.Platform == "xpu" && r.guessed {
-			return false // one that runs out of memory there can take the card down for all
+		if r.guessed && (c.d.Platform == "xpu" || serves && c.pool != nil) {
+			return false // one that runs out of memory there can take the others with it
 		}
 		ram := m.pools["ram"]
 		// A fault takes everything on the card with it, so sharing has to
@@ -487,7 +577,7 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 	}
 	free := m.free(c.d.ID, g)
 	if r.rest { // nothing says how much it needs: it gets a card to itself until measured
-		return peers == 0 && free > 0
+		return peers == 0 && free >= max(1, r.leastCard)
 	}
 	return free >= r.card
 }

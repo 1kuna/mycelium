@@ -159,7 +159,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, q.cfg.Planner.Plan(snap))
+			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
