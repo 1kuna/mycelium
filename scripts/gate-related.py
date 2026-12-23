@@ -138,8 +138,6 @@ def pr_suites(paths):
             tests.add("@python-client")
         elif path.endswith(".md") and (directory == "." or path.startswith("docs/")):
             # The quick gate already checks the Markdown links.
-            if path == "docs/operations.md":
-                tests.add("@python-client")
             if path == "docs/v7/pipelines.md":
                 tests.add("v7/author")
         elif path in {"docs/assets/how-it-works.svg", "docs/assets/how-it-works-dark.svg"}:
@@ -189,7 +187,7 @@ def select(base):
     for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
     if (any(path.startswith(("clients/python/", "skills/")) for path in paths)
-            or paths & {"docs/operations.md", "examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
+            or paths & {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
         selection["@python-client"] = "."
     if "docs/v7/pipelines.md" in paths:
         selection["v7/author"] = "."
