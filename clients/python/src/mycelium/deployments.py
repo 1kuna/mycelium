@@ -13,7 +13,7 @@ from aiohttp import web
 
 from .client import ModelNotLoadedError, environment_files
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
-from .serving import (Capacity, DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize,
+from .serving import (Capacity, DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, checking_offers,
                       drain_engines, growing, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
                       targets, workflow_control, workflow_routes)
 
@@ -43,6 +43,7 @@ class Deployment(Capacity):
             status.update(recipe=primary.state.recipe, job_ids=sorted(
                 child for pool in self.pools for child in pool.published))
             status["class"] = primary.job["class"]
+        status.update(self.report())
         changes = [pool.replacement for pool in self.pools if pool.replacement]
         if changes:
             status["replacement"] = "failed" if "failed" in changes else "starting"
@@ -262,7 +263,8 @@ class Deployments:
             return [pool for group in self.aliases.values() for pool in group.pools]
 
         async with (maintain(self.lock, pools, self.wake),
-                    growing(self.lock, lambda: list(self.aliases.values()), self.crowded)):
+                    growing(self.lock, lambda: list(self.aliases.values()), self.crowded),
+                    checking_offers(lambda: list(self.aliases.values()))):
             yield
 
     async def shutdown(self, app):

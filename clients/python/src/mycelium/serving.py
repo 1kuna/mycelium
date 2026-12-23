@@ -35,6 +35,7 @@ ACTIVE_SECONDS = 10 * 60
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 GROWTH_SECONDS = 30  # how often waiting turns look for a card that opened
+OFFER_SECONDS = 600  # how often to look for lent machines no recipe covers
 TUNING_SECONDS = 30  # how often to look for a finished trial
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
@@ -89,6 +90,7 @@ class PoolState:
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
         self.pending_releases = set()
+        self.served = {}  # machine -> the recipe that last served these weights there
         self.persistent = False
         self.slots = None
         if path.exists():
@@ -107,6 +109,7 @@ class PoolState:
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
             self.usage = saved.get("usage", {})
+            self.served = saved.get("served", {})
             self.retiring = set(saved.get("retiring", []))
             self.pending_releases = set(saved.get("pending_releases", ()))
             self.recipe = saved["recipe"]
@@ -134,7 +137,7 @@ class PoolState:
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
-            "retiring": self.retiring, "pending_releases": self.pending_releases,
+            "retiring": self.retiring, "pending_releases": self.pending_releases, "served": self.served,
             "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
             "slots": self.slots, "chatting": self.chatting, "usage": self.usage,
         }
@@ -788,7 +791,7 @@ class Gateway:
     async def status(self, request):
         authorize(request, self.token)
         await reconcile_status([self], self.admission)
-        row = residency([self], request.query.get("resident_only") == "1")
+        row = dict(residency([self], request.query.get("resident_only") == "1"), **self.capacity.report())
         return web.json_response({"data": [row]})
 
     async def drain(self, request):
@@ -797,7 +800,8 @@ class Gateway:
 
     async def maintenance(self, app):
         async with (maintain(self.admission, lambda: [self], self.wake),
-                    growing(self.admission, lambda: [self.capacity], self.capacity.crowded)):
+                    growing(self.admission, lambda: [self.capacity], self.capacity.crowded),
+                    checking_offers(lambda: [self.capacity])):
             yield
 
     async def workflow(self, request):
@@ -875,6 +879,7 @@ class Gateway:
             self.state.activity[job] = self.clock()
             self.failures = 0
             self.state.save()
+        self.capacity.record_served(self, current.get("machine"))
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
         replica.load_changed = self.capacity.note_load
         self.notify_change()
@@ -1270,6 +1275,8 @@ class Capacity:
         self.full_since = None
         self.full_until = -math.inf
         self.waited = 0
+        self.unoffered = []
+        self.blocked = None  # why the queue last found no room, while chat waits
         for pool in pools:
             pool.capacity = self
 
@@ -1296,7 +1303,8 @@ class Capacity:
         rows = await self.candidates()
         if not rows:
             raise Refusal(503, "not_ready", "waiting for an engine measurement")
-        await self.load(rows, chat=chat)
+        if not await self.load(rows, chat=chat) and not self.loading():
+            raise Refusal(503, "not_ready", self.blocked or "no machine can load this model")
 
     def loading(self):
         return [(pool, child) for pool in self.pools for child in pool.published - pool.connected.keys()]
@@ -1305,10 +1313,11 @@ class Capacity:
         """Submit the recipe the queue names, in place of any load it says is stuck."""
         stuck = self.loading()
         jobs = [dict(job, replica_spare=True) if added else job for _, job in rows]
-        best = (await asyncio.to_thread(
+        reply = await asyncio.to_thread(
             self.pools[0].client.preview_replicas, jobs, queue_replicas=True, replaces=[child for _, child in stuck],
-            load_ms=[round(1000 * self.load_seconds(pool)) for pool, _ in rows]))["best"]
-        if best is None:
+            load_ms=[round(1000 * self.load_seconds(pool)) for pool, _ in rows])
+        self.blocked = reply.get("blocked")
+        if (best := reply["best"]) is None:
             return False
         chosen, before = rows[best][0], set(rows[best][0].published)
         chat = chat or any(child not in pool.state.workflow_only for pool, child in stuck)
@@ -1319,6 +1328,54 @@ class Capacity:
             await pool.retire(child)
         return True
 
+    def record_served(self, pool, machine):
+        """Queue history expires. Keep our own proof that a machine can serve."""
+        state = self.pools[0].state
+        entry = dict(recipe=pool.job.get("name"), weights=weights(pool.job), at=int(pool.clock()))
+        previous = state.served.get(machine, {})
+        if machine and (previous.get("weights") != entry["weights"] or entry["at"] - previous["at"] >= OFFER_SECONDS):
+            # Losing this record must not cost the engine its connection.
+            with contextlib.suppress(OSError):
+                state.save(served={**state.served, machine: entry})
+
+    async def check_offers(self):
+        """Find lent machines that served these weights but fit no recipe now."""
+        primary = self.pools[0]
+        current = weights(primary.job)
+        served = {name: entry for name, entry in primary.state.served.items() if entry["weights"] == current}
+        if not served:
+            self.unoffered = []
+            return
+        rows = (await asyncio.to_thread(primary.client.status, sections="machines"))["machines"]
+        lent = {m["id"]: m for m in rows if m.get("lending") and m["id"] in served}
+        probes = []
+        for name in lent:
+            for pool in self.pools:
+                allowed = pool.job.get("allowed_machines")
+                if allowed is None or name in allowed:
+                    probes.append((name, dict(pool.job, allowed_machines=[name], requirement_reasons=dict(
+                        pool.job.get("requirement_reasons") or {}, host="architecture: check one machine"))))
+        offered = set()
+        if probes:
+            reply = await asyncio.to_thread(primary.client.preview_replicas, [job for _, job in probes])
+            offered = {name for (name, _), (quote,) in zip(probes, reply["sets"], strict=True)
+                       if quote["reason"]["code"] != "cant_run_anywhere"}
+        found = [dict(machine=name, idle=not machine.get("running"), last_recipe=served[name]["recipe"],
+                      last_served=served[name]["at"]) for name, machine in sorted(lent.items()) if name not in offered]
+        for row in found:
+            if row["machine"] not in {old["machine"] for old in self.unoffered}:
+                print(f"{primary.model}: {row['machine']} served this model with {row['last_recipe']}, "
+                      "but no configured recipe can run there now", file=sys.stderr)
+        self.unoffered = found
+
+    def report(self):
+        """What an operator needs when requests wait beside a free machine."""
+        row = dict(unoffered_machines=self.unoffered)
+        waiting = self.full_since is not None or not targets(self.pools) and self.loading()
+        if waiting and self.blocked:
+            row["blocked"] = self.blocked
+        return row
+
     def note_load(self):
         """Add up the time turns wait while every ready engine is full."""
         ready = targets(self.pools)
@@ -1327,6 +1384,7 @@ class Capacity:
         if waiting and self.full_since is None:
             if now - self.full_until >= min(map(self.load_seconds, self.pools)):
                 self.waited = 0  # that burst is over
+            self.blocked = None  # an earlier wait's reason
             self.full_since = now
             self.crowded.set()
         elif not waiting and self.full_since is not None:
@@ -1366,6 +1424,38 @@ class Capacity:
                     self.full_since = self.clock()
 
 
+def weights(job):
+    return hashlib.sha256(json.dumps(job.get("model_snapshots"), sort_keys=True).encode()).hexdigest()
+
+
+@contextlib.asynccontextmanager
+async def checking_offers(groups):
+    async def run():
+        while True:
+            for group in groups():
+                try:
+                    await group.check_offers()
+                except (OSError, RuntimeError):
+                    pass
+                except Exception:
+                    traceback.print_exc()
+            await asyncio.sleep(OFFER_SECONDS)
+
+    async with background(run()):
+        yield
+
+
+@contextlib.asynccontextmanager
+async def background(work):
+    task = asyncio.create_task(work)
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 @contextlib.asynccontextmanager
 async def growing(lock, groups, crowded):
     """Load another engine once turns have waited as long as loading one takes."""
@@ -1389,13 +1479,8 @@ async def growing(lock, groups, crowded):
                         traceback.print_exc()
                 await asyncio.sleep(delay)
 
-    task = asyncio.create_task(run())
-    try:
+    async with background(run()):
         yield
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
 
 
 async def handoff(pools):
