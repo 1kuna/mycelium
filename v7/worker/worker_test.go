@@ -3831,7 +3831,8 @@ func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) 
 		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key,
 		Dirs: attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
 	})
-	h.w.finishDeletion(a)
+	h.w.attempts[ref1] = a
+	h.w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView != nil ||
 		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
@@ -3964,7 +3965,6 @@ func TestPreservedReleaseRemovesLaunchCopy(t *testing.T) {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
 			h := newHarness(t)
 			h.api.custodyProofs = true
-			h.w.custodyProofs = true
 			h.w.cfg.Node.CacheRoot = t.TempDir()
 			dirs := attemptDirs(h.root, "job-1-1")
 			if err := makeDirs(dirs); err != nil {
@@ -4424,7 +4424,8 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
 		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key, EnvironmentView: &method, Dirs: dirs,
 	})
-	h.w.finishDeletion(a)
+	h.w.attempts[ref1] = a
+	h.w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != method ||
 		!slices.Equal(got.Retained, []string{contract.RetainedPublicEnvironment}) ||
@@ -4753,7 +4754,8 @@ func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
 	a := w.newAttempt(l, record{
 		Ref: ref1, Session: w.session, Launch: l, PrivateData: true, EnvironmentView: &view, Dirs: dirs,
 	})
-	w.finishDeletion(a)
+	w.attempts[ref1] = a
+	w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != view ||
 		len(got.Retained) != 0 || len(got.RetainedArtifacts) != 0 || len(got.IsolatedEnvironments) != 0 {

@@ -84,7 +84,6 @@ type attempt struct {
 	discard         bool // the queue explicitly released a refused or abandoned grant
 	cleaning        bool // end has begun: nothing reads the attempt's files any more
 	letGo           bool // stale, slept or released while held: clean, then forget
-	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -1796,7 +1795,7 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	}
 	log.Printf("worker: %v: %s: %v; letting go", a.ref, step, err)
 	w.mu.Lock()
-	w.abandonLocked(a, false)
+	w.abandonLocked(a)
 	w.mu.Unlock()
 }
 
@@ -1852,9 +1851,8 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 	})
 }
 
-// end cleans the attempt after its tree is gone and its result settled or
-// refused: directories, logs and custody record. A released attempt is
-// reported once more as released; anything else is forgotten at once.
+// end releases the attempt after its tree is gone and its result settled or
+// refused.
 func (w *worker) end(a *attempt) {
 	w.lockRecord(a)
 	a.cleaning = true
@@ -1864,70 +1862,24 @@ func (w *worker) end(a *attempt) {
 		a.spool.close()
 		a.spool.send.Unlock()
 	}
+	defer w.cfg.Envs.Release(a.envKeys...)
 	w.mu.Lock()
-	private := a.rec.PrivateData
-	noProcess := a.rec.Custody == nil
-	accepted := a.settled
+	private, accepted := a.rec.PrivateData, a.settled
 	keep := !accepted && (private || a.rec.Custody != nil) || !private && keepFiles(a.rec.Result)
 	if a.launch.NoRetainedData && a.discard {
 		keep = false
 	}
-	w.mu.Unlock()
-	defer w.cfg.Envs.Release(a.envKeys...)
-	if a.rec.Container.ID == "" {
-		if private && noProcess && !w.settlePrivateInstall(a) {
-			return
-		}
-	} else if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
-		return
-	}
-	// The queue accepted the result, or released the attempt knowing it
-	// holds none (abandoned or refused): delete with a receipt either way,
-	// so every ephemeral attempt the queue lets go ends with proof.
-	if private && (accepted || a.discard) {
-		w.finishDeletion(a)
-		return
-	}
-	if !w.retryCustody(a, func() error {
-		w.lockRecord(a)
-		defer w.mu.Unlock()
-		if a.dirs.Root == "" || !a.launch.NoRetainedData && !w.custodyProofs && w.cfg.Cluster == "" {
-			return nil
-		}
-		a.keepReport = true
-		return w.rememberReleaseLocked(a, keep)
-	}) {
-		return
-	}
+	f := deleteFolder
 	switch {
-	case a.dirs.Root == "":
+	case private && (accepted || a.discard):
+		// The queue accepted the result, or released the attempt knowing it
+		// holds none (abandoned or refused): either way it gets proof.
+		f = deleteWithReceipt
 	case keep:
-		if !w.retryCustody(a, func() error {
-			if err := w.releaseImageCopy(a.dirs.Root); err != nil {
-				return err
-			}
-			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
-		}) {
-			return
-		}
-	default:
-		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
-			return
-		}
-	}
-	w.mu.Lock()
-	if !a.rec.Released {
-		if err := w.removeRecordLocked(a.ref); err != nil {
-			log.Printf("worker: %v: custody record: %v", a.ref, err)
-		}
-	}
-	if a.keepReport {
-		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil
-	} else if w.attempts[a.ref] == a {
-		delete(w.attempts, a.ref)
+		f = preserveFolder
 	}
 	w.mu.Unlock()
-	w.poke()
+	w.release(a, f)
 }
 
 func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {

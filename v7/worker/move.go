@@ -201,11 +201,10 @@ func (w *worker) watchSaving(a *attempt) {
 // released once. Releasing a tree that still runs kills it first.
 func (w *worker) releaseLocked(a *attempt) {
 	if a.settled || a.phase == contract.PhaseRefused {
-		a.keepReport = true
 		a.releaseOnce.Do(func() { close(a.released) })
 		return
 	}
-	w.abandonLocked(a, true)
+	w.abandonLocked(a)
 }
 
 // abandonLocked lets go of an attempt the queue no longer wants here (a
@@ -213,11 +212,11 @@ func (w *worker) releaseLocked(a *attempt) {
 // through the stop path, with no save (the queue has moved the job, and its
 // save would be refused), and let the life goroutine clean after exact
 // exit. An XPU tree already asked to stop has had its SIGTERM.
-func (w *worker) abandonLocked(a *attempt, keepReport bool) {
+func (w *worker) abandonLocked(a *attempt) {
 	if a.letGo {
 		return
 	}
-	a.letGo, a.keepReport = true, keepReport
+	a.letGo = true
 	a.cancel()
 	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
 		w.stopTreeLocked(a, stopReq{})

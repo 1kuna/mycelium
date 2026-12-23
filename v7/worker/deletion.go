@@ -151,7 +151,7 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 			a.phase, a.cleaning, a.settled = contract.PhaseExited, true, true
 			w.attempts[ref] = a
 			w.mu.Unlock()
-			w.finishDeletion(a)
+			w.release(a, deleteWithReceipt)
 			w.mu.Lock()
 			deleted := a.phase == contract.PhaseReleased
 			w.mu.Unlock()
@@ -171,73 +171,151 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 	})
 }
 
-// finishDeletion keeps a crash-recoverable record with just the attempt
-// identity, directories and deletion state. It replaces the data-bearing
-// custody record before removing the tree. The queue's acknowledgement
-// retires the remaining metadata.
-func (w *worker) finishDeletion(a *attempt) {
-	w.mu.Lock()
-	rec := a.rec
-	w.mu.Unlock()
-	if rec.Deletion == nil {
-		receipt := &contract.DeletionReceipt{EnvironmentView: rec.EnvironmentView}
-		if rec.Launch.RetainEnvironment && !rec.Launch.Variant.UsesWheelImages() && !rec.Launch.Variant.UsesIsolatedImages() &&
-			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
+// fate is what a release does with the attempt's folder.
+type fate int
+
+const (
+	preserveFolder fate = iota // the only copy of something unconfirmed
+	deleteFolder
+	deleteWithReceipt // private data: the queue needs proof it is gone
+)
+
+// release is the only way an attempt leaves this machine. Its result is
+// settled, or it never had one. Every step is on disk before the next, and
+// a restart resumes from the one reached: container empty, fate stored,
+// folder gone or preserved, release reported until acknowledged.
+func (w *worker) release(a *attempt, f fate) {
+	if a.dirs.Root == "" { // never had a folder, a record or a container
+		w.reportReleased(a)
+		return
+	}
+	if a.rec.Container.ID != "" {
+		if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
+			return
+		}
+	} else if a.rec.PrivateData && a.rec.Custody == nil && a.rec.Deletion == nil && !w.settlePrivateInstall(a) {
+		return // a grant from before containers
+	}
+	if !w.retryCustody(a, func() error { return w.storeFate(a, f) }) {
+		return
+	}
+	w.finishRelease(a)
+}
+
+// storeFate replaces the record, launch payload included, with the least a
+// successor needs to finish the release.
+func (w *worker) storeFate(a *attempt, f fate) error {
+	w.lockRecord(a)
+	defer w.mu.Unlock()
+	old := a.rec
+	rec := record{Ref: a.ref, Session: old.Session, Dirs: a.dirs, Pin: old.Pin, Released: true, Preserved: f == preserveFolder, DeleteTree: f == deleteFolder}
+	if f == deleteWithReceipt {
+		receipt := &contract.DeletionReceipt{EnvironmentView: old.EnvironmentView}
+		if old.Launch.RetainEnvironment && !old.Launch.Variant.UsesWheelImages() && !old.Launch.Variant.UsesIsolatedImages() &&
+			(old.EnvironmentView == nil || old.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
-		if len(rec.SharedModels) > 0 {
+		if len(old.SharedModels) > 0 {
 			receipt.Retained = append(receipt.Retained, contract.RetainedSharedModels)
-			for _, model := range rec.SharedModels {
+			for _, model := range old.SharedModels {
 				receipt.RetainedArtifacts = append(receipt.RetainedArtifacts, "model:"+model)
 			}
 		}
-		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
-			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
+		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: old.Pin,
+			PublicEnvironment: old.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(old.RetainedImages), old.ImageViews),
 			Deletion: receipt}
-		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
+	}
+	if err := w.writeRecordLocked(a, rec); err != nil {
+		if w.cfg.Cluster != "" || a.launch.NoRetainedData || rec.Deletion != nil {
+			return err
+		}
+		// The old record names a settled attempt, so a successor would
+		// deliver and release it again. Don't hold its folder on a full disk.
+		log.Printf("worker: %v: write release custody: %v", a.ref, err)
+	}
+	a.rec = rec
+	return nil
+}
+
+// finishRelease carries out the stored fate.
+func (w *worker) finishRelease(a *attempt) {
+	w.mu.Lock()
+	rec := a.rec
+	w.mu.Unlock()
+	switch {
+	case rec.Deletion != nil:
+		if !rec.Deletion.Verified && !w.verifyDeletion(a, rec) {
 			return
 		}
-	}
-	if !rec.Deletion.Verified {
+	case rec.DeleteTree && !rec.Preserved:
 		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
-		var retained, artifacts, isolated []string
+	default:
 		if !w.retryCustody(a, func() error {
-			retained, artifacts, isolated = nil, nil, nil
-			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-			for _, key := range appendUnique(slices.Clone(rec.RetainedImages), []string{rec.PublicEnvironment}) {
-				scopes, ids, err := env.PublicRetention(root, key)
-				if err != nil {
-					return err
-				}
-				retained, artifacts = appendUnique(retained, scopes), appendUnique(artifacts, ids)
-				if env.IsolatedEnvironmentRetained(root, key) {
-					isolated = append(isolated, key)
-				}
+			if err := w.releaseImageCopy(a.dirs.Root); err != nil {
+				return err
 			}
-			return nil
+			if _, err := os.Lstat(a.dirs.Root); !rec.Preserved && errors.Is(err, fs.ErrNotExist) {
+				return nil // an older record without a fate, already cleaned
+			}
+			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
 		}) {
 			return
 		}
-		receipt := *rec.Deletion
-		receipt.Machine, receipt.At, receipt.Verified = w.cfg.Node.Host, w.clock.Now().UTC(), true
-		receipt.Removed = []string{"attempt_tree", "custody_payload"}
-		receipt.Retained = appendUnique(slices.Clone(receipt.Retained), retained)
-		receipt.RetainedArtifacts = appendUnique(slices.Clone(receipt.RetainedArtifacts), artifacts)
-		receipt.IsolatedEnvironments = isolated
-		rec.Deletion = &receipt
-		rec.Pin = nil
-		rec.PublicEnvironment = ""
-		rec.RetainedImages = nil
-		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
-			return
-		}
 	}
+	w.reportReleased(a)
+}
+
+func (w *worker) reportReleased(a *attempt) {
 	w.mu.Lock()
-	a.rec, a.phase, a.cause, a.checkpoint, a.progress = rec, contract.PhaseReleased, nil, nil, nil
+	a.phase, a.cause, a.checkpoint, a.progress = contract.PhaseReleased, nil, nil, nil
 	w.mu.Unlock()
 	w.poke()
+}
+
+// verifyDeletion removes a private folder and records the proof.
+func (w *worker) verifyDeletion(a *attempt, rec record) bool {
+	if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+		return false
+	}
+	var retained, artifacts, isolated []string
+	if !w.retryCustody(a, func() error {
+		retained, artifacts, isolated = nil, nil, nil
+		root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+		for _, key := range appendUnique(slices.Clone(rec.RetainedImages), []string{rec.PublicEnvironment}) {
+			scopes, ids, err := env.PublicRetention(root, key)
+			if err != nil {
+				return err
+			}
+			retained, artifacts = appendUnique(retained, scopes), appendUnique(artifacts, ids)
+			if env.IsolatedEnvironmentRetained(root, key) {
+				isolated = append(isolated, key)
+			}
+		}
+		return nil
+	}) {
+		return false
+	}
+	receipt := *rec.Deletion
+	receipt.Machine, receipt.At, receipt.Verified = w.cfg.Node.Host, w.clock.Now().UTC(), true
+	receipt.Removed = []string{"attempt_tree", "custody_payload"}
+	receipt.Retained = appendUnique(slices.Clone(receipt.Retained), retained)
+	receipt.RetainedArtifacts = appendUnique(slices.Clone(receipt.RetainedArtifacts), artifacts)
+	receipt.IsolatedEnvironments = isolated
+	rec.Deletion = &receipt
+	rec.Pin = nil
+	rec.PublicEnvironment = ""
+	rec.RetainedImages = nil
+	return w.retryCustody(a, func() error {
+		w.lockRecord(a)
+		defer w.mu.Unlock()
+		if err := w.writeRecordLocked(a, rec); err != nil {
+			return err
+		}
+		a.rec = rec
+		return nil
+	})
 }
 
 func appendUnique(dst, src []string) []string {

@@ -201,7 +201,6 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
@@ -912,7 +911,6 @@ func (w *worker) cycle(ctx context.Context) {
 		return slices.Contains(reply.ReleaseAcks, r.Ref)
 	})
 	w.mu.Lock()
-	w.custodyProofs = reply.CustodyProofs
 	if w.prepLog == c.PreparationLog {
 		w.prepLog = nil
 	}
@@ -962,7 +960,7 @@ func (w *worker) cycle(ctx context.Context) {
 		} else if reply.CustodyProofs && !slices.Contains(reply.ReleaseAcks, r.Ref) {
 			continue
 		}
-		if a := w.attempts[r.Ref]; r.Deletion == nil && a != nil && (a.rec.Released || a.recoveredHold == nil && a.rec.Custody != nil && a.rec.Result == nil) {
+		if r.Deletion == nil && w.attempts[r.Ref] != nil {
 			if err := w.removeRecordLocked(r.Ref); err != nil {
 				log.Printf("worker: %v: remove released custody: %v", r.Ref, err)
 				continue
@@ -1889,7 +1887,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 	defer w.mu.Unlock()
 	for _, ref := range reply.Stale {
 		if a := w.attempts[ref]; a != nil {
-			w.abandonLocked(a, reply.CustodyProofs)
+			w.abandonLocked(a)
 		}
 	}
 	for _, d := range reply.Directives {
@@ -2006,7 +2004,7 @@ func (w *worker) sleep(ctx context.Context) {
 			w.haltLocked(a, stopReq{})
 			continue
 		}
-		w.abandonLocked(a, false)
+		w.abandonLocked(a)
 	}
 }
 
