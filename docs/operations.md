@@ -313,7 +313,16 @@ Running attempts keep running. The command performs these steps in order.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Requires the `main-quick` results for the main push of this exact commit.
+3. Proves the release on the Macs in `spare_macs`, beside their workers. The
+   signed binary runs there as its own small fleet, with its own queue, state
+   and disk image. That fleet starts on the installed release and upgrades with
+   a job running. It then loses its connection, has both processes killed and
+   runs out of disk space, each with work in flight. Every job must finish and
+   run once. This takes about two minutes, during the checks below. A failure
+   stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
+   that is away is passed over if another one passes. `--outage` skips this
+   step to restore service.
+4. Requires the `main-quick` results for the main push of this exact commit.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
@@ -322,13 +331,13 @@ Running attempts keep running. The command performs these steps in order.
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
    to 30 minutes for both. A failed or missing job, or a change of checkout,
    stops publication. Rerun a failed job on GitHub, then rerun the deploy.
-4. Publishes the qualified binaries under the recorded version. The
+5. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned
    artifact hashes against the original build. Use `--prepare-only` to stop
    here, even while the queue is down. Keep the private deploy ledger and rerun
    the same commit without `--prepare-only` to approve the published target.
-5. Approves one signed target on a single-writer queue. A queue returned from
+6. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
    upgrade path is available. In particular, every voter must read placement
@@ -339,7 +348,7 @@ Running attempts keep running. The command performs these steps in order.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
    already received.
-6. Reads `myce status --sections machines` every 0.5 s. A fresh report must
+7. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
    machine's binary and service separately. Offline machines retain their
@@ -409,7 +418,8 @@ release approval and restarts the queue after interruption.
   "publisher_url": "https://PUBLISHER_ADDRESS:PORT",
   "signing_key": "~/PATH/ON/PUBLISHER/signing-key.pem",
   "public_key": "~/PATH/ON/PUBLISHER/signing-public.pem",
-  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem"
+  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem",
+  "spare_macs": ["SPARE_MAC_SSH_HOST"]
 }
 ```
 
