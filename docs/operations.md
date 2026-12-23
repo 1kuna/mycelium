@@ -735,12 +735,14 @@ both disks, so a copy that disappears is made again.
 
 A file the queue finds on the share counts as a copy only after the queue has
 read it back once and its SHA-256 matched. A damaged one is made again from
-the local file. This reading comes after all copying, and new files are copied
-in between. The results are kept in `file-store.checked` beside the database,
-so a restart doesn't read everything again.
+the local file, and the new one is read back too before it counts. This
+reading comes after all copying, and new files are copied in between. The
+results are kept in `file-store.checked` beside the database, so a restart
+doesn't read everything again. A copy that fails any later reading loses its
+place there before the queue does anything else.
 
-A file that can't be read or written is set aside until the next hourly
-comparison. A folder that can't be listed, a record that can't be saved or a
+A file that can't be read or written is tried again a minute later, then set
+aside until the next hourly comparison or until it is uploaded again. A folder that can't be listed, a record that can't be saved or a
 queue disk gone read-only doesn't hold up the other files either. Copying
 stops only while the share is gone, `file-store.pause` exists or the queue is
 stopping. `myce health` shows `waiting` with a reason until nothing is left

@@ -243,7 +243,7 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 						t.Errorf("no second copy of an unharmed file: %q, %v", got, err)
 					}
 				}
-				if starts > len(refs)+1 || reads != 0 { // one may go before the first scan
+				if starts > len(refs)+2 || reads != 0 { // one before the first scan, and one more a minute later
 					t.Errorf("%d copies started and %d read back in twenty minutes", starts, reads)
 				}
 				h := c.Health()
@@ -261,6 +261,147 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Making room reads a copy back and finds it damaged, with its size and time
+// unchanged. Whatever stops the repair, the damaged copy never counts again,
+// and the file is repaired once it can be.
+func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
+	const good, damaged = "accepted bytes", "acCepted bytes"
+	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too", "found by a checkpoint check"} {
+		t.Run(stop, func(t *testing.T) {
+			s, c, index, clock := secondCopies(t)
+			ref := store(t, s, good)
+			copyAll(t, c)
+			path := blobPath(c.path, ref.SHA256)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(damaged))
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			var paused bool // which Run reports, not pass
+			honest := func(when string) {
+				t.Helper()
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if h := c.Health(); string(got) != good && h.Counts != nil && (h.Counts.OneCopy+h.Counts.NoCopy != 1 || !paused && h.State == "ready") {
+					t.Fatalf("%s, the damaged copy counts: %+v %+v", when, h, h.Counts)
+				}
+			}
+
+			clock.Advance(scanEvery)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stopped bool
+			disk := c.disk
+			c.disk = func(root *os.Root) (uint64, uint64, error) {
+				if stopped {
+					return disk(root)
+				}
+				stopped = true
+				switch stop { // the repair has begun
+				case "restart":
+					cancel()
+				case "pause":
+					paused = true
+				case "share error":
+					return 0, 0, errors.New("input/output error")
+				case "share at its floor":
+					return 1, 10000, nil
+				}
+				return disk(root)
+			}
+			switch stop {
+			case "local file bad too":
+				writeFile(t, s.blobPath(ref.SHA256), []byte(damaged))
+			case "found by a checkpoint check":
+				if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := s.VerifyCheckpoint(ctx, ref); ok || err == nil {
+					t.Fatalf("a damaged checkpoint passed: %v, %v", ok, err)
+				}
+			}
+			forceCold(s)
+			_, _ = c.pass(ctx, func() bool { return paused })
+			if !stopped && stop != "found by a checkpoint check" {
+				t.Fatal("no repair began")
+			}
+			if stop != "restart" {
+				honest("as the repair stopped")
+			}
+			s.disk = roomy
+			if stop == "restart" {
+				if s, err = OpenStore(s.root, 100); err != nil {
+					t.Fatal(err)
+				}
+				s.disk = roomy
+				c = s.WithColdTier(c.path, "", 100, index, clock, nil)
+				c.disk = disk
+				root, err := c.open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				if err := c.scan(t.Context(), root, noPause); err != nil {
+					t.Fatal(err)
+				}
+				honest("after the restart")
+			}
+			paused = false
+			for range 3 { // a pass now, the next minute and after the next comparison
+				copyAll(t, c)
+				honest("later")
+				clock.Advance(time.Minute)
+				copyAll(t, c)
+				honest("a minute later")
+				clock.Advance(scanEvery)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := counts(t, c)
+			switch stop {
+			case "local file bad too":
+				if n.NoCopy != 1 || n.Unreadable != 1 {
+					t.Fatalf("no good copy is left: %+v", n)
+				}
+			case "found by a checkpoint check":
+				if n.NoCopy != 1 {
+					t.Fatalf("no good copy is left: %+v", n)
+				}
+			default:
+				if string(got) != good || n != (contract.FileCopyCounts{Files: 1}) || c.Health().State != "ready" {
+					t.Fatalf("not repaired: %q %+v %+v", got, c.Health(), n)
+				}
+			}
+		})
+	}
+}
+
+// A share that gives back other bytes than it was given is not asked forever.
+func TestReplacementCopyIsReadBack(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	ref := store(t, s, "accepted bytes")
+	writeFile(t, blobPath(c.path, ref.SHA256), []byte("acCepted bytes"))
+	reads := 0
+	c.verify = func(*os.Root, string, contract.FileRef, context.Context, *turn) error { reads++; return ErrIntegrity }
+	for range 30 {
+		copyAll(t, c)
+		if h := c.Health(); h.Counts.OneCopy != 1 || h.State == "ready" {
+			t.Fatalf("a copy that never read back counts: %+v %+v", h, h.Counts)
+		}
+		clock.Advance(time.Minute)
+	}
+	if reads != 2 {
+		t.Fatalf("read back %d times in half an hour", reads)
 	}
 }
 

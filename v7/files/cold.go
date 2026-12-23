@@ -72,6 +72,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
 	}
 	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
+	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	return c
 }
@@ -194,7 +195,7 @@ func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef)
 	}
 	defer root.Close()
 	path := blobPath("", ref.SHA256)
-	err = c.verify(root, path, ref, ctx, nil)
+	_, err = c.readCopy(ctx, root, blobFile(ref), nil)
 	if missing(err) {
 		return false, nil
 	}
@@ -314,8 +315,8 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if ctx.Err() != nil || paused() {
 			break
 		}
-		if f := c.copies.get(ref.SHA256); f.bad || f.refused {
-			continue // trying it again waits for the next scan
+		if f := c.copies.get(ref.SHA256); f.bad || f.tries > 0 && (f.cold == nil || f.cold.checked) {
+			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
 		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
@@ -391,7 +392,9 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		}
 		err := c.flush(root, path)
 		if err == nil {
-			err = c.verify(root, path, ref, ctx, nil)
+			_, err = c.readCopy(ctx, root, file, nil)
+		} else if ctx.Err() == nil {
+			c.copies.distrust(file, current)
 		}
 		if err == nil {
 			if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
@@ -423,8 +426,12 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 
 // save makes the share hold file and starts the copy's age. A copy made here
 // was hashed as it was written. One already there under the final name may
-// have gone bad since, so it doesn't count until it has been read back.
+// have gone bad since, so it doesn't count until it has been read back, and
+// neither does the replacement of one that failed.
 func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info fs.FileInfo, file storedFile, current fs.FileInfo, paused, rests func() bool) (bool, error) {
+	if rotten := c.copies.get(file.key()).rotten; rotten != nil && current != nil && sameCopy(rotten, current) {
+		current = nil
+	}
 	made := current == nil || current.Size() != file.SizeBytes
 	if made {
 		var err error
@@ -445,13 +452,16 @@ func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info f
 	if err != nil || after == nil || !os.SameFile(current, after) {
 		return false, err
 	}
+	var checked bool
 	if made {
 		c.copies.mu.Lock()
 		c.copies.lastCopied = c.clock.Now()
 		c.copies.mu.Unlock()
-		c.copies.proven.add(file, after)
+		checked = c.copies.proven.made(file, after)
+	} else {
+		checked = c.copies.proven.has(file, after)
 	}
-	c.copies.copied(file, coldCopy{info: after, ready: c.clock.Now().Add(coldMinAge), checked: made || c.copies.proven.has(file, after)})
+	c.copies.copied(file, coldCopy{info: after, ready: c.clock.Now().Add(coldMinAge), checked: checked})
 	return true, nil
 }
 
