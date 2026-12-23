@@ -28,7 +28,7 @@ func TestOnlyAnUntouchedCommandGivesWay(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(300 * time.Millisecond)
-		x := typed{pid: cmd.Process.Pid}
+		x := &typed{pid: cmd.Process.Pid}
 		decide, ok := x.hold()
 		if ok != c.gives {
 			t.Errorf("%s: it gives way: %v", c.name, ok)

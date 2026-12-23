@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,6 +52,7 @@ type typed struct {
 	pid    int // of the command here, 0 when it only runs elsewhere
 	spread bool
 	seen   map[int]float64 // processor time its processes had used
+	gone   atomic.Bool     // it gave way to its copy
 	plain  bool            // it stays here
 }
 
@@ -128,7 +130,7 @@ func (t *typed) run(on string) (int, error) {
 	var ended <-chan string
 	letGo := func() {
 		if second != nil {
-			second.end()
+			second.end(false)
 			second, won, ended = nil, nil, nil
 		}
 	}
@@ -154,6 +156,10 @@ func (t *typed) run(on string) (int, error) {
 				t.signal(s.(syscall.Signal))
 			}
 		case e := <-here:
+			if t.gone.Load() { // stopped for the other copy, whose end is next
+				here = nil
+				continue
+			}
 			t.learn(false)
 			return e.Code, nil
 		case <-look.C:
@@ -174,17 +180,27 @@ func (t *typed) run(on string) (int, error) {
 			look.Reset(time.Second)
 		case e := <-won:
 			if e.Why == "" {
+				second.end(true)
+				second = nil
 				if t.loud {
 					t.say("ran on %s", e.Machine)
 				}
 				return e.Code, nil
 			}
+			if second.cancelled(ctx) { // that is why its machine let go
+				select {
+				case second.ended <- cancelled:
+				default: // it says so already
+				}
+				won = nil
+				continue
+			}
 			if err := only(e.Why); err != nil {
 				return 126, err
 			}
 		case why := <-ended:
-			if why == string(contract.StateCancelled) { // by someone, who meant the command
-				t.say("cancelled")
+			if why == cancelled { // by someone, who meant the command
+				t.say(cancelled)
 				if here == nil {
 					return 128 + int(syscall.SIGTERM), nil
 				}
@@ -199,10 +215,13 @@ func (t *typed) run(on string) (int, error) {
 
 // other is the same command on another machine.
 type other struct {
-	caller *follow.Caller
-	ended  chan string // why its job is over without a result
-	end    func()
+	caller    *follow.Caller
+	ended     chan string // why its job is over without a result
+	end       func(counts bool)
+	cancelled func(context.Context) bool // someone cancelled its job
 }
+
+const cancelled = "cancelled"
 
 // elsewhere offers the command to the other machines, with what it has shown
 // to use here.
@@ -210,17 +229,25 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 	ctx, stop := context.WithCancel(ctx)
 	id := "typed-" + strings.ToLower(rand.Text()[:16])
 	o := &other{ended: make(chan string, 1)}
-	o.caller = &follow.Caller{Child: t.child, Hold: t.hold, Print: func(p body.Out) error {
+	o.caller = follow.NewCaller(t.child, t.hold, func(p body.Out) error {
 		_, err := map[uint32]*os.File{1: os.Stdout, 2: os.Stderr}[p.FD].Write(p.Data)
 		return err
-	}}
+	})
 	quiet, job := make(chan bool), make(chan string, 1)
-	o.end = func() {
+	o.cancelled = func(ctx context.Context) bool {
+		id := <-job
+		job <- id
+		ctx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		j, err := t.c.Job(ctx, id, "")
+		return err == nil && j.CancelledAt != nil
+	}
+	o.end = func(counts bool) {
 		o.caller.Over()
 		stop()
 		select {
 		case id := <-job:
-			if id != "" {
+			if id != "" && !counts {
 				short, stop := context.WithTimeout(context.Background(), time.Second)
 				_, _ = t.c.Cancel(short, id)
 				stop()
@@ -265,7 +292,7 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 			fail("the queue does not answer", err)
 			return
 		}
-		spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id, Priority: "low",
+		spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id, JobPriority: "low", Preemptible: true,
 			Run:     contract.RunSpec{Command: t.args},
 			Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: float64(now.ram) / (1 << 30)},
 			Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
@@ -293,15 +320,15 @@ func (t *typed) watch(ctx context.Context, job string, ended chan string) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(time.Second):
 		}
 		j, err := t.c.Job(ctx, job, "")
-		if err != nil || !j.State.Terminal() {
+		if err != nil || !j.State.Terminal() && j.CancelledAt == nil {
 			continue
 		}
-		why := string(j.State)
-		if j.State != contract.StateCancelled {
-			why += ": " + j.Reason
+		why := cancelled
+		if j.CancelledAt == nil {
+			why = string(j.State) + ": " + j.Reason
 			select {
 			case <-ctx.Done(): // its result was on its way
 			case <-time.After(3 * time.Second):
@@ -530,7 +557,7 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 		return nil, false
 	}
 	return func(gone bool) {
-		if gone {
+		if t.gone.Store(gone); gone {
 			all(syscall.SIGKILL)
 		} else {
 			all(syscall.SIGCONT)

@@ -106,7 +106,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.Handle(routeFreezer, &d.freezer)
 	m.HandleFunc(routeDisk, d.disk)
 	if l.Caller != nil {
-		l.Caller.init(l.State)
+		l.Caller.spool = l.State
 		l.Caller.routes(m)
 	}
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

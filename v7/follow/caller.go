@@ -31,12 +31,12 @@ const (
 
 // Caller is a typed command, and the only one who knows its settings. Whoever
 // got its job asks it to begin and reads its files from here. How it ended
-// there counts only if it ended well and Hold can still stop the command here
+// there counts only if it ended well and hold can still stop the command here
 // as if it had never begun. Then what it changed is made here.
 type Caller struct {
-	Child body.Child
-	Hold  func() (decide func(gone bool), ok bool)
-	Print func(body.Out) error // shows output here
+	child body.Child
+	hold  func() (decide func(gone bool), ok bool)
+	print func(body.Out) error // shows output here
 
 	mu      sync.Mutex
 	changed *sync.Cond
@@ -80,8 +80,10 @@ type Part struct {
 	Opened []string // with the last
 }
 
-func (c *Caller) init(spool string) {
-	c.changed, c.spool, c.results = sync.NewCond(&c.mu), spool, make(chan Ended, 1)
+func NewCaller(child body.Child, hold func() (decide func(gone bool), ok bool), print func(body.Out) error) *Caller {
+	c := &Caller{child: child, hold: hold, print: print, results: make(chan Ended, 1)}
+	c.changed = sync.NewCond(&c.mu)
+	return c
 }
 
 // Done gives its end once.
@@ -91,9 +93,8 @@ func (c *Caller) Done() <-chan Ended { return c.results }
 func (c *Caller) Over() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.over = true; c.changed != nil {
-		c.changed.Broadcast()
-	}
+	c.over = true
+	c.changed.Broadcast()
 }
 
 // end is called with c.mu held.
@@ -107,7 +108,7 @@ func (c *Caller) routes(m *http.ServeMux) {
 	m.HandleFunc(routeWants, func(w http.ResponseWriter, r *http.Request) {
 		var q bool
 		if ask(w, r, &q) {
-			answer(w, c.Child)
+			answer(w, c.child)
 		}
 	})
 	m.HandleFunc(routeBegin, c.begin)
@@ -130,7 +131,7 @@ func (c *Caller) begin(w http.ResponseWriter, r *http.Request) {
 	c.turn++
 	c.outs, c.size = nil, 0
 	c.changed.Broadcast()
-	answer(w, begun{Turn: c.turn, Child: c.Child})
+	answer(w, begun{Turn: c.turn, Child: c.child})
 }
 
 // stays is open for as long as that machine's result is wanted, so each side
@@ -228,7 +229,7 @@ func (c *Caller) finish(w http.ResponseWriter, r *http.Request) {
 
 // accept puts this end in the place of the command here, or says why it can't.
 func (c *Caller) accept(was []body.Read, ws []body.Write) string {
-	decide, ok := c.Hold()
+	decide, ok := c.hold()
 	if !ok {
 		return "it has begun to do something where it was typed"
 	}
@@ -238,7 +239,7 @@ func (c *Caller) accept(was []body.Read, ws []body.Write) string {
 	}
 	decide(true)
 	for _, o := range c.outs {
-		if c.Print(o) != nil { // whoever read it has left, as it would have met here
+		if c.print(o) != nil { // whoever read it has left, as it would have met here
 			break
 		}
 	}
