@@ -261,11 +261,7 @@ func (d *DB) install(tx *sql.Tx, b *writeBatch, data []byte) (Commit, error) {
 		}
 	}
 	c := Commit{Seq: b.Receipt.Seq, At: time.Unix(0, b.At).UTC()}
-	rows, err := tx.Query("SELECT seq, at, tbl, id, op, data FROM changes WHERE seq=? ORDER BY n", c.Seq)
-	if err != nil {
-		return Commit{}, err
-	}
-	events, err := readChanges(rows, 1)
+	events, err := (&Tx{db: d, tx: tx}).Changes(c.Seq-1, 1)
 	if err != nil {
 		return Commit{}, err
 	}
