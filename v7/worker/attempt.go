@@ -554,11 +554,6 @@ func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending)
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
-	// A resumed attempt may choose a view after its previous worker fell
-	// back to an attempt-local install. Settle the old writer first.
-	if a.rec.PrivateData && a.rec.Container.ID == "" && !w.settlePrivateInstall(a) {
-		return nil
-	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}

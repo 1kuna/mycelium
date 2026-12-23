@@ -260,12 +260,15 @@ func (w *worker) prepareReplay(a *attempt) bool {
 			return nil
 		})
 	}
-	// A grant from before containers finds its setup by journal.
+	// A grant from before containers finds its setup by journal. Settle all
+	// of it before the new container takes over.
+	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+		return false
+	}
 	grant := w.privateReplayGrant(a)
 	reset := a.dirs.Root
 	if a.rec.PrivateData {
-		// Keep the private installer journal until Prepare or end settles it.
-		reset = a.dirs.Work
+		reset = a.dirs.Work // the log beside it is private too, and stays
 	}
 	return w.retryCustody(a, func() error {
 		// A GPU extension can qualify locally even when the queue last
