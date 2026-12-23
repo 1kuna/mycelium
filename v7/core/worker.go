@@ -302,7 +302,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			r, present := reported[id]
 			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
 				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
-			originalLedger := c.LedgerComplete && c.Ledger != "" && old.Ledger == c.Ledger
+			originalLedger := completeLedger(c, old)
 			if !present && old.EndedAt != nil && !old.Unsent && (originalLedger || c.LedgerComplete && c.Ledger != "" && legacyRelease) {
 				// This is the complete original launch ledger. Settlement
 				// precludes another offer, and cleanup is the only way the
@@ -345,7 +345,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine, originalLedger); d != nil {
+				if d := q.unreported(w, a, &envMachine, c); d != nil {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}
@@ -821,7 +821,7 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
-func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, originalLedger bool) *contract.Directive {
+func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, c contract.Checkin) *contract.Directive {
 	if a.Executable() && !a.Reported && a.Stop == nil {
 		// A start reply might have been lost or crossed a re-exec. The
 		// custodian's complete inventory and AttemptRef make replay safe.
@@ -830,14 +830,12 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, o
 				l := q.launch(j, a, v, mv)
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
-			if a.Unsent {
-				q.withdrawGrant(w, a, nil, "saved variant unavailable")
-			}
+			q.withdrawGrant(w, a, c, nil, "saved variant unavailable")
 			return nil
 		}
 	}
 	a = w.attempt(store.AttemptID(a.Ref))
-	if originalLedger {
+	if completeLedger(c, a) {
 		a.ReleaseSource = "custody_ledger"
 	}
 	q.releaseAttempt(w, a, &contract.Cause{Operation: "worker", Class: "dropped"})
@@ -1094,12 +1092,12 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "start deadline passed"
 		}
 		if withdrawn != "" {
-			q.withdrawGrant(w, a, nil, withdrawn)
+			q.withdrawGrant(w, a, c, nil, withdrawn)
 			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
-			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, contract.CauseEnvironmentNotReady)
+			q.withdrawGrant(w, a, c, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, contract.CauseEnvironmentNotReady)
 			continue
 		}
 		// A stale report or the initial
@@ -1124,7 +1122,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				if diskShort {
 					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
 				}
-				q.withdrawGrant(w, a, cause, deficit)
+				q.withdrawGrant(w, a, c, cause, deficit)
 				continue
 			}
 		} else if !delivery.ResendFits(a.Expected, a.Whole, a.Devices) {
@@ -1158,13 +1156,23 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	return nil
 }
 
-// A lost reply can leave an offered attempt running. Only a never-sent
-// grant is safe to release immediately and replan without a worker receipt.
-func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause, why string) {
-	if !a.Unsent {
+// completeLedger reports whether c lists everything the worker holds from
+// the ledger a was sent to. A worker saves a start there before its next
+// check-in, so an omitted start never arrived.
+func completeLedger(c contract.Checkin, a *store.Attempt) bool {
+	return c.LedgerComplete && c.Ledger != "" && a.Ledger == c.Ledger
+}
+
+// withdrawGrant releases a grant c does not report, so its job is placed
+// again. One already sent may be running unless c is complete.
+func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, c contract.Checkin, cause *contract.Cause, why string) {
+	if !a.Unsent && !completeLedger(c, a) {
 		return
 	}
 	wa := w.attempt(store.AttemptID(a.Ref))
+	if !wa.Unsent {
+		wa.ReleaseSource = "custody_ledger"
+	}
 	wa.Released = true
 	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil, nil)
 	// This is a queue decision, not a worker fault. Preserve the original
