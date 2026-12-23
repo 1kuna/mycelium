@@ -28,7 +28,10 @@ func (r *rig) answers(t *testing.T, ids []string) map[string]string {
 	}
 	for _, id := range ids {
 		j, err := r.Job(t.Context(), id)
-		j.Portability = nil // from the current plan
+		j.Portability = nil // from the current plan, like why a job waits
+		if j.State == contract.StateQueued || j.State == contract.StateRunning {
+			j.Reason, j.Hold, j.PieceHolds, j.Next = "", nil, nil, ""
+		}
 		add("job "+id, j, err)
 		logs, err := r.Logs(t.Context(), id, 0)
 		add("logs "+id, logs, err)
@@ -169,8 +172,8 @@ func TestMoveToPlainQueue(t *testing.T) {
 	}
 	never := spec("true")
 	never.SubmissionKey = "never"
-	if _, err := r.Submit(ctx, contract.SubmitRequest{Spec: never}); err == nil {
-		t.Fatal("a cancelled key was accepted")
+	if j := r.queue(t, never); j.State != contract.StateCancelled {
+		t.Fatalf("a cancelled key ran: %s", j.State)
 	}
 	heads, _, err := r.CompletionHeads(ctx, r.clock.Now().Add(time.Minute))
 	must(t, err)
