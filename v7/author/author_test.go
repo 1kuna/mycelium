@@ -188,11 +188,11 @@ func TestNarrowEntryToDeclaredCPU(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, err := a.selectEntry("demo", "cpu")
-		if err != nil || !reflect.DeepEqual(p.Needs.Platform, platform{Required: []string{"cpu"}}) {
+		if err != nil || !reflect.DeepEqual(p.Needs.Platform, contract.Platform{Required: []string{"cpu"}}) {
 			t.Fatalf("narrow %s to CPU: %+v, %v", platforms, p.Needs.Platform, err)
 		}
 		e := a.Entries["demo"]
-		e.Needs.GPU = &gpuSelection{Shardable: true}
+		e.Needs.GPU = &contract.GPUSelection{Shardable: true}
 		a.Entries["demo"] = e
 		// A retry from another checkout must send the same authored list
 		// as the pre-upgrade client, even if one route cannot be placed.

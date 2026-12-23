@@ -295,7 +295,7 @@ func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
-		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+		Register: env.Register,
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 			return []contract.Variant{{
 				Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1,
@@ -1090,7 +1090,7 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			w := h.w
 			q, err := core.Open(core.Config{
 				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
-				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+				Variants: env.Variants, Register: env.Register,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -3173,7 +3173,6 @@ func TestRestartAfterLostRegistrationReply(t *testing.T) {
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -4740,7 +4739,6 @@ func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -4866,7 +4864,7 @@ func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
-			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register})
 			if err != nil {
 				t.Fatal(err)
 			}

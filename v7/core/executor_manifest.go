@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
@@ -32,7 +31,7 @@ type submissionInput struct {
 	extension                *contract.Extension
 	files                    *sql.DB
 	count, pages, groups     uint64
-	legacy, encoded          string
+	encoded                  string
 	declared, mapped, shared []string
 }
 
@@ -411,17 +410,6 @@ func (s *submissionInput) identities(ctx context.Context, r contract.SubmitReque
 	if s.count > 0 {
 		r.Spec.Files = manifestMarker(0)
 		folded.Files = r.Spec.Files
-	}
-	if r.Spec.SubmissionKey != "" {
-		raw, err := author.LegacySubmissionJSON(folded)
-		if err != nil {
-			return [32]byte{}, err
-		}
-		sum, err := s.canonical(ctx, "", raw)
-		if err != nil {
-			return [32]byte{}, err
-		}
-		s.legacy = hex.EncodeToString(sum[:])
 	}
 	folded.SubmissionKey, folded.AuthoringOrigin, folded.JobPriority = "", "", ""
 	raw, err := json.Marshal(folded)

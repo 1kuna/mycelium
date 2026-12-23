@@ -16,7 +16,6 @@ entries:
       expected_minutes: 12.5
   pieces:
     run: {command: [sh, -c, 'cat "$1"', sh]}
-    memory_class: per_item
     inputs: {common.txt: data/b.txt}
     pieces:
       - {key: one, args: [one.txt], inputs: {one.txt: data/a.txt}}

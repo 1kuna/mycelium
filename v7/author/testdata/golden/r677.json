@@ -118,7 +118,6 @@
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "c129d89a24bd6edc0c63acf0a321e1537624a6a473225abda1a909d6eaebbda8",
       "require_target": true,
       "submission_key": "profile-d3b982062b803cfcb041e6539d74beffc5df898d23dac40ff00e17cdff576445",
       "files": {
@@ -199,7 +198,6 @@
         "host": "data_residency: stays local"
       },
       "prepare_source": true,
-      "profile_memory": "1dd0d2f158970ade5a0cb919765123e2ef6e62d3cda7c6f43cb4dd848c115cea",
       "disk": {
         "scratch_bytes": 1000,
         "min_scratch_bytes": 500
@@ -289,7 +287,7 @@
     ]
   },
   "init/pixi-resumable": {
-    "yaml": "project: My-Project\nentries:\n  train:\n    run: {command: [python, train.py]}\n    environment: {backend: pixi, lock_file: pixi.lock}\n    outputs:\n      logs/: results\n      model.pt: results\n    advanced: {checkpoint: local_files, resumable: true}\n"
+    "yaml": "project: My-Project\nentries:\n  train:\n    run: {command: [python, train.py]}\n    environment: {backend: pixi, lock_file: pixi.lock}\n    outputs:\n      logs/: results\n      model.pt: results\n    advanced: {resumable: true, checkpoint: local_files}\n"
   },
   "init/plain": {
     "yaml": "project: My-Project\nentries:\n  build:\n    run: {command: [make, all]}\n"
@@ -403,7 +401,6 @@
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "d6cb85ba25b2b6ef5d15dad112f93dbe229e8390129b2902228d4227cd6c4f41",
       "require_target": true,
       "submission_key": "profile-c563887aaf82c4ddf2a99213364a5887d5e0210783415ef542e93aa07a39ed1d",
       "files": {
@@ -454,7 +451,6 @@
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "697fc77218744a2e6e9bf43241b6f9079ee8ad3fc2dcebd818533a0d03bc56ab",
       "require_target": true,
       "submission_key": "profile-f878bd0153ad28b34b541a2215f7b599e918bbd5fe22b9072081cb4b3e5aa8a4",
       "files": {
@@ -490,12 +486,11 @@
     ]
   },
   "pieces": {
-    "intent": "bd4320a10d8577741323e4da9023a01feade98af9e3b2cb7c10c782b5cdfefae",
-    "key": "profile-f4ef74130ea346ed7d48d277a7a03e587eebf093901a4fa696f32c37cd4ddc90",
+    "intent": "c3bbc884d4ec29eb5954c37a976ac3a57172f6eea5ae0da8b50618834a9f62cd",
+    "key": "profile-380895fb04d2cf9fa23729215fdd8e10b4eeed206a0bca454ac3f73d048945d7",
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "1538f90fd456f078c86666a1e2f0b3abb690e0889ba82aa6e22222a84920353b",
       "require_target": true,
       "fan_out": {
         "pieces": [
@@ -514,7 +509,7 @@
         ],
         "max_concurrency": 0
       },
-      "submission_key": "profile-f4ef74130ea346ed7d48d277a7a03e587eebf093901a4fa696f32c37cd4ddc90",
+      "submission_key": "profile-380895fb04d2cf9fa23729215fdd8e10b4eeed206a0bca454ac3f73d048945d7",
       "files": {
         ".myce-pieces/one/one.txt": {
           "sha256": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060",
@@ -573,12 +568,11 @@
     ]
   },
   "pieces-items": {
-    "intent": "c51a0ada42b2c7359852d7bdf26149f109d863c01ee8d3751468be3f34ca6320",
-    "key": "profile-7e15d1ae49c94957aca7a31f1978e06499c06f903bc4b97303d74290b2cda646",
+    "intent": "41b3161532521c8ef73f0d3ab85bcf1aede2984a2526d9126aaf2683c25a2464",
+    "key": "profile-bfd09efdeacf6452aba3fef3ef37378aaf0850f42c86eb186b2951817f40829f",
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "eb0b70219870b76823866c834bd951d77229fce3017a5d36832944392a1073e6",
       "require_target": true,
       "fan_out": {
         "pieces": [
@@ -597,7 +591,7 @@
         ],
         "max_concurrency": 0
       },
-      "submission_key": "profile-7e15d1ae49c94957aca7a31f1978e06499c06f903bc4b97303d74290b2cda646",
+      "submission_key": "profile-bfd09efdeacf6452aba3fef3ef37378aaf0850f42c86eb186b2951817f40829f",
       "files": {
         ".myce-pieces/one/one.txt": {
           "sha256": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060",
@@ -669,7 +663,6 @@
         "target": "architecture: needs NVLink"
       },
       "prepare_source": true,
-      "profile_memory": "3f6f078a45ebe62d664432de8002c97bfbf3c44280e7116e40bda30857a080bb",
       "targets": [
         {
           "os": "linux",
@@ -722,7 +715,6 @@
       "authoring_origin": "adapter",
       "wall_time": "2h",
       "prepare_source": true,
-      "profile_memory": "3148625bb40c99ba6d189af7b88923a3d036506f6d60ec742e0c4fd15d8a8d30",
       "keep_on_failure": [
         {
           "path": "debug.log"
@@ -796,7 +788,6 @@
       "authoring_origin": "adapter",
       "wall_time": "2h",
       "prepare_source": true,
-      "profile_memory": "3148625bb40c99ba6d189af7b88923a3d036506f6d60ec742e0c4fd15d8a8d30",
       "keep_on_failure": [
         {
           "path": "debug.log"
@@ -871,7 +862,6 @@
       "authoring_origin": "adapter",
       "wall_time": "2h",
       "prepare_source": true,
-      "profile_memory": "3148625bb40c99ba6d189af7b88923a3d036506f6d60ec742e0c4fd15d8a8d30",
       "keep_on_failure": [
         {
           "path": "debug.log"
@@ -946,7 +936,6 @@
       "authoring_origin": "adapter",
       "wall_time": "2h",
       "prepare_source": true,
-      "profile_memory": "3148625bb40c99ba6d189af7b88923a3d036506f6d60ec742e0c4fd15d8a8d30",
       "keep_on_failure": [
         {
           "path": "debug.log"
@@ -1026,7 +1015,6 @@
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "8aca5dcab8d8ba4918c8dcc0eab3cfd406f2bcacbba3c2e640516bae9e034c9f",
       "require_target": true,
       "submission_key": "profile-5f21da4134db40fafd23037e84a2deb43ed4c87f6f6ddc3ed6e9e509f62ab250",
       "files": {
@@ -1125,7 +1113,6 @@
     "spec": {
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "979d7adf3e817a839ec2f4d666536e3539df66306f26fe08853679b0b79d4b6d",
       "require_target": true,
       "submission_key": "profile-ed98a8c14e75566b6da1eb7866a23d286bf6379af8ac966a6b178906c40ca9ce",
       "files": {
@@ -1171,7 +1158,6 @@
       "checkpoint_policy": "local_files",
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "bf7b6a7206089dac90e9dfc50af073cec08db8096696533eff36af137caa5018",
       "require_target": true,
       "submission_key": "profile-2d36b97535147541eb44cf2882444125197c3ff2b8edb1287a4ab06dd825a2de",
       "files": {
@@ -1224,7 +1210,6 @@
       "checkpoint_policy": "local_files",
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "bf7b6a7206089dac90e9dfc50af073cec08db8096696533eff36af137caa5018",
       "require_target": true,
       "submission_key": "profile-d2f557e3769155c20a87a490554741f6c1b2261564ba917f246d3c4b14e5d40d",
       "files": {
@@ -1279,7 +1264,6 @@
       "checkpoint_policy": "local_files",
       "authoring_origin": "adapter",
       "prepare_source": true,
-      "profile_memory": "bf7b6a7206089dac90e9dfc50af073cec08db8096696533eff36af137caa5018",
       "require_target": true,
       "submission_key": "profile-9b5d07945424b2ff409653f29a6e859d974e9610ee3da2cb4726237b9ac851fb",
       "files": {
@@ -1355,7 +1339,6 @@
         }
       },
       "prepare_source": true,
-      "profile_memory": "d090a07321b48e986e4dc31c9296beeec5df1ce2498d1d1552b3b7365feacb54",
       "require_target": true,
       "submission_key": "profile-97cd732855d3dd18ba4a179c9f3ab0c9283e69b91564d8bcd5ecbb712d25abd3",
       "files": {
@@ -1402,7 +1385,6 @@
       "authoring_origin": "adapter",
       "isolation": "sandboxed",
       "prepare_source": true,
-      "profile_memory": "e3d7191c98c07ecfea52ee566e07987f31b82f4fa1df1a7baa79666baf4caa9a",
       "require_target": true,
       "submission_key": "profile-f8ccd48e881e89b7eb967bf53f84ebcbc7af2f593ceba125b8727457a36b5a2e",
       "files": {

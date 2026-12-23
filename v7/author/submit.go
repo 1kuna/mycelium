@@ -16,8 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/localfs"
@@ -49,20 +47,19 @@ type plan struct {
 	root       string
 	args       []string
 	items      map[string]string // per-submission inputs: destination -> local path
-	itemRefs   manifest
-	inputRefs  manifest
-	commonRefs manifest
-	sharedRefs manifest
+	itemRefs   contract.FileManifest
+	inputRefs  contract.FileManifest
+	sharedRefs contract.FileManifest
 	sourceID   string
 }
 
-func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
+func identifyInput(ctx context.Context, root, dest, local string) (contract.FileRef, error) {
 	ref, err := identifyFile(ctx, under(root, local))
 	if errors.Is(err, errMyceConfig) {
-		return fileRef{}, refusal(64, "entry_input_invalid: "+err.Error())
+		return contract.FileRef{}, refusal(64, "entry_input_invalid: "+err.Error())
 	}
 	if err != nil {
-		return fileRef{}, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		return contract.FileRef{}, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
 	}
 	return ref, nil
 }
@@ -95,14 +92,19 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Deadline = &d
 	}
-	if p.Native == nil && len(p.Targets) == 0 && p.production() {
+	if p.Native == nil && len(p.Targets) == 0 && p.EffectiveClass() == "production" {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
+	if p.Native == nil {
+		if err := admissible(p.Spec); err != nil {
+			return nil, refusal(64, "entry_invalid: "+err.Error())
+		}
 	}
 	args := o.Args
 	if args == nil {
 		args = []string{} // the CLI's parsed arguments: never null
 	}
-	pl := &plan{root: root, args: args, items: o.Inputs, itemRefs: manifest{}}
+	pl := &plan{root: root, args: args, items: o.Inputs, itemRefs: contract.FileManifest{}}
 	for dest, local := range o.Inputs {
 		if !inputName(dest) || local == "" {
 			return nil, refusal(64, "entry_input_invalid: invalid per-submission input")
@@ -124,7 +126,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if len(p.Reference) != 0 {
 		pl.intent = digest(struct {
 			Intent       string
-			Reference    manifest
+			Reference    contract.FileManifest
 			VerifiedOnly bool
 		}{pl.intent, p.Reference, p.VerifiedOnly})
 	}
@@ -142,7 +144,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
 		var validationErr error
 		if p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" {
-			_, validationErr = env.Variants(p.spec.contract(), nil)
+			_, validationErr = env.Variants(p.Spec, nil)
 		} else {
 			validationErr = contract.ValidationErrors(env.LockFindings(contract.EnvironmentRecipe{
 				Backend: e.Backend, LockFile: e.LockFile, Files: e.Files,
@@ -163,7 +165,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		// Local filenames aren't identity: equal bytes elsewhere adopt.
 		pl.intent = digest(struct {
 			Intent string
-			Inputs manifest
+			Inputs contract.FileManifest
 		}{pl.intent, pl.itemRefs})
 	}
 	p.Inputs, p.SharedInputs = maps.Clone(p.Inputs), maps.Clone(p.SharedInputs)
@@ -190,7 +192,7 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 
 // attachLock reads a relative inline lock and its companions from the
 // project root; an npm lock may bring its Pixi Node layer (both files).
-func attachLock(e *environment, root string) error {
+func attachLock(e *contract.Environment, root string) error {
 	if e.LockFile == "" || e.Files != nil {
 		return nil
 	}
@@ -276,16 +278,13 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		}
 		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
-	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}
+	pl.inputRefs, pl.sharedRefs = contract.FileManifest{}, contract.FileManifest{}
 	for dest, local := range p.Inputs {
 		if !inputName(dest) {
 			return "", refusal(64, "entry_invalid: invalid input name")
 		}
 		if pl.inputRefs[dest], err = identifyInput(ctx, root, dest, local); err != nil {
 			return "", err
-		}
-		if !strings.HasPrefix(dest, piecePrefix) { // per-piece bytes differ by piece
-			pl.commonRefs[dest] = pl.inputRefs[dest]
 		}
 	}
 	if p.Inputs == nil {
@@ -326,12 +325,12 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	// "profile-" is historical; existing default keys depend on it.
 	key = "profile-" + digest(struct {
 		Intent, Source string
-		Inputs         manifest
+		Inputs         contract.FileManifest
 	}{pl.intent, pl.sourceID, pl.inputRefs})
 	if len(p.SharedInputs) > 0 {
 		key = "profile-" + digest(struct {
 			Base   string
-			Shared map[string]sharedInput
+			Shared map[string]contract.SharedInput
 		}{key, p.SharedInputs})
 	}
 	return key, nil
@@ -339,7 +338,7 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 
 // frozen is the wire spec and the files in the stage it names.
 type frozen struct {
-	spec      spec
+	spec      contract.Spec
 	uploads   map[string]string // upload name -> file in the stage
 	extension *contract.Extension
 }
@@ -361,7 +360,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
 	}
-	s := p.spec
+	s := p.Spec
 	if p.discovery != nil {
 		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
@@ -370,7 +369,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil
-	s.Files = manifest{".myce-source.tar": ref}
+	s.Files = contract.FileManifest{".myce-source.tar": ref}
 	out := frozen{uploads: map[string]string{"files/.myce-source.tar": "source.tar"}}
 	for dest, local := range p.Inputs {
 		if !portable(dest) || dest == ".myce-source.tar" {
@@ -400,40 +399,12 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		}
 		s.Extension, s.ExtensionDigest, out.extension = x.Name+"@"+x.Version, x.Digest, x
 	}
-	// ProfileMemory binds the base command, check and common input bytes:
-	// what makes measured memory comparable across submissions.
-	s.ProfileMemory = digest(struct {
-		Run    runSpec
-		Check  []string
-		Inputs manifest
-		Class  string
-	}{s.Run, p.Check, pl.commonRefs, p.MemoryClass})
-	if len(s.SharedInputs) > 0 {
-		s.ProfileMemory = digest(struct {
-			Base   string
-			Shared map[string]sharedInput
-		}{s.ProfileMemory, s.SharedInputs})
-	}
-	if p.Execution != nil {
-		s.ProfileMemory = digest(struct {
-			Base      string
-			Execution *execution
-		}{s.ProfileMemory, p.Execution})
-	}
-	if p.MemoryClass == "per_item" {
-		s.ProfileMemory = digest(struct {
-			Base   string
-			Args   []string
-			Inputs manifest
-		}{s.ProfileMemory, pl.args, pl.itemRefs})
-	}
 	s.Inputs = nil
 	s.PrepareSource = true
 	switch {
 	case p.Native != nil:
-		s.ProfileMemory = ""
 		s.Args = append(slices.Clone(s.Args), pl.args...)
-		s.Run = runSpec{}
+		s.Run = contract.RunSpec{}
 	case s.Execution != nil:
 		e := *s.Execution
 		e.Main.Command = checkedCommand(append(slices.Clone(e.Main.Command), pl.args...), p.Check)
@@ -446,7 +417,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	return out, nil
 }
 
-func (pl *plan) copyIn(ctx context.Context, src, dest string, ref fileRef, label string) error {
+func (pl *plan) copyIn(ctx context.Context, src, dest string, ref contract.FileRef, label string) error {
 	err := copyVerified(ctx, src, dest, ref)
 	if errors.Is(err, errChanged) {
 		return refusal(65, "entry_input_changed: "+label+" changed while freezing")
@@ -458,7 +429,7 @@ func (pl *plan) copyIn(ctx context.Context, src, dest string, ref fileRef, label
 // immutable extension: the source files (at most 1 MiB) plus extension.yaml,
 // with a version suffix from the recipe and files so an edited entry
 // registers a new version. Its digest is the SHA-256 of the files' JSON.
-func freezeExtension(x extension, archive string) (*contract.Extension, error) {
+func freezeExtension(x contract.Extension, archive string) (*contract.Extension, error) {
 	f, err := os.Open(archive)
 	if err != nil {
 		return nil, err
@@ -488,7 +459,7 @@ func freezeExtension(x extension, archive string) (*contract.Extension, error) {
 			return nil, err
 		}
 	}
-	recipe, err := yaml.Marshal(x)
+	recipe, err := extensionYAML(x)
 	if err != nil {
 		return nil, err
 	}
@@ -500,12 +471,11 @@ func freezeExtension(x extension, archive string) (*contract.Extension, error) {
 		Recipe string
 		Files  map[string][]byte
 	}{string(recipe), files})[:16]
-	if files["extension.yaml"], err = yaml.Marshal(x); err != nil {
+	if files["extension.yaml"], err = extensionYAML(x); err != nil {
 		return nil, err
 	}
-	out := x.contract()
-	out.Files, out.Digest = files, digest(files)
-	return &out, nil
+	x.Files, x.Digest = files, digest(files)
+	return &x, nil
 }
 
 // ---- Receipts ------------------------------------------------------------

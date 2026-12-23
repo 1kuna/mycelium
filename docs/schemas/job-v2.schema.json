@@ -1306,9 +1306,6 @@
         "progress": {
           "type": "integer"
         },
-        "recoverable": {
-          "type": "boolean"
-        },
         "release_confirmed": {
           "type": "boolean"
         },
@@ -1343,7 +1340,6 @@
         }
       },
       "required": [
-        "recoverable",
         "machine",
         "session",
         "attempt",

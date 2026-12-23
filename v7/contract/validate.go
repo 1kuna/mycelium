@@ -103,16 +103,7 @@ func (s *Spec) ValidateJob() error {
 			findings = append(findings, foldErr("workdir_invalid", "run.workdir", fmt.Sprintf("working directory %q leaves the staged source", wd)))
 		}
 	}
-	switch s.Isolation {
-	case "", "sandboxed", "ci":
-	case "unsandboxed":
-		if strings.TrimSpace(s.Reason) == "" {
-			findings = append(findings, foldErr("job_execution_invalid", "isolation", "isolation: unsandboxed needs a reason"))
-		}
-	default:
-		findings = append(findings, foldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed"))
-	}
-	findings = append(findings, s.ValidateRecovery())
+	findings = append(findings, ValidateIsolation(s.Isolation, s.Reason), s.ValidateRecovery())
 	p := s.Needs.Platform
 	for _, name := range append(slices.Clone(p.Required), p.Preferred...) {
 		if !slices.Contains(platforms, name) {
@@ -186,6 +177,20 @@ func (s *Spec) ValidateJob() error {
 		}
 	}
 	return ValidationErrors(findings...)
+}
+
+// ValidateIsolation checks an isolation mode and the reason it needs.
+func ValidateIsolation(mode, reason string) error {
+	switch mode {
+	case "", "sandboxed", "ci":
+	case "unsandboxed":
+		if strings.TrimSpace(reason) == "" {
+			return foldErr("job_execution_invalid", "isolation", "isolation: unsandboxed requires a nonempty reason")
+		}
+	default:
+		return foldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed")
+	}
+	return nil
 }
 
 func cleanName(name string) bool {

@@ -69,7 +69,7 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			must(err)
 			queueConfig := core.Config{
 				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Learn: learn.Build, Blobs: blobs,
-				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+				Variants: env.Variants, Register: env.Register,
 			}
 			cfg := h.config()
 			var staging *gatedSetup

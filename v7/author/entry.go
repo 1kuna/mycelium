@@ -149,7 +149,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
-	if err := e.fold(); err != nil {
+	if err := e.FoldAdvanced(nil); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if cmd.Project == "" {
@@ -171,7 +171,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
 	}
 	if len(cmd.References) > 0 {
-		e.Reference, e.VerifiedOnly = manifest{}, cmd.VerifiedOnly
+		e.Reference, e.VerifiedOnly = contract.FileManifest{}, cmd.VerifiedOnly
 		if e.Outputs == nil {
 			e.Outputs = map[string]string{}
 		}
@@ -218,7 +218,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
 		if !provided(locked, command[0]) {
-			requireTool(&e.spec, command[0])
+			requireTool(&e.Spec, command[0])
 		}
 	}
 	if err := e.validate(); err != nil {
@@ -264,7 +264,7 @@ func trialInputs(ctx context.Context, root string, p selected, o contract.Overri
 		release()
 		return contract.Submission{}, nil, err
 	}
-	sub, err := stagedSubmission(dir, receipt{Spec: f.spec.contract(), Uploads: f.uploads})
+	sub, err := stagedSubmission(dir, receipt{Spec: f.spec, Uploads: f.uploads})
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err
@@ -503,7 +503,7 @@ func preview(ctx context.Context, root string, p selected, o contract.Overrides)
 	if err != nil {
 		return sub, err
 	}
-	sub.Spec = f.spec.contract()
+	sub.Spec = f.spec
 	if f.extension == nil {
 		return sub, nil
 	}
@@ -553,7 +553,7 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Spec: f.spec, Uploads: f.uploads}
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
@@ -655,15 +655,30 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	return decodeBatch(data, path)
+	sub, err := decodeBatch(data, path)
+	if err == nil {
+		err = admissible(sub.Spec)
+	}
+	return sub, err
+}
+
+// admissible runs the queue's own checks on one job before anything is sent.
+func admissible(s contract.Spec) error {
+	var err error
+	if s.Pipeline != nil {
+		_, _, err = s.PreparePipeline()
+	} else {
+		_, err = s.PrepareJob()
+	}
+	return err
 }
 
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
-	var s spec
+	var s contract.Spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
 	}
-	if err := s.fold(); err != nil {
+	if err := s.FoldAdvanced(nil); err != nil {
 		return contract.Submission{}, err
 	}
 	if s.Pipeline == nil {
@@ -674,13 +689,7 @@ func decodeBatch(data []byte, path string) (contract.Submission, error) {
 		return contract.Submission{}, refusal(64, pipelineInputs)
 	}
 	s.AuthoringOrigin = "job_spec"
-	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
-	if s.Pipeline != nil {
-		var err error
-		out.Spec.Pipeline, err = s.Pipeline.lower(path)
-		return out, err
-	}
-	return out, nil
+	return contract.Submission{Spec: s, LocalInputs: s.Inputs}, lowerStages(s.Pipeline, path)
 }
 
 // Command lowers `myce run -- CMD`: a CPU command unless gpu names an
@@ -755,12 +764,16 @@ func Check(path, entry string) error {
 			return refusal(64, "adapter_invalid: "+err.Error())
 		}
 		if entry != "" {
-			if _, err = a.selectEntry(entry, ""); err != nil {
+			p, err := a.selectEntry(entry, "")
+			if err == nil && p.Native == nil {
+				err = admissible(p.Spec)
+			}
+			if err != nil {
 				return refusal(64, "adapter_invalid: "+err.Error())
 			}
 		}
 		return nil
 	}
-	_, err = decodeBatch(data, path)
+	_, err = Batch(path)
 	return err
 }

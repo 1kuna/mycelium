@@ -106,6 +106,7 @@ run: {command: [python, train.py]}
 needs: {platform: cuda}
 advanced:
   resumable: true
+  checkpoint: local_files
   wall_time: 6h
 ```
 

@@ -262,14 +262,12 @@ type JobPause struct {
 // AttemptCopy is an attempt that may still hold a machine (a split, a stop
 // in progress). ReleaseConfirmed is exact release, never elapsed time.
 // Progress is the accepted checkpoint generation this attempt saved, 0 if
-// none; Recoverable is always false, since v7 never takes a superseded
-// attempt back as the job's current one.
+// none.
 type AttemptCopy struct {
 	Attempt          int    `json:"attempt"`
 	Machine          string `json:"machine"`
 	Session          string `json:"session"`
 	Progress         int64  `json:"progress"`
-	Recoverable      bool   `json:"recoverable"`
 	ReleaseConfirmed bool   `json:"release_confirmed"`
 }
 
@@ -705,7 +703,6 @@ const (
 	CodeRequestStale       = "request_stale"
 	CodeCustodyPending     = "custody_pending"         // HTTP 503: reconcile the expired grant before retrying
 	CodeSubmissionConflict = "submission_key_conflict" // same key, different spec: HTTP 409
-	CodeSubmissionExpired  = "submission_key_expired"
 	CodeSubmissionInvalid  = "submission_key_invalid"
 	CodeJobUnknown         = "job_unknown"
 	CodeJobAmbiguous       = "job_id_ambiguous"

@@ -33,22 +33,19 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB          string // SQLite path
-	Clock       contract.Clock
-	Blobs       contract.Blobs                               // Stat outside the lock only
-	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
-	Planner     contract.Planner
-	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
-	Variants    contract.VariantCompiler
-	Portability contract.JobPortabilityFunc
-	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
-	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
-	// submitted; keyed bindings imported from r6.77 are matched by it.
-	LegacyFingerprint func(contract.Spec) string
-	FileRetention     time.Duration // default 72h; 0 keeps everything
-	StoreHost         string        // worker colocated with the queue file store
-	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
-	StoreDemand       func() uint64 // atomic read of upload admission demand
+	DB            string // SQLite path
+	Clock         contract.Clock
+	Blobs         contract.Blobs                               // Stat outside the lock only
+	CheckInputs   func(context.Context, contract.Spec) []error // outside the lock only
+	Planner       contract.Planner
+	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
+	Variants      contract.VariantCompiler
+	Portability   contract.JobPortabilityFunc
+	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	FileRetention time.Duration                                        // default 72h; 0 keeps everything
+	StoreHost     string                                               // worker colocated with the queue file store
+	StoreVolume   func() string                                        // cached filesystem identity; no I/O under q.mu
+	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 
 }
 
@@ -209,8 +206,8 @@ type machine struct {
 }
 
 func newQueue(cfg Config) (*Queue, error) {
-	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil || cfg.LegacyFingerprint == nil {
-		return nil, errors.New("core: Clock, Planner, Variants, Register and LegacyFingerprint are required")
+	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil {
+		return nil, errors.New("core: Clock, Planner, Variants and Register are required")
 	}
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
