@@ -692,7 +692,7 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return fmt.Errorf("leave before uninstall: %w", err)
 		}
 	}
-	if err := l.stopIfInstalled(ctx); err != nil {
+	if err := l.end(ctx); err != nil {
 		return err
 	}
 	if cfg.Attached {
@@ -708,13 +708,44 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return err
 }
 
-// stopIfInstalled stops the role's service. A computer lent only while a
-// command ran never had one.
-func (l Layout) stopIfInstalled(ctx context.Context) error {
+// end stops the role's service for good, with whatever a worker still runs. A
+// plain stop leaves jobs running for the next worker, and here none follows.
+// A computer lent only while a command ran never had a service.
+func (l Layout) end(ctx context.Context) error {
 	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return l.stop(ctx)
+	if l.Role != "worker" {
+		return l.stop(ctx)
+	}
+	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(ending(l.Config()))
+	if err := l.stop(ctx); err != nil {
+		return err
+	}
+	s := Setup{Layout: l}
+	for started := time.Now(); ; {
+		err := s.checkWorkerIdle(ctx)
+		if !errors.Is(err, errWorkerBusy) {
+			return err
+		}
+		if time.Since(started) > 4*goodbye { // twice what the worker allows itself to say goodbye and end its jobs
+			return errors.New("a job here hasn't stopped yet. Run this again in a moment")
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func ending(config string) string { return config + ".ending" }
+
+// Ending reports that the installed worker with this config is being taken out.
+func Ending(config string) bool {
+	_, err := os.Stat(ending(config))
+	return err == nil
 }
 
 // remove deletes what install wrote, never r6.77's state beside it (its

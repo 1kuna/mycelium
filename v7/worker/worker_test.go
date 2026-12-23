@@ -3364,16 +3364,20 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 func TestStoppingWorkerSaysGoodbye(t *testing.T) {
 	for _, c := range []struct {
 		name              string
-		running, ends     bool
+		running           bool
+		ends, final       bool
 		notices, survives int
 	}{
-		{"nothing runs here", false, false, 1, 0},
-		{"a restart keeps the attempt", true, false, 0, 1},
-		{"the machine is switching off", true, true, 1, 0},
+		{"nothing runs here", false, false, false, 1, 0},
+		{"a restart keeps the attempt", true, false, false, 0, 1},
+		{"the machine is switching off", true, true, false, 1, 0},
+		{"it is taken out, and the queue doesn't answer", true, false, true, 1, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.w.cfg.Ends = func() bool { return c.ends }
+			h.w.cfg.Final = func() bool { return c.final }
+			h.api.loseSleep = c.final
 			if c.running {
 				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 			}

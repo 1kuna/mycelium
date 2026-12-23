@@ -683,7 +683,10 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 			return errors.New("this computer is already attached (myce uninstall removes it)")
 		}
 		// Its owner detached it. What is left here is only its own.
-		if err := errors.Join(l.stopIfInstalled(ctx), l.remove(prev.NodeConfig, true)); err != nil {
+		if err := l.end(ctx); err != nil {
+			return err
+		}
+		if err := l.remove(prev.NodeConfig, true); err != nil {
 			return err
 		}
 		prev = previous{}
