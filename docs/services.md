@@ -632,8 +632,8 @@ private key and queue credential stay on the gateway.
 Let Mycelium size a llama.cpp engine's concurrency. The gateway also
 supplies `engine_pool.py` and gives the engine sidecar the job's
 `needs.memory_gb` as `ENGINE_MEMORY_GB`. Launch the server through it,
-naming the per-request window, and leave out `--parallel`, `--ctx-size`,
-`--fit` and the unified-KV flags:
+naming the per-request window, and leave `--parallel`, `--ctx-size`,
+`--fit` and the unified-KV flags out of the server's own arguments:
 
 ```json
 "command": ["python3", "engine_pool.py", "--window", "272000", "--",
@@ -651,6 +651,55 @@ pool never fills and no turn is stopped for its length. Turns are admitted
 in arrival order while they fit and the rest queue; a waiting turn is never
 passed by later ones. Open-ended turns therefore decode together only when
 the pool holds a window for each. Raise `needs.memory_gb` to hold more.
+
+Memory alone can choose too many: on some backends, decoding turns together
+is slower than taking them in order. Put a measured starting value before the
+`--`, as in `engine_pool.py --window 272000 --parallel 1 -- ...`, or let
+[tuning](#self-tuning) find it.
+
+### Self-tuning
+
+Start the gateway with `--tune` to let it look for faster engine settings
+whenever a device has nothing better to do. It tunes models used on at least
+three of the last seven days, separately for every lent machine and device
+type that can hold them. It changes `parallel`, `ubatch`, `batch` and draft depth,
+never the weights, their precision or the window. The engine must start
+through `engine_pool.py`. A wrapper script may do that in its last line.
+
+Each trial is a `tune-` job with `--priority low`, preemptible and pinned to
+one device. The queue starts it only when nothing ranked higher wants the
+room, and stops it when such work arrives. A stopped trial starts over later
+and leaves no result. One trial waits per device type at a time. Other `low`
+jobs have the same rank, so they wait for a running trial to finish. Cancel a
+trial to give up on it until the next day.
+
+A trial runs the current settings, the candidate twice, then the current
+settings again, on the same generated turns, sized like recent requests.
+Concurrency trials time 1, 2, 4 and 8 turns at once. Other trials use the
+widths the engine serves. Every turn must copy records spread through its
+prompt exactly. The candidate wins if both its runs beat both of the others,
+no width got slower by more than the trial's own noise, and every answer was
+correct. A winner must win a second trial before it is applied, and takes
+effect the next time an engine loads. The search ends when no single step
+from the current settings is left to try.
+
+Results belong to the exact weights, engine files and command, environment,
+machine inventory and device driver. When any of these change, the engine
+returns to its command's own settings and the search starts again. A change
+in typical request size keeps the settings and starts a new search from them.
+Reports are kept in the qualification store beside the gateway's state file,
+in `STATE_FILE.tuning`. Only daily request counts and sizes are recorded.
+
+`GET /v1/tuning` lists each device's settings, previous settings and trials.
+Undo the latest change with one request. It won't be chosen again:
+
+```sh
+curl --cacert public-chain.pem -H "Authorization: Bearer $TOKEN" \
+  -d '{"model": "chat"}' "$HTTPS_ORIGIN/v1/tuning/undo"
+```
+
+Add `"machine"` to undo it on one machine. Restart without `--tune` to stop
+tuning and serve the command's own settings.
 
 Keep the gateway's recovery file private. It contains the relay key and
 submission records. On the first launch with a job file the default is

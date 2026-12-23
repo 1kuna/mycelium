@@ -286,6 +286,7 @@ class Deployments:
         self.directory = Path(str(args.state_file) + ".models")
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.lock = asyncio.Lock()
+        self.tuner = None
         self.wake = asyncio.Event()
         self.engine_model = pools[0].engine_model
         self.aliases = {}
@@ -296,6 +297,7 @@ class Deployments:
     def register(self, name, group):
         for pool in group.pools:
             pool.wake = self.wake
+            pool.tuner = self.tuner
         self.aliases[name] = group
 
     def app(self):
