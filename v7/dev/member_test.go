@@ -97,7 +97,10 @@ func TestMemberForwardsUploadAdmission(t *testing.T) {
 
 func TestInstalledQueueMembers(t *testing.T) {
 	const release = "v7.2.0"
-	workers := buildReleaseWorkers(t, release)
+	var workers *releaseWorkers // the voters alone run on Linux
+	if runtime.GOOS == "darwin" {
+		workers = buildReleaseWorkers(t, release)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	check := func(err error) {

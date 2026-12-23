@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -42,16 +43,31 @@ type releaseWorkers struct {
 	approval  install.Approval
 	job       contract.Job
 	busy      *exec.Cmd
-	pid       []byte
+	process   []byte // the job process's own random name; Linux jobs have private PIDs
+}
+
+// image is the inode of the executable a process is running.
+func (f *releaseWorkers) image(ctx context.Context, pid int) uint64 {
+	f.t.Helper()
+	if runtime.GOOS == "linux" {
+		info, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+		f.check(err)
+		return info.Sys().(*syscall.Stat_t).Ino
+	}
+	out := f.command(ctx, nil, "/usr/sbin/lsof", "-a", "-p", fmt.Sprint(pid), "-d", "txt", "-Fi")
+	for _, line := range strings.Split(string(out), "\n") { // the executable comes first
+		if inode, ok := strings.CutPrefix(line, "i"); ok {
+			n, err := strconv.ParseUint(inode, 10, 64)
+			f.check(err)
+			return n
+		}
+	}
+	f.t.Fatalf("no executable for process %d:\n%s", pid, out)
+	return 0
 }
 
 func buildReleaseWorkers(t *testing.T, version string) *releaseWorkers {
 	t.Helper()
-	// The Mac runs an installed worker under Seatbelt without provisioning
-	// system accounts or cgroups. The voter fixture also runs on Linux.
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		return nil
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +75,9 @@ func buildReleaseWorkers(t *testing.T, version string) *releaseWorkers {
 	f := &releaseWorkers{t: t, root: root, old: filepath.Join(root, "old"), next: filepath.Join(root, "next")}
 	for _, build := range []struct{ file, version string }{{f.old, oldTestRelease}, {f.next, version}} {
 		f.command(t.Context(), nil, "go", "build", "-ldflags", "-X main.version="+build.version, "-o", build.file, "../cmd")
-		f.command(t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", build.file)
+		if runtime.GOOS == "darwin" {
+			f.command(t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", build.file)
+		}
 	}
 	return f
 }
@@ -151,6 +169,7 @@ func (f *releaseWorkers) role(cmd *exec.Cmd, home, logName string) *exec.Cmd {
 	f.t.Cleanup(func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Signal(os.Interrupt)
+			_ = cmd.Process.Signal(syscall.SIGCONT) // a stopped process holds the interrupt
 			_ = cmd.Wait()
 		}
 		if f.t.Failed() {
@@ -223,10 +242,11 @@ func (f *releaseWorkers) start(ctx context.Context, queue string) {
 		AllowedMachines: []string{"busy"}, Isolation: "sandboxed",
 		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: 0.125},
 		Run: contract.RunSpec{Command: []string{"/bin/sh", "-ec", `
-			echo "$$" > pid.tmp
-			mv pid.tmp pid
+			name=$(od -An -N16 -tx1 /dev/urandom | tr -d ' ')
+			echo "$name" > name.tmp
+			mv name.tmp name
 			while test ! -f finish; do sleep 0.1; done
-			echo "$$" > result
+			echo "$name" > result
 		`}},
 		Outputs: map[string]string{"result": "result"},
 	}, "")
@@ -237,7 +257,7 @@ func (f *releaseWorkers) start(ctx context.Context, queue string) {
 		_ = os.WriteFile(filepath.Join(f.workDir(), "finish"), nil, 0600)
 	})
 	f.eventually(ctx, "attempt starts", func() bool {
-		f.pid, err = os.ReadFile(filepath.Join(f.workDir(), "pid"))
+		f.process, err = os.ReadFile(filepath.Join(f.workDir(), "name"))
 		return err == nil
 	})
 }
@@ -307,8 +327,6 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 	if job.State != contract.StateRunning || job.Attempt != 1 || job.Starts != 1 {
 		f.t.Fatalf("job custody changed: %s attempt=%d starts=%d", job.State, job.Attempt, job.Starts)
 	}
-	_, err = exec.CommandContext(ctx, "kill", "-0", strings.TrimSpace(string(f.pid))).Output()
-	f.check(err)
 	_, err = exec.CommandContext(ctx, "kill", "-0", fmt.Sprint(f.busy.Process.Pid)).Output()
 	f.check(err)
 	if m := f.machine(ctx, "away"); m.Release.Version != oldTestRelease ||
@@ -330,10 +348,10 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 	f.check(c.Get(ctx, job.OutputRefs["result"], result))
 	data, err := os.ReadFile(result)
 	f.check(err)
-	if string(data) != string(f.pid) {
-		f.t.Fatalf("result came from another process: before=%q result=%q", f.pid, data)
+	if string(data) != string(f.process) {
+		f.t.Fatalf("result came from another process: before=%q result=%q", f.process, data)
 	}
-	f.t.Logf("busy worker PID %d, original job PID %s, and one accepted attempt and result", f.busy.Process.Pid, strings.TrimSpace(string(f.pid)))
+	f.t.Logf("busy worker PID %d, original job process %s, and one accepted attempt and result", f.busy.Process.Pid, strings.TrimSpace(string(f.process)))
 	for _, worker := range []*exec.Cmd{away, f.busy} {
 		f.check(worker.Process.Signal(os.Interrupt))
 		f.check(worker.Wait())
@@ -348,9 +366,6 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	const release = "v7.2.0"
 	f := buildReleaseWorkers(t, release)
-	if f == nil {
-		t.Skip("needs the Mac release fixture")
-	}
 	ctx := t.Context() // the job waits until this machine has a free core
 	home := filepath.Join(f.root, "busy")
 	l := install.Layout{Home: home, OS: runtime.GOOS, Role: "queue"}
@@ -360,7 +375,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	f.check(port.Close())
 	installQueue := func(bin string) {
 		t.Helper()
-		// A root override, even of /, writes the files and leaves launchd alone.
+		// A root override, even of /, writes the files and leaves the service manager alone.
 		f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
 			"install", "queue", "--root", "/", "--listen", address, "--joining-listen", "")
 	}
@@ -385,6 +400,9 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 
 	before, err := os.Stat(l.Binary())
 	f.check(err)
+	// A stopped worker cannot re-execute, so the file changes under its old
+	// build. Linux hides which build it runs, to protect its credentials.
+	f.check(f.busy.Process.Signal(syscall.SIGSTOP))
 	approve := f.approvalCmd(ctx, f.queue, "release.json")
 	f.check(approve.Start())
 	for {
@@ -395,16 +413,12 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 		}
 		f.check(ctx.Err())
 	}
-	// Freeze both first, so what is checked is what is killed.
-	roles := []*exec.Cmd{running, f.busy}
-	for _, cmd := range roles {
-		f.check(cmd.Process.Signal(syscall.SIGSTOP))
+	// Stop the queue first, so what is checked is what is killed.
+	f.check(running.Process.Signal(syscall.SIGSTOP))
+	if f.image(ctx, running.Process.Pid) != before.Sys().(*syscall.Stat_t).Ino {
+		t.Fatal("the queue re-executed before the kill")
 	}
-	for _, cmd := range roles {
-		image := f.command(ctx, nil, "/usr/sbin/lsof", "-a", "-p", fmt.Sprint(cmd.Process.Pid), "-d", "txt", "-Fi")
-		if old := fmt.Sprintf("i%d\n", before.Sys().(*syscall.Stat_t).Ino); !strings.Contains(string(image), old) {
-			t.Fatalf("%s re-executed before the kill", cmd.Args[1])
-		}
+	for _, cmd := range []*exec.Cmd{running, f.busy} {
 		f.check(cmd.Process.Kill())
 		_ = cmd.Wait()
 	}
