@@ -90,20 +90,20 @@ import os, torch
 device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 ```
 
-`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
+`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry, and keeps it on that maker's GPUs. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
 
 ### GPUs you did not write for
 
 A PyTorch job locked with `uv.lock` or `requirements.txt` for `cuda` or `xpu`
 also gets derived variants for the other GPU makers. You change nothing.
-Mycelium first repeats a finished job in the new form on an idle machine,
+When work of the same kind comes round again, Mycelium prepares the new form in idle time, repeats a job in it,
 compares the output files, and uses the form for real work only when they agree.
 `MYCE_PLATFORM`, `MYCE_DEVICE` and `torch.cuda` or `torch.xpu` still name the GPU you wrote for.
 
 To let a form be shown, write the answer to output files as JSON, NumPy,
 safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
-make runs repeatable. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
-Declare your own variant when you have one: it is used instead. Production jobs never use a derived variant.
+make runs repeatable. `{"done": true}` proves nothing: the files need at least a few measured figures or a sentence of text. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
+Declare your own variant when you have one: it is used instead. Production jobs, and jobs compared against a `reference`, never use a derived variant.
 
 An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
 

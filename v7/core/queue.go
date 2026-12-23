@@ -8,6 +8,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -377,6 +378,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	parents := map[string]*store.Job{}
+	programs := map[string]contract.WorkKey{}
 	for _, j := range q.jobs {
 		// Released attempts leave the live ledger. Restore a pending
 		// handoff once, while loading the queue, from the last grant.
@@ -405,8 +407,19 @@ func (q *Queue) load(tx *store.Tx) error {
 			}
 		}
 		j.WorkRecipe = workRecipe(j, parent)
-		if parent == nil && j.Trial == nil {
-			j.Program = j.Spec.ProgramRecipe()
+		if j.Trial != nil {
+			continue
+		}
+		root := cmp.Or(j.Parent, j.ID)
+		if _, ok := programs[root]; !ok {
+			spec := j.Spec
+			if parent != nil {
+				spec = parent.Spec
+			}
+			programs[root] = spec.ProgramRecipe()
+		}
+		if j.Program = programs[root]; parent != nil {
+			j.Program = j.Spec.PieceProgram(programs[root], pieceArgs(j.Spec, parent.Spec), j.OwnInputs)
 		}
 	}
 	for id, j := range q.jobs {

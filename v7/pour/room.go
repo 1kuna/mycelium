@@ -230,7 +230,7 @@ func (p *pass) account(m *machine) {
 	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
 		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
 	}) {
-		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: trialTier, leaves: true, end: p.soon(m)}
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: contract.TrialTier, leaves: true, end: p.soon(m)}
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
@@ -328,7 +328,7 @@ func (p *pass) describe(m *machine, h *hold) {
 		}
 	}
 	if a.Trial {
-		h.tier = trialTier
+		h.tier = contract.TrialTier
 	}
 	h.slot = !a.Exited && (h.r == nil || h.r.slot) && m.v.Inventory.DarwinJobSlots > 0 && !slices.Contains(m.v.Sample.DarwinJobsUnavailable, a.Ref)
 	if h.slot {

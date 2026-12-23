@@ -135,8 +135,8 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 // package anygpu. They follow the authored variants, whose indexes persist.
 // Production runs only where its author put it.
 func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Variant) []contract.Variant {
-	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" {
-		return nil // an exact card, or an exact comparison
+	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.Reference) > 0 || s.OnlyPlatform || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" {
+		return nil // an exact card or GPU maker, or an exact comparison
 	}
 	var from *contract.Variant
 	for i, v := range authored {

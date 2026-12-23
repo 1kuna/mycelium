@@ -25,7 +25,6 @@ func workRecipe(j, parent *store.Job) contract.WorkKey {
 }
 
 // program is the kind of work: whose sizes and form proofs j can go by.
-// Pieces are one kind.
 func (q *Queue) program(j *store.Job) contract.WorkKey {
 	if j.Trial != nil {
 		return j.Trial.Program

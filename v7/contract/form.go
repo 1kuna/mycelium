@@ -1,6 +1,10 @@
 package contract
 
-import "slices"
+import (
+	"slices"
+	"strings"
+	"time"
+)
 
 // Form says how a Variant that nobody wrote came to be. The queue derives
 // it from a variant the author did write, and a worker that lists its Kind
@@ -36,6 +40,23 @@ func (f *Form) key() string {
 	return "/" + f.Kind
 }
 
+// WrittenKey reports whether a variant key names a program run as its author
+// wrote it, not one rebuilt from it.
+func WrittenKey(variant string) bool { return !strings.Contains(variant, "-from-") }
+
+// FormBuild says which form of which kind of work an environment is rebuilt
+// for. How the build ends is a fact about that form, never about a job.
+type FormBuild struct {
+	Job     string  `json:"job"`
+	Work    WorkKey `json:"work"`
+	Program WorkKey `json:"program"`
+	Variant string  `json:"variant"` // VariantKeyOn the machine
+}
+
+// TrialTier ranks unproven runs and what is built for them behind every real
+// job, added engines included.
+var TrialTier = BuildTier(true, "", "") + 1
+
 // CanRunForm reports whether this machine's worker has the feature v needs.
 // Moving off a pin needs only an attempt-private root, which every worker has.
 func (i Inventory) CanRunForm(v Variant) bool {
@@ -48,10 +69,11 @@ type FormReport struct {
 	Refused  string `json:"refused,omitempty"`  // why it can't run there
 	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
 	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
+	Checked  int    `json:"checked,omitempty"`  // operations on this GPU that were compared with the processor's answer
 }
 
-// FormResult is a verdict on one form of one kind of work. With neither Shown
-// nor Refused, a real job of that kind used the form.
+// FormResult is a verdict on one form of one kind of work. With none of
+// Shown, Refused and Unsettled, a real job of that kind used the form.
 type FormResult struct {
 	Program WorkKey `json:"program,omitempty"` // the kind of work
 	Version string  `json:"version,omitempty"`
@@ -63,17 +85,36 @@ type FormResult struct {
 	// so what an unseen mismatch could touch stays in step with the evidence.
 	Checks int `json:"checks,omitempty"` // that matched
 	Used   int `json:"used,omitempty"`   // results since the last of them
+	// Unsettled is why a try showed nothing either way, such as a download that
+	// failed. It is tried again, but each such try in a row waits twice as long.
+	Unsettled string    `json:"unsettled,omitempty"`
+	Tries     int       `json:"tries,omitempty"`
+	After     time.Time `json:"after,omitzero"`
 }
 
-// Holds reports whether real work may use the form now. When a check is due,
-// the form goes back to being a trial until one matches again.
-func (f FormResult) Holds() bool { return f.Shown && f.Used < 1<<min(f.Checks, 30) }
+// Left is how many more results real work may take from the form. At zero a
+// check is due, and it goes back to being a trial until one matches again.
+func (f FormResult) Left() int {
+	if !f.Shown {
+		return 0
+	}
+	return max(0, 1<<min(f.Checks, 30)-f.Used)
+}
+
+const maxFormRetry = 24 * time.Hour
 
 // Then is what is known after one more verdict or use. The first refusal of a
 // version stands: no later match takes it back.
-func (f FormResult) Then(next FormResult) FormResult {
+func (f FormResult) Then(next FormResult, at time.Time) FormResult {
 	same := f.Version == next.Version && f.Program == next.Program
 	switch {
+	case next.Unsettled != "":
+		if !same {
+			f = FormResult{Program: next.Program, Version: next.Version, From: next.From}
+		}
+		f.Unsettled, f.After = next.Unsettled, at.Add(min(EnvironmentRetryDelay<<min(f.Tries, 20), maxFormRetry))
+		f.Tries++
+		return f
 	case next.Refused != "":
 		return next
 	case next.Shown && same:
@@ -102,7 +143,7 @@ func (v Variant) FormBlocker(i Inventory, e Estimate) string {
 		return "the worker cannot run this form"
 	case e.Refused != "":
 		return e.Refused
-	case v.Form.Check && !e.Shown:
+	case v.Form.Check && e.FormLeft <= 0:
 		return "not yet shown to give the same answer there"
 	}
 	return ""

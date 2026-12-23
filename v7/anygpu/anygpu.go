@@ -20,9 +20,15 @@ import (
 //go:embed shim/*.py
 var shim embed.FS
 
-// Version identifies the translation. A proof or a refusal belongs to it.
+// Rebuild names the rules by which package env rebuilds an environment for
+// another GPU. Change it with them: what they refused may work now.
+const Rebuild = "retarget-v1"
+
+// Version identifies the translation, environment and program both. A proof
+// or a refusal belongs to it.
 var Version = sync.OnceValue(func() string {
 	h := sha256.New()
+	h.Write([]byte(Rebuild))
 	files, _ := shim.ReadDir("shim")
 	for _, f := range files {
 		b, _ := shim.ReadFile("shim/" + f.Name())

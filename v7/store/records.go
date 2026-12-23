@@ -20,7 +20,8 @@ type Job struct {
 
 	Trial      *Trial `json:"trial,omitempty"`       // this job only checks a form of another
 	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
-	FormWhy    string `json:"form_why,omitempty"`
+	FormWhy    string `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
+	FormBy     string `json:"form_by,omitempty"`     // version of the translation it failed under
 
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
@@ -281,15 +282,16 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	Fingerprint   string        `json:"fingerprint,omitempty"`
-	BuildElapsed  time.Duration `json:"build_elapsed,omitempty"`
-	DiskBytes     uint64        `json:"disk_bytes,omitempty"`
-	ID            string        `json:"id"`
-	Key           string        `json:"key"`
-	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
-	Recovering    bool          `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
-	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint   string              `json:"fingerprint,omitempty"`
+	BuildElapsed  time.Duration       `json:"build_elapsed,omitempty"`
+	DiskBytes     uint64              `json:"disk_bytes,omitempty"`
+	ID            string              `json:"id"`
+	Key           string              `json:"key"`
+	Form          *contract.FormBuild `json:"form,omitempty"`          // it is rebuilt for another GPU
+	ProgressUntil time.Time           `json:"progress_until,omitzero"` // end of the latest installer progress
+	Recovering    bool                `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
+	Fault         *BuildFault         `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool                `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
 
 // End stops the build's progress now. The receipt stays until the next plan
@@ -572,7 +574,7 @@ type Trial struct {
 	Source  string           `json:"source"` // the job whose result is the reference
 	Work    contract.WorkKey `json:"work"`
 	Program contract.WorkKey `json:"program"` // the kind of work the verdict is for
-	Variant string           `json:"variant"`
+	Variant string           `json:"variant"` // VariantKeyOn the machine
 	Machine string           `json:"machine"`
 	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise
 

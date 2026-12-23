@@ -1,9 +1,11 @@
 package contract
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -68,9 +70,11 @@ func (s Spec) SiblingRecipe() WorkKey {
 	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
 
-// ProgramRecipe identifies a kind of work: the sibling recipe without what its
-// options are set to and what it is given to read. What one job shows about
-// running this code on another GPU speaks for the rest of its kind. A command
+// ProgramRecipe identifies a kind of work: the sibling recipe without plain
+// numbers, such as a seed, and without which data files it reads. What one job
+// shows about running this code on another GPU speaks for the rest of its
+// kind, so anything that can choose other code or another model stays part of
+// it: words, the values of options, settings files and precisions. A command
 // whose program can't be told from its values is a kind of its own.
 func (s Spec) ProgramRecipe() WorkKey {
 	if len(s.Reference) != 0 || len(s.ExtensionCheck) > 0 {
@@ -89,8 +93,9 @@ func (s Spec) ProgramRecipe() WorkKey {
 	if program < 0 && s.ExtensionDigest == "" {
 		return s.SiblingRecipe()
 	}
+	settings := s.settings()
 	if program >= 0 {
-		command = append(slices.Clone(command[:program+1]), optionNames(command[program+1:])...)
+		command = append(slices.Clone(command[:program+1]), s.choices(command[program+1:])...)
 	}
 	if s.Execution != nil {
 		execution := *s.Execution
@@ -98,22 +103,84 @@ func (s Spec) ProgramRecipe() WorkKey {
 	} else {
 		s.Run.Command = command
 	}
-	s.Args, s.MemoryLimitGB = optionNames(s.Args), nil
-	return s.SiblingRecipe()
+	s.Args, s.MemoryLimitGB = s.choices(s.Args), nil
+	return s.SiblingRecipe() + WorkKey(settings)
 }
 
-// optionNames keeps which options are given, in no order: they choose the code
-// that runs far more than their values do.
-func optionNames(args []string) []string {
-	var names []string
-	for _, arg := range args {
-		name, _, _ := strings.Cut(arg, "=")
-		if rest := strings.TrimLeft(name, "-"); rest != name && rest != "" && !strings.ContainsAny(rest[:1], ".0123456789") {
-			names = append(names, name)
+// PieceProgram is the kind of one piece of a fan-out, from its parent's kind,
+// the arguments the piece adds and the files only it gets. Those can choose
+// other code than the other pieces run.
+func (s Spec) PieceProgram(parent WorkKey, args []string, own FileManifest) WorkKey {
+	chosen, settings := s.choices(args), Spec{Files: own}.settings()
+	if settings == "" && !slices.ContainsFunc(chosen, func(c string) bool { return c != aNumber && c != aFile }) {
+		return parent
+	}
+	data, _ := json.Marshal(chosen)
+	sum := sha256.Sum256(append(data, settings...))
+	return parent + WorkKey(":"+hex.EncodeToString(sum[:8]))
+}
+
+const aNumber, aFile = "\x00number", "\x00file"
+
+// Files that set what a program does, rather than what it works on. JSON is
+// both, so its name or its option has to say so.
+var (
+	settingsFile = regexp.MustCompile(`(?i)(\.(ya?ml|toml|ini|cfg|conf|env|py|sh)|(conf|setting|param|option|args)[^/]*\.json)$`)
+	settingsFlag = regexp.MustCompile(`(?i)(conf|setting|param|option|args)`)
+)
+
+// settings identifies the settings files a job was sent, or is empty.
+func (s Spec) settings() string {
+	var out []string
+	for name, ref := range s.Files {
+		if name != ".myce-source.tar" && !strings.HasPrefix(name, PiecePrefix) && settingsFile.MatchString(name) {
+			out = append(out, name+"\x00"+ref.SHA256)
 		}
 	}
-	slices.Sort(names)
-	return slices.Compact(names)
+	if len(out) == 0 {
+		return ""
+	}
+	slices.Sort(out)
+	sum := sha256.Sum256([]byte(strings.Join(out, "\x00")))
+	return ":" + hex.EncodeToString(sum[:8])
+}
+
+var (
+	plainNumber = regexp.MustCompile(`^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$`)
+	// A number after one of these picks a format, and with it other code.
+	precision = regexp.MustCompile(`(?i)(^|[-_.])(n?bits?|\w*precision|d?type|quant\w*)$`)
+)
+
+// choices keeps every argument that can choose what the program does. Plain
+// numbers and the names of data files it was sent become placeholders.
+func (s Spec) choices(args []string) []string {
+	out := make([]string, len(args))
+	last := ""
+	for i, arg := range args {
+		name, value, joined := strings.Cut(arg, "=")
+		if !joined || !strings.HasPrefix(arg, "-") {
+			name, value = "", arg
+		}
+		option := cmp.Or(name, last)
+		ref := strings.TrimPrefix(value, "./")
+		file, sent := s.Files[ref]
+		switch {
+		case plainNumber.MatchString(value) && !precision.MatchString(option):
+			value = aNumber
+		case sent && (settingsFile.MatchString(ref) || settingsFlag.MatchString(option)):
+			value += "\x00" + file.SHA256
+		case sent:
+			value = aFile
+		}
+		if out[i] = value; name != "" {
+			out[i] = name + "=" + value
+		}
+		last = ""
+		if strings.HasPrefix(arg, "-") && !joined {
+			last = arg
+		}
+	}
+	return out
 }
 
 // MemoryRecipe identifies the actual execution and frozen inputs of a job

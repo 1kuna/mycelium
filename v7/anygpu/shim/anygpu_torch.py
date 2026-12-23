@@ -9,9 +9,6 @@ ANYGPU=run     translate only.
 ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
                on the GPU, run it on the CPU too and compare. Works on the original CUDA machine as well.
 ANYGPU_JITTER  (check only) add noise the size of this GPU's own measured error, to learn how much the program's answer moves by itself.
-ANYGPU_RECORD  (check only) file: save every sampled choice (such as the next word) with the probabilities behind it.
-ANYGPU_GUIDE   (check only) such a file from the home machine: make the same choices, and compare the probabilities instead.
-               One near-tie then can't send the rest of the output down a different path.
 ANYGPU_LOG     folder for one JSON report per process.
 ANYGPU_FAULT   (test only) "aten::name": corrupt that operation on the GPU, to prove the check catches it.
 """
@@ -24,8 +21,7 @@ SRC = os.environ.get("ANYGPU_FROM", "cuda")
 FAULT = os.environ.get("ANYGPU_FAULT", "")
 LOG = os.environ.get("ANYGPU_LOG")
 R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
-     "mismatch": [], "cpu64": {}, "random_ops": 0, "guided": [], "notes": [], "errors": [], "gpu_ops": 0}
-RECORD, GUIDE = os.environ.get("ANYGPU_RECORD"), os.environ.get("ANYGPU_GUIDE")
+     "mismatch": [], "cpu64": {}, "random_ops": 0, "notes": [], "errors": [], "gpu_ops": 0}
 T0 = time.time()
 
 
@@ -153,8 +149,6 @@ def install(torch):
     # ---- 2. every operation that reaches a device (forward and backward): random numbers, checks, gaps -----------
     cpu_gen = torch.Generator(); cpu_gen.manual_seed(torch.initial_seed() % 2**63)
     seen, lock = set(), threading.Lock()
-    choices = torch.load(GUIDE) if CHECK and GUIDE else []
-    if CHECK and RECORD: atexit.register(lambda: torch.save(choices, RECORD))
     if real == "cuda" and SRC != "cuda":                           # NVIDIA's shorter number format: the settings do nothing on the GPU this was written for
         torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
@@ -320,16 +314,6 @@ def install(torch):
             """Drawn on the CPU from one stream, so every machine gets the same numbers."""
             if not CHECK: return self.go(f, args, kw)
             R["random_ops"] += 1
-            if f._schema.name == "aten::multinomial" and (RECORD or GUIDE):
-                p = args[0].detach().float().cpu(); p = p / p.sum(-1, keepdim=True)
-                if GUIDE:
-                    if len(R["guided"]) >= len(choices): refuse("it samples more often than it did at home")
-                    q, pick = choices[len(R["guided"])]
-                    if p.shape != q.shape: refuse("it samples from a different set of choices than at home")
-                    R["guided"].append(round((p - q).abs().sum(-1).max().item() / 2, 6))
-                    return pick.to(REAL)
-                r = f(args[0].cpu(), *args[1:], **{**kw, "generator": kw.get("generator") or cpu_gen})
-                choices.append((p, r)); return r.to(REAL)
             g = kw.get("generator"); kw2 = {k: v for k, v in kw.items()}
             if any(a.name == "generator" for a in f._schema.arguments): kw2["generator"] = g if g is not None else cpu_gen
             write = [a.name for a in f._schema.arguments if a.alias_info is not None and a.alias_info.is_write]

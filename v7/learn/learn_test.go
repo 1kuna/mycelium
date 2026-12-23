@@ -118,7 +118,7 @@ func TestFormVerdict(t *testing.T) {
 	now, other := t0.Add(time.Hour), workInput("")
 	other.Work = "w2"
 	shown := Build(at(anygpu.Version(), true, ""), nil, now)
-	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); !e.Shown {
+	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); e.FormLeft == 0 {
 		t.Error("shown on one machine, not on another of its kind")
 	}
 	for name, e := range map[string]contract.Estimate{
@@ -127,9 +127,38 @@ func TestFormVerdict(t *testing.T) {
 		"another version": Build(at("old", true, ""), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
 		"refused":         Build(at(anygpu.Version(), false, "no"), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
 	} {
-		if e.Shown || (e.Refused != "") != (name == "refused") {
-			t.Errorf("%s: shown %v, refused %q", name, e.Shown, e.Refused)
+		if e.FormLeft > 0 || (e.Refused != "") != (name == "refused") {
+			t.Errorf("%s: shown %v, refused %q", name, e.FormLeft > 0, e.Refused)
 		}
+	}
+}
+
+// Verdicts under one version of the translation never touch another's, and a
+// machine goes by the version it runs.
+func TestFormVersionsStayApart(t *testing.T) {
+	v := cpuVariant
+	v.Target.Platform, v.Form = "cuda", &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
+	say := func(k int, r contract.FormResult) contract.Observation {
+		o := obs(k, "a", contract.OutcomePlanned, 0)
+		r.Program = "w"
+		o.Variant, o.Form = contract.VariantKey(v), &r
+		return o
+	}
+	est := Build(nil, []contract.Observation{say(0, contract.FormResult{Version: "new", Shown: true}), say(1, contract.FormResult{Version: "old", Refused: "wrong"}),
+		say(2, contract.FormResult{Version: "slow", Unsettled: "no network"})}, t0.Add(time.Hour))
+	on := func(version string) contract.Estimate {
+		m := machine("a", "fp1")
+		m.Inventory.FormVersion = version
+		return est.Estimate(workInput(""), v, m)
+	}
+	if e := on("new"); e.FormLeft != 2 || e.Refused != "" {
+		t.Errorf("new = %d left, refused %q", e.FormLeft, e.Refused)
+	}
+	if e := on("old"); e.FormLeft != 0 || e.Refused != "wrong" {
+		t.Errorf("old = %d left, refused %q", e.FormLeft, e.Refused)
+	}
+	if e := on("slow"); e.Refused != "" || !e.TryAfter.After(t0) {
+		t.Errorf("a failed download = refused %q, next try %v", e.Refused, e.TryAfter)
 	}
 }
 
@@ -400,7 +429,9 @@ func TestAKindRemembersWhatItNeeded(t *testing.T) {
 		return o
 	}
 	none, small, big, other := kind(), run(0, "train", 4*gb, false), run(1, "train", 9*gb, false), run(2, "other", 30*gb, false)
-	dead, after := run(3, "train", 10*gb, true), run(4, "train", 11*gb, false)
+	dead, after, tiny := run(3, "train", 10*gb, true), run(4, "train", 11*gb, false), run(5, "train", gb, false)
+	elsewhere, rebuilt := tiny, tiny
+	elsewhere.Variant, rebuilt.Variant = "linux/arm64/cuda/1", "darwin/arm64/metal/1/gpu-from-cuda"
 	for _, c := range []struct {
 		name string
 		runs []contract.Observation
@@ -410,6 +441,10 @@ func TestAKindRemembersWhatItNeeded(t *testing.T) {
 		{"another kind", []contract.Observation{other}, 0},
 		{"the largest", []contract.Observation{small, big, small}, 9 * gb},
 		{"after a kill", []contract.Observation{small, dead}, 20 * gb},
+		{"one more small job later", []contract.Observation{small, dead, tiny}, 10 * gb},
+		{"many small jobs later", []contract.Observation{dead, tiny, tiny, tiny, tiny, tiny, tiny}, gb},
+		{"small jobs in another form", []contract.Observation{dead, elsewhere, elsewhere}, 5 * gb},
+		{"a rebuilt form settles nothing", []contract.Observation{dead, rebuilt, rebuilt}, 20 * gb},
 		{"once one got past it", []contract.Observation{small, dead, after}, 11 * gb},
 	} {
 		got := kind(c.runs...)

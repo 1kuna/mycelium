@@ -125,6 +125,7 @@ func TestExtensionForms(t *testing.T) {
 	}{
 		"ordinary work":              {nil, contract.Spec{}, both},
 		"production":                 {nil, contract.Spec{Class: "production"}, nil},
+		"a chosen platform":          {nil, contract.Spec{OnlyPlatform: true}, nil},
 		"its own check":              {nil, contract.Spec{ExtensionCheck: []byte(`{}`)}, nil},
 		"no check to pass":           {variant(func(v *contract.ExtensionVariant) { v.Check = nil }), contract.Spec{}, nil},
 		"setup nobody can translate": {variant(func(v *contract.ExtensionVariant) { v.Setup = []string{"make"} }), contract.Spec{}, nil},
@@ -186,6 +187,8 @@ func TestGPUForms(t *testing.T) {
 		"one exact card":       {contract.Spec{Needs: pinned, Environment: env(torch)}, nil},
 		"no locked packages":   {contract.Spec{Needs: on("cuda")}, nil},
 		"an exact comparison":  {contract.Spec{Needs: on("xpu"), Environment: env(torch), VerifiedOnly: true}, nil},
+		"compared with files":  {contract.Spec{Needs: on("xpu"), Environment: env(torch), Reference: contract.FileManifest{"r.json": {}}}, nil},
+		"a chosen platform":    {contract.Spec{Needs: on("xpu"), Environment: env(torch), OnlyPlatform: true}, nil},
 		"production":           {contract.Spec{Needs: on("xpu"), Environment: env(torch), Class: "production"}, nil},
 		"processor work alone": {contract.Spec{Environment: env(torch)}, nil},
 	} {

@@ -21,30 +21,40 @@ locked package versions but takes the builds for its own GPU, then runs the
 unedited program behind a layer that gives it the GPU it was written for. A
 derived variant is never first choice by default: it has to be shown.
 
-1. After a job succeeds as written, the planner may repeat its work in the new
-   form on an idle machine, as a separate internal trial. The first run of each
-   GPU operation is also redone on the CPU and compared.
-2. The queue compares the trial's output files with the job's. Text and whole
+1. Once a kind of work comes round again, the planner prepares the new form's
+   environment on a machine nothing waiting can use, behind every other
+   setup. A failure there never counts against a job.
+2. It then repeats a job's work there as a separate internal trial. Only a job
+   run as written can be the known-good side. The first run of each GPU
+   operation is also redone on the CPU and compared.
+3. The queue compares the trial's output files with the job's. Text and whole
    numbers must be equal. Other numbers that differ get a second trial with
    rounding-sized noise, and must stay within three times the movement it causes.
    In CSV and TSV tables that includes whole numbers the noise also moves, such
    as an area. Black-and-white masks are judged by the share of pixels that
-   flips, with the noise measured over a numbered set of them.
-3. An agreeing form is shown: later jobs of the same project and kind of work
+   flips, with the noise measured over a numbered set of them. Small numbers
+   are judged apart from large ones beside them. An answer that says next to
+   nothing, or a trial that ran nothing on the GPU, settles nothing: the form
+   is tried again later, after a wait that doubles.
+4. An agreeing form is shown: later jobs of the same project and kind of work
    may run in it on that kind of GPU, priced from its measured setup and run
    times. A disagreeing one is refused, and so is one whose answer
    can't be judged: noise alone moves it by 1% or more, or it differs and the
    job draws random numbers.
 
-A kind of work is one program with its options, environment and models,
-whatever values and input files it is given. A match lets two results through
-before the form is tried again, the next match four, then eight. The first
+A kind of work is one program with its words, option values, precision,
+settings files, environment and models. Plain numbers, such as a seed or a
+count, and data files may differ. Pieces of one run that do different work are
+different kinds. A match lets two results through before the form is tried
+again, the next match four, then eight, counting jobs still running. The first
 mismatch refuses the form for the whole kind, and jobs still running in it go
-back to run as written.
+back to run as written. Proofs belong to the version of the translation that
+ran: a new version starts again.
 
-A trial's output is never delivered. A shown form that later fails is run again
-as written, and is refused if that succeeds. Production jobs, jobs with a
-pinned card or `verified_only`, compiled extensions of one maker (Triton
+A trial's output is never delivered. A job that fails in a rebuilt form runs
+again as written, never in another form, and the form is refused if that
+succeeds. Production jobs, jobs with a pinned card, a `reference` or
+`verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
 kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no
 derived variant.
 
@@ -59,7 +69,9 @@ the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
-have needed, and after one is killed for memory, by twice what that one had. A
+have needed, and after one is killed for memory, by twice what that one had.
+Each later success of the kind halves that raise. Production is sized only by
+its own runs. A
 rebuilt program is not tried on a machine that lends less than that.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the

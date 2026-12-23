@@ -47,16 +47,25 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 		return
 	}
-	m, v := best.m, best.m.v
+	v := best.m.v
 	state, ok := v.Environments[best.missing.Key]
 	if !ok {
 		state.State = contract.EnvironmentPending
 	}
 	state.Machine = v.ID
 	p.out.Environments[j.v.ID] = state
+	p.out.PrewarmJobs[v.ID] = append(p.out.PrewarmJobs[v.ID], j.v.ID)
+	p.build(j, best, state)
+}
+
+// build asks r's machine for the environment r lacks.
+func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation) {
+	m, v := best.m, best.m.v
 	if p.out.Prewarm[v.ID] == nil {
 		p.out.Prewarm[v.ID] = best.missing
-		m.build.key = best.missing.Key
+		if j.tier != contract.TrialTier { // a rebuild for a trial goes behind every start
+			m.build.key = best.missing.Key
+		}
 		if state.State != contract.EnvironmentBuilding {
 			m.idle--
 			if !m.build.held {
@@ -65,7 +74,6 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			m.disk = m.disk.spend(writes{shared: map[string]uint64{"env/" + best.missing.Key: best.missing.BuildDisk(v.BuildStaging)}})
 		}
 	}
-	p.out.PrewarmJobs[v.ID] = append(p.out.PrewarmJobs[v.ID], j.v.ID)
 	if j.v.ParityKinds != nil {
 		if p.out.PrewarmTargets == nil {
 			p.out.PrewarmTargets = map[string]contract.ExecutionTarget{}
@@ -81,10 +89,13 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			}
 		}
 		d.Lead, d.DiskWeight, d.Stage = j.v.ID, contract.DiskWeight(j.v.Class, j.v.Priority), &stage
-		if j.v.Spare {
+		if j.v.Spare || j.tier == contract.TrialTier {
 			d.DiskWeight = 1
 		}
 		d.Replaces = contract.OtherPreparation(v.Environments, best.missing.Key)
+		if best.v.Form != nil && best.v.Form.Check {
+			d.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}
+		}
 	}
 	d.Logs, d.Scratch = d.Logs || j.v.Logs, max(d.Scratch, best.v.MinScratch)
 	p.out.PrewarmDemand[v.ID] = d

@@ -124,6 +124,65 @@ func difference(a, b Files) string {
 	return strings.Join(out, ", ")
 }
 
+// enough is how much an answer has to say before matching it means anything:
+// four figures of measured numbers, or forty characters of its own words.
+// {"done":true}, an empty file or silence would match whatever the GPU did.
+const enough = 40
+
+// TooLittle reports whether outputs, even if equal, would show nothing.
+func TooLittle(reference Files) (bool, error) {
+	said := 0
+	for _, name := range slices.Sorted(maps.Keys(reference)) {
+		b, whole, err := read(reference[name])
+		if err != nil {
+			return false, fmt.Errorf("read %s: %w", name, err)
+		}
+		c, ok := parse(name, b)
+		if !ok || !whole {
+			said += varied(b) * enough / 4
+		} else {
+			said += c.says()
+		}
+		if said >= enough {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// varied counts different values, up to four.
+func varied[T comparable](xs []T) int {
+	seen := map[T]bool{}
+	for _, x := range xs {
+		if seen[x] = true; len(seen) == 4 {
+			break
+		}
+	}
+	return len(seen)
+}
+
+func (c content) says() int {
+	said := c.said
+	for _, vs := range c.values {
+		if len(vs) >= 64 && varied(vs) > 1 {
+			return enough
+		}
+		seen := map[float64]bool{}
+		for _, v := range vs {
+			if seen[v] || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+			seen[v] = true
+			figures, _, _ := strings.Cut(strconv.FormatFloat(math.Abs(v), 'e', -1, 64), "e")
+			said += enough / 4 * len(strings.Trim(strings.ReplaceAll(figures, ".", ""), "0"))
+			if said >= enough {
+				return said
+			}
+		}
+	}
+	return said
+}
+
 type opener = func() (io.ReadCloser, error)
 
 func read(open opener) ([]byte, bool, error) {
@@ -212,9 +271,78 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
 		case d.rms > NoiseFactor*own.rms || d.most > NoiseFactor*own.most:
 			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
+		default:
+			if why := smallOnes(want.values[key], got.values[key], moved.values[key], own.rms); why != "" {
+				return Differs, key + " " + why, nil
+			}
 		}
 	}
 	return verdict, why, nil
+}
+
+// smallOnes judges the values of each size apart, a factor of ten at a time,
+// so that a large one can't hide an error in a small one listed beside it.
+// Each size is held to what noise moved there, and at least the share by
+// which noise moved the whole group. It returns what is wrong, or "".
+func smallOnes(want, got, moved []float64, share float64) string {
+	type size struct {
+		n              int
+		off, own, size float64 // squares
+	}
+	sizes := map[int]*size{}
+	for i, x := range want {
+		if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+			continue // the whole group's rule holds for these
+		}
+		at := int(math.Floor(math.Log10(math.Abs(x))))
+		s := sizes[at]
+		if s == nil {
+			s = &size{}
+			sizes[at] = s
+		}
+		off, own := x-got[i], got[i]-moved[i]
+		s.n, s.off, s.own, s.size = s.n+1, s.off+off*off, s.own+own*own, s.size+x*x
+	}
+	if len(sizes) < 2 {
+		return ""
+	}
+	step := printed(want, got)
+	for _, at := range slices.Sorted(maps.Keys(sizes)) {
+		s := sizes[at]
+		// One noise run of a few values can move them by next to nothing by
+		// chance, so few values need a wider margin for the same certainty.
+		factor := float64(NoiseFactor)
+		switch {
+		case s.n == 1:
+			factor = 64
+		case s.n < 4:
+			factor = 10
+		case s.n < 8:
+			factor = 4
+		}
+		allowed := max(factor*math.Sqrt(s.own), NoiseFactor*share*math.Sqrt(s.size))
+		allowed = max(allowed, min(step*math.Sqrt(float64(s.n)), chaotic*math.Sqrt(s.size)))
+		if off := math.Sqrt(s.off); off > allowed {
+			return fmt.Sprintf("is off by %.2g of its size in values near 1e%d; %.2g is what noise explains", off/math.Sqrt(s.size), at, allowed/math.Sqrt(s.size))
+		}
+	}
+	return ""
+}
+
+// printed is the last place short lists of numbers were rounded to, 1 for
+// counts. One step there can be an answer that did not move at all.
+func printed(lists ...[]float64) float64 {
+	places := 0
+	for _, list := range lists {
+		if len(list) > 10000 {
+			return 0
+		}
+		for _, v := range list {
+			_, decimals, _ := strings.Cut(strconv.FormatFloat(v, 'f', -1, 64), ".")
+			places = max(places, len(decimals))
+		}
+	}
+	return math.Pow10(-places)
 }
 
 // content is a file as fixed text plus named groups of measured numbers.
@@ -225,6 +353,16 @@ type content struct {
 	text   string
 	values map[string][]float64
 	mask   bool // a picture of two levels, one of them zero
+	said   int  // characters of the answer in text, without names of fields and files
+}
+
+// words is how much of an answer some text is. A path is not one.
+func words(s string) int {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "/") && !strings.Contains(s, " ") {
+		return 0
+	}
+	return len(s)
 }
 
 func (c content) sameShape(o content) bool {
@@ -323,7 +461,7 @@ func parseJSON(b []byte) (content, bool) {
 	return out, true
 }
 
-func (c content) walk(text *strings.Builder, key string, v any) {
+func (c *content) walk(text *strings.Builder, key string, v any) {
 	switch v := v.(type) {
 	case map[string]any:
 		text.WriteByte('{')
@@ -341,14 +479,18 @@ func (c content) walk(text *strings.Builder, key string, v any) {
 	case json.Number:
 		c.number(text, key, v.String())
 	default:
+		if s, ok := v.(string); ok {
+			c.said += words(s)
+		}
 		fmt.Fprintf(text, "%#v,", v)
 	}
 }
 
-func (c content) number(text *strings.Builder, key, s string) {
+func (c *content) number(text *strings.Builder, key, s string) {
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || !strings.ContainsAny(s, ".eE") {
 		text.WriteString(s + ",")
+		c.said += len(strings.TrimRight(s, "0"))
 		return
 	}
 	if key == "" {
@@ -377,6 +519,7 @@ func parseText(s string) content {
 	}
 	text.WriteString(s[at:])
 	out.text = text.String()
+	out.said += words(out.text)
 	return out
 }
 
@@ -394,7 +537,9 @@ func parseTable(s string, comma rune) (content, bool) {
 		for i, c := range row {
 			f, err := strconv.ParseFloat(strings.TrimSpace(c), 64)
 			if err != nil {
-				fmt.Fprintf(&text, "%q,", c)
+				if fmt.Fprintf(&text, "%q,", c); n > 0 {
+					out.said += words(c)
+				}
 				continue
 			}
 			key := fmt.Sprintf("column %d", i+1)
@@ -417,6 +562,7 @@ func (c *content) numbers(key, kind string, b []byte) bool {
 	size := map[string]int{"f2": 2, "f4": 4, "f8": 8, "bf": 2}[kind]
 	if size == 0 {
 		c.text += key + ":" + kind + ":" + string(b) + ";"
+		c.said += varied(b) * enough / 4
 		return true
 	}
 	if len(b)%size != 0 {

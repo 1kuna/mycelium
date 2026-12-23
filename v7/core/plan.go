@@ -261,6 +261,14 @@ func (q *Queue) snapshot() contract.Snapshot {
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
+	for _, t := range q.trials {
+		if !t.NeedsNoise {
+			if s.Checking == nil {
+				s.Checking = map[string]bool{}
+			}
+			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
+		}
+	}
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
@@ -720,10 +728,37 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
+// formUse is one rebuilt form of one kind of work.
+type formUse struct {
+	program contract.WorkKey
+	variant string // VariantKeyOn the machine
+}
+
+// formInUse is the form j runs in now, if its result will count against what
+// the form's last check let through. An extension checks itself every time.
+func formInUse(s *contract.Snapshot, j *contract.JobView) (formUse, bool) {
+	a := j.Running
+	if a == nil || a.Trial || j.Extension != "" || a.Variant < 0 || a.Variant >= len(j.Variants) {
+		return formUse{}, false
+	}
+	v := j.Variants[a.Variant]
+	i := slices.IndexFunc(s.Machines, func(m contract.MachineView) bool { return m.ID == a.Machine })
+	if v.Form == nil || !v.Form.Check || i < 0 {
+		return formUse{}, false
+	}
+	return formUse{j.Program, contract.VariantKeyOn(v, s.Machines[i].Inventory.KindFor(v.Target))}, true
+}
+
 // fillEstimates asks the estimator about every route.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
 		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
+	}
+	using := map[formUse]int{}
+	for i := range s.Jobs {
+		if use, ok := formInUse(s, &s.Jobs[i]); ok {
+			using[use]++
+		}
 	}
 	for _, m := range s.Machines {
 		var cached map[string]bool
@@ -738,8 +773,17 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 					v = v.ForInventory(m.Inventory)
 				}
 				e := est.Estimate(input, v, m)
-				if v.Form != nil && j.FormFailed != "" && j.FormFailed == contract.VariantKey(j.Variants[vi]) {
-					e.Refused = "this job failed that way, so it runs as written"
+				if v.Form != nil && v.Form.Check {
+					use := formUse{j.Program, contract.VariantKeyOn(j.Variants[vi], m.Inventory.KindFor(v.Target))}
+					others := using[use]
+					if own, ok := formInUse(s, j); ok && own == use {
+						others--
+					}
+					e.FormLeft = max(0, e.FormLeft-others)
+					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
+					if j.FormFailed != "" {
+						e.Refused = "this job failed in a rebuilt form, so it runs as written"
+					}
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
@@ -870,9 +914,10 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 			wanted = q.wantedOutputs()
 		}
 		var granted []*store.Attempt
+		left := map[formUse]int{}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && q.takesForm(j, st, left) {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
@@ -908,6 +953,28 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
 		q.capacitySpells = spells
 	}, err
+}
+
+// takesForm spends one of the results a form's last check let through. A plan
+// can start more jobs at once than that: the rest are placed again next pass,
+// with these counted.
+func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int) bool {
+	v, m := q.variants[j.ID][st.Variant], q.machines[st.Machine]
+	if v.Form == nil || !v.Form.Check || j.Spec.Extension != "" || q.estimator == nil || m == nil {
+		return true
+	}
+	use := formUse{q.program(j), contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target))}
+	if _, ok := left[use]; !ok {
+		n := q.estimator.Estimate(contract.EstimateInput{Work: q.work(j), Program: use.program}, v, contract.MachineView{ID: st.Machine, Inventory: m.rec.Inventory}).FormLeft
+		for _, a := range q.attempts {
+			if o := q.jobs[a.Ref.Job]; o != nil && o.Trial == nil && a.EndedAt == nil && a.VariantKey == use.variant && q.program(o) == use.program {
+				n--
+			}
+		}
+		left[use] = n
+	}
+	left[use]--
+	return left[use] >= 0
 }
 
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
@@ -1055,9 +1122,15 @@ func (q *Queue) recipeTiers() map[string]int {
 			continue
 		}
 		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
-		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
-			recordRecipeTier(tiers, key, tier)
-		})
+		for _, v := range q.variants[j.ID] {
+			tier := tier
+			if v.Form != nil && v.Form.Check {
+				tier = contract.TrialTier // it was rebuilt for a trial, and yields to any job's own
+			}
+			variantDemand([]contract.Variant{v}, j.Spec.Class, func(key, _ string) {
+				recordRecipeTier(tiers, key, tier)
+			})
+		}
 	}
 	return tiers
 }

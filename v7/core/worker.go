@@ -464,6 +464,9 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
+	if m := q.machines[c.Machine]; m != nil {
+		q.keepRebuild(m, c, reply)
+	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
 		reply.Needed = demand.needed

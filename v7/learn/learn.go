@@ -160,6 +160,15 @@ type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
+	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well as written, over all pools and forms
+	Since  uint64   `json:"since,omitempty"`  // of a kind: that count when it was raised
+}
+
+// kindNeeds is the most a kind of work has needed lately. A kill shows only
+// that one of the kind needs more, so what it adds halves with each job of
+// the kind that has ended well since, whatever form that ran in.
+func (w *window) kindNeeds(runs uint64) uint64 {
+	return max(w.e(), w.Raised>>min(runs-min(runs, w.Since), 63))
 }
 
 func (w *window) e() uint64 {
@@ -433,9 +442,10 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 }
 
 // formKey names one form of one kind of work, whose identity includes its
-// project. Every machine of the variant's kind shares the verdict.
-func formKey(w contract.WorkKey, variant, from string) string {
-	return string(w) + "\x00" + variant + "\x00" + from
+// project. Every machine of the variant's kind shares the verdict, and each
+// version of the translation has its own.
+func formKey(w contract.WorkKey, variant, from, version string) string {
+	return string(w) + "\x00" + variant + "\x00" + from + "\x00" + version
 }
 
 func family(variant, layout string) string { return variant + "/" + layout }
@@ -474,8 +484,8 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 
 func (s *State) fold(o *contract.Observation) {
 	if f := o.Form; f != nil {
-		key := formKey(f.Program, o.Variant, f.From)
-		s.Forms[key] = s.Forms[key].Then(*f)
+		key := formKey(f.Program, o.Variant, f.From, f.Version)
+		s.Forms[key] = s.Forms[key].Then(*f, o.At)
 	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
@@ -555,18 +565,22 @@ func (s *State) fold(o *contract.Observation) {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
 	fam := family(o.Variant, layout)
+	var kind *window
+	if o.Program != "" {
+		if kind = windowOf(s.Kinds, o.Program, "", ""); accepted && contract.WrittenKey(o.Variant) {
+			kind.Runs++
+		}
+	}
 	for pool, pk := range o.Peaks {
-		if o.Program != "" {
-			// A kill says only that some of the kind need more than this.
-			// The next one starts above it instead of finding out again.
+		if kind != nil {
 			w := windowOf(s.Kinds, o.Program, fam, pool)
 			if accepted && pk.Clean {
 				w.addPeak(pk.Bytes)
 				if pk.Bytes >= w.From {
 					w.Raised, w.From = 0, 0
 				}
-			} else if past := max(pk.Bytes, pk.Expected); !accepted && pk.Killed && past > w.From {
-				w.From, w.Raised = past, contract.AddBytes(past, past)
+			} else if past := max(pk.Bytes, pk.Expected); !accepted && pk.Killed && contract.AddBytes(past, past) > w.kindNeeds(kind.Runs) {
+				w.From, w.Raised, w.Since = past, contract.AddBytes(past, past), kind.Runs
 			}
 		}
 		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
@@ -677,10 +691,12 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
 	if v.Form != nil {
 		lane, _ := m.Inventory.Lane(v.Target)
-		// Another version of the feature makes another form.
-		if f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From)]; v.Form.Kind != contract.FormGPU || f.Version == anygpu.Version() {
-			out.Shown, out.Refused = f.Holds(), f.Refused
+		version := ""
+		if v.Form.Kind == contract.FormGPU { // the machine's own translation is what would run
+			version = cmp.Or(m.Inventory.FormVersion, anygpu.Version())
 		}
+		f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From, version)]
+		out.FormLeft, out.Refused, out.TryAfter = f.Left(), f.Refused, f.After
 	}
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)
@@ -732,11 +748,14 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
-	if w := e.Kinds[windowKey(input.Program, fam, "ram")]; w != nil && input.Program != "" {
-		out.KindHost = max(w.e(), w.Raised)
-	}
-	if w := e.Kinds[windowKey(input.Program, fam, "card")]; w != nil && input.Program != "" {
-		out.KindCard = max(w.e(), w.Raised)
+	if kind := e.Kinds[windowKey(input.Program, "", "")]; kind != nil && input.Program != "" {
+		out.KindRuns = kind.Runs
+		if w := e.Kinds[windowKey(input.Program, fam, "ram")]; w != nil {
+			out.KindHost = w.kindNeeds(kind.Runs)
+		}
+		if w := e.Kinds[windowKey(input.Program, fam, "card")]; w != nil {
+			out.KindCard = w.kindNeeds(kind.Runs)
+		}
 	}
 	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {
 		out.HostPast = w.From

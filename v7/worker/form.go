@@ -54,7 +54,7 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
 	}
-	res.Form = &contract.FormReport{Version: anygpu.Version(), Random: r.Random > 0}
+	res.Form = &contract.FormReport{Version: anygpu.Version(), Random: r.Random > 0, Checked: r.Checked}
 	if len(r.Mismatch) > 0 {
 		res.Form.Mismatch = r.Mismatch[0]
 	}

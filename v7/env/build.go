@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
@@ -48,7 +49,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		return hash("public-packages-v2:" + key)
 	}
 	if r.Retarget {
-		return hash("retarget-v1:" + r.Platform + ":" + key)
+		return hash(anygpu.Rebuild + ":" + r.Platform + ":" + key)
 	}
 	return key
 }

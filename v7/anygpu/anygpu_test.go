@@ -44,6 +44,8 @@ func TestCompare(t *testing.T) {
 		{"past its own movement", "r.json", []byte(`{"p":[0.5000,0.2000]}`), []byte(`{"p":[0.5100,0.2001]}`), []byte(`{"p":[0.5101,0.2001]}`), Differs, "p is off", NeedsNoise},
 		// A small value is judged by its own field, not hidden by a large one.
 		{"small field beside a large one", "r.json", []byte(`{"big":[90000.5],"small":[0.01]}`), []byte(`{"big":[90000.5],"small":[0.02]}`), []byte(`{"big":[90001.5],"small":[0.02]}`), Differs, "small is off", NeedsNoise},
+		{"small number listed beside a large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.5,0.011]}`), []byte(`{"p":[1000.6,0.011]}`), Differs, "near 1e-2", NeedsNoise},
+		{"small number that moves with the large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.6,0.010001]}`), []byte(`{"p":[1000.7,0.010002]}`), Same, "", NeedsNoise},
 		{"another word", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"for"}`), Differs, "words", NeedsNoise},
 		{"a choice that noise flips too", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"fore"}`), Unproven, "rounding noise alone", NeedsNoise},
 		{"another whole number", "r.json", []byte(`{"id":7}`), []byte(`{"id":8}`), []byte(`{"id":8}`), Differs, "words", NeedsNoise},
@@ -112,6 +114,30 @@ func TestCompareMasks(t *testing.T) {
 	}
 	if got, _, _ := Compare(set(0, 0), set(0, 1), nil); got != NeedsNoise {
 		t.Errorf("without noise = %v", got)
+	}
+}
+
+// Outputs that would match whatever the GPU did show nothing.
+func TestTooLittle(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file string
+		body []byte
+		want bool
+	}{
+		"empty":             {"r.txt", nil, true},
+		"done":              {"r.json", []byte(`{"done":true,"status":"ok","path":"out/results/long/name/of/a/file.wav"}`), true},
+		"a round number":    {"r.json", []byte(`{"version":1.0,"steps":1000}`), true},
+		"zeros":             {"r.npy", npy(0, 0, 0, 0), true},
+		"a blank picture":   {"r.png", gray(make([]uint8, 100)...), true},
+		"headings alone":    {"r.csv", []byte("utterance,word_error_rate,character_error_rate,seconds\n"), true},
+		"a measured number": {"r.json", []byte(`{"loss":0.48213}`), false},
+		"an array":          {"r.npy", npy(1, 2, 3, 4), false},
+		"a sentence":        {"r.json", []byte(`{"text":"the quick brown fox jumps over the lazy dog"}`), false},
+		"a picture":         {"r.png", gray(append(make([]uint8, 50), 9, 40, 80, 120, 7, 8, 1, 2, 3, 4, 5, 6, 77, 78)...), false},
+	} {
+		if got, err := TooLittle(files(tc.file, tc.body)); err != nil || got != tc.want {
+			t.Errorf("%s: too little = %v, %v", name, got, err)
+		}
 	}
 }
 

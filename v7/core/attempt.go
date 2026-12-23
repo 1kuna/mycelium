@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
@@ -133,7 +132,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
 		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: anygpu.Version()} // an extension checks itself each time
+			o.Form = &contract.FormResult{Program: q.program(j), Version: q.formVersion(a, res)} // an extension checks itself each time
+			w.dropSource(j.ID)
 		}
 	}
 	if res != nil {
@@ -213,7 +213,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		lastLaunchStep = "received the launch grant"
 	}
 	if j.Trial != nil {
-		w.trialEnded(j, outcome, cause, res, formFault)
+		w.trialEnded(j, a, outcome, cause, res, formFault)
 	}
 	switch {
 	case j.CancelledAt != nil:
@@ -222,7 +222,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.Cause = cause
 		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
 	case formFault != "":
-		j.Cause, j.FormFailed, j.FormWhy = cause, contract.VariantKey(q.variants[j.ID][a.Variant]), formFault
+		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, q.formVersion(a, res)
+		if rebuildFault(cause) {
+			j.FormWhy = ""
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause)
+		}
 		q.requeue(w, j, "runs as written instead: "+formFault)
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
 		// Demand ends with this drain. Only a new request may load a successor.
@@ -236,9 +240,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			})
 		}
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
-		if j.FormFailed != "" && a.VariantKey != j.FormFailed {
+		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
 			// The job was fine as written, so the form was at fault.
-			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Refused: j.FormWhy})
+			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:

@@ -23,11 +23,11 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
+	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
 		return
 	}
 	v := variants[st.Variant]
-	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKey(v), Machine: st.Machine, Kind: contract.TrialCheck}
+	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKeyOn(v, q.machines[st.Machine].rec.Inventory.KindFor(v.Target)), Machine: st.Machine, Kind: contract.TrialCheck}
 	for _, other := range w.pendingTrials() {
 		if other.Program != t.Program || other.Variant != t.Variant {
 			continue
@@ -100,6 +100,9 @@ func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *con
 	if cause.Code == contract.CauseFormRefused {
 		return cmp.Or(cause.Reason, "it can't run there")
 	}
+	if rebuildFault(cause) {
+		return "its environment could not be rebuilt there: " + cmp.Or(cause.Reason, causeText(cause))
+	}
 	if cause.Code == contract.CauseQualificationFailed {
 		return "the extension's own check does not pass there"
 	}
@@ -109,7 +112,57 @@ func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *con
 	return ""
 }
 
-func (w *txn) trialEnded(j *store.Job, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, fault string) {
+// rebuildFault reports a failure to rebuild an environment that may not
+// happen again, such as a download that broke off.
+func rebuildFault(c *contract.Cause) bool {
+	return c != nil && c.Code == contract.CauseEnvironmentBuildFailed && !c.BuildDiskReservationGrew()
+}
+
+// rebuildFailed records how rebuilding an environment for a form ended. The
+// job it was for keeps its tries: it can still run as written.
+func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause) {
+	if cause == nil {
+		return
+	}
+	v := contract.FormResult{Program: f.Program, Version: w.q.machineForms(machine)}
+	why := cmp.Or(cause.Reason, causeText(cause))
+	switch {
+	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
+		v.Refused = why
+	case rebuildFault(cause), cause.LaunchFaultCode() != "":
+		v.Unsettled = "its environment could not be rebuilt: " + why
+	default:
+		return // it waits for room, or the machine can't build now
+	}
+	w.formVerdict(f.Job, machine, f.Work, f.Variant, v)
+}
+
+// machineForms is the version of the translation a machine runs.
+func (q *Queue) machineForms(machine string) string {
+	if m := q.machines[machine]; m != nil && m.rec.Inventory.FormVersion != "" {
+		return m.rec.Inventory.FormVersion
+	}
+	return anygpu.Version()
+}
+
+// formVersion is the one an attempt ran under: what its worker said, or what
+// its machine has.
+func (q *Queue) formVersion(a *store.Attempt, res *contract.AttemptResult) string {
+	if res != nil && res.Form != nil && res.Form.Version != "" {
+		return res.Form.Version
+	}
+	return q.machineForms(a.Machine)
+}
+
+// dropSource gives up on checks against a job that has just finished in a
+// rebuilt form: its result is itself unproven.
+func (w *txn) dropSource(job string) {
+	if slices.ContainsFunc(w.pendingTrials(), func(t store.Trial) bool { return t.Source == job }) {
+		w.setTrials(func(t store.Trial) (store.Trial, bool) { return t, t.Source != job })
+	}
+}
+
+func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, fault string) {
 	w.setTrials(func(t store.Trial) (store.Trial, bool) {
 		if t.Job != j.ID {
 			return t, true
@@ -117,17 +170,30 @@ func (w *txn) trialEnded(j *store.Job, outcome contract.Outcome, cause *contract
 		if res != nil {
 			t.Report = res.Form
 		}
+		if t.Report == nil {
+			t.Report = &contract.FormReport{Version: w.q.formVersion(a, res)}
+		}
 		t.Failed = fault
 		if cause != nil && cause.Code == contract.CauseFormRefused {
-			t.Report = &contract.FormReport{Version: anygpu.Version(), Refused: fault}
+			t.Report.Refused = fault
 		}
-		// Stopped or lost: nothing was learned, and it may run again.
-		return t, outcome == contract.OutcomeAccepted || fault != ""
+		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) {
+			return t, true
+		}
+		// Nothing was learned, and it may run again: at once if it was only
+		// stopped, later each time if it failed.
+		if rebuildFault(cause) {
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause)
+		} else if a.StartedAt != nil && (outcome == contract.OutcomeJobFault || outcome == contract.OutcomeHostFault) {
+			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
+				Unsettled: "its trial ended early: " + causeText(cause)})
+		}
+		return t, false
 	})
 }
 
 func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant string, f contract.FormResult) {
-	f.Version = cmp.Or(f.Version, anygpu.Version())
+	f.Version = cmp.Or(f.Version, w.q.machineForms(machine))
 	w.obs = append(w.obs, contract.Observation{Job: job, Work: work, Variant: variant, Machine: machine, At: w.now, Outcome: contract.OutcomePlanned, Form: &f})
 	w.observed = append(w.observed, contract.AttemptRef{Job: job})
 	w.kick = true
@@ -144,7 +210,7 @@ func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	for _, a := range q.attempts {
 		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
 		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
-			variants[a.Variant].Form == nil || contract.VariantKey(variants[a.Variant]) != variant || q.program(j) != program {
+			variants[a.Variant].Form == nil || a.VariantKey != variant || q.program(j) != program {
 			continue
 		}
 		q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
@@ -216,14 +282,19 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 // judge settles one finished trial against its job's accepted result. An
 // empty verdict means there was nothing to compare it with.
 func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.FormResult, noise bool, err error) {
-	refuse := func(why string) (contract.FormResult, bool, error) {
-		return contract.FormResult{Refused: why}, false, nil
+	if t.Report != nil {
+		verdict.Version = t.Report.Version
 	}
-	if r := t.Report; r != nil {
-		verdict.Version = r.Version
-		if r.Refused != "" {
-			return refuse(r.Refused)
-		}
+	refuse := func(why string) (contract.FormResult, bool, error) {
+		verdict.Refused = why
+		return verdict, false, nil
+	}
+	unsettled := func(why string) (contract.FormResult, bool, error) {
+		verdict.Unsettled = why
+		return verdict, false, nil
+	}
+	if t.Report != nil && t.Report.Refused != "" {
+		return refuse(t.Report.Refused)
 	}
 	src := q.storedJob(t.Source)
 	if src == nil || src.State != contract.StateSucceeded {
@@ -245,7 +316,16 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		verdict.Shown = true
 		return verdict, false, nil
 	}
+	if t.Report.Checked == 0 {
+		return unsettled("none of its work was seen to run on that GPU")
+	}
 	reference, candidate := q.outputs(ctx, src), q.outputs(ctx, run)
+	// Only the comparison can show the form wrong. An answer that says
+	// nothing can still not show it right.
+	weak, err := anygpu.TooLittle(reference)
+	if err != nil {
+		return contract.FormResult{}, false, err
+	}
 	var moved anygpu.Files
 	if t.Kind == contract.TrialNoise {
 		moved = candidate
@@ -259,8 +339,11 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	switch {
 	case err != nil:
 		return contract.FormResult{}, false, err
+	case result == anygpu.Same && weak:
+		return unsettled("its result says too little to prove anything")
 	case result == anygpu.Same:
-		return contract.FormResult{Shown: true}, false, nil
+		verdict.Shown = true
+		return verdict, false, nil
 	case result == anygpu.NeedsNoise:
 		return contract.FormResult{}, true, nil
 	case t.Report.Random:

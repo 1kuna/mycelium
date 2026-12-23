@@ -25,9 +25,6 @@ type planner struct{}
 // New returns the planner.
 func New() contract.Planner { return planner{} }
 
-// trialTier ranks unproven runs behind every real job, added engines included.
-var trialTier = contract.BuildTier(true, "", "") + 1
-
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.pour()
@@ -173,9 +170,15 @@ func (p *pass) learnTypical() {
 	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
+		if v.Running != nil && v.Running.Trial {
+			continue
+		}
 		best, ram := contract.Unknown, int64(0)
 		card := map[string]int64{}
 		for k, e := range v.Estimates {
+			if k.Variant < len(v.Variants) && rebuiltKind(&v.Variants[k.Variant]) != "" {
+				continue // what a rebuilt program takes says nothing about one that runs as written
+			}
 			best = min(best, e.Duration)
 			if e.Setup != contract.Unknown && e.Setup > 0 {
 				readies = append(readies, e.Setup)

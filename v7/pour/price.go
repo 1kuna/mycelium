@@ -85,7 +85,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	v := r.v
-	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
+	r.trial = v.Form != nil && v.Form.Check && est.FormLeft <= 0 // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
@@ -110,6 +110,11 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
+			r.block = &x
+		}
+		if r.block == nil && p.now.Before(est.TryAfter) {
+			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its environment could not be rebuilt for this GPU last time")
+			x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
 			r.block = &x
 		}
 	}
@@ -188,6 +193,9 @@ func (p *pass) takes(r *route) {
 // a limit. A declaration, or nothing at all, only decides how much to try.
 func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	v, m := r.v, r.m
+	if r.j.v.Class == "production" {
+		r.est.KindHost, r.est.KindCard = 0, 0 // other jobs never decide what production gets
+	}
 	tried := func(s contract.MemorySource) bool {
 		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}

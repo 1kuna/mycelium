@@ -119,7 +119,8 @@ type Inventory struct {
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
 
-	Forms []string `json:"forms,omitempty"` // derived forms this worker can run (Form.Kind)
+	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
+	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
 }
 
 const NoRetainedData = "no-retained-data"
@@ -961,8 +962,11 @@ type Estimate struct {
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
-	Refused string `json:"refused,omitempty"` // why this form can never run this work here
+	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
+	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
+	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
+	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
+	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1085,6 +1089,7 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
+	Checking map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1603,6 +1608,9 @@ type Plan struct {
 	// Trials run an unproven form on capacity nothing else wants. Each is
 	// checked against the job's normal result and never delivered.
 	Trials []Start `json:",omitempty"`
+	// Quiet are the machines no waiting job could use. A rebuild that began
+	// for a trial may finish there after its job has ended.
+	Quiet []string `json:",omitempty"`
 
 	// Failed is a crash of the planner. The queue sets it on the last plan
 	// that worked, with nothing in it left to do, and keeps going.
@@ -1618,12 +1626,13 @@ type PlanFailure struct {
 // A check-in reads this instead of the jobs, so its cost does not grow
 // with the number of waiting jobs.
 type PrewarmDemand struct {
-	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
-	Replaces   string   `json:",omitempty"` // exact lower-priority recipe observed by this plan
-	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
-	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
-	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+	Form       *FormBuild `json:",omitempty"` // the recipe is rebuilt for this form
+	Lead       string     // highest-ranked waiting job; openings ranked ahead of it constrain the builder
+	Replaces   string     `json:",omitempty"` // exact lower-priority recipe observed by this plan
+	Logs       bool       `json:",omitempty"` // a waiting job keeps logs
+	Scratch    uint64     `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	DiskWeight int        `json:",omitempty"` // the lead job's Linux I/O share
+	Stage      *JobView   `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.
