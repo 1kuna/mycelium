@@ -222,6 +222,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if cleanup := m.DarwinCleanupDetail(); cleanup != "" {
 		detail = append(detail, cleanup)
 	}
+	if care := m.Inventory.MachineCare; care != "" && care != "current" {
+		detail = append(detail, care)
+	}
 	if reason := m.Inventory.DarwinJobRetirement.Fault; reason != "" {
 		detail = append(detail, reason)
 	}

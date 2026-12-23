@@ -113,6 +113,7 @@ type Inventory struct {
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
 }
 
 const NoRetainedData = "no-retained-data"

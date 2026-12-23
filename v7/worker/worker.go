@@ -33,6 +33,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/machine"
 )
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
@@ -1621,8 +1622,12 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
 	}
+	care := machine.Care()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.inventory.MachineCare != care {
+		w.inventory.MachineCare, w.sentInv = care, false
+	}
 	if !retain {
 		ready = w.cfg.Envs.AttemptFailures(w.inventory)
 	} else if w.sample.HasVolumeLedger() {
