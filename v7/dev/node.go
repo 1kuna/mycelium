@@ -524,6 +524,7 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
+	Off            <-chan os.Signal        // the owner's switch
 	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
 
 	BinarySHA256  string
@@ -619,7 +620,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)

@@ -1315,64 +1315,76 @@ func TestCancelWinsOverStop(t *testing.T) {
 	}
 }
 
-// Owner returns: frozen within one sample. Owner leaves: thawed.
-func TestOwnerReturnFreezesAndThaws(t *testing.T) {
+// MY-72: a lent personal machine keeps working while its owner uses it, at
+// background priority, and at normal priority once they step away.
+func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h := newHarness(t)
-	h.prober.set(func(s *contract.Sample) { s.Owner = contract.OwnerPresence{Personal: true} })
+	h.prober.set(func(s *contract.Sample) { s.Owner = contract.OwnerPresence{Personal: true, LendingOn: true} })
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	p := h.runner.proc(0)
-	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = true })
-	h.cycle()
-	if _, _, frozen, _ := p.state(); !frozen {
-		t.Fatal("not frozen within one sample")
-	}
-	if r, _ := h.report(ref1); r.Phase != contract.PhaseFrozen {
-		t.Fatalf("reported %s", r.Phase)
-	}
-	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = false })
-	h.cycle()
-	if _, _, frozen, background := p.state(); frozen || background {
-		t.Fatal("not thawed at normal priority")
-	}
-	// MY-72: switched On, the owner's own use freezes nothing.
-	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere, s.Owner.LendingOn = true, true })
-	h.cycle()
-	if _, _, frozen, _ := p.state(); frozen {
-		t.Fatal("froze a machine its owner switched On")
+	for _, here := range []bool{true, false} {
+		h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = here })
+		h.cycle()
+		if stopped, _, _, background := p.state(); stopped != 0 || background != here {
+			t.Fatalf("owner here %v: stopped %d, background %v", here, stopped, background)
+		}
 	}
 }
 
-// Owner stays a full pause: a saving job thaws at background priority,
-// saves and moves; a non-saving one stays frozen.
-func TestOwnerStaysSavingJobMoves(t *testing.T) {
-	h := newHarness(t)
-	h.prober.pause = time.Minute
-	h.prober.set(func(s *contract.Sample) { s.Owner = contract.OwnerPresence{Personal: true} })
-	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable), start(ref2)}})
-	h.cycle()
-	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(ref2, contract.PhaseRunning)() }, false)
-	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = true })
-	h.cycle()
-	h.clock.Advance(time.Minute)
-	h.cycle()
+// Off is the owner's, not the queue's: a laptop away from the fleet still
+// stops at once, and the queue gets the result at the next On.
+func TestOffWithoutTheQueue(t *testing.T) {
+	h := makeHarness(t)
+	off := make(chan os.Signal, 2)
+	cfg := h.config()
+	cfg.Off, cfg.Clock = off, contract.SystemClock{}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable), start(contract.AttemptRef{Job: "plain", Attempt: 1})}})
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), cfg) }()
+	h.wait(func() bool { return h.runner.count() == 2 }, false, func() {})
 	saving, plain := h.runner.proc(0), h.runner.proc(1)
-	if h.runner.spec(0).Ref != ref1 {
+	if saving.ref != ref1 {
 		saving, plain = plain, saving
 	}
-	term, _, frozen, background := saving.state()
-	if term != 1 || frozen || !background {
-		t.Fatalf("saving job: terminate %d frozen %v background %v", term, frozen, background)
+	h.api.mu.Lock()
+	h.api.offline = true
+	h.api.mu.Unlock()
+	off <- os.Interrupt
+	stopped := func(p *fakeProc) func() bool {
+		return func() bool { term, killed, _, _ := p.state(); return term+killed > 0 }
 	}
-	if term, _, frozen, _ := plain.state(); term != 0 || !frozen {
-		t.Fatal("non-saving job should stay frozen")
+	h.wait(func() bool { return stopped(saving)() && stopped(plain)() }, false, func() {})
+	plain.exit(contract.Exit{Code: 143})
+	select {
+	case <-done:
+		t.Fatal("exited while a job was still saving")
+	case <-time.After(20 * time.Millisecond):
 	}
-	saving.exit(contract.Exit{Code: 0})
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned || res.Cause.Code != string(contract.StopOwner) {
-		t.Fatalf("result: %+v", res)
+	off <- os.Interrupt // Stop now
+	h.wait(func() bool { _, killed, _, _ := saving.state(); return killed == 1 }, false, func() {})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Off waited for an unreachable queue")
+	}
+	h.api.mu.Lock()
+	h.api.offline = false
+	h.api.mu.Unlock()
+	h.boot()
+	h.until(func() bool {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		return len(h.api.results) == 2
+	}, false)
+	for _, r := range h.api.results {
+		if r.Outcome != contract.OutcomePlanned || r.Cause.Code != string(contract.StopLeave) {
+			t.Fatalf("result: %+v", r)
+		}
 	}
 }
 
