@@ -2895,7 +2895,8 @@ func TestNoGPUServerStopsWorkOnce(t *testing.T) {
 
 // Urgent production kept its place on a machine that found no GPU server for
 // three hours, and a healthy one gave its freed room to lower work meanwhile.
-// It also has to get its place on the first one when that recovers in seconds.
+// Then it did so only until it could stop work on the failing one. It also has
+// to get its place there when that recovers in seconds.
 func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 	t.Parallel()
 	card := gpu("cuda:0", "cuda", 121)
@@ -2906,6 +2907,7 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		most        time.Duration
 	}{
 		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute},
+		{"one of twenty minutes", 20 * time.Minute, 10 * time.Minute, 15 * time.Minute},
 		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2932,6 +2934,10 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 				j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "b", Class: "production", Cores: 1, Threads: 1,
 					Expected: map[string]uint64{"ram": j.ram}, StartedAt: t0}
 			}
+			low := job("low", "normal", 5*time.Hour, 30) // on a, where stopping it would not help
+			low.v.Class, low.v.Preemptible, low.n = "experiment", true, 1
+			low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": low.ram}, StartedAt: t0.Add(-time.Hour)}
 			big := onGPU(job("big", "urgent", time.Hour, 100), "cuda", 0)
 			for _, m := range ms {
 				w.seen[w.key(big, 0, m.ID)] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
@@ -2944,6 +2950,11 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 				}
 				ram := &w.machines[0].Sample.Pools[0]
 				ram.NoGPUServer, ram.NoGPUServerSince = waited < tc.spell, t0
+				for _, stop := range New().Plan(w.snapshot()).Stops {
+					if stop.Ref.Job == "low" && stop.For == "big" && ram.NoGPUServer {
+						t.Error("low work was stopped on the machine that finds no server")
+					}
+				}
 				w.step(t, 10*time.Second)
 			}
 			if waited > tc.most {

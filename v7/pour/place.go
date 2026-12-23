@@ -11,9 +11,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-// serverTries is how long a machine may find no GPU server before work is
-// stopped for that. Its worker tries at least every ten seconds, and on a real
-// machine without one free block of RAM the longest wait was twenty.
+// serverTries is how long a machine may find no GPU server before that counts:
+// work goes elsewhere or, where it can't, other work is stopped once. Its
+// worker tries at least every ten seconds, and on a real machine without one
+// free block of RAM the longest wait was twenty.
 const serverTries = time.Minute
 
 // claim is room a waiting job will take on one machine once enough of the
@@ -276,12 +277,23 @@ func (p *pass) limit(v *contract.JobView) string {
 	return ""
 }
 
+// routes lists the ways j could run. A machine that has found no GPU server
+// for a while is none of them while another could take j: the next server may
+// be hours away.
 func (p *pass) routes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
+	fails := false
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
-			out = append(out, p.route(j, vi, m))
+			r := p.route(j, vi, m)
+			fails = fails || m.fails(p.now, r)
+			out = append(out, r)
 		}
+	}
+	if fails && slices.ContainsFunc(out, func(r *route) bool {
+		return r.never == "" && !r.trial && r.block == nil && !r.worse && (r.holds || !r.squeezed) && !r.m.fails(p.now, r)
+	}) {
+		out = slices.DeleteFunc(out, func(r *route) bool { return r.m.fails(p.now, r) })
 	}
 	return out
 }
@@ -554,12 +566,12 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		if !r.open() || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			continue
 		}
-		if at, _, ok := p.opening(r, false); ok && !r.m.noServer(r) {
+		if at, _, ok := p.opening(r, false); ok {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
 		if r.m.noServer(r) {
-			if !urgent(j) || p.now.Sub(r.m.failing) < serverTries {
+			if !urgent(j) || !r.m.fails(p.now, r) {
 				continue
 			}
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
@@ -910,14 +922,9 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 // smaller work cannot keep slipping in ahead of it. Once it gathers somewhere
 // it stays, unless that halves the wait. It returns why j waits,
 // and for which machine.
-//
-// A machine without a GPU server may take j in a moment or in hours. So its
-// place counts only where no other machine has one. It is kept as well while
-// it may still be the sooner of the two: what has lasted a minute is as likely
-// as not to last another.
 func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
-	var best, maybe *claim
-	soonest, perhaps := contract.Unknown, contract.Unknown
+	var best *claim
+	soonest := contract.Unknown
 	for _, r := range routes {
 		if r.never != "" || r.trial || r.block != nil {
 			continue
@@ -927,19 +934,10 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			if j.gathers(r) {
 				f /= 2
 			}
-			if r.m.noServer(r) {
-				if f < perhaps {
-					perhaps, maybe = f, &claim{j: j, r: r, devs: devs, at: at, due: at}
-				}
-			} else if f < soonest {
+			if f < soonest {
 				soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
 			}
 		}
-	}
-	if best == nil {
-		best = maybe
-	} else if maybe != nil && later(maybe.at, p.now.Add(p.now.Sub(maybe.r.m.failing))).Before(best.at) && len(maybe.r.m.claims) == 0 {
-		maybe.r.m.claims = append(maybe.r.m.claims, maybe)
 	}
 	var near *contract.Reason
 	var there *route
