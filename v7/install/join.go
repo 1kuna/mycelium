@@ -343,14 +343,14 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	join := cmpOr(*origin, c.Queue())
 	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || isLoopback(u.Hostname()) {
-		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach")
+		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach, or run myce attach, which finds it")
 	}
 	var inv Invitation
 	if err := c.Call(ctx, http.MethodPost, "/api/invites", map[string]int{"expires_seconds": int(ttl.Seconds())}, &inv); err != nil {
 		return err
 	}
 	if inv.Release == nil {
-		return errors.New("release_unavailable: approve a signed release first (myce release approve), so the new machine can verify the myce it fetches")
+		return errors.New("release_unavailable: approve a signed release first (myce release approve), so the new machine can verify the myce it fetches. myce attach needs none")
 	}
 	line, err := inviteLine(*inv.Release, join, inv.Fingerprint, inv.Ticket)
 	if err != nil {

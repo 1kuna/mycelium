@@ -164,26 +164,30 @@ func attachScript(origin string, programs map[string]string) string {
 	}
 	return `# Attaches this computer to the Mycelium at ` + origin + `
 set -eu
+build() {
+cat >&2 <<X
+Build it here instead (needs Git and Go):
+  git clone https://github.com/1kuna/mycelium.git && cd mycelium && go build -o myce ./v7/cmd
+  ./myce attach --queue ` + origin + ` ${1:+--code $1}
+X
+exit 1
+}
 main() {
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m)
 case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
 case $os/$arch in
 ` + cases + `  darwin/amd64) echo "Intel Macs can't attach. It needs a Mac with Apple silicon, or a Linux computer." >&2; exit 1 ;;
-  linux/amd64|linux/arm64|darwin/arm64) cat >&2 <<X
-Your queue has no program for this kind of computer ($os/$arch) yet. Build it here (needs Git and Go):
-  git clone https://github.com/1kuna/mycelium.git && cd mycelium && go build -o myce ./v7/cmd
-  ./myce attach --queue ` + origin + ` ${1:+--code $1}
-X
-    exit 1 ;;
+  linux/amd64|linux/arm64|darwin/arm64) echo "Your hub has no program for this kind of computer ($os/$arch)." >&2; build "$@" ;;
   *) echo "Mycelium doesn't run on $os/$arch. It needs Linux or a Mac with Apple silicon." >&2; exit 1 ;;
 esac
 dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM
-echo "Getting Mycelium from your own queue..." >&2
+echo "Getting Mycelium from your hub..." >&2
 curl -fSk --progress-bar -o "$dir/myce" "` + origin + RouteProgram + `?os=$os&arch=$arch" || {
   echo "Couldn't get it from ` + origin + `. Check that both computers are on the same network, then run the line again." >&2; exit 1; }
 got=$( (sha256sum "$dir/myce" 2>/dev/null || shasum -a 256 "$dir/myce") | cut -d ' ' -f 1)
 [ "$got" = "$sum" ] || { echo "The download didn't arrive whole. Run the line again." >&2; exit 1; }
 chmod 700 "$dir/myce"
+"$dir/myce" version >/dev/null 2>&1 || { echo "Your hub's program doesn't run on this system, which may be older." >&2; build "$@"; }
 case ${1-} in [0-9]*) set -- --code "$@" ;; esac
 "$dir/myce" attach --queue ` + origin + ` "$@"
 }

@@ -41,7 +41,7 @@ func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, s
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	exe := filepath.Join(t.TempDir(), "myce")
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"ran: $*\"\n"), 0o755); err != nil {
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n[ \"$1\" = version ] && exit ${BROKEN:-0}\necho \"ran: $*\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
@@ -126,6 +126,11 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	if out, err := run(line); err != nil || !strings.Contains(out, "ran: attach --queue "+srv.URL+" --code "+code) {
 		t.Fatalf("%v\n%s", err, out)
 	}
+	t.Setenv("BROKEN", "1")
+	if out, err := run(line); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "./myce attach --queue "+srv.URL+" --code "+code) {
+		t.Fatalf("a program that can't run here: %v\n%s", err, out)
+	}
+	t.Setenv("BROKEN", "0")
 	// Another queue at that address, which can't have the key, runs nothing.
 	key := regexp.MustCompile(`sha256//[^']+`).FindString(line)
 	if out, _ := run(strings.Replace(line, key, "sha256//"+strings.Repeat("A", 43)+"=", 1)); strings.Contains(out, "ran:") {
