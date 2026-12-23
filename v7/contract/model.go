@@ -1229,6 +1229,7 @@ func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Tim
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
+	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`

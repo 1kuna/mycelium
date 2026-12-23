@@ -2232,6 +2232,7 @@ func TestGPUWorkWaitsForItsServer(t *testing.T) {
 	}{
 		{"small GPU job", func(j *truth) { onGPU(j, "cuda", 0) }, true},
 		{"model server", func(j *truth) { onGPU(j, "cuda", 0).v.Class = "interactive" }, false},
+		{"job that lost its servers", func(j *truth) { onGPU(j, "cuda", 0).v.NoGPUServer = true }, false},
 		{"no GPU", func(*truth) {}, false},
 	} {
 		m := box("a", 20, 121, "linux", card)

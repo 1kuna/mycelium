@@ -1398,9 +1398,6 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt && !q.legacyPlacement {
 			outcome = sidecarOutcome(j, a, &r)
 		}
-		if outcome == contract.OutcomeHostFault && r.Cause != nil && r.Cause.Code == contract.CauseGPUServerLost {
-			j.GPUServerLosses++
-		}
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled

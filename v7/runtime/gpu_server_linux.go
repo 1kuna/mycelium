@@ -90,12 +90,7 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 	root := filepath.Join(r.cfg.StateRoot, "gpu") // short: a socket path holds 107 bytes
 	endLeftGPUServers(slice, root)
 	missing, told := false, ""
-	for wait := time.Second; ; {
-		s, err := startGPUServer(ctx, tool, slice, root)
-		if ctx.Err() != nil {
-			s.end()
-			return
-		}
+	settle := func(s *gpuServer, err error) {
 		var extra *gpuServer
 		g.set(func() {
 			g.trying, g.failed = false, err
@@ -110,14 +105,43 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 			missing = now
 			changed()
 		}
-		if err != nil {
-			most, effect := gpuServerRetry, "so GPU jobs start without one"
+		if err == nil {
+			told = ""
+		} else if err.Error() != told {
+			told = err.Error()
+			effect := "so GPU jobs start without one"
 			if errors.Is(err, errNoGPUBlock) {
-				most, effect = 10*time.Second, "so new GPU jobs wait"
+				effect = "so new GPU jobs wait"
 			}
-			if err.Error() != told {
-				told = err.Error()
-				log.Printf("worker: no GPU server for the next job, %s; trying again: %v", effect, err)
+			log.Printf("worker: no GPU server for the next job, %s; trying again: %v", effect, err)
+		}
+	}
+	for wait := time.Second; ; {
+		var s *gpuServer
+		var err error
+		tried := make(chan struct{})
+		go func() { defer close(tried); s, err = startGPUServer(ctx, tool, slice, root) }()
+		select {
+		case <-tried:
+		case <-time.After(gpuServerStart + 2*drainPatience):
+			// The driver holds on to the control program, which nothing can
+			// end. Jobs don't wait with it, nor does a worker that stops.
+			settle(nil, fmt.Errorf("%s does not end", gpuServerCommand))
+			select {
+			case <-tried:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			s.end()
+			return
+		}
+		settle(s, err)
+		if err != nil {
+			most := gpuServerRetry
+			if errors.Is(err, errNoGPUBlock) {
+				most = 10 * time.Second
 			}
 			wait = min(wait, most)
 			select {
@@ -127,7 +151,7 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 			}
 			wait *= 2
 		} else {
-			wait, told = time.Second, ""
+			wait = time.Second
 		}
 		if !g.await(ctx, func() bool { return g.spare == nil }) {
 			return
@@ -212,8 +236,18 @@ func startGPUServer(ctx context.Context, tool, slice, root string) (_ *gpuServer
 		return nil, err
 	}
 	s := &gpuServer{dir: dir, group: &cgroupGroup{path: filepath.Join(slice, gpuServerGroup+filepath.Base(dir))}}
+	// A server may write why it can't start at any moment up to its end, so
+	// only what its log says after a failure tells whether jobs must wait.
+	report := func() string {
+		text, _ := os.ReadFile(filepath.Join(dir, "server.log"))
+		return string(text)
+	}
+	const refused = "Failed to start"
 	defer func() {
 		if err != nil {
+			if strings.Contains(report(), refused+" : out of memory") {
+				err = errNoGPUBlock
+			}
 			s.end()
 		}
 	}()
@@ -260,16 +294,13 @@ func startGPUServer(ctx context.Context, tool, slice, root string) (_ *gpuServer
 	}
 	var pid string
 	for {
-		text, _ := os.ReadFile(filepath.Join(dir, "server.log"))
 		switch listed := query("get_server_list"); {
-		case strings.Contains(string(text), "Failed to start : out of memory"):
-			return nil, errNoGPUBlock
 		case listed != "" && strings.EqualFold(query("get_server_status "+listed), "ACTIVE"):
 			return s, nil
 		case ctx.Err() != nil:
-			return nil, fmt.Errorf("its server was not ready after %s: %.500s", gpuServerStart, text)
-		case listed == "" && (pid != "" || strings.Contains(string(text), "Failed to start")):
-			return nil, fmt.Errorf("its server ended: %.500s", text)
+			return nil, fmt.Errorf("its server was not ready after %s: %.500s", gpuServerStart, report())
+		case listed == "" && pid != "" || strings.Contains(report(), refused):
+			return nil, fmt.Errorf("its server ended: %.500s", report())
 		default:
 			pid = listed
 		}
@@ -369,17 +400,22 @@ func (s *gpuServer) end() {
 	if s == nil {
 		return
 	}
-	err := s.group.kill()
-	if errors.Is(err, errDrainBlocked) {
-		go func() {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		err := s.group.kill()
+		for errors.Is(err, errDrainBlocked) {
 			time.Sleep(capPeriod)
-			s.end()
-		}()
-		return
+			err = s.group.kill()
+		}
+		if err != nil {
+			log.Printf("worker: end the GPU server in %s: %v", s.group.path, err)
+		}
+		s.group.close()
+		os.RemoveAll(s.dir)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(drainPatience):
 	}
-	if err != nil {
-		log.Printf("worker: end the GPU server in %s: %v", s.group.path, err)
-	}
-	s.group.close()
-	os.RemoveAll(s.dir)
 }

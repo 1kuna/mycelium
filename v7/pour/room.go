@@ -734,7 +734,7 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 
 // noServer says whether r would find no GPU server to start on.
 func (m *machine) noServer(r *route) bool {
-	return m.noSpare && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
+	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
 // bare is the RAM that is free without freeing any cache.

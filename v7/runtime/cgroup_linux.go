@@ -563,10 +563,11 @@ func (g *cgroupGroup) thaw(background bool) error {
 }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
-		return nil
+	err := g.write("cgroup.kill", "1")
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
+		return nil // removed already, which the kernel allows only once it is empty
 	}
-	if err := g.write("cgroup.kill", "1"); err != nil {
+	if err != nil {
 		return err
 	}
 	return g.waitKilled(statFields)

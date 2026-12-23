@@ -1208,6 +1208,23 @@ When custody cannot transfer, the worker upgrades after its obligations clear.
 If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 
+A GPU host with shared RAM hands a GPU job back while it has no GPU server for
+it ([spec](v7/spec.md)). A queue from before that change keeps sending the job
+again, so the queue must run the new release before any worker does. The deploy
+command keeps this order. If you ship a release without GPU servers later, the
+queue also goes first, so these repeats last until that host's worker follows.
+
+A worker without GPU servers doesn't clear one that its predecessor left. After
+such a release, look for one on the host as the worker's user:
+
+```sh
+find /sys/fs/cgroup -type d -name 'gpu-server-*'
+```
+
+Each folder listed holds a spare server that no job uses. End it with
+`echo 1 > FOLDER/cgroup.kill`, then `rmdir FOLDER`. Leave other
+`nvidia-cuda-mps` processes alone: they belong to running jobs.
+
 Read `machines[].inventory.binary_sha256` and `worker_service` in
 `myce status --sections machines`. Check `fresh` and `silent` before treating
 a report as current. Older workers have unknown service status until they

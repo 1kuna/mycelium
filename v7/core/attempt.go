@@ -82,6 +82,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j == nil {
 		return
 	}
+	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGPUServerLost {
+		j.GPUServerLosses++
+	}
 	if cause != nil {
 		var blocker, refusal string
 		switch cause.Code {

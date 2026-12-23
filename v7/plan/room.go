@@ -837,7 +837,7 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 
 // noServer says whether r would find no GPU server to start on at d.
 func (m *machine) noServer(d *device, r *route) bool {
-	return d.d.UnifiedCUDA() && contract.UsesGPUServer(r.j.v.Class, r.wholeDev) &&
+	return d.d.UnifiedCUDA() && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.wholeDev) &&
 		slices.ContainsFunc(m.v.Sample.Pools, func(p contract.Pool) bool { return p.NoGPUServer })
 }
 

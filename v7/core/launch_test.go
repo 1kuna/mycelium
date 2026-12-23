@@ -712,6 +712,11 @@ func TestLostGPUServerTriesAgain(t *testing.T) {
 			t.Fatalf("try %d: %+v", i, d)
 		}
 		ref := d.Ref
+		if i == 0 { // lost by the extension check before the job
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "qualification", Class: "host", Code: code}})
+			continue
+		}
 		e.checkin("m1", "s1", running(ref))
 		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
 			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}))

@@ -472,6 +472,24 @@ func TestMemory(t *testing.T) {
 			}
 			m.noGPUServer = false
 			f.until("the GPU job starts", m.runsAny(card.ID))
+
+			// After losing two servers it doesn't wait for a third.
+			for losses := range 2 {
+				a := m.attempt(card.ID)
+				err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				a.phase = contract.PhaseExited
+				m.mu.Unlock()
+				m.noGPUServer = losses == 1
+				f.until("the GPU job starts again", m.runsAny(card.ID))
+			}
+			if got := f.job(card.ID).Attempt; got != 3 {
+				t.Fatalf("attempt %d", got)
+			}
 		})
 	}
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {

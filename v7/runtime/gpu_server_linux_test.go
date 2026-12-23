@@ -26,8 +26,11 @@ fi
 read command
 case $command in
 start_server*) if [ "$mode" = full ]; then echo "Failed to start : out of memory" >server.log; else echo "Any text" >server.log; fi ;;
-get_server_list) echo 61 ;;
-"get_server_status 61") if [ "$mode" = hangs ]; then echo INITIALIZING; else echo ACTIVE; fi ;;
+get_server_list)
+	if [ "$mode" != late ]; then echo 61
+	elif [ -e listed ]; then echo "Failed to start : out of memory" >server.log
+	else touch listed; echo 61; fi ;;
+"get_server_status 61") if [ -n "$mode" ]; then echo INITIALIZING; else echo ACTIVE; fi ;;
 esac
 `
 
@@ -148,6 +151,14 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 	} {
 		p := start(t, r, launch(tc.script)).(*process)
 		if tc.adopt {
+			// The worker that started it is gone by then. Here it lives on, so
+			// only the plan the next one reads leads to the server.
+			moved := t.TempDir()
+			plan, err := os.ReadFile(planPath(p.plan.Dirs.Root))
+			if err = errors.Join(err, os.Rename(filepath.Join(p.plan.GPUServer, gpuServerProcesses), filepath.Join(moved, gpuServerProcesses)),
+				os.WriteFile(planPath(p.plan.Dirs.Root), []byte(strings.ReplaceAll(string(plan), p.plan.GPUServer, moved)), 0o600)); err != nil {
+				t.Fatal(err)
+			}
 			q, err := New(Config{Slice: testSlice()}).(*Runner).Adopt(t.Context(), p.Custody(), nil, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -162,15 +173,18 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 	ready(true)
 
 	// With no block of RAM left the last server still serves a job. The next
-	// job is handed back until one starts again.
-	mode("full")
-	start(t, r, launch("sleep 60"))
-	ready(false)
-	if _, err := r.Start(t.Context(), launch("true")); !errors.Is(err, contract.ErrNoGPUServer) || !r.GPUServerMissing() {
-		t.Fatalf("start without a server: %v", err)
+	// job is handed back until one starts again, also when the server says why
+	// only as it ends.
+	for _, full := range []string{"full", "late"} {
+		mode(full)
+		start(t, r, launch("sleep 60"))
+		ready(false)
+		if _, err := r.Start(t.Context(), launch("true")); !errors.Is(err, contract.ErrNoGPUServer) || !r.GPUServerMissing() {
+			t.Fatalf("%s: start without a server: %v", full, err)
+		}
+		mode("")
+		ready(true)
 	}
-	mode("")
-	ready(true)
 	if exit := waitExitOf(t, start(t, r, launch(`[ -e "$CUDA_MPS_PIPE_DIRECTORY/server.log" ]`))); exit.Code != 0 {
 		t.Fatalf("the job was not pointed at its server: %+v", exit)
 	}
