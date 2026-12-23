@@ -419,7 +419,14 @@ func (p *pass) leavers(j *job, r *route) []leave {
 
 func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	l := leave{h: h}
-	if h.leaves || h.stuck || h.j == nil || h.j == j {
+	if h.leaves || h.stuck {
+		return l, false
+	}
+	if h.a != nil && h.a.Trial { // even of a job that has since finished
+		l.free = true
+		return l, true
+	}
+	if h.j == nil || h.j == j {
 		return l, false
 	}
 	if h.a == nil { // started a moment ago in this pass: it can still go elsewhere
@@ -432,10 +439,6 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
-		return l, true
-	}
-	if h.a.Trial {
-		l.free = true
 		return l, true
 	}
 	restart := h.a.Resumable || h.a.CanMove != "" || h.j.v.Preemptible
@@ -488,7 +491,25 @@ func (p *pass) there(h *hold, to choice) time.Duration {
 	kept, whole := max(0, p.now.Sub(h.start))-p.loss(h), max(1, h.end.Sub(h.start))
 	left := 1 - min(1, float64(kept)/float64(whole))
 	longer := max(1, float64(whole)/float64(max(1, h.r.run)))
-	return p.grace(h.a, h.j) + to.r.ready + time.Duration(min(left*longer*float64(to.finish-to.r.ready), float64(contract.Unknown)/4))
+	leave := p.grace(h.a, h.j)
+	if h.a.CanMove == contract.MoveProgram {
+		leave = carrying(h, to)
+	}
+	return leave + to.r.ready + time.Duration(min(left*longer*float64(to.finish-to.r.ready), float64(contract.Unknown)/4))
+}
+
+// carrying is how long a frozen program is on its way: freezing and thawing
+// it, packing its memory, and sending that to the file store and on. The
+// first two were measured between a Mac and a Linux machine and hardly
+// depend on either; the links are measured per machine. A link nothing has
+// crossed yet has no price, so nothing is sent over it.
+func carrying(h *hold, to choice) time.Duration {
+	size := float64(max(0, h.need["ram"]))
+	from, there := h.r.est.FetchRate, to.r.est.FetchRate
+	if from <= 0 || there <= 0 {
+		return contract.Unknown / 4
+	}
+	return 4*time.Second + time.Duration((size/(1<<30)*3+size/from+size/there)*float64(time.Second))
 }
 
 // elsewhere is the best place other than its own cards for h to run now.
@@ -781,8 +802,9 @@ func (p *pass) pausedCores(h *hold) float64 {
 	return 0
 }
 
-// try runs forms nobody has proven yet, on room nothing else wants. Jobs
-// still waiting come first, since for them the answer matters now.
+// try runs forms nobody has proven yet, on machines no waiting job can use
+// as it is. What a trial proves pays off only when the same work comes again,
+// so it takes the work that recurs, shortest first, and each form once.
 func (p *pass) try() {
 	key := func(j *job, v *contract.Variant, m *machine) string {
 		return j.v.Project + "\x00" + string(j.v.Work) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
@@ -795,29 +817,48 @@ func (p *pass) try() {
 			}
 		}
 	}
-	order := slices.Clone(p.waiting)
+	again := map[contract.WorkKey]float64{} // runs seen and jobs here
+	var order []*job
 	for i := range p.s.Jobs {
-		if j := p.jobs[p.s.Jobs[i].ID]; j.v.State != contract.StateQueued && j.v.State != contract.StatePaused {
+		j := p.jobs[p.s.Jobs[i].ID]
+		again[j.v.Work]++
+		for _, e := range j.v.Estimates {
+			again[j.v.Work] = max(again[j.v.Work], 1+e.Samples)
+		}
+		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check || v.Target.OS == "linux" }) {
 			order = append(order, j)
 		}
 	}
-	slices.SortStableFunc(order, func(a, b *job) int {
-		return cmp.Or(falseFirst(a.v.State != contract.StateQueued || a.start != nil, b.v.State != contract.StateQueued || b.start != nil), b.v.Queued.Compare(a.v.Queued))
-	})
+	slices.SortStableFunc(order, func(a, b *job) int { return cmp.Compare(p.lasts(a), p.lasts(b)) })
+	wanted := map[*machine]bool{}
+	for _, m := range p.machines {
+		wanted[m] = m.block != nil || slices.ContainsFunc(p.waiting, func(j *job) bool {
+			if j.start != nil || !j.v.Ready || j.v.Reason != nil {
+				return false
+			}
+			for vi := range j.v.Variants {
+				if r := p.route(j, vi, m); r.never == "" && !r.trial {
+					return true
+				}
+			}
+			return false
+		})
+	}
 	for _, j := range order {
-		if !slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check || v.Target.OS == "linux" }) {
+		if again[j.v.Work] < 2 {
 			continue
 		}
 		var now []choice
 		for _, r := range p.routes(j) {
-			if r.never == "" && r.trial && r.block == nil && r.missing == nil && !trying[key(j, r.v, r.m)] {
-				on := *r
-				lowest := *j
-				lowest.tier = trialTier
-				on.j = &lowest
-				if c, ok := p.canStart(&on); ok && !c.back {
-					now = append(now, c)
-				}
+			if wanted[r.m] || r.never != "" || !r.trial || r.block != nil || r.missing != nil || r.squeezed || trying[key(j, r.v, r.m)] {
+				continue
+			}
+			on := *r
+			lowest := *j
+			lowest.tier = trialTier
+			on.j = &lowest
+			if c, ok := p.canStart(&on); ok && !c.back {
+				now = append(now, c)
 			}
 		}
 		if c := pick(now); c.r != nil {
@@ -829,3 +870,5 @@ func (p *pass) try() {
 		}
 	}
 }
+
+func (p *pass) lasts(j *job) time.Duration { return cmp.Or(j.usual, p.typical.run) }

@@ -158,6 +158,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
 	}
+	if v.Form != nil && tried(r.est.HostSource) {
+		p.sizeLike(r, lane)
+	}
 	r.ram = clamp(r.est.PeakHost)
 	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
@@ -229,6 +232,37 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return why
 	}
 	return failedCheck(r.j.v, v)
+}
+
+// sizeLike sizes a derived form by what the job has used in the form it was
+// written in: the same program holds the same data. On unified memory the
+// GPU's part comes out of RAM.
+func (p *pass) sizeLike(r *route, lane contract.ExecutionLane) {
+	measured := func(s contract.MemorySource) bool {
+		return s == contract.MemoryLearned || s == contract.MemorySibling || s == contract.MemoryDoubled
+	}
+	var host, card uint64
+	for k, e := range r.j.v.Estimates {
+		if k.Variant >= len(r.j.v.Variants) || r.j.v.Variants[k.Variant].Form != nil {
+			continue
+		}
+		if measured(e.HostSource) {
+			host = max(host, e.PeakHost)
+		}
+		if measured(e.CardSource) {
+			card = max(card, e.PeakCard)
+		}
+	}
+	unified := lane.Kind.MemoryLayout == "unified"
+	if unified {
+		host = contract.AddBytes(host, card)
+	}
+	if host > 0 {
+		r.est.PeakHost, r.est.HostSource = host, contract.MemorySibling
+	}
+	if card > 0 && !unified && r.v.Cards > 0 {
+		r.est.PeakCard, r.est.CardSource = card, contract.MemorySibling
+	}
 }
 
 // fitsEmpty reports a card set this job may use, whatever is on it now.

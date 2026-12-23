@@ -952,6 +952,7 @@ type Estimate struct {
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+	FetchRate    float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
 	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
 	Refused string `json:"refused,omitempty"` // why this form can never run this work here
@@ -1665,6 +1666,22 @@ type IdleSlot struct {
 // Planner is the pure placement function (package plan).
 type Planner interface {
 	Plan(s Snapshot) Plan
+}
+
+// Deliverer is a planner that also rechecks its own grants.
+type Deliverer interface {
+	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
+}
+
+// Delivery tests planned starts and builds, in grant order, against the
+// check-in that would deliver them, and charges those that still fit.
+type Delivery interface {
+	IncludePeer(MachineView)
+	ReservePeer(Start)
+	Check(Start) (lacks string, disk bool)
+	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
+	CanStage(j JobView, recipe string) bool
+	AdmitPreparation(openings []string, recipe string, disk uint64) bool
 }
 
 func itoa(n int) string {

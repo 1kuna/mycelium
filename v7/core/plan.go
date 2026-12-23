@@ -279,6 +279,9 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		v.ForecastStart = a.ForecastStart
 	}
 	v.CanPause, v.Paused, v.CanMove, v.StaysWhy = a.CanPause, a.Phase == contract.PhaseFrozen, a.CanMove, a.StaysWhy
+	for _, source := range a.MemorySources {
+		v.Guessed = v.Guessed || source == contract.MemoryGuess
+	}
 	if a.Stop != nil {
 		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
