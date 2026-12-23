@@ -676,13 +676,11 @@ func (w *worker) recover(ctx context.Context) error {
 				}
 			}
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
-			// A tree frozen for an owner who has since left would stay stopped:
-			// thaw it, and the next sample freezes it again if they are here.
-			if err := proc.Thaw(false); err != nil {
-				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
-			}
+			a.unsure = true       // backgroundRule sets its priority again, without this lock
+			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
-				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
 			}
 		}
 		// The record on disk already names this attempt; rewriting it only

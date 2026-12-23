@@ -105,6 +105,7 @@ func (p *process) Terminate() error           { return p.control("terminate", fa
 func (p *process) Kill() error                { return p.control("kill", false) }
 func (p *process) Freeze() error              { return p.control("freeze", false) }
 func (p *process) Thaw(background bool) error { return p.control("thaw", background) }
+func (p *process) Background(on bool) error   { return p.control("background", on) }
 
 func (p *process) watch(logs io.Writer, from int64) {
 	drain := make(chan struct{})

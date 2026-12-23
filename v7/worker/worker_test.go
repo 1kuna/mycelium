@@ -1313,6 +1313,9 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	p := h.runner.proc(0)
 	for _, here := range []bool{true, false} {
+		p.mu.Lock()
+		p.failBackground = 2 // one failed change once left a job there for good
+		p.mu.Unlock()
 		h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = here })
 		h.cycle()
 		h.until(func() bool { _, _, _, background := p.state(); return background == here }, false)
@@ -1374,6 +1377,13 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	background()
 	run("render", "production", 2)
 	background("b", "c", "d") // the render, the GPU job and a fill four cores
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 7 // an idle fast core helps nobody
+	h.w.mu.Unlock()
+	background()
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 4
+	h.w.mu.Unlock()
 	cpu["render"] = 0.1
 	background() // it waits for something: the others may have the cores
 	cpu["render"] = 2
@@ -1388,6 +1398,46 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	h.until(func() bool {
 		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
 	}, false)
+}
+
+// The time a job waits for a processor is not its own, also across a restart:
+// the next worker has a limit to set before it has a reading, and a Mac's
+// counts start again. Nor does it know what priority the last one left.
+func TestRestartKeepsWaitingOutOfTheTimeLimit(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	waited := func(d time.Duration) {
+		h.prober.set(func(s *contract.Sample) {
+			s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Waited: d, Clean: true}}
+		})
+		h.cycle()
+	}
+	live := h.runner.proc(0)
+	ended := func() bool { term, killed, _, _ := live.state(); return term+killed > 0 }
+	waited(50 * time.Minute)
+	h.clock.Advance(70 * time.Minute) // 20 of them its own
+	waited(50 * time.Minute)
+	if ended() {
+		t.Fatal("stopped before the restart")
+	}
+	live.mu.Lock()
+	live.background = true
+	live.mu.Unlock()
+	h.runner.adopt[ref1] = live
+	h.restart()
+	h.cycle()
+	h.until(func() bool { _, _, _, background := live.state(); return !background }, false)
+	for range 3 {
+		waited(0)
+	}
+	if ended() {
+		t.Fatal("the restart ended a job 20 minutes into its hour")
+	}
+	h.clock.Advance(41 * time.Minute)
+	waited(0)
+	h.until(ended, false)
 }
 
 // Off is the owner's, not the queue's: a laptop away from the fleet still

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,7 +37,16 @@ const (
 type cgroupGroup struct {
 	path string
 	fd   *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+
+	mu      sync.Mutex
+	tasks   map[int]taskTime // as last read
+	tasksAt float64          // the group's CPU seconds then
+	pressed time.Duration    // how long any of them had waited then
+	delayed float64          // seconds they waited for a processor, all together
 }
+
+// taskTime is what a task ran, and waited for a processor, in nanoseconds.
+type taskTime struct{ ran, waited int64 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
@@ -461,8 +471,12 @@ func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool)
 const mostWeight = 10000 // the kernel's limit
 
 // cpuWeight is the share, for each core the work uses: one core where nothing
-// says.
+// says. All work that someone waits on counts the same here: a model that
+// answers a person needs little, but at once.
 func cpuWeight(share int, cores float64) int {
+	if share >= contract.Share("interactive", "low") {
+		share = contract.Share("production", "low")
+	}
 	return max(1, min(mostWeight, int(float64(max(1, share))*cmp.Or(cores, 1)+0.5)))
 }
 
@@ -563,6 +577,8 @@ func (g *cgroupGroup) thaw(bool) error {
 	return g.write("cgroup.freeze", "0")
 }
 
+func (g *cgroupGroup) background(bool) error { return nil }
+
 func (g *cgroupGroup) kill() error {
 	if _, err := os.Stat(g.path); os.IsNotExist(err) {
 		return nil
@@ -617,10 +633,47 @@ func (g *cgroupGroup) usage() (usage, error) {
 	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
+	u.runnable = u.cpu + g.delays(u.cpu)
 	if _, ok := st["kernel"]; !ok {
 		return u, fmt.Errorf("runtime: memory.stat has no kernel counter")
 	}
 	return u, nil
+}
+
+// delays adds up how long the tasks of a group waited for a processor. The
+// kernel keeps that for each task and forgets it when the task ends, so those
+// that ended count like the ones still there. It looks at them only when any
+// has waited since the last time.
+func (g *cgroupGroup) delays(cpu float64) float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	pressed := groupPressure(g.path, "cpu", "some")
+	if g.tasks != nil && pressed == g.pressed {
+		return g.delayed
+	}
+	tids, _ := g.pids("cgroup.threads")
+	now, ran, waited := make(map[int]taskTime, len(tids)), int64(0), int64(0)
+	for _, tid := range tids {
+		t, ok := readTaskTime(tid)
+		if !ok {
+			continue
+		}
+		last := g.tasks[tid]
+		if t.ran < last.ran {
+			last = taskTime{} // another task with its number
+		}
+		now[tid] = t
+		ran, waited = ran+t.ran-last.ran, waited+t.waited-last.waited
+	}
+	if g.tasks != nil {
+		all := float64(waited) / 1e9
+		if ran > 0 {
+			all = max(all, float64(waited)/float64(ran)*(cpu-g.tasksAt))
+		}
+		g.delayed += all
+	}
+	g.tasks, g.tasksAt, g.pressed = now, cpu, pressed
+	return g.delayed
 }
 
 // HostDiskBytes counts every byte moved on the host's physical disks.

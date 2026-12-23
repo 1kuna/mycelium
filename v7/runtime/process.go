@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -48,7 +49,8 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error // success proves no member remains
+	background(bool) error // the same without resuming anything
+	kill() error           // success proves no member remains
 	usage() (usage, error)
 	peak() uint64    // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool // the kernel enforces the attempt's memory cap
@@ -211,10 +213,21 @@ func (p *process) Kill() error {
 func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
 
 func (p *process) Thaw(background bool) error {
+	return p.giveWay(background, p.g.thaw)
+}
+
+// Background changes the priority alone: what the job itself has paused stays
+// so.
+func (p *process) Background(background bool) error {
+	return p.giveWay(background, p.g.background)
+}
+
+func (p *process) giveWay(background bool, change func(bool) error) error {
+	err := change(background || p.plan.Background)
 	p.mu.Lock()
-	p.gaveWay = background
+	p.gaveWay = background || err != nil // part of it may still be there
 	p.mu.Unlock()
-	return custodyError(p.g.thaw(background || p.plan.Background))
+	return custodyError(err)
 }
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
@@ -315,13 +328,14 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 
 // wait adds the time since the last reading in which the tree stood still for
 // want of a processor. Of n threads that could run at once, each one's wait
-// holds up only its own part. In the background it gets what others leave on
-// the slowest cores, so none of that time counts as its own.
+// holds up only its own part, and more threads than there are processors wait
+// for each other. In the background it gets what others leave on the slowest
+// cores, so none of that time counts as its own.
 func (p *process) wait(use usage, now time.Time) {
 	if took := now.Sub(p.readAt).Seconds(); !p.readAt.IsZero() && took > 0 {
-		ready := max(0, use.runnable-p.read.runnable)
-		short := max(0, ready-(use.cpu-p.read.cpu)) / max(1, ready/took)
-		if p.gaveWay {
+		ready, most := max(0, use.runnable-p.read.runnable), float64(runtime.NumCPU())*took
+		short := (min(ready, most) - (use.cpu - p.read.cpu)) / max(1, min(ready, most)/took)
+		if short = max(short, (use.waited - p.read.waited).Seconds()); p.gaveWay {
 			short = ready
 		}
 		p.waited += time.Duration(min(short, took) * float64(time.Second))

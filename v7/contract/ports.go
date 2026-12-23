@@ -203,7 +203,7 @@ const ControlDiskWeight = 1000
 // its share. So a job keeps its share for its whole run, and what outranks it
 // takes first only while both are running.
 func Share(class, priority string) int {
-	shares := [...]int{250, 200, 150, 100, 75, 50, 5, 2, 1}
+	shares := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
 	return shares[JobTier(class, priority)]
 }
 
@@ -589,6 +589,7 @@ type Process interface {
 	Kill() error      // SIGKILL the whole tree, exact
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
+	Background(bool) error            // changes the priority alone, and resumes nothing
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
 	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }

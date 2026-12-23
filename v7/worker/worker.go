@@ -1644,6 +1644,11 @@ func (w *worker) applyLocked(s contract.Sample) {
 				}
 			}
 			if !incomplete {
+				r.Waited += a.waitedBefore
+				if now := s.At.Sub(a.rec.StartedAt); r.Waited-a.waitedKept > now/50 { // a crash forgets that much at most
+					a.waitedKept = r.Waited
+					go keepWaited(a.dirs, r.Waited)
+				}
 				r.Quiet = a.observeQuiet(s.At, r)
 				a.observeCores(s.At, r.CPUSeconds)
 			}

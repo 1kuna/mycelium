@@ -451,21 +451,29 @@ exit 4`)
 
 type thawProbe struct {
 	group
-	background bool
+	gaveWay bool
 }
 
 func (p *thawProbe) thaw(background bool) error {
-	p.background = background
+	p.gaveWay = background
 	return nil
 }
+
+func (p *thawProbe) background(background bool) error { return p.thaw(background) }
 
 // Adopted processes also use the launch plan saved by the first worker.
 func TestSharedHostThawPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
-		g := &thawProbe{background: !initial}
+		g := &thawProbe{gaveWay: !initial}
 		p := &process{g: g, plan: &plan{Background: initial}}
-		if err := p.Thaw(false); err != nil || g.background != initial {
-			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.background, err)
+		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(true); err != nil || !g.gaveWay {
+			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}
 }

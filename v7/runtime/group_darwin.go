@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -190,6 +191,19 @@ func (g *darwinUIDGroup) thaw(background bool) error {
 	return g.own(func(string, darwinJobLease) error {
 		return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
 	})
+}
+
+func (g *darwinUIDGroup) background(background bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	action := "foreground"
+	if background {
+		action = "background"
+	}
+	return g.own(func(string, darwinJobLease) error { return g.changeMembers(action) })
 }
 
 func (g *darwinUIDGroup) kill() error {
@@ -387,16 +401,18 @@ func darwinJobProcesses(action, rawUID string) error {
 		sig = syscall.SIGKILL
 	case "freeze":
 		sig = syscall.SIGSTOP
-	case "thaw", "thaw-background":
-		sig = syscall.SIGCONT
-	default:
-		return errors.New("invalid Darwin job process action")
-	}
-	if sig == syscall.SIGCONT {
-		return setTreeBackground(action == "thaw-background", func() ([]int, error) {
+	case "thaw", "thaw-background", "background", "foreground":
+		return setTreeBackground(strings.HasSuffix(action, "background"), func() ([]int, error) {
 			pids, _, err := darwinJobMembers(uid)
 			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
-		}, func(pid int) error { return syscall.Kill(pid, sig) })
+		}, func(pid int) error {
+			if strings.HasPrefix(action, "thaw") {
+				return syscall.Kill(pid, syscall.SIGCONT)
+			}
+			return nil
+		})
+	default:
+		return errors.New("invalid Darwin job process action")
 	}
 	seen := map[int]bool{os.Getpid(): true}
 	for {

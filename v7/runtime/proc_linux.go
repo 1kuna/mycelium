@@ -442,12 +442,14 @@ const clockTicks = 100
 // processWaited is how long the process's first thread has been ready to run
 // while other work had the processors; 0 where that can't be read.
 func processWaited(pid int) time.Duration {
-	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", pid)) // nanoseconds run, waited, and turns
-	if f := strings.Fields(string(data)); len(f) == 3 {
-		n, _ := strconv.ParseInt(f[1], 10, 64)
-		return time.Duration(n)
-	}
-	return 0
+	t, _ := readTaskTime(pid)
+	return time.Duration(t.waited)
+}
+
+func readTaskTime(tid int) (t taskTime, ok bool) {
+	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", tid)) // nanoseconds run, waited, and turns
+	_, err := fmt.Sscan(string(data), &t.ran, &t.waited)
+	return t, err == nil
 }
 
 // FastCores is 0: each job has its share of the processors for good.

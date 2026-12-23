@@ -560,7 +560,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for group, want := range map[string]string{
-		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 250", leaf: initial, install: "default 2",
+		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 120", leaf: initial, install: "default 2",
 	} {
 		path := filepath.Join(group, "io.weight")
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -568,7 +568,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		}
 	}
 	for group, want := range map[string]int{
-		slice: 100, queue: 100, worker: mostWeight, production: 500, leaf: 100, install: 2,
+		slice: 100, queue: 100, worker: mostWeight, production: 200, leaf: 100, install: 2,
 	} {
 		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
 		if n, _ := strconv.Atoi(string(got)); n != want {

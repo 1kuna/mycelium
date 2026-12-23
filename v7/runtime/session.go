@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"cmp"
 	"errors"
 	"runtime"
 	"strconv"
@@ -220,43 +221,42 @@ func (g *sessionGroup) thaw(background bool) error {
 	return setTreeBackground(background, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
 }
 
+func (g *sessionGroup) background(background bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return setTreeBackground(background, g.scan, func(int) error { return nil })
+}
+
 // setTreeBackground moves a tree into the background or out of it, and resumes
 // it. A process forked meanwhile starts with what its parent had before the
-// change. It would keep that for good, so this looks until two scans in a row
-// find none; a fork may be missing from the first.
+// change, and one that is becoming another program can lose the change. It
+// would keep that for good, so this looks until two scans in a row find none;
+// a fork may be missing from the first. That takes a few scans. The caller
+// holds the tree's lock, so after twenty it gives up and has to try again.
 func setTreeBackground(background bool, scan func() ([]int, error), resume func(int) error) error {
-	var first error
-	seen := map[int]bool{} // and whether it can't be changed
-	for clean := 0; clean < 2; clean++ {
+	var failed error
+	for clean, scans := 0, 0; clean < 2; clean, scans = clean+1, scans+1 {
+		if scans == 20 {
+			return errors.Join(failed, errors.New("runtime: a process of the job does not keep the priority it is given"))
+		}
 		pids, err := scan()
 		if err != nil {
-			return errors.Join(first, err)
+			return errors.Join(failed, err)
 		}
 		for _, pid := range pids {
-			failed, known := seen[pid]
-			is, err := inBackground(pid)
-			if known && (failed || err != nil || is == background) {
-				continue
-			}
-			if !known {
-				if err := resume(pid); err != nil && err != syscall.ESRCH && first == nil {
-					first = err
+			err := resume(pid)
+			if is, look := inBackground(pid); look != nil || is != background {
+				change := setBackground(pid, background)
+				if err = cmp.Or(err, change); look == nil && change == nil {
+					clean = -1
 				}
 			}
-			seen[pid] = false
-			if err == nil && is == background {
-				continue
-			}
-			clean = -1
-			if err := setBackground(pid, background); err != nil {
-				seen[pid] = true
-				if err != syscall.ESRCH && first == nil {
-					first = err
-				}
+			if err != nil && err != syscall.ESRCH && failed == nil {
+				failed = err
 			}
 		}
 	}
-	return first
+	return failed
 }
 
 type sessionDrain struct {

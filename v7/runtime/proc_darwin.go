@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"cmp"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"slices"
@@ -262,11 +264,12 @@ const (
 	prioDarwinBG      = 0x1000 // PRIO_DARWIN_BG: background band for CPU, I/O and GPU
 )
 
-// inBackground reads PROC_FLAG_DARWINBG and PROC_FLAG_EXT_DARWINBG, for which
-// getpriority only answers about its caller.
+// inBackground says whether setBackground put pid there (it reads
+// PROC_FLAG_EXT_DARWINBG: getpriority only answers about its caller). What a
+// process chose for itself is another flag, and nobody else can undo that.
 func inBackground(pid int) (bool, error) {
 	info, err := shortInfo(pid)
-	return info.Flags&0x18000 != 0, err
+	return info.Flags&0x10000 != 0, err
 }
 
 func setBackground(pid int, background bool) error {
@@ -324,12 +327,16 @@ func processWaited(pid int) time.Duration {
 	return time.Duration(max(0, u.runnable-u.cpu) * float64(time.Second))
 }
 
-// FastCores is how many performance cores this Mac has; all of them where
-// they are alike.
+// FastCores is how many cores this Mac has besides its efficiency cores. An M5
+// Pro has two fast kinds and none of those.
 func FastCores() float64 {
-	n, err := unix.SysctlUint32("hw.perflevel0.logicalcpu")
-	if err != nil {
-		return float64(runtime.NumCPU())
+	levels, _ := unix.SysctlUint32("hw.nperflevels")
+	fast := uint32(0)
+	for i := range levels {
+		if name, _ := unix.Sysctl(fmt.Sprintf("hw.perflevel%d.name", i)); name != "Efficiency" {
+			n, _ := unix.SysctlUint32(fmt.Sprintf("hw.perflevel%d.logicalcpu", i))
+			fast += n
+		}
 	}
-	return float64(n)
+	return cmp.Or(float64(fast), float64(runtime.NumCPU()))
 }

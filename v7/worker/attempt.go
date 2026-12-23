@@ -71,9 +71,12 @@ type attempt struct {
 	refusedRAM      *contract.RAMRetry
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
-	killing         bool // a stop has an outstanding drain
-	background      bool // the tree yields to the owner, or to what outranks it: see backgroundRule
-	changing        bool // it is on its way there, or back
+	killing         bool          // a stop has an outstanding drain
+	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
+	changing        bool          // it is on its way there, or back
+	unsure          bool          // the last change failed, or an earlier worker made it
+	waitedBefore    time.Duration // for a processor, under earlier workers
+	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64
 	coresAt, cpuAt  time.Time
 	cpu             float64
@@ -1458,6 +1461,10 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 				// The successor will publish from this same checkpoint directory.
 				<-a.pubDone
 			}
+			w.mu.Lock()
+			waited := a.reading.Waited
+			w.mu.Unlock()
+			keepWaited(a.dirs, waited)
 			return contract.Exit{}, false
 		}
 	}

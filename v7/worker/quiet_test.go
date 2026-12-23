@@ -17,6 +17,7 @@ func TestQuietTellsPollingFromSlowWork(t *testing.T) {
 		{"no signs at all", func(*signs) {}, time.Minute},
 		{"others have the processors", func(n *signs) { n.waited += time.Second }, 0},
 		{"a hundredth of its pace, and waiting for the rest", func(n *signs) { n.cpu, n.waited = n.cpu+0.01, n.waited+990*time.Millisecond }, 0},
+		{"others have the processors, read a moment later", func(n *signs) { n.waited += 1003 * time.Millisecond }, 0},
 		{"polling", func(n *signs) { n.cpu += 0.01 }, time.Minute},
 		{"slower computing", func(n *signs) { n.cpu += 0.1 }, 0},
 		{"disk only", func(n *signs) { n.disk++ }, 0},

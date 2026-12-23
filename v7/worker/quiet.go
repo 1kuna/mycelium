@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"os"
+	"path/filepath"
 	"time"
 
 	"mycelium/v7/contract"
@@ -36,12 +38,13 @@ func (q *quiet) observe(n signs) time.Duration {
 		q.first, q.last, q.since = n, n, n.at
 		return 0
 	}
-	took, waited := n.at.Sub(q.last.at).Seconds(), n.waited-q.last.waited
-	if took <= 0 {
+	between := n.at.Sub(q.last.at)
+	if between <= 0 {
 		return n.at.Sub(q.since)
 	}
+	waited := min(n.waited-q.last.waited, between) // that was read a moment later
 	q.since = q.since.Add(waited)
-	took = max(took-waited.Seconds(), 0.001)
+	took := max((between - waited).Seconds(), 0.001)
 	cpu := (n.cpu - q.last.cpu) / took
 	moved := n.disk != q.last.disk || n.devices != q.last.devices || n.output != q.last.output || !n.progress.Equal(q.last.progress) || n.save != q.last.save
 	if moved || cpu > 0 && cpu*20 >= q.pace {
@@ -70,4 +73,18 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 		n.save.Generation = max(n.save.Generation, a.checkpoint.Generation)
 	}
 	return a.quiet.observe(n)
+}
+
+// keepWaited leaves the next worker how long a job has waited for a processor,
+// which its wall time leaves out. Without it that limit comes sooner.
+func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {
+	if waited > 0 {
+		_ = os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte(waited.String()), 0o600)
+	}
+}
+
+func waitedBefore(dirs contract.AttemptDirs) time.Duration {
+	data, _ := os.ReadFile(filepath.Join(dirs.Root, "waited"))
+	d, _ := time.ParseDuration(string(data))
+	return d
 }

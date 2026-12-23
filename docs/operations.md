@@ -673,15 +673,15 @@ The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
 The worker unit delegates `io` (`Delegate=memory cpu io`).
 
-The same share, times the cores a job uses, is its `cpu.weight`. The worker's
-own control cgroup has the highest one there is, and a job asked to stop gets
+The same share, times the cores a job uses, is its `cpu.weight`, except that
+production and interactive work all count as 100 there. The worker's own control cgroup has the highest one there is, and a job asked to stop gets
 the share of urgent production, since someone waits for its room.
 
 | Work | Urgent | Normal | Low |
 | --- | ---: | ---: | ---: |
-| Production | 250 | 200 | 150 |
-| Interactive | 100 | 75 | 50 |
-| Ordinary | 5 | 2 | 1 |
+| Production | 120 | 110 | 100 |
+| Interactive | 60 | 40 | 20 |
+| Ordinary | 3 | 2 | 1 |
 
 A share divides the disk or processors only while others want them, so
 yielding work can still use all of an idle machine.

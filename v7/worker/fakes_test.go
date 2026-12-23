@@ -267,16 +267,17 @@ type fakeProc struct {
 	done chan contract.Exit
 	once sync.Once
 
-	mu         sync.Mutex
-	terminated int
-	killed     int
-	frozen     bool
-	background bool
-	thaws      int
-	treeExit   time.Time
-	started    time.Time
-	killHold   <-chan struct{} // test can withhold exact exit after a kill
-	verified   bool            // runtime has checked the live process identity
+	mu             sync.Mutex
+	terminated     int
+	killed         int
+	frozen         bool
+	background     bool
+	thaws          int
+	failBackground int // changes of priority that fail first
+	treeExit       time.Time
+	started        time.Time
+	killHold       <-chan struct{} // test can withhold exact exit after a kill
+	verified       bool            // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -330,6 +331,16 @@ func (p *fakeProc) Thaw(background bool) error {
 	p.frozen, p.background = false, background
 	p.thaws++
 	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Background(on bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failBackground > 0 {
+		p.failBackground--
+		return errors.New("process table busy")
+	}
+	p.background = on
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }

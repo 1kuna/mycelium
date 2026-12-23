@@ -253,19 +253,24 @@ func (w *worker) backgroundRule() {
 	here, outranked := w.ownerHere, w.outrankedLocked()
 	for _, a := range w.attempts {
 		want := here || outranked[a]
-		if !a.live() || a.changing || a.background == want {
+		if !a.live() || a.changing || a.background == want && !a.unsure {
 			continue
 		}
 		// It takes a look at every process of the tree. Check-ins go on.
-		a.background, a.changing = want, true
+		a.changing = true
 		go func() {
-			err := a.proc.Thaw(want)
+			err := a.proc.Background(want)
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			a.changing = false
-			if err != nil && a.live() {
-				log.Printf("worker: %v: priority: %v", a.ref, err)
+			a.changing, a.background = false, want
+			if err != nil { // the next reading tries again
+				if a.live() && !a.unsure {
+					log.Printf("worker: %v: priority: %v", a.ref, err)
+				}
+				a.unsure = true
+				return
 			}
+			a.unsure = false
 			w.backgroundRule() // it may be over by now
 		}()
 	}
@@ -316,7 +321,9 @@ func (w *worker) outrankedLocked() map[*attempt]bool {
 			line = append(line, a)
 		}
 	}
-	tier := func(a *attempt) int { return contract.JobTier(a.launch.Class, a.launch.Priority) }
+	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
+		return max(contract.JobTier(a.launch.Class, a.launch.Priority), contract.JobTier("interactive", "low"))
+	}
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))
 	})
