@@ -101,6 +101,7 @@ type PortableOptions struct {
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
 	Command, Outputs    []string
+	Name                string // job label, or empty for "command"
 	Lock                string // a root lock file, "none", or empty to detect
 	Project, GPU, Needs string
 	OS                  string // macos or linux, with an optional /ARCH
@@ -264,8 +265,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := e.validate(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	a := adapterFile{Project: cmd.Project, Entries: map[string]entry{"command": e}}
-	p, err := a.selectEntry("command", "")
+	name := cmp.Or(cmd.Name, "command")
+	a := adapterFile{Project: cmd.Project, Entries: map[string]entry{name: e}}
+	p, err := a.selectEntry(name, "")
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}

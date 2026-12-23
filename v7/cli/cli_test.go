@@ -1173,6 +1173,23 @@ fs.readFile('a' + name, cb)
 	if out, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py"); code != 0 || out == "" || out == defaultID {
 		t.Fatalf("edited source: %d %q %q", code, out, diagnostic)
 	}
+	// A name labels the project's job. Only --portable=false leaves the project out.
+	for _, tc := range []struct {
+		flag    string
+		project bool
+	}{{"--detach", true}, {"--portable=false", false}} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--name", "suite", "--id-only", tc.flag, "--", "python3", "measure.py")
+		f.mu.Lock()
+		var spec contract.Spec
+		err := json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec)
+		f.mu.Unlock()
+		if code != 0 || err != nil || spec.Name != "suite" || (len(spec.Files) > 0) != tc.project {
+			t.Fatalf("%s: %d %v %q %+v", tc.flag, code, err, diagnostic, spec)
+		}
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable=false", "--os", "macos", "--", "true"); code != 64 || !strings.Contains(diagnostic, "--portable=false") {
+		t.Fatalf("project option without the project: %d %q", code, diagnostic)
+	}
 	t.Run("bounded local hints", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)

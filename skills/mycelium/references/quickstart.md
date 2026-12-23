@@ -10,7 +10,8 @@ myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
 Outside a Git checkout, the command runs with the worker's installed tools in
-an empty directory. In a checkout, it runs the project as it is on disk.
+an empty directory. In a checkout, it runs the project as it is on disk. Add
+`--portable=false` for the empty directory there too.
 The CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
 set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a
 [single wait on several jobs](../t3-binding.md#wait-once-for-a-set-of-jobs).

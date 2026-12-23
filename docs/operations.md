@@ -221,7 +221,7 @@ a machine off, `myce host on HOST` turns it back on. See [status fields](status.
 ### 6. Run a first job
 
 ```sh
-./myce run --name hello -- echo hello
+./myce run --portable=false -- echo hello
 ./myce run --gpu cuda -- nvidia-smi
 ```
 

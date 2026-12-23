@@ -56,7 +56,7 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
-	portable := f.Bool("portable", false, "run the project as it is on disk with its own tools and lock")
+	portable := f.Bool("portable", false, "run the project as it is on disk with its own tools and lock (default inside a checkout; --portable=false runs the command in an empty directory)")
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
@@ -81,7 +81,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
-	name := f.String("name", "", "job name (default: command basename)")
+	name := f.String("name", "", "job label")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
 	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
@@ -117,8 +117,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
 	// In a checkout a command means the project in front of the caller, and
-	// the caller wants its answer. A named one-off keeps its empty directory.
-	plain := !useEntry && !*portable && *name == "" && author.InCheckout(ctx)
+	// the caller wants its answer. --portable=false is the one-off without it.
+	alone := isSet(f, "portable") && !*portable
+	plain := !useEntry && !isSet(f, "portable") && author.InCheckout(ctx)
 	if plain {
 		*portable = true
 		if !*resolve && !*qualify && !*detach && !*idOnly && !*waitFlag && !isSet(f, "notify") {
@@ -179,8 +180,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if *resumable && !*portable {
 		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
 	}
-	if *portable && (useEntry || *name != "") {
-		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
+	if *portable && alone {
+		return fail(exitUsage, "--portable=false runs the command without the project, so leave out --resolve, --needs, --lock, --os, --reference, --verified and --qualify")
+	}
+	if *portable && useEntry {
+		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter or --entry")
 	}
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
@@ -235,7 +239,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		// With --verified or --out, freeze the final job once. Its trials use
 		// the same bytes and never own the final submission receipt.
 		verifiedRun := *verified || *qualify && *outDir != ""
-		cmd := author.PortableOptions{Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
+		cmd := author.PortableOptions{Name: *name, Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{}}
 		var checked contract.WorkKey

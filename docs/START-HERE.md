@@ -11,8 +11,8 @@ Follow the [README quick start](../README.md#quick-start) to build `myce` and
 run a real CPU command and a command on fake GPU inventory. Continue from
 that checkout.
 
-Try your own command with `./myce dev -- ./myce run --name hello -- echo hello`.
-`--name` runs it alone, without sending this checkout. The
+Try your own command with `./myce dev -- ./myce run --portable=false -- echo hello`.
+`--portable=false` runs it alone, without sending this checkout. The
 temporary cluster needs no installed configuration.
 
 For a fresh project with an input file, its own command and an output folder,
