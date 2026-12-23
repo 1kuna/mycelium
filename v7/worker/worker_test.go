@@ -2079,7 +2079,7 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	}
 	h.prober.set(func(s *contract.Sample) {
 		s.FreeCPUs = 1
-		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
 	})
 	h.restart()
@@ -2557,6 +2557,22 @@ func TestCommandExitGuidance(t *testing.T) {
 			(c.want == "") != (cause.Reason == "") || !strings.Contains(cause.Reason, c.want) {
 			t.Fatalf("logs=%q want %q: %+v", c.log, c.want, cause)
 		}
+	}
+}
+
+// A job that crashed twice in production left no exit code, signal or log to
+// say how it ended.
+func TestCommandSignalIsReported(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 139, Signaled: true})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	r, _ := h.api.result()
+	if r.Outcome != contract.OutcomeJobFault || r.ExitCode != nil || r.Cause == nil || r.Cause.Class != "command_exit" ||
+		!strings.Contains(r.Cause.Reason, "signal 11 (segmentation fault)") {
+		t.Fatalf("signal lost from the result: %+v cause %+v", r, r.Cause)
 	}
 }
 
@@ -4275,6 +4291,7 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 				req.PrivateRoot = privateEnvironmentRoot(dirs)
 			}
 			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
+			h.w.attempts[ref1] = a
 			act, err := h.w.prepareEnvironment(a, req)
 			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
 				act.Key != "env" || len(envs.requests) != 2 {

@@ -81,7 +81,7 @@ func extensionInit(s stdio, args []string) error {
 	f.SetOutput(s.err)
 	name := f.String("name", "example", "extension name")
 	platform := f.String("gpu", "fake", "target backend (fake for laptop CPU smoke)")
-	if err := positionals(f, args, 1, "extension init [flags] NEW_FOLDER; see docs/extensions/AGENT-GUIDE.md"); err != nil {
+	if err := positionals(f, args, 1, "extension init [flags] NEW_FOLDER; see docs/adapter.md"); err != nil {
 		return err
 	}
 	folder := f.Arg(0)
@@ -114,7 +114,7 @@ func extensionInit(s stdio, args []string) error {
 			return err
 		}
 	}
-	fmt.Fprintf(s.out, "created %s; add app/locks, then extension check --static %s; docs/extensions/AGENT-GUIDE.md\n", folder, folder)
+	fmt.Fprintf(s.out, "created %s; add app/locks, then extension check --static %s; docs/adapter.md\n", folder, folder)
 	return nil
 }
 

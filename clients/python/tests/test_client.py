@@ -443,17 +443,17 @@ class CheckpointTests(unittest.TestCase):
 
     def test_cifs_mount_selection_and_unknown_mounts_keep_sync(self):
         from mycelium.checkpoint import _is_linux_cifs
-        mounts = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:1 / /mnt/verso\\040nas rw - cifs //nas/share rw\n3 2 8:2 / /mnt/verso\\040nas/local rw - ext4 /dev/local rw\n"
+        mounts = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:1 / /mnt/team\\040nas rw - cifs //nas/share rw\n3 2 8:2 / /mnt/team\\040nas/local rw - ext4 /dev/local rw\n"
         with patch("mycelium.checkpoint.sys.platform", "linux"):
             with patch("mycelium.checkpoint.Path.read_text", return_value=mounts):
-                self.assertTrue(_is_linux_cifs(Path("/mnt/verso nas/checkpoints")))
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas/local/checkpoints")))
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas-other/checkpoints")))
+                self.assertTrue(_is_linux_cifs(Path("/mnt/team nas/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas/local/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas-other/checkpoints")))
             ambiguous = "1 0 0:1 / /mnt rw - cifs //nas/share rw\n2 1 8:1 / /mnt rw - ext4 /dev/root rw\n"
             with patch("mycelium.checkpoint.Path.read_text", return_value=ambiguous):
                 self.assertFalse(_is_linux_cifs(Path("/mnt/checkpoints")))
             with patch("mycelium.checkpoint.Path.read_text", side_effect=OSError("unavailable")):
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas/checkpoints")))
         with tempfile.TemporaryDirectory() as folder:
             checkpoint = Checkpoint(folder)
             sync = os.fsync

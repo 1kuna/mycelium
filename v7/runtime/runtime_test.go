@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/testhost"
 )
 
 // The test binary doubles as the attempt supervisor and launcher (RunChild),
@@ -89,7 +90,7 @@ func TestMain(m *testing.M) {
 		json.NewEncoder(os.Stdout).Encode(proc.Custody())
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	os.Exit(testhost.Run(m))
 }
 
 // Stand in for sudo or bubblewrap at the actual exec boundary, before

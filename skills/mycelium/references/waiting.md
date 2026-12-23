@@ -143,7 +143,8 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** Check `exit_code`. With logging enabled, a
+- **Your command's exit:** Check `exit_code`. A command ended by a signal has
+  no exit code; the reason names the signal. With logging enabled, a
   failed command can include a hint about Python or Node imports, native
   libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
   A command that redirects its output can leave the log empty.

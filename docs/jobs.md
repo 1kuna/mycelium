@@ -289,11 +289,6 @@ can retry on accelerators on other eligible hosts. The recorded host stays
 excluded from accelerator placement for that job. Healthy cards on that host
 can still run other jobs. The quarantined device needs its own clearance.
 
-After a staging failure on one host, that host cools down for the job
-(`host_cooldown`, recorded in `host_avoidance`). Another eligible host can
-take it meanwhile, and after repeated stops placement prefers a ready
-alternative.
-
 ## Production stages and drains
 
 Queued production jobs, including stages waiting on `after:`, are protected

@@ -22,7 +22,7 @@ const slotName = "mycelium-test-slot"
 // lane is free.
 func Main(m *testing.M) int {
 	if os.Getenv("CI") == "true" {
-		return m.Run()
+		return Run(m)
 	}
 	flag.Parse()
 	threads := 1
@@ -46,7 +46,7 @@ func Main(m *testing.M) int {
 	}
 	defer lane.Close()
 	suiteSlot = lane
-	return m.Run()
+	return Run(m)
 }
 
 const wholePackageThreads = 3
@@ -108,15 +108,6 @@ func lockSlot(path string, nonblocking bool) (*os.File, error) {
 		}
 	}
 	return file, nil
-}
-
-func flock(fd, mode int) error {
-	for {
-		err := unix.Flock(fd, mode)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
 }
 
 func inheritedSlot(path, descriptor string) (*os.File, error) {
