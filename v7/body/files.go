@@ -4,9 +4,10 @@
 // (package one) or moved; both build on it.
 //
 // The machine lending itself (Serve) holds the token and the certificate and
-// passes bytes to the guest. The guest has no network, no disk and nothing of
-// the machine it runs on. Its one program is home's own myce, so both ends
-// of a connection are always the same version.
+// passes bytes to the guest. The guest has nothing of the machine it runs on
+// but what it is given: folders, a scratch disk or a network for one job (Own),
+// none of them for work that is spread. Its one program is home's own myce, so
+// both ends of a connection are always the same version.
 package body
 
 import (
