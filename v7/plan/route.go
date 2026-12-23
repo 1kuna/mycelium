@@ -13,7 +13,6 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
-	peers         int // predicted co-runners for a measured single-device route
 	residentBlock bool
 	failedSets    map[string]bool // exact collective checks at the selected width
 	verifiedSets  [][]string      // only these sets may start a verified multi-card job
@@ -541,57 +540,12 @@ func (m *machine) devicePeers(id string, gone gone) int {
 	return n
 }
 
-func (p *pass) priceDevice(r *route, g gone, start time.Time) {
+// onDevices takes the timing of the cards the route has now. Another set
+// may already have been tried on it.
+func (p *pass) onDevices(r *route) {
 	if len(r.est.Comparisons) != 0 {
-		// Another set may already have been tried on this route.
 		r.est = p.estimate(r.j, r.vi, r.m).OnDevices(r.devices)
-		r.peers = 0
 	}
-	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
-		return
-	}
-	if r.j.v.LegacyPlan || r.est.DeviceTiming.Solo <= 0 {
-		r.peers = r.m.devicePeers(r.devices[0], g)
-		r.est = deviceEstimate(r.est, r.peers)
-		return
-	}
-	command := start
-	if r.est.Setup != contract.Unknown {
-		command = start.Add(r.est.Setup)
-	}
-	var first time.Time
-	r.peers = 0
-	for _, h := range r.m.holders {
-		if g != nil && g(h) || !h.usesDevice(r.devices[0]) {
-			continue
-		}
-		r.peers++
-		if !h.end.IsZero() && !h.end.After(command) {
-			continue
-		}
-		if at := h.commandStart(command); first.IsZero() || at.Before(first) {
-			first = at
-		}
-	}
-	r.est = deviceEstimate(r.est, r.peers)
-	if r.est.Setup == contract.Unknown {
-		return
-	}
-	if first.IsZero() || !first.Before(command.Add(r.est.DeviceTiming.Solo)) {
-		r.est = deviceEstimate(r.est, 0)
-	} else if first.After(command) {
-		h := holder{start: command}
-		r.est = h.progress(r.est, first, true)
-	}
-}
-
-func deviceEstimate(e contract.Estimate, peers int) contract.Estimate {
-	if peers > 0 {
-		e.Duration, e.Spread = e.DeviceTiming.Shared, e.DeviceTiming.SharedSpread
-	} else {
-		e.Duration, e.Spread = e.DeviceTiming.Solo, e.DeviceTiming.SoloSpread
-	}
-	return e
 }
 
 // custodyBlock names the reservations a route needs released by their
@@ -780,11 +734,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
-		p.priceDevice(r, g, start)
+		p.onDevices(r)
 		return nil, true
 	}
 	r.devices = tried
-	p.priceDevice(r, g, start)
+	p.onDevices(r)
 	return first.refused, false
 }
 
@@ -797,7 +751,7 @@ type fenceCheck struct {
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
 func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
-	p.priceDevice(r, g, start)
+	p.onDevices(r)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {
@@ -827,7 +781,7 @@ func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
 		}
 		if !m.fitsHost(f.r, f.released) {
 			if !p.movableBackfill(r, f, start) {
-				return fenceCheck{refused: f, tryCards: r.peers > 0}
+				return fenceCheck{refused: f}
 			}
 			hostBackfill = true
 			continue
@@ -1231,43 +1185,55 @@ func (p *pass) best(rs []*route) (*route, string) {
 }
 
 // choices are the routes a job may take to let more ranked work start.
-// That comes before a measured sharing cost, but not before a faster route.
+// That comes before a measured card sharing cost, but not before a faster route.
 func (p *pass) choices(rs []*route) []*route {
-	return p.contenders(rs, slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.est.DeviceTiming.Shared > 0 }))
+	if slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.sharingMeasured() }) {
+		return leastRefused(rs)
+	}
+	return p.contenders(rs, p.cost)
 }
 
-// contenders drops routes that refused this job more often than another did.
-// Unless slower is set, it also drops those another route clearly beats.
-func (p *pass) contenders(rs []*route, slower bool) []*route {
+func (r *route) sharingMeasured() bool { return r.width > 0 && r.est.Slowdown.Device > 0 }
+
+// contenders drops routes that refused this job more often than another did,
+// and those another route clearly beats at the given price.
+func (p *pass) contenders(rs []*route, price func(*route) cost) []*route {
+	rs = leastRefused(rs)
 	costs := make([]cost, len(rs))
-	least := math.MaxInt
 	for i, r := range rs {
-		costs[i] = p.cost(r)
-		least = min(least, r.j.v.Refused[r.m.v.ID])
+		costs[i] = price(r)
 	}
 	out := make([]*route, 0, len(rs))
 	for i, r := range rs {
-		beaten := r.j.v.Refused[r.m.v.ID] > least
-		for k, o := range rs {
-			beaten = beaten || !slower && k != i && o.j.v.Refused[o.m.v.ID] == least && clearlyBetter(costs[k], costs[i])
-		}
-		if !beaten {
+		if !slices.ContainsFunc(costs, func(c cost) bool { return clearlyBetter(c, costs[i]) }) {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
+func leastRefused(rs []*route) []*route {
+	least := math.MaxInt
+	for _, r := range rs {
+		least = min(least, r.j.v.Refused[r.m.v.ID])
+	}
+	return slices.DeleteFunc(slices.Clone(rs), func(r *route) bool { return r.j.v.Refused[r.m.v.ID] > least })
+}
+
 func (p *pass) pick(rs []*route) (*route, string) {
+	return p.pickBy(rs, p.cost)
+}
+
+func (p *pass) pickBy(rs []*route, price func(*route) cost) (*route, string) {
 	switch len(rs) {
 	case 0:
 		return nil, ""
 	case 1:
 		return rs[0], "only route"
 	}
-	left := p.contenders(rs, false)
+	left := p.contenders(rs, price)
 	b := slices.MinFunc(left, p.tie)
-	if len(left) == 1 && len(p.contenders(rs, true)) > 1 {
+	if len(left) == 1 && len(leastRefused(rs)) > 1 {
 		return b, "expected first to an accepted result"
 	}
 	for _, r := range left {
@@ -1298,18 +1264,11 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 		return c, "least scarce machine"
 	}
 	verified := a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable()
-	// Apply contention in the same order across all verified choices.
-	// A host-local comparison followed by a global price can form a cycle.
-	if verified || a.m == b.m && a.vi == b.vi {
-		if c := cmp.Compare(a.peers, b.peers); c != 0 {
-			return c, "less measured device contention"
-		}
-	}
 	// First trials have overlapping spreads. Once rank and scarcity tie,
 	// compare the verified implementations before preferring a card just
 	// because the CPU implementation would also run on a card machine.
 	if verified {
-		if c := cmp.Compare(a.est.T(0), b.est.T(0)); c != 0 {
+		if c := cmp.Compare(p.priced(a).t, p.priced(b).t); c != 0 {
 			return c, "lower verified completion estimate"
 		}
 		if c := cmp.Compare(a.width, b.width); c != 0 {

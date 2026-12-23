@@ -69,7 +69,8 @@ func (m *moments) spreadFor(samples float64) float64 {
 // machine's memory layout).
 type route struct {
 	Comparisons []comparison `json:"comparisons,omitempty"`
-	Device      *deviceRuns  `json:"device,omitempty"`
+	Beside      *usual       `json:"beside,omitempty"`
+	Disk        moments      `json:"disk,omitzero"` // GiB/s
 	Run         moments      `json:"run"`
 	Cores       moments      `json:"cores"`
 	Save        moments      `json:"save"`
@@ -84,73 +85,7 @@ type route struct {
 // sample for that card set. Older folded records have no Run yet.
 type comparison struct {
 	contract.Comparison
-	Run    moments    `json:"run,omitzero"`
-	Device deviceRuns `json:"device,omitzero"`
-}
-
-// Keep two decayed summaries per exact work/machine route. A short
-// overlap contributes proportionally less evidence of contention.
-type deviceRuns struct {
-	Fingerprint  string
-	Solo, Shared moments
-}
-
-func (d *deviceRuns) observe(o *contract.Observation) {
-	if o.DeviceOverlap == nil || o.Run <= 0 || *o.DeviceOverlap < 0 || *o.DeviceOverlap > o.Run {
-		return
-	}
-	if d.Fingerprint != o.Fingerprint {
-		*d = deviceRuns{Fingerprint: o.Fingerprint}
-	}
-	if *o.DeviceOverlap == 0 {
-		d.Solo.add(o.Run.Seconds())
-	} else {
-		d.Shared.addWeighted(o.Run.Seconds(), float64(*o.DeviceOverlap)/float64(o.Run))
-	}
-}
-
-// The Linux CUDA probe includes the physical UUID between model and
-// driver. Keep the full fingerprint for hardware invalidation, but compare
-// models and drivers when deciding whether one host's cards are alike.
-func deviceClass(d contract.Device) string {
-	if d.Platform == "cuda" {
-		model, rest, ok := strings.Cut(d.Fingerprint, " GPU-")
-		if _, driver, found := strings.Cut(rest, " driver "); ok && found && model != "" && driver != "" {
-			return model + " driver " + driver
-		}
-	}
-	return d.Fingerprint
-}
-
-// Host-level summaries cannot distinguish contention from different cards.
-func comparableCards(devices []contract.Device, platform string) bool {
-	var first *contract.Device
-	for i := range devices {
-		d := &devices[i]
-		if d.Platform != platform {
-			continue
-		}
-		if first == nil {
-			first = d
-		} else if d.Fingerprint == "" || deviceClass(*first) != deviceClass(*d) || first.MemoryBytes != d.MemoryBytes || first.Unified != d.Unified {
-			return false
-		}
-	}
-	return true
-}
-
-func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
-	if d == nil || d.Fingerprint != fingerprint || !d.Solo.known() || !d.Shared.known() {
-		return contract.DeviceTiming{}
-	}
-	solo, shared := d.Solo.mean(), d.Shared.mean()
-	// Equal tiny weights have the same effective count as full runs.
-	// Limit confidence to the accumulated equivalent fully shared runs.
-	spread := d.Shared.spreadFor(min(d.Shared.samples(), d.Shared.W))
-	if shared-solo <= d.Solo.spread()+spread {
-		return contract.DeviceTiming{}
-	}
-	return contract.DeviceTiming{Solo: secs(solo), Shared: secs(shared), SoloSpread: secs(d.Solo.spread()), SharedSpread: secs(spread)}
+	Run moments `json:"run,omitzero"`
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
@@ -200,6 +135,7 @@ type State struct {
 	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
+	Slowdown map[string]slowdown           `json:"slowdown,omitempty"` // machine -> what pressure costs a run
 	// Readers outside the estimator: the portability report's clean peaks
 	// and each machine's interruption count (host faults and planned ends).
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
@@ -226,6 +162,9 @@ func (s *State) init() {
 	if s.Rate == nil {
 		s.Rate = map[string]*ratio{}
 	}
+	if s.Slowdown == nil {
+		s.Slowdown = map[string]slowdown{}
+	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
 	}
@@ -250,9 +189,9 @@ func (s *State) Clone() *State {
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
 			c.Retained = maps.Clone(r.Retained)
-			if r.Device != nil {
-				device := *r.Device
-				c.Device = &device
+			if r.Beside != nil {
+				beside := *r.Beside
+				c.Beside = &beside
 			}
 			out.Routes[k] = &c
 		}
@@ -281,6 +220,7 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Slowdown = maps.Clone(s.Slowdown)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
 	}
@@ -472,13 +412,13 @@ func (s *State) fold(o *contract.Observation) {
 		proof := exact.comparison(o)
 		if proof.Matched && timed && o.Run > 0 {
 			proof.Run.add(o.Run.Seconds())
-			proof.Device.observe(o)
 		}
-	} else if accepted && o.DeviceOverlap != nil {
-		if exact.Device == nil {
-			exact.Device = &deviceRuns{}
+	}
+	if timed && o.Run > 0 {
+		if o.Disk != nil {
+			exact.Disk.add(float64(o.Disk.Bytes()) / gib / o.Run.Seconds())
 		}
-		exact.Device.observe(o)
+		s.observeSlowdown(exact, o)
 	}
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
@@ -602,9 +542,6 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 				c.Trial, c.Failed = "", nil
 				if proof.Run.known() {
 					c.Timing = &contract.RunTiming{Duration: secs(proof.Run.mean()), Spread: secs(proof.Run.spread()), Samples: proof.Run.samples()}
-					if len(c.Devices) == 1 && !v.Exclusive {
-						c.Timing.DeviceTiming = proof.Device.timing(m.Inventory.Fingerprint)
-					}
 				}
 				out.Comparisons = append(out.Comparisons, c)
 			} else if job == "" {
@@ -626,8 +563,14 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}
-	if exact != nil && len(exact.Comparisons) == 0 && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
-		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
+	if exact != nil && exact.Beside != nil {
+		out.Usual = exact.Beside.pressure()
+	}
+	if exact != nil && exact.Disk.known() {
+		out.DiskRate = exact.Disk.mean()
+	}
+	if c := e.Slowdown[m.ID]; c.Fingerprint == m.Inventory.Fingerprint {
+		out.Slowdown = c.supported()
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes

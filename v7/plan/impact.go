@@ -170,7 +170,7 @@ func (a *assignment) move(j *job, moved map[*job]bool) bool {
 		if a.seat(j, func(r *route) bool { return r.m == base.m }) && !slices.ContainsFunc(victims, func(h *holder) bool {
 			was := on[h]
 			return !a.seat(was.j, func(r *route) bool {
-				return was.est.DeviceTiming.Shared > 0 || !clearlyBetter(a.p.cost(was), a.p.cost(r))
+				return was.sharingMeasured() || !clearlyBetter(a.p.cost(was), a.p.cost(r))
 			}) && !a.move(was.j, moved)
 		}) {
 			return true

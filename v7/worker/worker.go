@@ -1419,12 +1419,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 					r.HighWater[pool] = max(r.HighWater[pool], peak)
 				}
 			}
-			if a.deviceUse.observed && !a.deviceUse.uncertain {
-				r.DeviceOverlap = a.deviceUse.overlap
-				if a.deviceUse.peers > 0 {
-					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
-				}
-			}
 			if !incomplete {
 				r.Quiet = a.observeQuiet(s.At, r)
 			}

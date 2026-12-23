@@ -706,13 +706,6 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 				proc.treeExit = secondExit
 				proc.mu.Unlock()
 				h.clock.Advance(4 * time.Second)
-				h.w.mu.Lock()
-				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, false)
-				overlap := h.w.attempts[ref1].reading.DeviceOverlap
-				h.w.mu.Unlock()
-				if !c.draining && overlap != 2*time.Second {
-					t.Errorf("live sample counted a draining peer: %v", overlap)
-				}
 				h.runner.proc(1).exit(contract.Exit{At: secondExit})
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				h.clock.Advance(time.Second)

@@ -42,6 +42,7 @@ type machine struct {
 type machineRoom struct {
 	volumes         diskRoom
 	cpu             float64
+	io              float64 // GiB/s on its disks: the last reading, plus this pass's starts
 	jobSlots        int
 	disk            int64     // smallest room in the storage reservation over its volumes
 	holders         []*holder // known ends first, earliest first; unknown ends last
@@ -67,10 +68,8 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
-	timed     bool          // uses measured solo and shared command rates
-	start     time.Time     // observed or forecast process start
-	overlap   time.Duration // shared time through the last sample
-	job       *job          // nil when the attempt's job is not in the snapshot
+	start     time.Time // observed or forecast process start
+	job       *job      // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
 	commit    map[string]int64 // pool -> max(E, high-water)
@@ -157,9 +156,6 @@ func accountMemory(mv *contract.MachineView) *machine {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
-		if reading != nil {
-			h.overlap = reading.DeviceOverlap
-		}
 		delete(readings, a.Ref)
 		for name, e := range a.Expected {
 			// A listed attempt holds max(E, high-water) - footprint and
@@ -209,6 +205,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
+	m.io = mv.Sample.DiskRate / (1 << 30)
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
 	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
 	if m.preparationHeld {
@@ -268,9 +265,6 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		}
 		p.describe(m, h)
 	}
-	for _, dev := range m.devices {
-		p.forecastSharing(m, dev.d.ID)
-	}
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m
@@ -315,33 +309,7 @@ func (p *pass) describe(m *machine, h *holder) {
 		start = p.now.Add(e.Setup)
 	}
 	h.start = start
-	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		if h.job.v.LegacyPlan {
-			e = h.progress(e, m.sampleThrough(p.now), m.devicePeers(h.devices[0], nil) > 1)
-		} else {
-			h.timed = true
-		}
-	}
 	h.forecastEnd(e, p.now)
-}
-
-func (m *machine) sampleThrough(now time.Time) time.Time {
-	if at := m.v.Sample.At; !at.IsZero() && at.Before(now) {
-		return at
-	}
-	return now
-}
-
-// Only execution competes for device time. Treat an unknown start as
-// immediate and an unknown end as continuing through the next launch.
-func (h *holder) commandStart(now time.Time) time.Time {
-	if a := h.a; a != nil {
-		if a.Launching {
-			return maxTime(now, a.ForecastStart)
-		}
-		return now
-	}
-	return maxTime(now, h.start)
 }
 
 func (h *holder) usesDevice(id string) bool {
@@ -353,69 +321,6 @@ func (h *holder) variantIndex() int {
 		return h.a.Variant
 	}
 	return h.job.started.vi
-}
-
-// A later grant may finish setup first. Walk commands in start order
-// so each sees the revised ends of earlier commands, including ones
-// slowed by a third grant. Memory stays charged until actual release.
-func (p *pass) forecastSharing(m *machine, id string) {
-	if !slices.ContainsFunc(m.holders, func(h *holder) bool { return h.timed && h.devices[0] == id }) {
-		return
-	}
-	var commands []*holder
-	for _, h := range m.holders {
-		if h.usesDevice(id) {
-			commands = append(commands, h)
-		}
-	}
-	slices.SortFunc(commands, func(a, b *holder) int {
-		return a.commandStart(p.now).Compare(b.commandStart(p.now))
-	})
-	var through time.Time
-	unknown := false
-	for i, h := range commands {
-		if h.timed {
-			start := h.commandStart(p.now)
-			var peer time.Time
-			if unknown || through.After(start) {
-				peer = start
-			} else if i+1 < len(commands) {
-				peer = commands[i+1].commandStart(p.now)
-			}
-			e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
-			h.forecastEnd(h.deviceProgress(e, m.sampleThrough(p.now), p.now, peer), p.now)
-		}
-		unknown = unknown || h.end.IsZero()
-		through = maxTime(through, h.end)
-	}
-}
-
-func (h *holder) deviceProgress(e contract.Estimate, through, now, peer time.Time) contract.Estimate {
-	if !peer.IsZero() && !peer.After(now) {
-		return h.progress(e, through, true)
-	}
-	solo := h.progress(e, through, false)
-	if peer.IsZero() || !peer.Before(h.start.Add(solo.Duration)) {
-		return solo
-	}
-	return h.progress(e, peer, true)
-}
-
-// Convert only the time spent at the other speed. A change in occupancy
-// changes the rate of future work, never the work already completed.
-func (h *holder) progress(e contract.Estimate, through time.Time, shared bool) contract.Estimate {
-	d := e.DeviceTiming
-	elapsed := max(0, through.Sub(h.start))
-	overlap := min(elapsed, max(0, h.overlap))
-	if shared {
-		solo := elapsed - overlap
-		fraction := float64(min(solo, d.Solo)) / float64(d.Solo)
-		e.Duration = d.Shared - time.Duration(fraction*float64(d.Shared-d.Solo))
-	} else {
-		fraction := float64(min(overlap, d.Shared)) / float64(d.Shared)
-		e.Duration = d.Solo + time.Duration(fraction*float64(d.Shared-d.Solo))
-	}
-	return e
 }
 
 // Once a live attempt outlasts its forecast, its end is unknown. Treating
@@ -945,32 +850,10 @@ func (p *pass) trackStart(r *route, h *holder) {
 	if r.est.Setup != contract.Unknown {
 		h.start = p.now.Add(r.est.Setup)
 		h.forecastEnd(r.est, p.now)
-		h.timed = !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev &&
-			r.est.DeviceTiming.Solo > 0 && r.est.DeviceTiming.Shared > 0
 	}
 	r.devices = h.devices
 	r.j.started = r
-	for _, id := range h.devices {
-		if !r.j.v.LegacyPlan {
-			p.forecastSharing(m, id)
-		} else if !h.start.IsZero() && m.devicePeers(id, nil) == 2 {
-			p.legacySharing(m, id, h)
-		}
-	}
 	m.sortHolders()
-}
-
-// Replay the original transition when the second holder was admitted.
-func (p *pass) legacySharing(m *machine, id string, added *holder) {
-	for _, h := range m.holders {
-		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
-			continue
-		}
-		e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
-		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
-			h.forecastEnd(h.progress(e, added.start, true), p.now)
-		}
-	}
 }
 
 type placement struct {
@@ -1012,6 +895,7 @@ func (p *pass) hold(r *route, cards []string, h *holder, setup bool) placement {
 		}
 	}
 	m.cpu -= h.cores
+	m.io += r.diskRate()
 	if h.jobSlot {
 		m.jobSlots--
 	}

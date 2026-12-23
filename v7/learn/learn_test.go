@@ -2,6 +2,9 @@ package learn
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 	"time"
@@ -381,27 +384,21 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 		return BuildCommitted(&state, extra).Estimate(workInput(""), v, m).OnDevices(ids)
 	}
 	for k := range 12 {
-		o := record(k, 10*time.Second)
-		overlap := time.Duration(0)
-		if k%2 == 1 {
-			o.Run, overlap = time.Minute, time.Minute
-		}
-		o.DeviceOverlap = &overlap
-		state.Fold([]contract.Observation{o}, nil)
+		state.Fold([]contract.Observation{record(k, 10*time.Second)}, nil)
 	}
-	if e := price(); e.DeviceTiming.Shared == 0 || !e.Comparisons.For(ids).Matched {
-		t.Fatalf("missing original shared evidence: %+v", e)
+	if e := price(); e.Duration != 10*time.Second || !e.Comparisons.For(ids).Matched {
+		t.Fatalf("missing original evidence: %+v", e)
 	}
 	rolledBack := record(12, 5*time.Second)
 	rolledBack.Comparison.Invalidated = true
-	if e := price(rolledBack); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+	if e := price(rolledBack); len(e.Comparisons) != 0 {
 		t.Fatalf("rollback reused a proof displaced during execution: %+v", e)
 	}
-	if e := price(rolledBack, record(13, 3*time.Second)); e.Duration != 3*time.Second || e.DeviceTiming.Shared != 0 {
+	if e := price(rolledBack, record(13, 3*time.Second)); e.Duration != 3*time.Second {
 		t.Fatalf("rollback kept superseded timing: %+v", e)
 	}
 	m.Inventory.ToolVersions["cc"] = "second"
-	if e := price(); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+	if e := price(); len(e.Comparisons) != 0 {
 		t.Fatalf("new compiler inherited old evidence: %+v", e)
 	}
 	fresh := record(12, time.Second)
@@ -450,60 +447,55 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	}
 }
 
-func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
-	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
-	m := machine("a", "fp1")
-	var series []contract.Observation
-	for k := range 12 {
-		overlap, run := time.Duration(0), 8*time.Second
-		if k%2 == 1 {
-			overlap, run = 30*time.Second, 32*time.Second
+// Every kind of work on a machine teaches one cost per resource, by
+// comparing each run only with its own kind.
+func TestSlowdownLearnedAcrossKinds(t *testing.T) {
+	const cores, device = 0.05, 0.5
+	series := func(noise float64) []contract.Observation {
+		r := rand.New(rand.NewPCG(1, 2))
+		var out []contract.Observation
+		for k := range 240 {
+			kind := k % 6
+			load, shared := r.Float64()*10, float64(r.IntN(2))
+			run := math.Exp(float64(kind) + 2 + cores*load + device*shared + noise*r.NormFloat64())
+			o := obs(k, "a", contract.OutcomeAccepted, secs(run))
+			overlap := secs(run * shared)
+			o.Work, o.DeviceOverlap, o.Beside = contract.WorkKey(fmt.Sprint(kind)), &overlap, &contract.Load{Cores: load, DiskBytesPerSecond: 1}
+			out = append(out, o)
 		}
-		o := obs(k, "a", contract.OutcomeAccepted, run)
-		o.DeviceOverlap, o.Variant = &overlap, contract.VariantKey(v)
-		series = append(series, o)
+		return out
 	}
-	measure := func(est contract.Estimator) contract.DeviceTiming {
-		return est.Estimate(workInput(""), v, m).DeviceTiming
+	price := func(e contract.Estimator, fingerprint string) contract.Estimate {
+		in := workInput("")
+		in.Work = "3"
+		return e.Estimate(in, cpuVariant, machine("a", fingerprint))
 	}
-	if d := measure(BuildCommitted(nil, series[:2])); d.Shared != 0 {
-		t.Fatalf("one noisy pair established a penalty: %+v", d)
+	all := series(0.1)
+	got := price(BuildCommitted(nil, all), "fp1")
+	if s := got.Slowdown; math.Abs(s.Cores-cores) > 0.01 || math.Abs(s.Device-device) > 0.05 || s.Disk != 0 {
+		t.Fatalf("learned %+v", s)
 	}
-	var state State
-	state.Fold(series, func(string) bool { return false })
+	if got.Usual.Cores < 2 || got.Usual.Cores > 8 {
+		t.Fatalf("usual conditions: %+v", got.Usual)
+	}
+	var state, restored State
+	state.Fold(all, func(string) bool { return false })
 	raw, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored State
 	if err := json.Unmarshal(raw, &restored); err != nil {
 		t.Fatal(err)
 	}
-	est := BuildCommitted(&restored, nil)
-	if d := measure(est); d.Solo.Round(time.Millisecond) != 8*time.Second || d.Shared.Round(time.Millisecond) != 32*time.Second || d != measure(BuildCommitted(nil, series)) {
-		t.Fatalf("lost paired measurements across retention: %+v", d)
+	if again := price(BuildCommitted(&restored, nil), "fp1"); again.Slowdown != got.Slowdown || again.Usual != got.Usual {
+		t.Fatalf("retention changed the slowdown: %+v, %+v", again, got)
 	}
-	for i := 1; i < len(series); i += 2 {
-		tiny := time.Millisecond
-		series[i].DeviceOverlap = &tiny
+	if s := price(BuildCommitted(&restored, nil), "new").Slowdown; s != (contract.Pressure{}) {
+		t.Fatalf("changed hardware inherited contention: %+v", s)
 	}
-	if d := measure(BuildCommitted(nil, series)); d.Shared != 0 {
-		t.Fatalf("incidental overlap established a penalty: %+v", d)
-	}
-	m.Inventory.Devices = []contract.Device{
-		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-abc driver 550.0"},
-		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-def driver 550.0"},
-	}
-	if d := measure(est); d.Shared == 0 {
-		t.Error("physical UUIDs split identical models")
-	}
-	m.Inventory.Devices[1].Fingerprint = "NVIDIA H100 GPU-def driver 550.0"
-	if d := measure(est); d.Shared != 0 {
-		t.Fatalf("pooled unlike devices: %+v", d)
-	}
-	m.Inventory.Devices = nil
-	m.Inventory.Fingerprint = "new"
-	if d := measure(est); d.Shared != 0 {
-		t.Fatalf("changed hardware inherited contention: %+v", d)
+	// Two noisy runs of each kind establish nothing, and neither does load
+	// that made no difference.
+	if s := price(BuildCommitted(nil, series(2)[:12]), "fp1").Slowdown; s.Cores > 0.2 {
+		t.Fatalf("noise established a penalty: %+v", s)
 	}
 }

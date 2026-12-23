@@ -192,6 +192,7 @@ card count, and *machine* is the host.
 | Peak RAM and card memory | memory v2's rule, unchanged and computed where it is today (MY-60) | the first-run floor |
 | Success: accepted ÷ finished | attempts that ended for a job or machine cause | 1 |
 | Setup: build, qualification, staging | measured build seconds per recipe and machine; uncached input bytes over the machine's measured staging rate | zero when prepared, else unknown |
+| Slowdown: what busy cores, disk traffic and a shared card each cost on this machine | accepted attempts' run times against what ran beside them, compared within the same work, less one standard error | none |
 | Confidence | effective sample count per term | zero |
 
 - With one sample, a term's spread is taken as the sample itself.
@@ -215,6 +216,13 @@ result:
 Here `wait` is zero for a route that fits now; otherwise it is the earliest
 start the fence already computes.
 
+Among routes that can start now, `T` also counts contention: how much longer
+this run takes beside what is there now than beside its usual company, plus the
+delay it causes the runs already there. The machine's learned slowdown prices
+both, for cores, disk and cards alike. Contention picks where a job starts,
+after rank, and never whether it may start. An unknown slowdown adds nothing, so
+new combinations still run and get measured.
+
 - **Ties keep today's order.** Two routes whose `T` differ by less than their
   combined spread tie. Today's order then decides: fewer jobs whose only
   opening is there, the least scarce machine (MY-18), CPU work off card
@@ -225,8 +233,8 @@ start the fence already computes.
   A single comparison on each backend gives overlapping spreads even on a
   host where the CPU takes a third of the GPU time. For verified routes
   ready now, preserve ranked starts, fences and machine scarcity first.
-  Then prefer fewer measured co-runners, a lower estimated `T` (known
-  before unknown), and fewer cards. Apply this order across all eligible
+  Then prefer a lower estimated `T`, contention included (known before
+  unknown), and fewer cards. Apply this order across all eligible
   hosts and cards before the remaining tie-breaks. The spread rule for
   waiting on a faster route still applies.
 - **A slower machine takes the job** unless faster routes are expected to finish

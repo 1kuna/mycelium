@@ -139,7 +139,8 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		}
 		if noHistory(open) {
 			now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
-			if best, _ := p.best(now); best != r {
+			best, why := p.best(now)
+			if best, _ = p.leastContended(now, best, why); best != r {
 				fail("job %s has no history but starts on %s/%d %v, want %s/%d %v", id, r.m.v.ID, r.vi, r.devices, best.m.v.ID, best.vi, best.devices)
 			}
 		}

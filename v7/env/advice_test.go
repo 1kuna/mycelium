@@ -689,7 +689,7 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 			}
 			history = append(history, contract.Observation{
 				Work: spec.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind, Run: run,
-				Fingerprint: m.Inventory.Fingerprint, DeviceOverlap: overlap,
+				Fingerprint: m.Inventory.Fingerprint, DeviceOverlap: overlap, Beside: &contract.Load{},
 				Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
 				Comparison: contract.Comparison{Matched: true, Devices: []string{d.ID}, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
 			})
@@ -716,8 +716,15 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 		t.Fatalf("want both measured cards: %+v", report)
 	}
 	for i, target := range report.Targets {
-		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost != durations[i].Seconds() || target.ResourceWait != "" {
-			t.Errorf("card %v: want %v, got %v", target.Devices, durations[i], target)
+		// Half the shared card's runs took 64 times as long. Its quote is
+		// the usual run, sharing included.
+		low, high := durations[i].Seconds(), durations[i].Seconds()
+		if shared {
+			high *= 64
+		}
+		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost < low || *target.ReadyCost > high ||
+			shared && (*target.ReadyCost == low || *target.ReadyCost == high) || target.ResourceWait != "" {
+			t.Errorf("card %v: want %v to %v seconds, got %v", target.Devices, low, high, target)
 		}
 	}
 	m.Running = []contract.RunningAttempt{{Devices: []string{"cuda:1"}, Whole: true}}

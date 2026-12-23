@@ -462,8 +462,6 @@ type Load struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
-	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
-
 	Ref        AttemptRef        `json:"ref"`
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
@@ -591,10 +589,9 @@ func (c Comparison) TrialRevision(current string) string {
 
 // RunTiming prices accepted commands on one implementation and card set.
 type RunTiming struct {
-	Duration     time.Duration `json:"duration,omitempty"`
-	Spread       time.Duration `json:"spread,omitempty"`
-	Samples      float64       `json:"samples,omitempty"`
-	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
+	Duration time.Duration `json:"duration,omitempty"`
+	Spread   time.Duration `json:"spread,omitempty"`
+	Samples  float64       `json:"samples,omitempty"`
 }
 
 // Comparisons are specific to the sorted set of awarded cards. A pass on
@@ -905,11 +902,18 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 	return VariantKey(v)
 }
 
-// DeviceTiming separates comparable single-card runs when sharing has
-// measurably increased their duration.
-type DeviceTiming struct {
-	Solo, Shared             time.Duration
-	SoloSpread, SharedSpread time.Duration
+// Pressure is one number per resource jobs on a machine compete for: how
+// much of it something uses, or what a unit of use costs a neighbour.
+type Pressure struct {
+	Cores  float64 `json:"cores,omitempty"`  // busy cores
+	Disk   float64 `json:"disk,omitempty"`   // GiB/s on physical disks
+	Device float64 `json:"device,omitempty"` // share of the time a card is shared
+}
+
+// Growth is how many times longer a run takes under extra pressure, where p
+// is what each unit costs.
+func (p Pressure) Growth(extra Pressure) float64 {
+	return math.Exp(p.Cores*extra.Cores + p.Disk*extra.Disk + p.Device*extra.Device)
 }
 
 // Estimate is the one estimate per (work, variant, machine).
@@ -918,7 +922,6 @@ type Estimate struct {
 	// Resolve uses the displaced trial to key a repeat. A fresh PATH
 	// answer during a first trial must not create a second submission.
 	Superseded   Comparisons   `json:"-"`
-	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
@@ -932,18 +935,19 @@ type Estimate struct {
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+
+	// Duration was measured beside the Usual pressure. Slowdown is what each
+	// further unit costs on this machine; zero until runs there show a cost.
+	Slowdown Pressure `json:"slowdown,omitzero"`
+	Usual    Pressure `json:"usual,omitzero"`
+	DiskRate float64  `json:"disk_rate,omitempty"` // GiB/s the work itself moves
 }
 
-// OnDevices starts from an unoccupied card. Placement can then apply
-// that card's measured contention for the expected command overlap.
+// OnDevices uses the timing of the exact cards a verified result ran on.
 func (e Estimate) OnDevices(devices []string) Estimate {
 	c := e.Comparisons.For(devices)
 	if t := c.Timing; c.Matched && t != nil {
 		e.Duration, e.Spread, e.Samples = t.Duration, t.Spread, t.Samples
-		e.DeviceTiming = t.DeviceTiming
-		if d := t.DeviceTiming; d.Solo > 0 && d.Shared > 0 {
-			e.Duration, e.Spread = d.Solo, d.SoloSpread
-		}
 	}
 	return e
 }

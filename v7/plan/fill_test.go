@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -230,7 +231,7 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 		known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
 		key := contract.RouteKey{Machine: m.ID}
 		e := j.Estimates[key]
-		e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second, SoloSpread: time.Second, SharedSpread: 3 * time.Second}
+		e.Duration, e.Slowdown = 8*time.Second, contract.Pressure{Device: math.Log(4)}
 		j.Estimates[key] = e
 		return j
 	}
@@ -256,7 +257,7 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 			}
 		}
 		if !slices.ContainsFunc(p.Starts, func(s contract.Start) bool {
-			return strings.Contains(s.Why, "8s solo, 32s shared (peers at placement: 1)")
+			return strings.Contains(s.Why, "card load here adds about 24s to its usual run; it adds about 24s to work already here")
 		}) {
 			t.Fatalf("missing contention evidence: %+v", p.Starts)
 		}
@@ -337,7 +338,7 @@ func TestMeasuredFillKeepsNextRankInShadow(t *testing.T) {
 				known(&j, id, 0, solo, time.Second, 1)
 				key := contract.RouteKey{Machine: id}
 				e := j.Estimates[key]
-				e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: 4 * solo, SoloSpread: time.Second}
+				e.Slowdown = contract.Pressure{Device: math.Log(4), Cores: 0.01}
 				j.Estimates[key] = e
 			}
 			jobs = append(jobs, j)
@@ -375,7 +376,7 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 			known(&j, id, 0, solo, time.Second, 1)
 			key := contract.RouteKey{Machine: id}
 			e := j.Estimates[key]
-			e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: solo + 5*time.Second, SoloSpread: time.Second, SharedSpread: time.Second}
+			e.Slowdown = contract.Pressure{Device: 0.2, Cores: 0.01}
 			j.Estimates[key] = e
 		}
 		jobs = append(jobs, j)
@@ -426,247 +427,19 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 	}
 }
 
-func TestHolderAfterSharedPeerLeaves(t *testing.T) {
-	m := node("a", 8, 64, card{"cuda:0", "cuda", 16})
-	j := cardJob("running", "cuda", 1, 1, 2, 6)
+// An attempt that outlasts its forecast has no known end. It must not look
+// like room that is about to open.
+func TestOverdueForecastPromisesNoRelease(t *testing.T) {
+	m := node("a", 8, 64)
+	j := cpuJob("running", 1, 2)
 	known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
-	key := contract.RouteKey{Machine: m.ID}
-	e := j.Estimates[key]
-	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
-	j.Estimates[key] = e
-	t.Run("setup does not count as shared execution on replan", func(t *testing.T) {
-		// Four solo seconds remain. With two more solo seconds,
-		// the last quarter takes eight seconds at the shared rate.
-		for _, tc := range []struct {
-			setup, overlap, want time.Duration
-			legacy               bool
-		}{
-			{2 * time.Second, 0, 10 * time.Second, false},
-			{6 * time.Second, 0, 4 * time.Second, false},
-			{2 * time.Second, 2 * time.Second, 16 * time.Second, false},
-			{0, 0, 16 * time.Second, false},
-			{2 * time.Second, 0, 16 * time.Second, true},
-		} {
-			host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
-			running := j
-			running.LegacyPlan = tc.legacy
-			run(&host, &running, t0.Add(-4*time.Second), "cuda:0")
-			host.Sample.Attempts[0].DeviceOverlap = tc.overlap
-			peer := cardJob("peer", "cuda", 1, 1, 2, 6)
-			known(&peer, host.ID, 0, time.Minute, time.Second, 1)
-			run(&host, &peer, t0, "cuda:0")
-			host.Running[1].Launching = true
-			if tc.setup > 0 {
-				host.Running[1].ForecastStart = t0.Add(tc.setup)
-			}
-			peer.Running = &host.Running[1]
-			s := snapshot([]contract.MachineView{host}, running, peer)
-			holders := newPass(&s).byID[host.ID].holders
-			i := slices.IndexFunc(holders, func(h *holder) bool { return h.a.Ref.Job == running.ID })
-			if i < 0 || !holders[i].end.Equal(t0.Add(tc.want)) {
-				t.Errorf("wrong remaining duration for %+v: %+v", tc, holders)
-			}
-		}
-	})
-	t.Run("short peer finishes during setup", func(t *testing.T) {
-		for _, delay := range []time.Duration{8 * time.Second, 10 * time.Second} {
-			for _, reverse := range []bool{false, true} {
-				host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
-				host.SetupPermits = 3
-				slow := cardJob("slow", "cuda", 1, 1, 2, 6)
-				setup := e
-				setup.Setup = delay
-				slow.Estimates = map[contract.RouteKey]contract.Estimate{key: setup}
-				jobs := []contract.JobView{j, slow}
-				if reverse {
-					slices.Reverse(jobs)
-				}
-				s := snapshot([]contract.MachineView{host}, slices.Clone(jobs)...)
-				p := newPass(&s)
-				room := p.byID[host.ID]
-				for i := range jobs {
-					job := &jobs[i]
-					r := p.routeNow(p.jobs[job.ID], 0, room)
-					if r.est.Duration != e.DeviceTiming.Solo {
-						t.Errorf("%s setup %v: priced %v with no command overlap", job.ID, delay, r.est.Duration)
-					}
-					p.take(r, r.devices)
-					run(&host, job, t0, "cuda:0")
-					if job.ID == slow.ID {
-						job.Running.Launching = true
-						job.Running.ForecastStart = t0.Add(delay)
-						host.Running[i] = *job.Running
-					}
-				}
-				replan := snapshot([]contract.MachineView{host}, jobs...)
-				for _, m := range []*machine{room, newPass(&replan).byID[host.ID]} {
-					for _, h := range m.holders {
-						if got := h.end.Sub(h.start); got != e.DeviceTiming.Solo {
-							t.Errorf("%s setup %v reverse %v: forecast %v, want solo", h.jobID(), delay, reverse, got)
-						}
-					}
-				}
-			}
-		}
-	})
-	t.Run("third grant extends the first command into the next", func(t *testing.T) {
-		host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
-		host.SetupPermits = 3
-		slow := cardJob("slow", "cuda", 1, 1, 2, 6)
-		setup := e
-		setup.Setup = 10 * time.Second
-		slow.Estimates = map[contract.RouteKey]contract.Estimate{key: setup}
-		third := cardJob("third", "cuda", 1, 1, 2, 6)
-		known(&third, host.ID, 0, 6*time.Second, time.Second, 1)
-		s := snapshot([]contract.MachineView{host}, slow, j, third)
-		p := newPass(&s)
-		room := p.byID[host.ID]
-		for _, job := range s.Jobs {
-			r := p.routeNow(p.jobs[job.ID], 0, room)
-			p.take(r, r.devices)
-		}
-		// The third command ends before slow starts, but it slows
-		// the first one enough to overlap slow's launch.
-		for _, h := range room.holders {
-			if h.jobID() == slow.ID && h.end.Sub(h.start) != e.DeviceTiming.Shared {
-				t.Fatalf("later command missed its revised peer: %+v", h)
-			}
-		}
-	})
-	t.Run("same pass setup permits solo progress", func(t *testing.T) {
-		host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
-		host.SetupPermits = 3
-		waiting := cardJob("waiting", "cuda", 1, 1, 2, 6)
-		slow := e
-		slow.Setup = 10 * time.Second
-		waiting.Estimates = map[contract.RouteKey]contract.Estimate{key: slow}
-		next := cardJob("next", "cuda", 1, 1, 2, 6)
-		next.Estimates = map[contract.RouteKey]contract.Estimate{key: e}
-		for _, setup := range []time.Duration{0, 6 * time.Second} {
-			estimate := e
-			estimate.Setup = setup
-			next.Estimates[key] = estimate
-			s := snapshot([]contract.MachineView{host}, waiting, next)
-			p := newPass(&s)
-			machine := p.byID[host.ID]
-			r := p.routeNow(p.jobs[waiting.ID], 0, machine)
-			p.take(r, r.devices)
-			r = p.routeNow(p.jobs[next.ID], 0, machine)
-			want := 8 * time.Second
-			if setup > 0 {
-				want = 20 * time.Second // four solo seconds, then half a shared run
-			}
-			if r.est.Duration != want {
-				t.Errorf("setup %v: run %v, want %v", setup, r.est.Duration, want)
-			}
-		}
-	})
-	t.Run("earliest command wins across three grants", func(t *testing.T) {
-		for _, setup := range []time.Duration{2 * time.Second, 7 * time.Second, contract.Unknown} {
-			host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
-			host.SetupPermits = 3
-			running := j
-			run(&host, &running, t0.Add(-4*time.Second), "cuda:0")
-			peer := cardJob("peer", "cuda", 1, 1, 2, 6)
-			known(&peer, host.ID, 0, time.Minute, time.Second, 1)
-			run(&host, &peer, t0, "cuda:0")
-			host.Running[1].Launching = true
-			host.Running[1].ForecastStart = t0.Add(6 * time.Second)
-			peer.Running = &host.Running[1]
-			next := cardJob("next", "cuda", 1, 1, 2, 6)
-			estimate := e
-			estimate.Setup = setup
-			next.Estimates = map[contract.RouteKey]contract.Estimate{key: estimate}
-			s := snapshot([]contract.MachineView{host}, running, peer, next)
-			p := newPass(&s)
-			machine := p.byID[host.ID]
-			first := machine.holders[0]
-			r := p.routeNow(p.jobs[next.ID], 0, machine)
-			p.take(r, r.devices)
-			want := 4 * time.Second
-			if setup == contract.Unknown {
-				want = 16 * time.Second
-			} else if setup < want {
-				want = 10 * time.Second
-			}
-			if !first.end.Equal(t0.Add(want)) {
-				t.Errorf("setup %v: remaining %v, want %v", setup, first.end.Sub(t0), want)
-			}
-		}
-	})
-	t.Run("peer joins after seven solo seconds", func(t *testing.T) {
-		host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
-		running := j
-		run(&host, &running, t0.Add(-7*time.Second), "cuda:0")
-		peer := cardJob("peer", "cuda", 1, 1, 2, 6)
-		known(&peer, host.ID, 0, time.Minute, time.Second, 1)
-		s := snapshot([]contract.MachineView{host}, running, peer)
-		p := newPass(&s)
-		machine := p.byID[host.ID]
-		first := machine.holders[0]
-		r := p.routeNow(p.jobs[peer.ID], 0, machine)
-		p.take(r, r.devices)
-		want := t0.Add(4 * time.Second)
-		if !first.end.Equal(want) {
-			t.Errorf("same pass end %v, want %v", first.end, want)
-		}
-		run(&host, &peer, t0, "cuda:0")
-		host.Sample.At = t0.Add(2 * time.Second)
-		host.Sample.Attempts[0].DeviceOverlap = 2 * time.Second
-		s = snapshot([]contract.MachineView{host}, running, peer)
-		s.Now = t0.Add(2 * time.Second)
-		for _, h := range newPass(&s).byID[host.ID].holders {
-			if h.a.Ref.Job == running.ID && !h.end.Equal(want) {
-				t.Errorf("later pass end %v, want %v", h.end, want)
-			}
-		}
-	})
-	run(&m, &j, t0.Add(-15*time.Second), "cuda:0")
-	m.Sample.Attempts[0].DeviceOverlap = 15 * time.Second
+	run(&m, &j, t0.Add(-15*time.Second))
 	s := snapshot([]contract.MachineView{m}, j)
-	// 15/32 of the work is done. The remaining 17/32 takes 4.25s solo.
-	if end := newPass(&s).byID[m.ID].holders[0].end; !end.Equal(t0.Add(4250 * time.Millisecond)) {
-		t.Fatalf("lost shared progress after peer exit: %v", end)
+	if end := newPass(&s).byID[m.ID].holders[0].end; !end.Equal(t0.Add(5 * time.Second)) {
+		t.Fatalf("wrong end: %v", end)
 	}
-	s.Now = t0.Add(5 * time.Second)
+	s.Now = t0.Add(6 * time.Second)
 	if end := newPass(&s).byID[m.ID].holders[0].end; !end.IsZero() {
 		t.Fatalf("overdue forecast promised release: %v", end)
-	}
-}
-
-func TestDeviceTimingBeforeBackfill(t *testing.T) {
-	m := node("a", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
-	running := cardJob("running", "cuda", 1, 4, 2, 6)
-	running.Class = "production"
-	known(&running, m.ID, 0, time.Minute, time.Second, 1)
-	run(&m, &running, t0.Add(-48*time.Second), "cuda:0")
-	head := cpuJob("head", 8, 2)
-	head.Class = "production"
-	low := cardJob("low", "cuda", 1, 1, 2, 6)
-	low.Preemptible = true
-	known(&low, m.ID, 0, 8*time.Second, time.Second, 1)
-	key := contract.RouteKey{Machine: m.ID}
-	e := low.Estimates[key]
-	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
-	low.Estimates[key] = e
-	// A known release fence, independent of any additional opening claims.
-	try := func() []*route {
-		s := snapshot([]contract.MachineView{m}, running, head, low)
-		p := newPass(&s)
-		host := p.byID[m.ID]
-		waiting := p.routeNow(p.jobs[head.ID], 0, host)
-		host.fences = []*fence{host.fenceFor(waiting, t0.Add(12*time.Second), true, func(*holder) bool { return true })}
-		return p.startOptions(p.routeNow(p.jobs[low.ID], 0, host))
-	}
-	low.PinDevice = "cuda:0"
-	if try()[0].startable() {
-		t.Error("shared run exceeds opening")
-	}
-	low.PinDevice = ""
-	e.Duration = e.DeviceTiming.Shared
-	low.Estimates[key] = e
-	options := try()
-	if len(options) != 1 || !options[0].startable() || options[0].devices[0] != "cuda:1" || !options[0].backfill {
-		t.Errorf("expected only solo backfill, got %d options, first %+v", len(options), options[0])
 	}
 }
