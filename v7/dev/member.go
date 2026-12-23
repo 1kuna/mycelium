@@ -84,6 +84,11 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, err
 	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), moveEnded)); err == nil {
+		if err := checkNotMoved(dir); err != nil {
+			return nil, err
+		}
+	}
 	n.cluster = &contract.QueueCluster{Cluster: file.Identity.Cluster, SealKey: file.SealKey}
 	if !n.cluster.Valid() {
 		return nil, shared.ErrInvalidBootstrap
@@ -115,6 +120,9 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		}
 		m, data, err := core.OpenReturnedMember(ctx, file.Identity, record.Root, record.Seal, *n.cluster, projection, dir, file.Limits, config, api.Alerts, install.OrderedSetting)
 		if err != nil {
+			if next, _ := paged.WriterEnded(projection); next != "" {
+				return nil, fmt.Errorf("this queue ended and moves to queue %s: finish with myce queue move --apply %s", next, config.DB)
+			}
 			return nil, err
 		}
 		n.data = data
