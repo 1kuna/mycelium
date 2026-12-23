@@ -148,9 +148,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}
 	ram := m.pools["ram"]
-	most := clamp(m.v.Inventory.RAMBytes)
+	most, could := clamp(m.v.Inventory.RAMBytes), clamp(m.v.Inventory.RAMBytes)
 	if ram != nil {
 		most = ram.cap
+		if could = most + ram.owner; m.empty > 0 { // the owner's own programs take part of it now
+			most = min(most, m.empty)
+		}
 	}
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
@@ -164,11 +167,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		}
 	}
 	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
-	if r.ram > most {
-		if !tried(r.est.HostSource) {
-			return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(most))
-		}
-		r.ram, r.guessed, r.squeezed = most, true, true
+	switch {
+	case r.ram <= most:
+	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
+		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
+	case r.ram > could:
+		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
 	if v.Cards == 0 {
 		return ""
@@ -449,14 +453,10 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 			}
 		}
 	}
-	idle := r.m.idle
-	if g != nil {
-		for _, h := range r.m.holds {
-			if g(h) {
-				idle += h.cores
-			}
-		}
+	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
+		run /= max(0.001, 1-loss)
 	}
+	idle := r.m.spare(g)
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}
