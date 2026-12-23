@@ -20,9 +20,11 @@ func (r *regs) arg(i int) uint64          { return *r.at(i) }
 func (r *regs) setArg(i int, v uint64)    { *r.at(i) = v }
 func (r *regs) at(i int) *uint64          { return []*uint64{&r.r.Rdi, &r.r.Rsi, &r.r.Rdx}[i] }
 
-func (r *regs) call(nr, a, b, c uint64) {
+func (r *regs) pc() uint64 { return r.r.Rip }
+
+func (r *regs) call(at, nr, a, b, c uint64) {
 	r.r.Rax, r.r.Orig_rax, r.r.Rdi, r.r.Rsi, r.r.Rdx = nr, ^uint64(0), a, b, c
-	r.r.Rip = standInEntry
+	r.r.Rip = at
 }
 
 // answer gives the system call this result instead of making it.

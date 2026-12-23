@@ -39,7 +39,8 @@ const onlyOn = "MYCE_ON"
 // typed is one command as its person sees it. It starts here at once, as it
 // would without myce. One that is still going after a moment and has done
 // nothing yet that anyone could notice also becomes a job for other machines,
-// and the first of the two to end well is the one that counts.
+// and the first of the two to end well is the one that counts. Where a
+// launcher made things ready first, that goes for the program it waits for.
 type typed struct {
 	c      *client.Client
 	token  string // from the environment, "" when this machine is attached
@@ -47,9 +48,10 @@ type typed struct {
 	args   []string
 	host   string
 	kind   string
-	child  body.Child
+	child  body.Child // the command, or what the launcher in it started
 	loud   bool
 	pid    int // of the command here, 0 when it only runs elsewhere
+	part   int // the process of it that has a copy elsewhere, or may get one
 	spread bool
 	seen   map[int]float64 // processor time its processes had used
 	gone   atomic.Bool     // it gave way to its copy
@@ -165,14 +167,27 @@ func (t *typed) run(on string) (int, error) {
 		case <-look.C:
 			if here != nil {
 				t.learn(true)
-				if t.plain = t.plain || t.spread || on != "" || !untouched(t.pid); t.plain {
+				part := 0
+				if !t.plain && !t.spread && on == "" {
+					part = quiet(t.pid)
+				}
+				if part != t.part || part == 0 { // one that stays quiet for a moment longer is worth a copy
 					letGo()
-					look.Reset(2 * time.Second)
+					t.part = part
+					look.Reset(time.Second)
 					continue
 				}
 			}
 			now := t.uses()
 			if second == nil {
+				if t.part != t.pid {
+					child, ok := started(t.part, t.child)
+					if t.plain = !ok; t.plain {
+						look.Reset(time.Second)
+						continue
+					}
+					t.child = child
+				}
 				second = t.elsewhere(ctx, on, now, before)
 				won, ended = second.caller.Done(), second.ended
 			}
@@ -181,9 +196,13 @@ func (t *typed) run(on string) (int, error) {
 		case e := <-won:
 			if e.Why == "" {
 				second.end(true)
-				second = nil
+				second, won, ended = nil, nil, nil
 				if t.loud {
 					t.say("ran on %s", e.Machine)
+				}
+				if t.part != t.pid { // whatever started it goes on from here
+					look.Reset(time.Second)
+					continue
 				}
 				return e.Code, nil
 			}
@@ -292,8 +311,8 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 			fail("the queue does not answer", err)
 			return
 		}
-		spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id, JobPriority: "low", Preemptible: true,
-			Run:     contract.RunSpec{Command: t.args},
+		spec := contract.Spec{Name: filepath.Base(t.child.Argv[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id, JobPriority: "low", Preemptible: true,
+			Run:     contract.RunSpec{Command: t.child.Argv},
 			Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: float64(now.ram) / (1 << 30)},
 			Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
 			Typed:   &contract.Typed{Call: id, Machine: t.host}}
@@ -396,6 +415,7 @@ func (t *typed) here() (<-chan follow.Ended, error) {
 		return nil, err
 	}
 	t.pid = cmd.Process.Pid
+	t.part = t.pid
 	done := make(chan follow.Ended, 1)
 	go func() {
 		_ = cmd.Wait()
@@ -450,9 +470,11 @@ func family(root int) map[int]follow.Process {
 		}
 	}
 	add(root)
-	for _, p := range kids[os.Getpid()] { // left behind by one that has ended
-		if p != root {
-			add(p)
+	if out[root].Up == os.Getpid() {
+		for _, p := range kids[os.Getpid()] { // left behind by one that has ended
+			if p != root {
+				add(p)
+			}
 		}
 	}
 	return out
@@ -470,7 +492,7 @@ func (t *typed) uses() (u use) {
 		return
 	}
 	u.at = time.Now()
-	for _, p := range family(t.pid) {
+	for _, p := range family(t.part) {
 		u.ram, u.cpu = u.ram+p.RAM, u.cpu+p.CPU
 	}
 	return
@@ -526,9 +548,11 @@ var harmless = []string{"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/
 // hold stops the command here where it is, if it is still untouched, until
 // the caller decides which of the two goes on.
 func (t *typed) hold() (decide func(gone bool), ok bool) {
-	if t.pid == 0 {
+	if t.part == 0 {
 		return func(bool) {}, true
 	}
+	var let func(bool)
+	taken := false
 	var held map[int]follow.Process
 	all := func(s syscall.Signal) {
 		for p := range held {
@@ -536,9 +560,9 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 		}
 	}
 	for try := 0; ; try++ {
-		held = family(t.pid)
+		held = family(t.part)
 		all(syscall.SIGSTOP)
-		now, still := family(t.pid), true
+		now, still := family(t.part), true
 		for p, x := range now {
 			_, had := held[p]
 			still = still && had && (x.State == 'Z' || stands(p))
@@ -552,14 +576,26 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if !untouched(t.pid) {
+	whole := t.part == t.pid
+	if taken = untouched(t.part); taken && !whole {
+		let, taken = seize(t.part)
+	}
+	if !taken {
 		all(syscall.SIGCONT)
 		return nil, false
 	}
 	return func(gone bool) {
-		if t.gone.Store(gone); gone {
+		t.gone.Store(gone && whole)
+		if !whole {
+			if gone {
+				delete(held, t.part)
+				all(syscall.SIGKILL)
+			}
+			let(gone)
+		} else if gone {
 			all(syscall.SIGKILL)
-		} else {
+		}
+		if !gone {
 			all(syscall.SIGCONT)
 		}
 	}, true

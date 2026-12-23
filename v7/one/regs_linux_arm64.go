@@ -24,9 +24,11 @@ func (r *regs) arg(i int) uint64          { return r.r.Regs[i] }
 func (r *regs) setArg(i int, v uint64)    { r.r.Regs[i] = v }
 func (r *regs) sp() uint64                { return r.r.Sp }
 
-func (r *regs) call(nr, a, b, c uint64) {
+func (r *regs) pc() uint64 { return r.r.Pc }
+
+func (r *regs) call(at, nr, a, b, c uint64) {
 	r.r.Regs[8], r.r.Regs[0], r.r.Regs[1], r.r.Regs[2] = nr, a, b, c
-	r.r.Pc = standInEntry
+	r.r.Pc = at
 }
 
 // answer gives the system call this result instead of making it.

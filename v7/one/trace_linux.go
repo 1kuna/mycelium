@@ -628,7 +628,7 @@ func (t *tracer) comeBack(c *child) {
 	argc := binary.LittleEndian.Uint64(n[:])
 	path := (sp - 1024 - uint64(len(c.path))) &^ 15
 	_, _ = syscall.PtracePokeData(c.pid, uintptr(path), append([]byte(c.path), 0))
-	r.call(nrExecve, path, sp+8, sp+8+8*(argc+1))
+	r.call(standInEntry, nrExecve, path, sp+8, sp+8+8*(argc+1))
 	_ = r.set(c.pid)
 	t.ok[c.pid] = true
 	_ = syscall.PtraceCont(c.pid, 0)
@@ -641,7 +641,7 @@ func (t *tracer) exit(c *child, code int) {
 	}
 	delete(t.parked, c.pid)
 	if r, err := getregs(c.pid); err == nil {
-		r.call(nrExitGroup, uint64(code), 0, 0)
+		r.call(standInEntry, nrExitGroup, uint64(code), 0, 0)
 		_ = r.set(c.pid)
 	}
 	_ = syscall.PtraceCont(c.pid, 0)
