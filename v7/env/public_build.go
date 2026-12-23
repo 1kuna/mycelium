@@ -165,8 +165,9 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	key := m.Key
 	dir := c.envDir(key)
 
-	// A private image already lives at its final, attempt-owned path.
-	if req.AttemptOnly {
+	// A private image already lives at its final, attempt-owned path, and a
+	// guest that borrows a shared one can't write to it.
+	if req.AttemptOnly || req.Lent {
 		return activation(dir, m), nil
 	}
 	// A published image does not expose the shared activation path.

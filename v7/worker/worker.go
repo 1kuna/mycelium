@@ -528,7 +528,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
 			if ctx.Err() == nil {
@@ -1996,7 +1996,7 @@ func (w *worker) answerTools(names []string) {
 }
 
 type laneToolProbe interface {
-	// A lane may be absent if the guest did not answer.
+	// Keys are "os/arch". A lane may be absent if the guest did not answer.
 	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
 }
 
@@ -2031,7 +2031,7 @@ func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req e
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		tools, checked := found[l.Kind.OS]
+		tools, checked := found[l.Kind.OS+"/"+l.Kind.Arch]
 		if l.ToolProbeFailed == checked {
 			l.ToolProbeFailed = !checked
 			changed = true

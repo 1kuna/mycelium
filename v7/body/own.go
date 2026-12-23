@@ -1,0 +1,169 @@
+package body
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+)
+
+// Share is one of this machine's folders that a guest sees as its own.
+type Share struct {
+	Path     string
+	ReadOnly bool
+}
+
+// Own is a guest that belongs to one job and ends with the process that
+// started it.
+type Own struct{ g guest }
+
+type guest interface {
+	dial(port uint32) (*os.File, error)
+	wait()
+	close()
+	pause(on bool) error
+}
+
+// port is where a guest's program answers.
+const port = 5001
+
+// Kernel is the guest kernel's name in the folder guests start from.
+const Kernel = "kernel-" + runtime.GOARCH
+
+// options hide from guests what only some machines' processors have and a
+// program could not do without once it had found it.
+const options = "arm64.nopauth arm64.nosve arm64.nosme arm64.nomte random.trust_cpu=on"
+
+// Machine is what a guest gets of the machine it runs on.
+type Machine struct {
+	CPUs    int
+	Memory  uint64
+	Shares  []Share
+	Disk    string // the file behind its /dev/vda, for this one life
+	Network bool   // it reaches what this machine does
+}
+
+// Boot starts a guest from the kernel in dir. program becomes all there is in it.
+func Boot(dir string, program []byte, m Machine) (*Own, error) {
+	sum := sha256.Sum256(program)
+	id := hex.EncodeToString(sum[:])
+	initrd := filepath.Join(dir, id+".initrd")
+	if _, err := os.Stat(initrd); err != nil {
+		if err := saveInit(initrd, program); err != nil {
+			return nil, err
+		}
+	}
+	r, console, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	last := make(chan string, 1)
+	go func() { // what the kernel says matters only when it fails
+		defer r.Close()
+		var tail []byte
+		b := make([]byte, 4096)
+		for {
+			n, err := r.Read(b)
+			tail = append(tail, b[:n]...)
+			tail = tail[max(len(tail)-2000, 0):]
+			if err != nil {
+				last <- string(tail)
+				return
+			}
+		}
+	}()
+	g, err := startGuest(filepath.Join(dir, Kernel), initrd, m, console)
+	console.Close()
+	if err != nil {
+		return nil, err
+	}
+	if err = answers(g); err == nil {
+		return &Own{g}, nil
+	}
+	g.close()
+	select {
+	case s := <-last:
+		return nil, fmt.Errorf("the guest did not start: %w: %s", err, s)
+	case <-time.After(time.Second):
+		return nil, fmt.Errorf("the guest did not start: %w", err)
+	}
+}
+
+// answers waits for a guest that has just started. One whose program can't run
+// starts over without end, and a connection to it neither succeeds nor fails.
+func answers(g guest) error {
+	up := make(chan bool, 1)
+	last := make(chan error, 1)
+	stop := time.Now().Add(20 * time.Second)
+	go func() {
+		for time.Now().Before(stop) {
+			c, err := g.dial(port)
+			if err == nil {
+				c.Close()
+				up <- true
+				return
+			}
+			select {
+			case <-last:
+			default:
+			}
+			last <- err
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-up:
+		return nil
+	case <-time.After(time.Until(stop)):
+	}
+	select {
+	case err := <-last:
+		return err
+	default:
+		return errors.New("no answer")
+	}
+}
+
+// Dial opens another connection to the guest's program.
+func (o *Own) Dial() (io.ReadWriteCloser, error) { return o.g.dial(port) }
+
+func (o *Own) Wait()  { o.g.wait() }
+func (o *Own) Close() { o.g.close() }
+
+// Pause stops or restarts the guest's processors.
+func (o *Own) Pause(on bool) error { return o.g.pause(on) }
+
+// saveInit wraps a program as a guest's whole system.
+func saveInit(to string, program []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(to), ".initrd-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(cpio("init", program))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), to)
+}
+
+// cpio is an archive in the kernel's "newc" form holding one program.
+func cpio(name string, data []byte) []byte {
+	var out bytes.Buffer
+	entry := func(name string, mode int, data []byte) {
+		fmt.Fprintf(&out, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x", 0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name)+1, 0)
+		out.WriteString(name + "\x00")
+		out.Write(make([]byte, -out.Len()&3))
+		out.Write(data)
+		out.Write(make([]byte, -out.Len()&3))
+	}
+	entry(name, 0o100755, data)
+	entry("TRAILER!!!", 0, nil)
+	return out.Bytes()
+}

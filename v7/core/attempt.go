@@ -310,6 +310,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		recordLoss(j)
+		if cause != nil && cause.Operation == "follow" {
+			// Its guest failed, not the machine. Nothing reports that mended,
+			// so without a pause the only route would fail again every second.
+			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
+				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason

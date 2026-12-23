@@ -1,0 +1,87 @@
+// Package body runs one Linux program in a small guest of its own: a virtual
+// machine that has nothing of the machine it runs on but what it is given, and
+// in it a private view of another machine's files, filled in as they are
+// opened. It knows nothing about jobs; package follow builds on it.
+package body
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"syscall"
+)
+
+// Meta is one directory entry as home, the machine whose files are shown, has it.
+type Meta struct {
+	Mode, UID, GID, Nlink uint32
+	Size, Mtime, Ctime    int64
+	Ino                   uint64
+	Link                  string
+}
+
+const absent = "-"
+
+// Sig changes whenever the entry does. A folder's own times are left out:
+// neighbours adding files must not count as a change to the folder.
+func (m *Meta) Sig() string {
+	if m == nil {
+		return absent
+	}
+	if m.Dir() {
+		return fmt.Sprintf("d%o", m.Mode)
+	}
+	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
+}
+
+// identity is who a file in a view is, and the number shown for it. Who it is
+// comes from its path alone. Home's number can't say: folders are listed at
+// different moments, and a number one file gave up in between can be another's
+// by then, whose contents would then be shown under both names. The number
+// shown keeps the half of home's that git compares, so that it doesn't read
+// every file again. Links to one file show one number, as they do at home. It
+// leaves the top byte free, where overlay says which layer a file is in.
+func identity(p string, m *Meta) (shown, who uint64) {
+	sum := func(s string) uint64 { h := sha256.Sum256([]byte(s)); return binary.LittleEndian.Uint64(h[:]) }
+	who = sum(p)
+	shown = who
+	if m.Nlink > 1 && m.Regular() {
+		shown = sum(m.Sig())
+	}
+	return 1<<55 | shown>>9<<32&(1<<55-1) | m.Ino&(1<<32-1), who
+}
+
+func (m *Meta) Dir() bool     { return m != nil && m.Mode&syscall.S_IFMT == syscall.S_IFDIR }
+func (m *Meta) Regular() bool { return m != nil && m.Mode&syscall.S_IFMT == syscall.S_IFREG }
+
+// Listing is a folder's entries.
+type Listing struct {
+	Err  int // errno
+	Ents map[string]*Meta
+}
+
+// Fixed is the Sig of a file that nobody changes while it is read.
+const Fixed = "fixed"
+
+// Blob is part of a file's contents, with what home says the whole file is.
+type Blob struct {
+	Sig  string
+	Data []byte
+	Err  string
+}
+
+// Home answers questions about home's files. An implementation may wait for
+// a lost connection; an error means the answer can't be had, and the program
+// that asked is stopped rather than told something untrue.
+type Home interface {
+	List(dir string) (*Listing, error)
+	Place(path, sig string) (string, error) // where in this guest its contents are, once they are there
+}
+
+// Chunk is the most of a file that travels in one Blob.
+const Chunk = 4 << 20
+
+// Under reports whether p is d or inside it.
+func Under(p, d string) bool {
+	return p == d || strings.HasPrefix(p, strings.TrimSuffix(d, "/")+"/")
+}

@@ -486,6 +486,7 @@ type ProcessSpec struct {
 	Logs            io.Writer
 
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
+	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
@@ -668,6 +669,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	Lent                    bool                   // read in place by a guest elsewhere, which keeps its own writes
 	SharedHost              bool                   // also lower the priority of staging and view helpers
 	DiskWeight              int                    // Linux I/O share of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
@@ -721,6 +723,7 @@ type Activation struct {
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
+	Lent            bool          // Dir is on the machine the lane borrows from
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.

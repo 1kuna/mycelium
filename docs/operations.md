@@ -638,6 +638,48 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Run Linux jobs on Macs
+
+A Mac worker can run ARM Linux CPU jobs in a small Linux guest, one per job,
+with the tools, prepared environments and system files of an ARM Linux worker
+(the donor). It is off until a machine is told to take part. Turn it on for the
+donor and for each Mac with `myce install --linux-guests` (`"linux_guests": true`
+in its configuration), and off again with `--linux-guests=false`.
+
+Give the donor the guest kernel once, then restart its worker. Build it from
+Linux 6.12 with [this configuration](../deploy/guest-kernel.config) and
+`make Image`:
+
+```sh
+install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
+```
+
+The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
+donor and find a new donor by themselves. `myce status` shows these jobs like
+any others.
+
+- Before a job starts, its whole environment is on the Mac, and so is whatever
+  jobs of its kind used elsewhere. A first job of a new kind may still fetch a
+  few system files while it runs.
+- Not run this way: production, GPU jobs, sidecars, extensions and unsandboxed
+  jobs. An approval for ARM Linux doesn't change that for production.
+- The donor lends its system folders, its environments and the folders its
+  policy opens to jobs. Files their owner closed to others and credentials
+  stay there.
+- A job that still needs a file waits while its donor restarts. When the donor
+  stays away longer than the job has run (at least a minute), the attempt ends
+  with `donor_lost` and runs again.
+- The job's folders are on a scratch disk that disappears with the guest. Only
+  declared outputs, `keep_on_failure` files and checkpoints come back.
+- A guest takes memory only as its job touches it, and gives it all back at the
+  end. It keeps few file contents itself, since macOS caches its disk and can
+  drop that cache when the Mac's owner needs the memory.
+
+Build the Linux `myce` with `CGO_ENABLED=0`: it is the whole system of a guest
+that has just started. The worker logs it and lends nothing if it was built
+otherwise. Sign a Mac build with `deploy/guest.entitlements`, as the deploy
+script does, or that Mac runs no Linux jobs.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

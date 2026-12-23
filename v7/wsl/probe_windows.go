@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/rpc"
+	"runtime"
 	"time"
 
 	"mycelium/v7/contract"
@@ -72,19 +73,19 @@ func (p *Probe) merge(ctx context.Context, s contract.Sample, gpu bool) contract
 }
 
 func (p *Probe) LaneTools(ctx context.Context, req env.ToolCheck) map[string]map[string]string {
-	out := map[string]map[string]string{"windows": p.native.Versions(ctx, req)}
+	out := map[string]map[string]string{"windows/" + runtime.GOARCH: p.native.Versions(ctx, req)}
 	var guest map[string]string
 	err := p.Guest.Call(ctx, "ToolVersions", req, &guest)
 	if err == nil {
-		out["linux"] = guest
+		out["linux/amd64"] = guest
 	} else if err == rpc.ServerError("rpc: can't find method Guest.ToolVersions") {
 		// An older guest can still run ordinary jobs during an upgrade.
 		// Empty identities prevent a reference pass on presence alone.
 		var names []string
 		if p.Guest.Call(ctx, "Tools", req.Names, &names) == nil {
-			out["linux"] = make(map[string]string, len(names))
+			out["linux/amd64"] = make(map[string]string, len(names))
 			for _, name := range names {
-				out["linux"][name] = ""
+				out["linux/amd64"][name] = ""
 			}
 		}
 	}
