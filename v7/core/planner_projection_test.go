@@ -18,6 +18,7 @@ import (
 )
 
 func TestPlannerLoaderTermBarrier(t *testing.T) {
+	t.Parallel()
 	r, _, _ := migrateCommands(t, newEnv(t))
 	c := workerRound(1)
 	checkinCommand(t, r, c, 2)
@@ -57,6 +58,7 @@ func TestPlannerLoaderTermBarrier(t *testing.T) {
 }
 
 func TestPlannerLoaderUnreferencedStaging(t *testing.T) {
+	t.Parallel()
 	r := testExecutor(t, t.TempDir())
 	commandBase(t, r)
 	sizes := make(map[string]uint64, 4096)
@@ -84,6 +86,7 @@ func TestPlannerLoaderUnreferencedStaging(t *testing.T) {
 }
 
 func TestPlannerLoaderReturnedRelease(t *testing.T) {
+	t.Parallel()
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
 			ctx := t.Context()
@@ -145,6 +148,7 @@ func TestPlannerLoaderReturnedRelease(t *testing.T) {
 			}
 
 			cold := planCopy(t, m.exec)
+			cold.returned = true // replay under the writer's rules
 			in, err := (command.Event{Op: command.Plan}).Input()
 			must(t, err)
 			f, err := m.choices(root.Term, 0)

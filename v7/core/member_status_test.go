@@ -10,6 +10,7 @@ import (
 // A check-in that reached the queue but waits for its decision keeps the
 // machine fresh in a member view.
 func TestHeardFromCountsArrivedCheckins(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	q := queueImage(Config{Clock: contract.NewFakeClock(now)})
 	q.machines["m1"] = &machine{period: time.Second, lastSeen: now.Add(-10 * time.Second)}

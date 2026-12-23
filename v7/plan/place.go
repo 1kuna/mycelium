@@ -87,7 +87,7 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
-	var now, wait, fenced []*route
+	var now, wait, fenced, due []*route
 	for _, r := range open {
 		switch {
 		case r.fence != nil:
@@ -98,14 +98,23 @@ func (p *pass) place(j *job) {
 			wait = append(wait, r)
 		}
 	}
+	for _, r := range routes {
+		// Room a release just returned is due at the machine's next
+		// reading: a known wait to weigh, never a start before it.
+		if r.ruled == "" && r.missing == nil && r.block != nil && r.m.due && r.block.By != nil {
+			r.start, r.known = *r.block.By, true
+			due = append(due, r)
+		}
+	}
 	if len(now) > 0 {
 		// First respect isolation, interactive reserves and protected starts.
 		// Only then prefer a route that already passed the result check.
 		if slices.ContainsFunc(now, (*route).matched) {
 			now = preferMatched(now)
 			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
+			due = slices.DeleteFunc(due, func(r *route) bool { return !r.matched() })
 		}
-		b, why := p.best(append(now, wait...))
+		b, why := p.best(slices.Concat(now, wait, due))
 		if len(cold) > 0 && j.pricesPreparation() {
 			// Include the build and comparable backlog before passing
 			// up an immediate start on a prepared worker.
@@ -121,6 +130,10 @@ func (p *pass) place(j *job) {
 		if !b.startable() {
 			f, fwhy := p.best(now)
 			if j.v.Opening == nil && p.worthWaiting(j, b, f) {
+				if slices.Contains(due, b) {
+					p.out.Reasons[id] = p.reason(contract.ReasonFasterElsewhere, b.m.v.ID, &b.start, "room returns at the machine's next reading; waiting is expected to finish sooner")
+					return
+				}
 				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
@@ -743,7 +756,7 @@ func (p *pass) elsewhere(h *holder) bool {
 			continue
 		}
 		for vi := range j.v.Variants {
-			r := p.eligibleRoute(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+			r := p.admit(*p.template(j, vi, m))
 			if !r.open() {
 				continue
 			}

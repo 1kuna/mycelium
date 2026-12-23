@@ -8,6 +8,7 @@ import (
 )
 
 func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("work")
 	s.Environment = contract.Environment{LockFile: "env.lock", Files: map[string][]byte{"env.lock": []byte("v1")}}

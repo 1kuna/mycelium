@@ -24,7 +24,8 @@ import (
 // while no Local Network alert for that identifier is waiting unanswered on
 // the screen. Running a copy signed with this identifier from another path
 // under launchd raises such an alert, and on a headless Mac it then blocks
-// every later refresh until the Mac restarts (#2904).
+// every later refresh until someone answers it or ends the process showing
+// it, UserNotificationCenter (#2904).
 func keepSigningIdentifier(dest, next string) error {
 	if runtime.GOOS != "darwin" || !machO(dest) {
 		return nil // nothing installed yet, or not a Mac executable

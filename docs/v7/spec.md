@@ -214,10 +214,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
-  source, shared inputs, model snapshots, outputs, checkpoints, scratch,
+  source, shared inputs, private or gated model snapshots, outputs, checkpoints, scratch,
   logs and any attempt-private environment or downloads.
   The worker may reuse a content-addressed environment and package downloads
-  when it verifies a pinned uv lock uses public PyPI or PyTorch packages.
+  when it verifies a pinned uv lock uses public PyPI or PyTorch packages,
+  and a model snapshot the hub offers to anyone.
   The command sees the shared cache read-only. Local dependencies, sources
   whose provenance the worker cannot verify, and extension environments
   that can run setup or checks stay private. The per-attempt
@@ -839,11 +840,7 @@ keep reading the previous release's form during the roll. Consumer job specs
 and operator requests, including `/api/workers/{id}/leave`, remain strict.
 
 Use the existing `stop` and `kill` actions for stops whose behavior only
-needs additive fields. If a new action must stop the attempt, send it with
-`fallback_action: "stop"` and the usual `cause`, `save` and `grace` fields.
-A worker that only recognizes the fallback applies its usual stop path,
-including cooperative exit on XPU. Workers that predate fallbacks still
-need the existing action. Any other unsupported action is logged and has
+needs additive fields. An unsupported action is logged and has
 no effect on the attempt.
 
 `contract/worker.go` carries one inventory and its reply. Deploy support
@@ -913,8 +910,9 @@ launch without a separate round trip.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
 longer when nothing does, measured from queue load. A v8 worker can also
-wait for an authenticated, session-specific hint that a grant, new build,
-prefetch or tool check needs its attention. The hint only requests an early
+wait for an authenticated, session-specific hint that a new order for one of
+its attempts (start, stop, cancel or kill), new build, prefetch or tool check
+needs its attention. The hint only requests an early
 check-in. It carries no job data, renews no lease and authorizes no action.
 An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the
@@ -1195,7 +1193,7 @@ A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
-reading consumes the kernel's pressure event. The slower inventory, disk and
+reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
 While any attempt runs, it also reads memory alone every 200 ms for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
@@ -1207,7 +1205,8 @@ collect outputs, upload, `Complete` → on `release`, clean. The move path
 where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
 complete reading is over their RAM E when RAM is at or below its reserve.
-OS pressure holds new starts. Wall time. On recovery, reconcile durable
+An OS memory warning holds new starts where the probe says it means no room
+([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable
 custody under §4.4 before replaying any pre-start record. Adopt verified
 trees with `Runner.Adopt` and retain unresolved evidence. Clean settled
 attempts and remove unclaimed folders after accounting for custody.

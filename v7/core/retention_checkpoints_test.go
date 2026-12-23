@@ -15,6 +15,7 @@ import (
 )
 
 func TestReclaimHistoricalCheckpointPayloads(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	env.submit(spec("checkpoint"))
 	grant := env.start("m", "s")

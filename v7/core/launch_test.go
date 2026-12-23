@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,6 +17,7 @@ import (
 // During a rolling upgrade an older stager reports only the storage class.
 // New workers also have the allocation error at the point of refusal.
 func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
+	t.Parallel()
 	for _, errno := range []error{nil, syscall.ENOSPC, syscall.EDQUOT} {
 		t.Run(fmt.Sprint(errno), func(t *testing.T) {
 			e := newEnv(t)
@@ -74,6 +77,7 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 }
 
 func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -133,6 +137,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 // A launch can fail before the worker takes custody (refusal) or after
 // (exit). The same host condition must lead to the same retry decision.
 func TestLaunchFailureDecision(t *testing.T) {
+	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
 		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
@@ -200,6 +205,7 @@ func TestLaunchFailureDecision(t *testing.T) {
 }
 
 func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -239,6 +245,7 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed"} {
 		t.Run(code, func(t *testing.T) {
 			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
@@ -305,6 +312,7 @@ func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
 }
 
 func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
+	t.Parallel()
 	for _, peer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("peer=%t", peer), func(t *testing.T) {
 			e := newEnv(t)
@@ -352,7 +360,32 @@ func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
 	}
 }
 
+func TestRoomHoldLogsItsReadingOnce(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+	j := e.submit(spec("x"))
+	inv := inventory
+	for range 3 {
+		e.clock.Advance(time.Second)
+		if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30, ReserveBytes: 4 << 30, Pressure: true}}}}); err != nil {
+			t.Fatal(err)
+		}
+		e.tick()
+	}
+	want := fmt.Sprintf("queue: job %s held for room on m1: RAM is short; free_bytes=%d reclaimable_bytes=0 reserve_bytes=%d room_bytes=%d pressure=true", j.ID, 30<<30, 4<<30, 26<<30)
+	if got := logged.String(); strings.Count(got, "held for room") != 1 || !strings.Contains(got, want) {
+		t.Fatalf("want one line %q, got:\n%s", want, got)
+	}
+}
+
 func TestRAMAllocationWaitsForRecovery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -419,6 +452,7 @@ func TestRAMAllocationWaitsForRecovery(t *testing.T) {
 }
 
 func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
+	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
 		t.Run(via, func(t *testing.T) {
 			e := newEnv(t)
@@ -474,6 +508,7 @@ func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
 }
 
 func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {

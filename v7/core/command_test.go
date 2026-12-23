@@ -61,6 +61,7 @@ func (x *execution) publish(ctx context.Context, in command.Input, committed com
 // Keep reads explicit too. A new authority method must make a deliberate
 // choice even if the old term-bound leader implements it immediately.
 func TestCommandAuthority(t *testing.T) {
+	t.Parallel()
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
 		"WithdrawReplica": command.WithdrawReplica,
@@ -103,6 +104,7 @@ func TestCommandAuthority(t *testing.T) {
 }
 
 func TestCommandRetryDigest(t *testing.T) {
+	t.Parallel()
 	var original [32]byte
 	var wire [32]byte
 	for index, raw := range []string{
@@ -143,6 +145,7 @@ func TestCommandRetryDigest(t *testing.T) {
 // then let the standalone validator and SQLite writer expand the recipes.
 // The encoded command must still contain only the originating HTTP bytes.
 func TestCommandRegistrationHTTP(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.cfg.Register = environment.Register
 	handler := api.Handler(e.q, e.blobs, api.Options{Token: "test"})
@@ -426,10 +429,22 @@ func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
 	return x.checkpoint(x.owner.data.StepIndexed(ctx, x.binding, x.facts.Steps, x.run))
 }
 
+// finishCommand uses the grouped checkpoints that the queue uses to prepare
+// and replay decisions. stepCommand commits every step on its own.
 func finishCommand(t *testing.T, x *execution) command.Facts {
 	t.Helper()
+	return runCommand(t, x, x.owner.data.AdvanceIndexed)
+}
+
+func stepCommand(t *testing.T, x *execution) command.Facts {
+	t.Helper()
+	return runCommand(t, x, x.owner.data.StepIndexed)
+}
+
+func runCommand(t *testing.T, x *execution, advance func(context.Context, paged.Binding, uint64, func(*paged.Batch, *paged.Cursor) (bool, error)) (paged.Seal, bool, error)) command.Facts {
+	t.Helper()
 	for {
-		f, done, err := x.step(t.Context())
+		f, done, err := x.checkpoint(advance(t.Context(), x.binding, x.facts.Steps, x.run))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -443,6 +458,7 @@ func finishCommand(t *testing.T, x *execution) command.Facts {
 }
 
 func TestCommandExecutorRefusal(t *testing.T) {
+	t.Parallel()
 	t.Run("modified pause spool", func(t *testing.T) {
 		e := testExecutor(t, t.TempDir())
 		commandBase(t, e)
@@ -566,6 +582,8 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	}
 }
 
+// This test starts a child process, which briefly inherits every open store
+// lock, so it cannot run beside tests that reopen a store.
 func TestCommandExecutorReplay(t *testing.T) {
 	if dir := os.Getenv("MYCE_EXECUTOR_FIXTURE"); dir != "" {
 		// This process has a synthetic wall clock and different entropy.
@@ -791,6 +809,7 @@ func migrateInto(t *testing.T, source *env, replica *executor) (*executor, *stor
 }
 
 func TestCommandStandaloneHistory(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	source := newEnv(t)
 	source.q.cfg.Register = environment.Register
@@ -844,6 +863,7 @@ func TestCommandStandaloneHistory(t *testing.T) {
 }
 
 func TestCommandMigratedMetadata(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	source := newEnv(t)
 	old := store.PolicyDoc{Revision: 42, YAML: "#" + strings.Repeat("x", 5<<20)}
@@ -948,6 +968,7 @@ func checkPools(t *testing.T, e *executor) {
 }
 
 func TestSubmissionWhitespace(t *testing.T) {
+	t.Parallel()
 	// Split escapes and separators across reads, including invalid
 	// adjacent tokens that stripping all whitespace would join.
 	for input, want := range map[string]string{
@@ -973,12 +994,14 @@ func TestSubmissionWhitespace(t *testing.T) {
 }
 
 func TestCommandJobFanout(t *testing.T) {
+	t.Parallel()
 	compareJobFanout(t, 17, 4, 128<<10)
 }
 
 func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 	for _, large := range []bool{false, true} {
 		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			dir := t.TempDir()
 			e := testExecutor(t, dir)
@@ -1024,8 +1047,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Use the service's grouped checkpoints on the proposer. Replay
-			// one step at a time below to verify identical facts and roots.
+			// Use the service's grouped checkpoints on the proposer.
 			decision, err := x.finishPrivate(ctx)
 			must(t, err)
 			checkDecision(t, in, raw, decision)
@@ -1040,7 +1062,13 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := replay.publish(ctx, in, finishCommand(t, replay)); err != nil {
+			// The ordinary suite replays every step alone. The release sizes
+			// replay in groups, as the queue does.
+			finish := stepCommand
+			if fileCount > 1000 {
+				finish = finishCommand
+			}
+			if err := replay.publish(ctx, in, finish(t, replay)); err != nil {
 				t.Fatal(err)
 			}
 			if peer.data.Current() != root || peer.data.Stats().Peak[2] == 0 || !reflect.DeepEqual(replay.receipt, x.receipt) {
@@ -1246,6 +1274,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 // publication. A lost local acknowledgement may repeat the call, never
 // a range of completed work or a visible queue mutation.
 func TestCommandCascadeRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	source := newEnv(t)
 	var ids []string
@@ -1412,6 +1441,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 }
 
 func TestCommandJobHistory(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{1, 32} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			ctx := t.Context()
@@ -1535,6 +1565,7 @@ func TestCommandJobHistory(t *testing.T) {
 }
 
 func TestCommandJobResolution(t *testing.T) {
+	t.Parallel()
 	t.Run("many selected outputs", func(t *testing.T) {
 		e := newEnv(t)
 		producer := spec("producer")
@@ -1671,6 +1702,7 @@ func TestCommandJobResolution(t *testing.T) {
 }
 
 func TestAttachNotifyReplay(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, project := range []string{"p", strings.Repeat("p", store.ProjectInlineLimit+1)} {
 		source := newEnv(t)
@@ -1710,6 +1742,7 @@ func TestAttachNotifyReplay(t *testing.T) {
 }
 
 func TestCommandMigratedJobs(t *testing.T) {
+	t.Parallel()
 	t.Run("archive step budget", func(t *testing.T) {
 		ctx := t.Context()
 		e := testExecutor(t, t.TempDir())
@@ -1832,6 +1865,7 @@ func TestCommandMigratedJobs(t *testing.T) {
 }
 
 func TestCommandJobCustody(t *testing.T) {
+	t.Parallel()
 	for _, op := range []command.Op{command.Pause, command.Cancel} {
 		t.Run(fmt.Sprint(op), func(t *testing.T) {
 			e := newEnv(t)
@@ -1908,6 +1942,7 @@ func TestCommandJobCustody(t *testing.T) {
 }
 
 func TestCommandPieceCancellation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	source := newEnv(t)
 	split := spec("split")
@@ -2036,6 +2071,7 @@ func init() {
 // migration. Compare the complete multiset of retained changes: even an
 // unexpected renewal of a file owned by another job is a difference.
 func TestCommandDifferential(t *testing.T) {
+	t.Parallel()
 	const overStep = 65 * paged.PageSize
 	big := strings.Repeat("x", overStep)
 	pageText := big[:paged.PageSize+1]
@@ -3406,20 +3442,15 @@ func workerCommandAt(t *testing.T, e *executor, op command.Op, body any, f comma
 	if prior != nil {
 		return *prior, nil, nil
 	}
-	for {
-		got, done, err := x.step(t.Context())
-		if err != nil {
-			return decisionReceipt{}, nil, err
-		}
-		if !done {
-			continue
-		}
-		checkDecision(t, in, raw, got)
-		if err := x.publish(t.Context(), in, got); err != nil {
-			return decisionReceipt{}, nil, err
-		}
-		return x.receipt, &x.seal.Root, nil
+	got, err := x.finishPrivate(t.Context())
+	if err != nil {
+		return decisionReceipt{}, nil, err
 	}
+	checkDecision(t, in, raw, got)
+	if err := x.publish(t.Context(), in, got); err != nil {
+		return decisionReceipt{}, nil, err
+	}
+	return x.receipt, &x.seal.Root, nil
 }
 
 func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.CheckinReply {
@@ -3444,6 +3475,7 @@ func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.C
 // (12-14: 5-18 s check-ins withheld the fleet). A retransmission, which
 // follows a failure and can carry a reading frozen before it, is stale.
 func TestCommandSlowCheckinKeepsSample(t *testing.T) {
+	t.Parallel()
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
 	for round, retry := range []bool{false, true} {
@@ -3470,6 +3502,7 @@ func TestCommandSlowCheckinKeepsSample(t *testing.T) {
 // Replay a delayed decision and a lost acknowledgement under steady
 // admission. Report wall costs independently of the injected queue delay.
 func TestCommandDecisionReplay(t *testing.T) {
+	t.Parallel()
 	t.Run("isolated", func(t *testing.T) { decisionReplay(t, false) })
 	t.Run("serving", func(t *testing.T) { decisionReplay(t, true) })
 }
@@ -3571,6 +3604,7 @@ func TestContendedPlanReplay(t *testing.T) {
 }
 
 func TestReturnedDecisionTiming(t *testing.T) {
+	t.Parallel()
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
 	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: t.Context(), term: 2}
@@ -3588,6 +3622,7 @@ func TestReturnedDecisionTiming(t *testing.T) {
 }
 
 func TestCommandRoundSnapshot(t *testing.T) {
+	t.Parallel()
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
 	report := workerRound(1)
@@ -3648,6 +3683,7 @@ func TestCommandRoundSnapshot(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	t.Parallel()
 	const manifestFiles = 257
 	manifest := func(t *testing.T, name string) contract.FileManifest {
 		t.Helper()
@@ -4307,6 +4343,7 @@ func (link *launchLink) Write(p []byte) (int, error) {
 }
 
 func TestCommandStagedLaunch(t *testing.T) {
+	t.Parallel()
 	e := newCommandSource(t)
 	e.q.cfg.Variants = environment.Variants
 	c := workerRound(1)
@@ -4524,6 +4561,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 }
 
 func TestCheckinLargeOffers(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{2, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			e := newEnv(t)
@@ -4673,6 +4711,7 @@ func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
 }
 
 func TestCheckinDecisionReadsFullStep(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	// A valid policy with a large comment uses the entire decision meter.
 	// The first check-in still needs to record its sample, reply and receipt.
@@ -4698,6 +4737,7 @@ func TestCheckinDecisionReadsFullStep(t *testing.T) {
 }
 
 func TestCommandWorkerEvidence(t *testing.T) {
+	t.Parallel()
 	t.Run("older disk reading in later round", func(t *testing.T) {
 		e := testExecutor(t, t.TempDir())
 		commandBase(t, e)
@@ -4872,6 +4912,7 @@ func TestCommandWorkerEvidence(t *testing.T) {
 // round's first window. Once contact ends, the timer and exact release survive
 // a restart.
 func TestCommandContactDuringLoss(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
 	j := e.submit(spec("run"))
@@ -4982,6 +5023,7 @@ func TestCommandContactDuringLoss(t *testing.T) {
 }
 
 func TestCheckinDeliveryAfterCommit(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	c := workerRound(2)
 	q := e.q
@@ -5015,6 +5057,7 @@ func TestCheckinDeliveryAfterCommit(t *testing.T) {
 }
 
 func TestCommandLaunchCacheLoss(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
 	s := spec("run")
@@ -5086,6 +5129,7 @@ func workerRound(round uint64) contract.Checkin {
 // A returned member's check-in names the approved release, or no worker
 // ever upgrades (12-14: every worker stayed on the old build).
 func TestCommandCheckinNamesRelease(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	target := contract.ReleaseTarget{Version: "v7.0.1", URL: "https://releases.example/myce", SHA256: ref(2).SHA256}
 	release, err := json.Marshal(contract.FleetRelease{Targets: map[string]contract.ReleaseTarget{"linux/amd64": target}})
@@ -5106,6 +5150,7 @@ func TestCommandCheckinNamesRelease(t *testing.T) {
 // term. After a sleep or loss, or in a new term, an incomplete round
 // starts over unverified, and a host never reads as quiescent from it.
 func TestCommandIncompleteRoundCarry(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	c := workerRound(1)
 	_, err := e.q.Checkin(t.Context(), c)

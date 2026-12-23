@@ -259,7 +259,7 @@ On workers that retain data, the job can request the following policy.
 
 `advanced: {worker_data: ephemeral}` deletes the worker's private attempt
 tree and custody payload after the queue accepts the result. This includes
-staged source, inputs, models, outputs, checkpoints, scratch, logs and
+staged source, inputs, private models, outputs, checkpoints, scratch, logs and
 attempt-private environments, including writable copy-on-write views of
 verified public wheel images. The worker tries APFS clonefile on macOS or
 reflinks on Linux. Linux workers can also mount an OverlayFS view with an
@@ -270,6 +270,13 @@ verified image for [exact registry pins](environments.md#reuse-prebuilt-python-w
 on the first attempt. Pins without hashes require a fresh registry check
 on each attempt and cannot use a cache-only grant to activate an image.
 Shared caches follow the worker's normal disk retention.
+
+A model snapshot the hub offers to anyone is shared software too: it stays in
+the worker's model cache, read-only, so the next job starts without
+downloading it. A private or gated model stays in the attempt and is deleted
+with it, unless an ordinary job had already cached it. Workers that keep no
+data share none. The receipt lists `shared_model_snapshots` in `retained` and
+each `model:REPO@REVISION` in `retained_artifacts`.
 
 For authored wheel locks and isolated images, Linux can use a writable
 launch copy when a view fails. The worker reserves disk headroom for each
