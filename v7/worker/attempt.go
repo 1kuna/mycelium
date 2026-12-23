@@ -69,7 +69,7 @@ type attempt struct {
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
 	killing         bool // a stop has an outstanding drain
-	frozenAt        time.Time
+	background      bool // the owner is at this machine: the tree yields to them
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -377,6 +377,15 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 	}()
 	shared := w.sharedHost(a)
 	req.SharedHost = shared
+	w.mu.Lock()
+	ownerHere := w.sample.Owner.Personal && w.sample.Owner.OwnerHere
+	w.mu.Unlock()
+	if ownerHere {
+		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+			spec.Background = true
+			return func() {}
+		}
+	}
 	if shared || w.cfg.Cluster != "" {
 		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
 			if shared {
@@ -385,6 +394,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				spec.Background = true
 				spec.MemoryLimit = a.launch.MemoryLimit
 			}
+			spec.Background = spec.Background || ownerHere
 			spec.Record = func(contract.Custody) error { return w.admitSetup(a.launchCtx, a) }
 			return w.trackSupervisor(a, spec)
 		}

@@ -353,6 +353,7 @@ func listenQueue(ctx context.Context, address string, listen func(string, string
 // re-executes itself in place (same process, same service), adopting the
 // running attempts (MY-55). It returns nil once the machine has left.
 func workerRole(args []string) error {
+	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
 		return fmt.Errorf("restore inherited child waits: %w", err)
 	}
@@ -396,7 +397,7 @@ func workerRole(args []string) error {
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err
