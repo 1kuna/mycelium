@@ -41,6 +41,7 @@ type plannerState struct {
 	estimate         contract.Estimator
 	observationCount int
 	staging          stagingPages
+	ordered          []contract.WorkerSession // workers this publication gave a new order
 }
 
 // These inputs depend on the job and its mounted files, not the clock or
@@ -158,7 +159,7 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 
 func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, opening bool, request *adminCommand, cold *livePass) (*plannerState, error) {
 	next := *p
-	next.index, next.term = v.Root().Index, term
+	next.index, next.term, next.ordered = v.Root().Index, term, nil
 	jobs, attempts, hosts, usage := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
 	samples := map[paged.Key]bool{}
 	var policy, history, learned, obs, approvals bool
@@ -286,6 +287,10 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 					old.Phase != contract.PhaseExited && a.Phase == contract.PhaseExited {
 					next.replan = true
 				}
+			}
+			prior := p.attempts[row]
+			if newOrder(&prior.Attempt, &a.Attempt) {
+				next.ordered = append(next.ordered, contract.WorkerSession{Machine: a.Machine, Session: a.Session})
 			}
 			next.attempts[row] = a
 		}
