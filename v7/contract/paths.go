@@ -135,9 +135,12 @@ const (
 	CheckpointMarker        = "generation.json"     // written last, atomically
 	CheckpointGenerationDir = "generation-"         // + N, strictly rising
 	CheckpointPortableFile  = "myce-torch.pt"       // the Python helper's PyTorch save
+	CheckpointProgramFile   = "program.zst"         // a whole frozen program (package carry)
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
+	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
+	CheckpointPause         = ".myce-pause"         // worker: a guest outside its job's process tree stops while this is here
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 
@@ -154,6 +157,16 @@ var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPD
 // marker. It holds a state dictionary, not replay a target's code needs, so
 // it resumes on any target (spec §3.5).
 func PortableCheckpoint(generation int64, files FileManifest) bool {
-	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+CheckpointPortableFile]
+	return onlyFile(generation, files, CheckpointPortableFile)
+}
+
+// ProgramCheckpoint reports a whole program frozen in the Linux guest. It resumes in the
+// same guest under any system, on processors of the same kind.
+func ProgramCheckpoint(generation int64, files FileManifest) bool {
+	return onlyFile(generation, files, CheckpointProgramFile)
+}
+
+func onlyFile(generation int64, files FileManifest, name string) bool {
+	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+name]
 	return ok && len(files) == 1
 }

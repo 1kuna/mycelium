@@ -60,6 +60,12 @@ var commands map[string]command
 
 func init() {
 	commands = map[string]command{
+		"away": func(ctx context.Context, s stdio, args []string) error {
+			if len(args) == 0 {
+				return errors.New("myce away COMMAND [ARGS...]")
+			}
+			return away(ctx, s, args)
+		},
 		"run": run, "submit": submit, "status": status, "health": health, "wait": wait, "result": result, "logs": logs,
 		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/v7/carry"
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -70,8 +71,11 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
-	killing         bool // a stop has an outstanding drain
-	background      bool // the owner is at this machine: the tree yields to them
+	stays           string        // why its last save failed for good: it can't leave this machine
+	pausedAt        time.Time     // zero while it runs
+	paused          time.Duration // before pausedAt
+	killing         bool          // a stop has an outstanding drain
+	background      bool          // the owner is at this machine: the tree yields to them
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -109,6 +113,7 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r.CanPause, r.CanMove, r.StaysWhy = a.leaving()
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -147,6 +152,84 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+func (a *attempt) pausedFor(now time.Time) time.Duration {
+	if a.pausedAt.IsZero() {
+		return a.paused
+	}
+	return a.paused + now.Sub(a.pausedAt)
+}
+
+// hold stops or restarts the tree's processors.
+func (a *attempt) hold(on bool) error {
+	if a.carried() && runtime.GOOS == "darwin" {
+		// macOS runs a guest in a process of its own, so stopping the tree leaves it running.
+		note := filepath.Join(a.dirs.Checkpoint, contract.CheckpointPause)
+		if on {
+			return os.WriteFile(note, nil, 0o600)
+		}
+		if err := os.Remove(note); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if on {
+		return a.proc.Freeze()
+	}
+	return a.proc.Thaw(a.background)
+}
+
+// carried: the command runs whole in the guest, which can freeze it.
+func (a *attempt) carried() bool { return slices.Equal(a.launch.Command, carry.Job) }
+
+// leaving says what this attempt can do about giving up its room, and if its work can't
+// leave, why.
+func (a *attempt) leaving() (pause bool, move, why string) {
+	if !a.live() {
+		return false, "", ""
+	}
+	pause = a.stop == nil && !a.xpu && canPause
+	switch {
+	case a.stays != "":
+		return pause, "", a.stays
+	case a.carried():
+		return pause, contract.MoveProgram, ""
+	case a.launch.Resumable:
+		return pause, contract.MoveSaves, ""
+	case len(a.launch.Devices) != 0:
+		return pause, "", "a program on a GPU can't be frozen whole, and it keeps no saves"
+	}
+	return pause, "", "it runs directly on this machine and keeps no saves"
+}
+
+// pauseLocked stops or restarts an attempt's processors where it is.
+func (w *worker) pauseLocked(a *attempt, on bool) {
+	if can, _, _ := a.leaving(); !can || on == (a.phase == contract.PhaseFrozen) || on && a.phase != contract.PhaseRunning {
+		return
+	}
+	if !on {
+		w.thawLocked(a)
+		a.phase = contract.PhaseRunning
+		return
+	}
+	if err := a.hold(true); err != nil {
+		log.Printf("worker: %v: pause: %v", a.ref, err)
+		if err := a.hold(false); err != nil {
+			log.Printf("worker: %v: resume: %v", a.ref, err)
+		}
+		return
+	}
+	a.phase, a.pausedAt = contract.PhaseFrozen, w.clock.Now()
+}
+
+func (w *worker) thawLocked(a *attempt) {
+	if a.pausedAt.IsZero() {
+		return
+	}
+	if err := a.hold(false); err != nil {
+		log.Printf("worker: %v: resume: %v", a.ref, err)
+	}
+	a.paused, a.pausedAt = a.pausedFor(w.clock.Now()), time.Time{}
 }
 
 // tree is the process tree whose memory a probe charges to the attempt: its
@@ -776,6 +859,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
 	}
+	carried := slices.Equal(command, carry.Job)
+	if carried { // this machine's own release runs it
+		exe, err := os.Executable()
+		if err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "start", Class: "host", Code: "executable_missing"}, err), nil
+		}
+		command = []string{exe, carry.Job[1]}
+	}
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
@@ -800,7 +891,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
 		Logs:            a.spool,
 
-		PlainPayload: l.Extension == nil,
+		PlainPayload: l.Extension == nil && !carried, // a carried command is shut in its guest
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
@@ -1351,6 +1442,14 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
+			if still := a.pausedFor(w.clock.Now()); still > 0 { // a pause isn't the job's own time
+				a.wall, a.paused = w.clock.After(still), 0
+				if !a.pausedAt.IsZero() {
+					a.pausedAt = w.clock.Now()
+				}
+				w.mu.Unlock()
+				continue
+			}
 			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
 			w.mu.Unlock()
 		case <-w.ctx.Done():

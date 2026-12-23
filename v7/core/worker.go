@@ -717,6 +717,14 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(a)
 		return &d, false
 	}
+	if a.CanPause != r.CanPause || a.CanMove != r.CanMove || a.StaysWhy != r.StaysWhy {
+		a = w.attempt(id)
+		a.CanPause, a.CanMove, a.StaysWhy = r.CanPause, r.CanMove, r.StaysWhy
+	}
+	if r.StaysWhy != "" && !r.Stopping && alive && (a.Stop != nil && a.Stop.Save && !mustEnd(a.Stop.Cause) || a.Stop == nil && !a.WorkerStopAt.IsZero()) {
+		a = w.attempt(id)
+		w.withdrawStop(a)
+	}
 	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
 	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
@@ -846,7 +854,33 @@ func stopDirective(a *store.Attempt) *contract.Directive {
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
 	}
+	switch frozen := a.Phase == contract.PhaseFrozen; {
+	case a.Pause != nil && a.Phase == contract.PhaseRunning:
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActPause}
+	case a.Pause == nil && frozen:
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActResume}
+	}
 	return nil
+}
+
+// mustEnd: these stops end an attempt whether or not its work can be saved.
+func mustEnd(c contract.StopCause) bool {
+	return c == contract.StopCancel || c == contract.StopMemory || c == contract.StopSplit
+}
+
+// withdrawStop takes back a stop that found the work can't be saved. The attempt runs on
+// where it is, and its view says why it stays.
+func (w *txn) withdrawStop(a *store.Attempt) {
+	a.Stop, a.ReleaseBy, a.Replacement, a.MemoryAtStop = nil, time.Time{}, nil, nil
+	a.WorkerStop, a.WorkerStopAt, a.WorkerStopGrace, a.WorkerSaveProgress = "", time.Time{}, 0, contract.SaveProgress{}
+	if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+		j = w.job(j.ID)
+		j.CarryTo = ""
+		if j.State == contract.StateStopping {
+			j.State = contract.StateRunning
+		}
+		w.note(j.ID, "stays on "+a.Machine+": "+a.StaysWhy)
+	}
 }
 
 // releaseAttempt records exact release before settlement so cancellation
@@ -1239,6 +1273,9 @@ func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, c contract.Checkin, caus
 	// ledger for replicated replay and any intervening pause or cancellation.
 	if j := w.jobOr(a.Ref.Job); !q.legacyPlacement && j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateQueued {
 		w.note(j.ID, "grant withdrawn before delivery: "+why)
+		if wa.Unsent && wa.Carried { // it never got there, so that is still where it is going
+			w.job(j.ID).CarryTo = wa.Machine
+		}
 	}
 }
 
