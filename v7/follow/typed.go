@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -30,14 +29,14 @@ type call struct {
 	done atomic.Bool // its result is on its way, so nothing more will be typed for it
 }
 
-// answerTo asks the waiting command to begin. native means it runs there itself.
-func answerTo(ctx context.Context, p Plan, native bool) (*call, begun, error) {
+// answerTo asks the waiting command to begin.
+func answerTo(ctx context.Context, p Plan) (*call, begun, error) {
 	c := &call{d: Open(p.Donor), p: p}
 	var b begun
 	ctx, stop := context.WithTimeout(ctx, time.Minute)
 	defer stop()
 	for wait := 100 * time.Millisecond; ; wait = min(wait*2, 5*time.Second) {
-		err := c.d.call(ctx, routeBegin, beginAsk{p.Machine, native}, &b)
+		err := c.d.call(ctx, routeBegin, true, &b)
 		if err == nil {
 			break
 		}
@@ -100,27 +99,19 @@ func cmpErr(a, b error) error {
 	return b
 }
 
-// open starts passing output one way and what is typed the other.
-func (c *call) open(ctx context.Context, give func(order), lost func(error)) {
+// open starts passing output on, and calls lost when nobody wants it any more.
+func (c *call) open(ctx context.Context, lost func(error)) {
 	c.out, c.enc, c.sent, _ = c.stream(routeOutput)
 	go func() {
 		var q bytes.Buffer
 		_ = gob.NewEncoder(&q).Encode(turnOf{Turn: c.turn})
-		resp, err := c.d.post(ctx, routeInput, &q)
-		if err != nil {
-			lost(err)
-			return
+		resp, err := c.d.post(ctx, routeStays, &q)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
 		}
-		defer resp.Body.Close()
-		for in := gob.NewDecoder(resp.Body); ; {
-			var o order
-			if err := in.Decode(&o); err != nil {
-				if ctx.Err() == nil && !c.done.Load() {
-					lost(errors.New("the waiting command let go: " + err.Error()))
-				}
-				return
-			}
-			give(o)
+		if ctx.Err() == nil && !c.done.Load() {
+			lost(gone(fmt.Sprint("nobody waits for its result any more ", cmpErr(err, errors.New("")))))
 		}
 	}()
 }
@@ -131,37 +122,6 @@ func (c *call) print(o body.Out) error { return c.enc.Encode(o) }
 func (c *call) flush() error {
 	c.out.Close()
 	return <-c.sent
-}
-
-// here waits while the command runs where it was typed, on this machine, and
-// stands in for it with the worker.
-func (k *keeper) here() (int, error) {
-	c, _, err := answerTo(context.Background(), k.p, true)
-	if err != nil {
-		return 0, err
-	}
-	k.mu.Lock()
-	k.send = func(o order) {
-		_ = c.d.call(context.Background(), routeSignal, turnOf{c.turn, o.N}, nil)
-	}
-	k.mu.Unlock()
-	resp, err := c.d.post(context.Background(), routeWatch, http.NoBody)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	fmt.Println("runs where it was typed, so its output is there")
-	for in := gob.NewDecoder(resp.Body); ; {
-		var w watched
-		if err := in.Decode(&w); err != nil {
-			fmt.Fprintln(os.Stderr, "myce: the terminal it was typed in is gone")
-			return 128 + int(syscall.SIGHUP), nil
-		}
-		k.tell(func(u *use) { u.RAM, u.CPU, u.Card = max(u.RAM, w.Use.RAM), w.Use.CPU, max(u.Card, w.Use.Card) })
-		if e := w.End; e != nil {
-			return e.Code, nil
-		}
-	}
 }
 
 // typedPlan asks the queue where the command waits.

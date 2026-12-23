@@ -359,7 +359,7 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if !l.Typed.Home(w.cfg.Node.Host) && w.setupFreeLocked() < 0 {
+	} else if w.setupFreeLocked() < 0 {
 		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
@@ -645,7 +645,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	// The adaptive window controls new custody. A smaller window must
 	// not discard staging already admitted, including recovered attempts.
 	cap := w.cfg.Node.SetupPermits
-	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && (cap == 0 || a.launch.Typed.Home(w.cfg.Node.Host) || w.setupUsedLocked() <= cap)
+	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && (cap == 0 || w.setupUsedLocked() <= cap)
 	w.mu.Unlock()
 	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)

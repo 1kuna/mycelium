@@ -353,7 +353,7 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	row := func(id, phase, to string, since time.Time) {
 		out.Running++
 		from := ""
-		if j := jobs[id]; j != nil && !j.Typed.Home(m.ID) {
+		if j := jobs[id]; j != nil {
 			from = j.Typed.From()
 		}
 		out.Jobs = append(out.Jobs, watchedJob{ID: id, Name: watchName(jobs[id]), Phase: phase, To: to, From: from, Since: since})

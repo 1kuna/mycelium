@@ -28,7 +28,6 @@ type route struct {
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
 	guessed   bool     // its size is a try, not evidence
-	shares    bool     // it takes its turn on busy processors
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	stated    [2]int64 // that size: RAM, and memory on each card
@@ -59,15 +58,6 @@ func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Privat
 
 func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
 
-// setup is how many of its machine's starts it takes up: none for a typed
-// command that is where it was typed, which has nothing to get ready.
-func (r *route) setup() int {
-	if r.j.v.Typed.Home(r.m.v.ID) {
-		return 0
-	}
-	return 1
-}
-
 func worse(r *route) bool { return r.worse }
 
 // route prices form vi of j on m, once per pass.
@@ -96,14 +86,14 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	}
 	v := r.v
 	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
-	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID || j.v.Typed != nil && !j.v.Typed.Home(m.v.ID)
+	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID || j.v.Typed != nil
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
 		limit >= v.MinHostBytes && m.v.Inventory.EnforcesColdRAMLimit(*v) {
 		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
 	}
-	if r.away && j.v.Typed != nil && est.HostSource == contract.MemoryDoubled {
-		r.never = "a command like it ran out of memory, so it runs where it was typed"
+	if j.v.Typed != nil && est.HostSource == contract.MemoryDoubled {
+		r.never = "a command like it ran out of memory, so it goes on only where it was typed"
 		return r
 	}
 	if r.never = p.size(r, lane); r.never != "" {
@@ -170,9 +160,6 @@ func (p *pass) takes(r *route) {
 	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
 	if !r.known {
 		r.run = cmp.Or(r.j.usual, p.typical.run)
-		if r.j.v.Typed.Home(r.m.v.ID) { // away it also fetched its files, which says little about here
-			r.run = min(r.run, p.typical.run)
-		}
 		if x := p.typical.slower[rebuiltKind(r.v)]; x > 0 {
 			r.run = time.Duration(float64(r.run) * x)
 		}
@@ -188,7 +175,6 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
-	r.shares = r.j.v.Typed.Home(r.m.v.ID) && (!r.known || r.run <= p.typical.away)
 	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
 		r.run = min(r.run, v.WallTime)
@@ -197,7 +183,7 @@ func (p *pass) takes(r *route) {
 		if r.ready = 0; !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v) || e.MissingBytes > 0 {
 			r.ready = p.typical.ready
 		}
-		if t := r.j.v.Typed; t != nil && !t.Home(r.m.v.ID) {
+		if r.j.v.Typed != nil {
 			r.ready = p.typical.away
 		}
 	}
@@ -233,7 +219,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		if t := p.typical.ram; t > 0 {
 			r.ram = min(r.ram, t)
 		}
-		if free := m.free("ram", nil); r.away && r.j.v.Typed != nil && free > 0 { // it is stopped for using more, so it gets its share of what is free
+		if free := m.free("ram", nil); r.j.v.Typed != nil && free > 0 { // it is stopped for using more, so it gets its share of what is free
 			r.ram = max(r.ram, min(most, int64(float64(free)*min(1, r.cores/max(1, m.idle)))))
 		}
 	}

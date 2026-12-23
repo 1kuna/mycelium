@@ -49,16 +49,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	pipe := func(fd uint32) *os.File {
 		pr, pw, err := os.Pipe()
 		if c.TTY[int(fd)] != nil {
-			pr, pw, err = terminal(c.TTY[int(fd)], c.Term != nil)
-			if err == nil && c.Term != nil {
-				m := pr
-				go func() { _, _ = io.Copy(m, c.Feed) }()
-				go func() {
-					for w := range c.Sizes {
-						_ = unix.IoctlSetWinsize(int(m.Fd()), unix.TIOCSWINSZ, w)
-					}
-				}()
-			}
+			pr, pw, err = terminal(c.TTY[int(fd)])
 		}
 		if err != nil {
 			v.Distrust("here: " + err.Error())
@@ -97,9 +88,6 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		}()
 		return pw
 	}
-	if c.Term != nil {
-		c.TTY, c.Same = map[int]*unix.Winsize{1: c.Term}, true
-	}
 	o1 := pipe(1)
 	o2 := o1
 	if !c.Same {
@@ -108,16 +96,6 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	cmd.Stdout, cmd.Stderr = o1, o2
 	in := "/dev/null"
 	switch {
-	case c.Term != nil:
-		cmd.Stdin = o1
-	case c.Fed:
-		r, w, err := os.Pipe()
-		if err != nil {
-			return Ending{Why: "here: " + err.Error()}
-		}
-		defer r.Close()
-		cmd.Stdin = r
-		go func() { _, _ = io.Copy(w, c.Feed); w.Close() }()
 	case c.TTY[0] != nil:
 		in = c.Root + "/" + Special // nobody is typing here: reading it ends the trust
 	case c.Stdin != "":
@@ -172,8 +150,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 
 // terminal is a terminal of the same size as the one at home. It changes
 // nothing that is written to it: the real one will.
-// With whole it is the only one there is, and home's just passes keys on.
-func terminal(w *unix.Winsize, whole bool) (*os.File, *os.File, error) {
+func terminal(w *unix.Winsize) (*os.File, *os.File, error) {
 	m, err := os.OpenFile("/dev/pts/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		return nil, nil, err
@@ -192,7 +169,7 @@ func terminal(w *unix.Winsize, whole bool) (*os.File, *os.File, error) {
 		return nil, nil, err
 	}
 	_ = unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, w)
-	if t, err := unix.IoctlGetTermios(int(s.Fd()), unix.TCGETS); err == nil && !whole {
+	if t, err := unix.IoctlGetTermios(int(s.Fd()), unix.TCGETS); err == nil {
 		t.Oflag &^= unix.OPOST
 		_ = unix.IoctlSetTermios(int(s.Fd()), unix.TCSETS, t)
 	}
@@ -380,9 +357,6 @@ func become() {
 	quit(os.Chdir(s.Cwd))
 	if s.Whole {
 		_, _ = syscall.Setsid()
-		if s.Term != nil {
-			_ = unix.IoctlSetInt(0, unix.TIOCSCTTY, 0)
-		}
 		unix.CloseOnExec(3)
 		unix.CloseOnExec(4)
 		os.Clearenv()

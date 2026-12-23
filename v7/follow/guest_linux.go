@@ -173,7 +173,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		c.Thaw = &k.Frozen
 	}
 	for i, d := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
-		if q.Typed && i < 2 { // home's own, like all else
+		if q.Typed && i != 2 { // home's own, like all else
 			continue
 		}
 		at := fmt.Sprintf("%s/tmp%d", disk, i)
@@ -187,8 +187,6 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 	}
 	c.Emit = func(o body.Out) { o.Data = append([]byte(nil), o.Data...); say(said{Out: &o}) }
 	c.Stays = func(why string) { say(said{Stays: why}) }
-	typed, sizes := newFeed(), make(chan *unix.Winsize, 1)
-	c.Feed, c.Sizes = typed, sizes
 	c.Started = func(send func(syscall.Signal)) {
 		say(said{Up: true})
 		go func() {
@@ -203,18 +201,19 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 					_ = unix.Settimeofday(&ts)
 				case o.N > 0:
 					send(syscall.Signal(o.N))
-				case o.Size != nil:
-					select {
-					case sizes <- o.Size:
-					default:
-					}
-				default:
-					typed.add(o)
 				}
 			}
 		}()
 	}
-	if c.Net {
+	var reached uint64
+	if q.Typed { // it has no network, and whoever looks for one gets an answer that counts for nothing
+		if err := nowhere(dir + "/m/etc/resolv.conf"); err != nil {
+			return end, nil, err
+		}
+		if reached, err = reaches(); err != nil {
+			return end, nil, err
+		}
+	} else if c.Net {
 		if err := resolver(dir + "/m/etc/resolv.conf"); err != nil {
 			return end, nil, err
 		}
@@ -265,6 +264,9 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		k.Frozen, k.Dirs, k.Features = *end.Frozen, v.Dirs(), features()
 		last.Free, err = putAway(v, dir, k)
 	case q.Typed:
+		if n, err := reaches(); end.Why == "" && (err != nil || n != reached) {
+			end.Why = "looks for something that answers only where it was typed, or on the network"
+		}
 		if end.Why == "" && oomKills() > 0 { // whatever its program made of that, this guest was too small
 			end.Why = "ran out of memory on the machine it ran on"
 		}
@@ -371,37 +373,6 @@ func features() (fs []string) {
 	return nil
 }
 
-// feed is what is typed for the job, kept until it is read.
-type feed struct {
-	mu   sync.Mutex
-	more *sync.Cond
-	data []byte
-	eof  bool
-}
-
-func newFeed() *feed { f := &feed{}; f.more = sync.NewCond(&f.mu); return f }
-
-func (f *feed) add(o order) {
-	f.mu.Lock()
-	f.data, f.eof = append(f.data, o.Data...), f.eof || o.EOF
-	f.mu.Unlock()
-	f.more.Broadcast()
-}
-
-func (f *feed) Read(b []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for len(f.data) == 0 && !f.eof {
-		f.more.Wait()
-	}
-	if len(f.data) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(b, f.data)
-	f.data = f.data[n:]
-	return n, nil
-}
-
 // sender hands on what a job made, piece by piece.
 type sender struct{ c *rpc.Client }
 
@@ -451,6 +422,48 @@ func resolver(at string) error {
 	}
 	_ = os.Remove(at)
 	return os.WriteFile(at, out, 0o644)
+}
+
+// nowhere names a server that no route leads to.
+func nowhere(at string) error {
+	_ = os.Remove(at)
+	return os.WriteFile(at, []byte("nameserver 192.0.2.1\n"), 0o644)
+}
+
+// reaches counts what was sent to where there is no way to, and connections
+// that nobody here answered.
+func reaches() (n uint64, err error) {
+	for at, names := range map[string][]string{
+		"/proc/net/snmp":  {"Ip OutNoRoutes", "Tcp AttemptFails", "Udp NoPorts"},
+		"/proc/net/snmp6": {"Ip6OutNoRoutes", "Udp6NoPorts"},
+	} {
+		b, err := os.ReadFile(at)
+		if err != nil {
+			return 0, err
+		}
+		var keys []string
+		for l := range strings.Lines(string(b)) {
+			f := strings.Fields(l)
+			switch {
+			case len(f) == 2: // a name and its count
+				if slices.Contains(names, f[0]) {
+					v, _ := strconv.ParseUint(f[1], 10, 64)
+					n += v
+				}
+			case len(keys) == len(f) && keys[0] == f[0]:
+				for i, k := range keys {
+					if slices.Contains(names, strings.TrimSuffix(f[0], ":")+" "+k) {
+						v, _ := strconv.ParseUint(f[i], 10, 64)
+						n += v
+					}
+				}
+				keys = nil
+			default:
+				keys = f
+			}
+		}
+	}
+	return n, nil
 }
 
 // small reads a short regular file below root, nil if there is none.

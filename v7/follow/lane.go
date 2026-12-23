@@ -485,9 +485,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	return r.keep(ctx, s, p, l.Exe)
 }
 
-// typed runs a command that waits for its result where it was typed. On that
-// machine it is the waiting command itself that runs it, with everything it
-// has there; here is only who tells the worker about it.
+// typed runs a command that also runs where it was typed.
 func (r *Runner) typed(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	if l == nil {
@@ -498,9 +496,6 @@ func (r *Runner) typed(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	p := Plan{Donor: b, Typed: s.Typed.Machine, Machine: l.Machine}
-	if p.Typed == p.Machine {
-		return r.keep(ctx, s, p, l.Exe)
-	}
 	d := Open(b)
 	c, err := d.wants(ctx)
 	if err != nil {
@@ -511,7 +506,7 @@ func (r *Runner) typed(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, cause("donor_lost", "no attached machine has what a guest starts from now")
 	}
 	a.UID, a.GID, a.Groups, a.Uname = c.UID, c.GID, c.Groups, c.Uname
-	p.About, p.Dir, p.Cache, p.CPUs, p.Limit, p.Network, p.Intel = a, l.State, l.Cache, goruntime.NumCPU(), s.MemoryLimit, true, l.Base != nil
+	p.About, p.Dir, p.Cache, p.CPUs, p.Limit, p.Network, p.Intel = a, l.State, l.Cache, goruntime.NumCPU(), s.MemoryLimit, false, l.Base != nil
 	p.Near, p.Kind, p.Disk = c.Cwd, kindOf(c), beside(s.Dirs, "disk")
 	if goruntime.GOOS != "linux" {
 		p.Known = beside(s.Dirs, "known")
@@ -603,7 +598,6 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 type use struct {
 	RAM   uint64 // most of this machine's memory the guest has touched
 	CPU   float64
-	Card  uint64 // most of this machine's GPU memory, for a command that runs where it was typed
 	OOM   bool
 	Moves bool // it can be put away whole and carry on elsewhere
 	Late  late // what it had to wait for
@@ -707,15 +701,6 @@ func (f *followed) Reading() (contract.AttemptReading, error) {
 	}
 	if r.HighWater != nil {
 		r.HighWater["ram"] += u.RAM
-	}
-	for _, m := range []map[string]uint64{r.Footprint, r.HighWater} {
-		on := slices.DeleteFunc(slices.Collect(maps.Keys(m)), func(pool string) bool { return pool == "ram" })
-		if len(on) == 0 && m != nil { // the GPU has the machine's own memory, or nobody knew it would use one
-			on = []string{"ram"}
-		}
-		for _, pool := range on {
-			m[pool] += u.Card / uint64(len(on))
-		}
 	}
 	return r, err
 }

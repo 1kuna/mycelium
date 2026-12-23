@@ -225,7 +225,7 @@ func (p *pass) learnTypical() {
 			if e.Setup != contract.Unknown && e.Setup > 0 {
 				if v.Typed == nil {
 					readies = append(readies, e.Setup)
-				} else if k.Machine != v.Typed.Machine {
+				} else {
 					aways = append(aways, e.Setup)
 				}
 			}

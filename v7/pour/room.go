@@ -312,7 +312,7 @@ func (p *pass) describe(m *machine, h *hold) {
 		h.leaves, h.stuck = !h.stuck && by.After(now), h.stuck || !by.After(now)
 		h.end = by
 	}
-	if a.Launching && !a.Exited && !(h.j != nil && h.j.v.Typed.Home(m.v.ID)) {
+	if a.Launching && !a.Exited {
 		m.setups--
 	}
 	if h.j != nil {
@@ -487,9 +487,6 @@ func (h *hold) guesses() bool {
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
-	if r.shares && !outranked {
-		return m.typed(g)+want <= m.cores
-	}
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
@@ -505,18 +502,6 @@ func (m *machine) gains(r *route, g gone) bool {
 	}
 	busy := m.cores - idle
 	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
-}
-
-// typed is how many cores the commands typed on m hold here. Its person would
-// start as many beside whatever else runs, so that is all that limits them.
-func (m *machine) typed(g gone) float64 {
-	n := 0.0
-	for _, h := range m.holds {
-		if h.j != nil && h.j.v.Typed.Home(m.v.ID) && (g == nil || !g(h)) {
-			n += h.cores
-		}
-	}
-	return n
 }
 
 // spare is how many cores are unused once the work g marks is gone.

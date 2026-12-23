@@ -2,10 +2,10 @@ package contract
 
 import "slices"
 
-// Typed is a command that somebody typed on Machine and is waiting for there.
-// Its files, tools, environment and typed input are that machine's, wherever
-// it runs, and never pass through the queue: whoever runs it asks the waiting
-// command, which reports itself as the Body named Call.
+// Typed is a second copy of a command that somebody typed on Machine, where the
+// first one runs as it would without a queue. Its files, tools and environment
+// are that machine's and never pass through the queue: whoever runs it asks the
+// waiting command, which reports itself as the Body named Call.
 type Typed struct {
 	Call    string `json:"call"`
 	Machine string `json:"machine"`
@@ -15,9 +15,9 @@ type Typed struct {
 func (t *Typed) Blocker(machine string, lane ExecutionLane) string {
 	switch {
 	case t == nil:
-	case t.Machine == machine && lane.From == "", slices.Contains(lane.Sandbox, SandboxGuest):
 	case t.Machine == machine:
-		return "it runs there without a guest"
+		return "it runs there already, as typed"
+	case slices.Contains(lane.Sandbox, SandboxGuest):
 	default:
 		return "this machine can't show it the files of the one it was typed on"
 	}
@@ -31,6 +31,3 @@ func (t *Typed) From() string {
 	}
 	return t.Machine
 }
-
-// Home says whether machine is the one the command was typed on.
-func (t *Typed) Home(machine string) bool { return t != nil && t.Machine == machine }

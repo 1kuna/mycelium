@@ -4,6 +4,7 @@ package follow
 
 import (
 	"cmp"
+	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -15,10 +16,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
-
-	"golang.org/x/sys/unix"
 
 	"mycelium/v7/body"
 )
@@ -27,63 +24,41 @@ import (
 const (
 	routeWants  = "/typed/wants"
 	routeBegin  = "/typed/begin"
-	routeInput  = "/typed/input"
+	routeStays  = "/typed/stays"
 	routeOutput = "/typed/output"
-	routeWatch  = "/typed/watch"
-	routeSignal = "/typed/signal"
 	routeEnd    = "/typed/end"
 )
 
-// Caller is a typed command that waits for its result, and the only one who
-// knows its settings and what is typed. Whoever got its job asks it to begin.
-// On its own machine it then simply runs here; anywhere else its files are
-// read from here, and what it changed there is made here when it has ended.
+// Caller is a typed command, and the only one who knows its settings. Whoever
+// got its job asks it to begin and reads its files from here. How it ended
+// there counts only if it ended well and Hold can still stop the command here
+// as if it had never begun. Then what it changed is made here.
 type Caller struct {
-	Child  body.Child
-	Input  bool             // Feed gets what is typed
-	Print  func(body.Out)   // shows output here
-	Say    func(why string) // tells the person something
-	Before *Caller          // the same command, whose result could not be used
-	Away   func()           // it begins on another machine for the first time
-	// Run starts it here and tells use and end.
-	Run func(at func(ram uint64, cpu float64, card uint64)) (signal func(syscall.Signal), done <-chan Ended, err error)
+	Child body.Child
+	Hold  func() (decide func(gone bool), ok bool)
+	Print func(body.Out) error // shows output here
 
 	mu      sync.Mutex
 	changed *sync.Cond
 	spool   string
 	turn    int
-	begun   bool
-	here    bool
 	over    bool
-	last    use
-	end     *Ended
-	signal  func(syscall.Signal)
-	typed   []order // from the start, so another try gets the same
-	printed map[uint32][]byte
-	at      map[uint32]int
-	once    sync.Once
+	outs    []body.Out
+	size    int
 	busy    sync.WaitGroup // output on its way
 	results chan Ended
-	told    chan bool // closed when the machine's worker knows how it ended here
 }
 
 // Ended is how it ended.
 type Ended struct {
-	Machine      string // where it ran, "" for here
-	Code, Signal int
-	Again        string // why its changes can't be used, and it has to run here
+	Machine string // where it ran
+	Code    int
+	Why     string // why that doesn't count
 }
 
+// order is what a guest is told while its job runs.
 type order struct {
-	N    int // a signal, or below zero the time after a pause
-	Data []byte
-	EOF  bool
-	Size *unix.Winsize
-}
-
-type beginAsk struct {
-	Machine string
-	Native  bool // it is the caller's own
+	N int // a signal, or below zero the time after a pause
 }
 
 type begun struct {
@@ -92,12 +67,7 @@ type begun struct {
 	Child body.Child
 }
 
-type turnOf struct{ Turn, Signal int }
-
-type watched struct {
-	Use use
-	End *Ended
-}
+type turnOf struct{ Turn int }
 
 // Part, exported for net/rpc, is a piece of what a command left behind: how it ended, a change, or
 // more of the last change's contents. The last part says so.
@@ -111,238 +81,86 @@ type Part struct {
 }
 
 func (c *Caller) init(spool string) {
-	c.changed, c.spool = sync.NewCond(&c.mu), spool
-	c.printed, c.at, c.results = map[uint32][]byte{}, map[uint32]int{}, make(chan Ended, 1)
-	c.told = make(chan bool)
-	if c.Before != nil {
-		c.Before.mu.Lock()
-		c.printed = c.Before.printed
-		c.Before.mu.Unlock()
-	}
+	c.changed, c.spool, c.results = sync.NewCond(&c.mu), spool, make(chan Ended, 1)
 }
 
 // Done gives its end once.
 func (c *Caller) Done() <-chan Ended { return c.results }
 
-// Begun says whether some machine has taken it, and not given it back.
-func (c *Caller) Begun() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.begun }
-
-// Told waits a moment until this machine's worker knows how it ended here.
-func (c *Caller) Told() {
-	if c.Here() {
-		select {
-		case <-c.told:
-		case <-time.After(time.Second):
-		}
-	}
-}
-
-// Here says whether it runs on this machine.
-func (c *Caller) Here() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.here }
-
-// Typed is all that was typed for it, and whether that was the end.
-func (c *Caller) Typed() (all []byte, eof bool) {
+// Over makes sure that no machine begins or ends it any more.
+func (c *Caller) Over() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, o := range c.typed {
-		all, eof = append(all, o.Data...), eof || o.EOF
-	}
-	return
-}
-
-// Over makes sure that no machine begins it any more. It is false when one
-// that runs here can't be taken back.
-func (c *Caller) Over() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.here {
-		c.over = true
+	if c.over = true; c.changed != nil {
 		c.changed.Broadcast()
 	}
-	return !c.here
 }
 
-func (c *Caller) Type(b []byte)          { c.order(order{Data: slices.Clone(b)}) }
-func (c *Caller) NoMore()                { c.order(order{EOF: true}) }
-func (c *Caller) Resize(w *unix.Winsize) { c.order(order{Size: w}) }
-func (c *Caller) Signal(s syscall.Signal) {
-	c.mu.Lock()
-	send := c.signal
-	c.mu.Unlock()
-	if send != nil {
-		send(s)
-		return
-	}
-	c.order(order{N: int(s)})
-}
-
-func (c *Caller) order(o order) {
-	c.mu.Lock()
-	c.typed = append(c.typed, o)
-	c.mu.Unlock()
+// end is called with c.mu held.
+func (c *Caller) end(e Ended) {
+	c.over = true
 	c.changed.Broadcast()
+	c.results <- e
 }
 
 func (c *Caller) routes(m *http.ServeMux) {
-	m.HandleFunc(routeBegin, c.begin)
-	m.HandleFunc(routeWants, func(w http.ResponseWriter, r *http.Request) { answer(w, c.Child) })
-	m.HandleFunc(routeInput, c.input)
-	m.HandleFunc(routeOutput, c.output)
-	m.HandleFunc(routeWatch, c.watch)
-	m.HandleFunc(routeSignal, func(w http.ResponseWriter, r *http.Request) {
-		var q turnOf
+	m.HandleFunc(routeWants, func(w http.ResponseWriter, r *http.Request) {
+		var q bool
 		if ask(w, r, &q) {
-			c.Signal(syscall.Signal(q.Signal))
-			answer(w, true)
+			answer(w, c.Child)
 		}
 	})
+	m.HandleFunc(routeBegin, c.begin)
+	m.HandleFunc(routeStays, c.stays)
+	m.HandleFunc(routeOutput, c.output)
 	m.HandleFunc(routeEnd, c.finish)
 }
 
 func (c *Caller) begin(w http.ResponseWriter, r *http.Request) {
-	var q beginAsk
+	var q bool
 	if !ask(w, r, &q) {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch {
-	case c.over || c.end != nil:
-		answer(w, begun{No: "the command it was typed as is over"})
+	if c.over {
+		answer(w, begun{No: "it goes on only where it was typed"})
 		return
-	case c.here && !q.Native:
-		answer(w, begun{No: "it already runs where it was typed"})
-		return
-	case c.here:
-		answer(w, begun{Turn: c.turn})
-		return
-	}
-	if c.begun {
-		c.Say("starting again on " + q.Machine)
-	}
-	if !q.Native && c.turn == 0 {
-		c.Away()
 	}
 	c.turn++
-	c.begun = true
-	c.last = use{}
-	clear(c.at)
+	c.outs, c.size = nil, 0
 	c.changed.Broadcast()
-	b := begun{Turn: c.turn, Child: c.Child}
-	b.Child.Fed = c.Input
-	if q.Native {
-		c.here = true
-		signal, done, err := c.Run(func(ram uint64, cpu float64, card uint64) {
-			c.mu.Lock()
-			c.last = use{RAM: max(c.last.RAM, ram), CPU: cpu, Card: max(c.last.Card, card)}
-			c.mu.Unlock()
-			c.changed.Broadcast()
-		})
-		if err != nil {
-			c.Say(err.Error())
-			c.end = &Ended{Code: 126}
-			c.results <- *c.end
-		} else {
-			c.signal = signal
-			go func() {
-				e := <-done
-				c.mu.Lock()
-				c.end = &e
-				c.mu.Unlock()
-				c.changed.Broadcast()
-				c.results <- e
-			}()
-		}
-	}
-	answer(w, b)
+	answer(w, begun{Turn: c.turn, Child: c.Child})
 }
 
-// watch tells the machine what the command uses while it runs here.
-func (c *Caller) watch(w http.ResponseWriter, r *http.Request) {
-	out := gob.NewEncoder(w)
-	c.stream(w, r, func() (func() error, bool) {
-		x := watched{c.last, c.end}
-		return func() error { return out.Encode(x) }, x.End != nil
-	}, func() any { return [2]any{c.last, c.end != nil} })
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.end != nil && r.Context().Err() == nil {
-		c.once.Do(func() { close(c.told) })
-	}
-}
-
-// input passes on what is typed here, from the start.
-func (c *Caller) input(w http.ResponseWriter, r *http.Request) {
+// stays is open for as long as that machine's result is wanted, so each side
+// notices when the other is gone.
+func (c *Caller) stays(w http.ResponseWriter, r *http.Request) {
 	var q turnOf
 	if !ask(w, r, &q) {
 		return
 	}
-	out := gob.NewEncoder(w)
-	n := 0
-	c.stream(w, r, func() (func() error, bool) {
-		if c.turn != q.Turn || c.over || c.end != nil {
-			return func() error { return nil }, true
+	stop := context.AfterFunc(r.Context(), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.turn == q.Turn && !c.over {
+			c.end(Ended{Why: "the machine it ran on is gone"})
 		}
-		more := c.typed[n:]
-		n = len(c.typed)
-		return func() error {
-			for _, o := range more {
-				if err := out.Encode(o); err != nil {
-					return err
-				}
-			}
-			return nil
-		}, false
-	}, func() any { return [4]any{len(c.typed), c.turn, c.over, c.end != nil} })
+	})
+	defer stop()
+	w.WriteHeader(http.StatusOK)
+	_ = http.NewResponseController(w).Flush()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.turn == q.Turn && !c.over && c.end == nil && r.Context().Err() != nil {
-		c.end = &Ended{Again: "the machine it ran on is gone"}
-		c.changed.Broadcast()
-		c.results <- *c.end
+	for c.turn == q.Turn && !c.over {
+		c.changed.Wait()
 	}
 }
 
-// stream sends what next has each time state changes.
-func (c *Caller) stream(w http.ResponseWriter, r *http.Request, next func() (send func() error, last bool), state func() any) {
-	gone := false
-	stop := make(chan bool)
-	defer close(stop)
-	go func() {
-		select {
-		case <-r.Context().Done():
-			c.mu.Lock()
-			gone = true
-			c.mu.Unlock()
-			c.changed.Broadcast()
-		case <-stop:
-		}
-	}()
-	w.WriteHeader(http.StatusOK)
-	for {
-		c.mu.Lock()
-		was := state()
-		send, last := next()
-		c.mu.Unlock()
-		if send() != nil || http.NewResponseController(w).Flush() != nil || last {
-			return
-		}
-		c.mu.Lock()
-		for !gone && state() == was {
-			c.changed.Wait()
-		}
-		over := gone
-		c.mu.Unlock()
-		if over {
-			return
-		}
-	}
-}
+// mostKept is the most output that waits here for a run to end.
+const mostKept = 64 << 20
 
-// most of the output that is kept to tell whether another try repeats it.
-const mostKept = 8 << 20
-
-// output shows what it prints. What an earlier try printed isn't shown again.
+// output keeps what it prints until it is known to count.
 func (c *Caller) output(w http.ResponseWriter, r *http.Request) {
 	in := gob.NewDecoder(r.Body)
 	var q turnOf
@@ -362,33 +180,11 @@ func (c *Caller) output(w http.ResponseWriter, r *http.Request) {
 			c.mu.Unlock()
 			return
 		}
-		c.show(o)
+		c.outs = append(c.outs, o)
+		if c.size += len(o.Data); c.size > mostKept {
+			c.end(Ended{Why: "it prints more than can wait for its end"})
+		}
 		c.mu.Unlock()
-	}
-}
-
-// Show prints what a run here says when an earlier try has printed already.
-func (c *Caller) Show(o body.Out) { c.mu.Lock(); defer c.mu.Unlock(); c.show(o) }
-
-// Printed says whether an earlier try has printed anything.
-func (c *Caller) Printed() bool { return len(c.printed) > 0 }
-
-// show prints o but for what an earlier try has printed already. c.mu is held.
-func (c *Caller) show(o body.Out) {
-	p, at := c.printed[o.FD], c.at[o.FD]
-	n := min(len(p)-at, len(o.Data))
-	if n > 0 && string(p[at:at+n]) != string(o.Data[:n]) {
-		c.Say("this try prints something else than the last one did")
-		p, n = p[:at], 0
-	}
-	c.at[o.FD] += len(o.Data)
-	o.Data = o.Data[n:]
-	if len(p) < mostKept {
-		p = append(p, o.Data...)
-	}
-	c.printed[o.FD] = p
-	if len(o.Data) > 0 {
-		c.Print(o)
 	}
 }
 
@@ -415,20 +211,38 @@ func (c *Caller) finish(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.turn != q.Turn || c.over || c.end != nil {
-		answer(w, "it is not this machine's any more")
+	if c.turn != q.Turn || c.over {
+		answer(w, "it is not wanted any more")
 		return
 	}
-	e := Ended{Machine: r.Header.Get("X-Machine"), Code: first.End.Code, Signal: first.End.Signal}
-	if first.End.Why != "" {
-		e.Again = first.End.Why
-	} else if err := settle(first.Was, ws); err != nil {
-		e.Again = err.Error()
+	e := Ended{Machine: r.Header.Get("X-Machine"), Code: first.End.Code, Why: first.End.Why}
+	if e.Why == "" && e.Code != 0 {
+		e.Why = "it failed there, which may be because of where it ran"
 	}
-	c.end = &e
-	c.changed.Broadcast()
-	c.results <- e
-	answer(w, e.Again)
+	if e.Why == "" {
+		e.Why = c.accept(first.Was, ws)
+	}
+	c.end(e)
+	answer(w, e.Why)
+}
+
+// accept puts this end in the place of the command here, or says why it can't.
+func (c *Caller) accept(was []body.Read, ws []body.Write) string {
+	decide, ok := c.Hold()
+	if !ok {
+		return "it has begun to do something where it was typed"
+	}
+	if err := settle(was, ws); err != nil {
+		decide(false)
+		return err.Error()
+	}
+	decide(true)
+	for _, o := range c.outs {
+		if c.Print(o) != nil { // whoever read it has left, as it would have met here
+			break
+		}
+	}
+	return ""
 }
 
 func receive(in *gob.Decoder, dir string) (ws []body.Write, err error) {
@@ -614,9 +428,6 @@ func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[
 	}
 	return send(Part{Last: true, Opened: opened})
 }
-
-// Card is the most GPU memory it used here.
-func (c *Caller) Card() uint64 { c.mu.Lock(); defer c.mu.Unlock(); return c.last.Card }
 
 // Kind names what uses the same things: the command in its folder.
 func Kind(c body.Child) string { return kindOf(c) }

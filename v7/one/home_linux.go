@@ -775,8 +775,6 @@ func names(s string) []string {
 	return strings.Split(s, ",")
 }
 
-const spreads = true
-
 // spread runs a command over the attached computers that have room and
 // returns its exit code. Without any it simply runs here. kind is where what
 // it learns about the command belongs.
@@ -953,5 +951,3 @@ func cpuTicks(cpus []int) (busy, total int64) {
 	}
 	return
 }
-
-func dup(from, to int) error { return unix.Dup3(from, to, 0) }

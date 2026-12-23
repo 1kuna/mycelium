@@ -1,3 +1,5 @@
+//go:build !linux
+
 package one
 
 import (
@@ -9,7 +11,8 @@ import (
 func Guest()  {}
 func Reexec() {}
 
-// Run runs the command here: a Windows command does not join the queue yet.
+// Run runs the command here: no other machine can show it a Mac's or a
+// Windows machine's files yet.
 func Run(args []string) (int, error) {
 	if off() {
 		return 2, ErrOff

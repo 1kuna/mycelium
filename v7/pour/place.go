@@ -64,12 +64,6 @@ func (p *pass) place(j *job) {
 	routes := slices.DeleteFunc(p.roomy(j), worse)
 	j.hope = contract.Unknown
 	best := p.best(routes, nil)
-	if best.r == nil && v.Typed != nil { // rather than wait it takes its turn on its own machine, as it would without a queue
-		for _, r := range routes {
-			r.shares = v.Typed.Home(r.m.v.ID)
-		}
-		best = p.best(routes, nil)
-	}
 	// Work that outranks everything also asks what it would get by making
 	// room, and takes that when it is clearly sooner.
 	if !v.Spare && (best.r == nil || urgent(j)) {
@@ -179,7 +173,7 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 	var best *claim
 	soonest := now.finish - min(now.r.spread, now.finish/2)
 	for _, r := range routes {
-		if home := j.v.Typed.Home(r.m.v.ID); !r.open() || !r.known && !(home && now.r.known) { // once away it would otherwise never be tried at home
+		if !r.open() || !r.known {
 			continue
 		}
 		at, devs, ok := p.opening(r, true)
@@ -308,10 +302,9 @@ func pick(now []choice) choice {
 		return choice{}
 	}
 	if r := now[0].r; r.j.v.Typed != nil && !slices.ContainsFunc(now, func(c choice) bool { return c.r.known }) {
-		// Nobody knows what it takes: at home it needs nothing brought, and
-		// elsewhere it is least likely to run out where most memory is free.
+		// It is least likely to run out where most memory is free.
 		return slices.MinFunc(now, func(a, b choice) int {
-			return cmp.Or(falseFirst(a.r.away, b.r.away), cmp.Compare(b.r.m.free("ram", nil), a.r.m.free("ram", nil)), strings.Compare(a.r.m.v.ID, b.r.m.v.ID))
+			return cmp.Or(cmp.Compare(b.r.m.free("ram", nil), a.r.m.free("ram", nil)), strings.Compare(a.r.m.v.ID, b.r.m.v.ID))
 		})
 	}
 	first := slices.MinFunc(now, func(a, b choice) int { return cmp.Compare(a.finish, b.finish) })
@@ -363,7 +356,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.stalls(r) || m.setups < r.setup() || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.stalls(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -487,7 +480,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 		h.beside = m.claims[0].j.v.ID
 	}
 	m.disk = m.disk.spend(c.r.writes)
-	m.setups -= c.r.setup()
+	m.setups--
 	j.start = h
 	p.starts = append(p.starts, h)
 	p.count(j.v, 1)
@@ -498,7 +491,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 func (p *pass) undo(h *hold) {
 	m := h.r.m
 	m.drop(h)
-	m.setups += h.r.setup()
+	m.setups++
 	m.disk = m.base
 	p.starts = slices.DeleteFunc(p.starts, func(o *hold) bool { return o == h })
 	for _, o := range p.starts {
@@ -538,7 +531,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait := contract.Unknown
 	for _, r := range routes {
-		if !r.open() || r.m.setups < r.setup() && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		if !r.open() || r.m.setups <= 0 && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			continue
 		}
 		if at, _, ok := p.opening(r, false); ok {

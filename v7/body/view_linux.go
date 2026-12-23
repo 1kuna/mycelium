@@ -217,6 +217,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		n.v.Distrust("meets a pipe at home: " + p) // opening it here would wait for nobody
 		return nil, syscall.EIO
 	}
+	if n.v.Cards && m.Mode&syscall.S_IFMT == syscall.S_IFSOCK {
+		n.v.Distrust("looks for a program that answers at home: " + p)
+		return nil, syscall.EIO
+	}
 	id, who := identity(p, m)
 	fill(&out.Attr, m, id)
 	return n.NewInode(ctx, &node{v: n.v, p: p, m: m, id: id}, fs.StableAttr{Mode: m.Mode & syscall.S_IFMT, Ino: id, Gen: who}), 0

@@ -110,7 +110,7 @@ func (w *world) start(spec []byte) error {
 	c := exec.Command("/proc/self/exe")
 	c.Args, c.Env, c.Dir = []string{becomeName}, []string{}, "/"
 	c.Stdin, c.Stdout, c.Stderr, c.ExtraFiles = null, os.Stdout, os.Stderr, []*os.File{pr}
-	if w.s.Fed || w.s.Term != nil {
+	if w.s.TTY[0] != nil {
 		c.Stdin = os.Stdin
 	}
 	gs := make([]uint32, len(w.s.Groups))

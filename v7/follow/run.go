@@ -174,9 +174,8 @@ func (k *keeper) tell(change func(*use)) {
 	}
 }
 
-func (k *keeper) order(n int) { k.give(order{N: n}) }
-
-func (k *keeper) give(o order) {
+func (k *keeper) order(n int) {
+	o := order{N: n}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.send != nil {
@@ -205,13 +204,6 @@ func Main(args []string) int {
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
 	go k.hear(sig)
 	go k.pauses()
-	if k.p.Typed != "" && k.p.Typed == k.p.Machine {
-		code, err := k.here()
-		if err != nil {
-			return k.fail(err)
-		}
-		return code
-	}
 	thaw := ""
 	if k.p.Save != "" {
 		if thaw, _, err = savedProgram(k.p.Save); err != nil {
@@ -294,7 +286,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	p := k.p
 	var child *body.Child
 	if p.Typed != "" {
-		c, b, err := answerTo(context.Background(), p, false)
+		c, b, err := answerTo(context.Background(), p)
 		if err != nil {
 			return 0, false, err
 		}
@@ -412,7 +404,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		slices.Sort(q.Child.Env)
 	}
 	if k.call != nil {
-		k.call.open(ctx, k.give, func(err error) { cancel(err); g.Close() })
+		k.call.open(ctx, func(err error) { cancel(err); g.Close() })
 	}
 	out := gob.NewEncoder(c)
 	if err := out.Encode(q); err != nil {
