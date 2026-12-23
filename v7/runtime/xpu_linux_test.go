@@ -196,3 +196,53 @@ func TestContainerIgnoresAnotherID(t *testing.T) {
 		}
 	}
 }
+
+// Work that wasn't given a card is ended with SIGKILL, so it must not be
+// able to open one.
+func TestOnlyXPUWorkOpensACard(t *testing.T) {
+	sys := t.TempDir()
+	for _, node := range []string{"card1", "renderD128", "card1-DP-1"} {
+		if err := os.MkdirAll(filepath.Join(sys, "0000:03:00.0", "drm", node), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := driNodes(filepath.Join(sys, "*")); !slices.Contains(got, "/dev/dri/card1") || !slices.Contains(got, "/dev/dri/renderD128") {
+		t.Fatalf("device files %v", got)
+	}
+	const card = "/dev/full" // stands in for one
+	previous := xpuNodes
+	xpuNodes = func() []string { return []string{card} }
+	t.Cleanup(func() { xpuNodes = previous })
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]linuxHost{}
+	if m := sandboxMode(); m.enforcer == "bwrap" {
+		modes["bwrap"] = linuxHost{enforcer: m.enforcer, tool: m.tool}
+	}
+	if landlockABI() >= 1 {
+		modes["landlock"] = linuxHost{enforcer: "landlock"}
+	}
+	if len(modes) == 0 {
+		t.Skip("needs bubblewrap or Landlock")
+	}
+	for name, h := range modes {
+		for _, xpu := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/xpu=%v", name, xpu), func(t *testing.T) {
+				r := &Runner{}
+				r.once.Do(func() { r.exe, r.host = exe, h })
+				var logs logBuf
+				s := spec(t, "echo ran; exec 3<>"+card+" && echo opened")
+				s.Isolation, s.Logs = "unsandboxed", &logs
+				if xpu {
+					s.XPU = s.Ref
+				}
+				waitExitOf(t, start(t, r, s), 20*time.Second)
+				if got := strings.Contains(logs.String(), "opened"); got != xpu || !strings.Contains(logs.String(), "ran") {
+					t.Fatalf("opened = %v: %s", got, logs.String())
+				}
+			})
+		}
+	}
+}

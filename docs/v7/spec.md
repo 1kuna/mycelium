@@ -917,6 +917,8 @@ launch without a separate round trip.
    with no card open or mapped. A process that stays keeps the attempt
    waiting. The wait itself records that, whichever part of Mycelium is
    waiting, and the worker reports every such wait as needing a person.
+   A job that wasn't given an XPU can't open one, sandboxed or not, so
+   killing it can't harm a card.
    The container has limits:
    - Linux: an unsandboxed process can move itself to a sibling cgroup.
    - Linux without a cgroup: only the supervisor accounts for its processes.

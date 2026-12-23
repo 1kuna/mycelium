@@ -98,6 +98,9 @@ func restrictSelf(pol policy) error {
 		beneath := unix.LandlockPathBeneathAttr{Allowed_access: access, Parent_fd: int32(pathFD)}
 		_, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, fd, unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&beneath)), 0, 0, 0)
 		unix.Close(pathFD)
+		if errno == unix.EBADFD {
+			continue // a pipe behind /dev/stderr: Landlock doesn't restrict those
+		}
 		if errno != 0 {
 			return fmt.Errorf("rule for %s: %w", r.path, errno)
 		}

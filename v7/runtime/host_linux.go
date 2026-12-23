@@ -152,6 +152,10 @@ func (h linuxHost) admit(p *plan) error {
 				return containedIn(p.Policy.Hide, path)
 			})
 		}
+	} else if !p.xpu() {
+		// Only XPU work is ended without SIGKILL, so nothing else may open
+		// a card. Sandboxed work sees only the cards it was given.
+		p.Policy.Hide = append(p.Policy.Hide, xpuNodes()...)
 	}
 	return nil
 }

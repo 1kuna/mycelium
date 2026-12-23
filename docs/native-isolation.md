@@ -54,6 +54,10 @@ worker explicitly hides. Pass any access a job needs as a declared input.
   Files created during the job directly in a parent of a denied path (such as
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
+An unsandboxed Linux job that wasn't given an XPU can't open an Intel card
+run by the `xe` driver, including through `/dev/dri` for video. Request the
+card with `needs` to use it.
+
 Linux workers refuse direct container-runtime commands, including simple
 inline shell invocations, with `job_container_escape`. Plain jobs can use
 Unix sockets in their workspace. When the worker can access a standard local
