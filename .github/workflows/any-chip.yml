@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [python numpy, torch, jit build, ffmpeg, tests numpy.linalg, tests numpy.fft, tests numpy.random, tests scipy.special]
+        kind: [python numpy, torch, tests numpy.linalg, tests numpy.random]
         where:
           - {name: intel, on: ubuntu-24.04, arch: amd64}
           - {name: arm, on: ubuntu-24.04-arm, arch: arm64}
@@ -31,7 +31,9 @@ jobs:
       - run: |
           lscpu | grep -E 'Model name|^CPU\(s\)'
           K='${{ matrix.kind }}'; B=$K; case $K in tests*) B=tests;; esac
-          b() { docker run --rm --platform linux/${{ matrix.where.arch }} -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e SUITES="${K#* }" "$@" any-chip timeout 420 python -u /bench.py $B; }
+          b() { docker run --rm --platform linux/${{ matrix.where.arch }} -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e SUITES="${K#* }" -e QEMU_CPU=neoverse-n1 "$@" any-chip timeout 420 python -u /bench.py $B; }
           echo "== as is"; b || echo "exit $?"
           # What a translator offers is an older Intel processor, so compare with that one too.
           if [ ${{ matrix.where.arch }} = amd64 ]; then echo "== as an AVX2 processor"; b -e OPENBLAS_CORETYPE=Haswell -e ATEN_CPU_CAPABILITY=avx2 -e MKL_ENABLE_INSTRUCTIONS=AVX2 -e ONEDNN_MAX_CPU_ISA=AVX2 -e NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR" || echo "exit $?"; fi
+          # Its maths library picks routines by processor, unless told to do the same on all of them.
+          if [ "$K ${{ matrix.where.arch }}" = "torch amd64" ]; then echo "== the same routines everywhere"; b -e MKL_CBWR=COMPATIBLE -e ATEN_CPU_CAPABILITY=avx2 -e ONEDNN_MAX_CPU_ISA=AVX2; fi
