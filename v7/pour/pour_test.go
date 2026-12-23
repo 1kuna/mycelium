@@ -2971,21 +2971,27 @@ func TestProductionGetsTheDiskItNeeds(t *testing.T) {
 		Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
 	next.v.Priority = "urgent"
 	w.submit(low, next, small)
-	disk := func(free uint64, on ...contract.PendingWrite) {
-		w.machines[0].Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: 500 * gb, TotalBytes: 1000 * gb, RoomBytes: free * gb, LentBytes: 200 * gb, Writes: on}}
+	disk := func(free, idle uint64, on ...contract.PendingWrite) {
+		w.machines[0].Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: 500 * gb, TotalBytes: 1000 * gb, RoomBytes: free * gb, LentBytes: 200 * gb,
+			Idle: &contract.IdleDisk{ForProduction: idle * gb, ForOthers: idle * gb}, Writes: on}}
 	}
-	disk(50, contract.PendingWrite{ID: 1, Owner: low.on.Ref, Peak: 60 * gb, Remaining: 30 * gb}) // it has written half
+	half := contract.PendingWrite{ID: 1, Owner: low.on.Ref, Peak: 60 * gb, Remaining: 30 * gb} // it has written that much
+	disk(40, 45, half)
+	if pl := New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 || pl.ProductionNeed["a"]["v"] != 50*gb {
+		t.Fatalf("with files to evict: stops %+v, starts %+v, asks for %v", pl.Stops, pl.Starts, pl.ProductionNeed)
+	}
+	disk(40, 5, half)
 	pl := New().Plan(w.snapshot())
 	if len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != "low" || len(pl.Starts) > 0 {
 		t.Fatalf("stops %+v, starts %+v, reasons %+v", pl.Stops, pl.Starts, pl.Reasons)
 	}
 	low.on, low.v.State = nil, contract.StatePaused
-	disk(80)
+	disk(80, 0)
 	pl = New().Plan(w.snapshot())
 	if len(pl.Starts) != 2 { // 50 and 15 of 80
 		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
 	}
-	disk(60)
+	disk(60, 0)
 	pl = New().Plan(w.snapshot())
 	if len(pl.Starts) != 1 || pl.Starts[0].Job != "next" {
 		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)

@@ -70,6 +70,9 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	case r.trial:
 		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
 	}
+	if why := r.diskShort(); why != "" {
+		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
+	}
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
 	x.By = nil // it doesn't fit even once all that will end by itself has ended
 	x.Next = "wait, or free that room: Mycelium is not clearing any for it now"

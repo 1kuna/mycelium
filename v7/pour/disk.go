@@ -20,7 +20,8 @@ type disk struct {
 
 type vol struct {
 	free, most, spent uint64
-	unsettled         bool // its writes are not all accounted for yet
+	idle              contract.IdleDisk // what evicting unused files adds to free
+	unsettled         bool              // its writes are not all accounted for yet
 }
 
 // writes is what one start adds. Shared content is charged once per machine.
@@ -50,6 +51,9 @@ func newDisk(m *contract.MachineView) disk {
 	}
 	for _, v := range m.Sample.Disk {
 		on := vol{free: v.RoomBytes, most: v.LentBytes, unsettled: v.WritesUnpaired}
+		if v.Idle != nil {
+			on.idle = *v.Idle
+		}
 		for _, w := range v.Writes {
 			on.spent = contract.AddBytes(on.spent, w.Remaining)
 			if w.Content != "" && v.ID == d.cache {
@@ -178,27 +182,28 @@ func (m *machine) diskAfter(g gone) disk {
 	return d
 }
 
-// later says whether there is room for w once all writes under way are
-// accounted for.
-func (d disk) later(w writes) bool {
+// later says whether there is room for r's job once unused files are evicted
+// and all writes under way are accounted for, or now if they have to be already.
+func (d disk) later(r *route, now bool) bool {
 	for id, v := range d.vols {
-		if n := d.added(w, id); n > 0 && contract.AddBytes(v.spent, n) > v.free {
+		idle := v.idle.ForOthers
+		if r.j.v.Class == "production" {
+			idle = v.idle.ForProduction
+		}
+		if n := d.added(r.writes, id); n > 0 && (now && v.unsettled || contract.AddBytes(v.spent, n) > contract.AddBytes(v.free, idle)) {
 			return false
 		}
 	}
 	return true
 }
 
-// refuses says why j's disk can't be had on r's machine now, whatever the
-// worker evicts, or "".
-func (r *route) refuses(j *contract.JobView) string {
+// diskShort says why r's machine can't have the disk r needs, whatever its
+// worker evicts, or "". Only work there that leaves gives it back.
+func (r *route) diskShort() string {
 	for _, on := range r.m.v.Sample.Disk {
-		if why := on.Short(r.m.disk.added(r.writes, on.ID), j.Class == "production"); why != "" {
+		if why := on.Short(r.m.disk.added(r.writes, on.ID), r.j.v.Class == "production"); why != "" {
 			return why
 		}
-	}
-	if t, ok := j.DiskRetries[r.m.v.ID]; ok && t.Waiting(r.m.v.Sample) {
-		return t.Reason
 	}
 	return ""
 }

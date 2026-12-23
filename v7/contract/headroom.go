@@ -141,10 +141,15 @@ func (s Sample) DiskRetry(reason string) DiskRetry {
 	return retry
 }
 
+// Early says whether sample is too old to tell if there is room by now.
+func (r DiskRetry) Early(sample Sample) bool {
+	return sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At.Add(r.After))
+}
+
 // Waiting says whether the refused write still wouldn't fit. When its size is
 // unknown, only more room than there was can tell.
 func (r DiskRetry) Waiting(sample Sample) bool {
-	if sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At.Add(r.After)) {
+	if r.Early(sample) {
 		return true
 	}
 	if len(r.Need) > 0 {
