@@ -380,7 +380,7 @@ func (s *jobStep) checkKey() error {
 		return nil
 	}
 	input := s.req.value.(*submissionInput)
-	if err := checkRetry(&sub, input.fp, input.legacy); err != nil {
+	if err := checkRetry(&sub, input.fp); err != nil {
 		return err
 	}
 	s.Phase = jobFinish

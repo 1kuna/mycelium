@@ -32,7 +32,6 @@ import (
 	"modernc.org/sqlite"
 
 	"mycelium/v7/api"
-	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/install"
@@ -1793,13 +1792,8 @@ func TestCommandMigratedJobs(t *testing.T) {
 	}
 	source.blobs.add(ref(1))
 	id := source.submit(s).ID
-	if err := source.q.write(func(tx *store.Tx) error {
-		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: id})
-	}); err != nil {
-		t.Fatal(err)
-	}
 	e, _, _ := migrateCommands(t, source)
-	s.JobPriority = "urgent" // v7 scheduling choice on a keyed r6.77 retry
+	s.JobPriority = "urgent" // a scheduling choice, not submission content
 	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
 	op := requestDigest(t, "submit", contract.SubmitRequest{Spec: s})
 	if op != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
@@ -2383,16 +2377,11 @@ func TestCommandDifferential(t *testing.T) {
 		for i := range entries {
 			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)
 		}
-		e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
-		retry := func(key string, legacy bool) trial {
+		retry := func(key string) trial {
 			s := spec("archive")
 			s.SubmissionKey = key
 			s.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: list}}
 			j := e.submit(s)
-			if legacy {
-				sub := store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: j.ID}
-				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }))
-			}
 			r := contract.SubmitRequest{Spec: s}
 			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) {
 				got, err := e.q.Submit(e.ctx, r)
@@ -2402,9 +2391,7 @@ func TestCommandDifferential(t *testing.T) {
 				return got.ID, err
 			}}
 		}
-		modern := retry("archive-modern", false)
-		modern.follow = []trial{retry("archive-legacy", true)}
-		return modern
+		return retry("archive")
 	})
 	// Grow sets as well as individual values. Each member itself spans a
 	// page, and traversing the set takes more than a full command step.

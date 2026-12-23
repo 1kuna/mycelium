@@ -940,8 +940,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 			Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 				return []contract.Variant{{Target: target, CPUCores: 1}}, nil
 			},
-			Register:          func(e contract.Extension) (contract.Extension, error) { return e, nil },
-			LegacyFingerprint: func(contract.Spec) string { return "" },
+			Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
 		})
 		if err != nil {
 			t.Fatal(err)
