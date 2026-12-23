@@ -20,6 +20,9 @@ type Score struct {
 	Claimed                            map[string]float64 // share of cores claimed, by machine
 	Wait                               float64            // ready and waiting, first start or later, all but production with a start window
 	WaitBy                             map[string]float64
+	Commands, Withdrawn                int
+	WithdrawnWhy                       map[string]float64
+	Joined                             []string
 	Production                         []float64 // seconds from ready to first grant, sorted
 	Lost                               float64
 	LostWhy                            map[string]float64
@@ -171,6 +174,7 @@ func (s *sim) finish() {
 	for k := range c.Claimed {
 		c.Claimed[k] /= span / 3600
 	}
+	c.Joined = s.joined()
 	for _, j := range s.js {
 		c.MaxTries = max(c.MaxTries, j.tries)
 		c.Jobs = append(c.Jobs, [2]float64{j.waited, float64(j.tries)})
@@ -229,6 +233,12 @@ func (c *Score) String() string {
 	f("kept", "%d stops kept %.1f h of progress; %d trials took %.1f machine-hours (%d stopped, %d out of memory); %d pauses", c.Moved, c.MovedHours, c.Trials, c.TrialHours, c.TrialStops, c.TrialKills, c.Pauses)
 	f("thrash", "%d stops, %d memory kills, %d lost to a neighbour, most starts for one job %d, bad orders %d %s", c.Stops, c.Kills, c.Resets, c.MaxTries, c.Refused, table(c.RefusedWhy, 4, false))
 	f("claimed", "%s", table(c.Claimed, 9, true))
+	if c.Commands > 0 {
+		f("check-ins", "%d grants for %d commands, %d withdrawn before the worker heard (%s)", c.Commands+c.Withdrawn, c.Commands, c.Withdrawn, table(c.WithdrawnWhy, 4, false))
+		for _, l := range c.Joined {
+			f("after joining", "%s", l)
+		}
+	}
 	f("planning", "%d plans, half in %.1f ms, 99%% in %.1f ms, worst %.0f ms", c.Plans, c.PlanP50, c.PlanP99, c.PlanMax)
 	for _, x := range c.Worst {
 		f("  idle stretch", "%.1f h on %s from hour %.1f: %s", x.Hours, x.Machine, x.From/3600, x.Why)

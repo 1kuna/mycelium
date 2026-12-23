@@ -84,6 +84,9 @@ type World struct {
 	Stops      bool                                            // print every stop
 	On         map[string]bool                                 // muscles, for those that are not forms: move, pause
 	Unportable float64                                         // share of kinds of work whose rebuilt form never matches
+	Bare       bool                                            // the planner gets only the readings workers send today
+	Known      bool                                            // every kind of work has run before
+	Checkins   bool                                            // workers hear and report only at check-ins
 	Trace      func(float64, contract.Snapshot, contract.Plan) `json:"-"`
 }
 
@@ -101,6 +104,9 @@ type run struct {
 	cardOver bool
 	paused   bool
 	trial    bool
+	unsent   bool // granted, but the worker has not checked in since
+	setup    float64
+	start0   contract.Start
 	short    float64 // GiB it still wanted when memory ran out
 	to       string
 }
@@ -147,6 +153,7 @@ type sim struct {
 	last    contract.Plan
 	clair   int // >0: ignore the planner and schedule with full knowledge
 	stretch []*stretch
+	heard   []heard
 	serial  int
 	shown   map[string]bool // form key -> a trial matched (true) or never will (false)
 }
@@ -312,6 +319,9 @@ func (s *sim) begin() {
 	s.usage, s.est, s.shown = map[string]float64{}, learn.BuildCommitted(nil, nil), map[string]bool{}
 	s.envs = make([]map[string]bool, len(s.w.Machines))
 	s.stretch = make([]*stretch, len(s.w.Machines))
+	if s.w.Checkins {
+		s.heard = make([]heard, len(s.w.Machines))
+	}
 	for i := range s.envs {
 		s.envs[i] = map[string]bool{}
 	}
@@ -333,6 +343,9 @@ func (s *sim) begin() {
 		v.Entry = j.NameKey
 		st.view = v
 		s.js = append(s.js, st)
+	}
+	if s.w.Known {
+		s.teach()
 	}
 }
 
@@ -356,6 +369,7 @@ func Run(w *World, clair int) *Score {
 	left := len(s.js)
 	idleSince := 0.0 // nothing running and nothing due: work no machine will ever take
 	for steps := 0; left > 0 && steps < 100_000+50*len(s.js); steps++ {
+		beat := math.Inf(1)
 		// arrivals
 		for arrival < len(order) && order[arrival].At <= s.now {
 			s.live = append(s.live, order[arrival])
@@ -410,6 +424,9 @@ func Run(w *World, clair int) *Score {
 		if left == 0 {
 			break
 		}
+		if s.w.Checkins {
+			s.checkIns(func(t float64) { beat = min(beat, t) })
+		}
 		var waiting []*state
 		for _, j := range s.live {
 			if math.IsInf(j.readyAt, 1) && s.ready(j) {
@@ -434,6 +451,15 @@ func Run(w *World, clair int) *Score {
 			if t > s.now {
 				next = min(next, t)
 			}
+		}
+		see(beat)
+		if s.w.Checkins {
+			for mi := range s.heard {
+				if s.up(mi) && !s.silent(mi) {
+					see(s.heard[mi].next)
+				}
+			}
+			s.lookIn(see)
 		}
 		if arrival < len(order) {
 			see(order[arrival].At)
@@ -470,14 +496,19 @@ func Run(w *World, clair int) *Score {
 		if len(waiting) > 0 {
 			see(s.now + 60)
 		}
-		if len(s.runs) > 0 || next < s.now+60 {
+		if len(s.runs) > 0 || next < s.now+60 && !s.w.Checkins {
 			idleSince = s.now
 		}
 		if math.IsInf(next, 1) || s.now > idleSince+7200 {
 			s.score.Stuck = left
 			break
 		}
-		next = max(next, s.now+0.5)
+		if s.w.Checkins {
+			next = max(next, s.now+0.05)
+			s.pass(next)
+		} else {
+			next = max(next, s.now+0.5)
+		}
 		s.account(waiting, next)
 		for _, r := range s.runs {
 			if a := max(s.now, r.start); next > a {
@@ -733,17 +764,19 @@ func (s *sim) picture() contract.Snapshot {
 			}
 		}
 		seamMachine(s, mi, u, &v)
+		if s.w.Checkins || s.w.Bare {
+			seamBare(&v)
+		}
+		if s.w.Checkins {
+			s.asHeard(mi, &v)
+		}
 		snap.Machines = append(snap.Machines, v)
 	}
 	return snap
 }
 
-func (s *sim) decide(waiting []*state) {
-	if s.clair > 0 {
-		s.omniscient(waiting)
-		return
-	}
-	snap := s.picture()
+// fill adds every live job to snap, with what is known of it on each machine.
+func (s *sim) fill(snap *contract.Snapshot) {
 	for _, j := range s.live {
 		if j.r == nil && math.IsInf(j.readyAt, 1) || j.r == nil && !s.waits(j) {
 			continue
@@ -781,6 +814,15 @@ func (s *sim) decide(waiting []*state) {
 		seamJob(j, &v)
 		snap.Jobs = append(snap.Jobs, v)
 	}
+}
+
+func (s *sim) decide(waiting []*state) {
+	if s.clair > 0 {
+		s.omniscient(waiting)
+		return
+	}
+	snap := s.picture()
+	s.fill(&snap)
 	t := time.Now()
 	p := s.pl.Plan(snap)
 	s.score.plan(time.Since(t))
@@ -891,6 +933,7 @@ func (s *sim) launch(j *state, st contract.Start, trial bool) bool {
 	if trial {
 		s.serial++
 		r := &run{j: j, m: mi, form: st.Variant, granted: s.now, start: s.now + setup, left: j.Run, trial: true}
+		s.unsend(r, st)
 		r.att = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.id, Attempt: 1000 + s.serial}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices,
 			Whole: st.Whole, Cores: st.Cores, Expected: st.Expected, StartedAt: at(s.now), Launching: true, Class: j.Class}
 		seamStart(st, r.att)
@@ -908,6 +951,7 @@ func (s *sim) launch(j *state, st contract.Start, trial bool) bool {
 	}
 	j.tries++
 	r := &run{j: j, m: mi, form: st.Variant, granted: s.now, start: s.now + setup, left: j.left}
+	s.unsend(r, st)
 	r.att = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.id, Attempt: j.tries}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
 		Cores: st.Cores, Expected: st.Expected, StartedAt: at(s.now), Launching: true, Resumable: j.Resumable, Backfill: st.Backfill, Class: j.Class}
 	seamStart(st, r.att)

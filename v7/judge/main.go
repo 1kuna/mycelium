@@ -17,7 +17,7 @@ import (
 func main() {
 	week := flag.String("week", "", "recorded week (json.gz), kept outside the repository")
 	fleet := flag.String("fleet", "", "machines for the week (json)")
-	world := flag.String("world", "", "a random world instead: laptop, odd, one, two, three, five, attach, leave, churn")
+	world := flag.String("world", "", "a random world instead: laptop, odd, one, two, three, five, attach, leave, churn, join")
 	seed := flag.Uint64("seed", 1, "seed for a random world")
 	on := flag.String("forms", "", "muscles switched on: unpin,share,sharexpu,anycpu,guest,anygpu,move,pause; proven spares rebuilt forms their trials")
 	slow := flag.String("slow", "anygpu=2,guest=1.3,anycpu=1", "each muscle's run time against the job's own form")
@@ -28,6 +28,9 @@ func main() {
 	out := flag.String("json", "", "also write the score here")
 	trace := flag.Float64("trace", -1, "print the queue as the planner saw it at this hour")
 	jitter := flag.Uint64("jitter", 0, "nudge every arrival by up to a minute and every run time by a few percent, from this seed: how much of a total is luck")
+	checkins := flag.Bool("checkins", false, "workers hear of grants, and report, only when they check in; always so in the world join")
+	bare := flag.Bool("bare", false, "give the planner only the readings workers send today")
+	fresh := flag.Bool("fresh", false, "nothing in the world join has run before")
 	stops := flag.Bool("stops", false, "print every stop")
 	flag.Parse()
 	var w *World
@@ -36,7 +39,8 @@ func main() {
 	} else {
 		w = random(*world, *seed)
 	}
-	w.Stops = *stops
+	w.Bare, w.Known = *bare, w.Known && !*fresh
+	w.Stops, w.Checkins = *stops, w.Checkins || *checkins
 	set := map[string]bool{}
 	for _, f := range strings.Split(*on, ",") {
 		set[f] = true
@@ -155,6 +159,9 @@ func random(name string, seed uint64) *World {
 		return m
 	}
 	laptop := Machine{ID: "m00", OS: "darwin", Arch: "arm64", Cores: 8, Ram: 16, OwnRam: 6, PeakRam: 7, OwnCpu: 1, Platform: "metal", Cards: 1, Speed: 1}
+	if name == "join" {
+		return joinWorld()
+	}
 	n := map[string]int{"laptop": 1, "one": 1, "two": 2, "three": 3, "five": 5, "attach": 3, "leave": 3, "churn": 8, "odd": 10}[name]
 	if n == 0 {
 		panic("unknown world " + name)

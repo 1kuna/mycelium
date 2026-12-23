@@ -108,3 +108,11 @@ func seamPlan(s *sim, p contract.Plan) {
 		s.launch(s.byID(st.Job), st, true)
 	}
 }
+
+// seamBare drops the readings no worker sends yet.
+func seamBare(v *contract.MachineView) {
+	v.Sample.Fill, v.Sample.Devices = contract.Fill{}, nil
+	for i := range v.Sample.Attempts {
+		v.Sample.Attempts[i].Cores, v.Sample.Attempts[i].Rate = 0, nil
+	}
+}
