@@ -50,7 +50,7 @@ const checkpointPages = 1000
 // checkpoint copies committed pages from the WAL into the database on a
 // connection of its own. By default SQLite does this inside whichever commit
 // crosses the interval, so one decision would pay for a thousand pages and
-// two more syncs. A passive checkpoint never blocks the writer.
+// two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
 	defer close(d.checkpointed)
 	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous(FULL)"))
@@ -68,13 +68,15 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 		case <-d.committed:
 		}
 		left, err := run("NOOP")
-		if left >= checkpointPages {
-			// Commits that land during a pass leave a shorter one to do. SQLite
-			// reuses the WAL only once nothing is left. A reader's snapshot can
-			// hold the rest back until a later commit tries again.
-			for before := left + 1; err == nil && left > 0 && left < before; {
-				before = left
-				left, err = run("PASSIVE")
+		if err == nil && left >= checkpointPages {
+			left, err = run("PASSIVE")
+			if err == nil && left > 0 && left < checkpointPages {
+				// Commits landed during the pass. SQLite reuses the WAL only once
+				// nothing is left, and steady commits would never allow that, so
+				// hold the next one for this short remainder.
+				d.wmu.Lock()
+				_, err = run("PASSIVE")
+				d.wmu.Unlock()
 			}
 		}
 		if err := d.check(err); err != nil {
