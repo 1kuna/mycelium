@@ -128,6 +128,7 @@ type station struct {
 	r *rig
 	contract.Checkin
 	staged [][]byte
+	moved  bool // follows a plain queue, which numbers no rounds
 }
 
 func (r *rig) station(machine string) *station {
@@ -143,8 +144,11 @@ func (r *rig) station(machine string) *station {
 // report sends the next round and returns the reply as it came.
 func (s *station) report(t *testing.T, attempts ...contract.AttemptReport) contract.CheckinReply {
 	t.Helper()
-	s.Round++
-	s.Sample.At, s.Sample.Sequence = s.r.clock.Now(), s.Round
+	s.Sample.Sequence++
+	if !s.moved {
+		s.Round++
+	}
+	s.Sample.At = s.r.clock.Now()
 	s.Attempts = attempts
 	return s.send(t)
 }
