@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -70,11 +73,8 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 		}
 		return nil
 	}
-	for _, id := range jobs {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if err := errors.Join(
+	sameJob := func(id string) error {
+		return errors.Join(
 			check("job "+id, func(q contract.Queue) (any, error) {
 				j, err := q.Job(ctx, id)
 				// These come from the current plan and the workers' latest
@@ -87,9 +87,32 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 			}),
 			check("the log of job "+id, func(q contract.Queue) (any, error) { return q.Logs(ctx, id, 0) }),
 			check("the ledger of job "+id, func(q contract.Queue) (any, error) { return wholeLedger(ctx, q, id) }),
-		); err != nil {
-			return 0, err
+		)
+	}
+	// Both queues are down meanwhile, so ask about several jobs at once.
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	next := make(chan string)
+	var asking sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		asking.Go(func() {
+			for id := range next {
+				if err := sameJob(id); err != nil {
+					stop(err) // the first is enough
+				}
+			}
+		})
+	}
+	for _, id := range jobs {
+		if ctx.Err() != nil {
+			break
 		}
+		next <- id
+	}
+	close(next)
+	asking.Wait()
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx)
 	}
 	for _, id := range machines {
 		// Its whole record: sessions, ledger and inventory have no public answer.
@@ -141,7 +164,17 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 			failed, ferr := q.FailedSubmissions(ctx)
 			return []any{heads, oldest, next, failed}, errors.Join(err, ferr)
 		}),
-		check("missed capacity", func(q contract.Queue) (any, error) { return q.CapacityHistory(time.Time{}, now) }),
+		check("missed capacity", func(q contract.Queue) (any, error) {
+			missed, err := q.CapacityHistory(time.Time{}, now)
+			// One lists them by time, the other as they were written.
+			rows := make([]string, len(missed))
+			for i, m := range missed {
+				data, merr := json.Marshal(m)
+				rows[i], err = string(data), errors.Join(err, merr)
+			}
+			slices.Sort(rows)
+			return rows, err
+		}),
 	)
 }
 

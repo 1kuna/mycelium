@@ -159,7 +159,7 @@ func prepareMove(ctx context.Context, file memberConfig, record returnRecord, me
 	stage := func(format string, args ...any) {
 		fmt.Fprintf(out, "%6.1fs  %s\n", time.Since(start).Seconds(), fmt.Sprintf(format, args...))
 	}
-	config := core.Config{DB: next, Clock: stopped{at: start}, Planner: plan.New(), Learn: learn.Build,
+	config := core.Config{DB: next, Clock: stopped{at: start}, FileRetention: core.DefaultFileRetention, Planner: plan.New(), Learn: learn.Build,
 		Variants: env.Variants, Register: env.Register, Portability: env.JobPortability, LegacyFingerprint: author.LegacyFingerprint}
 	profile := contract.QueueCluster{Cluster: file.Identity.Cluster, SealKey: file.SealKey}
 	was, data, err := core.OpenReturnedMember(ctx, file.Identity, record.Root, record.Seal, profile, filepath.Join(member, "projection"), member, file.Limits, config, api.Alerts, install.OrderedSetting)

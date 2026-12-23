@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -427,6 +428,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
+		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
 		q.latestExt[e.Name] = e.Digest
 	}); err != nil {

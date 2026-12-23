@@ -155,3 +155,21 @@ func TestMoveToPlainQueue(t *testing.T) {
 		t.Fatalf("after a restart: %+v", j)
 	}
 }
+
+// An older registration holds its files once, beside its environments.
+func TestOpenRestoresExtensionFiles(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	x := contract.Extension{Name: "tool", Version: "1", Digest: "old", Files: map[string][]byte{"env/uv.lock": []byte("lock"), "env/pyproject.toml": []byte("project")},
+		Variants: []contract.ExtensionVariant{{Environments: map[string]contract.EnvironmentRecipe{"main": {Backend: "uv", LockFile: "env/uv.lock"}}}}}
+	must(t, e.q.write(func(tx *store.Tx) error {
+		return tx.Put(store.Extensions, x.Digest, store.RegisteredExtension{Extension: x, RegistrationOrder: 1})
+	}))
+	must(t, e.q.Close())
+	e.open()
+	got, err := e.q.Extension(t.Context(), x.Digest)
+	must(t, err)
+	if files := got.Variants[0].Environments["main"].Files; string(files["uv.lock"]) != "lock" {
+		t.Fatalf("the environment has %d files", len(files))
+	}
+}
