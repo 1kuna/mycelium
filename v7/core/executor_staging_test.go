@@ -19,6 +19,7 @@ import (
 )
 
 func TestCommandStagingInventory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	r := testExecutor(t, dir)
 	commandBase(t, r)
@@ -98,6 +99,7 @@ func stagingUploader(t *testing.T, r *executor) func([]byte) (contract.WorkerVer
 }
 
 func TestActiveStagingInvalidatesChangedPage(t *testing.T) {
+	t.Parallel()
 	r := testExecutor(t, t.TempDir())
 	commandBase(t, r)
 	ctx := t.Context()
@@ -189,6 +191,7 @@ func stagingReplayFixture(t *testing.T) (*executor, contract.Checkin) {
 }
 
 func TestStagingCheckinReplayResumesPreparation(t *testing.T) {
+	t.Parallel()
 	r, c := stagingReplayFixture(t)
 	must(t, r.primePlanner(t.Context(), 2))
 	replayed, run := replayWorkerRound(t, r, c, func(_ *paged.Batch, cur *paged.Cursor) bool {
@@ -204,6 +207,7 @@ func TestStagingCheckinReplayResumesPreparation(t *testing.T) {
 }
 
 func TestReturnedCheckinMeasuresStaging(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	source := demandOracle(t)
 	source.q.cfg.Planner = plan.New()

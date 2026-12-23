@@ -276,6 +276,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 }
 
 func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
+	t.Parallel()
 	var id string
 	giveUp := t0.Add(time.Millisecond)
 	m := latencyMember(t, latencyRetainedJobs, 0, func(e *env) {
@@ -304,6 +305,7 @@ func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 }
 
 func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	ctx := t.Context()
 	producer := spec("produce")
@@ -374,6 +376,7 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 }
 
 func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	resumedSpec := spec("python", "urgent.py")
 	resumedSpec.JobPriority = "urgent"
@@ -406,6 +409,7 @@ func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
 }
 
 func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("python", "run.py"))
 	x, _, _ := migrateCommands(t, e)
@@ -438,6 +442,7 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 }
 
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
+	t.Parallel()
 	// The snapshots contend with the check-in regardless of job history.
 	m := latencyMember(t, 0, 0)
 	t.Run("external WAL snapshot", func(t *testing.T) {
@@ -494,6 +499,7 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 }
 
 func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
+	t.Parallel()
 	var steps uint64
 	for _, inputs := range []int{9, 900} {
 		t.Run(fmt.Sprintf("%d inputs", inputs), func(t *testing.T) {

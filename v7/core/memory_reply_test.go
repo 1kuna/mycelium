@@ -7,6 +7,7 @@ import (
 )
 
 func TestJobReplyRetainsEveryMemoryAttempt(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("run"))
 	ref := e.start("m", "s")

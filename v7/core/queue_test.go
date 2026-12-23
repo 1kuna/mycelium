@@ -43,6 +43,7 @@ func code(err error) string {
 }
 
 func TestAttachNotify(t *testing.T) {
+	t.Parallel()
 	for _, returned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
 			e := newEnv(t)
@@ -138,6 +139,7 @@ func TestAttachNotify(t *testing.T) {
 }
 
 func TestAttachNotifyDuringFinish(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	must(t, e.q.SetReceiver(e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
 	j := e.submit(spec("true"))
@@ -155,6 +157,7 @@ func TestAttachNotifyDuringFinish(t *testing.T) {
 }
 
 func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.blobs.add(ref(7))
 	s := spec("render")
@@ -199,6 +202,7 @@ func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
 }
 
 func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("echo", "hi")
 	s.SubmissionKey = "k1"
@@ -227,6 +231,7 @@ func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 }
 
 func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -279,6 +284,7 @@ func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
 }
 
 func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	c, err := e.q.CancelKey(e.ctx, "p", "later")
 	if err != nil || c.JobID != nil || c.State != "absent" || !c.WillNotRun || *c.Release != "not_applicable" {
@@ -299,6 +305,7 @@ func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 }
 
 func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("echo")
 	s.SubmissionKey = "lost-reply"
@@ -348,10 +355,12 @@ func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
 }
 
 func TestInvalidSubmissionNeverRebinds(t *testing.T) {
+	t.Parallel()
 	checkInvalidSubmission(t, "/api/jobs", func(s contract.Spec) any { return s })
 }
 
 func TestCancelKeyNeverReservesAnUnreadableBinding(t *testing.T) {
+	t.Parallel()
 	checkInvalidSubmission(t, "/api/jobs/cancel", func(s contract.Spec) any {
 		return map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}
 	})
@@ -402,6 +411,7 @@ func checkInvalidSubmission(t *testing.T, path string, body func(contract.Spec) 
 }
 
 func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	other := e.submit(spec("continue"))
 	if err := e.q.write(func(tx *store.Tx) error {
@@ -428,6 +438,7 @@ func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
 }
 
 func TestPreparedCancelPublishesOnlyAfterApply(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	job := e.submit(spec("run"))
 	ref := e.start("m1", "s1")
@@ -479,6 +490,7 @@ func TestPreparedCancelPublishesOnlyAfterApply(t *testing.T) {
 }
 
 func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	job := e.submit(spec("run"))
 	id := store.AttemptID(e.start("m1", "s1"))
@@ -516,6 +528,7 @@ func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
 }
 
 func TestCheckinDuringStandaloneCommit(t *testing.T) {
+	t.Parallel()
 	for _, rollback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { checkinDuringCommit(t, rollback) })
@@ -616,6 +629,7 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 }
 
 func TestCheckinDuringExpiryCommit(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("run"))
@@ -661,6 +675,7 @@ func TestCheckinDuringExpiryCommit(t *testing.T) {
 }
 
 func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t)
 		s := spec("private")
@@ -726,6 +741,7 @@ func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
 }
 
 func TestCheckinWriterFairness(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t)
 		e.checkin("m1", "s")
@@ -778,6 +794,7 @@ func TestCheckinWriterFairness(t *testing.T) {
 }
 
 func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
+	t.Parallel()
 	for _, returned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
 			ctx := t.Context()
@@ -846,6 +863,7 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 }
 
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("sleep", "100")
 	s.SubmissionKey = "cancel"
@@ -881,6 +899,7 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 }
 
 func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := fanOutSpec()
 	s.SubmissionKey = "priority"
@@ -910,6 +929,7 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 }
 
 func TestPauseResumeRevision(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("echo"))
 	p, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "hold"})
@@ -929,6 +949,7 @@ func TestPauseResumeRevision(t *testing.T) {
 }
 
 func TestYieldPausesAfterExactRelease(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -964,6 +985,7 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 }
 
 func TestFirstSaveDirectiveKeepsLegacyAllowance(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -1003,6 +1025,7 @@ func TestFirstSaveDirectiveKeepsLegacyAllowance(t *testing.T) {
 }
 
 func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
+	t.Parallel()
 	for _, class := range []string{"production", "experiment"} {
 		t.Run(class, func(t *testing.T) {
 			e := newEnv(t)
@@ -1035,6 +1058,7 @@ func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
 }
 
 func TestPlannedStopsChargeNothing(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -1069,6 +1093,7 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 }
 
 func TestScarceYieldSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.submit(spec("portable"))
 	ref := e.start("m1", "s1")
@@ -1099,6 +1124,7 @@ func TestScarceYieldSurvivesRestart(t *testing.T) {
 }
 
 func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("x")
 	s.Advanced = &contract.Advanced{GiveUpAt: tptr(t0.Add(time.Minute))}
@@ -1119,6 +1145,7 @@ func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 // Production with no start_window or start_by has no deadline: it waits for
 // room like any job, and a long window the caller chose is accepted.
 func TestProductionStartWindowIsTheCallers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	p := spec("serve")
 	p.Class = "production"
@@ -1136,6 +1163,7 @@ func TestProductionStartWindowIsTheCallers(t *testing.T) {
 }
 
 func TestPausedTimeNeverCountsAgainstStartWindow(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	p := spec("y")
 	p.Class = "production"
@@ -1151,6 +1179,7 @@ func TestPausedTimeNeverCountsAgainstStartWindow(t *testing.T) {
 }
 
 func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	parent := spec("split")
 	parent.Outputs = map[string]string{"out.txt": "out.txt"}
@@ -1206,6 +1235,7 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 }
 
 func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("split")
 	s.Outputs = map[string]string{"out.txt": "out.txt"}
@@ -1255,6 +1285,7 @@ func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
 // queue lock, however many pieces it had. The piece rows are deleted here
 // to prove nothing reads them.
 func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	fan := func() contract.Job {
 		s := spec("split")
@@ -1316,6 +1347,7 @@ func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
 }
 
 func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	prod := spec("p")
 	prod.Outputs = map[string]string{"o": "o"}
@@ -1377,6 +1409,7 @@ func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 // A stage that an earlier build or the import left waiting on a producer
 // that had already failed settles when the queue opens.
 func TestOpenSettlesStageWhoseProducerFinished(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	prod := spec("p")
 	prod.Outputs = map[string]string{"o": "o"}
@@ -1431,6 +1464,7 @@ func pieceStage(e *env) (contract.Job, contract.AttemptRef, contract.Job) {
 // first and the selected piece then succeeds, the parent fails and the
 // stage still becomes ready on the selected piece's outputs.
 func TestPieceStageReadyWhenParentFailsOnAnotherPiece(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.blobs.add(ref(7))
 	pj, first, sj := pieceStage(e)
@@ -1471,6 +1505,7 @@ func TestPieceStageReadyWhenParentFailsOnAnotherPiece(t *testing.T) {
 // finished siblings' rows: a sibling that finished earlier is neither
 // loaded nor rewritten.
 func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.blobs.add(ref(7))
 	_, first, sj := pieceStage(e)
@@ -1491,6 +1526,7 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 }
 
 func TestStaleReportsAreRefused(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.submit(spec("x"))
 	r := e.start("m1", "s1")
@@ -1527,6 +1563,7 @@ func TestStaleReportsAreRefused(t *testing.T) {
 }
 
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -1582,6 +1619,7 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 }
 
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	e.checkin("m1", "s1")
@@ -1609,6 +1647,7 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 // Capture paired queue snapshots before the grant, then replay the same
 // reports through placement and the check-in that delivers it.
 func TestRecordedDelivery(t *testing.T) {
+	t.Parallel()
 	e := darwinEnv(t)
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
@@ -1671,6 +1710,7 @@ func TestRecordedDelivery(t *testing.T) {
 // a single plan's grants and their first offers. The winner comes from
 // the recorded plan, independently of the order workers return.
 func TestGrantTransitions(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "cpu-second", "ram-first", "ineligible-first"} {
 		for _, limit := range []int{1, 2} {
 			for _, first := range []int{0, 1} {
@@ -1826,6 +1866,7 @@ func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) c
 }
 
 func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
+	t.Parallel()
 	e, inv, check := wholeDeviceFixture(t)
 	s := spec("check")
 	s.ExtensionCheck = []byte(`{"device_identity":"original"}`)
@@ -1861,6 +1902,7 @@ func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
 // worker refuses for device state (MY-30) is no host fault: nothing is
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	t.Parallel()
 	e, inv, check := wholeDeviceFixture(t)
 	policy := "version: 1\nextension_device_holds:\n  - {machine: m1, identity: sibling, digest: " + strings.Repeat("a", 64) + "}"
 	if _, err := e.q.SetPolicy(e.ctx, []byte(policy), 0); err != nil {
@@ -1909,6 +1951,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 }
 
 func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	for i := 0; i < 2; i++ {
@@ -1986,6 +2029,7 @@ func submitExpiring(t *testing.T, e *env, s contract.Spec, at time.Time) contrac
 }
 
 func TestWaitRecordAcrossSurfaces(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		code  string
 		owner contract.Owner
@@ -2089,6 +2133,7 @@ func TestWaitRecordAcrossSurfaces(t *testing.T) {
 }
 
 func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -2175,6 +2220,7 @@ func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 }
 
 func TestFanOutHealthMatchesStatusAndWaitWhileOnePieceRuns(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := fanOutSpec()
 	s.FanOut.MaxConcurrency = 1000
@@ -2225,6 +2271,7 @@ func darwinEnv(t *testing.T) *env {
 }
 
 func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+	t.Parallel()
 	e := darwinEnv(t)
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
@@ -2271,6 +2318,7 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 // before retrying the first, and record the loss even though the command
 // never started.
 func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -2320,6 +2368,7 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 }
 
 func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []*contract.Cause{
 		{Operation: "environment", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "waiting for host headroom"},
 		{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "waiting for host headroom"},
@@ -2379,6 +2428,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 }
 
 func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -2403,6 +2453,7 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 }
 
 func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -2427,6 +2478,7 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 }
 
 func TestExtensionMinimumsDuringReplay(t *testing.T) {
+	t.Parallel()
 	x := contract.Extension{Digest: "ext", Platforms: []string{"cuda"}}
 	s := contract.Spec{ExtensionDigest: x.Digest, Needs: contract.ResourceNeeds{MinDeviceMemoryGB: 16, MinHostMemoryGB: 4, MinCPUCores: 2},
 		Disk: &contract.DiskNeeds{MinScratchBytes: 512}}
@@ -2452,6 +2504,7 @@ func TestExtensionMinimumsDuringReplay(t *testing.T) {
 }
 
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
+	t.Parallel()
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {
 			e := newEnv(t)
@@ -2520,6 +2573,7 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 }
 
 func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
+	t.Parallel()
 	const key = "recipe"
 	q := &Queue{plan: contract.Plan{
 		Prewarm:       map[string]*contract.EnvironmentRecipe{"m1": {Key: key}},
@@ -2543,6 +2597,7 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 }
 
 func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2717,6 +2772,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 }
 
 func TestEnvironmentCacheMissRetriesAfterPublication(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2768,6 +2824,7 @@ func TestEnvironmentCacheMissRetriesAfterPublication(t *testing.T) {
 }
 
 func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2810,6 +2867,7 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 }
 
 func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
+	t.Parallel()
 	cause := &contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid",
 		Reason: "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock"}
 	const output = "TOML parse error at line 4, column 11\n4 | package = true"
@@ -2817,6 +2875,7 @@ func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
 }
 
 func TestBackgroundOpaqueInstallerExitWaitsAndKeepsOutput(t *testing.T) {
+	t.Parallel()
 	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
 		DetailCode: contract.BuildDiagnosticInstaller, Reason: "the environment installer exited unsuccessfully (exit 1)"}
 	testBackgroundFailureKeepsOutput(t, cause, "installer stderr")
@@ -2904,6 +2963,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 }
 
 func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	e := newEnv(t)
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2939,6 +2999,7 @@ func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
 }
 
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name     string
@@ -3037,6 +3098,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 }
 
 func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("x")
 	s.SubmissionKey = "k"
@@ -3078,6 +3140,7 @@ func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 }
 
 func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.checkin("m1", "s1")
 	inv := inventory
@@ -3102,6 +3165,7 @@ func (c *cancelledAtLock) Err() error {
 }
 
 func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, session, previous string
 		protects                bool
@@ -3141,6 +3205,7 @@ func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
 }
 
 func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.submit(spec("x"))
 	r := e.start("m1", "s1")
@@ -3176,6 +3241,7 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 }
 
 func TestSubmitValidationCodes(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	zero := 0
 	for name, c := range map[string]struct {
@@ -3213,6 +3279,7 @@ func TestSubmitValidationCodes(t *testing.T) {
 // its format. A keyed repeat is answered by the spec as submitted, the form
 // r6.77 fingerprinted, before the fold.
 func TestDiagnosticsReportsFoldIntoKeepOnFailure(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("pytest")
 	s.SubmissionKey = "tests-1"
@@ -3229,6 +3296,7 @@ func TestDiagnosticsReportsFoldIntoKeepOnFailure(t *testing.T) {
 }
 
 func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.blobs.add(ref(5))
 	e.blobs.add(ref(6))
@@ -3264,6 +3332,7 @@ func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
 // the bytes outside its lock. The commit refuses it as retryable instead of
 // accepting files the sweep then removes; sent again, it is accepted.
 func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("x")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -3340,6 +3409,7 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 // bytes that races the condemnation is refused the same way, and once the
 // removal ends it finds nothing stored and the sender uploads.
 func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("x")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -3394,6 +3464,7 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 }
 
 func TestWaitDistinguishesUnavailableAndInvalidRows(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	opts := api.Options{Token: "fixture"}
 	old := api.Handler(e.q, e.blobs, opts)
@@ -3426,6 +3497,7 @@ func TestWaitDistinguishesUnavailableAndInvalidRows(t *testing.T) {
 }
 
 func TestWaitWakesOnRevision(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	got := make(chan contract.WaitReply, 1)
@@ -3446,6 +3518,7 @@ func TestWaitWakesOnRevision(t *testing.T) {
 }
 
 func TestEventsReplayFromSequence(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -3464,6 +3537,7 @@ func TestEventsReplayFromSequence(t *testing.T) {
 // A reader that falls more than its buffers behind keeps its stream and
 // receives every commit, in order, from the change log, then live ones.
 func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
@@ -3511,6 +3585,7 @@ func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
 }
 
 func TestPolicyRevisionAndLedger(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	doc := []byte("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {weight: 2, max_concurrent: 3}\n")
 	if _, err := e.q.SetPolicy(e.ctx, doc, 5); code(err) != contract.CodePolicyRevision {
@@ -3554,6 +3629,7 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 }
 
 func TestHostProfileMaintenance(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.checkin("m1", "s1")
 	set := contract.HostOff{Machine: "m1", Action: "profile", InteractiveReserveGB: 8}
@@ -3594,6 +3670,7 @@ func TestHostProfileMaintenance(t *testing.T) {
 }
 
 func TestHostProfileInstalledSlice(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	inv := inventory
 	inv.Role, inv.SliceGB, inv.SliceCores = "interactive", 4, 2
@@ -3634,6 +3711,7 @@ func TestHostProfileInstalledSlice(t *testing.T) {
 // A refused private attempt has no result to keep: its release lets the
 // worker delete what it staged, and the queue records the receipt.
 func TestPrivateGrantLostRefusalReply(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("refusal"))
 	e.checkin("m1", "s")
@@ -3665,6 +3743,7 @@ func TestPrivateGrantLostRefusalReply(t *testing.T) {
 }
 
 func TestAttemptDiskManifestCopies(t *testing.T) {
+	t.Parallel()
 	j := &store.Job{
 		Spec: contract.Spec{
 			Files: contract.FileManifest{contract.SourceBundle: {SizeBytes: 3}, "input": {SizeBytes: 5}},
@@ -3690,6 +3769,7 @@ func TestAttemptDiskManifestCopies(t *testing.T) {
 }
 
 func TestHostProfilePreparation(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -3853,6 +3933,7 @@ func TestHostProfilePreparation(t *testing.T) {
 }
 
 func TestHostProfileAdmission(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -3895,6 +3976,7 @@ func TestHostProfileAdmission(t *testing.T) {
 }
 
 func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -3938,6 +4020,7 @@ func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 }
 
 func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
@@ -4024,6 +4107,7 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 // A leaving machine is told so on every check-in, so its worker can exit
 // once it holds nothing; a new worker session rejoins (the menu-bar On).
 func TestLeaveIsToldUntilANewSession(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.checkin("m1", "s1")
 	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
@@ -4041,6 +4125,7 @@ func TestLeaveIsToldUntilANewSession(t *testing.T) {
 // named its session. Its successors name a session the queue replaced; the
 // queue still hands them the attempt and accepts its held result.
 func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
@@ -4087,6 +4172,7 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 // never reached the old process. The successor rebinds it, carries its
 // start once RAM is read, and runs it to success without a fault.
 func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("granted"))
 	e.checkin("m1", "s1")
@@ -4123,6 +4209,7 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 // An active fan-out parent holds its finished pieces' outputs: a piece that
 // finished longer than retention ago still reaches the parent's result.
 func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	parent := spec("split")
 	parent.Outputs = map[string]string{"out.txt": "out.txt"}
@@ -4156,6 +4243,7 @@ func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {
 // release of work stopped for it: a three-minute save does not fail it. The
 // window binds again from the grant.
 func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = &rankPlanner{inner: e.planner}
 	e.reopen()
@@ -4198,6 +4286,7 @@ func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 // after it finishes, logs in bounded writes; live and recent jobs stay, and
 // what the job taught the planner stays in the learned state.
 func TestRecordRetention(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	done := e.submit(spec("x"))
 	ran := e.start("m1", "s1")
@@ -4262,6 +4351,7 @@ func TestRecordRetention(t *testing.T) {
 
 // A stored job the variant compiler now refuses ends with the compiler's reason.
 func TestRefusedSpecFailsWithTheRefusal(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -4280,6 +4370,7 @@ func TestRefusedSpecFailsWithTheRefusal(t *testing.T) {
 // target; any other save stays on the target that wrote it unless
 // resume_compatibility lists more (#2853 blocker 9).
 func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	writer := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}
 	save := func(files contract.FileManifest) []contract.ExecutionTarget {
@@ -4304,6 +4395,7 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 }
 
 func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	writer := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
 	reader := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
@@ -4368,6 +4460,7 @@ func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
 // built after the cutoff that reports no start fails the job. Silence
 // preserves custody until the worker can report what happened.
 func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		absolute bool
@@ -4464,6 +4557,7 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 // worker confirming release leaves a yielded job paused, with no
 // loss charged and no relaunch, and lets a cancellation finish.
 func TestLostAttemptSettlesItsPendingStop(t *testing.T) {
+	t.Parallel()
 	replace := func(e *env) {
 		inv := inventory
 		if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv}); err != nil {
@@ -4529,6 +4623,7 @@ func fanOutSpec() contract.Spec {
 // Round-8 B3: a timed fan-out pause ends at its time, parent and pieces
 // together, also after the queue reopens.
 func TestTimedFanOutPauseEnds(t *testing.T) {
+	t.Parallel()
 	for _, reopen := range []bool{false, true} {
 		e := newEnv(t)
 		pj := e.submit(fanOutSpec())
@@ -4552,6 +4647,7 @@ func TestTimedFanOutPauseEnds(t *testing.T) {
 // Round-8 B3: a piece that returns to the queue while its fan-out is paused
 // returns paused, and runs only after the parent resumes.
 func TestPausedFanOutGrantsNoPiece(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	pj := e.submit(fanOutSpec())
 	first := e.start("m1", "s1")
@@ -4582,6 +4678,7 @@ func TestPausedFanOutGrantsNoPiece(t *testing.T) {
 // Round-8 NB2: fan-out pause and resume leave finished pieces unread and
 // unwritten.
 func TestFanOutPauseLeavesFinishedPiecesAlone(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	pj := e.submit(fanOutSpec())
 	first := e.start("m1", "s1")
@@ -4602,6 +4699,7 @@ func TestFanOutPauseLeavesFinishedPiecesAlone(t *testing.T) {
 }
 
 func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	parent := e.submit(fanOutSpec())
 	pieces := parent.FanOut.Children
@@ -4624,6 +4722,7 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 }
 
 func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, plan.New()
 	e.reopen()
@@ -4662,6 +4761,7 @@ func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 }
 
 func TestInteractiveLaunchProofBelongsToOneGrant(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("serve")
 	s.Class = "interactive"
@@ -4684,6 +4784,7 @@ func TestInteractiveLaunchProofBelongsToOneGrant(t *testing.T) {
 }
 
 func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		report *contract.EnvironmentView
@@ -4715,6 +4816,7 @@ func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
 }
 
 func TestVolumeAdmissionSessionReplacement(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -4756,6 +4858,7 @@ func TestVolumeAdmissionSessionReplacement(t *testing.T) {
 }
 
 func TestVolumeAdmissionReclaim(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -4794,6 +4897,7 @@ func TestVolumeAdmissionReclaim(t *testing.T) {
 }
 
 func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	now := e.clock.Now()
 	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, RoomBytes: 10 << 30, LentBytes: 60 << 30, TotalBytes: 100 << 30,
@@ -4832,6 +4936,7 @@ func (c viewClock) Now() time.Time {
 }
 
 func TestResolveSeesActiveHostReservation(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, x)
@@ -4860,6 +4965,7 @@ func TestResolveSeesActiveHostReservation(t *testing.T) {
 }
 
 func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	if v, err := e.q.View(t.Context()); err != nil || v.Retained != 0 {
 		t.Fatal(v.Retained, err)
@@ -4926,6 +5032,7 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 // abandons ends with the host's deletion receipt, shown as pending until
 // the receipt arrives.
 func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	upstream := spec("split")
 	upstream.Outputs = map[string]string{"out.txt": "out.txt"}
@@ -4985,6 +5092,7 @@ func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
 // closes is stopped with the job; its cancelled result settles the release
 // and the host's deletion receipt is recorded, never left pending.
 func TestEphemeralStartDeadlineAttemptEndsWithReceipt(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	s := spec("x")
 	s.Class, s.StartWindow = "production", "30s"

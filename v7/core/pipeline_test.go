@@ -14,6 +14,7 @@ import (
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)

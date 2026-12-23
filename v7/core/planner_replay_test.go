@@ -16,6 +16,7 @@ import (
 // TestPlannerReplay reads a closed production projection without opening a
 // queue, claiming custody or writing a plan. See docs/operations.md.
 func TestPlannerReplay(t *testing.T) {
+	t.Parallel()
 	dir := os.Getenv("MYCE_PLANNER_REPLAY_DIR")
 	if dir == "" {
 		t.Skip("set MYCE_PLANNER_REPLAY_DIR to a private closed projection")
@@ -161,6 +162,7 @@ func replayPlacement(v *paged.View, f command.Facts, mode string) (*Queue, error
 }
 
 func TestReplayPlacementMode(t *testing.T) {
+	t.Parallel()
 	source := newEnv(t)
 	source.submit(spec("ready"))
 	e, _, _ := migrateCommands(t, source)

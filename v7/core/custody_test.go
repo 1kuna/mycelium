@@ -13,6 +13,7 @@ import (
 // TestAttemptCustody runs the queue protocol across loss, recovery and
 // replacement boundaries using the same clock for every transition.
 func TestAttemptCustody(t *testing.T) {
+	t.Parallel()
 	t.Run("deploy gap", func(t *testing.T) {
 		for _, phase := range []contract.AttemptPhase{"unsent", "offered", contract.PhasePreparing, contract.PhaseStaging, contract.PhaseRunning} {
 			for _, restart := range []string{"queue first", "worker first"} {
@@ -433,6 +434,7 @@ func TestAttemptCustody(t *testing.T) {
 }
 
 func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("reinstall"))
 	original := e.start("m1", "s1")
@@ -471,6 +473,7 @@ func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
 }
 
 func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	inv := inventory
 	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
@@ -509,6 +512,7 @@ func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
 }
 
 func TestCustodyWaitsForTheBoundSession(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("one session"))
 	original := e.start("m1", "s1")
@@ -538,6 +542,7 @@ func TestCustodyWaitsForTheBoundSession(t *testing.T) {
 }
 
 func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("maintenance on a peer"))
 	original := e.start("m1", "s1")
@@ -566,6 +571,7 @@ func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
 }
 
 func TestCustodyPublicationPendingEnds(t *testing.T) {
+	t.Parallel()
 	for _, trigger := range []string{"publication", "tick", "check-in", "cancel", "maintenance", "leave"} {
 		t.Run(trigger, func(t *testing.T) {
 			e := newEnv(t)
@@ -627,6 +633,7 @@ func TestCustodyPublicationPendingEnds(t *testing.T) {
 }
 
 func TestLeaveDuringExpiryHonorsSavingPolicyOnReturn(t *testing.T) {
+	t.Parallel()
 	for _, resumable := range []bool{false, true} {
 		e := newEnv(t)
 		s := spec("return")
@@ -656,6 +663,7 @@ func TestLeaveDuringExpiryHonorsSavingPolicyOnReturn(t *testing.T) {
 }
 
 func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("leaving"))
 	original := e.start("m1", "s1")
@@ -707,6 +715,7 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 }
 
 func TestSettledReleaseByLedger(t *testing.T) {
+	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		name := "recorded inventory"
 		if legacy {
@@ -805,6 +814,7 @@ func TestSettledReleaseByLedger(t *testing.T) {
 }
 
 func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
+	t.Parallel()
 	for _, delivery := range []string{"unsent", "lost offer reply", "lost offer returns before settlement", "reported staging"} {
 		t.Run(delivery, func(t *testing.T) {
 			e := newEnv(t)
@@ -874,6 +884,7 @@ func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
 }
 
 func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	inv := inventory
 	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}

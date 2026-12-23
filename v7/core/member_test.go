@@ -29,6 +29,7 @@ import (
 )
 
 func TestMemberFailover(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 
@@ -428,6 +429,7 @@ func (r *checkpointCopyReader) Read(p []byte) (int, error) {
 }
 
 func TestMemberMirrorRenewsDuringCopy(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	job := spec("mirror")
 	job.Resumable, job.CheckpointPolicy = true, "local_files"

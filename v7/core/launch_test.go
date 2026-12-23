@@ -15,6 +15,7 @@ import (
 // During a rolling upgrade an older stager reports only the storage class.
 // New workers also have the allocation error at the point of refusal.
 func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
+	t.Parallel()
 	for _, errno := range []error{nil, syscall.ENOSPC, syscall.EDQUOT} {
 		t.Run(fmt.Sprint(errno), func(t *testing.T) {
 			e := newEnv(t)
@@ -74,6 +75,7 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 }
 
 func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -133,6 +135,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 // A launch can fail before the worker takes custody (refusal) or after
 // (exit). The same host condition must lead to the same retry decision.
 func TestLaunchFailureDecision(t *testing.T) {
+	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
 		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
@@ -200,6 +203,7 @@ func TestLaunchFailureDecision(t *testing.T) {
 }
 
 func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -239,6 +243,7 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed"} {
 		t.Run(code, func(t *testing.T) {
 			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
@@ -305,6 +310,7 @@ func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
 }
 
 func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
+	t.Parallel()
 	for _, peer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("peer=%t", peer), func(t *testing.T) {
 			e := newEnv(t)
@@ -353,6 +359,7 @@ func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
 }
 
 func TestRAMAllocationWaitsForRecovery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -419,6 +426,7 @@ func TestRAMAllocationWaitsForRecovery(t *testing.T) {
 }
 
 func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
+	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
 		t.Run(via, func(t *testing.T) {
 			e := newEnv(t)
@@ -474,6 +482,7 @@ func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
 }
 
 func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
