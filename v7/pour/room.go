@@ -14,35 +14,37 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v      *contract.MachineView
-	i      int
-	pools  map[string]*pool
-	cards  []*card
-	cores  float64 // most it lends
-	idle   float64 // cores nothing uses; negative once more is asked than it has
-	slots  int     // plain macOS job accounts left
-	setups int     // launches its worker will still prepare at once
-	disk   disk
-	base   disk // before this pass's starts
-	holds  []*hold
-	claims []*claim
-	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted map[bool]bool          // work waits for it that nobody can say when it fits
-	block  *contract.Reason       // nothing new may start here now
-	build  build
-	empty  int64 // RAM there would be with none of this work there
-	short  bool  // memory is at the reserve
-	under  bool  // and below it
-	tight  bool  // too short of something for any start until work leaves
-	coming int64 // RAM kept for work on its way here
-	lagged bool  // the reading still includes an attempt that has gone
-	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
-	agreed bool  // its starts were weighed when they were planned
+	v       *contract.MachineView
+	i       int
+	pools   map[string]*pool
+	cards   []*card
+	cores   float64 // most it lends
+	idle    float64 // cores nothing uses; negative once more is asked than it has
+	slots   int     // plain macOS job accounts left
+	setups  int     // launches its worker will still prepare at once
+	disk    disk
+	base    disk // before this pass's starts
+	holds   []*hold
+	claims  []*claim
+	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
+	block   *contract.Reason       // nothing new may start here now
+	build   build
+	empty   int64 // RAM there would be with none of this work there
+	short   bool  // memory is at the reserve
+	under   bool  // and below it
+	stalled bool  // its memory stalls, though it is not at the reserve
+	tight   bool  // too short of something for any start until work leaves
+	coming  int64 // RAM kept for work on its way here
+	lagged  bool  // the reading still includes an attempt that has gone
+	large   int64 // what a job of unknown size may turn out to take; zero when nothing says
+	agreed  bool  // its starts were weighed when they were planned
 }
 
 type pool struct {
 	free, cap int64
 	owner     int64 // part of what it could lend that its owner's programs usually take
+	cache     int64 // part of free that is any file cache (unified CUDA)
 	reclaim   int64 // part of free that is file cache its worker can't free (unified CUDA)
 }
 
@@ -117,9 +119,10 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
-			reclaim: clamp(pl.OthersCache()), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
+			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.tight = m.tight || pl.BlocksStart()
+		m.stalled = m.stalled || pl.Stalled()
+		m.tight = m.tight || pl.BlocksStart() && !pl.Stalled()
 	}
 	for i := range v.Inventory.Devices {
 		d := &v.Inventory.Devices[i]
@@ -242,12 +245,12 @@ func (p *pass) account(m *machine) {
 		ram.free -= clamp(v.BuildRAM)
 	}
 	for name, pl := range m.pools {
-		now := pl.free - pl.reclaim
+		now, bare := pl.free-pl.reclaim, pl.free-pl.cache
 		pl.free = min(pl.free, pl.cap-total[name])
 		if room, ok := v.Sample.Fill.Room[name]; ok {
 			pl.free = min(pl.free, clamp(room)-unlisted[name])
 		}
-		pl.reclaim = max(0, pl.free-now)
+		pl.reclaim, pl.cache = max(0, pl.free-now), max(0, pl.free-bare)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
@@ -536,6 +539,32 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 		}
 	}
 	return false
+}
+
+// stalls says whether a memory stall there holds r now. It holds what would
+// add to it: work that doesn't fit in RAM that is wholly free, and all work
+// for a unified CUDA card, whose driver has failed to allocate during stalls
+// whatever was free (#3812). A job of unknown size counts at its guess here;
+// bears still keeps what serves someone safe from it turning out large.
+func (m *machine) stalls(r *route) bool {
+	return m.stalled && (r.ram > m.bare() || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
+}
+
+// forBuilds is the RAM a new build may use.
+func (m *machine) forBuilds() int64 {
+	if m.stalled {
+		return m.bare()
+	}
+	return m.free("ram", nil)
+}
+
+// bare is the RAM that is free without freeing any cache.
+func (m *machine) bare() int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return ram.free - ram.cache
 }
 
 // atOnce is the RAM that is free or that the worker can free before a launch.

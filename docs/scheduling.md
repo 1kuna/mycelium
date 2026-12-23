@@ -155,6 +155,10 @@ loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
 
+While programs on such a machine stall on memory, a CPU job starts only if it
+fits in RAM nothing uses, not even file cache. GPU jobs wait until the
+stall has passed. At the RAM reserve nothing new starts.
+
 ## Usage and idle time
 
 ```sh

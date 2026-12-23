@@ -797,6 +797,7 @@ func (r *cacheRunner) FreeCache(_ context.Context, n uint64) error {
 		s.Pools = slices.Clone(s.Pools)
 		s.Pools[0].ReclaimableBytes -= got
 		s.Pools[0].ReleasableBytes -= got
+		s.Pools[0].Pressure = true // a stall while freeing must not hold the launch it is for
 	})
 	if got < n {
 		return errors.New("resource temporarily unavailable")

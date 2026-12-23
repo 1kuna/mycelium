@@ -1658,3 +1658,61 @@ func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
 		}
 	}
 }
+
+// A memory stall says nothing about how much RAM is free, so work that fits in
+// what nothing uses starts through it. The rest, and all work for a unified
+// CUDA card, waits it out, and a real shortage holds everything.
+func TestStallHoldsOnlyWhatWouldAddToIt(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name        string
+		free, cache uint64 // available, and how much of that is file cache
+		ram         uint64
+		card, sized bool
+		starts      bool
+	}{
+		{"small", 60, 40, 2, false, true, true},
+		{"all of what is wholly free", 60, 40, 16, false, true, true},
+		{"needs cache freed", 60, 40, 17, false, true, false},
+		{"unified CUDA", 60, 40, 2, true, true, false},
+		{"small at the reserve", 4, 3, 1, false, true, false},
+		{"unknown size", 60, 40, 0, false, false, true},
+		{"unknown size, little wholly free", 60, 54, 0, false, false, false},
+		{"nothing says what is wholly free", 60, 0, 2, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 20, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			ram := &m.Sample.Pools[0]
+			ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.Pressure = tc.free*gb, tc.cache*gb, tc.cache*gb, 4*gb, true
+			w := newWorld(m)
+			j := work("next", time.Second, 1, tc.ram, "linux")
+			if tc.card {
+				onGPU(j, "cuda", 0)
+			}
+			if tc.sized {
+				j.v.Variants[0].FirstRunHost = tc.ram * gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{tc.ram * gb, 0}
+			}
+			w.submit(j)
+			for i := range 9 { // jobs that ran before used 10 GiB
+				past := work(fmt.Sprint("past", i), time.Minute, 1, 10, "linux")
+				past.ended = true
+				w.peaks[fmt.Sprint(past.v.Work, "/", contract.VariantKey(past.v.Variants[0]))] = [2]uint64{10 * gb, 0}
+				w.submit(past)
+			}
+			s := w.snapshot()
+			pl := New().Plan(s)
+			mustHold(t, s, pl)
+			if (len(pl.Starts) == 1) != tc.starts {
+				t.Fatalf("%d starts, want it to start: %t; reason %+v", len(pl.Starts), tc.starts, pl.Reasons["next"])
+			}
+			s.Machines[0].Sample.Pools[0].Pressure = false
+			if pl := New().Plan(s); tc.free > 4 && len(pl.Starts) != 1 {
+				t.Fatalf("still held once the stall has passed: %+v", pl.Reasons["next"])
+			}
+		})
+	}
+}

@@ -78,6 +78,8 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	switch {
 	case m.tight:
 		return "RAM is short", false
+	case m.stalls(r):
+		return p.lacks(r), false
 	case m.setups <= 0:
 		return "the machine is preparing as many launches as it can", false
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
@@ -107,7 +109,7 @@ func (m *machine) holdsBeside(r *route) bool {
 // room it was charged for.
 func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []string) bool {
 	m := d.m
-	if m.tight || m.pools["ram"] == nil {
+	if m.tight || m.pools["ram"] == nil || m.stalled && (m.bare() < 0 || slices.ContainsFunc(m.cards, func(c *card) bool { return c.d.UnifiedCUDA() && slices.Contains(devices, c.d.ID) })) {
 		return false
 	}
 	for name := range expected {
@@ -136,13 +138,13 @@ func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64) boo
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
 	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
-	switch ram := m.pools["ram"]; {
+	switch room := m.forBuilds(); {
 	case m.block != nil || !m.build.held && m.setups <= 0:
 		return false
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
 		return false
 	case building || m.v.BuildRAM > 0:
-	case m.tight || ram == nil || ram.free <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(ram.free)):
+	case m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
 		return false
 	default:
 		m.idle--

@@ -348,6 +348,13 @@ func (p Pool) BlocksStart() bool {
 	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
+// Stalled reports a memory stall on a machine that also measured how much RAM
+// is wholly free. The kernel stalls to free cache or join pages too, so the
+// stall alone is no shortage. Where nothing measured that, BlocksStart decides.
+func (p Pool) Stalled() bool {
+	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
+}
+
 // AdmissionCapacity is the hardware and owner limit before live usage.
 func (p Pool) AdmissionCapacity() uint64 {
 	return p.limit(p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve()))
