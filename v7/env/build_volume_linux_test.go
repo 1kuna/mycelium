@@ -43,7 +43,7 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 	stage := t.TempDir()
 	image := filepath.Join(stage, buildVolumeBacking)
 	stop := errors.New("stop after the first helper")
-	v := &buildVolume{stage: stage, image: image, bytes: 1 << 20}
+	v := &buildVolume{image: image}
 	v.run = func(cmd *exec.Cmd) error {
 		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("the worker created the image before %v: %v", cmd.Args, err)
@@ -54,7 +54,7 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 		_, err := os.Stat(image)
 		return errors.Join(err, stop)
 	}
-	if err := v.create(t.Context()); !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
+	if err := v.create(t.Context(), 1<<20); !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("first helper did not create the image: %v", err)
 	}
 }
@@ -74,7 +74,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, nil, contract.DiskWeight("experiment", "normal"))
+	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.DiskWeight("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
 	}

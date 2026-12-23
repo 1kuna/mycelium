@@ -246,15 +246,6 @@ func Refused(sweep contract.Sweeper) uint64 {
 	return 0
 }
 
-// AdmissionRoom is the space available to this write when admitted, including
-// its own reservation. A retry must still obtain a new hold.
-func AdmissionRoom(hold contract.DiskReservation, fallback uint64) uint64 {
-	if h, ok := hold.(*heldDiskReservation); ok {
-		return h.reservation.admissionRoom
-	}
-	return fallback
-}
-
 type heldDiskReservation struct {
 	sweep       *sweeper
 	volume      string
@@ -440,7 +431,6 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 				s.reserved[dev] = make(map[*diskReservation]struct{})
 			}
 			s.nextWrite++
-			reserve.admissionRoom = refusal.room
 			reserve.receipt.ID = s.nextWrite
 			s.reserved[dev][reserve] = struct{}{}
 		}

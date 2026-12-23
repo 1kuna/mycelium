@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +16,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/procenv"
 )
 
@@ -73,10 +74,17 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 	}
 }
 
+// A volume could hold far more than its grant, and must still refuse a burst
+// past it with no disk sample in between. Growing it needs no remount.
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
+	hold, err := files.NewSweeper(0).Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(stage, buildVolumeBacking), Bytes: 384 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 192<<20, 8<<30, hold, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
@@ -85,46 +93,55 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Several files cross the budget in one burst, with no intervening disk sample.
+	open, err := os.Create(filepath.Join(volume.work, "installer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
 	block := make([]byte, 1<<20)
-	var total int
-	var full bool
-	for i := range 128 {
-		err = os.WriteFile(filepath.Join(volume.work, fmt.Sprint(i)), block, 0600)
-		if errors.Is(err, syscall.ENOSPC) {
-			full = true
-			break
+	fill := func() uint64 {
+		for i := range 1024 {
+			if _, err := open.Write(block); errors.Is(err, syscall.ENOSPC) {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			} else if i == 1023 {
+				t.Fatal("volume accepted 1 GiB")
+			}
 		}
+		if err := open.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		used, err := allocatedBytes(volume.image)
+		if err != nil || used > volume.bytes+volumeUnit {
+			t.Fatalf("volume wrote %d bytes to the disk with %d granted: %v", used, volume.bytes, err)
+		}
+		if err := volume.charge(); err != nil || volume.written > volume.bytes {
+			t.Fatalf("charged %d of %d bytes: %v", volume.written, volume.bytes, err)
+		}
+		info, err := open.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
-		total += len(block)
+		return uint64(info.Size())
 	}
-	if !full || total == 0 || total > 96<<20 {
-		t.Fatalf("bounded volume accepted %d bytes, disk full=%v", total, full)
+	first := fill()
+	more := volume.releasable(160 << 20)
+	if first == 0 || first > 192<<20 || more < 64<<20 || more > 160<<20 {
+		t.Fatalf("wrote %d bytes, can release %d", first, more)
 	}
-	// A full volume takes more room and keeps what it holds.
-	if err := volume.grow(t.Context(), 384<<20); err != nil {
+	if err := volume.grow(more); err != nil {
 		t.Fatal(err)
 	}
-	for i := range total>>20 + 128 {
-		if name := filepath.Join(volume.work, fmt.Sprint(i)); i < total>>20 {
-			if info, err := os.Stat(name); err != nil || info.Size() != 1<<20 {
-				t.Fatalf("growing lost file %d: %v", i, err)
-			}
-		} else if err := os.WriteFile(name, block, 0600); err != nil {
-			t.Fatalf("grown volume refused file %d: %v", i, err)
-		}
-	}
-	if info, err := os.Stat(volume.image); err != nil || info.Size() > 384<<20 {
-		t.Fatalf("grown volume outgrew its budget: %v, %v", info, err)
+	if second := fill(); second < first+more*3/4 || second > first+more+volumeUnit {
+		t.Fatalf("a %d-byte release took the open file from %d to %d bytes", more, first, second)
 	}
 }
 
 func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, 0, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
