@@ -82,15 +82,10 @@ func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
 	if mode != "delete" {
 		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
 	}
-	tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+	if err := errors.Join(structure(ctx, c, "quick_check(1)"), verifyTables(ctx, c)); err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	if err := verifyRows(ctx, tx); err != nil {
-		return 0, err
-	}
-	err = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
+	err = c.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
 	return seq, err
 }
 
