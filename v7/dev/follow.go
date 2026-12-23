@@ -17,11 +17,14 @@ import (
 	"mycelium/v7/runtime"
 )
 
-// lend makes this worker part of package follow: a Linux machine serves its
-// tools and environments, and a Mac runs Linux jobs with
-// another machine's.
+// lend makes this worker part of package follow, if its machine was told to:
+// a Linux machine serves its tools and environments, and a Mac runs Linux
+// jobs with another machine's.
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
+	if !n.Commands {
+		return r, cache, p
+	}
 	api, ok := cfg.API.(interface {
 		Call(ctx context.Context, method, path string, in, out any) error
 	})

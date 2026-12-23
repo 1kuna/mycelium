@@ -22,6 +22,7 @@ type NodeConfig struct {
 	Personal      bool          `json:"personal,omitempty"`
 	Here          bool          `json:"here,omitempty"`     // lent only while `myce attach --here` runs
 	Attached      bool          `json:"attached,omitempty"` // joined with a key of its own, which ends when it leaves
+	Commands      bool          `json:"commands,omitempty"` // takes part in commands typed as `myce COMMAND`: runs them, lends its files and tools to them
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
 	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)

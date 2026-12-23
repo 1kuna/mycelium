@@ -56,6 +56,12 @@ func (p *pass) place(j *job) {
 	routes := slices.DeleteFunc(p.roomy(j), worse)
 	j.hope = contract.Unknown
 	best := p.best(routes, nil)
+	if best.r == nil && v.Typed != nil { // rather than wait it takes its turn on its own machine, as it would without a queue
+		for _, r := range routes {
+			r.shares = v.Typed.Home(r.m.v.ID)
+		}
+		best = p.best(routes, nil)
+	}
 	// Work that outranks everything also asks what it would get by making
 	// room, and takes that when it is clearly sooner.
 	if !v.Spare && (best.r == nil || urgent(j)) {
@@ -292,6 +298,13 @@ func (p *pass) best(routes []*route, skip *machine) choice {
 func pick(now []choice) choice {
 	if len(now) == 0 {
 		return choice{}
+	}
+	if r := now[0].r; r.j.v.Typed != nil && !slices.ContainsFunc(now, func(c choice) bool { return c.r.known }) {
+		// Nobody knows what it takes: at home it needs nothing brought, and
+		// elsewhere it is least likely to run out where most memory is free.
+		return slices.MinFunc(now, func(a, b choice) int {
+			return cmp.Or(falseFirst(a.r.away, b.r.away), cmp.Compare(b.r.m.free("ram", nil), a.r.m.free("ram", nil)), strings.Compare(a.r.m.v.ID, b.r.m.v.ID))
+		})
 	}
 	first := slices.MinFunc(now, func(a, b choice) int { return cmp.Compare(a.finish, b.finish) })
 	var top *choice

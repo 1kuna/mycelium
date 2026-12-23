@@ -76,7 +76,7 @@ func (p *pass) lacks(r *route) string {
 	switch {
 	case m.tight:
 		return "RAM is short"
-	case m.free("ram", nil) < r.ram:
+	case m.free("ram", nil) < max(1, r.ram):
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using"

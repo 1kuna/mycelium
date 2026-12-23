@@ -339,6 +339,9 @@ func (s *shelf) gather(files []wanted) error {
 		i := slices.Index(sizes[:], slices.Min(sizes[:]))
 		parts[i], sizes[i] = append(parts[i], f), sizes[i]+f.size+64<<10
 	}
+	for _, part := range parts {
+		slices.Reverse(part) // small ones first: each of those saves as long a wait as a large one
+	}
 	var errs [streams]error
 	var wg sync.WaitGroup
 	for i, part := range parts {
@@ -482,12 +485,19 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 		return err
 	}
 	if len(guess) > 0 { // someone waits, and it asks for what isn't here yet
-		short, stop := context.WithTimeout(ctx, time.Second)
-		g := newShelf(short, d, p)
-		err := g.gather(guess)
-		stop()
-		if err != nil && short.Err() == nil {
-			return err
+		// It starts after a moment, and the rest arrives while it runs.
+		all, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		got := make(chan error, 1)
+		go func() {
+			defer stop()
+			got <- newShelf(all, d, p).gather(guess)
+		}()
+		select {
+		case err := <-got:
+			if err != nil {
+				return err
+			}
+		case <-time.After(time.Second):
 		}
 	}
 	var known bytes.Buffer

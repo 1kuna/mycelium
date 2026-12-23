@@ -18,6 +18,9 @@ var Version = "dev"
 // Start reports worker resource failures separately from a deterministic
 // launch refusal. Preserve the original error for local setup and cleanup.
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.Typed != nil {
+		return nil, errors.New("this machine does not take part in typed commands")
+	}
 	p, err := r.start(ctx, s)
 	return p, launchError(err, "")
 }

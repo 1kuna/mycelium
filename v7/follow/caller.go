@@ -464,12 +464,17 @@ func receive(in *gob.Decoder, dir string) (ws []body.Write, err error) {
 // have read them before that had it run here.
 func settle(was []body.Read, ws []body.Write) error {
 	changed := map[string]bool{}
+	kept := map[string]bool{} // what others made of a file stays, so a link to it would lead to other contents
 	for _, r := range was {
-		if body.Lstat(r.Path).Sig() != r.Sig {
-			changed[r.Path] = true
+		now := body.Lstat(r.Path).Sig()
+		changed[r.Path] = now != r.Sig
+		kept[r.Path] = body.Contents(now) != body.Contents(r.Sig)
+	}
+	for _, w := range ws { // but not to one that is replaced first
+		if w.Kind == 'f' {
+			kept[w.Path] = false
 		}
 	}
-	kept := map[string]bool{} // what others made of a file stays, so a link to it would lead to other contents
 	ws = slices.DeleteFunc(ws, func(w body.Write) bool {
 		if !changed[w.Path] {
 			return false
@@ -562,6 +567,9 @@ func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[
 				ws[i].Kind = 'd'
 			}
 			first.Was = append(first.Was, body.Read{Path: w.Path, Sig: s})
+		}
+		if s, ok := seen[w.Link]; ok && w.Kind == 'h' {
+			first.Was = append(first.Was, body.Read{Path: w.Link, Sig: s})
 		}
 	}
 	if err := send(first); err != nil {

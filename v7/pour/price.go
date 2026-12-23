@@ -28,6 +28,7 @@ type route struct {
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
 	guessed   bool     // its size is a try, not evidence
+	shares    bool     // it takes its turn on busy processors
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	stated    [2]int64 // that size: RAM, and memory on each card
@@ -100,6 +101,10 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
 		limit >= v.MinHostBytes && m.v.Inventory.EnforcesColdRAMLimit(*v) {
 		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
+	}
+	if r.away && j.v.Typed != nil && est.HostSource == contract.MemoryDoubled {
+		r.never = "a command like it ran out of memory, so it runs where it was typed"
+		return r
 	}
 	if r.never = p.size(r, lane); r.never != "" {
 		return r
@@ -183,6 +188,7 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
+	r.shares = r.j.v.Typed.Home(r.m.v.ID) && (!r.known || r.run <= p.typical.away)
 	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
 		r.run = min(r.run, v.WallTime)
@@ -226,6 +232,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		r.guessed, r.ram = true, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
 		if t := p.typical.ram; t > 0 {
 			r.ram = min(r.ram, t)
+		}
+		if free := m.free("ram", nil); r.away && r.j.v.Typed != nil && free > 0 { // it is stopped for using more, so it gets its share of what is free
+			r.ram = max(r.ram, min(most, int64(float64(free)*min(1, r.cores/max(1, m.idle)))))
 		}
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")

@@ -70,6 +70,7 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
+	lends           bool          // this machine takes part in what NodeConfig.Commands turns on
 	stays           string        // why its last save failed for good: it can't leave this machine
 	pausedAt        time.Time     // zero while it runs
 	paused          time.Duration // before pausedAt
@@ -102,6 +103,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		released: make(chan struct{}),
 		rec:      rec,
 		phase:    contract.PhaseStaging,
+		lends:    w.cfg.Node.Commands,
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	a.launchCtx, a.stopLaunch = context.WithCancel(files.WithWriteOwner(a.ctx, a.ref))
@@ -172,7 +174,7 @@ func (a *attempt) keeps() bool { return a.launch.Resumable || a.launch.SavesWhol
 // leaving says what this attempt can do about giving up its room, and if its work can't
 // leave, why.
 func (a *attempt) leaving() (pause bool, move, why string) {
-	if !a.live() {
+	if !a.live() || !a.lends {
 		return false, "", ""
 	}
 	pause = a.stop == nil && !a.xpu && canPause

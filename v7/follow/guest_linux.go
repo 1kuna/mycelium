@@ -157,7 +157,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		cache.Learn(d, l)
 	}
 	dir := disk + "/job"
-	v, err := body.Mount(dir, dir+"/u", dir+"/w", cache)
+	v, err := body.Mount(dir, dir+"/u", dir+"/w", cache, q.Typed)
 	if err != nil {
 		return end, nil, err
 	}
@@ -270,7 +270,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		var reads []body.Read
 		reads, opened, _, _ = v.Seen()
 		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, opened, sigsOf(reads), func(each func(body.Write, string) error) error {
-			return body.HarvestWhole(dir+"/u", end.Began, end.Ended, func(w body.Write, at string) error {
+			return v.HarvestWhole(dir, end.Began, end.Ended, func(w body.Write, at string) error {
 				if w.Path == "/etc/resolv.conf" || body.Under(w.Path, "/dev") || body.Under(w.Path, "/run") || body.Under(w.Path, "/proc") || body.Under(w.Path, "/sys") {
 					return nil
 				}

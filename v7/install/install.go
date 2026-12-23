@@ -208,6 +208,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			f.Float64Var(&n.SliceCores, "slice-cores", n.SliceCores, "interactive host: the CPU cores it lends")
 			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
 			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")
+			f.BoolVar(&n.Commands, "commands", n.Commands, "take part in commands typed as myce COMMAND: run them here, and lend this machine's files and tools to the ones typed here")
 			list(&n.ReadRoots, "native-read-root", "folder native jobs may read (repeat)")
 			list(&n.ExecRoots, "native-exec-root", "folder native jobs may read and execute (repeat)")
 		}

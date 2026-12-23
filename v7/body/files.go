@@ -44,6 +44,15 @@ func (m *Meta) Sig() string {
 	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
 }
 
+// Contents is the part of a file's Sig that a new name for it leaves alone.
+func Contents(sig string) string {
+	f := strings.Split(sig, ".")
+	if len(f) == 5 {
+		f[3] = "" // when it last changed in any way
+	}
+	return strings.Join(f, ".")
+}
+
 // identity is who a file in a view is, and the number shown for it. Who it is
 // comes from its path alone. Home's number can't say: folders are listed at
 // different moments, and a number one file gave up in between can be another's
@@ -103,6 +112,7 @@ type Write struct {
 	Data  []byte
 	Kept  string `json:"-"` // the file its contents are in, instead of Data
 	Link  string
+	New   bool // it took the place of what had this name, rather than being written into
 }
 
 // Fixed is the Sig of a file that nobody changes while it is read.

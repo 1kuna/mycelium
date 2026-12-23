@@ -221,7 +221,7 @@ func (a *away) work(t *Task) (*Result, func(Applied)) {
 		}
 	}
 	dir := fmt.Sprintf("%s/%d", a.dir, t.ID)
-	v, err := body.Mount(dir, dir+"/u", dir+"/w", a.cache)
+	v, err := body.Mount(dir, dir+"/u", dir+"/w", a.cache, false)
 	if err != nil {
 		return fail(err)
 	}

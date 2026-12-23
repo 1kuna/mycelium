@@ -28,8 +28,7 @@ import (
 // Version is this binary's release, set by the build.
 var Version = "dev"
 
-const usage = `Usage: myce ANY COMMAND       Run it on all your computers as if they were one
-       myce COMMAND [options]
+const usage = `Usage: myce COMMAND [options]
 
   join     Lend this machine
   leave    Stop lending this machine
@@ -48,8 +47,10 @@ const usage = `Usage: myce ANY COMMAND       Run it on all your computers as if 
 
 To add a machine, run myce invite and paste its output there.
 Run myce COMMAND --help for command options.
-If a program has the name of a myce command, put -- before it.
-A command typed on Linux can run on any of your computers that can show it
+
+On computers installed with --commands, myce ANY COMMAND runs it on all of
+them as if they were one. If a program has the name of a myce command, put
+-- before it. A command typed on Linux can run on any of them that can show it
 this one's files. A command typed on a Mac waits its turn in the queue and
 runs on that Mac: no other computer can show it the Mac's files yet.`
 
@@ -97,6 +98,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		code, err := one.Run(args)
+		if errors.Is(err, one.ErrOff) {
+			fmt.Fprintf(stderr, "unknown command %q\n%s\n", name, usage)
+			return 2
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			if name != "--" {
 				fmt.Fprintf(stderr, "unknown command %q, and no program here has that name\n%s\n", name, usage)

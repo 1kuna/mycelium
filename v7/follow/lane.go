@@ -541,7 +541,7 @@ func (r *Runner) keep(ctx context.Context, s contract.ProcessSpec, p Plan, exe s
 	// The guest is the confinement; the process around it is this program.
 	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
 	s.Command = []string{exe, Command, plan, beside(s.Dirs, "use")}
-	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
+	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit, s.Typed = "unsandboxed", true, false, 0, nil
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
 	if native {
 		s.Env["TMPDIR"] = "/tmp" // a socket's name has to be short

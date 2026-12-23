@@ -36,7 +36,15 @@ func Stale(rs []Read) string {
 // Apply makes a child's changes here and returns the date each file got.
 func Apply(ws []Write) (map[string]int64, error) {
 	dates := map[string]int64{}
-	slices.SortStableFunc(ws, func(a, b Write) int { return strings.Compare(a.Path, b.Path) })
+	slices.SortStableFunc(ws, func(a, b Write) int {
+		if a, b := a.Kind == 'h', b.Kind == 'h'; a != b { // what it is a link to comes first
+			if b {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
 	now := time.Now().UnixNano()
 	var dirs []Write // their modes come last: some may not be written in
 	defer func() {
@@ -85,7 +93,7 @@ func Apply(ws []Write) (map[string]int64, error) {
 
 func put(w Write, date int64) error {
 	at := time.Unix(0, date)
-	if m := Lstat(w.Path); m != nil && m.Regular() && m.Nlink > 1 {
+	if m := Lstat(w.Path); m != nil && m.Regular() && m.Nlink > 1 && !w.New {
 		// The file has another name, which must keep showing the same file.
 		if err := w.fill(w.Path, os.O_TRUNC); err != nil {
 			return err

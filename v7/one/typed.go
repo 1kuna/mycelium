@@ -31,10 +31,6 @@ import (
 	"mycelium/v7/follow"
 )
 
-// inside marks the processes of a typed command, whose own use of myce must
-// not wait for the room that it holds itself.
-const inside = "MYCE_TYPED"
-
 // spreadName is argument 0 of the process that spreads a command's children.
 const spreadName = "myce-spread"
 
@@ -55,12 +51,17 @@ type typed struct {
 	on     string // the only machine that may take it, "" for any
 	wide   atomic.Bool
 	stays  atomic.Bool
+
+	cancelled chan bool // gets one when its job was cancelled
 }
 
 // Run makes the command one job in the queue and waits for it. It runs on the
 // machine that has the result soonest, with this one's files; often that is
 // this one, and then it runs right here.
 func Run(args []string) (int, error) {
+	if off() {
+		return 2, ErrOff
+	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {
 		return 127, err
@@ -75,7 +76,7 @@ func Run(args []string) (int, error) {
 	if err != nil || os.Getenv(inside) != "" { // nothing is attached, or it is part of a job already
 		return 126, syscall.Exec(path, args, os.Environ())
 	}
-	t := &typed{c: c, token: os.Getenv(contract.EnvToken), path: path, args: args, host: machine(), raw: func() {}, loud: terminal(2), on: os.Getenv(onlyOn)}
+	t := &typed{c: c, token: os.Getenv(contract.EnvToken), path: path, args: args, host: machine(), raw: func() {}, cancelled: make(chan bool, 1), loud: terminal(2), on: os.Getenv(onlyOn)}
 	os.Unsetenv(contract.EnvToken) // no program needs it, and other machines must not see it
 	os.Setenv(inside, "1")
 	return t.run()
@@ -202,6 +203,13 @@ func (t *typed) run() (int, error) {
 			t.say("running it again here: %s", e.Again)
 			t.cancel(job)
 			return t.again()
+		case <-t.cancelled: // someone cancelled the job, and with it the command
+			if t.caller.Over() {
+				t.raw()
+				t.say("cancelled")
+				return 128 + int(syscall.SIGTERM), nil
+			}
+			t.caller.Signal(syscall.SIGTERM)
 		case why := <-ended:
 			if !t.caller.Over() {
 				continue // it runs here, whatever became of its job
@@ -278,6 +286,10 @@ func (t *typed) watch(ctx context.Context, job string) <-chan string {
 			j, err := t.c.Job(ctx, job, "")
 			if err != nil {
 				continue
+			}
+			if j.State == contract.StateCancelled {
+				t.cancelled <- true
+				return
 			}
 			if j.State.Terminal() {
 				why := string(j.State)
