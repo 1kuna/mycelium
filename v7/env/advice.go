@@ -526,8 +526,6 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		return false, why
 	}
 	switch {
-	case v.UsesLockedNPM() && !m.Inventory.ProjectNPM:
-		return false, "waiting for a worker that supports the locked npm cache"
 	case m.Off != "":
 		return false, "machine is off: " + m.Off
 	case m.Silent:

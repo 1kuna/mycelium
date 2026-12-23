@@ -175,6 +175,7 @@ type Attempt struct {
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence
 	LetInBy       string                           `json:"let_in_by,omitempty"`   // the waiting job it was started beside, to stay
 	Cores         float64                          `json:"cores"`
+	Threads       int                              `json:"threads,omitempty"` // told to its command; 0 on an older grant means its cores
 	Expected      map[string]uint64                `json:"expected,omitempty"`
 	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
 	WholePeaks    map[string]uint64                `json:"whole_peaks,omitempty"`

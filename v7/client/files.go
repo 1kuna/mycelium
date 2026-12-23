@@ -121,6 +121,11 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	if err := verify(h, have, ref); err != nil {
 		return err
 	}
+	if ref.Executable {
+		if err := tmp.Chmod(0o700); err != nil {
+			return err
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}

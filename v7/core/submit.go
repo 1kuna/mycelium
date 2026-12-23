@@ -134,7 +134,10 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	// peaks. A static check here would reject jobs on first-run hints alone.
 	if !r.Replicas && foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
 		q.mu.Lock()
-		feasibleErr = q.checkFeasible(spec, variants)
+		feasibleErr = q.checkPossible(spec, variants)
+		if feasibleErr == nil && r.QueueReplicas {
+			feasibleErr = q.checkLoadable(spec, variants)
+		}
 		q.mu.Unlock()
 	}
 	files := stored(spec)
@@ -741,19 +744,25 @@ func (q *Queue) staticMachine(m *machine) contract.MachineView {
 	return mv
 }
 
-func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
+// checkPossible refuses only what no machine could ever run, because the
+// request contradicts itself or the project's policy. Work that today's
+// machines can't run waits for one that can.
+func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) error {
 	j := q.staticJob(s)
-	if _, classRestricted := q.policy.ClassAllow[s.Project][s.EffectiveClass()]; classRestricted &&
-		!slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
+	if j.Allowed != nil && !slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
 		return apiErr(400, contract.CodeNoQualifiedTarget, "no machine satisfies the job and project machine restrictions")
 	}
-	reasons := map[string]bool{}
-	if len(q.machines) == 0 {
-		if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return v.Environment.LockedWheels() }) {
-			return nil
-		}
-		reasons["no worker registered with verified wheel image support"] = true
+	if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
+		return apiErr(400, contract.CodeNoQualifiedTarget, "needs.platform excludes every way to run this job")
 	}
+	return nil
+}
+
+// checkLoadable refuses a model that no registered machine can hold. Its
+// caller can use another model instead of waiting for a machine.
+func (q *Queue) checkLoadable(s contract.Spec, variants []contract.Variant) error {
+	j := q.staticJob(s)
+	reasons := map[string]bool{}
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
@@ -764,8 +773,11 @@ func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) erro
 			reasons[why] = true
 		}
 	}
-	msg := "no registered machine can run this job: " + strings.Join(slices.Sorted(maps.Keys(reasons)), ". ")
-	return &contract.APIError{Status: 400, Code: contract.CodeNoQualifiedTarget, Message: msg}
+	if len(reasons) == 0 {
+		return nil
+	}
+	return apiErr(400, contract.CodeNoQualifiedTarget,
+		"no registered machine can run this job: "+strings.Join(slices.Sorted(maps.Keys(reasons)), ". "))
 }
 
 func gibBytes(b uint64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

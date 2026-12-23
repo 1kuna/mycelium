@@ -114,6 +114,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			r := *recipe
 			r.Platform = t.Platform
 			v.Environment = &r
+			addBuildTools(&v, r)
 		}
 		// Preserve variant indexes for grants persisted before node-layer
 		// coverage was checked. Placement rules out incompatible routes.
@@ -342,6 +343,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			r = extensionRecipe(r, e, t.Platform)
 			selectIsolatedRecipe(&r, s.Project)
 			v.Environment = &r
+			addBuildTools(&v, r)
 		}
 		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}
 		for _, sc := range ev.Execution.Sidecars {
@@ -349,6 +351,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 				r = extensionRecipe(r, e, t.Platform)
 				selectIsolatedRecipe(&r, s.Project)
 				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
+				addBuildTools(&v, r)
 				seen[sc.Environment] = true
 			}
 		}
@@ -362,6 +365,21 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		return nil, err
 	}
 	return append(out, gpuForms(s, e, out)...), nil
+}
+
+// addBuildTools names the programs a build takes from the machine. Workers
+// keep checking their PATH for them. uv and Pixi are fetched when missing,
+// and a Pixi layer brings its own Node.
+func addBuildTools(v *contract.Variant, r contract.EnvironmentRecipe) {
+	if !r.LockedNPM() || len(r.Files["pixi.lock"]) > 0 {
+		return
+	}
+	v.Tools = slices.Clone(v.Tools) // the spec's own list
+	for _, tool := range []string{"node", "npm"} {
+		if !slices.Contains(v.Tools, tool) {
+			v.Tools = append(v.Tools, tool)
+		}
+	}
 }
 
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {

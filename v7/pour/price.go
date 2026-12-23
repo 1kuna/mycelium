@@ -490,7 +490,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if m.block != nil {
 		return m.block
 	}
-	if v.UsesWheelImages() && !m.v.Inventory.WheelImages || v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
+	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
 	}
 	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))

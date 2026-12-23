@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -39,7 +40,7 @@ type index struct {
 type holding struct {
 	session, version string
 	seq              uint64 // the session's latest report applied
-	host, pin        string // host "" serves no peers
+	host, pin, key   string // host "" serves no peers
 	port             int
 	files            map[string]int64
 	bytes            int64
@@ -94,9 +95,9 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	h.seq = r.Seq
 	h.moved, h.reported = r.Moved, x.now()
-	h.host, h.port, h.pin = "", 0, ""
+	h.host, h.port, h.pin, h.key = "", 0, "", ""
 	if r.Peer != nil {
-		h.host, h.port, h.pin = host, r.Peer.Port, r.Peer.Pin
+		h.host, h.port, h.pin, h.key = host, r.Peer.Port, r.Peer.Pin, r.Peer.Key
 	}
 	if full != nil {
 		x.replace(r.Machine, h, full)
@@ -163,8 +164,9 @@ func (h *holding) url(queueHost string) string {
 	return "https://" + net.JoinHostPort(host, strconv.Itoa(h.port))
 }
 
-// Holders lists the current serving machines holding sha, by machine name,
-// as a fetcher that reached the queue at queueHost reaches them.
+// Holders lists the current serving machines holding sha, as a fetcher that
+// reached the queue at queueHost reaches them. The one heard from last comes
+// first: a machine that just vanished falls behind those still there.
 func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	now := x.now()
 	x.mu.RLock()
@@ -173,10 +175,12 @@ func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	for machine := range x.holders[sha] {
 		h := x.machines[machine]
 		if _, suspect := h.suspect[sha]; h.host != "" && h.current(now) && !suspect {
-			out = append(out, contract.FileHolder{Machine: machine, URL: h.url(queueHost), Pin: h.pin})
+			out = append(out, contract.FileHolder{Machine: machine, URL: h.url(queueHost), Pin: h.pin, Key: h.key})
 		}
 	}
-	slices.SortFunc(out, func(a, b contract.FileHolder) int { return strings.Compare(a.Machine, b.Machine) })
+	slices.SortFunc(out, func(a, b contract.FileHolder) int {
+		return cmp.Or(x.machines[b.Machine].reported.Compare(x.machines[a.Machine].reported), strings.Compare(a.Machine, b.Machine))
+	})
 	return out
 }
 
@@ -215,6 +219,30 @@ func (s *Store) Holders(sha string) []contract.FileHolder { return s.index.Holde
 // Holdings summarizes the content location index.
 func (s *Store) Holdings() contract.HoldingsSummary { return s.index.Summary() }
 
+// Leaving hears that machine is about to leave the fleet, and says how many
+// files only it keeps so far.
+func (s *Store) Leaving(machine string) contract.LeavingReply {
+	only, known, present := s.index.leave(machine)
+	out := contract.LeavingReply{Known: known, Present: present}
+	for _, ref := range only {
+		if s.cold != nil {
+			if f, _, _, err := s.cold.find(ref.SHA256, ref.SizeBytes); err == nil && f != nil {
+				f.Close()
+				continue
+			}
+		}
+		out.Only++
+	}
+	return out
+}
+
+func (s *Store) serveLeaving(w http.ResponseWriter, r *http.Request) {
+	var req contract.Leaving
+	if decodeJSON(w, r, &req) {
+		writeJSON(w, s.Leaving(req.Machine))
+	}
+}
+
 func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		writeJSON(w, s.index.Summary())
@@ -243,8 +271,8 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" {
-		// A queue member forwarded the report; every caller here holds the
-		// fleet token, which is what a peer address is trusted with.
+		// A queue member forwarded the report; every caller here is a
+		// member, which is what a peer address is trusted with.
 		host, err = strings.TrimSpace(first), nil
 	}
 	if err != nil || net.ParseIP(host) == nil {

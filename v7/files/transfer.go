@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -160,7 +161,11 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if body != nil {
 		req.ContentLength = size
 	}
-	req.Header.Set("Authorization", "Bearer "+t.token)
+	key := t.token
+	if src.peer != nil {
+		key = cmp.Or(src.peer.Key, t.token)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -514,6 +519,11 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 				if keep {
 					cache.add(ref.SHA256, cut.finish(ref.SizeBytes))
 					cut = nil
+				}
+				if ref.Executable {
+					if err := os.Chmod(part, 0o700); err != nil {
+						return fail("input_staging", "io_error", "", err)
+					}
 				}
 				return os.Rename(part, dest)
 			}
@@ -887,7 +897,7 @@ func verifyPart(path string, ref contract.FileRef) error {
 	if err != nil {
 		return err
 	}
-	if got != ref {
+	if !got.SameBytes(ref) {
 		return ErrIntegrity
 	}
 	return nil

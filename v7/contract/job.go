@@ -14,6 +14,13 @@ import (
 type FileRef struct {
 	SHA256    string `json:"sha256" yaml:"sha256"`
 	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
+	// Executable is how to place the file. It is no part of its bytes.
+	Executable bool `json:"executable,omitempty" yaml:"executable,omitempty"`
+}
+
+// SameBytes reports whether both name the same content.
+func (ref FileRef) SameBytes(other FileRef) bool {
+	return ref.SHA256 == other.SHA256 && ref.SizeBytes == other.SizeBytes
 }
 
 // FileManifest maps a clean relative name to its bytes.
@@ -735,6 +742,7 @@ const (
 	CodeSubmissionInvalid  = "submission_key_invalid"
 	CodeJobUnknown         = "job_unknown"
 	CodeJobAmbiguous       = "job_id_ambiguous"
+	CodeMachineRemoved     = "machine_removed" // the owner took this computer's access away
 	CodeMachineUnknown     = "machine_unknown" // a check-in without inventory from a machine the queue doesn't know: send it
 	CodeNoQualifiedTarget  = "no_qualified_target"
 	CodePolicyRevision     = "policy_revision_conflict"
