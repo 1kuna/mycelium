@@ -119,12 +119,13 @@ func pause(ctx context.Context) error {
 	}
 }
 
-// shortName is a machine ID without its random end.
+// shortName is a machine ID without its random end, or the .local that a Mac
+// puts on its name.
 func shortName(id string) string {
 	if i := strings.LastIndexByte(id, '-'); i > 0 {
-		return id[:i]
+		id = id[:i]
 	}
-	return id
+	return strings.TrimSuffix(id, ".local")
 }
 
 // ---- the queue's side ---------------------------------------------------
@@ -239,7 +240,7 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string, n
 			match = []string{id}
 			break
 		}
-		if shortName(id) == name {
+		if shortName(id) == strings.TrimSuffix(name, ".local") {
 			match = append(match, id)
 		}
 	}

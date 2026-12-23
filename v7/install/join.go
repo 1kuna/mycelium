@@ -529,7 +529,9 @@ var browseFor = 5 * time.Second
 // Advertise announces the queue's joining endpoint on the local network.
 func Advertise(port int, fingerprint string) (stop func(), err error) {
 	host, _ := os.Hostname()
-	s, err := zeroconf.Register("mycelium-"+host, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
+	name := "mycelium-" + strings.TrimSuffix(host, ".local")
+	name = name[:min(len(name), 63)] // the longest name DNS can carry
+	s, err := zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
 	if err != nil {
 		return nil, err
 	}
