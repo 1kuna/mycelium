@@ -3,7 +3,6 @@ package env
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -50,7 +49,7 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 	if err := c.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	c.AdoptPrepared()(t.Context())
+	c.AdoptPrepared(t.Context())(t.Context())
 	if !exists(before.public.envDir(public.Key)) {
 		t.Fatal("the worker took images from a running preparation")
 	}
@@ -60,7 +59,7 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 	if err := c.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	check := c.AdoptPrepared()
+	check := c.AdoptPrepared(t.Context())
 	for _, r := range []contract.EnvironmentRecipe{public, project} {
 		// The check hasn't run, and launches already use the images.
 		if !slices.Contains(c.Ready(contract.Inventory{}), r.Key) {
@@ -124,8 +123,10 @@ func TestDamagedImageIsDropped(t *testing.T) {
 			if _, _, err := CheckImage(t.Context(), PreparedRoot(root), r); !DamagedImage(err) {
 				t.Fatalf("a damaged image is ready: %v", err)
 			}
-			stopped, _ := startAdopting(t, root)
-			stopped.preparedLock.Close() // before its check, which the next worker repeats
+			stop, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, check := startAdopting(t, root)
+			check(stop) // the next worker repeats it
 			c, check := startAdopting(t, root)
 			check(t.Context())
 			if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true}); err == nil || exists(c.public.envDir(r.Key)) || exists(PreparedRoot(root)) {
@@ -134,7 +135,8 @@ func TestDamagedImageIsDropped(t *testing.T) {
 
 			// A good copy replaces a damaged one in the worker's cache.
 			writeTestImage(t, before.public, r.Key)
-			if err := damage(writeTestImage(t, c.public, r.Key)); err != nil {
+			own := writeTestImage(t, c.public, r.Key)
+			if err := errors.Join(damage(own), RecordDamaged(root, own)); err != nil {
 				t.Fatal(err)
 			}
 			_, check = startAdopting(t, root)
@@ -155,54 +157,87 @@ func startAdopting(t *testing.T, root string, held ...string) (*Cache, func(cont
 	if len(held) > 0 {
 		c.HoldRecovered(held...)
 	}
-	return c, c.AdoptPrepared()
+	return c, c.AdoptPrepared(t.Context())
 }
 
-// A job keeps the damaged image it runs from. No other job starts from it,
-// and nothing calls it ready.
-func TestRunningJobKeepsDamagedImage(t *testing.T) {
+// A job keeps the image it runs from. Nothing waits for it, no launch starts
+// from a damaged copy, and a good copy stays in service.
+func TestRunningJobKeepsItsImage(t *testing.T) {
 	r := testImageRecipe(emptyWheelLock())
-	for _, survivor := range []bool{true, false} {
-		t.Run(fmt.Sprintf("survivor=%t", survivor), func(t *testing.T) {
+	payload := filepath.Join("venv", "bin", "python")
+	for _, tc := range []struct {
+		name                    string
+		own, damaged, ready, ok bool // ok: usable without a build after the job
+	}{
+		{name: "good copy and an extra one", own: true, ready: true, ok: true},
+		{name: "copy the preparation found damaged", own: true, damaged: true, ok: true},
+		{name: "damaged after the preparation", damaged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			before := NewPrepared(root, nil, &isolatingExecRunner{}).(*Cache)
-			source := writeTestImage(t, before.public, r.Key)
-			live := filepath.Join(root, publicCacheDir, envsDir, r.Key)
-			var held []string
-			if survivor {
-				// The job outlived the old worker, and a good copy waits.
-				writeTestImage(t, NewWithProjectWheels(root, nil, &isolatingExecRunner{}, nil, nil).(*Cache).public, r.Key)
-				held, source = []string{r.Key}, live
+			dir := writeTestImage(t, NewPrepared(root, nil, &isolatingExecRunner{}).(*Cache).public, r.Key)
+			if tc.own {
+				dir = writeTestImage(t, NewWithProjectWheels(root, nil, &isolatingExecRunner{}, nil, nil).(*Cache).public, r.Key)
 			}
-			payload := filepath.Join("venv", "bin", "python")
-			if err := os.WriteFile(filepath.Join(source, payload), []byte("broken"), 0); err != nil {
-				t.Fatal(err)
-			}
-			c, check := startAdopting(t, root, held...)
-			if !survivor {
-				if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true}); err != nil {
+			if tc.damaged {
+				if err := os.WriteFile(filepath.Join(dir, payload), []byte("broken"), 0); err != nil {
 					t.Fatal(err)
 				}
+				if tc.own {
+					if err := RecordDamaged(root, dir); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
-			done := make(chan struct{})
-			go func() { check(t.Context()); close(done) }()
-			eventually(t, "the damaged copy is dropped", func() bool {
-				_, _, err := FindImage(root, r)
-				return errors.Is(err, fs.ErrNotExist) && !PreparedUnchecked(root)
-			})
-			if _, _, err := FindImage(PreparedRoot(root), r); (err == nil) != survivor {
-				t.Errorf("prepared copy waiting: %v", err)
+			other := testImageRecipe(pythonRequirements("example @ https://example.invalid/example-1.tar.gz#sha256=" + strings.Repeat("0", 64) + "\n"))
+			writeTestImage(t, NewPrepared(root, nil, &isolatingExecRunner{}).(*Cache).project, other.Key)
+			live := filepath.Join(root, publicCacheDir, envsDir, r.Key)
+			c, check := startAdopting(t, root, r.Key)
+			if !slices.Contains(c.Ready(contract.Inventory{}), other.Key) {
+				t.Error("one image kept out another")
 			}
-			if b, err := os.ReadFile(filepath.Join(live, payload)); err != nil || string(b) != "broken" {
-				t.Errorf("the running job lost its files: %q, %v", b, err)
+			before, err := os.Stat(live)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if slices.Contains(c.Ready(contract.Inventory{}), r.Key) {
-				t.Error("a damaged image is ready")
+			check(t.Context())
+			if after, err := os.Stat(filepath.Join(live, payload)); err != nil || after.Size() == 0 {
+				t.Fatalf("the running job lost its files: %v", err)
 			}
+			if lock, err := LockPrepared(root); err != nil || PreparedUnchecked(root) {
+				t.Fatalf("the takeover still waits: %v", err)
+			} else {
+				lock.Close()
+			}
+			if ready := slices.Contains(c.Ready(contract.Inventory{}), r.Key); ready != tc.ready {
+				t.Errorf("ready %t", ready)
+			}
+			launch, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+			if (err == nil) != tc.ready {
+				t.Errorf("second launch: %v", err)
+			}
+			c.Release(launch.Key)
+			if !tc.ready {
+				var refused *contract.CauseError
+				if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r}); !errors.As(err, &refused) || refused.Cause.DetailCode != contract.EnvironmentInUse {
+					t.Errorf("preparation beside the running job: %v", err)
+				}
+			}
+
 			c.Release(r.Key)
-			<-done
-			if _, _, err := CheckImage(t.Context(), root, r); (err == nil) != survivor || !survivor && exists(live) {
-				t.Errorf("after the job ended: %v", err)
+			if !tc.ok {
+				return
+			}
+			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
+			if err != nil {
+				t.Fatal("after the job:", err)
+			}
+			c.Release(act.Key)
+			if _, _, err := CheckImage(t.Context(), root, r); err != nil {
+				t.Error(err)
+			}
+			if after, err := os.Stat(live); tc.ready && (err != nil || !os.SameFile(before, after)) {
+				t.Errorf("the good copy was replaced: %v", err)
 			}
 		})
 	}

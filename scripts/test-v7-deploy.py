@@ -123,7 +123,8 @@ class ReleaseTests(unittest.TestCase):
         for state, release, want in (
                 ('fresh', 'old', [(), (), ('--adopted',)]),
                 ('stopped at the recheck, and one status read fails', None, [(), (), ('--adopted',)]),
-                ('interrupted in the queue upgrade', 'old', [('--adopted',)])):
+                ('interrupted in the queue upgrade', None, [('--adopted',)]),
+                ('interrupted before the queue upgrade reached the queue', 'old', [(), (), ('--adopted',)])):
             with self.subTest(state), tempfile.TemporaryDirectory() as tmp:
                 spec = dict(shell='true', artifact='myce-linux-amd64')
                 cfg = dict(ledger=tmp, publisher_url='https://example.test', prepare=['x'], queue_upgrade=spec)

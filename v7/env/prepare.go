@@ -1,6 +1,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -20,11 +21,13 @@ func PreparedRoot(root string) string {
 }
 
 // LockPrepared admits one process to PreparedRoot until the file closes.
-func LockPrepared(root string) (*os.File, error) {
-	if err := os.MkdirAll(ProjectWheelCache(root), 0700); err != nil {
+func LockPrepared(root string) (*os.File, error) { return lockPrepared(PreparedRoot(root)) }
+
+func lockPrepared(prepared string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(prepared), 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(PreparedRoot(root)+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(prepared+".lock", os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -64,15 +67,30 @@ func CheckImage(ctx context.Context, root string, r contract.EnvironmentRecipe) 
 // DamagedImage reports an image whose files changed since it was built.
 func DamagedImage(err error) bool { return errors.Is(err, errDamagedImage) }
 
-// uncheckedDir, in a prepared cache, names the images whose files the worker
-// that took them over has not read yet.
-const uncheckedDir = "unchecked"
+const (
+	// uncheckedDir, in a prepared cache, names the images whose files the
+	// worker that took them over has not read yet.
+	uncheckedDir = "unchecked"
+	// damagedDir, in PreparedRoot, keeps the marker of each worker's image
+	// that the preparation found damaged.
+	damagedDir = "damaged"
+)
 
 // NewPrepared opens the cache that builds beside the worker's own at root.
 func NewPrepared(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
 	c := NewWithProjectWheels(PreparedRoot(root), sweep, run, nil, nil).(*Cache)
 	c.public.finalRoot, c.project.finalRoot = filepath.Join(root, publicCacheDir), ProjectWheelCache(root)
 	return c
+}
+
+// RecordDamaged lets the next worker replace the damaged image at dir.
+func RecordDamaged(root, dir string) error {
+	marker, err := os.ReadFile(filepath.Join(dir, markerFile))
+	if err != nil {
+		return err
+	}
+	damaged := filepath.Join(PreparedRoot(root), damagedDir)
+	return errors.Join(os.MkdirAll(damaged, 0700), os.WriteFile(filepath.Join(damaged, filepath.Base(dir)), marker, 0600))
 }
 
 // finalDir is where the worker uses the image that this cache builds.
@@ -95,49 +113,40 @@ func PreparedUnchecked(root string) bool {
 	return false
 }
 
-// claimPrepared takes the images prepared for this release from any other
-// process. AdoptPrepared moves them into the cache.
-func (c *Cache) claimPrepared(ctx context.Context) {
+// AdoptPrepared moves the prepared images into the cache, before the worker's
+// first check-in and after it holds what surviving jobs use. Each is a rename,
+// because its build already gave it its final home and permissions. The
+// preparation read every file right before the release took over, so launches
+// use the images at once. The returned function reads them again, which can
+// take minutes, and drops a damaged one. Nothing here waits for a job.
+func (c *Cache) AdoptPrepared(ctx context.Context) (check func(context.Context)) {
 	from := PreparedRoot(c.root)
 	if !exists(from) {
-		return
+		return func(context.Context) {}
 	}
 	lock, err := LockPrepared(c.root)
 	if err != nil {
 		log.Printf("worker: prepared environments left in place: %v", err)
-		return
-	}
-	prepared := newCacheAt(from, nil, c.run, c.clock)
-	prepared.public = newCacheAt(filepath.Join(from, publicCacheDir), nil, c.run, c.clock)
-	prepared.project = newCacheAt(ProjectWheelCache(from), nil, c.run, c.clock)
-	// A preparation that was killed can leave a volume mounted here.
-	if err := prepared.RecoverBuilds(ctx); err != nil {
-		log.Printf("worker: prepared environments left in place: %v", errors.Join(err, lock.Close()))
-		return
-	}
-	c.preparedLock, c.public.prepared, c.project.prepared = lock, prepared.public, prepared.project
-}
-
-// AdoptPrepared moves every image claimed at startup into the cache, before
-// the worker's first check-in and after it holds what surviving jobs use.
-// Each is a rename, because its build already gave it its final home and
-// permissions. The preparation read every file right before the release took
-// over, so launches use the images at once. The returned function reads them
-// again, which can take minutes, and drops a damaged one.
-func (c *Cache) AdoptPrepared() (check func(context.Context)) {
-	if c.preparedLock == nil {
 		return func(context.Context) {}
 	}
-	public, publicErr := c.public.adoptAll()
-	project, projectErr := c.project.adoptAll()
+	for _, c := range []*Cache{c.public, c.project} {
+		// A preparation that was killed can leave a volume mounted here.
+		err = errors.Join(err, c.prepared.recoverWheelBuilds(ctx))
+		entries, _ := os.ReadDir(filepath.Join(c.prepared.root, envsDir))
+		for _, entry := range entries {
+			err = errors.Join(err, c.adopt(entry.Name()))
+		}
+	}
 	return func(ctx context.Context) {
-		defer c.preparedLock.Close()
-		defer public.unlock()
-		defer project.unlock()
-		err := errors.Join(publicErr, projectErr, c.public.checkAdopted(ctx, public), c.project.checkAdopted(ctx, project))
-		err = errors.Join(err, c.public.replaceHeld(ctx, public), c.project.replaceHeld(ctx, project))
+		defer lock.Close()
+		for _, c := range []*Cache{c.public, c.project} {
+			entries, _ := os.ReadDir(filepath.Join(c.prepared.root, uncheckedDir))
+			for _, entry := range entries {
+				err = errors.Join(err, c.checkAdopted(ctx, entry.Name()))
+			}
+		}
 		if err == nil {
-			err = os.RemoveAll(PreparedRoot(c.root))
+			err = os.RemoveAll(from)
 		}
 		if err != nil {
 			log.Printf("worker: prepared environments left in place: %v", err)
@@ -145,66 +154,44 @@ func (c *Cache) AdoptPrepared() (check func(context.Context)) {
 	}
 }
 
-// heldImages are damaged images that running jobs still use. Their key locks
-// stay taken, so a new launch waits for the replacement.
-type heldImages map[string]func()
-
-func (h heldImages) unlock() {
-	for key, unlock := range h {
-		unlock()
-		delete(h, key)
+func (c *Cache) adopt(key string) error {
+	src, dst := c.prepared.envDir(key), c.envDir(key)
+	if m, err := readMarker(src); err != nil || m.Key != key || !m.IsolatedBuild || !m.currentBuild() {
+		return nil
 	}
+	defer c.lockKey(key)()
+	if m, err := readMarker(dst); err == nil && m.Key == key && m.currentBuild() {
+		own, _ := os.ReadFile(filepath.Join(dst, markerFile))
+		if damaged, err := os.ReadFile(filepath.Join(filepath.Dir(c.prepared.root), damagedDir, key)); err != nil || !bytes.Equal(own, damaged) {
+			return nil // the worker's own copy is good
+		}
+	}
+	if err := c.drop(key); err != nil {
+		return err // takeWaiting moves it in after the job
+	}
+	// Written first, so a restart before the check repeats it.
+	unchecked := filepath.Join(c.prepared.root, uncheckedDir)
+	if err := errors.Join(os.MkdirAll(unchecked, 0700), os.WriteFile(filepath.Join(unchecked, key), nil, 0600)); err != nil {
+		return err
+	}
+	return c.moveIn(key)
 }
 
-func (c *Cache) adoptAll() (heldImages, error) {
-	held := heldImages{}
-	entries, err := os.ReadDir(filepath.Join(c.prepared.root, envsDir))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return held, err
-	}
-	var failures error
-	for _, entry := range entries {
-		key := entry.Name()
-		if m, err := readMarker(c.prepared.envDir(key)); err != nil || m.Key != key || !m.IsolatedBuild || !m.currentBuild() {
-			continue
-		}
-		unlock := c.lockKey(key)
-		if err := c.retire(key); err != nil {
-			// The preparation found this copy damaged or it would have kept
-			// it. The job that holds it goes on, and no other one starts.
-			log.Printf("worker: prepared environment %s waits for a running job: %v", short(key), err)
-			held[key] = unlock
-			continue
-		}
-		failures = errors.Join(failures, c.adopt(key))
-		unlock()
-	}
-	return held, failures
-}
-
-// retire removes the cached image. When a job still uses it, removing only
-// its marker keeps new launches away and reports why. It requires the key lock.
-func (c *Cache) retire(key string) error {
+// drop removes an image. If a job still uses it, only its marker goes, so
+// no launch starts from it. It requires the key lock.
+func (c *Cache) drop(key string) error {
 	if !exists(c.envDir(key)) {
 		return nil
 	}
 	err := c.removeEnvironment(key)
 	if err != nil {
-		if markerErr := os.Remove(filepath.Join(c.envDir(key), markerFile)); !errors.Is(markerErr, fs.ErrNotExist) {
-			err = errors.Join(err, markerErr)
-		}
+		_ = os.Remove(filepath.Join(c.envDir(key), markerFile))
 	}
 	return err
 }
 
-// adopt requires the key lock and an empty destination.
-func (c *Cache) adopt(key string) error {
-	unchecked := filepath.Join(c.prepared.root, uncheckedDir)
-	if err := errors.Join(os.MkdirAll(unchecked, 0700), os.MkdirAll(filepath.Join(c.root, envsDir), 0700)); err != nil {
-		return err
-	}
-	// Written first, so a restart before the check repeats it.
-	if err := os.WriteFile(filepath.Join(unchecked, key), nil, 0600); err != nil {
+func (c *Cache) moveIn(key string) error {
+	if err := os.MkdirAll(filepath.Join(c.root, envsDir), 0700); err != nil {
 		return err
 	}
 	if err := os.Rename(c.prepared.envDir(key), c.envDir(key)); err != nil {
@@ -214,80 +201,56 @@ func (c *Cache) adopt(key string) error {
 	return c.recordBytes(key, c.prepared.measuredBytes(key))
 }
 
-func (c *Cache) checkAdopted(ctx context.Context, held heldImages) error {
-	unchecked := filepath.Join(c.prepared.root, uncheckedDir)
-	entries, err := os.ReadDir(unchecked)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+// takeWaiting moves in a prepared image that a running job kept out at
+// startup, instead of building it. It requires the key lock and an empty place.
+func (c *Cache) takeWaiting(ctx context.Context, r contract.EnvironmentRecipe) (marker, bool) {
+	if c.prepared == nil {
+		return marker{}, false
+	}
+	m, err := readMarker(c.prepared.envDir(r.Key))
+	if err != nil || !m.matches(r) || !m.IsolatedBuild {
+		return marker{}, false
+	}
+	lock, err := lockPrepared(filepath.Dir(c.prepared.root))
+	if err != nil {
+		return marker{}, false // a preparation owns it
+	}
+	defer lock.Close()
+	err = checkImageTree(ctx, c.prepared.envDir(r.Key), m)
+	if err == nil {
+		err = c.moveIn(r.Key)
 	}
 	if err != nil {
-		return err
+		log.Printf("worker: prepared environment %s not used: %v", short(r.Key), err)
 	}
-	for _, entry := range entries {
-		key := entry.Name()
-		if err := c.checkOne(ctx, key, held); err != nil {
-			return err
-		}
-		if err := os.Remove(filepath.Join(unchecked, key)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return m, err == nil
 }
 
-// checkOne reads one adopted image. Launches can use it meanwhile. The hold
-// keeps it from eviction without taking its key lock.
-func (c *Cache) checkOne(ctx context.Context, key string, held heldImages) error {
+// checkAdopted reads one image while launches use it. The hold keeps it from
+// eviction without taking its key lock.
+func (c *Cache) checkAdopted(ctx context.Context, key string) error {
+	dir := c.envDir(key)
 	c.mu.Lock()
 	c.inUse[key]++
 	c.mu.Unlock()
-	m, err := readMarker(c.envDir(key))
-	if err == nil {
-		err = checkImageTree(ctx, c.envDir(key), m)
-	} else if errors.Is(err, fs.ErrNotExist) {
-		err = nil // evicted or retired
+	m, err := readMarker(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil // evicted
+	} else if err = checkImageTree(ctx, dir, m); err != nil && !DamagedImage(err) {
+		err = checkImageTree(ctx, dir, m) // one failed read is not damage
 	}
-	c.mu.Lock()
-	c.release(key)
-	c.mu.Unlock()
-	if err == nil || ctx.Err() != nil {
+	c.Release(key)
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// A file that can't be read is as bad as one that changed.
-	log.Printf("worker: environment %s dropped after it was taken over: %v. Jobs that already started from it may be affected", short(key), err)
-	unlock, err := c.lockKeyContext(ctx, key)
 	if err != nil {
-		return err
-	}
-	if c.retire(key) != nil {
-		held[key] = unlock
-		return nil
-	}
-	unlock()
-	return nil
-}
-
-// replaceHeld finishes each image that running jobs kept, as they end.
-func (c *Cache) replaceHeld(ctx context.Context, held heldImages) error {
-	for key, unlock := range held {
-		c.mu.Lock()
-		c.inUse[key]++
-		c.mu.Unlock()
-		err := c.waitToReplace(ctx, key)
-		c.mu.Lock()
-		c.release(key)
-		c.mu.Unlock()
-		if err == nil {
-			err = c.retire(key)
+		log.Printf("worker: environment %s dropped after it was taken over: %v. Jobs that already started from it may be affected", short(key), err)
+		unlock, lockErr := c.lockKeyContext(ctx, key)
+		if lockErr != nil {
+			return lockErr
 		}
-		if err == nil && exists(c.prepared.envDir(key)) {
-			err = c.adopt(key)
-		}
+		_ = c.drop(key) // a job may still use it
 		unlock()
-		delete(held, key)
-		if err != nil {
-			return err
-		}
 	}
-	return c.checkAdopted(ctx, held)
+	return os.Remove(filepath.Join(c.prepared.root, uncheckedDir, key))
 }

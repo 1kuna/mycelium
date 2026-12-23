@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,7 +101,8 @@ variants:
 		if err := cache.PruneRetired(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		go cache.(*env.Cache).AdoptPrepared()(t.Context())
+		check := cache.(*env.Cache).AdoptPrepared(t.Context())
+		go check(t.Context())
 		return cache
 	}
 	start()
@@ -133,6 +135,14 @@ variants:
 	cache := start()
 	if out := prepare("--adopted"); !strings.HasPrefix(out, key) || !strings.Contains(out, "in the worker's cache") {
 		t.Fatalf("after the switch: %q", out)
+	}
+	// A worker that stopped before its check leaves this. Nobody is reading it.
+	unchecked := filepath.Join(filepath.Dir(env.PublicImageRoot(env.PreparedRoot(live))), "unchecked", key)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(unchecked), 0700), os.WriteFile(unchecked, nil, 0600)); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"prepare", "--config", config, "--adopted", "fixture@1"}, nil, t.Output(), t.Output()); code == 0 {
+		t.Fatal("an unchecked environment passed")
 	}
 	x, err = env.Register(x)
 	if err != nil {

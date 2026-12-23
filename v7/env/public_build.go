@@ -212,6 +212,11 @@ func (c *Cache) acquireImage(ctx context.Context, req contract.EnvRequest, logs 
 	if err := c.startPublicImage(ctx, req, key); err != nil {
 		return marker{}, false, err
 	}
+	if m, ok := c.takeWaiting(ctx, req.Recipe); ok {
+		c.hold(key)
+		c.offerImage(req.Recipe, m)
+		return m, false, nil
+	}
 	// The recipe names its image before any install, so a machine of the
 	// same kind may already have built and published it.
 	if m, ok := c.fetchImage(ctx, req, logs); ok {
@@ -313,7 +318,6 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	err := errors.Join(c.public.recoverWheelBuilds(ctx), c.public.clearShares())
 	if c.project != nil {
 		err = errors.Join(err, c.project.recoverWheelBuilds(ctx), c.project.clearShares())
-		c.claimPrepared(ctx)
 	}
 	return err
 }

@@ -396,8 +396,9 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
         # An interrupted queue upgrade must finish first: preparing needs the queue.
-        upgrading = target.get('upgrading') or target.get('upgraded')
-        preparing = cfg.get('prepare') and not outage and not upgrading
+        # It hasn't begun while the queue still reports the old release.
+        preparing = cfg.get('prepare') and not outage and not target.get('upgraded') and (
+            not target.get('upgrading') or (status(cli, auth) or {}).get('queue_release') == target['upgrade_from'])
         if preparing:
             prepare_environments(cfg, out, target)
             t = mark('prepare', t)

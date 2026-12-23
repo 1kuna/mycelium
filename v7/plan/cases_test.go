@@ -494,6 +494,14 @@ func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	if !slices.Equal(p.PrewarmJobs[a.ID], []string{first.ID}) || !slices.Equal(p.PrewarmJobs[b.ID], []string{retry.ID}) {
 		t.Fatalf("shared build overrode retry routing: %+v", p.PrewarmJobs)
 	}
+	// A running job keeps a's damaged image, so a can't prepare it yet.
+	later := t0.Add(time.Minute)
+	a.Environments = map[string]contract.EnvironmentPreparation{"shared": {State: contract.EnvironmentFailed, RetryAt: &later}}
+	retry.Refused = nil
+	p = planChecked(t, snapshot([]contract.MachineView{a, b}, retry))
+	if p.Prewarm[a.ID] != nil || !slices.Equal(p.PrewarmJobs[b.ID], []string{retry.ID}) {
+		t.Fatalf("the idle machine doesn't prepare: %+v", p.PrewarmJobs)
+	}
 }
 
 func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {

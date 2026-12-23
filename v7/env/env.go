@@ -81,9 +81,8 @@ type Cache struct {
 	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
-	prepared     *Cache   // images this release prepared before it took over
-	preparedLock *os.File // held until the worker has moved and read them
-	finalRoot    string   // set in a prepared cache: the cache its images move to
+	prepared  *Cache // where a release prepares this cache's images before it takes over
+	finalRoot string // set in a prepared cache: the cache its images move to
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -179,6 +178,8 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
 	c.public.buildTools, c.project.buildTools = c, c
+	c.public.prepared = newCacheAt(filepath.Join(PreparedRoot(root), publicCacheDir), nil, run, c.clock)
+	c.project.prepared = newCacheAt(ProjectWheelCache(PreparedRoot(root)), nil, run, c.clock)
 	c.project.publish = c.publish
 	if images != nil {
 		slot := make(chan struct{}, 1)
@@ -1907,7 +1908,10 @@ func (c *Cache) removeEnvironment(key string) error {
 	c.mu.Lock()
 	if c.recovered > 0 || c.inUse[key] > 0 {
 		c.mu.Unlock()
-		return fmt.Errorf("environment %s is in use", short(key))
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, DetailCode: contract.EnvironmentInUse,
+			Reason: fmt.Sprintf("waiting for a running job that still uses a replaced copy of environment %s", short(key)),
+		}, Err: fmt.Errorf("environment %s is in use", short(key))}
 	}
 	err := os.Rename(dir, trash)
 	c.mu.Unlock()

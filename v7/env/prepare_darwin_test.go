@@ -37,7 +37,7 @@ func TestInstalledMacWorkerAdoptsPreparedImages(t *testing.T) {
 	if err := c.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	c.AdoptPrepared()(t.Context())
+	c.AdoptPrepared(t.Context())(t.Context())
 	for _, c := range []*Cache{c.public, c.project} {
 		if m, err := readMarker(c.envDir(r.Key)); err != nil || checkImageTree(t.Context(), c.envDir(r.Key), m) != nil {
 			t.Errorf("image not taken over in %s: %v", c.root, err)

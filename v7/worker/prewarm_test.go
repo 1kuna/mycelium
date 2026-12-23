@@ -150,6 +150,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 	}{
 		{name: "ordinary installer failure", code: contract.CauseEnvironmentBuildFailed, detail: contract.BuildDiagnosticBackend, reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend)},
 		{name: "isolated installer failure", code: contract.CauseEnvironmentBuildFailed, detail: contract.BuildDiagnosticBackend, reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend), isolated: true},
+		{name: "running job keeps the image", code: contract.CauseEnvironmentNotReady, detail: contract.EnvironmentInUse, reason: "waiting for a running job", isolated: true},
 		{name: "newer lock", code: contract.CauseEnvironmentBuildFailed, detail: contract.BuildDiagnosticLockVersion, reason: lockReason},
 		{name: "missing staging tool", code: contract.CauseIsolatedBuildUnavailable, detail: contract.BuildDiagnosticStaging, reason: "bounded staging requires fuse2fs on PATH", isolated: true, disable: true},
 		{name: "pressure during detach", code: contract.CauseIsolatedBuildUnavailable, detail: contract.BuildDiagnosticStaging, reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticStaging), isolated: true, pressure: true},
@@ -193,6 +194,12 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				if report.Detail != "waiting for host or disk headroom to retry the build" || report.Cause != nil ||
 					report.RetryAt != nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
 					t.Fatalf("canceled detach should wait without withdrawing isolation: report %+v, inventory %+v", report, c.Inventory)
+				}
+				return
+			}
+			if tc.detail == contract.EnvironmentInUse {
+				if report.State != contract.EnvironmentFailed || report.Detail != tc.reason || report.RetryAt == nil || report.Cause != nil {
+					t.Fatalf("expected a wait that spends no retry: %+v", report)
 				}
 				return
 			}

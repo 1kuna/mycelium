@@ -462,9 +462,14 @@ already using, and again when a deploy resumes before the queue has upgraded.
   checks in, so jobs use them at once. It then reads every file again in the
   background, and drops a damaged image so that the next job builds it. The
   driver runs `myce prepare --adopted NAME@VERSION...`, which waits for that
-  check. If one didn't arrive or was dropped, it says so, records `environments_ready: false` in the
-  receipt and exits 1. The release stays live, and the first job that needs that
-  environment waits for a build.
+  check. If one didn't arrive or was dropped, it says so, records
+  `environments_ready: false` in the receipt and exits 1. The release stays
+  live, and the first job that needs that environment waits for a build.
+- An image the worker already has stays in use, unless `myce prepare` found it
+  damaged. If a running job still uses the damaged one, no new job starts from
+  it here, and other machines can build theirs. `--adopted` reports the wait
+  and exits 1. The prepared image moves in when a job next needs it after the
+  running one ends, and the next deploy can prepare meanwhile.
 - A prepared image already names its final place, so some Python releases don't
   start from its `venv` before the switch. To import its packages earlier, use
   the interpreter it carries:

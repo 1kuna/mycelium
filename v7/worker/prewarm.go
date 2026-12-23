@@ -266,6 +266,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
+			if failure.DetailCode == contract.EnvironmentInUse {
+				report.Detail = failure.Reason
+			}
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
 			report.Cause, report.RetryAt = failure, nil
 			w.withdrawIsolatedBuildsLocked(failure.Reason)

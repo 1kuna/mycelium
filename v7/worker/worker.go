@@ -660,12 +660,12 @@ func (w *worker) start(ctx context.Context) error {
 	w.wg.Add(1)
 	go w.sendLogs(logs)
 	if cache, ok := w.cfg.Envs.(interface {
-		AdoptPrepared() func(context.Context)
+		AdoptPrepared(context.Context) func(context.Context)
 	}); ok {
-		check := cache.AdoptPrepared()
+		check := cache.AdoptPrepared(ctx)
 		w.wg.Go(func() {
 			check(logs)
-			w.requestSample() // reports what it dropped or replaced
+			w.requestSample() // reports what it dropped
 			w.poke()
 		})
 	}

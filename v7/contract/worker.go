@@ -699,6 +699,7 @@ const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 const EnvironmentCacheMiss = "cache_miss"
+const EnvironmentInUse = "in_use"
 
 const CauseQualificationFailed = "qualification_failed"
 
