@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -776,6 +777,82 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	w.sample.Pools[0].ReclaimableBytes = 54 << 30
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("solitary launch: %v", err)
+	}
+}
+
+// cacheRunner gives back file cache as the kernel does: up to yields bytes,
+// with an error once there is no more.
+type cacheRunner struct {
+	*fakeRunner
+	prober *fakeProber
+	yields uint64
+	asked  []uint64
+}
+
+func (r *cacheRunner) FreeCache(_ context.Context, n uint64) error {
+	r.asked = append(r.asked, n)
+	got := min(n, r.yields)
+	r.yields -= got
+	r.prober.set(func(s *contract.Sample) {
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].ReclaimableBytes -= got
+		s.Pools[0].ReleasableBytes -= got
+		s.Pools[0].Pressure = true // a stall while freeing must not hold the launch it is for
+	})
+	if got < n {
+		return errors.New("resource temporarily unavailable")
+	}
+	return nil
+}
+
+func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
+	const gib = uint64(1) << 30
+	for _, tt := range []struct {
+		name               string
+		own, yields, asked uint64
+		detail             string // of the refusal; "" starts
+		offered            uint64 // own cache still offered afterwards
+	}{
+		{"enough", 40, 40, 37, "", 3},
+		{"the kernel keeps some", 40, 10, 37, contract.DetailCacheNotFreed, 30},
+		{"too little to matter", 30, 30, 0, contract.ErrLaunchRAM.Cause.DetailCode, 30},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			runner := &cacheRunner{fakeRunner: h.runner, prober: h.prober, yields: tt.yields * gib}
+			h.w.cfg.Runner = runner
+			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			h.prober.set(func(s *contract.Sample) {
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
+					ReclaimableBytes: 59 * gib, ReleasableBytes: tt.own * gib}}
+			})
+			h.w.observe(h.ctx, false)
+			add := func(ref contract.AttemptRef, gb uint64) *attempt {
+				d := start(ref)
+				d.Launch.Expected["ram"], d.Launch.Devices = gb*gib, []string{"cuda:0"}
+				a := &attempt{ref: ref, launch: *d.Launch, launchCtx: h.ctx}
+				h.w.attempts[ref] = a
+				return a
+			}
+			a := add(ref1, 46)
+			h.w.freeRoom(h.ctx, a)
+			if len(runner.asked) != 0 {
+				t.Fatal("freed cache for a launch that shares its card with nobody")
+			}
+			peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 0)
+			defer func() { delete(h.w.attempts, a.ref); delete(h.w.attempts, peer.ref) }()
+			h.w.freeRoom(h.ctx, a)
+			if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail {
+				t.Fatalf("launch: %v, want refusal %q", err, tt.detail)
+			}
+			if tt.asked == 0 && len(runner.asked) != 0 || tt.asked != 0 && !slices.Equal(runner.asked, []uint64{tt.asked * gib}) {
+				t.Fatalf("asked for %v, want %d GiB once", runner.asked, tt.asked)
+			}
+			h.w.observe(h.ctx, false)
+			if got := h.w.sample.Pools[0].ReleasableBytes; got != tt.offered*gib {
+				t.Fatalf("offers %d GiB afterwards, want %d", got/gib, tt.offered)
+			}
+		})
 	}
 }
 

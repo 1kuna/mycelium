@@ -100,6 +100,7 @@ func TestAdaptiveSetupResourcePressure(t *testing.T) {
 		{"CPU slice", func(w *worker) { w.cfg.Node.Role, w.cfg.Node.SliceCores = "interactive", 3.5 }, 3},
 		{"physical reserve", func(w *worker) { w.sample.Pools[0].FreeBytes = w.sample.Pools[0].ReserveBytes }, 1},
 		{"OS memory pressure", func(w *worker) { w.sample.Pools[0].Pressure = true }, 1},
+		{"stall with free RAM measured", func(w *worker) { w.sample.Pools[0].Pressure, w.sample.Pools[0].ReclaimableBytes = true, 1 }, 8},
 		{"no disk room", func(w *worker) { w.sample.Disk[0].RoomBytes = 0 }, 1},
 		{"separate cache full", func(w *worker) {
 			w.sample.Disk[0].CacheRoot = false

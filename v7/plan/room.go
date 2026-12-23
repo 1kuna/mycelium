@@ -53,7 +53,7 @@ type machineRoom struct {
 
 type pool struct {
 	ceil, slack int64
-	reclaimable int64 // part of slack that requires RAM reclaim
+	reclaimable int64 // part of slack that is file cache the worker can't free
 	reach       int64 // usable bytes after releasing all holders in the snapshot
 }
 
@@ -118,6 +118,16 @@ func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []str
 	return ""
 }
 
+// LaunchShortfall is how much more RAM has to be free at once before a
+// launch already held on devices may share a unified CUDA device.
+func LaunchShortfall(mv *contract.MachineView, devices []string) uint64 {
+	m := accountMemory(mv)
+	if m.pools["ram"] == nil || m.heldCUDAFits(devices) {
+		return 0
+	}
+	return uint64(-m.cudaSlack(nil))
+}
+
 // Room is the host RAM left for one more reservation once every held grant
 // has its full commitment. Placement, launches and builds share its sums.
 func Room(mv *contract.MachineView) uint64 {
@@ -134,7 +144,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		m.pools[pl.Name] = &pool{
 			ceil:        clampBytes(pl.Ceiling()),
 			slack:       clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve()),
-			reclaimable: clampBytes(min(pl.ReclaimableBytes, pl.FreeBytes)),
+			reclaimable: clampBytes(pl.OthersCache()),
 		}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
