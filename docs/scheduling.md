@@ -13,6 +13,30 @@ then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
+### GPU forms
+
+A PyTorch job written for one maker's GPU also gets a derived variant for each
+other maker (`.../gpu-from-cuda`, `.../gpu-from-xpu`). The worker keeps the
+locked package versions but takes the builds for its own GPU, then runs the
+unedited program behind a layer that gives it the GPU it was written for. A
+derived variant is never first choice by default: it has to be shown.
+
+1. After a job succeeds as written, the planner may repeat its work in the new
+   form on an idle machine, as a separate internal trial. The first run of each
+   GPU operation is also redone on the CPU and compared.
+2. The queue compares the trial's output files with the job's. Text and whole
+   numbers must be equal. Other numbers that differ get a second trial with
+   rounding-sized noise, and must stay within three times the movement it causes.
+3. An agreeing form is shown: later jobs of the same project and kind of work
+   may run in it on that kind of GPU, priced from its measured setup and run
+   times. A disagreeing one is refused. One whose answer moves by 1% or more
+   from noise alone, or that draws random numbers, stays unproven.
+
+A trial's output is never delivered. A shown form that later fails is run again
+as written, and is refused if that succeeds. Jobs with a pinned card or
+`verified_only`, compiled extensions of one maker (Triton kernels, FlashAttention, Mamba),
+registered extensions, Pixi and `pylock.toml` environments get no derived variant.
+
 Placement learns duration and peak memory from comparable jobs per target.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the

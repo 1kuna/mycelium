@@ -3,6 +3,8 @@ package anygpu
 import (
 	"bytes"
 	"encoding/binary"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +21,12 @@ func npy(v ...float32) []byte {
 	b := append([]byte("\x93NUMPY\x01\x00"), byte(len(header)), 0)
 	b, _ = binary.Append(append(b, header...), binary.LittleEndian, v)
 	return b
+}
+
+func picture(v ...uint8) []byte {
+	var b bytes.Buffer
+	_ = png.Encode(&b, &image.Gray{Pix: v, Stride: 1, Rect: image.Rect(0, 0, 1, len(v))})
+	return b.Bytes()
 }
 
 func TestCompare(t *testing.T) {
@@ -42,6 +50,9 @@ func TestCompare(t *testing.T) {
 		{"numpy", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, 4.0001), npy(1, 2, 3, 4.0002), Same, "", NeedsNoise},
 		{"a value turned into nothing", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, float32(nan())), npy(1, 2, 3, 4), Unproven, "from rounding noise alone", NeedsNoise},
 		{"text table", "r.csv", []byte("a,b\nx1,0.25\n"), []byte("a,b\nx1,0.75\n"), []byte("a,b\nx1,0.75\n"), Differs, "off", NeedsNoise},
+		{"small numbers in a log beside a large one", "r.txt", []byte("loss: 0.30\naccuracy: 98.52\n"), []byte("loss: 0.31\naccuracy: 98.52\n"), []byte("loss: 0.3101\naccuracy: 98.61\n"), Differs, "loss: is off", NeedsNoise},
+		{"picture", "r.png", picture(200, 90), picture(200, 91), picture(200, 92), Same, "", NeedsNoise},
+		{"another picture", "r.png", picture(200, 90), picture(200, 99), picture(200, 100), Differs, "the image is off", NeedsNoise},
 		{"unknown bytes", "r.bin", []byte{0, 1}, []byte{0, 2}, []byte{0, 2}, Unproven, "not a kind of file", Unproven},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

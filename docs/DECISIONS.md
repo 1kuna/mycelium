@@ -77,7 +77,7 @@ approve individual workloads for production or change shared model defaults.
 - An agent throws a job in the queue with at most light preconfiguration; Mycelium puts it on the machine that makes the most sense and runs it. No heavy user preconfiguration. (MY-01)
 - Mycelium creates no work of its own. It is a queue that keeps submitted work running; agents choose priorities, and results go back to the submitting agent. The goal is a fully loaded queue running jobs on the machines effectively 24/7. (MY-52)
 - Progress is measured by three numbers: idle hours while runnable work waited (about zero); jobs that name a machine without a real software reason (zero); and the share of the non-production week the GPUs are busy (rising). (MY-52)
-- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job. Mycelium does not translate software from one accelerator to another.
+- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job.
 - Public docs and the public repository describe generic machines and job kinds. Deployment-specific production windows, host roles and project holds live in the local queue's policy or database, never hardcoded here. (MY-01, MY-29)
 - Installation and normal operation need no Docker. (MY-13)
 - Keep the web status page and npm environments.

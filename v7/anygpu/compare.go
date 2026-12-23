@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"maps"
 	"math"
@@ -32,8 +35,9 @@ const (
 // and by more than 3n in well under one in a hundred.
 const NoiseFactor = 3
 
-// chaotic is a relative movement too large for agreement to mean anything.
-const chaotic = 0.1
+// chaotic is a relative movement too large for agreement to mean anything: a
+// program that moves this much by itself could hide an error of a few percent.
+const chaotic = 0.01
 
 // maxNumeric bounds the files read into memory. Larger ones must be equal.
 const maxNumeric = 256 << 20
@@ -153,8 +157,8 @@ func compareFile(name string, reference, candidate, noise opener) (Verdict, stri
 		}
 		own := distance(got.values[key], moved.values[key])
 		switch {
-		case own.rms >= chaotic:
-			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, own.rms)
+		case max(own.rms, own.most) >= chaotic:
+			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
 		case d.rms > NoiseFactor*own.rms || d.most > NoiseFactor*own.most:
 			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
 		}
@@ -215,6 +219,8 @@ func parse(name string, b []byte) (content, bool) {
 		return parseSafetensors(b)
 	case ".wav":
 		return parseWAV(b)
+	case ".png", ".jpg", ".jpeg":
+		return parseImage(b)
 	}
 	if bytes.IndexByte(b, 0) < 0 && utf8.Valid(b) {
 		return parseText(string(b)), true
@@ -277,13 +283,19 @@ func (c content) number(text *strings.Builder, key, s string) {
 
 var decimal = regexp.MustCompile(`[-+]?\b\d+\.\d+([eE][-+]?\d+)?\b`)
 
+var digits = regexp.MustCompile(`[-+]?[0-9][0-9.]*(?:[eE][-+]?[0-9]+)?`)
+
+// parseText groups numbers by the words before them on their line, so a large
+// one (an accuracy of 98.5) can't hide an error in small ones (losses).
 func parseText(s string) content {
 	out := content{values: map[string][]float64{}}
 	var text strings.Builder
 	at := 0
 	for _, m := range decimal.FindAllStringIndex(s, -1) {
 		text.WriteString(s[at:m[0]])
-		out.number(&text, "", s[m[0]:m[1]])
+		line := s[max(0, m[0]-80):m[0]]
+		line = line[strings.LastIndexByte(line, '\n')+1:]
+		out.number(&text, strings.Join(strings.Fields(digits.ReplaceAllString(line, "")), " "), s[m[0]:m[1]])
 		at = m[1]
 	}
 	text.WriteString(s[at:])
@@ -444,4 +456,23 @@ func parseWAV(b []byte) (content, bool) {
 		p += 8 + size + size%2
 	}
 	return content{}, false
+}
+
+func parseImage(b []byte) (content, bool) {
+	size, kind, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || size.Width*size.Height > maxNumeric/32 {
+		return content{}, false
+	}
+	m, _, err := image.Decode(bytes.NewReader(b))
+	if err != nil {
+		return content{}, false
+	}
+	pixels := make([]float64, 0, 4*size.Width*size.Height)
+	for y := m.Bounds().Min.Y; y < m.Bounds().Max.Y; y++ {
+		for x := m.Bounds().Min.X; x < m.Bounds().Max.X; x++ {
+			r, g, b, a := m.At(x, y).RGBA()
+			pixels = append(pixels, float64(r), float64(g), float64(b), float64(a))
+		}
+	}
+	return content{fmt.Sprintf("%s %dx%d", kind, size.Width, size.Height), map[string][]float64{"the image": pixels}}, true
 }
