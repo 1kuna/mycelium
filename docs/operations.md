@@ -704,15 +704,21 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 ### Type a command on any attached machine
 
 `myce COMMAND` is one job in the queue that sees the files, tools and
-environment of the machine it was typed on.
+environment of the machine it was typed on. It is off unless `--commands` was
+given when the machine was installed (`"commands": true` in its configuration).
+Without it a machine neither runs such commands nor lends its files, and its
+jobs run as before.
 
 - **Typed on Linux**, it runs there or in a Linux guest on another machine,
-  whichever has the result first. This needs the guest kernel described above.
+  whichever has the result first. One that nobody has timed, or that is over
+  before another machine would be ready, starts there at once, even when its
+  processors are busy. Leaving needs the guest kernel described above.
 - **Typed on a Mac**, it queues and always runs on that Mac. No other machine
   can show it the Mac's files yet, and `myce` says so when it ends.
 - **Child processes** of a Linux command that filled its machine before can also
   run on Macs with the same processor, on cores that no waiting job wants. A job
   that needs those cores takes them back, and the work starts again elsewhere.
+- Cancelling its job (`myce cancel JOB_ID`) stops the command.
 - `sudo` and programs that keep running afterwards work, but once `myce` has
   seen a command use them it never spreads that command's child processes.
 
