@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,27 +189,35 @@ func TestKilledWriterKeepsAcknowledgedCommits(t *testing.T) {
 	}
 }
 
-// Decisions never checkpoint, so the separate connection must keep up: the
-// WAL is reused instead of growing with every commit.
+// Decisions never checkpoint, so the separate connection must: after each
+// burst of commits the WAL starts again instead of growing.
 func TestCheckpointKeepsUpWithCommits(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := openTest(t, path)
 	defer d.Close()
-	body := strings.Repeat("x", 100<<10)
-	var most int64
-	for i := range 600 { // 60 MB of rows, and as much again of changes
-		write(t, d, func(tx *Tx) error { return tx.Put(Settings, "k", body) })
-		if i%20 == 0 {
-			info, err := os.Stat(path + "-wal")
-			if err != nil {
-				t.Fatal(err)
-			}
-			most = max(most, info.Size())
+	generation := func() string { // the header changes when SQLite starts the WAL again
+		f, err := os.Open(path + "-wal")
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(time.Millisecond)
+		defer f.Close()
+		var header [32]byte
+		if _, err := io.ReadFull(f, header[:]); err != nil {
+			t.Fatal(err)
+		}
+		return string(header[:])
 	}
-	t.Logf("largest WAL %d MiB", most>>20)
-	if most > 60<<20 {
-		t.Fatalf("the WAL grew to %d bytes", most)
+	body := strings.Repeat("x", 100<<10)
+	for burst := range 3 {
+		before := generation()
+		for range 100 {
+			write(t, d, func(tx *Tx) error { return tx.Put(Settings, "k", body) })
+		}
+		for deadline := time.Now().Add(30 * time.Second); generation() == before; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("burst %d: the WAL was never reused", burst)
+			}
+			write(t, d, func(tx *Tx) error { return tx.Put(Settings, "k", 1) })
+		}
 	}
 }
