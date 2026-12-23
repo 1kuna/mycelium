@@ -3,8 +3,12 @@ package install
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +26,23 @@ type attachQueue struct {
 	contract.Queue
 	mu sync.Mutex
 	kv map[string][]byte
+
+	machines []contract.MachineView
+	left     []string // machines told to leave, then slept
+}
+
+func (q *attachQueue) View(context.Context) (contract.View, error) {
+	return contract.View{Machines: q.machines}, nil
+}
+
+func (q *attachQueue) Leave(_ context.Context, machine string, now bool) (bool, error) {
+	q.left = append(q.left, fmt.Sprint(machine, now))
+	return false, nil
+}
+
+func (q *attachQueue) Sleep(_ context.Context, n contract.SleepNotice) error {
+	q.left = append(q.left, n.Machine+n.Session)
+	return nil
 }
 
 func (q *attachQueue) Setting(_ context.Context, k string) ([]byte, error) {
@@ -37,10 +58,16 @@ func (q *attachQueue) SetSetting(_ context.Context, k string, v []byte) error {
 	return nil
 }
 
-func (q *attachQueue) stored() int {
+func (q *attachQueue) stored() int { // working credentials
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.kv)
+	n := 0
+	for k := range q.kv {
+		if strings.HasPrefix(k, "machine-credential/") {
+			n++
+		}
+	}
+	return n
 }
 
 // screen is the new computer's display.
@@ -76,7 +103,7 @@ func attachServer(t *testing.T) (*attachQueue, *httptest.Server, string) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	pin := contract.Fingerprint(srv.Certificate().Raw)
-	srv.Config.Handler = AttachHandler(q, pin)
+	srv.Config.Handler = AttachHandler(q, pin, nil)
 	return q, srv, pin
 }
 
@@ -142,6 +169,83 @@ func TestAttachRefusesRelay(t *testing.T) {
 	status, _ := typeCode(t, srv, shown.code(t))
 	if err := <-got; status == 200 || err == nil || q.stored() != 0 {
 		t.Fatalf("relay joined: status %d, new computer %v, stored %d", status, err, q.stored())
+	}
+}
+
+// Whoever holds the wire gets one guess at a code from each side, never two.
+func TestAttachCodeAnswersOnce(t *testing.T) {
+	const pin, session, code = "pin", "session", "123456"
+	a, err := newApprover(pin, session, code, testKnock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guess, err := newNewcomer(pin, session, "123457", testKnock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ke2, err := guess.answer(a.ke1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.finish(ke2); !errors.Is(err, errPair) {
+		t.Fatalf("the queue took a wrong guess: %v", err)
+	}
+	n, err := newNewcomer(pin, session, code, testKnock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ke2, err = n.answer(a.ke1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.finish(ke2); !errors.Is(err, errPair) {
+		t.Fatalf("the queue took a second answer: %v", err)
+	}
+	if _, err := n.answer(a.ke1); !errors.Is(err, errPair) {
+		t.Fatalf("the new computer answered twice: %v", err)
+	}
+	if err := n.proven(make([]byte, 64)); !errors.Is(err, errPair) {
+		t.Fatalf("the new computer took a made-up proof: %v", err)
+	}
+}
+
+// Removal needs nothing from the machine: it may be gone.
+func TestDetach(t *testing.T) {
+	q, srv, _ := attachServer(t)
+	d := &attachDesk{q: q}
+	bearer := "secret"
+	sum := sha256.Sum256([]byte(bearer))
+	k := testKnock
+	k.Credential = hex.EncodeToString(sum[:])
+	if err := d.admit(t.Context(), k); err != nil {
+		t.Fatal(err)
+	}
+	other := testKnock
+	if err := d.admit(t.Context(), other); err == nil {
+		t.Fatal("a second credential took a name in use")
+	}
+	q.machines = []contract.MachineView{{ID: k.Machine, Session: "s1", Silent: true}, {ID: "other", Session: "s2"}}
+	remove := func() int {
+		r, err := srv.Client().Post(srv.URL+routeAttachRemove, "application/json", strings.NewReader(`{"machine":"m2"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	if m, removed := Attached(q)(t.Context(), bearer); m != k.Machine || removed {
+		t.Fatal(m, removed)
+	}
+	if s := remove(); s != 200 {
+		t.Fatal(s)
+	}
+	if _, removed := Attached(q)(t.Context(), bearer); !removed {
+		t.Fatal("the removed credential still works")
+	}
+	if got := fmt.Sprint(q.left); got != "[m2-abctrue m2-abcs1]" {
+		t.Fatal(got)
+	}
+	if s := remove(); s != 404 {
+		t.Fatal(s)
 	}
 }
 

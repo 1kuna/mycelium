@@ -1,6 +1,6 @@
 package install
 
-// Attaching a computer (prototype).
+// Attaching a computer.
 //
 //	new computer:       myce attach              shows "42 318 907"
 //	any computer in it: myce attach 42318907     the owner approves
@@ -8,24 +8,12 @@ package install
 // The new computer finds the queue on the local network and makes its own
 // random credential. Only the credential's SHA-256 leaves it before the queue
 // is proven, and the fleet token never reaches it. The first two digits pick
-// the waiting computer; the other six are the passkey.
-//
-// Both sides then prove the passkey to each other one bit at a time, as in
-// Bluetooth LE Secure Connections passkey entry. Every proof is bound to the
-// TLS identity each side actually sees, the credential's digest and the facts
-// the owner is shown. A relay sees different identities, so it has to guess
-// each bit before it may see it: about 1 in 500,000 for each code the owner
-// types. Nothing on the wire can be searched offline, unlike a plain MAC over
-// six digits. A code is used for one exchange and then replaced, because this
-// scheme leaks a passkey that is reused.
-//
-// This needs an independent cryptographic review before it ships.
+// the waiting computer; the other six are the passkey (pair.go).
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -45,7 +33,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,8 +48,8 @@ const (
 	RouteAttachSelf    = "/api/attach/self"    // the machine's own credential
 	routeAttachPending = "/api/attach/pending" // fleet token
 	routeAttachApprove = "/api/attach/approve" // fleet token
+	routeAttachRemove  = "/api/attach/remove"  // fleet token
 
-	passkeyBits   = 20 // six decimal digits
 	maxKnocks     = 32
 	maxKnocksFrom = 4
 	knockLife     = 40 * time.Second // since its last poll
@@ -85,6 +72,7 @@ var (
 	plainName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,90}$`)
 	plainWords = regexp.MustCompile(`^[A-Za-z0-9 ._/+()-]{0,80}$`)
 	twoDigits  = regexp.MustCompile(`^[0-9]{2}$`)
+	sixDigits  = regexp.MustCompile(`^[0-9]{6}$`)
 )
 
 func (k Knock) valid() bool {
@@ -93,77 +81,30 @@ func (k Knock) valid() bool {
 }
 
 func (k Knock) String() string {
-	name := k.Machine
-	if i := strings.LastIndexByte(name, '-'); i > 0 {
-		name = name[:i]
-	}
-	s := fmt.Sprintf("%s (%s, %d CPUs, %d GB", name, k.Kind, k.CPUs, k.MemoryGB)
+	s := fmt.Sprintf("%s (%s, %d CPUs, %d GB", shortName(k.Machine), k.Kind, k.CPUs, k.MemoryGB)
 	if k.GPU != "" {
 		s += ", " + k.GPU
 	}
 	return s + ")"
 }
 
-// ---- the exchange -------------------------------------------------------
-
-// pairing is one side of the exchange.
-type pairing struct {
-	transcript []byte
-	bits       []bool
-	mine       string // "new" or "queue"
-	nonce      []byte // the open commitment
-	theirs     string // the peer's commitment for the current bit
-}
-
-func newPairing(side, pin, session, passkey string, k Knock) (*pairing, error) {
-	n, err := strconv.ParseUint(passkey, 10, 32)
-	if err != nil || len(passkey) != 6 {
-		return nil, errors.New("a code is eight digits")
-	}
-	facts, _ := json.Marshal(k)
-	sum := sha256.New()
-	for _, part := range []string{"mycelium attach v1", pin, session, string(facts)} {
-		fmt.Fprintf(sum, "%d:%s", len(part), part)
-	}
-	p := &pairing{transcript: sum.Sum(nil), mine: side}
-	for i := range passkeyBits {
-		p.bits = append(p.bits, n>>i&1 == 1)
-	}
-	return p, nil
-}
-
-func (p *pairing) commitment(side string, bit int, nonce []byte) string {
-	m := hmac.New(sha256.New, nonce)
-	fmt.Fprintf(m, "%x|%s|%d|%t", p.transcript, side, bit, p.bits[bit])
-	return hex.EncodeToString(m.Sum(nil))
-}
-
-func (p *pairing) commit(bit int) string {
-	p.nonce = make([]byte, 32)
-	rand.Read(p.nonce)
-	return p.commitment(p.mine, bit, p.nonce)
-}
-
-func (p *pairing) opens(bit int, reveal string) bool {
-	nonce, err := hex.DecodeString(reveal)
-	side := "queue"
-	if p.mine == side {
-		side = "new"
-	}
-	return err == nil && len(nonce) == 32 && hmac.Equal([]byte(p.commitment(side, bit, nonce)), []byte(p.theirs))
-}
-
 type pairRequest struct {
 	Session string `json:"session"`
-	Round   int    `json:"round"`
-	Reveal  string `json:"reveal,omitempty"` // opens the commitment of Round-1
-	Commit  string `json:"commit,omitempty"` // for bit Round
+	KE2     []byte `json:"ke2,omitempty"` // without it, wait for the owner
 }
 
 type pairReply struct {
-	Wait   bool   `json:"wait,omitempty"` // the owner has not typed the code yet
-	Reveal string `json:"reveal,omitempty"`
-	Commit string `json:"commit,omitempty"`
+	Wait bool   `json:"wait,omitempty"` // the owner has not typed the code yet
+	KE1  []byte `json:"ke1,omitempty"`
+	KE3  []byte `json:"ke3,omitempty"`
+}
+
+// shortName is a machine ID without its random end.
+func shortName(id string) string {
+	if i := strings.LastIndexByte(id, '-'); i > 0 {
+		return id[:i]
+	}
+	return id
 }
 
 // ---- the queue's side ---------------------------------------------------
@@ -173,8 +114,7 @@ type waiting struct {
 	session, from string
 	seen          time.Time
 	code          chan struct{} // closed once the owner typed the code
-	pair          *pairing
-	round         int
+	pair          *approver
 	done          chan error // buffered: the outcome, for the approver
 }
 
@@ -182,6 +122,7 @@ type attachDesk struct {
 	mu   sync.Mutex
 	q    contract.Queue
 	pin  string
+	gone func(string)
 	open map[string]*waiting
 	ran  map[string]map[string]bool // machine -> jobs it was seen running
 	did  map[string]int             // machine -> how many of those succeeded
@@ -196,29 +137,152 @@ type MachineCredential struct {
 
 func credentialKey(digest string) string { return "machine-credential/" + digest }
 
-// MachineFor names the attached computer a bearer credential belongs to.
-func MachineFor(q contract.Queue) func(context.Context, string) string {
-	return func(ctx context.Context, bearer string) string {
+// attachedKey holds which credential each attached computer has, by machine.
+const attachedKey = "attached-machines"
+
+func readAttached(ctx context.Context, q contract.Queue) (map[string]string, error) {
+	all := map[string]string{}
+	raw, err := q.Setting(ctx, attachedKey)
+	if err != nil || len(raw) == 0 {
+		return all, err
+	}
+	return all, json.Unmarshal(raw, &all)
+}
+
+func writeAttached(ctx context.Context, q contract.Queue, all map[string]string) error {
+	raw, err := json.Marshal(all)
+	if err != nil {
+		return err
+	}
+	return q.SetSetting(ctx, attachedKey, raw)
+}
+
+// admit stores the new computer's credential. The name comes first, so a
+// credential that works can always be removed by name. Caller holds d.mu.
+func (d *attachDesk) admit(ctx context.Context, k Knock) error {
+	all, err := readAttached(ctx, d.q)
+	if err != nil {
+		return err
+	}
+	if old, taken := all[k.Machine]; taken && old != k.Credential {
+		return errors.New("a computer with that name is already attached")
+	}
+	all[k.Machine] = k.Credential
+	if err := writeAttached(ctx, d.q, all); err != nil {
+		return err
+	}
+	value, err := json.Marshal(MachineCredential{Machine: k.Machine, At: time.Now().UTC()})
+	if err != nil {
+		return err
+	}
+	return d.q.SetSetting(ctx, credentialKey(k.Credential), value)
+}
+
+// remove takes a computer's access away. It needs nothing from that
+// computer: its credential stops working at once, and whatever it was
+// running starts again elsewhere, because no result from it can count now.
+func (d *attachDesk) remove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Machine string `json:"machine"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ctx := r.Context()
+	all, err := readAttached(ctx, d.q)
+	if err != nil {
+		apiError(w, 500, "request_failed", "attached computers are unreadable")
+		return
+	}
+	var match []string
+	for id := range all {
+		if id == req.Machine {
+			match = []string{id}
+			break
+		}
+		if shortName(id) == req.Machine {
+			match = append(match, id)
+		}
+	}
+	slices.Sort(match)
+	if len(match) != 1 {
+		text := "no attached computer has that name"
+		if len(match) > 1 {
+			text = "several have that name; use one of: " + strings.Join(match, ", ")
+		}
+		apiError(w, 404, contract.CodeMachineUnknown, text)
+		return
+	}
+	id := match[0]
+	value, _ := json.Marshal(MachineCredential{Machine: id, At: time.Now().UTC(), Revoked: true})
+	if err := d.q.SetSetting(ctx, credentialKey(all[id]), value); err != nil {
+		apiError(w, 500, "request_failed", "not removed")
+		return
+	}
+	if d.gone != nil {
+		d.gone(id)
+	}
+	if err := d.release(ctx, id); err != nil {
+		// Its access is gone. Keep the name so the same command finishes.
+		apiError(w, 500, "request_failed", "its access is removed, but its work has not moved yet; run this again")
+		return
+	}
+	delete(all, id)
+	if err := writeAttached(ctx, d.q, all); err != nil {
+		apiError(w, 500, "request_failed", "its access is removed, but its name is still listed; run this again")
+		return
+	}
+	reply(w, map[string]string{"machine": id})
+}
+
+// release moves a removed computer's work and stops offering it more.
+func (d *attachDesk) release(ctx context.Context, id string) error {
+	v, err := d.q.View(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range v.Machines {
+		if m.ID != id {
+			continue
+		}
+		if _, err := d.q.Leave(ctx, id, true); err != nil {
+			return err
+		}
+		if err := d.q.Sleep(ctx, contract.SleepNotice{Machine: id, Session: m.Session}); err != nil && !errors.Is(err, contract.ErrStale) {
+			return err
+		}
+	}
+	return nil
+}
+
+// Attached says which computer a bearer credential belongs to, and whether
+// the owner has taken its access away.
+func Attached(q contract.Queue) func(context.Context, string) (machine string, removed bool) {
+	return func(ctx context.Context, bearer string) (string, bool) {
 		sum := sha256.Sum256([]byte(bearer))
 		raw, err := q.Setting(ctx, credentialKey(hex.EncodeToString(sum[:])))
 		var c MachineCredential
-		if err != nil || len(raw) == 0 || json.Unmarshal(raw, &c) != nil || c.Revoked {
-			return ""
+		if err != nil || len(raw) == 0 || json.Unmarshal(raw, &c) != nil {
+			return "", false
 		}
-		return c.Machine
+		return c.Machine, c.Revoked
 	}
 }
 
 // AttachHandler serves /api/attach/*. Package api authenticates every route
 // but knock and pair, which hand out nothing without the passkey.
-func AttachHandler(q contract.Queue, pin string) http.Handler {
-	d := &attachDesk{q: q, pin: pin, open: map[string]*waiting{}, ran: map[string]map[string]bool{}, did: map[string]int{}}
+// gone hears of each removed computer.
+func AttachHandler(q contract.Queue, pin string, gone func(machine string)) http.Handler {
+	d := &attachDesk{q: q, pin: pin, gone: gone, open: map[string]*waiting{}, ran: map[string]map[string]bool{}, did: map[string]int{}}
 	m := http.NewServeMux()
 	m.HandleFunc("POST "+RouteAttachKnock, d.knock)
 	m.HandleFunc("POST "+RouteAttachPair, d.exchange)
 	m.HandleFunc("GET "+RouteAttachSelf, d.self)
 	m.HandleFunc("GET "+routeAttachPending, d.pending)
 	m.HandleFunc("POST "+routeAttachApprove, d.approve)
+	m.HandleFunc("POST "+routeAttachRemove, d.remove)
 	return m
 }
 
@@ -286,7 +350,7 @@ func (d *attachDesk) exchange(w http.ResponseWriter, r *http.Request) {
 	}
 	k.seen = time.Now()
 	d.mu.Unlock()
-	if req.Round == 0 {
+	if req.KE2 == nil {
 		select {
 		case <-k.code:
 		case <-r.Context().Done():
@@ -305,41 +369,23 @@ func (d *attachDesk) exchange(w http.ResponseWriter, r *http.Request) {
 		gone()
 		return
 	}
-	refuse := func() {
+	if req.KE2 == nil {
+		reply(w, pairReply{KE1: k.pair.ke1})
+		return
+	}
+	ke3, err := k.pair.finish(req.KE2)
+	if err != nil {
 		d.endLocked(req.Session, errors.New("the codes did not match: retype the code that computer shows now. If it happens again, something on this network may be interfering"))
 		gone()
-	}
-	if req.Round != k.round || req.Round > passkeyBits {
-		refuse()
 		return
 	}
-	var out pairReply
-	if req.Round > 0 {
-		if !k.pair.opens(req.Round-1, req.Reveal) {
-			refuse()
-			return
-		}
-		out.Reveal = hex.EncodeToString(k.pair.nonce)
-	}
-	if req.Round == passkeyBits {
-		value, _ := json.Marshal(MachineCredential{Machine: k.Machine, At: time.Now().UTC()})
-		if err := d.q.SetSetting(r.Context(), credentialKey(k.Credential), value); err != nil {
-			d.endLocked(req.Session, errors.New("the queue could not store the new computer"))
-			apiError(w, 500, "request_failed", "not stored")
-			return
-		}
-		d.endLocked(req.Session, nil)
-		reply(w, out)
+	if err := d.admit(r.Context(), k.Knock); err != nil {
+		d.endLocked(req.Session, errors.New("the queue could not store the new computer"))
+		apiError(w, 500, "request_failed", "not stored")
 		return
 	}
-	if !hex64.MatchString(req.Commit) {
-		refuse()
-		return
-	}
-	k.pair.theirs = req.Commit
-	out.Commit = k.pair.commit(req.Round)
-	k.round++
-	reply(w, out)
+	d.endLocked(req.Session, nil)
+	reply(w, pairReply{KE3: ke3})
 }
 
 // self answers the machine package api authenticated, about itself only.
@@ -425,7 +471,7 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(match) != 1 {
-		// Never try one passkey on two computers: each failure leaks a bit.
+		// One typed code is one attempt, so never try it on two computers.
 		for _, k := range match {
 			d.endLocked(k.session, nil)
 		}
@@ -438,7 +484,7 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k := match[0]
-	p, err := newPairing("queue", d.pin, k.session, code[2:], k.Knock)
+	p, err := newApprover(d.pin, k.session, code[2:], k.Knock)
 	if err != nil {
 		d.mu.Unlock()
 		apiError(w, 400, contract.CodeRequestInvalid, err.Error())
@@ -487,6 +533,29 @@ func attachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	return attachThis(ctx, *at, *here, *personal, stdout, stderr)
+}
+
+// detachCmd takes a computer's access away, whether or not it still exists.
+func detachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("detach", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	a := authorityFlagsNamed(f)
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 1 {
+		return errors.New("name the computer: myce detach NAME")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var out map[string]string
+	if err := c.Call(ctx, http.MethodPost, routeAttachRemove, map[string]string{"machine": f.Arg(0)}, &out); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "detached: %s\n", shortName(out["machine"]))
+	return err
 }
 
 func authorityFlagsNamed(f *flag.FlagSet) *authority {
@@ -540,8 +609,8 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		fmt.Fprintln(stderr, "This computer has no user service manager, so it is lent while this command runs.")
 	}
 	if here {
-		s.Node.Slice, s.Root = "", ""
-		if err := s.place(); err != nil {
+		s.Node.Slice, s.Node.Here = "", true
+		if err := s.place(ctx); err != nil {
 			return err
 		}
 		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
@@ -579,11 +648,11 @@ func serviceManager(ctx context.Context) bool {
 }
 
 // place writes everything Apply does, without a service.
-func (s Setup) place() error {
+func (s Setup) place(ctx context.Context) error {
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
-	return errors.Join(s.writeAuthority(), copyBinary(s.Binary()), writeJSON(s.Config(), s.Node))
+	return errors.Join(s.writeAuthority(), ensureSelf(ctx, s.Binary()), writeJSON(s.Config(), s.Node))
 }
 
 // AttachedSelf is GET /api/attach/self: only the asking machine's own facts.
@@ -747,7 +816,7 @@ func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer) 
 	code := fmt.Sprintf("%08d", n)
 	k.Select = code[:2]
 	// Not package client: its stall watch and retries need a credential the
-	// queue already accepts, and a replayed round would burn the code.
+	// queue already accepts, and a repeated answer would burn the code.
 	t := contract.PinnedTransport(pin)
 	defer t.CloseIdleConnections()
 	hc := &http.Client{Transport: t, Timeout: 2 * pairWait}
@@ -758,32 +827,26 @@ func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer) 
 	if err := call(RouteAttachKnock, k, &s); err != nil {
 		return err
 	}
-	p, err := newPairing("new", pin, s.Session, code[2:], k)
+	p, err := newNewcomer(pin, s.Session, code[2:], k)
 	if err != nil {
 		return err
 	}
 	w := bufio.NewWriter(stdout)
 	fmt.Fprintf(w, "\n    %s %s %s\n\nType this on a computer you already have:  myce attach %s\n\n", code[:2], code[2:5], code[5:], code)
 	w.Flush()
-	req := pairRequest{Session: s.Session, Commit: p.commit(0)}
+	req := pairRequest{Session: s.Session}
 	for {
 		var out pairReply
 		if err := call(RouteAttachPair, req, &out); err != nil {
 			return err
 		}
-		if out.Wait && req.Round == 0 {
-			continue
-		}
-		if req.Round > 0 && !p.opens(req.Round-1, out.Reveal) {
-			return errors.New("that queue could not prove the code")
-		}
-		if req.Round == passkeyBits {
-			return nil
-		}
-		p.theirs = out.Commit
-		req = pairRequest{Session: s.Session, Round: req.Round + 1, Reveal: hex.EncodeToString(p.nonce)}
-		if req.Round < passkeyBits {
-			req.Commit = p.commit(req.Round)
+		switch {
+		case req.KE2 != nil:
+			return p.proven(out.KE3)
+		case !out.Wait:
+			if req.KE2, err = p.answer(out.KE1); err != nil {
+				return err
+			}
 		}
 	}
 }

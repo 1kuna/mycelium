@@ -41,11 +41,11 @@ type Options struct {
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
 	Resolve         contract.AdviceFunc
 	Portability     contract.AdviceFunc
-	Join            http.Handler                                    // /api/invites, /api/invites/redeem (package install)
-	Fleet           http.Handler                                    // /api/fleet/* (package install)
-	Attach          http.Handler                                    // /api/attach/* (package install)
-	Machine         func(ctx context.Context, bearer string) string // the attached computer a credential belongs to
-	Dev             http.Handler                                    // /api/dev/* in myce dev only
+	Join            http.Handler                                                            // /api/invites, /api/invites/redeem (package install)
+	Fleet           http.Handler                                                            // /api/fleet/* (package install)
+	Attach          http.Handler                                                            // /api/attach/* (package install)
+	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
+	Dev             http.Handler                                                            // /api/dev/* in myce dev only
 	Local           *contract.CompactLocal
 	Release         string      // queue release, shown as queue_release in status
 	Queue           string      // this queue's own ID (contract.QueueHeader)
@@ -119,13 +119,27 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) && !s.attachedMachine(w, r) {
+	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) {
+		ok, removed := s.attachedMachine(w, r)
+		if removed {
+			fail(w, refusal(http.StatusUnauthorized, contract.CodeMachineRemoved))
+			return
+		}
+		if ok {
+			s.route(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}
 		fail(w, refusal(http.StatusUnauthorized, contract.CodeAuthRequired))
 		return
 	}
+	s.route(w, r)
+}
+
+// route serves a request whose sender may make it.
+func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	_, pattern := s.mux.Handler(r)
 	if pattern == "" {
 		s.unrouted(w, r)
@@ -182,42 +196,47 @@ func attachOpen(path string) bool {
 // change policy, speak for another machine, or publish an environment that
 // other machines would run. Files are named by SHA-256, so it reads only
 // what a job it was given names.
-func (s *server) attachedMachine(w http.ResponseWriter, r *http.Request) bool {
+func (s *server) attachedMachine(w http.ResponseWriter, r *http.Request) (ok, removed bool) {
 	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || s.o.Machine == nil || r.TLS == nil || !workerRoute(r.Method, r.URL.Path) {
-		return false
+	if !ok || s.o.Attached == nil || r.TLS == nil {
+		return false, false
 	}
-	machine := s.o.Machine(r.Context(), bearer)
-	if machine == "" {
-		return false
+	machine, removed := s.o.Attached(r.Context(), bearer)
+	if machine == "" || removed || !workerRoute(r.Method, r.URL.Path) {
+		return false, removed
 	}
 	if r.URL.Path == "/api/attach/self" {
 		r.Header.Set("X-Myce-Attached", machine)
-		return true
+		return true, false
 	}
-	if !strings.HasPrefix(r.URL.Path, "/api/workers/") {
-		return true
+	if strings.HasSuffix(r.URL.Path, "/leave") { // the path names the machine
+		return r.URL.Path == "/api/workers/"+machine+"/leave", false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/workers/") && r.URL.Path != "/api/bodies" {
+		return true, false
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	var claimed struct {
 		Machine string `json:"machine"`
 	}
 	if err != nil || json.Unmarshal(data, &claimed) != nil || claimed.Machine != machine {
-		return false
+		return false, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
-	return true
+	return true, false
 }
 
 func workerRoute(method, path string) bool {
 	switch path {
 	case "/api/ping", "/api/attach/self", "/api/fleet/release", "/api/fleet/artifact":
 		return method == http.MethodGet
+	case "/api/bodies": // what it lends; reading who lends is for homes
+		return method == http.MethodPost || method == http.MethodDelete
 	case "/api/files/preflight", "/api/files/input-claims":
 		return method == http.MethodPost
 	}
 	if strings.HasPrefix(path, "/api/workers/") {
-		return method == http.MethodPost && !strings.HasSuffix(path, "/leave")
+		return method == http.MethodPost
 	}
 	for _, p := range []string{"/api/files/blobs/", "/api/files/checkpoint/resume/", "/api/files/holders/", "/api/files/environment-images/"} {
 		if strings.HasPrefix(path, p) {
