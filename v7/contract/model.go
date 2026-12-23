@@ -1208,6 +1208,12 @@ type JobView struct {
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 }
 
+// PinnedOff reports a placement field that keeps the job off this slot.
+func (j *JobView) PinnedOff(machine, slot string) bool {
+	return j.PinHost != "" && j.PinHost != machine || j.PinDevice != "" && j.PinDevice != slot ||
+		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine)
+}
+
 type SetupDisk struct {
 	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion

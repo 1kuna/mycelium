@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -26,6 +27,37 @@ type DeviceFit struct {
 	Job       string           `json:"feasible_job,omitempty"`
 	Obstacles []DeviceObstacle `json:"obstacles,omitempty"`
 	Change    *CapacityAction  `json:"single_change,omitempty"`
+	Reason    string           `json:"reason,omitempty"` // the reason nearest to being solved among ready jobs
+}
+
+// Why an idle slot took none of the ready jobs. A slot can wait for several
+// reasons at once. It is charged to the first in this order that applies to
+// any job, from the ones Mycelium can solve to the ones the job must.
+const (
+	IdleSeemedToFit = "seemed_to_fit"
+	IdleCores       = "cores"
+	IdleDevice      = "device_memory_or_exclusive_use"
+	IdleRequirement = "job_requirement"
+	IdleOtherGPU    = "needs_another_gpu_type"
+)
+
+var idleOrder = []string{IdleSeemedToFit, ReasonReleasing, ReasonRetrying, ReasonFasterElsewhere, ReasonBehindHigher, ReasonPreparing,
+	CapacityDarwinCleanup, ReasonMemoryReading, "", CapacityDisk, CapacityMemory, IdleCores, IdleDevice, ReasonProjectLimit,
+	IdleRequirement, CapacityPin, CapacityVariant, IdleOtherGPU}
+
+// NearerIdleReason keeps the reason nearest to being solved. A block with no
+// place in the order ranks as the empty reason does.
+func NearerIdleReason(a, b string) string {
+	rank := func(r string) int {
+		if i := slices.Index(idleOrder, r); i >= 0 {
+			return i
+		}
+		return slices.Index(idleOrder, "")
+	}
+	if a == "" || b != "" && rank(b) < rank(a) {
+		return b
+	}
+	return a
 }
 
 type DeviceObstacle struct {
@@ -35,7 +67,12 @@ type DeviceObstacle struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-const CapacityWindow = 24 * time.Hour
+// Capacity records are kept for CapacityWindow. Health covers the last
+// HealthWindow of them unless asked for another period.
+const (
+	CapacityWindow = 7 * 24 * time.Hour
+	HealthWindow   = 24 * time.Hour
+)
 
 const (
 	CapacityDarwinCleanup = ReasonDarwinJobCleanup
@@ -107,8 +144,10 @@ func CapacityGiB(bytes uint64) string {
 	return fmt.Sprintf("%.2f GiB", math.Ceil(float64(bytes)*100/(1<<30))/100)
 }
 
-// CapacityMiss records a block observation, a refusal, or a closed project
-// idle spell (when Slot is set). A spell ends at At and begins at Since.
+// CapacityMiss records a block observation, a refusal, or a closed idle
+// spell (when Slot is set). A spell ends at At and begins at Since. It is
+// either one project's opportunity or, with no project, the whole slot's
+// idle time for one cause.
 type CapacityMiss struct {
 	At      time.Time `json:"at"`
 	Machine string    `json:"machine"`
@@ -122,43 +161,66 @@ type CapacityMiss struct {
 	Since   time.Time `json:"since,omitzero"`
 }
 
-// OpportunityHours unions observed project opportunities on each physical
-// slot. An empty project counts a shared slot once across the whole fleet.
-// A gap between observations contributes no time.
-func (v *View) OpportunityHours(project string, from time.Time) map[string]float64 {
-	type slot struct{ machine, id string }
+// OpportunityHours unions a project's observed opportunities on each
+// physical slot. A gap between observations contributes no time.
+func (v *View) OpportunityHours(project string, from, through time.Time) map[string]float64 {
+	hours := map[string]float64{}
+	for k, h := range v.spellHours(from, through, func(e CapacityMiss) bool { return e.Project == project }) {
+		hours[k.machine] += h
+	}
+	return hours
+}
+
+// IdleBy adds up each machine's idle slot hours beside ready work by reason,
+// longest first.
+func (v *View) IdleBy(from, through time.Time) map[string][]IdleReason {
+	out := map[string][]IdleReason{}
+	for k, h := range v.spellHours(from, through, func(e CapacityMiss) bool { return e.Project == "" && e.Cause != "" }) {
+		out[k.machine] = append(out[k.machine], IdleReason{Slot: k.slot, Reason: k.cause, Hours: h})
+	}
+	for _, rows := range out {
+		slices.SortFunc(rows, func(a, b IdleReason) int {
+			return cmp.Or(cmp.Compare(a.Slot, b.Slot), cmp.Compare(b.Hours, a.Hours), cmp.Compare(a.Reason, b.Reason))
+		})
+	}
+	return out
+}
+
+type spellKey struct{ machine, slot, cause string }
+
+func (v *View) spellHours(from, through time.Time, counts func(CapacityMiss) bool) map[spellKey]float64 {
 	type span struct{ start, end time.Time }
-	spans := map[slot][]span{}
+	spans := map[spellKey][]span{}
 	for _, evidence := range [][]CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
 		for _, e := range evidence {
-			if (project != "" && e.Project != project) || e.Slot == "" || e.Since.IsZero() {
+			if e.Slot == "" || e.Since.IsZero() || !counts(e) {
 				continue
 			}
 			start, end := e.Since, e.At
 			if start.Before(from) {
 				start = from
 			}
-			if end.After(v.At) {
-				end = v.At
+			if end.After(through) {
+				end = through
 			}
 			if end.After(start) {
-				key := slot{e.Machine, e.Slot}
+				key := spellKey{e.Machine, e.Slot, e.Cause}
 				spans[key] = append(spans[key], span{start, end})
 			}
 		}
 	}
-	hours := map[string]float64{}
+	hours := map[spellKey]float64{}
 	for key, intervals := range spans {
 		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
-		var through time.Time
+		var covered time.Time
 		for _, interval := range intervals {
 			start := interval.start
-			if through.After(start) {
-				start = through
+			if covered.After(start) {
+				start = covered
 			}
 			if interval.end.After(start) {
-				hours[key.machine] += interval.end.Sub(start).Hours()
-				through = interval.end
+				hours[key] += interval.end.Sub(start).Hours()
+				covered = interval.end
 			}
 		}
 	}
@@ -170,11 +232,11 @@ type HealthReport struct {
 	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings        []OpeningProgress      `json:"openings,omitempty"`
 	Waiting         []WaitState            `json:"waiting,omitempty"`
-	From            time.Time              `json:"from"`
+	From            time.Time              `json:"from"` // From and Through bound the recorded evidence
+	Through         time.Time              `json:"through"`
 	Now             time.Time              `json:"now"`
 	Project         string                 `json:"project,omitempty"`
 	Machines        []MachineHealth        `json:"machines"`
-	IdleHoursScope  string                 `json:"idle_slot_hours_scope,omitempty"`
 	Webhooks        *WebhookFailures       `json:"webhooks,omitempty"`
 	RecordRetention *RecordRetentionHealth `json:"record_retention,omitempty"`
 	QueueBackup     *QueueBackupHealth     `json:"queue_backup,omitempty"`
@@ -303,8 +365,8 @@ type WebhookFailures struct {
 
 type MachineHealth struct {
 	ID             string              `json:"id"`
-	Idle           IdleHours           `json:"idle_slot_hours"`
-	IdleObserved   []IdleObservation   `json:"idle_opportunities_observed,omitempty"`
+	Opportunity    float64             `json:"project_opportunity_hours,omitempty"` // project health only
+	IdleBy         []IdleReason        `json:"idle_hours_by_reason,omitempty"`
 	Missed         map[string]int      `json:"missed_jobs"`
 	Refusals       map[string]int      `json:"storage_refusals"`
 	LaunchRefusals map[string]int      `json:"launch_refusals,omitempty"`
@@ -316,21 +378,12 @@ type MachineHealth struct {
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }
 
-const IdleHoursCurrentPlan = "current_plan"
-
-type IdleHours struct {
-	Defect      float64 `json:"defect"`
-	Opportunity float64 `json:"opportunity"`
-	Legitimate  float64 `json:"legitimate"`
-}
-
-// IdleObservation identifies a slot on which the planner recorded room for
-// a job with a variant or placement gap. The two observations can be the
-// same instant. Coverage between observations is unknown.
-type IdleObservation struct {
-	Slot  string    `json:"slot"`
-	First time.Time `json:"first_observed"`
-	Last  time.Time `json:"last_observed"`
+// IdleReason is how long a CPU pool with a whole core free, or an unused
+// device, sat beside ready work for one reason.
+type IdleReason struct {
+	Slot   string  `json:"slot"`
+	Reason string  `json:"reason"`
+	Hours  float64 `json:"hours"`
 }
 
 type HealthAction struct {

@@ -458,6 +458,10 @@ func (m *Member) PruneRecords(ctx context.Context) (err error) {
 				event.Cutoff = now.Add(-HistoryRetention).UnixNano()
 			case pruneDetached, pruneObservations:
 				event.Cutoff = now.Add(-RecordRetention).UnixNano()
+			case pruneMisses:
+				if m.exec.returned {
+					event.Cutoff = now.Add(-contract.CapacityWindow).UnixNano()
+				}
 			}
 			var r pruneResult
 			err := m.decideEvent(ctx, term, event, nil, &r)
@@ -665,7 +669,11 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case pruneEvents:
 		return a.pruneHistory(v, t, c, finish)
 	case pruneMisses:
-		return pruneHead(v, t, c, store.CapacityMisses, f.Clock-int64(contract.CapacityWindow), finish)
+		cutoff := a.event.Cutoff
+		if cutoff == 0 { // replicated decisions must reproduce the committed roots
+			cutoff = f.Clock - int64(24*time.Hour)
+		}
+		return pruneHead(v, t, c, store.CapacityMisses, cutoff, finish)
 	case pruneObservations:
 		return a.pruneObservations(t, c, &r, finish)
 	case pruneDetached:

@@ -294,13 +294,12 @@ only the first action and may be reporting a different job or host.
 Recheck the changed entry with `myce spec check --resolve --entry NAME`.
 The accepted job keeps its submitted requirements.
 
-`myce health` labels fleet idle-hour estimates as current-plan figures.
-Its separate historical observations cover the last 24 hours. They show
-when the planner found spare room that a waiting job could have used with
-a compatible variant or a relaxed pin. Historical fleet idle hours are unknown.
+`myce health` reports how long each CPU pool or GPU sat idle beside ready
+work, by reason. Add `--since 72h` for a longer period, or `--until TIME` for
+an earlier one. Records go back 7 days.
 
 `myce health --project PROJECT --json` reports each machine's
-`blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours. Hours summarize recorded spans once per slot within
+`blocked_jobs` by cause and `project_opportunity_hours`: the hours a compatible
+variant or a relaxed pin would have opened. Hours summarize recorded spans once per slot within
 the project. Projects can have
 opportunities on the same slot.
