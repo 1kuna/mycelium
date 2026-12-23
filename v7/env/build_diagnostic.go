@@ -135,6 +135,10 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 		strings.Contains(text, "no such file or directory") && strings.Contains(text, "error: command"),
 		strings.Contains(text, "can't find rust compiler"):
 		return contract.BuildDiagnosticMissingTool
+	// uv names the tag that ruled out every wheel, or the platform a lock omits.
+	case strings.Contains(text, "wheels with a matching platform tag"),
+		strings.Contains(text, "doesn't have a source distribution or wheel for the current platform"):
+		return contract.BuildDiagnosticPlatform
 	case strings.Contains(text, "build backend"), strings.Contains(text, "failed to build"):
 		return contract.BuildDiagnosticBackend
 	default:
