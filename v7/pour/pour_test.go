@@ -2401,10 +2401,16 @@ func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
 
 // A launch the worker refused because freeing its cache wasn't enough waits
 // while the worker would refuse it again. The worker sets aside all that
-// running work was granted, not what it uses so far.
+// running work was granted, not what it uses so far. On a card nobody else uses
+// it frees no cache first, so nothing is left to wait for.
 func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 	t.Parallel()
-	for reclaimable, starts := range map[uint64]int{25: 0, 0: 1} {
+	for _, c := range []struct {
+		reclaimable uint64
+		shared      bool
+		starts      int
+	}{{25, true, 0}, {0, true, 1}, {90, false, 1}} {
+		reclaimable, starts := c.reclaimable, c.starts
 		card := gpu("cuda:0", "cuda", 121)
 		card.Unified = true
 		m := box("a", 20, 121, "linux", card)
@@ -2416,9 +2422,12 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 		first := onGPU(work("first", time.Hour, 1, 10, "linux"), "cuda", 0)
 		next := onGPU(work("next", time.Hour, 1, 40, "linux"), "cuda", 0)
 		w.peaks[fmt.Sprint(next.v.Work, "/", contract.VariantKey(next.v.Variants[0]))] = [2]uint64{40 * gb, 0}
-		w.submit(first, next)
-		first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
-			Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
+		w.submit(next)
+		if c.shared {
+			w.submit(first)
+			first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
+				Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
+		}
 		until := t0.Add(32 * time.Minute)
 		key := contract.VariantKeyOn(next.v.Variants[0], m.Inventory.KindFor(next.v.Variants[0].Target))
 		next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}

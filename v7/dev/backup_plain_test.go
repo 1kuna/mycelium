@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/api"
 	"mycelium/v7/contract"
@@ -38,6 +39,34 @@ func publishPlain(ctx context.Context, n *QueueNode, dir string) error {
 	}
 	defer root.Close()
 	return n.backup.publish(ctx, root, func() error { return nil })
+}
+
+// A restart does not repeat a backup that is still recent.
+func TestRestartKeepsARecentBackup(t *testing.T) {
+	n, mount := plainNode(t, t.TempDir()), t.TempDir()
+	defer n.Close()
+	if err := publishPlain(t.Context(), n, mount); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(mount, "queue-backup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	n.backup.status.Store(nil) // as after a restart
+	if wait := n.backup.recent(root, time.Hour); wait <= 59*time.Minute || wait > time.Hour {
+		t.Fatalf("next backup in %s", wait)
+	}
+	if got := n.backup.health(); got.State != "ready" || got.SnapshotAt.After(info.ModTime()) || got.SnapshotAt.IsZero() {
+		t.Fatalf("health %+v", got)
+	}
+	if wait := n.backup.recent(root, time.Nanosecond); wait != 0 {
+		t.Fatalf("an old backup postponed the next one by %s", wait)
+	}
 }
 
 func TestPlainBackupRestores(t *testing.T) {
