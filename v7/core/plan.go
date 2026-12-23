@@ -661,6 +661,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
+	carried := wj.CarryTo == st.Machine
 	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
@@ -669,7 +670,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
-		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, GrantedAt: w.now,
 	}
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)

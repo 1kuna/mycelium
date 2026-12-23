@@ -2,6 +2,7 @@ package core
 
 import (
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -109,5 +110,49 @@ func TestWhereAFrozenProgramResumes(t *testing.T) {
 				t.Fatalf("%s: %+v", name, g)
 			}
 		}
+	}
+}
+
+// A destination that has no room when the grant reaches it has not been reached: the program
+// is still on its way there, so nothing sends it back only to order it away again.
+func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(movable()).ID
+	ref := e.start("b", "s1")
+	r := running(ref)
+	r.CanMove = contract.MoveProgram
+	e.checkin("b", "s1", r)
+	e.checkin("a", "s1")
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, To: "a"})
+	e.tick()
+	e.checkin("b", "s1", r)
+	if err := e.complete("b", "s1", ref, false, contract.OutcomePlanned, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	if j := e.stored(id); j.Attempt != 2 || j.CarryTo != "" {
+		t.Fatalf("not granted: %+v", j)
+	}
+	full := func(free uint64) *contract.Directive {
+		e.clock.Advance(time.Second)
+		c, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: free}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(c, contract.ActStart)
+	}
+	if d := full(1 << 20); d != nil {
+		t.Fatalf("started without room: %+v", d)
+	}
+	if v := e.viewOf(id); v.State != contract.StateQueued || v.CarryTo != "a" {
+		t.Fatalf("after the grant was taken back: %s, going to %q", v.State, v.CarryTo)
+	}
+	e.tick()
+	if d := full(30 << 30); d == nil {
+		t.Fatal("never carried on")
+	}
+	if j := e.stored(id); j.CarryTo != "" {
+		t.Fatalf("arrived, still going to %q", j.CarryTo)
 	}
 }
