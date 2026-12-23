@@ -85,11 +85,11 @@ type Job struct {
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
 
 	// Inputs names the manifest this job shares with its fan-out:
-	// CommonInputs. OwnInputs holds the files only this job has, which win
+	// Common. OwnInputs holds the files only this job has, which win
 	// when both hold a name. Spec.Files is the result, in memory.
-	Inputs       string                `json:"inputs,omitempty"`
-	CommonInputs contract.FileManifest `json:"-"`
-	OwnInputs    contract.FileManifest `json:"-"`
+	Inputs    string                `json:"inputs,omitempty"`
+	Common    *contract.SharedFiles `json:"-"`
+	OwnInputs contract.FileManifest `json:"-"`
 }
 
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.

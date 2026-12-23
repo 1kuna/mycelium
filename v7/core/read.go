@@ -707,7 +707,7 @@ type retainedJobs struct {
 
 type retainedRow struct {
 	data   []byte
-	common contract.FileManifest // shared inputs the data only names
+	common *contract.SharedFiles // shared inputs the data only names
 }
 
 func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
@@ -734,7 +734,7 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 			save := func(id string, data []byte) error {
 				j, err := tx.DecodeJob(data)
 				if err == nil {
-					cache.rows[id] = retainedRow{data, j.CommonInputs}
+					cache.rows[id] = retainedRow{data, j.Common}
 				}
 				return err
 			}

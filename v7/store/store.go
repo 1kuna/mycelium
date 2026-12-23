@@ -559,7 +559,7 @@ type Tx struct {
 	batch   *writeBatch
 	stream  *journalCapture
 
-	manifests map[string]contract.FileManifest
+	manifests map[string]*contract.SharedFiles
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
