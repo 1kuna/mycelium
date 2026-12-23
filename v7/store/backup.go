@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
@@ -74,7 +73,7 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 		}
 		for more := true; more && err == nil; {
 			const step = 256
-			start := time.Now()
+			start := diskClock.Now()
 			if more, err = copier.Step(step); err == nil {
 				err = Yield(ctx, start, step*int64(pageSize))
 			}

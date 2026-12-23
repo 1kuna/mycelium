@@ -1426,7 +1426,11 @@ disaster recovery queue to workers.
 
 A queue kept in plain SQLite rows checks each row when it reads it. After a
 clean stop it serves at once. After a crash it first checks the structure of
-its database, which takes seconds for each GiB. Each backup checks every page
+its database, which reads all of it: about two minutes for 20 GiB on a disk that
+reads 180 MiB/s, and longer if the disk has other work. The log says so when the
+check starts and when it passes. `queue.db.unclean` records the crash until
+then, so a start that is stopped during the check leaves it to the next one.
+Each backup checks every page
 and row of its copy. If that has not happened for a day, or after a crash, the
 queue checks its own database in the background once it serves. The empty file
 `queue.db.checked` carries the time of the last full check. Background checks
@@ -1440,13 +1444,27 @@ passes.
 ### When a plain queue's database is mostly waste
 
 If more than half of the database, and at least 1 GiB, is free pages or change
-log rows that an earlier release stored whole, the next start rebuilds it
-before serving. It copies every other row, checked against its checksum, to
-`queue.db.shrink`, checks the new file and renames it over `queue.db`. The time
-depends on the rows kept, not on the waste, and the log gives both sizes. It needs free
-space for twice the rows kept; without it the queue starts at its old size and
-logs why. If it is interrupted, the old database is untouched and the next
-start tries again.
+log rows that an earlier release stored whole, the next start after a clean
+stop rebuilds it before serving. It copies every other row to
+`queue.db.shrink`, compares each with its checksum and the number of rows with
+every index, checks the new file and renames it over `queue.db`. The time
+depends on the rows kept, not on the waste, and the log gives both sizes.
+
+The old file stays as `queue.db.before-shrink` until everything in the new one
+has passed a check. The queue starts that check as soon as it serves, then
+removes the old file. If the check finds damage, the queue stops and the old
+file stays. It lacks what was committed after the rebuild, so compare it with
+the latest backup before you restore either.
+
+The queue starts at its old size, and logs why, whenever a copy might not be
+complete: after a crash, while `queue.db.damaged` exists, if a table has no
+index to count its rows by, or while another process reads the database. It also
+does so without free space for twice the rows kept. Damage found by the rebuild
+is handled as described above. An interrupted rebuild leaves the old database
+untouched, and the next start after a clean stop tries again.
+
+If `queue.db` is a symlink, all these files are beside the database it points
+to. A link to a missing file refuses to start.
 
 ### Schedule backups of a plain queue
 

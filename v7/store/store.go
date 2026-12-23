@@ -171,6 +171,14 @@ type DB struct {
 // check passed lately, and closes Damaged if it finds something. Only after a
 // crash, or once damage was found, does a check come before serving.
 func Open(path string, clock contract.Clock) (*DB, error) {
+	// SQLite keeps its files beside the real database, and a rebuild replaces
+	// it: neither may meet a symlink instead.
+	real, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		path = real
+	} else if link, _ := exists(path); link || !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
 	lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, err
@@ -187,13 +195,18 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	suspect, err := pendingWAL(path)
+	if err == nil && suspect {
+		err = recordCrash(path)
+	} else if err == nil {
+		suspect, err = exists(path + uncleanSuffix) // no check has passed since
+	}
 	if err != nil {
 		stop()
 		lock.Close()
 		return nil, err
 	}
-	rebuilt, err := shrink(ctx, path)
-	if err != nil {
+	_, unproven := shrink(ctx, path)
+	if err := unproven; err != nil {
 		log.Printf("queue: the database keeps its size: %v", err)
 		if errors.Is(err, ErrCorrupt) {
 			if err := recordDamage(path, err); err != nil {
@@ -213,14 +226,19 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
-	checked, err := d.checkOpened(ctx, suspect && !rebuilt)
+	checked, err := d.checkOpened(ctx, suspect)
 	if err != nil {
 		d.Close()
 		return nil, err
 	}
-	if checked || rebuilt {
+	replaced, err := exists(path + keptSuffix)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	if checked {
 		d.markChecked()
-	} else if suspect || !d.checkedLately() {
+	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
 		d.background.Add(1)
 		go d.verify(ctx)
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 
 	"modernc.org/sqlite"
@@ -113,10 +114,7 @@ func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
 	}
-	var native *sqlite.Error
-	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
-		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
-	}
+	err = corrupt(err)
 	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
 		if d.path != "" && errors.Is(err, ErrCorrupt) {
 			// A restart must not serve again until it finds the same damage.
@@ -129,10 +127,35 @@ func (d *DB) check(err error) error {
 	return err
 }
 
+// corrupt marks damage that SQLite itself reports.
+func corrupt(err error) error {
+	var native *sqlite.Error
+	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
+		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	return err
+}
+
 // damagedSuffix names the file beside a database that was found damaged. The
 // next Open checks everything before it serves, and removes the file if the
 // database is sound, for example after a restore.
 const damagedSuffix = ".damaged"
+
+// uncleanSuffix names the file that records a crash. Opening the database
+// folds in the WAL, which is the only other trace of one, so without this file
+// a start that is stopped during its check would let the next one skip it.
+const uncleanSuffix = ".unclean"
+
+func recordCrash(path string) error {
+	if err := localfs.WriteDurable(path+uncleanSuffix, []byte("the last process did not close the database\n")); err != nil {
+		return err
+	}
+	// Whatever was checked before the crash needs a full check again.
+	if err := os.Remove(path + checkedSuffix); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 func recordDamage(path string, found error) error {
 	return localfs.WriteDurable(path+damagedSuffix, []byte(found.Error()+"\n"))
@@ -187,6 +210,10 @@ func checker(path, query string) (*sql.DB, error) {
 	return c, err
 }
 
+// diskClock paces and times disk work, which takes real time even in a test
+// that stops the queue's clock.
+var diskClock contract.Clock = contract.SystemClock{}
+
 // backgroundRate leaves most of a disk to the work that shares it.
 const backgroundRate = 50 << 20
 
@@ -194,13 +221,11 @@ const backgroundRate = 50 << 20
 // at least as long as it took, and long enough to stay under backgroundRate.
 // Disk priority is not enough, because the owner of the service can override it.
 func Yield(ctx context.Context, start time.Time, size int64) error {
-	took := time.Since(start)
-	rest := time.NewTimer(max(took, time.Duration(size)*time.Second/backgroundRate-took))
-	defer rest.Stop()
+	took := diskClock.Now().Sub(start)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-rest.C:
+	case <-diskClock.After(max(took, time.Duration(size)*time.Second/backgroundRate-took)):
 		return nil
 	}
 }
@@ -214,12 +239,19 @@ const checkEvery = 24 * time.Hour
 
 func (d *DB) checkedLately() bool {
 	info, err := os.Stat(d.path + checkedSuffix)
-	return err == nil && time.Since(info.ModTime()) < checkEvery
+	return err == nil && diskClock.Now().Sub(info.ModTime()) < checkEvery
 }
 
+// markChecked records that every page and row passed a check. That is what the
+// file from before a rebuild was kept for.
 func (d *DB) markChecked() {
 	if err := os.WriteFile(d.path+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
 		log.Printf("queue: cannot record the check: %v", err)
+	}
+	if err := os.Remove(d.path + keptSuffix); err == nil {
+		log.Printf("queue: the rebuilt database passed its full check; removed the old one")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("queue: cannot remove the database from before the rebuild: %v", err)
 	}
 }
 
@@ -227,9 +259,19 @@ func (d *DB) markChecked() {
 // it was found damaged before.
 func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err error) {
 	if suspect {
+		info, err := os.Stat(d.path)
+		if err != nil {
+			return false, err
+		}
+		start, size := diskClock.Now(), info.Size()>>20
+		log.Printf("queue: the last process did not close the database, so its %d MiB are checked before serving: about %s on a disk that reads 180 MiB/s", size, time.Duration(size/180+1)*time.Second)
 		if err := d.check(structure(ctx, d.r, "quick_check(1)")); err != nil {
 			return false, err
 		}
+		if err := os.Remove(d.path + uncleanSuffix); err != nil {
+			return false, err
+		}
+		log.Printf("queue: the database passed the check in %s", diskClock.Now().Sub(start).Round(time.Millisecond))
 	}
 	before, err := os.ReadFile(d.path + damagedSuffix)
 	if errors.Is(err, os.ErrNotExist) {
@@ -297,7 +339,7 @@ func verifyTables(ctx context.Context, c *sql.DB, shape bool) error {
 	}
 	for _, table := range tables {
 		if shape {
-			start := time.Now()
+			start := diskClock.Now()
 			if err := structure(ctx, c, "integrity_check('"+table+"')"); err != nil {
 				return fmt.Errorf("table %s: %w", table, err)
 			}
@@ -314,7 +356,7 @@ func verifyTables(ctx context.Context, c *sql.DB, shape bool) error {
 		for after, n := int64(math.MinInt64), verifyBatch; n == verifyBatch; {
 			var last sql.NullInt64
 			var bad sql.NullString
-			start := time.Now()
+			start := diskClock.Now()
 			if err := c.QueryRowContext(ctx, batch, after, verifyBatch).Scan(&n, &last, &bad); err != nil {
 				return fmt.Errorf("table %s: %w", table, err)
 			}

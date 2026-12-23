@@ -20,6 +20,9 @@ import (
 // is this large and most of the file.
 var shrinkAbove int64 = 1 << 30
 
+// keptSuffix names the file a rebuild replaced.
+const keptSuffix = ".before-shrink"
+
 // shrink rebuilds a closed database that is mostly waste: pages nothing uses,
 // and change log rows of releases that stored whole rows there. It copies
 // every other row, checked against its checksum, to a new file and replaces
@@ -27,18 +30,42 @@ var shrinkAbove int64 = 1 << 30
 // crash at any moment leaves a sound database. The change log starts empty:
 // its only readers are streams of the process that wrote it.
 //
+// A large file is a nuisance and a lost row is gone, so shrink leaves the
+// database alone if anything about it is in doubt, and keeps the old file
+// under another name until everything in the new one has passed a check.
+//
 // This happens before the queue serves, because it needs the database still.
 // It reads the rows it keeps, not the waste.
 func shrink(ctx context.Context, path string) (done bool, err error) {
-	next := path + ".shrink"
+	defer func() { err = corrupt(err) }()
+	next, kept := path+".shrink", path+keptSuffix
 	if err := RemoveCopy(next); err != nil { // left by a crash
 		return false, err
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Size() < shrinkAbove {
+	if err != nil {
 		return false, nil // Open reports a file it cannot read
 	}
-	start := time.Now()
+	if old, err := os.Stat(kept); err == nil && os.SameFile(old, info) {
+		if err := os.Remove(kept); err != nil { // a crash came before the rename
+			return false, err
+		}
+	}
+	if info.Size() < shrinkAbove {
+		return false, nil
+	}
+	if pending, err := pendingWAL(path); err != nil || pending {
+		return false, err
+	}
+	for _, suffix := range []string{damagedSuffix, uncleanSuffix, keptSuffix, "-journal"} {
+		if found, err := exists(path + suffix); err != nil || found {
+			if found {
+				log.Printf("queue: this start does not look for waste in the database, because %s exists", path+suffix)
+			}
+			return false, err
+		}
+	}
+	start := diskClock.Now()
 	old, err := sqlitePath(path)
 	if err != nil {
 		return false, err
@@ -111,13 +138,15 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 	if err := structure(ctx, n, "main.quick_check(1)"); err != nil {
 		return false, err
 	}
-	// The last connection to the old file folds its WAL into it. SQLite would
-	// replay a WAL still there into the new file.
+	// The last connection to the old file removes its WAL and the WAL's index.
+	// SQLite would use ones still there for the new file.
 	if err := n.Close(); err != nil {
 		return false, err
 	}
-	if pending, err := pendingWAL(path); err != nil || pending {
-		return false, errors.Join(err, errors.New("the old database is still in use"))
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if found, err := exists(path + suffix); err != nil || found {
+			return false, errors.Join(err, errors.New("another process is reading the database"))
+		}
 	}
 	f, err := os.OpenFile(next, os.O_RDWR, 0)
 	if err != nil {
@@ -127,10 +156,18 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return false, err
 	}
-	if err := localfs.RenameDurable(next, path); err != nil {
+	// The new file has not passed a full check. The old one keeps a name
+	// until it has, and there is a database at path at every moment.
+	if err := os.Remove(path + checkedSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	log.Printf("queue: rebuilt the database in %s: %d MiB, was %d", time.Since(start).Round(time.Millisecond), info.Size()>>20, size>>20)
+	if err := os.Link(path, kept); err != nil {
+		return false, fmt.Errorf("keep the old database: %w", err)
+	}
+	if err := errors.Join(localfs.SyncParent(kept), localfs.RenameDurable(next, path)); err != nil {
+		return false, err
+	}
+	log.Printf("queue: rebuilt the database in %s: %d MiB, was %d; the old file stays until the new one has passed a full check", diskClock.Now().Sub(start).Round(time.Millisecond), info.Size()>>20, size>>20)
 	return true, nil
 }
 
@@ -157,6 +194,12 @@ func copyRows(ctx context.Context, c *sql.DB) error {
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
+	}
+	// A table missing from a damaged list of tables would go unnoticed.
+	for _, table := range append(PagedTables(), "meta", manifests, "receipts") {
+		if !slices.ContainsFunc(all, func(o object) bool { return o.kind == "table" && o.name == table }) {
+			return fmt.Errorf("it has no table %s yet", table)
+		}
 	}
 	for _, o := range all {
 		if o.kind != "table" {
@@ -187,7 +230,14 @@ func copyRows(ctx context.Context, c *sql.DB) error {
 	return tx.Commit()
 }
 
+// copyTable copies a table and proves that no row stayed behind. A page the
+// table has lost takes its rows out of every read of the table, so what counts
+// is the table's indexes: SQLite first compares each with the table, and each
+// must then hold as many rows as were copied.
 func copyTable(ctx context.Context, tx *sql.Tx, table string) error {
+	if err := structure(ctx, tx, "old.integrity_check('"+table+"')"); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT name, type='INTEGER' AND pk=1 AND (SELECT count(*) FROM pragma_table_xinfo(?1,'old') WHERE pk>0)=1 FROM pragma_table_xinfo(?1,'old') WHERE hidden=0 ORDER BY cid", table)
 	if err != nil {
 		return err
@@ -226,7 +276,41 @@ func copyTable(ctx context.Context, tx *sql.Tx, table string) error {
 	if held != copied {
 		return fmt.Errorf("%w: %d of %d rows match their checksum", ErrCorrupt, copied, held)
 	}
+	rows, err = tx.QueryContext(ctx, "SELECT name FROM pragma_index_list(?,'old') WHERE partial=0", table)
+	if err != nil {
+		return err
+	}
+	var indexes []string
+	for rows.Next() {
+		var index string
+		if err := rows.Scan(&index); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		indexes = append(indexes, index)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if len(indexes) == 0 && copied > 0 {
+		return errors.New("it has no index that proves every row was copied")
+	}
+	for _, index := range indexes {
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM old."+table+` INDEXED BY "`+index+`"`).Scan(&held); err != nil {
+			return err
+		}
+		if held != copied {
+			return fmt.Errorf("%w: copied %d rows, and index %s holds %d", ErrCorrupt, copied, index, held)
+		}
+	}
 	return nil
+}
+
+func exists(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // pendingWAL reports commits that a clean stop would have folded into the
