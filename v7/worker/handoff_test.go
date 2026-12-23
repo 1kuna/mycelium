@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/runtime"
 )
 
 // Existing standalone recovery fixtures create records without a running worker.
@@ -974,6 +975,46 @@ func TestContactLostDuringCustodySync(t *testing.T) {
 					t.Fatalf("upgraded=%t, %+v", h.w.upgraded, r)
 				}
 			})
+		})
+	}
+}
+
+// sleepyRunner runs real processes and sends a sleep notice right after the
+// worker's last contact check, before the supervisor is released.
+type sleepyRunner struct {
+	contract.Runner
+	h *harness
+}
+
+func (r sleepyRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	record := s.Record
+	s.Record = func(c contract.Custody) error {
+		err := record(c)
+		r.h.w.signal(r.h.ctx, contract.SignalSleepSoon)
+		return err
+	}
+	return r.Runner.Start(ctx, s)
+}
+
+func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
+	for _, plain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) {
+			h, api := queueWorker(t, plain)
+			api.loseSleep = true // otherwise the worker also stops the attempt
+			h.w.cfg.Runner = sleepyRunner{runtime.New(runtime.Config{}), h}
+			ran := filepath.Join(t.TempDir(), "ran")
+			api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Command = []string{"/bin/sh", "-c", `touch "$0"`, ran}
+			})}})
+			h.cycle()
+			var r contract.AttemptResult
+			h.until(func() (ok bool) { r, ok = h.api.result(); return ok }, false)
+			if _, err := os.Stat(ran); !os.IsNotExist(err) {
+				t.Errorf("the command ran after the sleep notice: %v", err)
+			}
+			if r.Outcome != contract.OutcomeHostFault || r.Cause == nil || r.Cause.Code != contract.CauseContactLost {
+				t.Errorf("result %s, cause %+v", r.Outcome, r.Cause)
+			}
 		})
 	}
 }

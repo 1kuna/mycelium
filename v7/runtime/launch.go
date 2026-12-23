@@ -80,8 +80,8 @@ func supervisorDescriptorError(err error) error {
 
 var errContactLost = errors.New("the worker's contact with the queue ran out before the command could begin")
 
-func mayBegin(before time.Duration) bool {
-	return before == 0 || contract.SinceBoot(contract.SystemClock{}) < before
+func mayBegin(before *time.Duration) bool {
+	return before == nil || contract.SinceBoot(contract.SystemClock{}) < *before
 }
 
 func launchResource(err error) string {

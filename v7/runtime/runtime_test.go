@@ -682,7 +682,7 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 				limit = 200 * time.Millisecond
 			}
 			before := contract.SinceBoot(contract.SystemClock{}) + limit
-			s.StartBefore = func() time.Duration { return before }
+			s.StartBefore = func() *time.Duration { return &before }
 			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
 			proc := start(t, New(Config{}), s)
 			if late {
@@ -704,9 +704,14 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 }
 
 func TestStartLine(t *testing.T) {
-	for line, want := range map[string]time.Duration{goAhead: 0, goLine(0): 0, goLine(5): 5, goLine(-5): -5} {
-		if got, ok := parseGo(line); !ok || got != want {
-			t.Errorf("%q gave %d, %t", line, got, ok)
+	for _, line := range []string{goAhead, goLine(nil)} {
+		if got, ok := parseGo(line); !ok || got != nil {
+			t.Errorf("%q gave %v, %t", line, got, ok)
+		}
+	}
+	for _, want := range []time.Duration{-5, 0, 5} {
+		if got, ok := parseGo(goLine(&want)); !ok || got == nil || *got != want {
+			t.Errorf("%d gave %v, %t", want, got, ok)
 		}
 	}
 	for _, line := range []string{"", "go", "go \n", "go x\n", attachAhead} {

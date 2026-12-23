@@ -33,7 +33,7 @@ type Begin struct {
 type Prepared struct {
 	contract.Custody                 // retain the original JSON shape for successful starts
 	Refused          *contract.Cause `json:"refused,omitempty"`
-	Now              time.Duration   `json:"now,omitempty"` // the guest's SinceBoot; absent from an older guest
+	Now              *time.Duration  `json:"now,omitempty"` // the guest's SinceBoot; absent from an older guest
 }
 
 type Confirm struct {
@@ -41,7 +41,7 @@ type Confirm struct {
 	Commit  bool
 	Refused *contract.Cause `json:"refused,omitempty"`
 	StartBy *time.Time      `json:"start_by,omitempty"`
-	Before  time.Duration   `json:"before,omitempty"` // ProcessSpec.StartBefore on the guest's clock
+	Before  *time.Duration  `json:"before,omitempty"` // ProcessSpec.StartBefore on the guest's clock
 }
 
 // Send only the public launch finding across the bridge. net/rpc reduces
@@ -88,10 +88,11 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 		return contract.Custody{}, err
 	}
 	decision := Confirm{ID: req.ID, Commit: true, StartBy: req.StartBy}
-	if before := local.StartDeadline(); before != 0 && reply.Now != 0 {
+	if before := local.StartDeadline(); before != nil && reply.Now != nil {
 		// The guest read its clock before the reply arrived, so this can
 		// only bring its deadline forward.
-		decision.Before = reply.Now + before - prepared
+		translated := *reply.Now + *before - prepared
+		decision.Before = &translated
 	}
 	if err := call(ctx, "Confirm", decision, new(bool)); err != nil && transportError(err) && ctx.Err() == nil {
 		// The bridge keeps the result under the original ID.

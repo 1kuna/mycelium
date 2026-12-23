@@ -37,21 +37,33 @@ const childArg = "__myce_runtime"
 const goAhead = "go\n"
 
 // goLine is goAhead with the reading of contract.SinceBoot from which the
-// job may no longer begin. 0 sets no limit.
-func goLine(before time.Duration) string {
-	if before == 0 {
+// job may no longer begin. nil sets no limit.
+func goLine(before *time.Duration) string {
+	if before == nil {
 		return goAhead
 	}
-	return fmt.Sprintf("go %d\n", before)
+	return fmt.Sprintf("go %d\n", *before)
 }
 
-func parseGo(line string) (before time.Duration, ok bool) {
+func parseGo(line string) (before *time.Duration, ok bool) {
 	if line == goAhead {
-		return 0, true
+		return nil, true
 	}
 	text, found := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "go ")
+	if !found {
+		return nil, false
+	}
+	before, err := parseDeadline(text)
+	return before, err == nil
+}
+
+func parseDeadline(text string) (*time.Duration, error) {
 	n, err := strconv.ParseInt(text, 10, 64)
-	return time.Duration(n), found && err == nil
+	if err != nil {
+		return nil, err
+	}
+	before := time.Duration(n)
+	return &before, nil
 }
 
 // Environment mounts attach in confinement before the worker records custody.
@@ -88,17 +100,17 @@ func RunChild() {
 	case "dev-command":
 		code, err = runDevCommand(os.Args[3:])
 	case "launch":
-		var before int64
+		var before *time.Duration
 		if len(os.Args) > 4 { // absent from an older supervisor
-			before, err = strconv.ParseInt(os.Args[4], 10, 64)
+			before, err = parseDeadline(os.Args[4])
 		}
 		if err == nil {
-			code, err = launch(os.Args[3], false, false, time.Duration(before))
+			code, err = launch(os.Args[3], false, false, before)
 		}
 	case "launch-isolated-build":
-		code, err = launch(os.Args[3], false, true, 0)
+		code, err = launch(os.Args[3], false, true, nil)
 	case "launch-under-job-uid":
-		code, err = launch(os.Args[3], true, true, 0)
+		code, err = launch(os.Args[3], true, true, nil)
 	case "darwin-job-processes":
 		if len(os.Args) != 5 {
 			err = errors.New("job process action and UID required")
@@ -323,8 +335,8 @@ func supervise(path string, disposable bool) int {
 	}
 	launcher := []string{p.Exe, childArg, launchCommand, path}
 	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
-	if ready && before != 0 { // the other launchers wait for a line that carries it
-		launcher = append(launcher, strconv.FormatInt(int64(before), 10))
+	if ready && before != nil { // the other launchers wait for a line that carries it
+		launcher = append(launcher, strconv.FormatInt(int64(*before), 10))
 	}
 	argv, err := confineArgv(p, launcher)
 	if err != nil {
@@ -666,8 +678,8 @@ func (r *launchMember) confirmSignals() error {
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
 // attempt ends now.
-// The job may not begin once contract.SinceBoot reaches before, unless it is 0.
-func launch(path string, jobUID, handshake bool, before time.Duration) (int, error) {
+// The job may not begin once contract.SinceBoot reaches before, unless it is nil.
+func launch(path string, jobUID, handshake bool, before *time.Duration) (int, error) {
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err

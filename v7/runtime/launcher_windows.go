@@ -41,9 +41,9 @@ type windowsLaunch struct {
 	Argv, Env []string
 	Dir       string
 	Status    windows.Handle // non-inheritable writer in the suspended launcher
-	Before    time.Duration  // the reading of contract.SinceBoot from which it may not begin; 0 sets no limit
+	Before    *time.Duration // the reading of contract.SinceBoot from which it may not begin; nil sets no limit
 
-	startDeadline func() time.Duration // read once the start is recorded
+	startDeadline func() *time.Duration // read once the start is recorded
 }
 
 // Keep launch failures off the job's stdout/stderr pipe. Only the trusted

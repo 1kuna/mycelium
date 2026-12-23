@@ -496,7 +496,8 @@ type ProcessSpec struct {
 	// StartBefore, when set, is read as the supervisor is released. It gives
 	// the reading of SinceBoot from which the command may no longer begin, and
 	// the launcher checks it right before the first process of the job.
-	StartBefore func() time.Duration `json:"-"`
+	// Any reading is a limit, including 0 and below. Only nil sets none.
+	StartBefore func() *time.Duration `json:"-"`
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
@@ -524,10 +525,10 @@ func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
 	return handoff()
 }
 
-// StartDeadline is StartBefore's reading, or 0 without a limit.
-func (s ProcessSpec) StartDeadline() time.Duration {
+// StartDeadline is StartBefore's reading, or nil without a limit.
+func (s ProcessSpec) StartDeadline() *time.Duration {
 	if s.StartBefore == nil {
-		return 0
+		return nil
 	}
 	return s.StartBefore()
 }

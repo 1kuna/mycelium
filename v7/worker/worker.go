@@ -783,10 +783,11 @@ func (w *worker) awaitContact(ctx context.Context, ref contract.AttemptRef) erro
 }
 
 // contactEnds is when inContact turns false without another answered check-in.
-func (w *worker) contactEnds() time.Duration {
+func (w *worker) contactEnds() *time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.contact + contract.MachineLossGrace
+	ends := w.contact + contract.MachineLossGrace
+	return &ends
 }
 
 // stillInContact is the worker's last check before a command begins.
