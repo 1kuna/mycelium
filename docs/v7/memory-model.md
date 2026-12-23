@@ -92,8 +92,14 @@ through pressure events while RAM remains above the reserve after every
 attempt's full commitment. The kernel raises those events for any process
 that waits on memory, including one at its own limit, and the build is capped
 at the room it was admitted with. It stops when that room is gone. During a
-launch, only the physical reserve can show that. New starts stay held until a
+launch, only the physical reserve can show that. New grants stay held until a
 paired reading clears the event.
+
+An attempt that already holds its grant doesn't wait for the event to clear.
+On Linux the worker takes one fresh paired reading before launch and starts
+the attempt if its reservation still fits above the reserve. Reclaiming file
+cache can stall tasks for minutes while most memory stays available, and a
+refusal there repeats staging and setup.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,

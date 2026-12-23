@@ -1165,22 +1165,12 @@ func (w *worker) sharedHost(a *attempt) bool {
 	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
 }
 
-// A pressure notification can outlive the stall that raised it. Keep the
-// setup supervisor suspended for one paired reading before discarding the
-// attempt's private install. The normal launch gate still decides admission.
+// Reclaiming file cache stalls tasks while gigabytes stay available, so a
+// Linux pressure event is no verdict on room. It can also postdate the last
+// usable reading. Keep the supervisor suspended for one fresh paired reading
+// and let the normal launch gate decide by the memory it shows.
 func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 	w.mu.Lock()
-	// Polling consumes a Linux PSI event. A new poll inside the same
-	// notification window cannot distinguish sustained pressure from relief.
-	if delay := w.setupPSIUntil.Sub(w.clock.Now()); delay > 0 {
-		w.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.clock.After(delay):
-		}
-		w.mu.Lock()
-	}
 	for _, pool := range w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).Pools {
 		if pool.Name != "ram" || pool.LegacyDiscount || pool.FreeBytes <= pool.AdmissionReserve() {
 			continue
@@ -1203,12 +1193,9 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 		case <-w.clock.After(period):
 		}
 		w.mu.Lock()
-		if !confirmed || !w.setupPSIUntil.IsZero() {
+		if !confirmed {
 			defer w.mu.Unlock()
-			if !confirmed {
-				return w.refuseRAMLocked(a, "timed out waiting for a paired RAM reading after memory pressure")
-			}
-			return w.refuseRAMLocked(a, "memory pressure did not clear on the confirmation reading")
+			return w.refuseRAMLocked(a, "timed out waiting for a paired RAM reading after memory pressure")
 		}
 		break
 	}
@@ -1251,10 +1238,6 @@ func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
-	// An unpaired pressure event can leave the last usable sequence unchanged.
-	if !w.setupPSIUntil.IsZero() {
-		return w.refuseRAMLocked(a, "memory pressure has not been cleared by a paired reading before launch")
-	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
 	buildRAM := w.cleanupRAMLocked()
@@ -1269,6 +1252,15 @@ func (w *worker) admitStartLocked(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
+	if w.inventory.Kind.OS == "linux" {
+		// The grant is already charged here. Only new grants wait out a stall.
+		sample.Pools = slices.Clone(sample.Pools)
+		for i := range sample.Pools {
+			if sample.Pools[i].Name == "ram" {
+				sample.Pools[i].Pressure = false
+			}
+		}
+	}
 	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory, BuildRAM: buildRAM}
 	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
 		return w.refuseRAMLocked(a, reason)
