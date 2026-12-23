@@ -56,10 +56,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				filepath.IsAbs(args[3]) && (len(args) == 4 || filepath.IsAbs(args[4])) {
 				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout, args[4:]...))
 			}
-			if len(args) != 4 || args[2] != "--apply" || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR [HISTORY_DIR] | --apply MEMBER_DIR"))
-			}
-			return roleExit(stderr, dev.UpgradeQueue(context.Background(), args[3], version, stdin))
+			return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR [HISTORY_DIR]"))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "enroll":
 			if len(args) != 4 || !filepath.IsAbs(args[3]) {
 				return roleExit(stderr, errors.New("usage: myce queue enroll copy|send|receive|local|issue=ID|accept MEMBER_DIR"))
@@ -172,6 +169,19 @@ func executable() (string, error) {
 		return "", err
 	}
 	return filepath.EvalSymlinks(exe)
+}
+
+// binaryReplaced reports whether exe is no longer the file this process runs.
+func binaryReplaced(exe string) func() bool {
+	running := exe
+	if goruntime.GOOS == "linux" {
+		running = "/proc/self/exe" // the running image even after a rename over exe
+	}
+	image, err := os.Stat(running)
+	return func() bool {
+		installed, now := os.Stat(exe)
+		return err == nil && now == nil && !os.SameFile(image, installed)
+	}
 }
 
 // queueRole serves the queue: plain HTTP on Listen for this machine, and
@@ -384,9 +394,9 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
+	replaced := binaryReplaced(exe)
 	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
-		_, err := install.Upgrade(ctx, c, t, exe)
-		return err
+		return install.Upgrade(ctx, c, t, exe)
 	}
 	binary, err := client.Identify(exe)
 	if err != nil {
@@ -396,7 +406,7 @@ func workerRole(args []string) error {
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Replaced: replaced, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err

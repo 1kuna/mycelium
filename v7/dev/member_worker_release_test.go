@@ -5,10 +5,13 @@ package dev
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -19,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,6 +64,28 @@ func buildReleaseWorkers(t *testing.T, version string) *releaseWorkers {
 	return f
 }
 
+// serveRelease publishes next, signed, from an HTTPS directory.
+func (f *releaseWorkers) serveRelease(version string) {
+	f.t.Helper()
+	artifact, err := os.ReadFile(f.next)
+	f.check(err)
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(artifact) }))
+	f.t.Cleanup(publisher.Close)
+	pub, signer, err := ed25519.GenerateKey(rand.Reader)
+	f.check(err)
+	manifest := install.Manifest{Version: version, WorkerProtocol: contract.WorkerProtocol}
+	for _, target := range install.Targets {
+		manifest.Artifacts = append(manifest.Artifacts, install.Artifact{OS: target.OS, Arch: target.Arch,
+			File: "myce-" + target.OS + "-" + target.Arch, Size: int64(len(artifact)), SHA256: fmt.Sprintf("%x", sha256.Sum256(artifact))})
+	}
+	raw, err := json.Marshal(manifest)
+	f.check(err)
+	signed, err := json.Marshal(install.Signed{Manifest: raw, Signature: ed25519.Sign(signer, raw)})
+	f.check(err)
+	f.approval = install.Approval{Origin: publisher.URL, Key: pub, Signed: signed,
+		CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}
+}
+
 func (f *releaseWorkers) check(err error) {
 	f.t.Helper()
 	if err != nil {
@@ -96,9 +122,11 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 	home := filepath.Join(f.root, name)
 	l := install.Layout{Home: home, OS: runtime.GOOS, Role: "worker"}
 	if setup {
-		old, err := os.ReadFile(f.old)
-		f.check(err)
-		f.write(l.Binary(), old, 0700)
+		if _, err := os.Stat(l.Binary()); err != nil { // a queue installed here already placed it
+			old, err := os.ReadFile(f.old)
+			f.check(err)
+			f.write(l.Binary(), old, 0700)
+		}
 		f.write(l.Credentials(), []byte("MYCE_TOKEN=test\n"), 0600)
 		// A nested worker running as a macOS job account cannot own
 		// a fleet cache that denies access to that very group. Use the
@@ -108,9 +136,14 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 		f.write(l.Unit(), []byte((install.Setup{Layout: l}).UnitText()+"<!-- local change -->\n"), 0600)
 	}
 	cmd := exec.CommandContext(ctx, l.Binary(), "join", "--config", l.Config())
+	return f.role(cmd, home, "worker.log")
+}
+
+func (f *releaseWorkers) role(cmd *exec.Cmd, home, logName string) *exec.Cmd {
+	f.t.Helper()
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.Env = append(os.Environ(), "HOME="+home, "MYCE_JOIN=", "MYCE_TOKEN=", "MYCE_QUEUE=")
-	log, err := os.Create(filepath.Join(home, "worker.log"))
+	log, err := os.OpenFile(filepath.Join(home, logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	f.check(err)
 	cmd.Stdout, cmd.Stderr = log, log
 	f.check(cmd.Start())
@@ -122,7 +155,7 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 		}
 		if f.t.Failed() {
 			data, _ := os.ReadFile(log.Name())
-			f.t.Logf("%s worker log:\n%s", name, data)
+			f.t.Logf("%s:\n%s", log.Name(), data)
 		}
 	})
 	return cmd
@@ -305,4 +338,96 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 		f.check(worker.Process.Signal(os.Interrupt))
 		f.check(worker.Wait())
 	}
+}
+
+// A queue and a worker on one machine share one executable. Approving a
+// release replaces it once under both. Kill both after that rename and before
+// either re-executes: the service manager then starts the new release, and the
+// running job finishes once. Then break the executable outright: installing a
+// build that runs brings the queue back on its own database.
+func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
+	const release = "v7.2.0"
+	f := buildReleaseWorkers(t, release)
+	if f == nil {
+		t.Skip("needs the Mac release fixture")
+	}
+	ctx := t.Context() // the job waits until this machine has a free core
+	home := filepath.Join(f.root, "busy")
+	l := install.Layout{Home: home, OS: runtime.GOOS, Role: "queue"}
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	f.check(err)
+	address := port.Addr().String()
+	f.check(port.Close())
+	installQueue := func(bin string) {
+		t.Helper()
+		// A root override, even of /, writes the files and leaves launchd alone.
+		f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
+			"install", "queue", "--root", "/", "--listen", address, "--joining-listen", "")
+	}
+	f.check(os.MkdirAll(home, 0700))
+	installQueue(f.old)
+	queue := func() *exec.Cmd {
+		t.Helper()
+		cmd := f.role(exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config()), home, "queue.log")
+		f.eventually(ctx, "queue serves", func() bool {
+			c, err := net.Dial("tcp", address)
+			if err == nil {
+				c.Close()
+			}
+			return err == nil
+		})
+		return cmd
+	}
+	running := queue()
+	f.start(ctx, "http://"+address)
+	f.serveRelease(release)
+	f.rejectBadSignature(ctx)
+
+	before, err := os.Stat(l.Binary())
+	f.check(err)
+	approve := f.approvalCmd(ctx, f.queue, "release.json")
+	f.check(approve.Start())
+	for {
+		now, err := os.Stat(l.Binary())
+		f.check(err) // the path is never missing
+		if !os.SameFile(before, now) {
+			break
+		}
+		f.check(ctx.Err())
+	}
+	// Freeze both first, so what is checked is what is killed.
+	roles := []*exec.Cmd{running, f.busy}
+	for _, cmd := range roles {
+		f.check(cmd.Process.Signal(syscall.SIGSTOP))
+	}
+	for _, cmd := range roles {
+		image := f.command(ctx, nil, "/usr/sbin/lsof", "-a", "-p", fmt.Sprint(cmd.Process.Pid), "-d", "txt", "-Fi")
+		if old := fmt.Sprintf("i%d\n", before.Sys().(*syscall.Stat_t).Ino); !strings.Contains(string(image), old) {
+			t.Fatalf("%s re-executed before the kill", cmd.Args[1])
+		}
+		f.check(cmd.Process.Kill())
+		_ = cmd.Wait()
+	}
+	_ = approve.Wait() // its reply may have been lost with the queue
+
+	running = queue()
+	f.busy = f.worker(ctx, "busy", false)
+	f.finish(ctx, release)
+	f.check(running.Process.Signal(os.Interrupt))
+	f.check(running.Wait())
+
+	f.check(os.Remove(l.Binary()))
+	f.write(l.Binary(), []byte("#!/bin/sh\nexit 1\n"), 0700)
+	if err := exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config()).Run(); err == nil {
+		t.Fatal("the broken executable ran")
+	}
+	installQueue(f.next)
+	running = queue()
+	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+	f.check(err)
+	if job, err := c.Job(ctx, f.job.ID, ""); err != nil || job.State != contract.StateSucceeded {
+		t.Fatalf("recovered queue lost its job: %s %v", job.State, err)
+	}
+	f.check(running.Process.Signal(os.Interrupt))
+	f.check(running.Wait())
 }

@@ -834,7 +834,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		w.startMu.Lock()
 		defer w.startMu.Unlock()
-		if w.reexec {
+		if w.leavingLocked() {
 			return errLaunchReexec
 		}
 		if err := context.Cause(startCtx); err != nil {
@@ -903,7 +903,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		w.startMu.Lock()
-		reexec := w.reexec
+		reexec := w.leavingLocked()
 		w.startMu.Unlock()
 		if reexec {
 			return nil, nil, errLaunchReexec

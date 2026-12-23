@@ -1827,11 +1827,20 @@ func (r blockedAttachmentRunner) Start(ctx context.Context, s contract.ProcessSp
 }
 
 func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
+	// The worker replaces its binary, or the queue sharing it does.
+	for _, by := range []string{"worker", "queue"} {
+		t.Run(by, func(t *testing.T) { testUpgradeDuringAttachment(t, by) })
+	}
+}
+
+func testUpgradeDuringAttachment(t *testing.T, by string) {
 	h := newHarness(t)
 	runner := blockedAttachmentRunner{fakeRunner: h.runner, entered: make(chan struct{}),
 		ready: make(chan struct{}), result: make(chan error, 1)}
 	h.w.cfg.Runner = runner
 	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	var replaced atomic.Bool
+	h.w.cfg.Replaced = replaced.Load
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	select {
@@ -1841,7 +1850,11 @@ func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
 	}
 	upgraded := make(chan struct{})
 	go func() {
-		h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+		if by == "queue" {
+			replaced.Store(true)
+		} else {
+			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+		}
 		close(upgraded)
 	}()
 	select {

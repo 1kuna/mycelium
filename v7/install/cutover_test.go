@@ -165,14 +165,28 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 	if code := Main([]string{"install", "worker", "--root", root, "--queue", srv.URL, "--role", "node"}, &out, &errOut); code != 0 {
 		t.Fatalf("install exit %d: %s", code, errOut.String())
 	}
+	if dest, err := os.Readlink(l.Command()); err != nil || dest != l.Binary() {
+		t.Fatalf("PATH link: %q %v", dest, err)
+	}
+	// A queue on the same machine keeps running the shared file.
+	queue, _ := localLayout(root, "queue")
+	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code != 0 {
+		t.Fatalf("install queue exit %d: %s", code, errOut.String())
+	}
+	if code := Main([]string{"uninstall", "--root", root, "--role", "queue"}, &out, &errOut); code != 0 {
+		t.Fatalf("uninstall queue exit %d: %s", code, errOut.String())
+	}
+	if _, err := os.Stat(l.Binary()); err != nil || queue.Binary() != l.Binary() {
+		t.Fatalf("removing the queue took the worker's executable: %v", err)
+	}
 	if code := Main([]string{"uninstall", "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("uninstall exit %d: %s", code, errOut.String())
 	}
 	if !left.Load() || reads.Load() < 3 {
 		t.Fatalf("left %v, %d status reads", left.Load(), reads.Load())
 	}
-	for _, gone := range []string{l.State(), l.Config(), l.Credentials(), l.Binary(), l.Unit()} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+	for _, gone := range []string{l.State(), l.Config(), l.Credentials(), l.Binary(), l.Command(), l.Unit()} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
 			t.Errorf("%s left behind", gone)
 		}
 	}

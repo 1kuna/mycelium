@@ -77,6 +77,9 @@ type Config struct {
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	// Replaced reports that another role or the CLI put a different binary at
+	// this worker's path. Run then restarts into it as after Upgrade.
+	Replaced func() bool
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
 	// Disposable workers have no successor to adopt their attempts.
@@ -289,7 +292,11 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	signals := w.cfg.Prober.Signals()
 	for {
-		w.cycle(ctx)
+		if w.cfg.Replaced != nil && w.cfg.Replaced() {
+			w.restartInto()
+		} else {
+			w.cycle(ctx)
+		}
 		if w.upgraded {
 			w.stopPreparation()
 			// Re-exec skips defers. Let the probe finish its mount and
@@ -1203,10 +1210,22 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		}
 		return
 	}
+	w.restartInto()
+}
+
+// restartInto ends launches and the loop so the installed binary takes over.
+func (w *worker) restartInto() {
 	w.startMu.Lock()
 	w.reexec = true
 	w.startMu.Unlock()
 	w.upgraded = true
+}
+
+// leavingLocked reports that no launch may start in this process. A launch runs the
+// installed binary as its supervisor, so it must not follow a replacement
+// this process has not taken over from yet. Callers hold startMu.
+func (w *worker) leavingLocked() bool {
+	return w.reexec || w.cfg.Replaced != nil && w.cfg.Replaced()
 }
 
 // observe takes one sample, or with full false only the memory reading, and
