@@ -482,7 +482,7 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 		return err
 	}
 	if len(guess) > 0 { // someone waits, and it asks for what isn't here yet
-		short, stop := context.WithTimeout(ctx, 3*time.Second)
+		short, stop := context.WithTimeout(ctx, time.Second)
 		g := newShelf(short, d, p)
 		err := g.gather(guess)
 		stop()

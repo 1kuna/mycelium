@@ -48,7 +48,10 @@ const usage = `Usage: myce ANY COMMAND       Run it on all your computers as if 
 
 To add a machine, run myce invite and paste its output there.
 Run myce COMMAND --help for command options.
-If a program has the name of a myce command, put -- before it.`
+If a program has the name of a myce command, put -- before it.
+A command typed on Linux can run on any of your computers that can show it
+this one's files. A command typed on a Mac waits its turn in the queue and
+runs on that Mac: no other computer can show it the Mac's files yet.`
 
 type stdio struct {
 	in       io.Reader

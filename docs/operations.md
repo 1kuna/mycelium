@@ -700,6 +700,26 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - If a save can't be used, the job starts from the beginning. If no machine can
   run it, `myce status` names what it waits for.
 
+### Type a command on any attached machine
+
+`myce COMMAND` is one job in the queue that sees the files, tools and
+environment of the machine it was typed on.
+
+- **Typed on Linux**, it runs there or in a Linux guest on another machine,
+  whichever has the result first. This needs the guest kernel described above.
+- **Typed on a Mac**, it queues and always runs on that Mac. No other machine
+  can show it the Mac's files yet, and `myce` says so when it ends.
+- **Child processes** of a Linux command that filled its machine before can also
+  run on Macs with the same processor, on cores that no waiting job wants. A job
+  that needs those cores takes them back, and the work starts again elsewhere.
+- `sudo` and programs that keep running afterwards work, but once `myce` has
+  seen a command use them it never spreads that command's child processes.
+
+Build the Linux `myce` with `CGO_ENABLED=0`: it is the whole system of a guest
+that has just started. The worker logs it and lends nothing if it was built
+otherwise. Sign a Mac build with `deploy/guest.entitlements`, or that Mac runs
+no Linux jobs.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

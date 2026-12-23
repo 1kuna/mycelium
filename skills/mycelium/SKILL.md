@@ -32,7 +32,7 @@ If a job waits on a `qualified host sharing limit`, the model has reached the nu
 `myce COMMAND ARGS`, typed in any folder of an attached machine, is one job in the queue. It has that machine's files, tools and environment wherever it runs, and its output, exit code, changed files, typed input and Ctrl-C behave as if it ran there. `myce status JOB_ID` shows where it runs and where it was typed. Use it for a command you wait for. Use `myce run` or `myce submit` for work that must outlive your terminal.
 
 - A command typed on Linux runs on the machine that has the result first, often its own. If it filled its machine before, its child processes also use cores elsewhere that no job wants.
-- A command typed on a Mac queues and runs on that Mac.
+- A command typed on a Mac queues and always runs on that Mac. No other machine can show it the Mac's files yet. To use other machines from a Mac, submit a job with `myce run`.
 - A command that used an NVIDIA GPU before waits for that much memory on it. A first run can't know, so it starts at once.
 
 ## Submit and get the result

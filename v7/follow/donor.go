@@ -433,7 +433,8 @@ func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
 	h := hot{Dirs: map[string]*body.Listing{}}
 	var u used
 	b, err := os.ReadFile(d.memory(q.Kind))
-	if _ = json.Unmarshal(b, &u); err != nil { // a new kind: whatever others needed
+	fresh := err != nil
+	if _ = json.Unmarshal(b, &u); fresh { // a new kind: whatever others needed
 		all, _ := filepath.Glob(filepath.Join(d.State, "used", "*.json"))
 		for _, p := range all {
 			var o used
@@ -456,7 +457,7 @@ func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
 	for _, p := range u.Dirs {
 		way(p)
 	}
-	if q.Near != "" && d.Caller != nil {
+	if q.Near != "" && d.Caller != nil && fresh { // what it opened before is a better guess
 		d.near(q.Near, &h)
 	}
 	z, _ := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest))
@@ -465,7 +466,7 @@ func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
 }
 
 // near adds the project that dir belongs to: its folders, nearest the top
-// first, as far as a second goes, and its files but for large ones.
+// first, as far as a moment goes, and its files but for large ones.
 func (d *donor) near(dir string, h *hot) {
 	top := dir
 	home, _ := os.UserHomeDir()
@@ -478,7 +479,7 @@ func (d *donor) near(dir string, h *hot) {
 	if top == "/" || top == home {
 		return
 	}
-	until := time.Now().Add(time.Second)
+	until := time.Now().Add(300 * time.Millisecond)
 	for next := []string{top}; len(next) > 0 && time.Now().Before(until); next = next[1:] {
 		l := h.Dirs[next[0]]
 		if l == nil {
