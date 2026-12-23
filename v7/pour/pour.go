@@ -96,6 +96,7 @@ func (j *job) waits() bool { return j.v.State == contract.StateQueued && j.v.Run
 // typical is what jobs usually need, for the ones nobody has seen before.
 type typical struct {
 	run, ready time.Duration
+	stays      time.Duration // nearly every job is done by then
 	beat       time.Duration // the shortest time anything can change: one check-in
 	ram        int64
 	large      int64              // what nearly every job stays under; zero when nothing says
@@ -260,6 +261,9 @@ func (p *pass) learnTypical() {
 	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), large: nearlyAll(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
 	// How long a job has run so far says something only once that is longer than most take.
 	usual := middle(runs)
+	if p.typical.stays = contract.Unknown; len(runs) > 0 {
+		p.typical.stays = nearlyAll(runs)
+	}
 	runs = append(runs, slices.DeleteFunc(ages, func(d time.Duration) bool { return d <= usual })...)
 	p.typical.run = max(p.typical.beat, middle(runs))
 	if len(rams) == 0 && len(stated) > 0 {
@@ -302,14 +306,16 @@ func middle[T cmp.Ordered](xs []T) T {
 	return xs[len(xs)/2]
 }
 
-// nearlyAll is the size nine in ten stay within.
-func nearlyAll(xs []int64) int64 {
+// nearlyAll is what nine in ten stay within.
+func nearlyAll[T ~int64](xs []T) T {
 	if len(xs) == 0 {
 		return 0
 	}
 	slices.Sort(xs)
-	return xs[(len(xs)*9-1)/10]
+	return xs[ninth(len(xs))]
 }
+
+func ninth(n int) int { return (n*9 - 1) / 10 }
 
 func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }
 
