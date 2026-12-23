@@ -138,6 +138,7 @@ const (
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
+	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 
