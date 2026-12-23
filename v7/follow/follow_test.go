@@ -4,7 +4,10 @@ package follow
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,6 +110,58 @@ func TestEverythingIsHereFirst(t *testing.T) {
 }
 
 // A donor's files go only to who has its key, and only the ones it lends.
+// A connection that goes silent in the middle of a file is given up, and the
+// rest comes over another.
+func TestASilentConnectionIsGivenUp(t *testing.T) {
+	quiet = 300 * time.Millisecond
+	defer func() { quiet = 20 * time.Second }()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	junk := make([]byte, 3*body.Chunk)
+	_, _ = rand.Read(junk)
+	write(t, root+"/envs/a/big", string(junk))
+	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/envs"}})
+	way, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer way.Close()
+	real := d.Body.URL
+	var hung atomic.Int32
+	go func() {
+		for {
+			c, err := way.Accept()
+			if err != nil {
+				return
+			}
+			on, err := net.Dial("tcp", real)
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(on, c); on.Close() }()
+			go func() {
+				if n, _ := io.CopyN(c, on, body.Chunk); n == body.Chunk && hung.Add(1) == 1 {
+					return // and says nothing more
+				}
+				_, _ = io.Copy(c, on)
+				c.Close()
+			}()
+		}
+	}()
+	d.Body.URL = way.Addr().String()
+	p := Plan{Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known", Roots: []string{root + "/envs/a"}}
+	write(t, programPath(p.Dir, ""), "")
+	write(t, filepath.Join(p.Dir, blank), "")
+	if err := fetchAll(t.Context(), d, p); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := os.ReadDir(p.Cache); hung.Load() < 2 || len(es) != 1 {
+		t.Errorf("%d long answers, %d files", hung.Load(), len(es))
+	}
+}
+
 func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

@@ -115,24 +115,69 @@ func Open(b contract.Body) *Donor {
 	t := contract.PinnedTransport(b.Pin)
 	t.MaxIdleConnsPerHost = 32
 	t.ResponseHeaderTimeout = 0
+	// A connection for each request: one that hangs then holds up nothing else,
+	// and asking again gets a new one.
+	t.Protocols = new(http.Protocols)
+	t.Protocols.SetHTTP1(true)
 	return &Donor{Body: b, http: &http.Client{Transport: t}}
 }
 
+// quiet is how long a donor may send nothing in the middle of an answer. Only
+// an environment it still has to build takes longer than that.
+var quiet = 20 * time.Second
+
+var errQuiet = errors.New("it stopped sending")
+
 func (d *Donor) post(ctx context.Context, route string, in io.Reader) (*http.Response, error) {
+	ctx, end := context.WithCancelCause(ctx)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+d.Body.URL+route, in)
 	if err != nil {
+		end(nil)
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+d.Body.Key)
-	resp, err := d.http.Do(r)
-	if err != nil {
-		return nil, err
+	a := &answered{ctx: ctx, end: end, late: time.AfterFunc(quiet, func() { end(errQuiet) })}
+	if route == routePrepare {
+		a.late.Stop()
 	}
+	resp, err := d.http.Do(r)
+	a.late.Stop()
+	if err != nil {
+		return nil, a.why(err)
+	}
+	a.ReadCloser, resp.Body = resp.Body, a
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
 		return nil, fmt.Errorf("donor answered %s", resp.Status)
 	}
 	return resp, nil
+}
+
+// answered is an answer whose reader doesn't wait for ever.
+type answered struct {
+	io.ReadCloser
+	ctx  context.Context
+	end  context.CancelCauseFunc
+	late *time.Timer
+}
+
+func (a *answered) Read(b []byte) (int, error) {
+	a.late.Reset(quiet)
+	n, err := a.ReadCloser.Read(b)
+	a.late.Stop()
+	return n, a.why(err)
+}
+
+func (a *answered) Close() error {
+	defer a.end(nil)
+	return a.ReadCloser.Close()
+}
+
+func (a *answered) why(err error) error {
+	if err != nil && context.Cause(a.ctx) == errQuiet {
+		return errQuiet
+	}
+	return err
 }
 
 func (d *Donor) call(ctx context.Context, route string, in, out any) error {
