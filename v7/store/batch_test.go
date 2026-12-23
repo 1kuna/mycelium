@@ -98,6 +98,13 @@ func TestBatchReplay(t *testing.T) {
 			}
 			for _, table := range []string{"meta", "changes", "sqlite_sequence", Files, Submissions, Extensions, Jobs, Attempts, Logs, Receivers, CompletionDeliveries, SubmissionDeliveries} {
 				want, got := tableRows(t, ordinary, table), tableRows(t, d, table)
+				if table == "changes" { // only the batch's log copies whole rows
+					for _, rows := range [][][]any{want, got} {
+						for i := range rows {
+							rows[i] = rows[i][:len(rows[i])-2] // data and sum
+						}
+					}
+				}
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s: %s rows differ\ngot  %#v\nwant %#v", id, table, got, want)
 				}

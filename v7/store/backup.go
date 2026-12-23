@@ -15,10 +15,25 @@ import (
 )
 
 // Backup copies one committed state of the queue to a new file at path, then
-// checks the copy's structure and every row. Decisions continue during the
-// copy. The path should be on a local disk: the WAL cannot be reused until
-// the copy ends.
+// checks the copy's structure and every row, which checks the database too.
+// Decisions continue during the copy. The path should be on a local disk: the
+// WAL cannot be reused until the copy ends. Close ends a backup and waits for
+// it. The copy is not synced.
 func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
+	d.migration.RLock()
+	defer d.migration.RUnlock()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer context.AfterFunc(d.ctx, stop)()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, RemoveCopy(path))
+		}
+	}()
+	defer localfs.BackgroundIO()()
 	if err := d.usable(); err != nil {
 		return 0, err
 	}
@@ -52,13 +67,15 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	err = conn.Raw(func(raw any) error {
 		copier, err := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(sqliteDSN(path, "mode=rwc"))
+		}).NewBackup(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
 		if err != nil {
 			return err
 		}
 		for more := true; more && err == nil; {
-			if err = ctx.Err(); err == nil {
-				more, err = copier.Step(256)
+			const step = 256
+			start := diskClock.Now()
+			if more, err = copier.Step(step); err == nil {
+				err = Yield(ctx, start, step*int64(pageSize))
 			}
 		}
 		return errors.Join(err, copier.Finish())
@@ -70,14 +87,22 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	if err == nil && copied != seq {
 		err = fmt.Errorf("store: backup holds sequence %d, want %d", copied, seq)
 	}
+	if err == nil {
+		d.markChecked()
+	} else if errors.Is(err, ErrCorrupt) {
+		// Is it the database, or only the copy?
+		err = errors.Join(err, d.Verify(ctx))
+	}
 	return seq, err
 }
 
 // verifyFile checks a closed copy and leaves it as one file, without a WAL.
 func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
-	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
+	c, err := checker(path, "mode=rw&_pragma=synchronous(OFF)") // the caller syncs a copy it keeps
+	if err != nil {
+		return 0, err
+	}
 	defer func() { err = errors.Join(err, c.Close()) }()
-	c.SetMaxOpenConns(1)
 	var mode string
 	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
 		return 0, err
@@ -85,7 +110,8 @@ func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
 	if mode != "delete" {
 		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
 	}
-	if err := errors.Join(structure(ctx, c, "quick_check(1)"), verifyTables(ctx, c)); err != nil {
+	// Nothing writes to a copy, so one statement can check all of it.
+	if err := errors.Join(structure(ctx, c, "integrity_check(1)"), verifyTables(ctx, c, false)); err != nil {
 		return 0, err
 	}
 	err = c.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
