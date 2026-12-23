@@ -157,7 +157,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
-	if err := setShare(g.path, p.Share, p.Cores); err != nil {
+	if err := setShare(g.attemptPath(), p.Share, p.Cores); err != nil {
 		g.close()
 		return nil, err
 	}
