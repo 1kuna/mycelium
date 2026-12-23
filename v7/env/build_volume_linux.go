@@ -49,10 +49,11 @@ func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	}
 	// fuse2fs rewrites every block group's bitmaps when a file closes. Large
 	// blocks make few groups, and a volume that never outlives its build needs
-	// no metadata checksums. fuse2fs reads the volume itself, so the kernel's
+	// no metadata checksums, only the marks (uninit_bg) for groups that are
+	// still empty. fuse2fs reads the volume itself, so the kernel's
 	// own block size limit doesn't apply.
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if err := v.run(procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-b", "16384", "-m", "0", "-O", "^has_journal,^metadata_csum", "-E", owner, v.image)); err != nil {
+	if err := v.run(procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-b", "16384", "-m", "0", "-O", "^has_journal,^metadata_csum,uninit_bg", "-E", owner, v.image)); err != nil {
 		return buildVolumeError("format backing file", err)
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just
