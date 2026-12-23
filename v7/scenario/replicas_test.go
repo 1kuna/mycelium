@@ -406,8 +406,7 @@ func TestPreviewChoosesWhereToLoad(t *testing.T) {
 	f.step()
 	check(none, stuck)
 	cuda.refuse = nil
-	cuda.restartWorker()
-	f.step()
+	f.wait(contract.EnvironmentRetryDelay)
 	check(onCUDA, stuck)
 	engine := recipe("cuda")
 	engine.SubmissionKey = "again"

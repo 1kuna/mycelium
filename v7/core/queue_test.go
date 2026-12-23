@@ -839,9 +839,18 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 			other.Run.Command = []string{"another-engine"}
 			preview, err = q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, other}, Queued: true})
 			must(t, err)
-			if refused := preview.Sets[0][0]; refused.Ready || refused.Reason.Code != contract.ReasonLaunchFailure ||
+			refused := preview.Sets[0][0]
+			if refused.Ready || refused.Reason.Code != contract.ReasonRetrying || !refused.Reason.By.Equal(e.clock.Now().Add(time.Minute)) ||
 				!preview.Sets[1][0].Ready || preview.Best == nil || *preview.Best != 1 {
 				t.Fatalf("after a refused launch: %+v", preview)
+			}
+			e.clock.Advance(time.Minute)
+			check.Sample.At = e.clock.Now()
+			round()
+			preview, err = q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, other}, Queued: true})
+			must(t, err)
+			if !preview.Sets[0][0].Ready {
+				t.Fatalf("after the retry delay: %+v", preview)
 			}
 		})
 	}

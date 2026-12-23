@@ -182,8 +182,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
 	}
-	// Staging refuses before launch, and nothing the worker reports shows the
-	// input's storage is back. Pace that route instead of offering it again.
+	// Staging refuses before launch.
 	stagingRefused := !q.legacyPlacement && outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
 		cause != nil && cause.Operation == "input_staging"
 	if stagingRefused {
@@ -254,8 +253,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
 			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
 		}
-		if stagingRefused {
-			hold.Until = tptr(w.now.Add(contract.EnvironmentRetryDelay))
+		if !q.legacyPlacement {
+			// Nothing the worker reports shows whether the fault has cleared.
+			last := j.LaunchFailures[a.Machine][a.VariantKey]
+			if replicaEngine(j) {
+				last = m.LoadFailures[q.work(j)][a.VariantKey]
+			}
+			hold.RetryAfter(last, w.now)
 		}
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {
@@ -381,24 +385,48 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 	return true
 }
 
+// replicaEngine reports a model engine. A new job replaces it, so its machine
+// keeps what happened to its recipe.
+func replicaEngine(j *store.Job) bool {
+	return j.Parent != "" && j.Spec.Class == "interactive" && j.Spec.Preemptible
+}
+
 func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold contract.LaunchFailure) {
-	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, hold)
-	// A model engine is replaced by a new job. Its recipe keeps the failure.
-	if !q.legacyPlacement && j.Parent != "" && j.Spec.Class == "interactive" && j.Spec.Preemptible {
-		m := w.machine(machine)
-		m.LoadFailures = withFailure(m.LoadFailures, q.work(j), variant, hold)
-		maps.DeleteFunc(m.LoadFailures, func(_ contract.WorkKey, routes map[string]contract.LaunchFailure) bool {
-			for _, f := range routes {
-				if f.Holds(m.Session, m.Version, m.Inventory.Fingerprint, w.now) {
-					return false
-				}
+	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, &hold)
+	if q.legacyPlacement || !replicaEngine(j) {
+		return
+	}
+	m := w.machine(machine)
+	m.LoadFailures = withFailure(m.LoadFailures, q.work(j), variant, &hold)
+	maps.DeleteFunc(m.LoadFailures, func(_ contract.WorkKey, routes map[string]contract.LaunchFailure) bool {
+		for _, f := range routes {
+			if f.Recent(m.Session, m.Version, m.Inventory.Fingerprint, w.now) {
+				return false
 			}
-			return true
-		})
+		}
+		return true
+	})
+}
+
+// launched forgets the failures before a launch that worked.
+func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
+	if q.legacyPlacement {
+		return
+	}
+	if _, failed := j.LaunchFailures[a.Machine][a.VariantKey]; failed {
+		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
+	}
+	if m := q.machines[a.Machine]; m != nil && replicaEngine(j) {
+		work := q.work(j)
+		if _, failed := m.rec.LoadFailures[work][a.VariantKey]; failed {
+			rec := w.machine(a.Machine)
+			rec.LoadFailures = withFailure(rec.LoadFailures, work, a.VariantKey, nil)
+		}
 	}
 }
 
-func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key K, variant string, hold contract.LaunchFailure) map[K]map[string]contract.LaunchFailure {
+// withFailure returns a copy with one route's failure replaced, or removed for nil.
+func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key K, variant string, hold *contract.LaunchFailure) map[K]map[string]contract.LaunchFailure {
 	all = maps.Clone(all)
 	if all == nil {
 		all = map[K]map[string]contract.LaunchFailure{}
@@ -407,8 +435,14 @@ func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key 
 	if routes == nil {
 		routes = map[string]contract.LaunchFailure{}
 	}
-	routes[variant] = hold
+	delete(routes, variant)
+	if hold != nil {
+		routes[variant] = *hold
+	}
 	all[key] = routes
+	if len(routes) == 0 {
+		delete(all, key)
+	}
 	return all
 }
 

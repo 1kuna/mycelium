@@ -1140,8 +1140,9 @@ type LaunchFailure struct {
 	Version     string `json:"version,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Detail      string `json:"detail"`
-	// Until retries a fault the worker's evidence can't show as repaired.
-	Until *time.Time `json:"until,omitempty"`
+	// Until is when to try again. Failures counts the launches refused in a row.
+	Until    *time.Time `json:"until,omitempty"`
+	Failures int        `json:"failures,omitempty"`
 	// Unsupported marks an environment that can't be installed on this platform.
 	Unsupported bool `json:"unsupported,omitempty"`
 }
@@ -1150,6 +1151,23 @@ type LaunchFailure struct {
 func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
 	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
 		(f.Until == nil || now.Before(*f.Until))
+}
+
+const maxLaunchRetryDelay = 32 * EnvironmentRetryDelay
+
+// RetryAfter schedules the next try, later each time in a row it fails.
+func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
+	if !last.Recent(f.Session, f.Version, f.Fingerprint, now) {
+		last.Failures = 0
+	}
+	f.Failures = last.Failures + 1
+	until := now.Add(min(EnvironmentRetryDelay<<min(f.Failures-1, 10), maxLaunchRetryDelay))
+	f.Until = &until
+}
+
+// Recent reports whether another failure would follow this one in a row.
+func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
+	return f.Holds(session, version, fingerprint, now.Add(-maxLaunchRetryDelay))
 }
 
 type JobView struct {

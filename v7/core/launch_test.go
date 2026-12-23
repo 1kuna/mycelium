@@ -244,70 +244,69 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	}
 }
 
-func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
+// A refused launch closes its route for a while, longer each time in a row.
+// A restarted worker is tried at once, and a launch that works starts afresh.
+func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 	t.Parallel()
 	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed"} {
 		t.Run(code, func(t *testing.T) {
-			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			s := spec("x")
+			s.Resumable = true
+			j := e.submit(s)
+			session := "s1"
+			offer := func() *contract.Directive {
+				e.checkin("m1", session)
+				e.tick()
+				return find(e.checkin("m1", session), contract.ActStart)
+			}
+			refuse := func(wait time.Duration) {
+				t.Helper()
+				start := offer()
+				if start == nil {
+					t.Fatal("the route was not tried")
+				}
+				e.checkin("m1", session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
+					Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
+				e.reopen()
+				e.clock.Advance(wait - time.Second)
+				if early := offer(); early != nil {
+					t.Fatalf("tried again before %s", wait)
+				}
+				if got := e.job(j.ID); got.State != contract.StateQueued || got.Hold == nil || got.Hold.Code != contract.ReasonRetrying ||
+					got.Hold.Owner != contract.OwnerMycelium || !strings.Contains(got.Hold.Detail, "Last completed step") {
+					t.Fatalf("hold %+v", got.Hold)
+				}
+				e.clock.Advance(time.Second)
+			}
+			for _, minutes := range []time.Duration{1, 2, 4, 8, 16, 32, 32} {
+				refuse(minutes * time.Minute)
+			}
+			ref := e.start("m1", session)
+			if err := e.complete("m1", session, ref, true, contract.OutcomePlanned, nil); err != nil {
+				t.Fatal(err)
+			}
+			refuse(time.Minute)
+
+			start := offer()
+			e.checkin("m1", session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
+			inv := inventory
+			if _, err := e.q.Checkin(e.ctx, contract.Checkin{
+				Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv,
+				Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{
+					{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				}, FreeCPUs: 8},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			session = "s2"
+			if offer() == nil {
+				t.Fatal("a restarted worker was not tried")
+			}
 		})
-	}
-}
-
-func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
-	t.Helper()
-	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	e.reopen()
-	j := e.submit(spec("x"))
-	refuse := func(machine, session string, attempt int) {
-		t.Helper()
-		e.tick()
-		start := find(e.checkin(machine, session), contract.ActStart)
-		if start == nil || start.Ref.Job != j.ID || start.Ref.Attempt != attempt {
-			t.Fatalf("missing grant %d on %s: %+v", attempt, machine, start)
-		}
-		e.checkin(machine, session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
-	}
-	e.checkin("m1", "s1")
-	refuse("m1", "s1", 1)
-	e.checkin("m2", "s2")
-	refuse("m2", "s2", 2)
-
-	e.reopen()
-	e.clock.Advance(time.Hour)
-	e.checkin("m1", "s1")
-	e.checkin("m2", "s2")
-	e.tick()
-	for machine, session := range map[string]string{"m1": "s1", "m2": "s2"} {
-		if start := find(e.checkin(machine, session), contract.ActStart); start != nil {
-			t.Fatalf("unchanged route was offered again: %+v", start)
-		}
-	}
-	got := e.job(j.ID)
-	if got.State != contract.StateQueued || got.Hold == nil || got.Hold.Code != contract.ReasonLaunchFailure ||
-		got.Hold.Owner != contract.OwnerOperator || !strings.Contains(got.Hold.Detail, "Last completed step") {
-		t.Fatalf("missing operator diagnosis after restart: %+v", got.Hold)
-	}
-
-	inv := inventory
-	if _, err := e.q.Checkin(e.ctx, contract.Checkin{
-		Machine: "m1", Session: "s3", PreviousSession: "s1", Inventory: &inv,
-		Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{
-			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
-		}, FreeCPUs: 8},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ref := e.start("m1", "s3")
-	if ref.Job != j.ID || ref.Attempt != 3 {
-		t.Fatalf("unexpected replacement after the worker restarted: %+v", ref)
-	}
-	if err := e.complete("m1", "s3", ref, true, contract.OutcomeAccepted, nil); err != nil {
-		t.Fatal(err)
-	}
-	if got := e.job(j.ID); got.State != contract.StateSucceeded {
-		t.Fatalf("replacement did not succeed: %+v", got)
 	}
 }
 
