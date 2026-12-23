@@ -107,7 +107,11 @@ Type the computer's name to continue: `, computer, u.Username)
 	if err != nil {
 		return err
 	}
-	if err := elevateWith(ctx, password, request, stdout, stderr, l.Binary(), "install"); err != nil {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := elevateWith(ctx, password, request, stdout, stderr, self, "install"); err != nil {
 		return err
 	}
 	if err := walk(ctx, tty); err != nil {

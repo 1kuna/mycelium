@@ -34,6 +34,9 @@ const (
 	recordPath = support + "/dedicated.json"
 	statusPath = support + "/machine-status.json"
 	accessPath = support + "/access-check"
+	// restartPath exists from an automatic restart until its setting took
+	// effect, so a setting that never does can't restart the Mac forever.
+	restartPath = support + "/restarted"
 	// Helper is the one privileged program: job accounts, process readings
 	// and this package's checks.
 	Helper       = support + "/job-helper"
@@ -273,22 +276,17 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 	return m.restartWhenIdle(ctx, findings)
 }
 
-const (
-	loginItem = "automatic login"
-	diskItem  = "disk encryption"
-)
-
 func (m *mac) items(ctx context.Context) []Item {
 	const addAccess = "In System Settings > Privacy & Security > Full Disk Access, turn on "
 	list := []Item{
-		{Name: diskItem, Check: func(ctx context.Context) error {
+		{Name: "disk encryption", Check: func(ctx context.Context) error {
 			// isactive exits 0 when FileVault is on.
 			if out, _ := run(ctx, "/usr/bin/fdesetup", "isactive"); out != "false" {
 				return errors.New("FileVault is on, so this Mac stops at a password screen whenever it starts")
 			}
 			return nil
 		}, Person: "Turn FileVault off in System Settings > Privacy & Security", Pane: "x-apple.systempreferences:com.apple.preference.security?FileVault"},
-		{Name: loginItem, Check: m.checkLogin, Repair: func(ctx context.Context) error {
+		{Name: "automatic login", Check: m.checkLogin, Repair: func(ctx context.Context) error {
 			// Without a working saved password only the person can fix it.
 			password, err := savedLogin()
 			if err == nil {
@@ -690,15 +688,19 @@ func (m *mac) restartWhenIdle(ctx context.Context, findings []Finding) error {
 		return err
 	}
 	if !has(findings, Restart) {
+		if err := os.Remove(restartPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		if st.Off == restartHold {
 			_, err = m.lending(ctx, "on")
 		}
 		return err
 	}
-	for _, f := range findings {
-		if (f.Name == loginItem || f.Name == diskItem) && f.State != OK && f.State != Repaired {
-			return nil // it would not come back by itself
-		}
+	if has(findings, Person) {
+		return nil // someone may be at the Mac, or it may not come back by itself
+	}
+	if _, err := os.Stat(restartPath); err == nil {
+		return errors.New("a setting still waits for a restart after this Mac restarted for it; not restarting again")
 	}
 	if st.Off != "" && st.Off != restartHold || otherWork(ctx) {
 		return nil
@@ -709,6 +711,9 @@ func (m *mac) restartWhenIdle(ctx context.Context, findings []Finding) error {
 	}
 	if !st.Quiescent {
 		return nil
+	}
+	if err := publish(restartPath, nil, 0o644); err != nil {
+		return err
 	}
 	return m.restart(ctx)
 }
@@ -778,7 +783,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	do("/usr/bin/defaults", "delete", loginWindow, "autoLoginUser")
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
-	for _, path := range []string{loginSecret, localNetwork, sudoRule, Helper, statusPath, recordPath, daemonPlist} {
+	for _, path := range []string{loginSecret, localNetwork, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
