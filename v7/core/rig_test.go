@@ -42,8 +42,10 @@ func eachEngine(t *testing.T, test func(*testing.T, *rig)) {
 
 func newRig(t *testing.T, e *env, returned bool) *rig {
 	t.Helper()
-	// The paged engine always plans and learns with these.
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Learn = learn.Build
+	if e.cfg.Planner == e.planner { // the stand-in only suits tests of one queue
+		e.cfg.Planner = plan.New()
+	}
 	r := &rig{env: e, returned: returned}
 	if returned {
 		r.openMember, r.generation = returnedMemberFixture(t, e.cfg)

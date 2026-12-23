@@ -18,7 +18,6 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -758,8 +757,8 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func newPlanQueue(f command.Facts) *Queue {
-	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+func newPlanQueue(f command.Facts, places contract.Planner) *Queue {
+	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: places, Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 	return q
 }
@@ -773,7 +772,8 @@ func loadPlanHistory(q *Queue, h planHistory) {
 }
 
 func (e *executor) controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
-	q := newPlanQueue(f)
+	q := newPlanQueue(f, e.places)
+	q.cfg.Watch = e.watch
 	q.legacyPlacement = !e.returned
 	p, h := state.image(q), state.history
 	loadPlanHistory(q, h)
@@ -794,7 +794,7 @@ func (e *executor) plannerAt(v *paged.View, term uint64, placement bool) (*plann
 		return nil, err
 	}
 	state.observationCount = int(q.learned.Folded) + len(q.obs)
-	state.estimate = observations.estimate(&q)
+	state.estimate, state.runs = observations.estimate(&q), q.obs
 	return state, nil
 }
 

@@ -198,6 +198,7 @@ type State struct {
 	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
 	Firsts   map[string][]uint64           `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
 	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
+	Sharing  map[string]contract.Sharing   `json:"sharing,omitempty"`  // GPU platform -> device faults alone and shared
 	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
 	// Readers outside the estimator: the portability report's clean peaks
@@ -243,6 +244,7 @@ func (s *State) Clone() *State {
 	if s != nil {
 		out.Folded = s.Folded
 		out.Builds = maps.Clone(s.Builds)
+		out.Sharing = maps.Clone(s.Sharing)
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
@@ -463,6 +465,7 @@ func (s *State) fold(o *contract.Observation) {
 		s.foldStopped(o)
 		return // a requested end says nothing about time or success
 	}
+	s.foldSharing(o)
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
@@ -554,6 +557,28 @@ func (s *State) fold(o *contract.Observation) {
 			w.Raised = w.From + min(w.From, ^uint64(0)-w.From)
 		}
 	}
+}
+
+// foldSharing counts device faults alone and beside another process. How a
+// command itself ended says nothing about the card.
+func (s *State) foldSharing(o *contract.Observation) {
+	parts := strings.Split(o.Variant, "/")
+	if o.DeviceOverlap == nil || o.Run <= 0 || o.Outcome == contract.OutcomeJobFault || len(parts) < 3 || parts[2] == "cpu" {
+		return
+	}
+	if s.Sharing == nil {
+		s.Sharing = map[string]contract.Sharing{}
+	}
+	c, fault := s.Sharing[parts[2]], 0.0
+	if o.Outcome == contract.OutcomeHostFault {
+		fault = 1
+	}
+	if *o.DeviceOverlap > 0 {
+		c.Shared, c.SharedFaults = c.Shared+1, c.SharedFaults+fault
+	} else {
+		c.Alone, c.AloneFaults = c.Alone+1, c.AloneFaults+fault
+	}
+	s.Sharing[parts[2]] = c
 }
 
 // foldStopped learns memory from a run that was asked to end. It might
@@ -652,8 +677,14 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if exact != nil && len(exact.Comparisons) == 0 && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
 		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
+	if v.Cards > 0 {
+		out.Sharing = e.Sharing[v.Target.Platform]
+	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes
+	if r := e.Rate[m.ID]; r != nil && r.Secs > 0 {
+		out.FetchRate = r.Bytes / r.Secs
+	}
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
@@ -661,8 +692,14 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
+	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {
+		out.HostPast = w.From
+	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
+		if w := e.Windows[windowKey(memoryWork, fam, "card")]; w != nil && out.CardSource == contract.MemoryDoubled {
+			out.CardPast = w.From
+		}
 	}
 	return out
 }

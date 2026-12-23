@@ -1,0 +1,273 @@
+// Package pour decides what runs where.
+//
+// Nothing is refused, it is priced: getting ready, running and the chance of
+// failing, for every way a job could run on every machine. The pass then
+// pours work in, highest rank first, while a machine's output still rises;
+// clears or gathers room for work that cannot find any; moves running work
+// that would finish clearly sooner elsewhere; and tries unproven forms on
+// what is left. Every number comes from the snapshot: what machines measure,
+// what jobs used before, and what jobs usually take.
+//
+// Plan is pure and deterministic. It reads no clock but Snapshot.Now.
+package pour
+
+import (
+	"cmp"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+type planner struct{}
+
+// New returns the planner.
+func New() contract.Planner { return planner{} }
+
+// trialTier ranks unproven runs behind every real job, added engines included.
+var trialTier = contract.BuildTier(true, "", "") + 1
+
+func (planner) Plan(s contract.Snapshot) contract.Plan {
+	p := newPass(&s)
+	p.relieve()
+	for i := 0; i < len(p.waiting); {
+		tier := p.waiting[i:]
+		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {
+			tier = tier[:n]
+		}
+		i += len(tier)
+		for _, j := range tier {
+			// Work that made room for another job lets it have that room first.
+			if u := p.jobs[j.v.YieldTo]; u != nil && u.pos > j.pos && u.tier == j.tier && !u.placed && u.waits() {
+				p.place(u)
+			}
+			if !j.placed {
+				p.place(j)
+			}
+		}
+		p.makeDo(tier)
+	}
+	p.move()
+	p.pause()
+	p.try()
+	return p.finish()
+}
+
+type pass struct {
+	s        *contract.Snapshot
+	now      time.Time
+	machines []*machine
+	byID     map[string]*machine
+	jobs     map[string]*job
+	waiting  []*job // in rank order
+	running  map[string]int
+	group    map[string]int
+	typical  typical
+	stuck    map[string]stuck // shape -> why its last job found no room, until room appears
+	starts   []*hold
+	out      contract.Plan
+}
+
+type job struct {
+	v      *contract.JobView
+	tier   int
+	usage  float64
+	pos    int
+	routes []*route
+	usual  time.Duration // what this job takes wherever it has been measured
+	on     *hold         // its running attempt
+	start  *hold
+	placed bool          // this pass has dealt with it
+	hope   time.Duration // when it expects a result from where it waits, from now
+}
+
+func (j *job) waits() bool { return j.v.State == contract.StateQueued && j.v.Running == nil }
+
+// typical is what jobs usually need, for the ones nobody has seen before.
+type typical struct {
+	run, ready time.Duration
+	beat       time.Duration // the shortest time anything can change: one check-in
+	ram        int64
+	card       map[string]int64   // GPU maker -> memory
+	slower     map[string]float64 // kind of rebuilt form -> its run time against the job's own form
+}
+
+func newPass(s *contract.Snapshot) *pass {
+	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
+		stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
+			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, PrewarmDemand: map[string]contract.PrewarmDemand{},
+			Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+	for i := range s.Jobs {
+		v := &s.Jobs[i]
+		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project]}
+		p.jobs[v.ID] = j
+		switch {
+		case v.State.Terminal():
+		case v.Running != nil:
+			p.count(v, 1)
+		case v.State == contract.StateQueued:
+			p.waiting = append(p.waiting, j)
+		}
+	}
+	slices.SortFunc(p.waiting, compareRank)
+	for i, j := range p.waiting {
+		j.pos = i
+		p.out.Ranked = append(p.out.Ranked, j.v.ID)
+	}
+	p.learnTypical()
+	for i := range s.Machines {
+		m := p.newMachine(&s.Machines[i], i)
+		p.machines = append(p.machines, m)
+		p.byID[m.v.ID] = m
+	}
+	return p
+}
+
+// compareRank is the order work gets room in. Class and priority come first,
+// then the project that has had the least, then the order inside a project.
+func compareRank(a, b *job) int {
+	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.usage, b.usage), strings.Compare(a.v.Project, b.v.Project),
+		cmp.Compare(b.v.Stage, a.v.Stage), compareDeadline(a.v.Deadline, b.v.Deadline), a.v.Queued.Compare(b.v.Queued), strings.Compare(a.v.ID, b.v.ID))
+}
+
+func compareDeadline(a, b *time.Time) int {
+	switch {
+	case a != nil && b != nil:
+		return a.Compare(*b)
+	case a != nil:
+		return -1
+	case b != nil:
+		return 1
+	}
+	return 0
+}
+
+func (p *pass) count(v *contract.JobView, n int) {
+	p.running[v.Project] += n
+	if v.Group != "" {
+		p.group[v.Group] += n
+	}
+}
+
+// learnTypical takes the middle of what is measured across the queue.
+func (p *pass) learnTypical() {
+	var beats, runs, readies []time.Duration
+	var rams []int64
+	cards, slower := map[string][]int64{}, map[string][]float64{}
+	for i := range p.s.Machines {
+		beats = append(beats, p.s.Machines[i].Allowance)
+	}
+	measured := func(s contract.MemorySource) bool {
+		return s == contract.MemoryLearned || s == contract.MemorySibling
+	}
+	for i := range p.s.Jobs {
+		v := &p.s.Jobs[i]
+		best, ram := contract.Unknown, int64(0)
+		card := map[string]int64{}
+		for k, e := range v.Estimates {
+			best = min(best, e.Duration)
+			if e.Setup != contract.Unknown && e.Setup > 0 {
+				readies = append(readies, e.Setup)
+			}
+			if measured(e.HostSource) {
+				ram = max(ram, clamp(e.PeakHost))
+			}
+			if measured(e.CardSource) && e.PeakCard > 0 && k.Variant < len(v.Variants) {
+				maker := v.Variants[k.Variant].Target.Platform
+				card[maker] = max(card[maker], clamp(e.PeakCard))
+			}
+		}
+		if own := p.ownTime(v); own != contract.Unknown {
+			best = own
+			for k, e := range v.Estimates {
+				if k.Variant < len(v.Variants) && e.Duration != contract.Unknown {
+					if kind := rebuiltKind(&v.Variants[k.Variant]); kind != "" {
+						slower[kind] = append(slower[kind], float64(e.Duration)/float64(max(1, own)))
+					}
+				}
+			}
+		}
+		if best != contract.Unknown {
+			p.jobs[v.ID].usual = best
+			runs = append(runs, best)
+		} else if a := v.Running; a != nil && !a.Launching && !v.Replica && !v.ResidentStage { // those run until told to stop
+			runs = append(runs, p.now.Sub(a.StartedAt))
+		}
+		if ram > 0 {
+			rams = append(rams, ram)
+		}
+		for maker, n := range card {
+			cards[maker] = append(cards[maker], n)
+		}
+	}
+	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
+	p.typical.run = max(p.typical.beat, middle(runs))
+	for maker, ns := range cards {
+		p.typical.card[maker] = middle(ns)
+	}
+	for kind, xs := range slower {
+		p.typical.slower[kind] = middle(xs)
+	}
+}
+
+// ownTime is the quickest v has been measured in a form its author wrote.
+func (p *pass) ownTime(v *contract.JobView) time.Duration {
+	own := contract.Unknown
+	for k, e := range v.Estimates {
+		if k.Variant < len(v.Variants) && rebuiltKind(&v.Variants[k.Variant]) == "" {
+			own = min(own, e.Duration)
+		}
+	}
+	return own
+}
+
+// rebuiltKind names the change a derived form makes to the program, and is
+// empty for one that runs it as written.
+func rebuiltKind(v *contract.Variant) string {
+	if v.Form == nil || !v.Form.Check {
+		return ""
+	}
+	return v.Form.Kind + "/" + v.Form.From + "/" + v.Target.Platform + "/" + v.Target.OS
+}
+
+func middle[T cmp.Ordered](xs []T) T {
+	var zero T
+	if len(xs) == 0 {
+		return zero
+	}
+	slices.Sort(xs)
+	return xs[len(xs)/2]
+}
+
+func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }
+
+// grace is how long a stopped attempt gets to finish up.
+func (p *pass) grace(a *contract.RunningAttempt, j *job) time.Duration {
+	allowance := p.typical.beat
+	if m := p.byID[a.Machine]; m != nil {
+		allowance = m.v.Allowance
+	}
+	switch {
+	case j != nil && j.v.ReplicaDrain > 0:
+		return j.v.ReplicaDrain + allowance
+	case !a.Resumable:
+		return allowance
+	}
+	if save := p.saving(j, a.Machine); save != contract.Unknown {
+		return save + allowance
+	}
+	return contract.FirstSaveGrace
+}
+
+func (p *pass) saving(j *job, machine string) time.Duration {
+	save := contract.Unknown
+	if j != nil {
+		for k, e := range j.v.Estimates {
+			if k.Machine == machine && e.SaveTime > 0 {
+				save = min(save, e.SaveTime)
+			}
+		}
+	}
+	return save
+}
