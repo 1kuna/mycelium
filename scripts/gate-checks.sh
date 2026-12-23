@@ -77,7 +77,7 @@ if [[ $mode == release ]]; then
     release_tests -run "^($names)$" "$3" | python3 scripts/gate-test-output.py "$3"
   else
     go vet ./...
-    release_tests -p=4 "$@" | python3 scripts/gate-test-output.py "$@"
+    release_tests "$@" | python3 scripts/gate-test-output.py "$@"
   fi
   exit 0
 fi

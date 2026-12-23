@@ -161,7 +161,6 @@ func TestLoadExpiryTurn(t *testing.T) {
 }
 
 func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
-	t.Parallel()
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 15000, 60)
@@ -214,7 +213,6 @@ func TestLoadCheckinLatency(t *testing.T) {
 // disk work done beside the queue lock, in short transactions, so machines'
 // check-ins never wait for the whole backlog.
 func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
-	t.Parallel()
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 2000, 0)

@@ -149,6 +149,10 @@ jobs:
       - name: Run this shard
         env:
           PACKAGES: ${{ matrix.packages }}
+          # Test databases are disposable; the hosted disk is slow to sync.
+          # The packages shard tests sandboxes with their own /dev.
+          TMPDIR: ${{ matrix.name == 'packages' && '/tmp' || '/dev/shm' }}
+          GOTMPDIR: ${{ runner.temp }}
         run: bash scripts/gate-checks.sh release $PACKAGES
 
   python-client:
@@ -204,10 +208,12 @@ jobs:
           go-version-file: go.mod
       - name: Run native macOS tests
         env:
+          # Three cores: more packages at once starve the workers they start.
+          GOFLAGS: -p=2
           NAME: ${{ matrix.name }}
           SHARD: ${{ matrix.shard }}
         run: |
-          slow='["./v7/dev", "./v7/env", "./v7/store"]'
+          slow='["./v7/dev", "./v7/env"]'
           case "$NAME" in
             core-*) packages="--shard $SHARD ./v7/core" ;;
             slow-packages) packages=$(jq -rn "$slow | .[]") ;;
@@ -235,6 +241,9 @@ jobs:
         with:
           go-version-file: go.mod
       - run: bash scripts/gate-checks.sh release-envelope ${{ matrix.name }}
+        env:
+          TMPDIR: /dev/shm
+          GOTMPDIR: ${{ runner.temp }}
 
   linux-release:
     needs: affected

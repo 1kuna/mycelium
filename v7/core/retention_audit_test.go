@@ -1035,7 +1035,6 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 }
 
 func TestRetentionLeavesMigratedFamilyPauseWriterFree(t *testing.T) {
-	t.Parallel()
 	ctx := t.Context()
 	env := newEnv(t)
 	s := fanOutSpec()
