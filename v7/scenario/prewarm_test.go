@@ -492,6 +492,7 @@ variants:
 	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
 		t.Fatal(err)
 	}
+	f.approve("example", "source-fixture")
 	s := contract.Spec{Name: "named source environments", Project: "example", Class: "production", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
 	j := f.submit(s)
 	for _, step := range []struct{ lock, prepared string }{
@@ -568,6 +569,7 @@ variants:
 		}
 		versions = append(versions, registered)
 	}
+	f.approve("fixture", name)
 	s := contract.Spec{Name: "old production", Project: "fixture", Class: "production", Extension: name + "@2", WorkerData: contract.WorkerDataEphemeral}
 	j := f.submit(s)
 	f.until("offer the older image", func() bool { return m.reply.Recipe != nil })

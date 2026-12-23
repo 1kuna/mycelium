@@ -450,31 +450,32 @@ type Pin struct {
 
 // Extension is a registered extension (POST /api/extensions), the r6.77 form.
 type Extension struct {
-	Name                     string                                  `json:"name" yaml:"name"`
-	Version                  string                                  `json:"version" yaml:"version"`
-	Purpose                  string                                  `json:"purpose" yaml:"purpose"`
-	Platforms                []string                                `json:"platforms" yaml:"platforms"`
-	MemoryGB                 float64                                 `json:"memory_gb" yaml:"memory_gb"`
-	HostMemoryGB             float64                                 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
-	Resumable                bool                                    `json:"resumable,omitempty" yaml:"resumable,omitempty"`
-	Setup                    []string                                `json:"setup,omitempty" yaml:"setup,omitempty"`
-	Run                      []string                                `json:"run" yaml:"run"`
-	Check                    []string                                `json:"check,omitempty" yaml:"check,omitempty"`
-	Outputs                  []string                                `json:"outputs,omitempty" yaml:"outputs,omitempty"`
-	Assets                   FileManifest                            `json:"assets,omitempty" yaml:"assets,omitempty"`
-	DefaultClass             string                                  `json:"default_class,omitempty" yaml:"default_class,omitempty"`
-	Variants                 []ExtensionVariant                      `json:"variants,omitempty" yaml:"variants,omitempty"`
-	Baselines                map[string]ExtensionBaseline            `json:"baselines,omitempty" yaml:"baselines,omitempty"`
-	PlatformBaselines        map[string]map[string]ExtensionBaseline `json:"platform_baselines,omitempty" yaml:"platform_baselines,omitempty"`
-	Notes                    string                                  `json:"notes,omitempty" yaml:"notes,omitempty"`
-	RequirementReasons       map[string]string                       `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
-	Isolation                string                                  `json:"isolation,omitempty" yaml:"isolation,omitempty"`
-	Reason                   string                                  `json:"reason,omitempty" yaml:"reason,omitempty"`
-	SandboxDefault           bool                                    `json:"sandbox_default,omitempty" yaml:"-"`
-	Files                    map[string][]byte                       `json:"files,omitempty" yaml:"-"`
-	FilesRef                 *FileRef                                `json:"files_ref,omitempty" yaml:"-"`
-	Digest                   string                                  `json:"digest" yaml:"-"`
-	ProductionParityRequired bool                                    `json:"production_parity_required,omitempty" yaml:"-"`
+	Name               string                                  `json:"name" yaml:"name"`
+	Version            string                                  `json:"version" yaml:"version"`
+	Purpose            string                                  `json:"purpose" yaml:"purpose"`
+	Platforms          []string                                `json:"platforms" yaml:"platforms"`
+	MemoryGB           float64                                 `json:"memory_gb" yaml:"memory_gb"`
+	HostMemoryGB       float64                                 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+	Resumable          bool                                    `json:"resumable,omitempty" yaml:"resumable,omitempty"`
+	Setup              []string                                `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Run                []string                                `json:"run" yaml:"run"`
+	Check              []string                                `json:"check,omitempty" yaml:"check,omitempty"`
+	Outputs            []string                                `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Assets             FileManifest                            `json:"assets,omitempty" yaml:"assets,omitempty"`
+	DefaultClass       string                                  `json:"default_class,omitempty" yaml:"default_class,omitempty"`
+	Variants           []ExtensionVariant                      `json:"variants,omitempty" yaml:"variants,omitempty"`
+	Baselines          map[string]ExtensionBaseline            `json:"baselines,omitempty" yaml:"baselines,omitempty"`
+	PlatformBaselines  map[string]map[string]ExtensionBaseline `json:"platform_baselines,omitempty" yaml:"platform_baselines,omitempty"`
+	Notes              string                                  `json:"notes,omitempty" yaml:"notes,omitempty"`
+	RequirementReasons map[string]string                       `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
+	Isolation          string                                  `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason             string                                  `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SandboxDefault     bool                                    `json:"sandbox_default,omitempty" yaml:"-"`
+	Files              map[string][]byte                       `json:"files,omitempty" yaml:"-"`
+	FilesRef           *FileRef                                `json:"files_ref,omitempty" yaml:"-"`
+	Digest             string                                  `json:"digest" yaml:"-"`
+	// Always true now. Kept because stored extensions are decoded strictly.
+	ProductionParityRequired bool `json:"production_parity_required,omitempty" yaml:"-"`
 }
 
 type ExtensionVariant struct {

@@ -50,6 +50,15 @@ type fleet struct {
 	order []string
 }
 
+// approve records that a project accepted this extension's output on CPU.
+func (f *fleet) approve(project, extension string) {
+	f.t.Helper()
+	p := contract.ParityApproval{Project: project, Work: "extension:" + extension, Kind: "cpu", Evidence: "comparison"}
+	if err := f.node.Queue.SetParity(f.ctx, p, false); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func newFleet(t *testing.T, kinds ...kind) *fleet {
 	t.Helper()
 	f := &fleet{t: t, ctx: t.Context(), root: t.TempDir(), clock: contract.NewFakeClock(t0), token: "scenario-token", m: map[string]*machine{}}

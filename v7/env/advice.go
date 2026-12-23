@@ -437,7 +437,7 @@ func extensionFor(s contract.Spec, recipe *contract.Extension, v contract.View) 
 			// The client can strip source files for preview. Apply the same
 			// rule as registration even when it omitted the derived flag.
 			x := *recipe
-			x.ProductionParityRequired = x.ProductionParityRequired || len(x.Variants) > 1
+			x.ProductionParityRequired = true
 			return &x
 		}
 		if x, err := Register(*recipe); err == nil {
@@ -828,7 +828,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	job := previewJob(s, x, &v)
 	for _, vt := range variants {
 		pt := PortabilityTarget{Target: vt.Target, Declared: vt.Target.OS != "" || len(s.Targets) > 0, Runtime: "native", Environments: []PortabilityEnvironment{}, Hosts: []PortabilityHost{}, Actions: []string{}}
-		if x != nil && x.ProductionParityRequired {
+		if x != nil {
 			pt.Parity = "production needs approval for this machine kind (myce parity add)"
 		}
 		n := s.Needs
@@ -926,7 +926,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		}
 		report.Targets = append(report.Targets, pt)
 	}
-	if x != nil && v.ApprovedKinds != nil && (req.Coverage || x.ProductionParityRequired) {
+	if x != nil && v.ApprovedKinds != nil {
 		work := "extension:" + x.Name
 		kinds := job.ParityKinds
 		if kinds == nil {

@@ -225,8 +225,8 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}
 	if parity {
 		addAlternateArchitecture(bundle)
-		must(t, m.SetParity(ctx, approval, false))
 	}
+	must(t, m.SetParity(ctx, approval, false))
 	_, err := m.AddExtension(ctx, bundle)
 	must(t, err)
 	s := spec()
@@ -399,11 +399,18 @@ func checkParityPreview(t *testing.T, view contract.View, class string, approved
 }
 
 func TestStandaloneProductionParitySnapshot(t *testing.T) {
+	t.Run("one variant", func(t *testing.T) { testProductionParitySnapshot(t, false) })
+	t.Run("two variants", func(t *testing.T) { testProductionParitySnapshot(t, true) })
+}
+
+func testProductionParitySnapshot(t *testing.T, variants bool) {
 	e := newEnv(t)
 	e.q.cfg.Register = environment.Register
 	e.checkin("worker", "session")
 	bundle := demandBundle(1)
-	addAlternateArchitecture(bundle)
+	if variants {
+		addAlternateArchitecture(bundle)
+	}
 	_, err := e.q.AddExtension(e.ctx, bundle)
 	must(t, err)
 	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "linux/*/cpu", Evidence: "hidden-comparison-id"}
