@@ -398,17 +398,70 @@ func (s *shelf) stream(files []wanted) error {
 
 func programPath(dir, sha string) string { return filepath.Join(dir, sha+".program") }
 
+// turns lets one job at a time bring the same files. The next finds them here.
+var turns struct {
+	sync.Mutex
+	of map[string]chan struct{}
+}
+
+func turn(ctx context.Context, what string) (done func(), err error) {
+	turns.Lock()
+	if turns.of == nil {
+		turns.of = map[string]chan struct{}{}
+	}
+	c := turns.of[what]
+	if c == nil {
+		c = make(chan struct{}, 1)
+		turns.of[what] = c
+	}
+	turns.Unlock()
+	select {
+	case c <- struct{}{}:
+		return func() { <-c }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // fetchAll brings the guest's program and everything the job is expected to
 // open, so that its own time goes to its work and the donor may leave.
 func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
+	done, err := turn(ctx, p.Dir+"\x00"+d.Body.Machine+"\x00"+strings.Join(p.Roots, "\x00"))
+	if err != nil {
+		return err
+	}
+	defer done()
+	for try := 1; ; try++ { // what has arrived stays, so trying again goes on from there
+		if err = fetch(ctx, d, boot, a, p); !errors.Is(err, errQuiet) || try == 3 {
+			return err
+		}
+	}
+}
+
+func fetch(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 	if err := errors.Join(os.MkdirAll(p.Dir, 0o700), os.MkdirAll(p.Cache, 0o700)); err != nil {
 		return err
 	}
 	go prune(p.Cache) // nobody waits for it: it looks at every file there
-	at := programPath(p.Dir, a.Program)
+	if err := common(ctx, boot, a, p.Dir); err != nil {
+		return err
+	}
+	if runtime.GOOS == "linux" { // its guests ask for what they open, one by one
+		return nil
+	}
+	return foresee(ctx, d, p)
+}
+
+// common brings what every guest starts from.
+func common(ctx context.Context, boot *Donor, a about, dir string) error {
+	done, err := turn(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer done()
+	at := programPath(dir, a.Program)
 	if _, err := os.Stat(at); err != nil {
-		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
-		old = slices.DeleteFunc(old, func(o string) bool { return o == at }) // another job's start may have just put it here
+		old, _ := filepath.Glob(filepath.Join(dir, "*.program"))
 		if err := boot.bring(ctx, routeProgram, a.Program, at); err != nil {
 			return err
 		}
@@ -419,13 +472,7 @@ func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 			}
 		}
 	}
-	if err := firstDisk(ctx, boot, p.Dir); err != nil {
-		return err
-	}
-	if runtime.GOOS == "linux" { // its guests ask for what they open, one by one
-		return nil
-	}
-	return foresee(ctx, d, p)
+	return firstDisk(ctx, boot, dir)
 }
 
 // hot asks what a job is expected to open.

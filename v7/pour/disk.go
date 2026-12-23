@@ -66,8 +66,12 @@ func newDisk(m *contract.MachineView) disk {
 	for _, k := range m.Ready {
 		d.have["env/"+k] = true
 	}
-	if m.PreparationKey != "" && m.PreparationBytes > 0 {
-		d = d.spend(writes{shared: map[string]uint64{"env/" + m.PreparationKey: m.PreparationBytes}})
+	if len(m.Preparing) > 0 {
+		builds := map[string]uint64{}
+		for key, bytes := range m.Preparing {
+			builds["env/"+key] = bytes
+		}
+		d = d.spend(writes{shared: builds})
 	}
 	return d
 }

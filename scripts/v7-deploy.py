@@ -64,7 +64,8 @@ def build(out, version, targets=TARGETS):
 
 def sign(binary, version):
     subprocess.run(['codesign', '--force', '--options', 'runtime', '--timestamp', '--identifier', IDENTIFIER,
-                    '--entitlements', str(Path(__file__).resolve().parent.parent / 'deploy/guest.entitlements'), '--sign', developer_id(), str(binary)], check=True, capture_output=True)
+                    '--entitlements', str(Path(__file__).resolve().parent.parent / 'deploy/guest.entitlements'),
+                    '--sign', developer_id(), str(binary)], check=True, capture_output=True)
     run('codesign', '--verify', '--strict', '-R=' + REQUIREMENT, str(binary))
     if json.loads(run(str(binary), 'version'))['version'] != version:
         raise ValueError('the Mac binary reports another version')

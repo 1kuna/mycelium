@@ -69,14 +69,15 @@ type Checkin struct {
 	NeededVersion   string          `json:"needed_version,omitempty"` // the CheckinReply.Needed this worker protects
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
-	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	ParallelBuilds     bool                              `json:"parallel_builds,omitempty"`
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
-	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // held by canceled installers that have not exited
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
-	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
+	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // one failed build's output, private to its receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
 }
 
@@ -532,7 +533,8 @@ type CheckinReply struct {
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	PrepareKey          string             `json:"prepare_key,omitempty"`         // this worker's next ranked environment build
+	PrepareKey          string             `json:"prepare_key,omitempty"`         // the next environment to build beside those under way
+	PrepareInstead      string             `json:"prepare_instead,omitempty"`     // the build that gives up its room to PrepareKey
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Linux I/O share
@@ -646,19 +648,16 @@ func (c *Cause) BuildRepairDetail() string {
 	return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode)) + ". Last completed step: " + step
 }
 
-// OtherPreparation returns the recipe occupying the worker's serial builder
-// if it is different from the requested key.
-func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
-	var first string
-	for active, report := range reports {
-		if report.Cause != nil && report.Cause.Code == CauseBuildCleanup {
-			continue
-		}
-		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
-			first = active
+// ActiveBuilds lists the recipes a worker reports it is building now.
+func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
+	var active []string
+	for key, report := range reports {
+		if report.State == EnvironmentBuilding && (report.Cause == nil || report.Cause.Code != CauseBuildCleanup) {
+			active = append(active, key)
 		}
 	}
-	return first
+	slices.Sort(active)
+	return active
 }
 
 // BuildRAMWait records the failed allocation budget and the sample used

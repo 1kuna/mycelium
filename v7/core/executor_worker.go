@@ -171,6 +171,7 @@ type placementSample struct {
 	LastSeen  time.Time
 	Period    time.Duration
 	Preparing bool
+	Offered   string `json:",omitempty"`
 	BuildRAM  uint64
 	ReplanRAM bool
 }
@@ -219,7 +220,7 @@ func (m *machine) restoreSampleFrom(v *paged.View, term uint64, planning bool, i
 	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
 	m.custodyIncomplete, m.inFlight = !c.LedgerComplete, c.Incomplete
-	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
+	m.preparing, m.offered, m.buildRAM, m.replanRAM = row.Preparing, row.Offered, row.BuildRAM, row.ReplanRAM
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
 	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
@@ -1257,7 +1258,7 @@ func (s *custodyStep) decide() error {
 		}
 		q.publishContact(placed, arrived, changed, &reply)
 		m = q.machines[s.machine]
-		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
+		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, Offered: m.offered, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
 		if err := s.stageWrite(workerKey(workerSample, s.machine), sample); err != nil {
 			return err
 		}
@@ -2287,7 +2288,7 @@ func readPolicy(v *paged.View, q *Queue) error {
 	return nil
 }
 
-// Only recipes can occupy the serial builder. Walk the live sources of
+// Only recipes can occupy a builder. Walk the live sources of
 // the demand reducer, skipping manifests and all registration claims.
 func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim func(string, int)) (paged.Key, error) {
 	r, err := v.Next(after)
@@ -2349,13 +2350,13 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			return err
 		}
 		b.plan, b.planPolicyRevision = h.Plan, h.PolicyRevision
-		if returned && (b.plan.Prewarm[b.machine] != nil || b.plan.Prefetch[b.machine] != "") {
+		if returned && (b.plan.Builds[b.machine] != nil || b.plan.Prefetch[b.machine] != "") {
 			generation, err := readParityGeneration(v)
 			if err != nil {
 				return err
 			}
 			if generation != h.ParityGeneration {
-				b.plan.Prewarm = nil
+				b.plan.Builds = nil
 				b.plan.Prefetch = nil
 			}
 			b.parityGeneration = h.ParityGeneration
@@ -2375,12 +2376,16 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 				return err
 			}
 		}
-		r := b.plan.Prewarm[b.machine]
-		if r == nil {
-			return nil
+		wanted := map[string]bool{}
+		for _, build := range b.plan.Builds[b.machine] {
+			if build.Replaces != "" {
+				wanted[build.Recipe.Key], wanted[build.Replaces] = true, true
+			}
 		}
-		active := contract.OtherPreparation(b.report.Environments, r.Key)
-		if active == "" {
+		if key := b.plan.Yields[b.machine]; key != "" {
+			wanted[key] = true
+		}
+		if len(wanted) == 0 {
 			return nil
 		}
 		if state != nil {
@@ -2393,7 +2398,7 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			err = v.ReadStep(func(step *paged.View) error {
 				var err error
 				after, err = nextRecipeSource(step, after, nil, func(key string, tier int) {
-					if key == active || key == r.Key {
+					if wanted[key] {
 						recordRecipeTier(b.buildTiers, key, tier)
 					}
 				})

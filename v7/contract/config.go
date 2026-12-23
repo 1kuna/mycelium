@@ -20,9 +20,10 @@ type NodeConfig struct {
 	Role          string        `json:"role,omitempty"`         // node | services | interactive
 	StorageRole   string        `json:"storage_role,omitempty"` // storage eligibility and worker file lifetime
 	Personal      bool          `json:"personal,omitempty"`
-	Here          bool          `json:"here,omitempty"`     // lent only while `myce attach --here` runs
-	Attached      bool          `json:"attached,omitempty"` // joined with a key of its own, which ends when it leaves
-	Commands      bool          `json:"commands,omitempty"` // takes part in commands typed as `myce COMMAND`: runs them, lends its files and tools to them
+	Here          bool          `json:"here,omitempty"`         // lent only while `myce attach --here` runs
+	Attached      bool          `json:"attached,omitempty"`     // joined with a key of its own, which ends when it leaves
+	LinuxGuests   bool          `json:"linux_guests,omitempty"` // a Mac runs ARM Linux jobs; an ARM Linux machine lends them its tools and environments
+	Commands      bool          `json:"commands,omitempty"`     // takes part in commands typed as `myce COMMAND`: runs them, lends its files and tools to them
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
 	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)

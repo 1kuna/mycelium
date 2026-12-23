@@ -39,7 +39,7 @@ const BodiesWait = 20 * time.Second
 const BodyPeriod = 2 * time.Second
 
 const (
-	RouteBody   = "POST /api/bodies"        // Body -> {}
+	RouteBody   = "POST /api/workers/body"  // Body -> {}
 	RouteBodies = "GET /api/bodies"         // ?after=Version waits up to BodiesWait -> Bodies
 	RouteDonor  = "POST /api/workers/donor" // DonorAsk -> Body, or no_donor
 )

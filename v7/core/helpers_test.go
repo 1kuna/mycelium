@@ -332,3 +332,11 @@ func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 	maps.Copy(common, own[key])
 	return common
 }
+
+// buildOn is the recipe p would have machine set up first, or nil.
+func buildOn(p contract.Plan, machine string) *contract.EnvironmentRecipe {
+	if builds := p.Builds[machine]; len(builds) > 0 {
+		return builds[0].Recipe
+	}
+	return nil
+}

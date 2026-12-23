@@ -135,7 +135,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 		return r, lane, ""
 	}
 	lane, _ = m.v.Inventory.Lane(v.Target)
-	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed") && j.v.Typed == nil
+	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed") && j.v.Typed == nil
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = writesOf(j.v, v, m.v, nil, 0)

@@ -570,6 +570,18 @@ func (e stalledEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (cont
 	return contract.Activation{}, ctx.Err()
 }
 
+// stuckEnvs ignores a request to stop.
+type stuckEnvs struct {
+	fakeEnvs
+	entered, release chan struct{}
+}
+
+func (e stuckEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+	e.entered <- struct{}{}
+	<-e.release
+	return contract.Activation{}, ctx.Err()
+}
+
 type stalledStager struct {
 	fakeStager
 	entered chan struct{}

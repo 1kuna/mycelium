@@ -833,7 +833,7 @@ func (s *jobStep) transition(task jobTask) error {
 	}
 	q := s.local(j)
 	if row.BuildUntil != nil && j.StartBuildWait != nil {
-		q.machines[j.StartBuildWait.Machine] = &machine{rec: store.Machine{Preparation: &store.Preparation{ID: j.StartBuildWait.Receipt, ProgressUntil: *row.BuildUntil}}}
+		q.machines[j.StartBuildWait.Machine] = &machine{rec: store.Machine{Preparations: []*store.Preparation{{ID: j.StartBuildWait.Receipt, ProgressUntil: *row.BuildUntil}}}}
 	}
 	var parent *pagedJob
 	if j.Parent != "" {

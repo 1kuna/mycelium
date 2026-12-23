@@ -359,9 +359,10 @@ func (w *worker) offIdle() bool {
 	return true
 }
 
-// memoryRule applies R4 to complete paired readings at the RAM reserve.
+// memoryRule applies R4 to complete paired readings at the RAM reserve. Room
+// that builds took comes back first: see buildsGiveWay.
 func (w *worker) memoryRule(s contract.Sample) bool {
-	stopped := false
+	stopped, waited := false, false
 	for _, p := range s.Pools {
 		if !p.AtReserve() {
 			continue
@@ -376,11 +377,17 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 			if !ok || fp <= e {
 				continue
 			}
+			if waited = w.buildsGiveWay(s); waited {
+				break
+			}
 			stopped = true
 			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
 				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
 					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
 		}
+	}
+	if !waited {
+		w.jobsSpared = time.Time{}
 	}
 	return stopped
 }

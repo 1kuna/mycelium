@@ -66,10 +66,51 @@ func Guest(serve func(io.ReadWriteCloser, *Gate)) {
 	_ = os.WriteFile("/proc/sys/vm/overcommit_memory", []byte("1"), 0)
 	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 1 << 16, Max: 1 << 16})
 	_ = unix.Sethostname([]byte("body"))
+	go lean()
 	gate := NewGate(0)
 	go listen(controlPort, func(c io.ReadWriteCloser) { obey(c, gate) })
 	fmt.Println("guest up", time.Now().UTC().Format(time.TimeOnly))
 	listen(homePort, func(c io.ReadWriteCloser) { serve(c, gate) })
+}
+
+// lean keeps the guest's own copy of file contents small. Linux fills all the
+// memory it has with them, and what a guest has touched its machine can't
+// take back; the same contents in the machine's cache it can.
+func lean() {
+	const at = Room + "/groups"
+	total, _ := files()
+	keep := max(total/16, 256<<20)
+	_ = os.WriteFile("/proc/sys/vm/dirty_bytes", fmt.Append(nil, keep/2), 0)
+	_ = os.WriteFile("/proc/sys/vm/dirty_background_bytes", fmt.Append(nil, keep/4), 0)
+	_ = os.Mkdir(at, 0o700)
+	if err := unix.Mount("groups", at, "cgroup2", 0, ""); err != nil {
+		fmt.Println("mount groups:", err)
+		return
+	}
+	for ; ; time.Sleep(50 * time.Millisecond) {
+		if _, now := files(); now > keep {
+			// It says so when it finds less than that; the next look asks again.
+			_ = os.WriteFile(at+"/memory.reclaim", fmt.Append(nil, now-keep+keep/4), 0)
+		}
+	}
+}
+
+// files is the guest's memory, and how much of it holds file contents that
+// can be read again.
+func files() (total, held uint64) {
+	b, _ := os.ReadFile("/proc/meminfo")
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(l); len(f) > 1 {
+			n, _ := strconv.ParseUint(f[1], 10, 64)
+			switch f[0] {
+			case "MemTotal:":
+				total = n << 10
+			case "Active(file):", "Inactive(file):":
+				held += n << 10
+			}
+		}
+	}
+	return
 }
 
 // reroot puts a mount over the kernel's first root, which nothing may leave.

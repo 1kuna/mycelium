@@ -261,7 +261,7 @@ func (t *typed) elsewhere(ctx context.Context, now, before use) *other {
 		defer close(quiet)
 		defer os.Remove(filepath.Join(state, id+".json"))
 		tell(follow.Serve(ctx, follow.Lend{Machine: id, Identity: id + ".json", State: state, Caller: o.caller, Report: func(ctx context.Context, b contract.Body) error {
-			err := t.c.Call(ctx, "POST", "/api/bodies", b, nil)
+			err := t.c.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
 			tell(err)
 			return err
 		}}))

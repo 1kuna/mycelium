@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -287,7 +288,7 @@ func Fingerprint(s contract.Spec) string {
 // SubmissionID is the row ID of a (project, key) pair.
 func SubmissionID(project, key string) string { return project + "\x00" + key }
 
-// Preparation is the durable receipt slot for a worker's one builder. It
+// Preparation is the durable receipt of one build on a worker. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
 	Fingerprint   string        `json:"fingerprint,omitempty"`
@@ -327,11 +328,13 @@ type BuildWait struct {
 
 // BuildProgress is the last instant covered by this exact preparation
 // receipt. Expiry of progress evidence ends the wait.
-func (j *Job) BuildProgress(p *Preparation) *time.Time {
-	if p == nil || j.StartBuildWait == nil || p.ID != j.StartBuildWait.Receipt {
-		return nil
+func (j *Job) BuildProgress(receipts []*Preparation) *time.Time {
+	for _, p := range receipts {
+		if j.StartBuildWait != nil && p.ID == j.StartBuildWait.Receipt {
+			return &p.ProgressUntil
+		}
 	}
-	return &p.ProgressUntil
+	return nil
 }
 
 // RegisteredExtension persists registration order independently of the
@@ -380,11 +383,57 @@ type Machine struct {
 	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
 	Leaving        bool               `json:"leaving,omitempty"`
 	FirstSeen      time.Time          `json:"first_seen"`
-	Preparation    *Preparation       `json:"preparation,omitempty"`
+	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
 	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
 	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
+}
+
+// UnmarshalJSON also reads the one receipt a machine had room for before.
+func (m *Machine) UnmarshalJSON(data []byte) error {
+	type plain Machine
+	row := struct {
+		*plain
+		Preparation *Preparation `json:"preparation"`
+	}{plain: (*plain)(m)}
+	if err := json.Unmarshal(data, &row); err != nil {
+		return err
+	}
+	if row.Preparation != nil && len(m.Preparations) == 0 {
+		m.Preparations = []*Preparation{row.Preparation}
+	}
+	return nil
+}
+
+// Build is m's receipt for one recipe, or nil.
+func (m *Machine) Build(key string) *Preparation {
+	for _, p := range m.Preparations {
+		if p.Key == key {
+			return p
+		}
+	}
+	return nil
+}
+
+// Receipts are m's builds that its worker reports under way, and the one it
+// was last offered, with the disk each was admitted with.
+func (m *Machine) Receipts(reports map[string]contract.EnvironmentPreparation, offered string) map[string]uint64 {
+	var out map[string]uint64
+	for _, p := range m.Preparations {
+		if p.Key == offered || reports[p.Key].State == contract.EnvironmentBuilding {
+			if out == nil {
+				out = map[string]uint64{}
+			}
+			out[p.Key] = p.DiskBytes
+		}
+	}
+	return out
+}
+
+// SetBuild replaces m's receipt for p's recipe.
+func (m *Machine) SetBuild(p *Preparation) {
+	m.Preparations = append(slices.DeleteFunc(slices.Clone(m.Preparations), func(o *Preparation) bool { return o.Key == p.Key }), p)
 }
 
 // File is one entry of the file reference index. Seen is the latest time a

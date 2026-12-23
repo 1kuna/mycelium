@@ -18,11 +18,12 @@ import (
 )
 
 // lend makes this worker part of package follow, if its machine was told to:
-// a Linux machine serves its tools and environments, and a Mac runs Linux
-// jobs with another machine's.
+// an ARM Linux machine serves its tools and environments, and a Mac runs Linux
+// jobs with them. Commands typed on any of them, and work that moves while it
+// runs, need NodeConfig.Commands too.
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
-	if !n.Commands {
+	if !n.Commands && (!n.LinuxGuests || goruntime.GOARCH != "arm64") {
 		return r, cache, p
 	}
 	api, ok := cfg.API.(interface {
@@ -47,16 +48,18 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: cache, Version: cfg.Version,
 				Hidden: append(append(credentials, env.ProjectWheelCache(environments)), outside(hidden, environments)...),
 				Report: func(ctx context.Context, b contract.Body) error {
-					if err := l.Own(ctx, b); err != nil {
-						log.Printf("worker: jobs frozen elsewhere can't be woken here: %v", err)
+					if n.Commands {
+						if err := l.Own(ctx, b); err != nil {
+							log.Printf("worker: jobs frozen elsewhere can't be woken here: %v", err)
+						}
 					}
-					return api.Call(ctx, "POST", "/api/bodies", b, nil)
+					return api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
 				}})
 			if err != nil && ctx.Err() == nil {
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()
-		if native, ok := r.(*runtime.Runner); ok {
+		if native, ok := r.(*runtime.Runner); ok && n.Commands {
 			if body.CanGuest(state) == "" {
 				p = &follow.Waker{Prober: p, Lane: l}
 			}
@@ -74,6 +77,10 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		}
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
 		l.Start(ctx)
+		if !n.Commands {
+			lanes := follow.Lanes{l}
+			return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
+		}
 		// The same machine runs Intel programs too, translated.
 		intel := &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Exe: exe, Call: api.Call}
 		intel.Start(ctx)
@@ -82,7 +89,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		if goruntime.GOARCH == "arm64" {
 			go spread(ctx, body.Lend{Machine: n.Host, Dir: filepath.Join(state, "lend"), Uses: lent.Set,
 				Report: func(ctx context.Context, b contract.Body) (l contract.Lent, err error) {
-					err = api.Call(ctx, "POST", "/api/bodies", b, &l)
+					err = api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, &l)
 					return
 				}}, filepath.Join(state, body.Kernel))
 		}

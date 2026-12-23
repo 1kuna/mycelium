@@ -588,7 +588,10 @@ func (r *Runner) keep(ctx context.Context, s contract.ProcessSpec, p Plan, exe s
 	if err := os.WriteFile(plan, b, 0o600); err != nil {
 		return nil, err
 	}
-	_ = os.Remove(beside(s.Dirs, "use"))
+	// It is there from the start: it is how the next worker knows this process.
+	if err := os.WriteFile(beside(s.Dirs, "use"), []byte("{}"), 0o600); err != nil {
+		return nil, err
+	}
 	// The guest is the confinement; the process around it is this program.
 	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
 	s.Command = []string{exe, Command, plan, beside(s.Dirs, "use")}

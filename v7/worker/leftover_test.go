@@ -144,14 +144,15 @@ func TestWorkerWaitsForTheFolderAnotherWorkerHolds(t *testing.T) {
 
 // A build blocked on a stalled disk ignores its cancel. An update waits for the
 // build before it replaces the worker, with nothing else to end that wait.
-func TestStopLeavesABuildThatCannotStop(t *testing.T) {
+func TestStopLeavesBuildsThatCannotStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, cancel := context.WithCancelCause(t.Context())
-		w := &worker{clock: contract.SystemClock{}, preparation: &preparation{cancel: cancel, done: make(chan struct{})}}
+		w := &worker{clock: contract.SystemClock{}, preparations: map[string]*preparation{
+			"one": {cancel: cancel, done: make(chan struct{})}, "two": {cancel: cancel, done: make(chan struct{})}}}
 		started := time.Now()
-		w.stopPreparation()
+		w.stopPreparations()
 		if waited := time.Since(started); waited != stopWait {
-			t.Fatalf("waited %s for a build that can't stop", waited)
+			t.Fatalf("waited %s for builds that can't stop", waited)
 		}
 	})
 }

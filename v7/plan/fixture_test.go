@@ -103,3 +103,18 @@ func startOf(p contract.Plan, job string) *contract.Start {
 	}
 	return nil
 }
+
+// buildOn is the recipe p would have machine set up first, or nil.
+func buildOn(p contract.Plan, machine string) *contract.EnvironmentRecipe {
+	if builds := p.Builds[machine]; len(builds) > 0 {
+		return builds[0].Recipe
+	}
+	return nil
+}
+
+func jobsOn(p contract.Plan, machine string) (ids []string) {
+	for _, b := range p.Builds[machine] {
+		ids = append(ids, b.Jobs...)
+	}
+	return ids
+}
