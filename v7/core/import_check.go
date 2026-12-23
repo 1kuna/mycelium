@@ -142,10 +142,12 @@ func (m *pagedImport) sameRow(tx *store.Tx, table string, row int64, was, is sto
 		}
 		late, ok := m.seen[f.SHA256]
 		if ok && late.Seen.After(f.Seen) {
+			// Its later row was written after all others, so it can have any
+			// free number, this one too.
 			if is != nil {
-				return "", errors.New("it lacks the time the old queue still had to record")
+				return m.sameRow(tx, table, row, nil, is, health)
 			}
-			return "", nil // its later row is still to come
+			return "", nil
 		}
 		delete(m.seen, f.SHA256)
 	}
