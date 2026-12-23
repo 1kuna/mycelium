@@ -367,7 +367,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
 	var damaged <-chan struct{}
-	queue, plain := delivery.(*core.Queue)
+	queue, plain := n.Queue.(*core.Queue)
 	if plain {
 		damaged = queue.Damaged()
 	}
