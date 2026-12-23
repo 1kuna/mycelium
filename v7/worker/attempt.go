@@ -421,6 +421,20 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		spec.Background = spec.Background || ownerHere
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+		if a.launch.CheckOnly { // the check is this job's command
+			spec.Record = func(contract.Custody) error {
+				if err := w.admitStart(a); err != nil {
+					return err
+				}
+				return w.stillInContact()
+			}
+			spec.AuthorizeStart = func(handoff func() error) error {
+				if err := w.awaitContact(a.launchCtx, a.ref); err != nil {
+					return err
+				}
+				return handoff()
+			}
+		}
 		return w.trackSupervisor(a, spec)
 	}
 	if a.launch.NoRetainedData {
@@ -735,6 +749,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
+			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost {
+				return w.refuse(a, lost, err), nil // the check never began, so it has no verdict
+			}
 			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				if l.CheckOnly {
 					return w.checked(a, began, err), nil
@@ -849,11 +866,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		// The write can outlast contact. Waiting here would hold startMu, which
 		// the check-in loop takes to upgrade, so hand the start back instead.
-		if ok, _ := w.inContact(); !ok {
-			return &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost,
-				Reason: "the worker lost contact with the queue while recording the start, so the command did not begin"}}
-		}
-		return nil
+		return w.stillInContact()
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil

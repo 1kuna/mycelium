@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -27,9 +28,13 @@ import (
 // link is one worker's network path to a real queue.
 type link struct {
 	contract.WorkerAPI
-	cut       atomic.Bool       // requests don't arrive
-	loseStart bool              // the first reply with a start is lost on its way back
-	lost      bool              // that happened
+	cut       atomic.Bool // requests don't arrive
+	loseStart bool        // the first reply with a start is lost on its way back
+	lost      bool        // that happened
+	loseSleep bool        // the notice is applied but its reply is lost
+	holdSleep bool        // the notice stays in the network, unanswered
+	inFlight  func()      // runs while a sleep notice is being applied
+	notice    *contract.SleepNotice
 	older     *contract.Checkin // the newest check-in from before the worker held an attempt
 }
 
@@ -46,6 +51,21 @@ func (l *link) Checkin(ctx context.Context, c contract.Checkin) (contract.Checki
 		return contract.CheckinReply{}, errOffline
 	}
 	return r, err
+}
+
+func (l *link) Sleep(ctx context.Context, n contract.SleepNotice) error {
+	l.notice = &n
+	if l.holdSleep {
+		return errOffline
+	}
+	err := l.WorkerAPI.Sleep(ctx, n)
+	if l.inFlight != nil {
+		l.inFlight()
+	}
+	if l.loseSleep {
+		return errOffline
+	}
+	return err
 }
 
 func (l *link) Complete(ctx context.Context, r contract.AttemptResult) error {
@@ -137,7 +157,8 @@ func openContactQueue(t *testing.T, clock contract.Clock, replicated bool) (cont
 func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 	for _, replicated := range []bool{false, true} {
 		for _, cut := range []string{"start lost, worker silent", "start lost, worker returns", "in setup", "in setup, back before anyone else can run it", "ready to begin",
-			"start lost, machine turned off", "an older check-in arrives late", "an older check-in arrives late, machine turned off"} {
+			"start lost, machine turned off", "an older check-in arrives late", "an older check-in arrives late, machine turned off",
+			"asleep, the notice's reply is lost", "asleep, setup ends with the notice in flight", "asleep, the notice arrives after waking"} {
 			t.Run(fmt.Sprintf("replicated=%t/%s", replicated, cut), func(t *testing.T) {
 				t.Parallel()
 				clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
@@ -210,8 +231,8 @@ func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 					clock.Advance(contract.MachineLossGrace)
 					close(held.leave)
 				}
-				late := strings.HasPrefix(cut, "an older")
-				net.cut.Store(cut != "start lost, worker returns" && cut != "start lost, machine turned off" && !late)
+				late, sleeps := strings.HasPrefix(cut, "an older"), strings.HasPrefix(cut, "asleep")
+				net.cut.Store(cut != "start lost, worker returns" && cut != "start lost, machine turned off" && !late && !sleeps)
 				if late {
 					step() // the queue has heard that the worker holds it
 				}
@@ -226,6 +247,31 @@ func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 					_, err := q.Checkin(t.Context(), *net.older)
 					t.Logf("the queue answered the older check-in with %v", err)
 				}
+				finish := func() {
+					close(held.leave)
+					time.Sleep(20 * time.Millisecond) // the command would begin here
+				}
+				switch cut {
+				case "asleep, the notice's reply is lost":
+					net.loseSleep = true
+					a.w.signal(t.Context(), contract.SignalSleepSoon)
+					finish()
+				case "asleep, setup ends with the notice in flight":
+					net.inFlight = finish
+					a.w.signal(t.Context(), contract.SignalSleepSoon)
+					a.w.signal(t.Context(), contract.SignalWoke)
+				case "asleep, the notice arrives after waking":
+					net.holdSleep = true
+					a.w.signal(t.Context(), contract.SignalSleepSoon)
+					finish()
+					if ran(a) != 0 {
+						t.Fatal("the command began after the notice was sent")
+					}
+					until("the command on a", func() bool { return ran(a) == 1 })
+					if err := q.Sleep(t.Context(), *net.notice); !errors.Is(err, contract.ErrStale) {
+						t.Errorf("the queue answered the late notice with %v", err)
+					}
+				}
 				if len(nodes) == 2 && net.cut.Load() {
 					until("the command on b", func() bool { return ran(nodes[1]) == 1 })
 				} else if net.cut.Load() {
@@ -233,7 +279,7 @@ func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 						step()
 					}
 				}
-				if cut != "ready to begin" && !late {
+				if cut != "ready to begin" && !late && !sleeps {
 					close(held.leave)
 				}
 				for range 20 {

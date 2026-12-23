@@ -591,6 +591,8 @@ type admissionRunner struct {
 	h                  *harness
 	dropAt             string
 	pressureAt         string
+	silentAt           string
+	silentIn           string // contact lapses inside the handoff
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -610,6 +612,15 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	if r.pressureAt == cmd {
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 		r.h.w.observe(r.h.ctx, false)
+	}
+	if r.silentAt == cmd {
+		r.h.clock.Advance(contract.MachineLossGrace)
+	}
+	if record := s.Record; r.silentIn == cmd {
+		s.Record = func(c contract.Custody) error {
+			r.h.clock.Advance(contract.MachineLossGrace)
+			return record(c)
+		}
 	}
 	if err := s.ReleaseSupervisor(p.Custody(), func() error {
 		r.released = append(r.released, cmd)
@@ -743,6 +754,50 @@ func TestQualificationPressure(t *testing.T) {
 		synctest.Wait()
 		if strings.Join(runner.released, ",") != "setup,check" || h.phase(ref1, contract.PhaseRefused)() {
 			t.Fatalf("a held grant waited for the OS warning: %v", runner.released)
+		}
+	})
+}
+
+// The check is a check job's command, so it begins only in contact.
+func TestCheckJobOutOfContact(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved=%t", moved), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				runner := &admissionRunner{h: h, silentAt: "check"}
+				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+				h.cycle()
+				synctest.Wait()
+				if got := strings.Join(runner.released, ","); got != "setup" {
+					t.Fatalf("out of contact the job began %s", got)
+				}
+				want := "setup,check"
+				if moved {
+					want = "setup"
+					api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+				}
+				h.cycle()
+				synctest.Wait()
+				if got := strings.Join(runner.released, ","); got != want {
+					t.Fatalf("back in contact the job began %s, want %s", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckJobLosesContactInHandoff(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		runner := &admissionRunner{h: h, silentIn: "check"}
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if _, verdict := h.api.result(); verdict || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != "setup" {
+			t.Fatalf("verdict=%t, began %v, %+v", verdict, runner.released, r)
 		}
 	})
 }

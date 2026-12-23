@@ -937,6 +937,11 @@ const LogSpanLimit = 256 << 10
 type SleepNotice struct {
 	Machine string `json:"machine"`
 	Session string `json:"session"`
+	// Delivery follows the check-ins' DeliveryNumber, and Round is the newest
+	// numbered round begun. A notice older than an applied check-in is refused:
+	// the machine has woken since. Workers before these fields send neither.
+	Delivery uint64 `json:"delivery,omitempty"`
+	Round    uint64 `json:"round,omitempty"`
 }
 
 // SettingRelease is the queue setting holding the approved fleet release.

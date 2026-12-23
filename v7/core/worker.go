@@ -1506,7 +1506,7 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 
 func (q decision) sleep(n contract.SleepNotice) error {
 	m := q.machines[n.Machine]
-	if m == nil || m.rec.Session != n.Session {
+	if m == nil || m.rec.Session != n.Session || n.Delivery != 0 && m.sender == n.Session && n.Delivery < m.delivery {
 		return contract.ErrStale
 	}
 	err := q.change(func(w *txn) error {
@@ -1525,6 +1525,9 @@ func (q decision) sleep(n contract.SleepNotice) error {
 	})
 	if err == nil {
 		m.lost = true
+		if n.Delivery != 0 {
+			m.sender, m.delivery = n.Session, n.Delivery // an older check-in can't wake it
+		}
 	}
 	return err
 }

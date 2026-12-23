@@ -155,9 +155,10 @@ type worker struct {
 	// launchReady is closed after an accepted complete check-in. A lost
 	// ledger replaces it with an open channel until contact verifies it.
 	launchReady chan struct{} // guarded by mu
-	// contact is when the newest answered check-in was sent, set once its
-	// directives are applied. contacted closes at the next one. Guarded by mu.
-	contact   time.Time
+	// contact is when the newest answered check-in was sent, on the clock that
+	// counts sleep, set once its directives are applied. A sleep notice ends
+	// it. contacted closes at the next one. Guarded by mu.
+	contact   time.Duration
 	contacted chan struct{}
 
 	mu                sync.Mutex
@@ -253,6 +254,7 @@ func newWorker(cfg Config) (*worker, error) {
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
 		syncFile:    (*os.File).Sync,
+		contact:     noContact,
 		contacted:   make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
 		reclaiming:  map[contract.AttemptRef]bool{},
@@ -748,15 +750,15 @@ func (w *worker) awaitLaunch(ctx context.Context) bool {
 	return false
 }
 
+const noContact = -contract.MachineLossGrace // out of contact even at boot
+
 // inContact reports whether the queue must still hold this machine's grants.
 // It counts from when it received a check-in, so counting from when that was
-// sent is safe. The wall clock covers sleep, which stops the monotonic one.
+// sent is safe.
 func (w *worker) inContact() (bool, <-chan struct{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	now := w.clock.Now()
-	silent := max(now.Sub(w.contact), now.Round(0).Sub(w.contact.Round(0)))
-	return silent < contract.MachineLossGrace, w.contacted
+	return contract.SinceBoot(w.clock)-w.contact < contract.MachineLossGrace, w.contacted
 }
 
 // awaitContact holds a command that is ready to begin until the queue can't
@@ -777,6 +779,15 @@ func (w *worker) awaitContact(ctx context.Context, ref contract.AttemptRef) erro
 		case <-next:
 		}
 	}
+}
+
+// stillInContact is the last check before a command begins.
+func (w *worker) stillInContact() error {
+	if ok, _ := w.inContact(); ok {
+		return nil
+	}
+	return &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost,
+		Reason: "the worker lost contact with the queue while recording the start, so the command did not begin"}}
 }
 
 func (w *worker) setLaunchReady(complete bool) {
@@ -850,7 +861,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	w.rounds.delivery++
 	c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
-	started := w.clock.Now()
+	started, sent := w.clock.Now(), contract.SinceBoot(w.clock)
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
@@ -1059,7 +1070,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.setLaunchReady(ready)
 	if w.cfg.Cluster == "" || !c.Retry { // the queue may have counted a retried round when it first arrived
 		w.mu.Lock()
-		w.contact = started
+		w.contact = sent
 		close(w.contacted)
 		w.contacted = make(chan struct{})
 		w.mu.Unlock()
@@ -2000,9 +2011,15 @@ func (w *worker) refreshInventory(ctx context.Context) {
 // machine's attempts elsewhere from their last accepted save, so the local
 // copies are let go now rather than racing them after wake. If the notice
 // can't be sent, the attempts stay: the queue decides on wake, and lists any
-// it moved in Stale.
+// it moved in Stale. Either way no command begins here until a later check-in
+// is answered, because the queue may move the job before its reply arrives.
 func (w *worker) sleep(ctx context.Context) {
-	err := w.cfg.API.Sleep(ctx, contract.SleepNotice{Machine: w.cfg.Node.Host, Session: w.session})
+	w.mu.Lock()
+	w.contact = noContact
+	w.mu.Unlock()
+	w.rounds.delivery++
+	err := w.cfg.API.Sleep(ctx, contract.SleepNotice{Machine: w.cfg.Node.Host, Session: w.session,
+		Delivery: w.rounds.delivery, Round: w.rounds.number})
 	defer w.cfg.Prober.AllowSleep()
 	if err != nil {
 		log.Printf("worker: sleep notice: %v", err)

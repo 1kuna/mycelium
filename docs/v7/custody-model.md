@@ -55,7 +55,17 @@ it can't yet have given the job to a peer. A worker that finishes setup out
 of contact holds the command. The reply that restores contact cancels the
 start if the grant expired. If contact lapses during the final custody write,
 the worker hands the start back and the job is placed again uncharged. It
-never waits for contact while holding the lock that an upgrade takes. A command that was already running when contact
+never waits for contact while holding the lock that an upgrade takes. An
+extension check job's setup and check follow the same rule. Both limits count time
+asleep, and setting the wall clock doesn't move the worker's.
+
+A sleep notice ends grants at once, without waiting for silence. The worker
+puts itself out of contact before sending it and stays there, even if the
+reply is lost, until a later check-in is answered. A notice carries the same
+delivery and round numbers as check-ins, so one that arrives after the
+machine has woken and checked in is refused.
+
+A command that was already running when contact
 broke keeps running, because a queue outage must not end work. If a peer then
 retries the job, both copies can run, and only the current attempt's result
 counts.
