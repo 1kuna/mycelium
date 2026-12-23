@@ -3797,6 +3797,20 @@ func TestMemoryKillRecordsTheKernelPeak(t *testing.T) {
 	}
 }
 
+// A command that ends before it was ever read still says how much it took.
+func TestShortCommandRecordsTheKernelPeak(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{RAMPeak: 64 << 20})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if peak := res.Peaks["ram"]; !res.Success || !peak.Clean || peak.Bytes != 64<<20 {
+		t.Fatalf("result %+v, ram peak %+v", res, peak)
+	}
+}
+
 // A job can plant symlinks anywhere in its folders, including a parent
 // folder that points outside them, at a protected file such as the fleet
 // token. No collector the worker runs for it (keep_on_failure files,

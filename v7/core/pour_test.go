@@ -420,6 +420,61 @@ func TestPourPreviewsWhatItWouldPlace(t *testing.T) {
 	})
 }
 
+// Jobs that fail teach no size. That they ended without trouble over memory
+// lets as many run beside each other next; one that memory killed does not.
+func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+	r := newRig(t, e, false)
+	w := r.station("worker")
+	w.SetupPermits = 8
+	w.report(t)
+	s := spec("piece")
+	s.Needs.CPUCores = 1
+	s.FanOut = &contract.FanOut{}
+	for i := range 12 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
+	}
+	r.queue(t, s)
+	var live []contract.AttemptRef
+	next := func(want int) {
+		t.Helper()
+		r.plan(t)
+		live = nil
+		for _, d := range w.exchange(t).Directives {
+			if d.Action == contract.ActStart {
+				live = append(live, d.Ref)
+			}
+		}
+		if len(live) != want {
+			t.Fatalf("%d start, want %d", len(live), want)
+		}
+	}
+	end := func(code string) {
+		t.Helper()
+		var reports []contract.AttemptReport
+		for _, ref := range live {
+			reports = append(reports, running(ref))
+		}
+		w.report(t, reports...)
+		exit := 1
+		for _, ref := range live {
+			at := r.clock.Now()
+			w.finish(t, contract.AttemptResult{Ref: ref, Released: true, Outcome: contract.OutcomeJobFault, StartedAt: &at, ExitCode: &exit, Run: time.Second,
+				Cause: &contract.Cause{Operation: "run", Class: "job", Code: code}})
+		}
+		w.report(t)
+	}
+	next(1)
+	end("command_exit")
+	next(2)
+	end("command_exit")
+	next(4)
+	end("memory_killed")
+	next(1)
+}
+
 func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
 	for _, returned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {

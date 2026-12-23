@@ -202,6 +202,9 @@ type machine struct {
 	reported int    // attempts listed by the last check-in
 	lost     bool
 
+	unsized     int // see contract.MachineView
+	unsizedLast time.Time
+
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight
@@ -927,6 +930,9 @@ func (w *txn) install() {
 		if newOrder(q.attempts[id], a) {
 			q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
 		}
+		if m := q.machines[a.Machine]; m != nil {
+			m.countUnsized(q.attempts[id], a)
+		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {
@@ -954,6 +960,39 @@ func (w *txn) install() {
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
 		q.kickLocked()
 	}
+}
+
+// countUnsized keeps how many jobs of unknown size ended here without trouble
+// over memory. Trouble, or a pause longer than news may take, starts it over.
+func (m *machine) countUnsized(was, a *store.Attempt) {
+	if !guessed(a) {
+		return
+	}
+	code := ""
+	if a.Cause != nil {
+		code = a.Cause.Code
+	}
+	switch {
+	case a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
+		code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom:
+		m.unsized, m.unsizedLast = 0, time.Time{}
+	case was != nil && was.EndedAt == nil && a.EndedAt != nil && a.StartedAt != nil &&
+		(a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault):
+		if a.StartedAt.Sub(m.unsizedLast) > m.allowance() {
+			m.unsized = 0
+		}
+		m.unsized, m.unsizedLast = m.unsized+1, *a.EndedAt
+	}
+}
+
+// guessed says whether nobody knew how much memory a would take.
+func guessed(a *store.Attempt) bool {
+	for _, source := range a.MemorySources {
+		if source == contract.MemoryGuess {
+			return true
+		}
+	}
+	return false
 }
 
 // storedJob reads one job row; nil when unknown.

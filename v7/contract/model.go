@@ -1136,6 +1136,10 @@ type MachineView struct {
 	Running          []RunningAttempt
 	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
+	// Jobs of unknown size that ended here one after the other without
+	// trouble over memory, and when the last did.
+	Unsized     int       `json:"-"`
+	UnsizedLast time.Time `json:"-"`
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 

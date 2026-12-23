@@ -2168,3 +2168,64 @@ func TestARefusalNeedsALargerOpening(t *testing.T) {
 		}
 	}
 }
+
+// Work that ends before anyone can tell its size, or fails and teaches none,
+// still shows that more of it may run. Large work that follows a pause does
+// not profit from what small work showed before.
+func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
+	t.Parallel()
+	for _, run := range []time.Duration{2 * time.Second, 4 * time.Second} {
+		w := newWorld(box("a", 20, 64, "linux"))
+		w.every = time.Second
+		m := &w.machines[0]
+		m.Allowance = 3 * time.Second
+		small := func(i int) *truth {
+			j := work(fmt.Sprintf("j%03d", i), run, 1, 1, "linux")
+			j.ram, j.climbs = gb/5, run
+			return j
+		}
+		for i := range 300 {
+			w.submit(small(i))
+		}
+		// As the queue does: a job that ended counts, and teaches no size.
+		step := func() {
+			ended := map[string]bool{}
+			for id, j := range w.jobs {
+				ended[id] = j.ended
+			}
+			began := map[string]time.Time{}
+			for id, j := range w.jobs {
+				if j.on != nil {
+					began[id] = j.on.StartedAt
+				}
+			}
+			w.step(t, w.every)
+			clear(w.peaks)
+			for id, j := range w.jobs {
+				if j.ended && !ended[id] {
+					if began[id].Sub(m.UnsizedLast) > m.Allowance {
+						m.Unsized = 0
+					}
+					m.Unsized, m.UnsizedLast = m.Unsized+1, w.now
+				}
+			}
+		}
+		took := time.Duration(0)
+		for w.busy() && took < 20*time.Minute {
+			step()
+			took += w.every
+		}
+		if took > 100*time.Second {
+			t.Errorf("300 jobs of %v took %v on 20 cores", run, took)
+		}
+		w.now = w.now.Add(time.Minute)
+		for i := range 10 {
+			j := work(fmt.Sprintf("large%d", i), time.Minute, 1, 16, "linux")
+			j.climbs = 30 * time.Second
+			w.submit(j)
+		}
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 {
+			t.Errorf("%d large jobs start at once after a pause, want 1", len(pl.Starts))
+		}
+	}
+}
