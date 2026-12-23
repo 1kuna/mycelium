@@ -24,7 +24,9 @@ public partial class App : Application
         var window = new WorkerWindow();
         MainWindow = window;
         ThreadPool.RegisterWaitForSingleObject(show, (_, _) => Dispatcher.InvokeAsync(window.Reveal), null, Timeout.Infinite, false);
-        window.Open(inTray: Array.IndexOf(e.Args, "--tray") >= 0);
+        int update = Array.IndexOf(e.Args, "--after-update");
+        window.Open(inTray: Array.IndexOf(e.Args, "--tray") >= 0, turnOn: Array.IndexOf(e.Args, "--on") >= 0,
+            updatedTo: update >= 0 && update + 1 < e.Args.Length ? e.Args[update + 1] : null);
     }
 
     protected override void OnExit(ExitEventArgs e)

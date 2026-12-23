@@ -56,5 +56,17 @@
         <Button x:Name="RetryButton" Content="_Run checks again" Click="Retry" />
       </WrapPanel>
     </StackPanel>
+
+    <StackPanel x:Name="Update" Visibility="Collapsed" Margin="0,16,0,0">
+      <Separator Margin="0,0,0,16" />
+      <DockPanel>
+        <Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="_Update" Margin="16,0,0,0"
+                VerticalAlignment="Top" Click="InstallUpdate" />
+        <StackPanel>
+          <TextBlock x:Name="UpdateTitle" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+          <TextBlock x:Name="UpdateDetail" FontSize="12" Opacity="0.8" TextWrapping="Wrap" Margin="0,4,0,0" />
+        </StackPanel>
+      </DockPanel>
+    </StackPanel>
   </StackPanel>
 </Window>

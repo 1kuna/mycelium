@@ -198,11 +198,13 @@ Windows a GPU driver must be installed, and the **Storage drive** list suggests
 the fixed NTFS drive with the most free space.
 
 The links above give the newest release. Every deploy publishes one
-([public releases](#public-releases)), and the Mac app then updates itself: it
+([public releases](#public-releases)), and each app then updates itself: it
 downloads the version its fleet runs, checks its signature and shows **Update
-ready**. One click swaps the app and reopens it. The worker is a separate
-process that the fleet upgrades, so lending and its jobs carry on. If an update
-is damaged or fails, the installed version stays.
+ready**. One click installs it and reopens the app. On a Mac the worker is a
+separate process that the fleet upgrades, so lending and its jobs carry on. On
+Windows the installer replaces the worker too: jobs save and move first, Windows
+asks for approval, and Mycelium turns back On afterwards. If an update is
+damaged, declined or fails, the installed version stays.
 
 The code never carries the fleet token, pin or ticket. The app proves the code
 to the queue over the TLS connection it reaches, and the queue proves it back
