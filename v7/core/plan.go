@@ -98,6 +98,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
+		if q.cfg.Watch != nil {
+			q.cfg.Watch(snap, p)
+		}
 	}, hints, nil
 }
 
@@ -348,7 +351,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
@@ -414,6 +417,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
+		v.Spare = j.Spec.ReplicaSpare
 	}
 	return v
 }
@@ -965,7 +969,7 @@ func (q *Queue) recipeTiers() map[string]int {
 		if !needsInputs(j.State) {
 			continue
 		}
-		tier := contract.JobTier(j.Spec.Class, j.Priority)
+		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
 		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
 			recordRecipeTier(tiers, key, tier)
 		})

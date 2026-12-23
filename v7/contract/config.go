@@ -40,6 +40,7 @@ type NodeConfig struct {
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads, such as GPU library paths
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
 	Planner       string        `json:"planner,omitempty"`               // queue role: "pour" for the new planner
+	Shadow        string        `json:"shadow,omitempty"`                // queue role: a planner that also decides, acting on nothing, into shadow.jsonl beside the database
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS
 }
 

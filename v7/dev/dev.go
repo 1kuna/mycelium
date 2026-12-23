@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,7 +45,8 @@ type Options struct {
 	Token    string
 	Clock    *Clock
 	Workers  int
-	MemoryGB float64 // per fake worker
+	Cards    int     // per fake worker
+	MemoryGB float64 // per fake worker, and per card
 	Unified  bool    // fake unified memory on one worker
 	Dev      http.Handler
 	Joining  string // TLS fingerprint; empty without app invitations
@@ -61,7 +63,23 @@ type Running struct {
 // start builds the queue, API and workers from the shared assemblies
 // (NewQueue, RunWorker) with fake inventory and the dev clock.
 func start(o Options) (Running, error) {
-	options := api.Options{Token: o.Token, Dev: o.Dev, Release: Version, Fingerprint: o.Joining}
+	// A test can lose a machine: its worker and commands end unreported.
+	lose := make([]context.CancelFunc, o.Workers)
+	dev := http.NewServeMux()
+	if o.Dev != nil {
+		dev.Handle("/", o.Dev)
+	}
+	dev.HandleFunc("POST /api/dev/workers/{name}/lose", func(w http.ResponseWriter, r *http.Request) {
+		for i := range lose {
+			if r.PathValue("name") == workerName(i) {
+				lose[i]()
+				fmt.Fprintln(w, "{}")
+				return
+			}
+		}
+		http.NotFound(w, r)
+	})
+	options := api.Options{Token: o.Token, Dev: dev, Release: Version, Fingerprint: o.Joining}
 	cfg := QueueConfig{DB: filepath.Join(o.Root, "queue", "queue.db"), Clock: o.Clock, Retention: core.DefaultFileRetention,
 		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: options}
 	n, err := NewQueue(cfg)
@@ -75,18 +93,25 @@ func start(o Options) (Running, error) {
 	runCtx, stop := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
 	go func() { ran <- n.Run(runCtx) }()
+	contexts := make([]context.Context, o.Workers)
+	workCtx, stopWorkers := context.WithCancel(context.Background())
+	for i := range contexts {
+		contexts[i], lose[i] = context.WithCancel(workCtx)
+	}
 	workers := func(ctx context.Context, queue string) error {
+		defer context.AfterFunc(ctx, stopWorkers)()
 		c, err := client.New(client.Config{Queue: queue, Token: o.Token})
 		if err != nil {
 			return err
 		}
 		errs := make(chan error, o.Workers)
 		for i := range o.Workers {
-			name := fmt.Sprintf("fake-%d", i+1)
+			name := workerName(i)
+			ctx := contexts[i]
 			root := filepath.Join(o.Root, "workers", name)
 			node := contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: queue, Role: "node",
 				StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")}
-			devices := []probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}
+			devices := slices.Repeat([]probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}, max(1, o.Cards))
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
 				// Each worker has its own transfer, as each machine's process does.
@@ -107,6 +132,8 @@ func start(o Options) (Running, error) {
 	return Running{Handler: n.Handler, Workers: workers, Close: closeAll}, nil
 }
 
+func workerName(i int) string { return fmt.Sprintf("fake-%d", i+1) }
+
 // Version is this binary's release, shown as the dev queue's release.
 var Version = "dev"
 
@@ -121,19 +148,20 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
+	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o := Options{Clock: &Clock{}}
 	f.IntVar(&o.Workers, "workers", 2, "fake workers")
-	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker in GiB")
+	f.IntVar(&o.Cards, "fake-cards", 1, "cards per fake worker")
+	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker, and per card, in GiB")
 	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
 	withJoining := f.Bool("joining", false, "serve pinned TLS invites for testing the personal app")
 	if err := f.Parse(args); err != nil {
 		return 2, err
 	}
 	cmdArgs := f.Args()
-	if dash := len(args) - len(cmdArgs); dash == 0 || args[dash-1] != "--" || len(cmdArgs) == 0 || o.Workers < 1 || o.MemoryGB <= 0 {
+	if dash := len(args) - len(cmdArgs); dash == 0 || args[dash-1] != "--" || len(cmdArgs) == 0 || o.Workers < 1 || o.Cards < 1 || o.MemoryGB <= 0 {
 		return 2, errors.New(usage)
 	}
 	root, err := os.MkdirTemp("", "myce-dev-")

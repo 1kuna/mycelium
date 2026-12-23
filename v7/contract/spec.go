@@ -103,6 +103,7 @@ type Spec struct {
 	// Client-set.
 	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
 	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
 	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
@@ -213,7 +214,7 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 

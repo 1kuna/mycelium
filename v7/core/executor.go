@@ -26,7 +26,8 @@ type executor struct {
 
 	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
 	returned        bool
-	places          contract.Planner   // the returned member's; nil keeps the replicated planner
+	places          contract.Planner // the returned member's; nil keeps the replicated planner
+	watch           func(contract.Snapshot, contract.Plan)
 	startupEdits    map[paged.Key]bool // held by the returned member's writer
 	observations    atomic.Pointer[observationPrefix]
 	finished        finishedJobs

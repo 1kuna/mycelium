@@ -697,6 +697,9 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
+		if w := e.Windows[windowKey(memoryWork, fam, "card")]; w != nil && out.CardSource == contract.MemoryDoubled {
+			out.CardPast = w.From
+		}
 	}
 	return out
 }

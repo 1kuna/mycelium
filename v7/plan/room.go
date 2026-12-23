@@ -203,6 +203,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 		pl.reach = max(0, pl.slack+commits[name])
 	}
 	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
+	if charged == 0 && mv.Inventory.LogicalCPUs == 1 && mv.Sample.FreeCPUs > 0 {
+		// CPU is shared, not used up, and a one-core machine is never
+		// measured wholly free: without this it would never get any work.
+		m.cpu = 1
+	}
 	return m
 }
 

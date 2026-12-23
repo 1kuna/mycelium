@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -38,6 +39,7 @@ type Config struct {
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
 	Planner     contract.Planner
+	Watch       func(contract.Snapshot, contract.Plan) // sees each committed plan, under the lock; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
 	Portability contract.JobPortabilityFunc
@@ -445,6 +447,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
+		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
 		q.latestExt[e.Name] = e.Digest
 	}); err != nil {

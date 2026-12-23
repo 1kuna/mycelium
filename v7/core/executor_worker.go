@@ -2299,7 +2299,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 			return after, paged.ErrCorrupt
 		}
 		for _, key := range entry.staging {
-			claim(key, contract.JobTier(src.Class, entry.job.Priority))
+			claim(key, contract.BuildTier(entry.job.Spec.ReplicaSpare, src.Class, entry.job.Priority))
 		}
 		return r.Key, nil
 	}
@@ -2314,7 +2314,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 	if err != nil {
 		return after, err
 	}
-	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.JobTier(class, j.Priority)) })
+	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.BuildTier(j.Spec.ReplicaSpare, class, j.Priority)) })
 	return r.Key, nil
 }
 

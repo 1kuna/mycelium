@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -19,13 +20,16 @@ func newBuild(v *contract.MachineView) build {
 // prepare asks for the environment j needs where it would start soonest, so
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
-	var best *route
+	var best, full *route
 	for _, r := range routes {
 		if r.never != "" || r.trial || r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			p.wantDisk(r)
+			if full == nil && r.missing != nil {
+				full = r
+			}
 			continue
 		}
 		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {
@@ -36,6 +40,11 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: c.r.m.v.ID, State: contract.EnvironmentReady}
 	}
 	if best == nil {
+		if full != nil {
+			state := full.m.v.Environments[full.missing.Key]
+			state.State, state.Machine, state.Detail = cmp.Or(state.State, contract.EnvironmentPending), full.m.v.ID, full.m.disk.short(full.writes)
+			p.out.Environments[j.v.ID] = state
+		}
 		return
 	}
 	m, v := best.m, best.m.v
@@ -72,10 +81,28 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			}
 		}
 		d.Lead, d.DiskWeight, d.Stage = j.v.ID, contract.DiskWeight(j.v.Class, j.v.Priority), &stage
+		if j.v.Spare {
+			d.DiskWeight = 1
+		}
 		d.Replaces = contract.OtherPreparation(v.Environments, best.missing.Key)
 	}
 	d.Logs, d.Scratch = d.Logs || j.v.Logs, max(d.Scratch, best.v.MinScratch)
 	p.out.PrewarmDemand[v.ID] = d
+}
+
+// prepareToo adds j to what is being prepared for a job of the same shape.
+func (p *pass) prepareToo(j, first *job) {
+	state, ok := p.out.Environments[first.v.ID]
+	if !ok {
+		return
+	}
+	p.out.Environments[j.v.ID] = state
+	if ids := p.out.PrewarmJobs[state.Machine]; slices.Contains(ids, first.v.ID) {
+		p.out.PrewarmJobs[state.Machine] = append(ids, j.v.ID)
+	}
+	if t, ok := p.out.PrewarmTargets[first.v.ID]; ok {
+		p.out.PrewarmTargets[j.v.ID] = t
+	}
 }
 
 func (p *pass) canBuild(j *job, r *route) bool {

@@ -128,21 +128,26 @@ func prepareFileRenewal(v *paged.View) (batch fileRenewalBatch, err error) {
 	if err := readJSON(v, batch.Key, &batch.Before); err != nil {
 		return batch, err
 	}
-	renewal := batch.Before
+	batch.After, batch.Refs, err = batch.Before.next(v)
+	return batch, err
+}
+
+// next reads the files after r's position; the zero key means the last.
+func (renewal fileRenewal) next(v *paged.View) (_ paged.Key, refs []contract.FileRef, err error) {
 	for range pruneDecision {
 		record, err := v.Next(renewal.After)
 		if err == io.EOF || err == nil && !renewal.contains(record.Key) {
-			return batch, nil
+			return paged.Key{}, refs, nil
 		}
 		if err != nil {
-			return batch, err
+			return paged.Key{}, nil, err
 		}
 		renewal.After = record.Key
 		if record.Space == paged.Manifest && renewal.Piece != 0 && record.Seq == 0 {
 			shadow := paged.Key{Space: paged.Shadow, Owner: record.Owner, Seq: renewal.Piece, Ordinal: record.Ordinal}
 			found, err := v.Seek(shadow)
 			if err != nil && err != io.EOF {
-				return batch, err
+				return paged.Key{}, nil, err
 			}
 			if found.Key == shadow {
 				continue
@@ -156,15 +161,14 @@ func prepareFileRenewal(v *paged.View) (batch fileRenewalBatch, err error) {
 				_, done, err = step.ReadMetadata(record.Key, &scan, "Name", &file)
 				return err
 			}); err != nil {
-				return batch, err
+				return paged.Key{}, nil, err
 			}
 		}
 		if file.Ref.SHA256 != "" {
-			batch.Refs = append(batch.Refs, file.Ref)
+			refs = append(refs, file.Ref)
 		}
 	}
-	batch.After = renewal.After
-	return batch, nil
+	return renewal.After, refs, nil
 }
 
 func (b fileRenewalBatch) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor) (bool, error) {
