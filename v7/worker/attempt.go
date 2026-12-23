@@ -249,7 +249,7 @@ func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus i
 	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
 	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {
 		next.seconds += dt
-		next.cores += max(0, (float64(cpus)-s.FreeCPUs)*dt-(next.cpu-b.cpu))
+		next.cores += max(0, (float64(cpus)-s.FreeCPUs+s.BuildCPUs)*dt-(next.cpu-b.cpu))
 		next.bytes += max(0, float64(next.host-b.host)-float64(next.own-min(next.own, b.own)))
 	}
 	*b = next

@@ -913,7 +913,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	submit("builder")
 	check()
 	must(t, e.q.planPass())
-	if e.q.jobs[head].Opening == nil || e.q.plan.Prewarm[c.Machine] == nil {
+	if e.q.jobs[head].Opening == nil || buildOn(e.q.plan, c.Machine) == nil {
 		t.Fatalf("expected build beside head: %+v", e.q.plan)
 	}
 	c.Sample.Pools = slices.Clone(c.Sample.Pools)
@@ -922,7 +922,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 		t.Fatal("delivered builder into protected RAM")
 	}
 	must(t, e.q.planPass())
-	if e.q.plan.Prewarm[c.Machine] != nil {
+	if buildOn(e.q.plan, c.Machine) != nil {
 		t.Fatal("fresh planner disagrees with delivery")
 	}
 	c.Sample.Pools = slices.Clone(c.Sample.Pools)

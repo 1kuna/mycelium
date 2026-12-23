@@ -75,9 +75,12 @@ recovers the waiter from the last stop order after a restart.
 
 For a GPU job that shares its environment cache, the worker builds missing
 main and sidecar recipes by environment key before the job can get a grant.
-The ranked plan picks a compatible worker. The worker builds one recipe at
-a time at background priority using uncommitted host RAM and the normal
-disk floor and cache protections. While the recipe builds, the job has no
+The ranked plan picks a compatible worker. A worker builds as many recipes
+side by side as it has free cores, uncommitted host RAM and disk room for,
+at background priority, so running jobs keep their speed. Jobs that need the
+same recipe share its build. If RAM or disk gets tight, the newest build
+stops, reports why and waits for more room. An isolated build that fills its
+volume gets a larger one and keeps what it installed. While the recipe builds, the job has no
 attempt, device charge or fence and cannot ask a running job to yield. A
 grant only opens cached recipes. If one has disappeared, the worker returns
 the grant so placement can try again.

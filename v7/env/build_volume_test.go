@@ -76,7 +76,7 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
@@ -90,7 +90,7 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	var total int
 	var full bool
 	for i := range 128 {
-		err = os.WriteFile(filepath.Join(work, fmt.Sprint(i)), block, 0600)
+		err = os.WriteFile(filepath.Join(volume.work, fmt.Sprint(i)), block, 0600)
 		if errors.Is(err, syscall.ENOSPC) {
 			full = true
 			break
@@ -103,12 +103,28 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	if !full || total == 0 || total > 96<<20 {
 		t.Fatalf("bounded volume accepted %d bytes, disk full=%v", total, full)
 	}
+	// A full volume takes more room and keeps what it holds.
+	if err := volume.grow(t.Context(), 384<<20); err != nil {
+		t.Fatal(err)
+	}
+	for i := range total>>20 + 128 {
+		if name := filepath.Join(volume.work, fmt.Sprint(i)); i < total>>20 {
+			if info, err := os.Stat(name); err != nil || info.Size() != 1<<20 {
+				t.Fatalf("growing lost file %d: %v", i, err)
+			}
+		} else if err := os.WriteFile(name, block, 0600); err != nil {
+			t.Fatalf("grown volume refused file %d: %v", i, err)
+		}
+	}
+	if info, err := os.Stat(volume.image); err != nil || info.Size() > 384<<20 {
+		t.Fatalf("grown volume outgrew its budget: %v, %v", info, err)
+	}
 }
 
 func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
@@ -125,7 +141,7 @@ func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 		if !errors.Is(err, syscall.EBUSY) {
 			t.Fatalf("persistent busy detach returned %v", err)
 		}
-		if mounted, err := mountedBuildVolume(stage, work); err != nil || !mounted {
+		if mounted, err := mountedBuildVolume(stage, volume.work); err != nil || !mounted {
 			t.Fatalf("busy stage did not stay mounted: mounted %v, err %v", mounted, err)
 		}
 		calls := 0
@@ -144,7 +160,7 @@ func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
+	if mounted, err := mountedBuildVolume(stage, volume.work); err != nil || mounted {
 		t.Fatalf("detach returned before unmount: mounted %v, err %v", mounted, err)
 	}
 }

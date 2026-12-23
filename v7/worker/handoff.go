@@ -212,7 +212,6 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	if err := json.Unmarshal(data, &frozen); err != nil {
 		return contract.Checkin{}, err
 	}
-	frozen.PreparationLog = c.PreparationLog // immutable, acknowledged by pointer
 	frozen.Frozen = data
 	if err := w.saveHandoff(c.Session, &frozen); err != nil {
 		return contract.Checkin{}, err

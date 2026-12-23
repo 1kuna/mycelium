@@ -5124,8 +5124,8 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 			}
 			host.BuildStaging = w.checkin().BuildStaging
 			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
-			if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.DiskNeed[m.ID] != 8*gb {
-				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.PrewarmJobs, len(p.Starts), p.DiskNeed)
+			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
+				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 			}
 		}
 	}
@@ -5176,9 +5176,9 @@ variants:
 				t.Fatal("builder did not start")
 			}
 			w.mu.Lock()
-			prep := w.preparation
+			prep := onlyBuild(w)
 			w.mu.Unlock()
-			defer w.stopPreparation()
+			defer w.stopPreparations()
 			c := w.checkin()
 			c.LedgerComplete = w.ledgerComplete()
 			reply, err := q.Checkin(h.ctx, c)
@@ -5219,7 +5219,7 @@ variants:
 
 			m.Environments = w.checkin().Environments
 			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
-			if prep.ctx.Err() == nil || len(p.PrewarmJobs[m.ID]) != 1 {
+			if prep.ctx.Err() == nil || len(p.Builds[m.ID]) != 1 || len(p.Builds[m.ID][0].Jobs) != 1 {
 				t.Fatalf("unexpected outcome %+v", p)
 			}
 		})

@@ -160,7 +160,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		p.hints = hints
 		p.mergeResidents(residents)
 		h.remember(q.plan)
-		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {
+		if e.returned && (len(q.plan.Builds) != 0 || len(q.plan.Prefetch) != 0) {
 			p.parityGeneration, err = readParityGeneration(v)
 			if err != nil {
 				return err
@@ -637,14 +637,18 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	c.After.Ordinal++
 	if n < len(p.workers) {
 		id := p.workers[n]
-		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, Tools: p.plan.Tools}
-		demand, ok := p.plan.PrewarmDemand[id]
-		if ok {
-			plan.PrewarmDemand = map[string]contract.PrewarmDemand{id: demand}
+		plan := contract.Plan{Tools: p.plan.Tools}
+		plan.Prewarm = map[string]json.RawMessage{id: nil}
+		leads := map[string]bool{}
+		if builds := p.plan.Builds[id]; len(builds) > 0 {
+			plan.Builds = map[string][]*contract.Build{id: builds}
+			for _, b := range builds {
+				leads[b.Lead] = true
+			}
 		}
-		// The lead marks where openings stop constraining this worker's build.
+		// Each lead marks where openings stop constraining its build.
 		for _, head := range p.plan.Ranked {
-			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && ok && head == demand.Lead {
+			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && leads[head] {
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}
@@ -655,7 +659,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
 		worker := planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision}
-		if plan.Prewarm[id] != nil || plan.Prefetch[id] != "" {
+		if plan.Builds[id] != nil || plan.Prefetch[id] != "" {
 			worker.ParityGeneration = p.parityGeneration
 		}
 		return false, putJSON(t.Batch(), workerKey(workerPlan, id), worker)

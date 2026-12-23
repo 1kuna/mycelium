@@ -7,14 +7,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-// build is a machine's one environment builder.
+// build is what a machine is setting up.
 type build struct {
-	held bool   // it is busy, or a recipe has been offered
-	key  string // recipe this pass chose
-}
-
-func newBuild(v *contract.MachineView) build {
-	return build{held: v.PreparationHeld || v.BuildRAM > 0 || contract.OtherPreparation(v.Environments, "") != ""}
+	active []string // recipes under way or offered, each with a setup permit
+	key    string   // the last recipe this pass chose
 }
 
 // prepare asks for the environment j needs where it would start soonest, so
@@ -39,6 +35,13 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	if c != nil && c.r.missing == nil && c.r.v.PreparesBeforeGrant(isPrivate(j.v, c.r.v), c.r.m.v) {
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: c.r.m.v.ID, State: contract.EnvironmentReady}
 	}
+	if j.v.Replica && c != nil && c.r != best && c.r.missing != nil && c.r.m.v.Prewarm && c.r.m.v.Environments[c.r.missing.Key].Cause == nil {
+		// Only the machine with room can start this copy, and it can soon build.
+		state := c.r.m.v.Environments[c.r.missing.Key]
+		state.State, state.Machine = cmp.Or(state.State, contract.EnvironmentPending), c.r.m.v.ID
+		p.out.Environments[j.v.ID] = state
+		return
+	}
 	if best == nil {
 		if full != nil {
 			state := full.m.v.Environments[full.missing.Key]
@@ -54,40 +57,21 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	state.Machine = v.ID
 	p.out.Environments[j.v.ID] = state
-	if p.out.Prewarm[v.ID] == nil {
-		p.out.Prewarm[v.ID] = best.missing
+	replaces := p.replaces(j, best)
+	if p.out.Build(v.ID, best.missing.Key) == nil {
 		m.build.key = best.missing.Key
 		if state.State != contract.EnvironmentBuilding {
-			m.idle--
-			if !m.build.held {
-				m.setups--
+			if replaces == "" {
+				m.idle--
+				if !slices.Contains(m.build.active, best.missing.Key) {
+					m.setups--
+				}
 			}
 			m.disk = m.disk.spend(writes{shared: map[string]uint64{"env/" + best.missing.Key: best.missing.BuildDisk(v.BuildStaging)}})
 		}
 	}
-	p.out.PrewarmJobs[v.ID] = append(p.out.PrewarmJobs[v.ID], j.v.ID)
-	if j.v.ParityKinds != nil {
-		if p.out.PrewarmTargets == nil {
-			p.out.PrewarmTargets = map[string]contract.ExecutionTarget{}
-		}
-		p.out.PrewarmTargets[j.v.ID] = best.v.Target.On(v.Inventory.KindFor(best.v.Target))
-	}
-	d := p.out.PrewarmDemand[v.ID]
-	if d.Lead == "" {
-		stage := contract.JobView{ID: j.v.ID, Variants: slices.Clone(j.v.Variants), SetupDisk: j.v.SetupDisk, PrivateDisk: j.v.PrivateDisk, Ephemeral: j.v.Ephemeral}
-		if v.Inventory.SupportsTargetedStaging() {
-			for i, x := range stage.Variants {
-				stage.Variants[i] = x.ForPrewarmStage(v.Inventory)
-			}
-		}
-		d.Lead, d.DiskWeight, d.Stage = j.v.ID, contract.DiskWeight(j.v.Class, j.v.Priority), &stage
-		if j.v.Spare {
-			d.DiskWeight = 1
-		}
-		d.Replaces = contract.OtherPreparation(v.Environments, best.missing.Key)
-	}
-	d.Logs, d.Scratch = d.Logs || j.v.Logs, max(d.Scratch, best.v.MinScratch)
-	p.out.PrewarmDemand[v.ID] = d
+	b := p.out.AddBuild(v, best.missing, j.v, best.v)
+	b.Replaces = cmp.Or(b.Replaces, replaces)
 }
 
 // prepareToo adds j to what is being prepared for a job of the same shape.
@@ -97,18 +81,22 @@ func (p *pass) prepareToo(j, first *job) {
 		return
 	}
 	p.out.Environments[j.v.ID] = state
-	if ids := p.out.PrewarmJobs[state.Machine]; slices.Contains(ids, first.v.ID) {
-		p.out.PrewarmJobs[state.Machine] = append(ids, j.v.ID)
+	for _, b := range p.out.Builds[state.Machine] {
+		if slices.Contains(b.Jobs, first.v.ID) {
+			b.Jobs = append(b.Jobs, j.v.ID)
+		}
 	}
 	if t, ok := p.out.PrewarmTargets[first.v.ID]; ok {
 		p.out.PrewarmTargets[j.v.ID] = t
 	}
 }
 
+// canBuild says whether m can build r's environment beside all it is doing,
+// or in place of less urgent setup.
 func (p *pass) canBuild(j *job, r *route) bool {
 	m, v := r.m, r.m.v
-	if chosen := p.out.Prewarm[v.ID]; chosen != nil {
-		return chosen.Key == r.missing.Key
+	if p.out.Build(v.ID, r.missing.Key) != nil {
+		return true
 	}
 	state := v.Environments[r.missing.Key]
 	switch ram := m.pools["ram"]; {
@@ -116,13 +104,26 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case ram == nil || ram.free <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(ram.free)):
+	case v.BuildRAM > 0 || ram == nil || ram.free <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(ram.free)):
 		return false
 	}
-	if other := contract.OtherPreparation(v.Environments, r.missing.Key); other != "" {
-		return contract.CanReplaceBuild(j.tier, p.s.BuildTiers, other)
+	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
+}
+
+// buildsBeside says whether m has a permit and a core for one more build.
+func (m *machine) buildsBeside(key string) bool {
+	return slices.Contains(m.build.active, key) || m.setups > 0 && (m.idle >= 1 || len(m.build.active) == 0 && m.build.key == "")
+}
+
+// replaces is the build that must yield before r's can begin, or "" when
+// there is room for both. Each machine replaces one build at a time.
+func (p *pass) replaces(j *job, r *route) string {
+	id := r.m.v.ID
+	if p.out.Build(id, r.missing.Key) != nil || r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || r.m.buildsBeside(r.missing.Key) ||
+		slices.ContainsFunc(p.out.Builds[id], func(b *contract.Build) bool { return b.Replaces != "" }) {
+		return ""
 	}
-	return v.BuildRAM == 0 && (m.build.held || m.setups > 0)
+	return contract.ReplaceableBuild(j.tier, p.s.BuildTiers, contract.ActiveBuilds(r.m.v.Environments))
 }
 
 // wantDisk tells the machine's sweep how much room a waiting job needs.

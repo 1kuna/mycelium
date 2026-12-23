@@ -96,8 +96,7 @@ type typical struct {
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
 		stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
-			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, PrewarmDemand: map[string]contract.PrewarmDemand{},
-			Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project]}

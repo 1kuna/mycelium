@@ -2691,8 +2691,7 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 	t.Parallel()
 	const key = "recipe"
 	q := &Queue{plan: contract.Plan{
-		Prewarm:       map[string]*contract.EnvironmentRecipe{"m1": {Key: key}},
-		PrewarmDemand: map[string]contract.PrewarmDemand{"m1": {}},
+		Builds: map[string][]*contract.Build{"m1": {{Recipe: &contract.EnvironmentRecipe{Key: key}, Lead: "lead"}}},
 	}}
 	m := &store.Machine{ID: "m1", Inventory: inventory}
 	c := contract.Checkin{Prewarm: true, Sample: contract.Sample{At: t0.Add(time.Second), FreeCPUs: 8,
@@ -2702,12 +2701,12 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 		}},
 	}
 	w := &txn{now: c.Sample.At}
-	if recipe, _ := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != "" {
-		t.Fatalf("replayed a stale plan without enough RAM to retry %q", recipe)
+	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 0 {
+		t.Fatalf("replayed a stale plan without enough RAM to retry %+v", builds)
 	}
 	c.Sample.Pools[0].FreeBytes++
-	if recipe, demand := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != key || demand == nil {
-		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %q, %+v", recipe, demand)
+	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 1 {
+		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %+v", builds)
 	}
 }
 
@@ -2742,9 +2741,9 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 			}}}
 		if report, ok := reports[host]; ok {
 			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": report}
-			req.PreparationLog = &contract.PreparationLog{PrepareID: report.PrepareID, Tail: tail}
+			req.PreparationLogs = []contract.PreparationLog{{PrepareID: report.PrepareID, Tail: tail}}
 			if report.PrepareID == staleFor {
-				req.PreparationLog.PrepareID = "stale"
+				req.PreparationLogs[0].PrepareID = "stale"
 			}
 		}
 		r, err := e.q.Checkin(e.ctx, req)
@@ -3043,7 +3042,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	c.Environments = map[string]contract.EnvironmentPreparation{"lock": {
 		State: contract.EnvironmentFailed, PrepareID: build.PrepareID, Cause: cause,
 	}}
-	c.PreparationLog = &contract.PreparationLog{PrepareID: build.PrepareID, Tail: output}
+	c.PreparationLogs = []contract.PreparationLog{{PrepareID: build.PrepareID, Tail: output}}
 	check()
 	e.tick()
 	check() // replay after settlement
@@ -3082,7 +3081,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		t.Fatalf("queue restart or elapsed time retried the same failed route: %+v", reply)
 	}
 	c.PreviousSession, c.Session = c.Session, "repaired"
-	c.Environments, c.PreparationLog = nil, nil
+	c.Environments, c.PreparationLogs = nil, nil
 	check()
 	e.tick()
 	if reply := check(); reply.PrepareID == "" || reply.PrepareID == build.PrepareID {

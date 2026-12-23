@@ -77,9 +77,11 @@ func newDiskRoom(m *contract.MachineView) diskRoom {
 	for _, key := range m.Ready {
 		d.cached["env/"+key] = true
 	}
-	if m.PreparationKey != "" && m.PreparationBytes > 0 {
-		pending := diskDemand{}
-		pending.share("env/"+m.PreparationKey, m.PreparationBytes)
+	pending := diskDemand{}
+	for key, bytes := range m.Preparing {
+		pending.share("env/"+key, bytes)
+	}
+	if pending.shared != nil {
 		d = d.charge(pending)
 	}
 	return d

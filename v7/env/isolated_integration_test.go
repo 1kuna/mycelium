@@ -8,7 +8,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -581,7 +580,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 	}
 }
 
-func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
+func TestIsolatedBuildGrowsItsCopyReservation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	// The package's sparse file fits on the staging volume. The verified
@@ -626,42 +625,22 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	if cold := r.IsolatedStagingBytes(0); cold != 513<<20 {
 		t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", cold)
 	}
-	req := contract.EnvRequest{Recipe: r}
-	_, err := c.preparePublic(t.Context(), req)
-	var failure *contract.CauseError
-	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentBuildFailed ||
-		failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Cause.Class != contract.BuildReservationGrew {
-		t.Fatalf("underestimate did not produce a retryable disk limit: %v", err)
-	}
-	for _, dir := range []string{c.envDir(r.Key), filepath.Join(root, publicBuilds, r.Key)} {
-		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("failed build left a directory behind: %v", err)
-		}
-	}
-	// A fresh cache instance must use the persisted measurement for admission.
-	sweep := &buildAdmission{}
-	c = newCacheAt(root, sweep, runner, contract.SystemClock{})
-	measured := c.measuredBytes(r.Key)
-	if measured <= payloadBytes || measured >= payloadBytes+(1<<20) {
-		t.Fatalf("expected measured publication bytes near %d, got %d", payloadBytes, measured)
-	}
-	act, err := c.preparePublic(t.Context(), req)
+	act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r})
 	if err != nil || act.Key != r.Key {
-		t.Fatalf("measured retry failed: %+v, %v", act, err)
+		t.Fatalf("a copy larger than its first reservation failed: %+v, %v", act, err)
 	}
 	c.Release(act.Key)
-	if sweep.first != 2*r.IsolatedStagingBytes(measured) {
-		t.Fatalf("retry reserved %d bytes using measurement %d", sweep.first, measured)
-	}
 	p, err := os.Stat(filepath.Join(c.envDir(r.Key), "venv", "payload"))
 	if err != nil || p.Size() != payloadBytes {
-		t.Fatalf("retry did not publish full payload: %v, %v", p, err)
+		t.Fatalf("published payload: %v, %v", p, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("successful retry left its stage: %v", err)
+		t.Fatalf("build left its stage: %v", err)
 	}
-	t.Logf("cold staging %d bytes, retry staging %d bytes, retry total reservation %d bytes",
-		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
+	// A fresh cache instance admits the next build by the measured size.
+	if measured := newCacheAt(root, nil, runner, contract.SystemClock{}).measuredBytes(r.Key); measured <= payloadBytes || measured >= payloadBytes+(1<<20) {
+		t.Fatalf("expected measured publication bytes near %d, got %d", payloadBytes, measured)
+	}
 }
 
 // Both payloads exceed the 513 MiB cold volume. Leave room for filesystem
@@ -695,30 +674,53 @@ func stagingFillRunner(scratch uint64) *stepRunner {
 	return runner
 }
 
-// Two production builds on 2026-12-18 ran out of staging twice in a row.
-// Each retry must grow from the size that just failed.
+// Two production builds on 2026-12-18 ran out of staging twice in a row, and
+// each started again from nothing. A build grows its volume while the machine
+// has room, keeps what it installed, and repeats only the step that failed.
+// Without room, the next build starts larger than the size that failed.
 func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
-		_, err := fmt.Fprintln(spec.Logs, "No space left on device")
-		return err
-	}}
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
-	root := t.TempDir()
-	want := r.IsolatedStagingBytes(0)
-	for range 2 {
-		c := newCacheAt(root, nil, runner, contract.SystemClock{})
-		_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r})
+	first := r.IsolatedStagingBytes(0)
+	for _, fits := range []bool{true, false} {
+		var steps int
+		fill := stagingFillRunner(first * 3 / 2)
+		runner := &stepRunner{}
+		runner.install = func(spec contract.ProcessSpec) error {
+			steps++
+			kept := filepath.Join(spec.Workdir, "kept")
+			if _, err := os.Stat(kept); (err == nil) != (steps > 1) {
+				t.Errorf("step %d: earlier work kept: %v", steps, err)
+			}
+			if err := os.WriteFile(kept, nil, 0600); err != nil {
+				return err
+			}
+			err := fill.install(spec)
+			runner.fail = fill.fail
+			return err
+		}
+		lent := 2 * first
+		if fits {
+			lent = 4 * first
+		}
+		c := newCacheAt(t.TempDir(), files.NewSweeper(lent), runner, contract.SystemClock{})
+		act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r})
+		if fits {
+			if err != nil || steps != 2 {
+				t.Fatalf("the build did not finish in a larger volume: %d steps, %v", steps, err)
+			}
+			c.Release(act.Key)
+			continue
+		}
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
 			t.Fatalf("full staging did not request a larger reservation: %v", err)
 		}
-		want *= 4
-		if got := c.measuredBytes(r.Key); got != want {
-			t.Fatalf("the next build reserves %d staging bytes, want %d", got, want)
+		if got := c.measuredBytes(r.Key); steps != 1 || got != 4*first {
+			t.Fatalf("after %d steps the next build reserves %d staging bytes, want %d", steps, got, 4*first)
 		}
 	}
 }
@@ -735,21 +737,7 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(narrowLoanScratch), contract.SystemClock{})
 	}
 	req := contract.EnvRequest{Recipe: r}
-	_, err := cache().preparePublic(t.Context(), req)
-	var failure *contract.CauseError
-	if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
-		t.Fatalf("expected installer overflow, got %v", err)
-	}
-	// A previous worker reads sizes.json directly by image key.
-	raw, err := os.ReadFile(filepath.Join(root, "sizes.json"))
-	var legacy map[string]uint64
-	if err != nil || json.Unmarshal(raw, &legacy) != nil || legacy[r.Key] != 0 {
-		t.Errorf("old worker inherited provisional budget %d, read error %v", legacy[r.Key], err)
-	}
 	c := cache()
-	if got := c.IsolatedStaging()[r.Key]; got != lent/2 {
-		t.Fatalf("retry needs %d MiB per copy, want 768", got>>20)
-	}
 	act, err := c.preparePublic(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -786,31 +774,14 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	root := t.TempDir()
 	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	req := contract.EnvRequest{Recipe: r}
-	_, err = c.preparePublic(t.Context(), req)
-	var failure *contract.CauseError
-	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
-		failure.Cause.Class != contract.BuildReservationGrew {
-		t.Fatalf("filled staging should request a larger reservation: %v", err)
-	}
-	stage := filepath.Join(root, publicBuilds, r.Key)
-	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("overflow left its stage: %v", err)
-	}
-	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
-	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
 	act, err = c.preparePublic(t.Context(), req)
 	if err != nil || act.Key != r.Key {
-		t.Fatalf("retry with %d MiB staging and %d MiB total against a %d MiB loan: %v",
-			corrected>>20, (2*corrected)>>20, lent>>20, err)
+		t.Fatalf("the native build did not grow to its all-platform budget: %v", err)
 	}
 	c.Release(act.Key)
-	if corrected != 1172<<20 {
-		t.Fatalf("retry used %d bytes, want the 1172 MiB all-platform staging budget", corrected)
+	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("build left its stage: %v", err)
 	}
-	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("retry left its stage: %v", err)
-	}
-	t.Logf("native overflow grew from 513 MiB to %d MiB staging and publication each within a 3 GiB loan", corrected>>20)
 }
 
 func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {

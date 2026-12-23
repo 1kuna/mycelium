@@ -1808,7 +1808,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			defer a.cancel()
 			a.phase, a.mainAt = contract.PhaseRunning, &began
 			h.w.attempts[ref1] = a
-			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
+			h.w.preparations = map[string]*preparation{"build": &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}}
 			var uploads int
 			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
 				uploads++

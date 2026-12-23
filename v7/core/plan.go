@@ -88,8 +88,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	// selection, never for a repeated plan while the worker is preparing.
 	var hints []contract.WorkerSession
 	for _, m := range snap.Machines {
-		before, after := q.plan.Prewarm[m.ID], p.Prewarm[m.ID]
-		if after != nil && (before == nil || before.Key != after.Key) ||
+		if slices.ContainsFunc(p.Builds[m.ID], func(b *contract.Build) bool { return q.plan.Build(m.ID, b.Recipe.Key) == nil }) ||
 			p.Prefetch[m.ID] != "" && p.Prefetch[m.ID] != q.plan.Prefetch[m.ID] {
 			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
 		}
@@ -358,13 +357,10 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
-		PreparationHeld:   m.preparing,
+		Preparing:         m.rec.Receipts(m.environments, m.offered),
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
-	}
-	if p := m.rec.Preparation; p != nil && m.preparing {
-		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes
 	}
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false

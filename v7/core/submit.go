@@ -583,7 +583,7 @@ func (q *Queue) startBy(j *store.Job, now time.Time) *time.Time {
 		if m == nil {
 			return j.StartBy
 		}
-		until := j.BuildProgress(m.rec.Preparation)
+		until := j.BuildProgress(m.rec.Preparations)
 		if until == nil {
 			return j.StartBy
 		}

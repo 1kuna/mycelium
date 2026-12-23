@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
-	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -29,11 +28,11 @@ func runHdiutil(ctx context.Context, args ...string) error {
 
 func buildVolumeDependencyProblem() string { return "" }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation, _ func(*exec.Cmd) error) error {
-	image := filepath.Join(stage, buildVolumeBacking)
+func (v *buildVolume) create(ctx context.Context) error {
+	image, bytes := v.image, v.bytes
 	args := []string{"create", "-sectors", strconv.FormatUint(bytes/512, 10), "-type", "UDIF",
 		"-nospotlight", "-fs", "Case-sensitive APFS", "-volname", "Mycelium environment build", image}
-	if err := allocateBuildBacking(hold, image, bytes, func() (bool, error) {
+	return allocateBuildBacking(v.hold, image, bytes, func() (bool, error) {
 		if err := runHdiutil(ctx, args...); err != nil {
 			return false, err
 		}
@@ -45,13 +44,38 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, ho
 			return false, syscall.ENOSPC
 		}
 		return true, nil
-	}); err != nil {
-		return err
-	}
-	if err := runHdiutil(ctx, "attach", "-nobrowse", "-owners", "on", "-mountpoint", work, image); err != nil {
+	})
+}
+
+func (v *buildVolume) mount(ctx context.Context) error {
+	if err := runHdiutil(ctx, "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
 		return buildVolumeError("mount backing file", err)
 	}
 	return nil
+}
+
+func (v *buildVolume) settle() error { return nil } // a detached image is complete
+
+func (v *buildVolume) extend(ctx context.Context, bytes uint64) (bool, error) {
+	// The partition map takes a little more than the size asked for.
+	const partitions = 1 << 20
+	if err := runHdiutil(ctx, "resize", "-sectors", strconv.FormatUint((bytes-partitions)/512, 10), v.image); err != nil {
+		return false, err
+	}
+	file, err := os.OpenFile(v.image, os.O_RDWR, 0)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if uint64(info.Size()) > bytes {
+		return false, errors.New("grown build volume exceeds its disk budget")
+	}
+	// The resize leaves the new part unallocated.
+	return localfs.Preallocate(file, info.Size())
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {

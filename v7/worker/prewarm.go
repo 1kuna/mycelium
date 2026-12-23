@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,9 +28,15 @@ type preparation struct {
 	admittedRAM  uint64
 	phase        string
 	stopEvidence string
+	yielded      string // why it was stopped for other work
 	disk         contract.BuildDiskWait
 	boundedDisk  bool
-	running      bool // inside the installer after disk admission and key acquisition
+	tree         contract.Process // the installer step under way
+	cpuTree      contract.Process // the step cpuSeconds was read from
+	cpuAt        time.Time
+	cpuSeconds   float64
+	cores        float64 // its use between the last two readings
+	running      bool    // inside the installer after disk admission and key acquisition
 	registryWait bool
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
@@ -48,6 +55,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	}
 	mv := w.memoryViewLocked(sample)
 	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
+	p.yielded = map[string]string{"ram": "running work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
 }
 
@@ -109,10 +117,7 @@ func (w *worker) setupUsedLocked() int {
 			used++
 		}
 	}
-	if w.preparation != nil {
-		used++
-	}
-	return used
+	return used + len(w.preparations)
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -123,16 +128,14 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 			delete(w.prepReports, key)
 		}
 	}
-	if p := w.preparation; p != nil {
+	for _, p := range w.preparations {
 		id, release := reply.ReleasePreparations[p.key]
-		if w.noRetainedData || release && id == p.id || reply.Off != "" || reply.Leaving ||
-			reply.PrepareKey != "" && reply.PrepareKey != p.key {
+		if w.noRetainedData || release && id == p.id || reply.Off != "" || reply.Leaving || reply.PrepareInstead == p.key {
 			w.interruptPreparation(p, w.sample, "offer_withdrawn", context.Canceled)
 		}
-		return
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -162,16 +165,14 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
 		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	// Only one offer can be outstanding. Forget an unreported success
-	// after eviction when a different offer replaces it.
-	maps.DeleteFunc(w.prepReports, func(key string, r contract.EnvironmentPreparation) bool {
-		return r.State == contract.EnvironmentReady && (key != p.key || r.PrepareID != p.id)
-	})
 	// A repeated offer can hit the cache before the next disk sample.
 	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
 		delete(w.prepReports, p.key)
 	}
-	w.preparation = p
+	if w.preparations == nil {
+		w.preparations = map[string]*preparation{}
+	}
+	w.preparations[p.key] = p
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
 
@@ -188,6 +189,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	}
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight, BuildReceipt: receipt,
+		PrepareStep: func(spec *contract.ProcessSpec) func() {
+			spec.Observe = func(tree contract.Process) {
+				w.mu.Lock()
+				p.tree = tree
+				w.mu.Unlock()
+			}
+			return func() {}
+		},
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
 			p.phase = phase
@@ -221,7 +230,18 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		pending.FinishStage(w.ctx, w.clock, w.period)
 		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
-	w.preparation = nil
+	delete(w.preparations, p.key)
+	if len(w.preparations) == 0 {
+		// Whatever a stopped build was short of may have gone to the others.
+		for key, report := range w.prepReports {
+			if report.RetryRAM != nil && report.PrepareID != p.id {
+				wait := *report.RetryRAM
+				wait.Room = 0
+				report.RetryRAM = &wait
+				w.prepReports[key] = report
+			}
+		}
+	}
 	if p.stopEvidence != "" {
 		defer log.Printf("worker: environment %.12q stop requested: %s cleanup_pending=%t", p.key, p.stopEvidence, pending != nil)
 	}
@@ -238,6 +258,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		if !buildFailed && errors.Is(cancellation, context.DeadlineExceeded) && errors.Is(err, cancellation) {
 			// The worker's caller ended its lifetime. That is no verdict on
 			// the recipe, and any outstanding cleanup still holds its permit.
+			retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
+			w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: p.id, RetryAt: &retry,
+				Detail: "the worker's deadline ended the environment build; it will be tried again"})
 			w.mu.Unlock()
 			w.poke()
 			return
@@ -265,6 +288,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		case !buildFailed && pressureStoppedBuild:
 			report.RetryAt = nil
 			report.Detail = "waiting for host or disk headroom to retry the build"
+			if p.yielded != "" {
+				report.Detail += ": " + p.yielded
+			}
+			if len(w.preparations) > 0 {
+				// It did not fit beside the other builds. Repeating it in the
+				// same room would only end the same way.
+				report.RetryRAM = &contract.BuildRAMWait{At: p.ramAt, Room: ram}
+			}
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -303,7 +334,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 				w.requestSample()
 			}
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
-				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
+				w.prepLogs = append(slices.Clip(w.prepLogs), contract.PreparationLog{PrepareID: p.id, Tail: tail})
 			}
 		}
 		w.recordPreparation(p.key, report)
@@ -361,18 +392,20 @@ func (w *worker) withdrawIsolatedBuildsLocked(reason string) {
 	w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
 }
 
-func (w *worker) stopPreparation() {
+func (w *worker) stopPreparations() {
 	w.mu.Lock()
-	p := w.preparation
+	builds := slices.Collect(maps.Values(w.preparations))
 	w.mu.Unlock()
-	if p != nil {
+	for _, p := range builds {
 		p.cancel(context.Canceled)
+	}
+	for _, p := range builds {
 		<-p.done
 	}
 }
 
-// preparationRAM is the room a new build could take. The builder's tree is
-// limited to it. The caller holds w.mu.
+// preparationRAM is the room a new build could take beside those under way,
+// whose use is already in the reading. The builder's tree is limited to it. The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	if slices.ContainsFunc(s.Pools, contract.Pool.BlocksStart) {
 		return 0
@@ -381,11 +414,41 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	return plan.Room(&mv)
 }
 
-// checkPreparation yields only the builder when resources get tight.
-// The caller holds w.mu.
-func (w *worker) checkPreparation(s contract.Sample) {
-	p := w.preparation
+// buildCPUs is what the builds used since their last reading. They run at the
+// lowest priority and give it up to any job, so it counts as free.
+func (w *worker) buildCPUs(now time.Time) (cores float64) {
+	w.mu.Lock()
+	trees := map[*preparation]contract.Process{}
+	for _, p := range w.preparations {
+		if p.tree != nil {
+			trees[p] = p.tree
+		}
+	}
+	w.mu.Unlock()
+	for p, tree := range trees {
+		r, err := tree.Reading()
+		if err != nil {
+			continue
+		}
+		w.mu.Lock()
+		if dt := now.Sub(p.cpuAt).Seconds(); p.cpuTree != tree {
+			p.cpuTree, p.cpuAt, p.cpuSeconds, p.cores = tree, now, r.CPUSeconds, 0
+		} else if dt >= 0.5 { // too short a time measures noise
+			p.cores = max(0, r.CPUSeconds-p.cpuSeconds) / dt
+			p.cpuAt, p.cpuSeconds = now, r.CPUSeconds
+		}
+		cores += p.cores
+		w.mu.Unlock()
+	}
+	return cores
+}
+
+// checkPreparations has a build give up its room when resources get tight,
+// the newest first because it loses least. Each reading stops one, and the
+// next shows whether that was enough. The caller holds w.mu.
+func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
+	p := w.newestPreparation(func(*preparation) bool { return true })
 	if p == nil || i < 0 {
 		return
 	}
@@ -398,4 +461,16 @@ func (w *worker) checkPreparation(s contract.Sample) {
 	if s.Pools[i].AtAdmissionReserve() || !s.MemoryStale && plan.Room(&mv) == 0 {
 		w.interruptPreparation(p, s, "ram", errPreparationPressure)
 	}
+}
+
+// newestPreparation is the latest build to start, among those that match and
+// have not been told to stop. The caller holds w.mu.
+func (w *worker) newestPreparation(match func(*preparation) bool) *preparation {
+	var newest *preparation
+	for _, p := range w.preparations {
+		if p.ctx.Err() == nil && match(p) && (newest == nil || cmp.Or(p.started.Compare(newest.started), cmp.Compare(p.key, newest.key)) > 0) {
+			newest = p
+		}
+	}
+	return newest
 }

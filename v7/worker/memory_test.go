@@ -235,12 +235,12 @@ func TestOwnersPeakUsesOnlyConsecutiveIdleReadings(t *testing.T) {
 	// An ordinary host still samples owner memory while prewarming.
 	ctx, cancel := context.WithCancelCause(h.ctx)
 	defer cancel(nil)
-	h.w.preparation = &preparation{key: "env", ctx: ctx, cancel: cancel, started: h.clock.Now()}
+	h.w.preparations = map[string]*preparation{"env": &preparation{key: "env", ctx: ctx, cancel: cancel, started: h.clock.Now()}}
 	sample(6 * memoryGiB)
 	if p := sample(6 * memoryGiB); p != 6*memoryGiB {
 		t.Fatalf("owners' peak %d; want 6 GiB", p)
 	}
-	h.w.preparation = nil
+	h.w.preparations = nil
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)

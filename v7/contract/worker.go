@@ -69,14 +69,15 @@ type Checkin struct {
 	NeededVersion   string          `json:"needed_version,omitempty"` // the CheckinReply.Needed this worker protects
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
-	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	ParallelBuilds     bool                              `json:"parallel_builds,omitempty"`
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
-	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // held by canceled installers that have not exited
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
-	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
+	PreparationLogs    []PreparationLog                  `json:"preparation_logs,omitempty"`    // private to each receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
 }
 
@@ -112,18 +113,18 @@ func VersionOf(data []byte) WorkerVersion {
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
 // can use it only through a check-in from the same machine and ledger.
 type WorkerEvidence struct {
-	StagingRoot    *WorkerVersion                    `json:"staging_root,omitempty"`
-	Machine        string                            `json:"machine"`
-	Session        string                            `json:"session"`
-	Ledger         string                            `json:"ledger"`
-	Inventory      *Inventory                        `json:"inventory,omitempty"`
-	Ready          []string                          `json:"ready,omitempty"`
-	Cached         []string                          `json:"cached,omitempty"`
-	Attempts       []AttemptReport                   `json:"attempts"`
-	LegacyReleases []LegacyRelease                   `json:"legacy_releases,omitempty"`
-	Environments   map[string]EnvironmentPreparation `json:"environments,omitempty"`
-	PreparationLog *PreparationLog                   `json:"preparation_log,omitempty"`
-	BuildStaging   map[string]uint64                 `json:"build_staging"`
+	StagingRoot     *WorkerVersion                    `json:"staging_root,omitempty"`
+	Machine         string                            `json:"machine"`
+	Session         string                            `json:"session"`
+	Ledger          string                            `json:"ledger"`
+	Inventory       *Inventory                        `json:"inventory,omitempty"`
+	Ready           []string                          `json:"ready,omitempty"`
+	Cached          []string                          `json:"cached,omitempty"`
+	Attempts        []AttemptReport                   `json:"attempts"`
+	LegacyReleases  []LegacyRelease                   `json:"legacy_releases,omitempty"`
+	Environments    map[string]EnvironmentPreparation `json:"environments,omitempty"`
+	PreparationLogs []PreparationLog                  `json:"preparation_logs,omitempty"`
+	BuildStaging    map[string]uint64                 `json:"build_staging"`
 }
 
 // BuildTime indexes the lexically ordered environment keys of the
@@ -146,7 +147,7 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 	bulk := WorkerEvidence{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger,
 		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: slices.Clone(c.Attempts),
 		LegacyReleases: c.LegacyReleases, Environments: maps.Clone(c.Environments),
-		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
+		PreparationLogs: c.PreparationLogs, BuildStaging: c.BuildStaging}
 	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
 		env := bulk.Environments[key]
 		// A completed build's time is immutable. It belongs with the
@@ -164,7 +165,7 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 		}
 	}
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
-	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
+	c.Environments, c.PreparationLogs, c.BuildStaging = nil, nil, nil
 	return bulk
 }
 
@@ -180,7 +181,7 @@ func (c *Checkin) CarryEvidence(prev Checkin) {
 
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
-		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
+		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLogs != nil || c.BuildStaging != nil {
 		return errors.New("worker: conflicting evidence")
 	}
 	if len(c.BuildTimes) != 0 {
@@ -214,7 +215,7 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	}
 	c.BuildTimes, c.Progress = nil, nil
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = b.Inventory, b.Ready, b.Cached, b.Attempts, b.LegacyReleases
-	c.Environments, c.PreparationLog, c.BuildStaging = b.Environments, b.PreparationLog, b.BuildStaging
+	c.Environments, c.PreparationLogs, c.BuildStaging = b.Environments, b.PreparationLogs, b.BuildStaging
 	return nil
 }
 
@@ -529,7 +530,8 @@ type CheckinReply struct {
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	PrepareKey          string             `json:"prepare_key,omitempty"`         // this worker's next ranked environment build
+	PrepareKey          string             `json:"prepare_key,omitempty"`         // the next environment to build beside those under way
+	PrepareInstead      string             `json:"prepare_instead,omitempty"`     // the build that gives up its room to PrepareKey
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Linux I/O share
@@ -643,19 +645,16 @@ func (c *Cause) BuildRepairDetail() string {
 	return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode)) + ". Last completed step: " + step
 }
 
-// OtherPreparation returns the recipe occupying the worker's serial builder
-// if it is different from the requested key.
-func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
-	var first string
-	for active, report := range reports {
-		if report.Cause != nil && report.Cause.Code == CauseBuildCleanup {
-			continue
-		}
-		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
-			first = active
+// ActiveBuilds lists the recipes a worker reports it is building now.
+func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
+	var active []string
+	for key, report := range reports {
+		if report.State == EnvironmentBuilding && (report.Cause == nil || report.Cause.Code != CauseBuildCleanup) {
+			active = append(active, key)
 		}
 	}
-	return first
+	slices.Sort(active)
+	return active
 }
 
 // BuildRAMWait records the failed allocation budget and the sample used

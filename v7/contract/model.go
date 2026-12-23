@@ -374,7 +374,8 @@ type Sample struct {
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
-	FreeCPUs       float64         `json:"free_cpus"`
+	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
+	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
@@ -1096,34 +1097,32 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	PreparationKey   string `json:",omitempty"`
-	PreparationBytes uint64 `json:",omitempty"`
-	ID               string
-	Session          string                               `json:"-"`
-	Version          string                               // the release the machine's worker last checked in with
-	LoadFailures     map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
-	Inventory        Inventory
-	Sample           Sample
-	Role             string            // node | services | interactive (MY-45, MY-62)
-	Fresh            bool              // an accepted report from this queue session is still on time
-	Silent           bool              // past the check-in deadline or declared lost
-	Allowance        time.Duration     // measured check-in allowance: bounds waits on this machine's next report
-	Off              string            // non-empty: operator maintenance reason (whole host)
-	DevicesOff       map[string]string // device ID -> reason
-	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
-	Cached           []string          // input cache keys present
-	RecentInputs     map[string]bool   `json:"-"` // transfer hints only, never volume evidence
-	Running          []RunningAttempt
-	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
+	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
+	ID           string
+	Session      string                               `json:"-"`
+	Version      string                               // the release the machine's worker last checked in with
+	LoadFailures map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
+	Inventory    Inventory
+	Sample       Sample
+	Role         string            // node | services | interactive (MY-45, MY-62)
+	Fresh        bool              // an accepted report from this queue session is still on time
+	Silent       bool              // past the check-in deadline or declared lost
+	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Off          string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff   map[string]string // device ID -> reason
+	Lending      bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready        []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
+	Cached       []string          // input cache keys present
+	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
+	Running      []RunningAttempt
+	Reserve      uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM  bool   // an immediate stop needs a newer memory reading
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
 	BuildCleanup       *BuildCleanupHold `json:",omitempty"`
-	BuildRAM           uint64            `json:",omitempty"` // shared builder holds this RAM until cleanup
+	BuildRAM           uint64            `json:",omitempty"` // canceled installers hold this RAM until they exit
 	SetupPermits       int               `json:",omitempty"`
-	PreparationHeld    bool              `json:",omitempty"` // includes an outstanding recipe offer
 	Prewarm            bool              // worker supports environment builds outside a grant
 	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
@@ -1541,14 +1540,34 @@ func BuildTier(spare bool, class, priority string) int {
 	return JobTier(class, priority)
 }
 
-// A builder without live demand is released independently. A build with
-// production demand keeps its slot until it finishes.
-func CanReplaceBuild(tier int, builds map[string]int, active string) bool {
-	prior, ok := builds[active]
-	if !ok {
-		prior = JobTier("experiment", "normal")
+// ReplaceableBuild is the least urgent of the active builds that must give
+// up its room to work of tier, or "". A build without live demand is
+// released independently. One with production demand always finishes.
+func ReplaceableBuild(tier int, builds map[string]int, active []string) string {
+	worst, name := max(tier, JobTier("production", "low")), ""
+	for _, key := range active {
+		prior, ok := builds[key]
+		if !ok {
+			prior = JobTier("experiment", "normal")
+		}
+		if prior > worst {
+			worst, name = prior, key
+		}
 	}
-	return prior > JobTier("production", "low") && tier < prior
+	return name
+}
+
+// ActiveBuilds lists every build that holds a setup permit on m: those it
+// reports, and offers it has yet to answer.
+func (m *MachineView) ActiveBuilds() []string {
+	active := ActiveBuilds(m.Environments)
+	for key := range m.Preparing {
+		if !slices.Contains(active, key) {
+			active = append(active, key)
+		}
+	}
+	slices.Sort(active)
+	return active
 }
 
 func ValidPriority(level string) bool {
@@ -1582,11 +1601,10 @@ type Plan struct {
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 
-	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
-	PrewarmJobs    map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
-	PrewarmDemand  map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
-	Prewarm        map[string]*EnvironmentRecipe     // one ranked recipe per worker
-	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmTargets map[string]ExecutionTarget `json:",omitempty"` // approval-gated job -> selected build lane
+	Builds         map[string][]*Build        `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
+	RecordedBuilds
+	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
@@ -1596,16 +1614,73 @@ type Plan struct {
 	Trials []Start `json:",omitempty"`
 }
 
-// PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
-// A check-in reads this instead of the jobs, so its cost does not grow
-// with the number of waiting jobs.
-type PrewarmDemand struct {
+// RecordedBuilds holds the names a plan had when a machine built one
+// environment at a time. A replicated queue replays its log by digest, so a
+// decision without builds must keep the bytes it was recorded with.
+type RecordedBuilds struct {
+	PrewarmJobs, PrewarmDemand, Prewarm map[string]json.RawMessage
+}
+
+func NoRecordedBuilds() RecordedBuilds {
+	none := map[string]json.RawMessage{}
+	return RecordedBuilds{none, none, none}
+}
+
+// Build is one environment a machine should prepare, and what the jobs
+// waiting for it need. A check-in reads this instead of the jobs, so its cost
+// does not grow with their number.
+type Build struct {
+	Recipe *EnvironmentRecipe
+	Jobs   []string `json:",omitempty"` // in rank order
+
 	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
-	Replaces   string   `json:",omitempty"` // exact lower-priority recipe observed by this plan
+	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
 	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+}
+
+// Build finds what p wants of key on machine, if anything.
+func (p *Plan) Build(machine, key string) *Build {
+	for _, b := range p.Builds[machine] {
+		if b.Recipe.Key == key {
+			return b
+		}
+	}
+	return nil
+}
+
+// AddBuild makes j wait on machine for r. The first job to ask for r leads it
+// and brings the only fields a check-in needs to recheck its setup there.
+func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
+	b := p.Build(m.ID, r.Key)
+	if b == nil {
+		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
+		if !j.LegacyPlan && m.Inventory.SupportsTargetedStaging() {
+			stage.Variants = slices.Clone(j.Variants)
+			for i, v := range stage.Variants {
+				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
+			}
+		}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: DiskWeight(j.Class, j.Priority), Stage: stage}
+		if j.Spare {
+			b.DiskWeight = 1
+		}
+		if p.Builds == nil {
+			p.Builds = map[string][]*Build{}
+		}
+		p.Builds[m.ID] = append(p.Builds[m.ID], b)
+	}
+	b.Jobs = append(b.Jobs, j.ID)
+	b.Logs, b.Scratch = b.Logs || j.Logs, max(b.Scratch, v.MinScratch)
+	if j.ParityKinds != nil {
+		if p.PrewarmTargets == nil {
+			p.PrewarmTargets = map[string]ExecutionTarget{}
+		}
+		p.PrewarmTargets[j.ID] = v.Target.On(m.Inventory.KindFor(v.Target))
+	}
+	return b
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.
@@ -1714,7 +1789,7 @@ type Delivery interface {
 	Check(Start) (lacks string, disk bool)
 	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
 	CanStage(j JobView, recipe string) bool
-	AdmitPreparation(openings []string, recipe string, disk uint64) bool
+	AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) bool
 }
 
 func itoa(n int) string {
