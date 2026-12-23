@@ -119,13 +119,14 @@ func pause(ctx context.Context) error {
 	}
 }
 
-// shortName is a machine ID without its random end, or the .local that a Mac
-// puts on its name.
+// shortName is a machine ID without its random end, or the .local or
+// domain that its network adds.
 func shortName(id string) string {
 	if i := strings.LastIndexByte(id, '-'); i > 0 {
 		id = id[:i]
 	}
-	return strings.TrimSuffix(id, ".local")
+	name, _, _ := strings.Cut(id, ".")
+	return name
 }
 
 // ---- the queue's side ---------------------------------------------------
@@ -240,7 +241,7 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string, n
 			match = []string{id}
 			break
 		}
-		if shortName(id) == strings.TrimSuffix(name, ".local") {
+		if short, _, _ := strings.Cut(name, "."); shortName(id) == short {
 			match = append(match, id)
 		}
 	}
@@ -716,7 +717,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		CPUs: inv.LogicalCPUs, MemoryGB: int(inv.RAMBytes >> 30)}
 	for _, d := range inv.Devices {
 		if d.Fault == "" {
-			k.GPU = strings.ToUpper(d.Platform) + " GPU"
+			k.GPU = gpuMaker(d.Platform) + " GPU"
 		}
 	}
 	addr, pin, err := pairAnywhere(ctx, at, code, k, stdout, stderr)
@@ -766,8 +767,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	stayOn(ctx, stderr)
 	for _, d := range inv.Devices {
 		if d.Fault == "driver_unavailable" {
-			maker := map[string]string{"cuda": "Nvidia", "xpu": "Intel"}[d.Platform]
-			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", maker)
+			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
 			break
 		}
 	}
@@ -813,6 +813,13 @@ func (l Layout) takeBack(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func gpuMaker(platform string) string {
+	if maker := map[string]string{"cuda": "Nvidia", "xpu": "Intel", "metal": "Apple"}[platform]; maker != "" {
+		return maker
+	}
+	return strings.ToUpper(platform)
 }
 
 // stayOn keeps a Linux user's services running after they log out.
