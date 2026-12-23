@@ -304,6 +304,52 @@ func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]ui
 	return nil
 }
 
+// Charge moves up to bytes that a hold's writer has put on disk from its
+// pending bytes to the disk's used ones. It is for a writer that can't
+// allocate through the hold itself.
+func Charge(hold contract.DiskReservation, bytes uint64) {
+	if h, ok := hold.(*heldDiskReservation); ok {
+		h.sweep.spaceMu.Lock()
+		defer h.sweep.spaceMu.Unlock()
+		h.takeLocked(bytes)
+	}
+}
+
+// Carve turns pending bytes of a hold into a reservation of their own, for the
+// cache entry ctx names. Nothing else can take the room in between. It returns
+// nil for a hold that answers to no reservation.
+func Carve(ctx context.Context, hold contract.DiskReservation, bytes uint64) (contract.DiskReservation, error) {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return nil, nil
+	}
+	s := h.sweep
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	if _, active := s.reserved[h.device][h.reservation]; !active || bytes > h.reservation.receipt.Remaining {
+		return nil, ErrNoRoom
+	}
+	h.takeLocked(bytes)
+	h.reservation.receipt.Peak -= bytes
+	part := &diskReservation{receipt: h.reservation.receipt}
+	part.receipt.Peak, part.receipt.Remaining = bytes, bytes
+	part.receipt.Content, _ = ctx.Value(contentKey{}).(string)
+	s.nextWrite++
+	part.receipt.ID = s.nextWrite
+	s.reserved[h.device][part] = struct{}{}
+	return &heldDiskReservation{sweep: s, volume: h.volume, device: h.device, reservation: part}, nil
+}
+
+func (h *heldDiskReservation) takeLocked(bytes uint64) {
+	for i := range h.reservation.writes {
+		write := &h.reservation.writes[i]
+		n := min(bytes, write.Bytes)
+		write.Bytes -= n
+		h.reservation.receipt.Remaining -= n
+		bytes -= n
+	}
+}
+
 // Attainable is about the largest reservation hold's volume could give once
 // hold is released and every entry that no work is using or waiting for is
 // evicted.

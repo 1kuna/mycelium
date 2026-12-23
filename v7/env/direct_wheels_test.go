@@ -78,7 +78,7 @@ func TestDirectWheelCache(t *testing.T) {
 			clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
 			c := newCacheWithClock(t.TempDir(), nil, nil, clock).public
 			scratch := t.TempDir()
-			f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+			f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 			if errors.Is(err, contract.ErrPublicEnvironment) != tc.permanent || (err == nil) != tc.success {
 				t.Fatalf("download: %v", err)
 			}
@@ -90,7 +90,7 @@ func TestDirectWheelCache(t *testing.T) {
 			} else {
 				f.Close()
 				clock.Advance(time.Hour)
-				f, err = c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+				f, err = c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -143,7 +143,7 @@ func TestDirectWheelRedirectsContinueUntilDownloadOrCycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
-			f, err := cache.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+			f, err := cache.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 			if cycle {
 				if !errors.Is(err, contract.ErrPublicEnvironmentBuild) || !strings.Contains(err.Error(), "earlier URL") ||
 					strings.Contains(err.Error(), "sig=private") || calls != 13 {
@@ -294,7 +294,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", 0, plan)
+	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", nil, plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

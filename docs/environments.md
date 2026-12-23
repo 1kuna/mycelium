@@ -86,8 +86,20 @@ and isolated images for each extension's most recently registered version,
 versions referenced by queued or running work, and versions that ran in a
 production attempt within the last seven days.
 
-The build can use system tools, read-only build tools, the network and a
-private writable volume. The worker sizes it from the same recipe's last
+When every package has a wheel on a public registry, no package code runs
+during the install, and what it writes is known in advance. The worker
+downloads and verifies each wheel, reserves the room it unpacks to, and only
+then hands it to uv. uv installs in the same sandbox, in a folder on the
+worker's own disk, and the finished image is moved into place without a copy.
+Kept downloads take their room from the build's own reservation. When the
+machine has room for the environment but not for the downloads too, the build
+uses a volume like any other and uv downloads directly. When the environment
+itself can't fit, the build reports `build_disk_limit` and waits for a larger
+reservation, with its downloads kept.
+
+Any other build can run package code, so it gets a private writable volume
+that refuses writes past its reservation. It can use system tools, read-only
+build tools and the network. The worker sizes the volume from the same recipe's last
 measurement when available. Otherwise it uses 512 MiB for Python, tools
 and filesystem overhead plus three times the source archive sizes and
 the sizes of wheels that could run on the worker's OS and architecture
@@ -145,9 +157,10 @@ If a wheel download stalls past uv's read window during extraction, the worker
 waits and repeats the install with a longer window, keeping finished downloads.
 A corrupt archive or a disk error still fails the build.
 
-Stopping uv discards every wheel it is still downloading or unpacking. For a
-`requirements.txt` made only of exact pins from public registries, shared
-installs and isolated image builds therefore get their wheels through the
+Stopping uv discards every wheel it is still downloading or unpacking. Shared
+installs of a `requirements.txt` made only of exact pins from public
+registries, and isolated image builds of such a file or of a `uv.lock` whose
+packages all have public wheels, therefore get their wheels through the
 worker. uv still resolves, selects and installs them. The worker keeps each
 verified archive by SHA-256, along with the bytes of unfinished ones, so the
 next install on that worker continues where the last one stopped. An archive
@@ -155,8 +168,7 @@ reaches uv only after its whole digest matches. The archives count against
 the disk floor and are evicted like other cache entries. uv downloads
 directly when a pin needs a source build or another index, or when the
 worker cannot keep the archives, for example with no room or an unwritable
-cache directory. `uv.lock` installs outside verified wheel
-images, and attempts that own their whole cache, also use uv directly.
+cache directory. Other `uv.lock` installs, and attempts that own their whole cache, also use uv directly.
 
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
