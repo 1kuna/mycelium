@@ -1302,7 +1302,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			if local.Recipe == nil || remote.Recipe == nil || local.Recipe.Key != target || remote.Recipe.Key != target || remote.PrepareID == "" || local.PrepareID == "" {
 				t.Fatal("missing replacement build")
 			}
-			if want := contract.DiskWeight("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
+			if want := contract.Share("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
 				t.Fatalf("production build weight: local %d, replicated %d, want %d", local.PrepareDiskWeight, remote.PrepareDiskWeight, want)
 			}
 		})

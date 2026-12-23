@@ -29,7 +29,7 @@ func TestWorkerDiskWeightWriteIsBestEffort(t *testing.T) {
 	if err := os.MkdirAll(weight, 0700); err != nil {
 		t.Fatal(err)
 	}
-	setWorkerDiskWeight(slice, worker)
+	preferWorker(slice, worker)
 	job := filepath.Join(slice, "install")
 	if err := os.Mkdir(job, 0700); err != nil {
 		t.Fatal(err)

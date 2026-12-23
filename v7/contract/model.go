@@ -516,9 +516,10 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
-	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
-	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
+	Disk       *DiskUse          `json:"disk,omitempty"`   // nil where the host has no per-tree counter
+	Waited     time.Duration     `json:"waited,omitempty"` // it stood still, ready to run, because other work had the processors
+	Incomplete bool              `json:"-"`                // the current reading failed; local to the sampler
+	Clean      bool              `json:"clean"`            // every counter read for the whole run so far
 
 	// Quiet is how long the running command has shown no sign of work: no
 	// disk or device activity, output, progress report or save, and under a
@@ -1783,7 +1784,7 @@ type Build struct {
 	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
+	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
@@ -1816,7 +1817,7 @@ func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Var
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: DiskWeight(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}

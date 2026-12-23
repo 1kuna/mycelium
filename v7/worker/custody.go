@@ -672,20 +672,18 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
-			if weighted, ok := proc.(interface{ SetDiskWeight(int) error }); ok {
-				if err := weighted.SetDiskWeight(contract.DiskWeight(rec.Launch.Class, rec.Launch.Priority)); err != nil {
-					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
+			if weighted, ok := proc.(interface{ SetShare(int) error }); ok {
+				if err := weighted.SetShare(contract.Share(rec.Launch.Class, rec.Launch.Priority)); err != nil {
+					log.Printf("worker: %v: share after adopt: %v", rec.Ref, err)
 				}
 			}
 			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
-			// A tree frozen for an owner who has since left would stay stopped:
-			// thaw it, and the next sample freezes it again if they are here.
-			if err := a.proc.Thaw(a.background); err != nil {
-				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
-			}
+			a.unsure = true       // backgroundRule sets its priority again, without this lock
+			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
-				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
 			}
 		}
 		// The record on disk already names this attempt; rewriting it only

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -191,6 +193,19 @@ func (g *darwinUIDGroup) thaw(background bool) error {
 	})
 }
 
+func (g *darwinUIDGroup) background(background bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	action := "foreground"
+	if background {
+		action = "background"
+	}
+	return g.own(func(string, darwinJobLease) error { return g.changeMembers(action) })
+}
+
 func (g *darwinUIDGroup) kill() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -289,6 +304,8 @@ type darwinUsage struct {
 	RAM  uint64
 	CPU  float64
 	Disk *contract.DiskUse `json:",omitempty"` // nil from an older installed helper
+
+	Runnable float64
 }
 
 func (g *darwinUIDGroup) usage() (usage, error) {
@@ -319,7 +336,7 @@ func (g *darwinUIDGroup) usageOwned() (usage, error) {
 	}
 	now := make(map[int]usage, len(readings))
 	for _, r := range readings {
-		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk}
+		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk, runnable: r.Runnable}
 	}
 	return g.used.total(now), nil
 }
@@ -369,7 +386,7 @@ func darwinJobProcesses(action, rawUID string) error {
 			if err != nil {
 				return err
 			}
-			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk})
+			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk, Runnable: u.runnable})
 		}
 		return json.NewEncoder(os.Stdout).Encode(usage)
 	}
@@ -384,8 +401,16 @@ func darwinJobProcesses(action, rawUID string) error {
 		sig = syscall.SIGKILL
 	case "freeze":
 		sig = syscall.SIGSTOP
-	case "thaw", "thaw-background":
-		sig = syscall.SIGCONT
+	case "thaw", "thaw-background", "background", "foreground":
+		return setTreeBackground(strings.HasSuffix(action, "background"), func() ([]int, error) {
+			pids, _, err := darwinJobMembers(uid)
+			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
+		}, func(pid int) error {
+			if strings.HasPrefix(action, "thaw") {
+				return syscall.Kill(pid, syscall.SIGCONT)
+			}
+			return nil
+		})
 	default:
 		return errors.New("invalid Darwin job process action")
 	}
@@ -408,9 +433,6 @@ func darwinJobProcesses(action, rawUID string) error {
 				return err
 			}
 			seen[pid], changed = true, true
-			if sig == syscall.SIGCONT {
-				_ = setBackground(pid, action == "thaw-background")
-			}
 			if err := syscall.Kill(pid, sig); err != nil && err != syscall.ESRCH {
 				return err
 			}

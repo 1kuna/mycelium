@@ -45,6 +45,12 @@ read (Metal, and CUDA through WSL). `quiet_seconds` in job status still says
 how long a measured command has been silent. A hung job that keeps printing or
 computing isn't detected; put a time limit in the command if you know one.
 
+Jobs that outrank others get the processors first. Time in which other work
+kept a job from a processor isn't silence and doesn't count toward its
+`wall_time`. Job status gives it as `waited_seconds`. Once it exceeds the same
+bound as silence does, the job is reported like a stalled one, but there is
+nothing wrong with it: it goes on as the others finish.
+
 ### Find the outcome later
 
 `myce status --project PROJECT [--since DURATION]` prints one line of counts
