@@ -460,8 +460,8 @@ start `sudo`, so they can't read it or use the helper. Anyone who can touch the
 Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
-and the record it writes works only on that Mac's hardware. To go back, drain
-the Mac and run `myce dedicate --undo`.
+and the record it writes works only on that Mac's hardware. To go back, run
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it.
 
 ### Enable plain macOS jobs
 

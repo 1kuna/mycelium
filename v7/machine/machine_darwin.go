@@ -803,8 +803,9 @@ func (m *mac) restart(ctx context.Context) error {
 // release puts the Mac back to one that asks for its password. The worker
 // keeps running, with Seatbelt instead of separate job accounts.
 func (m *mac) release(ctx context.Context, stdout io.Writer) error {
-	if st, err := m.lending(ctx, "status"); err != nil || !st.Quiescent {
-		return errors.Join(errors.New("drain this Mac first: myce host off --wait "+m.Host), err)
+	// Idle alone isn't enough: a job could start before the helper is gone.
+	if st, err := m.lending(ctx, "status"); err != nil || st.Off == "" || !st.Quiescent {
+		return errors.Join(errors.New("turn this Mac off for new work first: myce host off --wait --reason \"Ending dedication\" "+m.Host), err)
 	}
 	password, err := savedLogin()
 	if err == nil {
@@ -815,6 +816,8 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		_, err := run(ctx, name, args...)
 		errs = append(errs, err)
 	}
+	// First, so a check can't put back what follows.
+	do("/bin/launchctl", "bootout", "system/"+label)
 	do("/usr/bin/defaults", "delete", loginWindow, "autoLoginUser")
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
@@ -824,8 +827,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 			errs = append(errs, err)
 		}
 	}
-	do("/bin/launchctl", "bootout", "system/"+label)
-	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. Restart it to restore the local network prompt.")
+	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. Restart it to restore the local network prompt. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
 }
 
