@@ -365,9 +365,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
-	for _, source := range a.MemorySources {
-		v.Guessed = v.Guessed || source == contract.MemoryGuess
-	}
+	v.Guessed = guessed(a)
 	if a.Stop != nil {
 		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
@@ -437,6 +435,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
+		Unsized: m.unsized, UnsizedLast: m.unsizedLast,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
 		PreparationHeld:   m.preparing,

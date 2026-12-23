@@ -1517,6 +1517,10 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
+	} else if _, read := res.Peaks["ram"]; !read && stop == nil && exit.RAMPeak > 0 {
+		// It ended before it was ever read. What the kernel counted also
+		// holds the files it touched, so it is at most this large.
+		res.Peaks["ram"] = contract.PoolPeak{Bytes: exit.RAMPeak, Expected: a.launch.Expected["ram"], Clean: true}
 	}
 	switch {
 	case stop != nil:
