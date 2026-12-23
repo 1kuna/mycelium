@@ -1,0 +1,136 @@
+package install
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/client"
+)
+
+var printedLine = regexp.MustCompile(`curl .* \| sh -s ([0-9]{8})`)
+
+// lineServer is a queue whose program is a script that says how it was run.
+func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, string) {
+	q, srv, pin := attachServer(t)
+	exe := filepath.Join(t.TempDir(), "myce")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho \"ran: $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, err := PublicKey(srv.TLS.Certificates[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", srv.Config.Handler)
+	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe)
+	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
+		mux.Handle(route, line)
+	}
+	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })
+	srv.Config.Handler = mux
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "t", HTTP: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q, srv, c, pin
+}
+
+// The owner runs one command, the new computer one line, and the owner says
+// yes once, having seen which computer it is. A no reaches the new computer.
+func TestAttachFromOneLine(t *testing.T) {
+	for _, c := range []struct {
+		answer, owner, newcomer string
+	}{
+		{"\n", "", ""},
+		{"y\n", "", ""},
+		{"n\n", "not attached", "was no"},
+	} {
+		t.Run(strings.TrimSpace(c.answer), func(t *testing.T) {
+			q, srv, client, _ := lineServer(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var owner, shown screen
+			answer, press := io.Pipe()
+			done, joined := make(chan error, 1), make(chan error, 1)
+			go func() { done <- attachAnother(ctx, client, false, answer, &owner) }()
+			code := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))[1]
+			go func() {
+				_, _, err := pairAnywhere(ctx, srv.URL, code, testKnock, &shown, &shown)
+				joined <- err
+			}()
+			owner.wait(t, "m2 (linux/arm64, 4 CPUs, 8 GB)\nAttach it?")
+			if q.stored() != 0 {
+				t.Fatal("attached before the owner answered")
+			}
+			io.WriteString(press, c.answer)
+			for _, side := range []struct {
+				err  error
+				want string
+			}{{<-done, c.owner}, {<-joined, c.newcomer}} {
+				if (side.err == nil) != (side.want == "") || side.err != nil && !strings.Contains(side.err.Error(), side.want) {
+					t.Fatalf("got %v, want %q", side.err, side.want)
+				}
+			}
+			if want := map[bool]int{true: 1}[c.owner == ""]; q.stored() != want {
+				t.Fatalf("%d credentials stored, want %d", q.stored(), want)
+			}
+		})
+	}
+}
+
+// The line itself, run by a real shell and curl.
+func TestLineRunsMyceFromTheQueue(t *testing.T) {
+	_, srv, c, _ := lineServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var owner screen
+	go attachAnother(ctx, c, false, strings.NewReader(""), &owner)
+	found := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))
+	line, code := found[0], found[1]
+	host := regexp.MustCompile(`https://[^/]+`).FindString(line)
+	line = strings.Replace(line, host, srv.URL, 1) // the test server listens only here
+	run := func(line string) (string, error) {
+		cmd := exec.Command("sh", "-c", line)
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		left, _ := filepath.Glob(filepath.Join(strings.TrimPrefix(cmd.Env[len(cmd.Env)-1], "HOME="), ".myce*"))
+		if len(left) != 0 {
+			t.Errorf("left behind: %v", left)
+		}
+		return string(out), err
+	}
+	if out, err := run(line); err != nil || !strings.Contains(out, "ran: attach --queue "+srv.URL+" --code "+code) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// Another queue at that address, which can't have the key, runs nothing.
+	key := regexp.MustCompile(`sha256//[^']+`).FindString(line)
+	if out, _ := run(strings.Replace(line, key, "sha256//"+strings.Repeat("A", 43)+"=", 1)); strings.Contains(out, "ran:") {
+		t.Fatalf("ran a program from a queue with another key:\n%s", out)
+	}
+}
+
+// A computer the queue has no program for is told what to do.
+func TestLineForAnotherKindOfComputer(t *testing.T) {
+	for kind, want := range map[string]string{
+		"Linux aarch64": "go build", "Linux x86_64": "go build", "Darwin arm64": "go build",
+		"Darwin x86_64": "Intel Macs can't attach", "FreeBSD amd64": "needs Linux or a Mac",
+	} {
+		system, machine, _ := strings.Cut(kind, " ")
+		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil)
+		cmd := exec.Command("sh", "-s", "12345678")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) {
+			t.Errorf("%s: %v\n%s", kind, err, out)
+		}
+	}
+}
