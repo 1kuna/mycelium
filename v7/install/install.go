@@ -66,7 +66,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "attach": attachCmd, "detach": detachCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd,
+	}
+	commands["attach"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
+		return attachCmd(ctx, args, stdin, out, errOut)
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return personalCmd(ctx, args, stdin, out, errOut)
@@ -682,23 +685,49 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if *role == "worker" {
 		c, err := client.FromInstalled(l.Config())
-		if err == nil {
+		if err == nil && cfg.Attached {
+			err = drainAttached(ctx, c, cfg.Host, *now, stdout)
+		} else if err == nil {
 			err = drain(ctx, c, cfg.Host, *now, stdout)
 		}
 		if err != nil {
 			return fmt.Errorf("leave before uninstall: %w", err)
 		}
 	}
-	if err := l.stop(ctx); err != nil {
+	if err := l.stopIfInstalled(ctx); err != nil {
 		return err
 	}
-	// Remove what install wrote, never r6.77's state beside it (its
-	// database stays for rollback, MY-28).
+	if cfg.Attached {
+		// The worker has stopped, so its credential has no more use.
+		if err := l.takeBack(ctx); err != nil {
+			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
+		}
+	}
+	if err := l.remove(cfg, true); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
+	return err
+}
+
+// stopIfInstalled stops the role's service. A computer lent only while a
+// command ran never had one.
+func (l Layout) stopIfInstalled(ctx context.Context) error {
+	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return l.stop(ctx)
+}
+
+// remove deletes what install wrote, never r6.77's state beside it (its
+// database stays for rollback, MY-28). binary: the shared myce goes too,
+// unless the other role uses it.
+func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
 	installed := []string{l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
-	if _, err := os.Stat(other.Unit()); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
 		installed = append(installed, l.Binary(), l.Binary()+".lock")
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
@@ -713,11 +742,13 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	os.Remove(filepath.Dir(l.Binary())) // these two only when nothing else is left in them
-	os.Remove(l.base())
-	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
-	return err
+	for _, dir := range []string{filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
+		os.Remove(dir) // only when nothing else is left in it
+	}
+	return nil
 }
+
+const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
 
 // drain leaves and waits until the queue holds no attempt from this
 // machine: every result and checkpoint it ran is accepted and released, so
@@ -728,7 +759,7 @@ func drain(ctx context.Context, c *client.Client, host string, now bool, stdout 
 		return err
 	}
 	if waiting {
-		fmt.Fprintln(stdout, "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)")
+		fmt.Fprintln(stdout, waitingForJob)
 	}
 	for {
 		var st contract.HostState

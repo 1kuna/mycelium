@@ -5,12 +5,14 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -250,6 +252,73 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 	}
 	if b, err := os.ReadFile(old); err != nil || string(b) != "r6.77 database" {
 		t.Fatalf("r6.77 state removed: %v", err)
+	}
+}
+
+// An attached computer leaves with its own credential, which can't read
+// maintenance, and one whose access is already gone just cleans up.
+func TestUninstallAttached(t *testing.T) {
+	noService(t)
+	for _, detached := range []bool{false, true} {
+		t.Run(fmt.Sprint("detached ", detached), func(t *testing.T) {
+			root := t.TempDir()
+			l, _ := localLayout(root, "worker")
+			var mu sync.Mutex
+			var asked []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/ping" {
+					w.Write([]byte("{}"))
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, r.Method+" "+r.URL.Path)
+				switch call := asked[len(asked)-1]; {
+				case detached:
+					apiError(w, 401, contract.CodeMachineRemoved, "removed")
+				case call == "POST /api/workers/m-1/leave":
+					w.Write([]byte(`{"waiting_for_non_resumable":false}`))
+				case call == "GET /api/attach/self":
+					running := 0
+					if len(asked) < 4 { // twice still running
+						running = 1
+					}
+					if _, err := os.Stat(l.State()); err != nil {
+						t.Error("state removed while the queue still held an attempt")
+					}
+					json.NewEncoder(w).Encode(AttachedSelf{Seen: true, Running: running})
+				case call == "DELETE /api/attach/self":
+					w.Write([]byte("{}"))
+				default:
+					apiError(w, 401, contract.CodeAuthRequired, call)
+				}
+			}))
+			defer srv.Close()
+			s := Setup{Layout: l, Node: contract.NodeConfig{Host: "m-1", Attached: true, StateRoot: l.State(), CacheRoot: filepath.Join(l.State(), "cache")}}
+			s.Authorize(srv.URL, "own", "")
+			if err := s.Apply(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFile(filepath.Join(s.Node.CacheRoot, "inputs", "x"), []byte("a job's file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"uninstall", "--root", root}, &out, &errOut); code != 0 {
+				t.Fatalf("uninstall exit %d: %s", code, errOut.String())
+			}
+			if last := asked[len(asked)-1]; !detached && last != "DELETE /api/attach/self" {
+				t.Errorf("kept its access at the queue: %v", asked)
+			}
+			filepath.WalkDir(root, func(path string, d os.DirEntry, _ error) error {
+				if !d.IsDir() {
+					t.Errorf("%s left behind", path)
+				}
+				return nil
+			})
+			if prev, err := readPrevious(l.Config()); err != nil || prev.Queue != "" {
+				t.Errorf("it can't attach again: %v %v", prev.Queue, err)
+			}
+		})
 	}
 }
 

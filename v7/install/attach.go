@@ -158,15 +158,23 @@ func writeAttached(ctx context.Context, q contract.Queue, all map[string]string)
 	return q.SetSetting(ctx, attachedKey, raw)
 }
 
+var errNameTaken = errors.New("the queue already has a computer with that ID, so this one was not attached")
+
 // admit stores the new computer's credential. The name comes first, so a
-// credential that works can always be removed by name. Caller holds d.mu.
+// credential that works can always be removed by name. An ID the queue
+// already knows, attached or not, is refused: its new credential could speak
+// for that machine. Caller holds d.mu.
 func (d *attachDesk) admit(ctx context.Context, k Knock) error {
 	all, err := readAttached(ctx, d.q)
 	if err != nil {
 		return err
 	}
-	if old, taken := all[k.Machine]; taken && old != k.Credential {
-		return errors.New("a computer with that name is already attached")
+	v, err := d.q.View(ctx)
+	if err != nil {
+		return err
+	}
+	if _, taken := all[k.Machine]; taken || slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool { return m.ID == k.Machine }) {
+		return errNameTaken
 	}
 	all[k.Machine] = k.Credential
 	if err := writeAttached(ctx, d.q, all); err != nil {
@@ -391,7 +399,10 @@ func (d *attachDesk) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.admit(r.Context(), k.Knock); err != nil {
-		d.endLocked(req.Session, errors.New("the queue could not store the new computer"))
+		if !errors.Is(err, errNameTaken) {
+			err = errors.New("the queue could not store the new computer")
+		}
+		d.endLocked(req.Session, err)
 		apiError(w, 500, "request_failed", "not stored")
 		return
 	}
@@ -452,18 +463,26 @@ func (d *attachDesk) pending(w http.ResponseWriter, _ *http.Request) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pruneLocked()
-	out := []string{}
+	out := []pendingComputer{}
 	for _, k := range d.open {
-		out = append(out, k.String())
+		out = append(out, pendingComputer{k.Select, k.session, k.String()})
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b pendingComputer) int { return strings.Compare(a.Computer+a.Session, b.Computer+b.Session) })
 	reply(w, out)
+}
+
+// pendingComputer is a waiting computer as the owner sees it before saying yes.
+type pendingComputer struct {
+	Select   string `json:"select"`
+	Session  string `json:"session"`
+	Computer string `json:"computer"`
 }
 
 // approve takes the digits the owner reads off the new computer.
 func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Code string `json:"code"`
+		Code    string `json:"code"`
+		Session string `json:"session,omitempty"` // the computer whose details the owner said yes to
 	}
 	if !decode(w, r, &req) {
 		return
@@ -477,7 +496,7 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 	d.pruneLocked()
 	var match []*waiting
 	for _, k := range d.open {
-		if k.Select == code[:2] && k.pair == nil {
+		if k.Select == code[:2] && k.pair == nil && (req.Session == "" || req.Session == k.session) {
 			match = append(match, k)
 		}
 	}
@@ -507,9 +526,13 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 	select {
 	case err = <-k.done:
 	case <-time.After(pairWait):
-		err = errors.New("that computer stopped answering")
 		d.mu.Lock()
-		delete(d.open, k.session)
+		select {
+		case err = <-k.done: // it finished as the wait ran out
+		default:
+			err = errors.New("that computer stopped answering")
+			delete(d.open, k.session)
+		}
 		d.mu.Unlock()
 	}
 	if err != nil {
@@ -521,12 +544,13 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 
 // ---- the commands -------------------------------------------------------
 
-func attachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("attach", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	at := f.String("queue", "", "HTTPS joining address, when this computer isn't on the queue's network")
 	here := f.Bool("here", false, "lend this computer only while this command runs")
 	personal := f.Bool("personal", laptop(), "someone uses this computer too, so it never borrows system-wide job accounts")
+	yes := f.Bool("yes", false, "attach it without asking (approving)")
 	a := authorityFlagsNamed(f)
 	if err := f.Parse(args); err != nil {
 		return err
@@ -536,14 +560,43 @@ func attachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if err != nil {
 			return err
 		}
+		req := map[string]string{"code": strings.Join(f.Args(), "")}
+		if !*yes {
+			if req["session"], err = confirm(ctx, c, req["code"], stdin, stdout); err != nil {
+				return err
+			}
+		}
 		var out map[string]string
-		if err := c.Call(ctx, http.MethodPost, routeAttachApprove, map[string]string{"code": strings.Join(f.Args(), "")}, &out); err != nil {
+		if err := c.Call(ctx, http.MethodPost, routeAttachApprove, req, &out); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "attached: %s\n", out["attached"])
 		return err
 	}
 	return attachThis(ctx, *at, *here, *personal, stdout, stderr)
+}
+
+// confirm shows the owner which computer a code belongs to before the queue
+// tries it. No match returns no session, and the queue says why.
+func confirm(ctx context.Context, c *client.Client, code string, stdin io.Reader, stdout io.Writer) (session string, err error) {
+	var waiting []pendingComputer
+	if err := c.Call(ctx, http.MethodGet, routeAttachPending, nil, &waiting); err != nil {
+		return "", err
+	}
+	waiting = slices.DeleteFunc(waiting, func(w pendingComputer) bool { return !strings.HasPrefix(strings.TrimSpace(code), w.Select) })
+	if len(waiting) != 1 {
+		return "", nil
+	}
+	fmt.Fprintf(stdout, "%s\nAttach it? [Y/n] ", waiting[0].Computer)
+	answer, err := bufio.NewReader(stdin).ReadString('\n')
+	if err != nil {
+		return "", errors.New("not attached: nobody answered. Use myce attach --yes CODE to attach without asking")
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "", "y", "yes":
+		return waiting[0].Session, nil
+	}
+	return "", errors.New("not attached")
 }
 
 // detachCmd takes a computer's access away, whether or not it still exists.
@@ -585,9 +638,16 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		return err
 	}
 	if prev.Queue != "" {
-		return errors.New("this computer is already attached (myce uninstall removes it)")
+		if !prev.Attached || !detached(ctx, l) {
+			return errors.New("this computer is already attached (myce uninstall removes it)")
+		}
+		// Its owner detached it. What is left here is only its own.
+		if err := errors.Join(l.stopIfInstalled(ctx), l.remove(prev.NodeConfig, true)); err != nil {
+			return err
+		}
+		prev = previous{}
 	}
-	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: personal, Path: os.Getenv("PATH")}
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Attached: true, Personal: personal, Path: os.Getenv("PATH")}
 	s, err := plan(l, n, prev)
 	if err != nil {
 		return err
@@ -620,6 +680,8 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		fmt.Fprintln(stderr, "This computer has no user service manager, so it is lent while this command runs.")
 	}
 	if here {
+		_, err := os.Stat(s.Binary())
+		mine := errors.Is(err, os.ErrNotExist) // a myce that was here before stays
 		s.Node.Slice, s.Node.Here = "", true
 		if err := s.place(ctx); err != nil {
 			return err
@@ -633,12 +695,19 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		}
 		defer log.Close()
 		c.Stdout, c.Stderr = log, log
-		if err := c.Start(); err != nil {
-			return err
+		if err = c.Start(); err == nil {
+			go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
+			err = c.Wait()
 		}
-		go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
-		err = c.Wait()
-		return errors.Join(err, s.takeBack(context.WithoutCancel(ctx)))
+		if err != nil { // the log goes with the rest, so show why
+			if text, e := os.ReadFile(log.Name()); e == nil {
+				stderr.Write(text[max(0, len(text)-2048):])
+			}
+		}
+		if e := s.takeBack(context.WithoutCancel(ctx)); e != nil {
+			fmt.Fprintln(stderr, detachHint(s.Node.Host, e))
+		}
+		return errors.Join(err, s.remove(s.Node, mine))
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
@@ -670,18 +739,80 @@ func (s Setup) place(ctx context.Context) error {
 
 // takeBack ends this computer's access, so nothing is left at the queue of a
 // computer that was lent for a while.
-func (s Setup) takeBack(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // someone is waiting for their prompt
+func (l Layout) takeBack(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, goodbye)
 	defer cancel()
-	c, err := client.FromInstalled(s.Config())
+	c, err := client.FromInstalled(l.Config())
 	if err != nil {
 		return err
 	}
-	err = c.Call(ctx, http.MethodDelete, RouteAttachSelf, nil, nil)
-	if e := (*contract.APIError)(nil); errors.As(err, &e) && e.Code == contract.CodeMachineRemoved {
+	if err = c.Call(ctx, http.MethodDelete, RouteAttachSelf, nil, nil); removed(err) {
 		return nil
 	}
 	return err
+}
+
+// goodbye bounds how long leaving waits for a queue that doesn't answer:
+// someone is waiting for their prompt.
+const goodbye = 5 * time.Second
+
+// removed: the queue, known by its pin, no longer accepts this computer's
+// credential.
+func removed(err error) bool {
+	var e *contract.APIError
+	return errors.As(err, &e) && e.Status == http.StatusUnauthorized
+}
+
+// detached asks the queue whether this computer's access was taken away.
+func detached(ctx context.Context, l Layout) bool {
+	ctx, cancel := context.WithTimeout(ctx, goodbye)
+	defer cancel()
+	c, err := client.FromInstalled(l.Config())
+	return err == nil && removed(c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, nil))
+}
+
+func detachHint(host string, err error) string {
+	return fmt.Sprintf("The queue still lists this computer (%v). To take it off: myce detach %s", err, shortName(host))
+}
+
+// drainAttached is drain for a computer with its own credential, which can
+// ask only about itself. Once its access is gone there is nothing to wait for.
+func drainAttached(ctx context.Context, c *client.Client, host string, now bool, stdout io.Writer) error {
+	asked := ctx
+	if now {
+		var cancel context.CancelFunc
+		asked, cancel = context.WithTimeout(ctx, goodbye)
+		defer cancel()
+	}
+	waiting, err := c.Leave(asked, host, now)
+	var api *contract.APIError
+	switch {
+	case removed(err), errors.As(err, &api) && api.Status == http.StatusNotFound:
+		return nil
+	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+		return nil // the queue is out of reach: it moves the work itself once this computer is silent
+	case err != nil:
+		return err
+	}
+	if waiting {
+		fmt.Fprintln(stdout, waitingForJob)
+	}
+	for {
+		var me AttachedSelf
+		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); removed(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if me.Running == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // AttachedSelf is GET /api/attach/self: only the asking machine's own facts.
@@ -733,10 +864,14 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Writer) (addr, pin string, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type result struct{ addr, pin string }
+	type result struct {
+		addr, pin string
+		err       error
+	}
 	won := make(chan result, 1)
 	var mu sync.Mutex
 	pins := map[string]bool{}
+	left := newGuesses(anyKey)
 	try := func(origin string) {
 		_, pin, err := dialPin(ctx, origin)
 		if err != nil {
@@ -750,10 +885,16 @@ func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Wri
 			return
 		}
 		for ctx.Err() == nil {
-			err := pairAt(ctx, origin, pin, k, stdout)
+			err := left.refill()
 			if err == nil {
+				err = pairAt(ctx, origin, pin, k, stdout, left)
+				if errors.Is(err, errNoGuesses) {
+					continue
+				}
+			}
+			if err == nil || errors.Is(err, errUnattended) {
 				select {
-				case won <- result{origin, pin}:
+				case won <- result{origin, pin, err}:
 				default:
 				}
 				return
@@ -788,10 +929,68 @@ func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Wri
 	}
 	select {
 	case r := <-won:
-		return r.addr, r.pin, nil
+		return r.addr, r.pin, r.err
 	case <-ctx.Done():
 		return "", "", ctx.Err()
 	}
+}
+
+// guesses bounds how many codes queues may try here before someone at this
+// computer says to go on. A queue that answers a code gets one guess at it,
+// and anything on the network can announce itself as a queue, so without a
+// limit it could keep guessing. It is shared by every queue being tried.
+type guesses struct {
+	mu   sync.Mutex
+	left int
+	ask  func() error
+}
+
+// maxGuesses allows a mistyped code or two. All three together find a code
+// about 3 times in a million.
+const maxGuesses = 3
+
+var (
+	errNoGuesses  = errors.New("too many codes were tried")
+	errUnattended = errors.New("too many wrong codes were tried, and nobody is at this computer to go on. Run myce attach again")
+)
+
+func newGuesses(ask func() error) *guesses { return &guesses{left: maxGuesses, ask: ask} }
+
+// spend takes one guess, before it is answered.
+func (g *guesses) spend() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.left == 0 {
+		return false
+	}
+	g.left--
+	return true
+}
+
+// refill waits for a key once every guess is used.
+func (g *guesses) refill() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.left > 0 {
+		return nil
+	}
+	if err := g.ask(); err != nil {
+		return errUnattended
+	}
+	g.left = maxGuesses
+	return nil
+}
+
+// anyKey asks at the terminal itself: stdin may be the install script.
+func anyKey() error {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer tty.Close()
+	fmt.Fprintf(tty, "\n%d wrong codes were tried. If that wasn't you, something on this network may be guessing.\nPress Enter for a new code, or Ctrl-C to stop. ", maxGuesses)
+	_, err = bufio.NewReader(tty).ReadString('\n')
+	return err
 }
 
 func dialPin(ctx context.Context, origin string) (net.Addr, string, error) {
@@ -837,7 +1036,7 @@ func postJSON(ctx context.Context, hc *http.Client, url string, in, out any) err
 }
 
 // pairAt shows one code and runs one exchange with the queue at origin.
-func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer) error {
+func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer, left *guesses) error {
 	n, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
 	if err != nil {
 		return err
@@ -873,6 +1072,9 @@ func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer) 
 		case req.KE2 != nil:
 			return p.proven(out.KE3)
 		case !out.Wait:
+			if !left.spend() {
+				return errNoGuesses
+			}
 			if req.KE2, err = p.answer(out.KE1); err != nil {
 				return err
 			}

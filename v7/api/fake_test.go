@@ -40,6 +40,7 @@ type fakeQueue struct {
 	subs        []chan contract.Event
 	after       []uint64 // the sequence each Events call resumed from
 	submitted   []contract.SubmitRequest
+	running     map[string][]contract.AttemptRef
 }
 
 func newFake() *fakeQueue {
@@ -241,7 +242,7 @@ func (f *fakeQueue) SetHostOff(ctx context.Context, r contract.HostOff) (contrac
 }
 
 func (f *fakeQueue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
-	return contract.HostState{Machine: machine, Quiescent: true}, f.enter("HostState")
+	return contract.HostState{Machine: machine, Quiescent: len(f.running[machine]) == 0, Running: f.running[machine]}, f.enter("HostState")
 }
 
 func (f *fakeQueue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
