@@ -896,7 +896,10 @@ launch without a separate round trip.
    twice as long after each failure in a row, up to 32 minutes. A launch that works, or a new
    worker session, release or inventory fingerprint, clears the delay. The
    hold names the failed operation and last completed step. Other routes can
-   take the same job.
+   take the same job. A sidecar that isn't ready within its timeout, or exits
+   before it is, follows this rule and counts as a loss. The third such
+   attempt in a row fails the job with `sidecar_failed`. A sidecar that can't
+   be executed fails it at once, like the command.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across
