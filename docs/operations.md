@@ -1192,6 +1192,23 @@ isolated queue and compare job, attempt and ledger records. Fence the old
 authority and reconcile worker custody and external files before exposing a
 disaster recovery queue to workers.
 
+### Schedule backups of a plain queue
+
+A queue kept in plain SQLite rows uses the same `queue-backup.json`, NAS copy
+allowance and health report. It publishes `queue-backup.db`. Each pass copies
+one committed state to a file beside `queue.db`, checks every page and row
+there, then copies it to the mount and checks that copy before replacing the
+previous backup. Allow local space for one copy of the database, and space on
+the mount for the previous backup and the new one. A pass refuses to replace a
+backup of another queue or a newer one.
+
+To restore, stop the queue, move the damaged `queue.db`, `queue.db-wal` and
+`queue.db-shm` aside and run `myce queue restore-backup BACKUP_FILE QUEUE_DIR`
+with absolute paths. The command refuses a directory that still holds a
+database, and publishes the restored one only after checking it. Decisions made
+after the backup are lost: reconcile worker custody and external files before
+exposing the queue to workers.
+
 ### Compact at a planned restart
 
 Use a fresh verified backup to build a prepared member with the restore
