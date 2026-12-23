@@ -192,10 +192,13 @@ func (w *worker) hold(a *attempt, frozen bool) {
 		defer w.mu.Unlock()
 		if err != nil {
 			log.Printf("worker: %v: held=%t: %v", a.ref, frozen, err)
-			if frozen && a.frozen {
-				w.setHeld(a, false)
+			if frozen {
+				if a.frozen {
+					w.setHeld(a, false)
+				}
+				return
 			}
-			return
+			// The tree runs again even if its priority could not be raised.
 		}
 		if frozen {
 			w.meter.Memory.Relief = time.Since(began)

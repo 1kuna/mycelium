@@ -1677,7 +1677,10 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000, MemorySources: a.MemorySources,
+		OOMScoreAdj: 1000,
+	}
+	if !q.legacyPlacement {
+		l.MemorySources = a.MemorySources
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil

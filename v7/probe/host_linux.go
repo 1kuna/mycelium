@@ -41,11 +41,22 @@ func meminfo() (map[string]uint64, error) {
 }
 
 func totalRAM() (uint64, error) {
-	m, err := meminfo()
-	return m["MemTotal"], err
+	p, err := hostMemory()
+	return p.CapacityBytes, err
 }
 
 func hostMemory() (contract.Pool, error) {
+	host, err := machineMemory()
+	if dir := bound(); err == nil && dir != "" {
+		if p, ok := boundMemory(dir); ok && p.CapacityBytes < host.CapacityBytes {
+			p.FreeBytes = min(p.FreeBytes, host.FreeBytes)
+			return p, nil
+		}
+	}
+	return host, err
+}
+
+func machineMemory() (contract.Pool, error) {
 	m, err := meminfo()
 	if err != nil {
 		return contract.Pool{}, err
@@ -60,22 +71,31 @@ func hostMemory() (contract.Pool, error) {
 		ReclaimableBytes: avail - min(avail, m["MemFree"])}, nil
 }
 
+// readCPU adds up the processors this worker may use.
 func readCPU() (uint64, uint64, error) {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0, 0, err
 	}
-	line, _, _ := strings.Cut(string(data), "\n")
-	f := strings.Fields(line)
-	if len(f) < 9 || f[0] != "cpu" {
+	mine := ours()
+	var busy, total uint64
+	for line := range strings.Lines(string(data)) {
+		f := strings.Fields(line)
+		if len(f) < 9 || !strings.HasPrefix(f[0], "cpu") || !mine(f[0]) {
+			continue
+		}
+		n := make([]uint64, 8)
+		for i := range n {
+			n[i], _ = strconv.ParseUint(f[i+1], 10, 64)
+		}
+		used := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
+		busy += used
+		total += used + n[3] + n[4] // idle iowait
+	}
+	if total == 0 {
 		return 0, 0, errors.New("probe: malformed /proc/stat")
 	}
-	n := make([]uint64, 8)
-	for i := range n {
-		n[i], _ = strconv.ParseUint(f[i+1], 10, 64)
-	}
-	busy := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
-	return busy, busy + n[3] + n[4], nil            // + idle iowait
+	return busy, total, nil
 }
 
 func diskBytes() uint64 { return runtime.HostDiskBytes() }
@@ -334,7 +354,11 @@ func ownerSignals() owner {
 // pressureTotals reads one /proc/pressure file: seconds some task, and every
 // task that could run, have waited since boot.
 func pressureTotals(resource string) (some, full *float64) {
-	data, err := os.ReadFile("/proc/pressure/" + resource)
+	path := "/proc/pressure/" + resource
+	if dir := bound(); dir != "" {
+		path = filepath.Join(dir, resource+".pressure")
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil
 	}
@@ -370,9 +394,10 @@ func waitedForCPU() *float64 {
 	if err != nil {
 		return nil
 	}
+	mine := ours()
 	total, found := 0.0, false
 	for line := range strings.Lines(string(data)) {
-		if f := strings.Fields(line); len(f) >= 10 && strings.HasPrefix(f[0], "cpu") {
+		if f := strings.Fields(line); len(f) >= 10 && strings.HasPrefix(f[0], "cpu") && mine(f[0]) {
 			ns, err := strconv.ParseUint(f[8], 10, 64)
 			if err != nil {
 				return nil
@@ -387,6 +412,12 @@ func waitedForCPU() *float64 {
 }
 
 func swappedOut() uint64 {
+	if dir := bound(); dir != "" {
+		stat := boundStat(dir)
+		if pages, ok := stat["pswpout"]; ok {
+			return pages * uint64(os.Getpagesize())
+		}
+	}
 	data, err := os.ReadFile("/proc/vmstat")
 	if err != nil {
 		return 0
@@ -417,7 +448,11 @@ const (
 // unprivileged window (2 s). The average and total also count brief stalls
 // that occur with ample RAM.
 func openPressure() pressureReading {
-	f, err := os.OpenFile("/proc/pressure/memory", os.O_RDWR|unix.O_NONBLOCK, 0)
+	path := "/proc/pressure/memory"
+	if dir := bound(); dir != "" {
+		path = filepath.Join(dir, "memory.pressure")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return pressureReading{}
 	}
