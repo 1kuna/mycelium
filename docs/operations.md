@@ -1451,8 +1451,10 @@ queue checks its own database in the background once it serves. The empty file
 `queue.db.checked` carries the time of the last full check. Background checks
 and backups rest at least as long as they work, and end when the queue stops.
 If any check fails, the queue stops, logs what is damaged and records it in
-`queue.db.damaged`. While that file exists, each start checks the whole
-database before serving and refuses to serve if it is still damaged. Restore a
+`queue.db.damaged`. While that file exists, a start checks the whole database
+before serving and refuses to serve if it is still damaged. The service manager
+keeps starting the queue, and each start logs the damage, but reads the
+database again only if the file has changed or an hour has passed. Restore a
 backup as described below. The next start removes the record once the database
 passes.
 
@@ -1475,8 +1477,10 @@ The queue starts at its old size, and logs why, whenever a copy might not be
 complete: after a crash, while `queue.db.damaged` exists, if a table has no
 index to count its rows by, or while another process reads the database. It also
 does so without free space for twice the rows kept. Damage found by the rebuild
-is handled as described above. An interrupted rebuild leaves the old database
-untouched, and the next start after a clean stop tries again.
+is handled as described above. An interrupted or failed rebuild leaves the old database
+untouched and `queue.db.shrink-tried` beside it. Starts within the next hour
+serve at the old size. A later start after a clean stop tries again; remove
+that file to try sooner.
 
 If `queue.db` is a symlink, all these files are beside the database it points
 to. A link to a missing file refuses to start.

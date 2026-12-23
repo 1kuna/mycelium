@@ -23,6 +23,10 @@ var shrinkAbove int64 = 1 << 30
 // keptSuffix names the file a rebuild replaced.
 const keptSuffix = ".before-shrink"
 
+// triedSuffix names the file that marks a rebuild that has not succeeded. It
+// spares the next starts from repeating one that fails or kills the process.
+const triedSuffix = ".shrink-tried"
+
 // shrink rebuilds a closed database that is mostly waste: pages nothing uses,
 // and change log rows of releases that stored whole rows there. It copies
 // every other row, checked against its checksum, to a new file and replaces
@@ -64,6 +68,12 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 			}
 			return false, err
 		}
+	}
+	tried := path + triedSuffix
+	if mark, err := os.Stat(tried); err == nil && diskClock.Now().Sub(mark.ModTime()) < tryAgain {
+		// It may have met damage before it ended, so this start must not count
+		// on an earlier check.
+		return false, fmt.Errorf("an earlier rebuild did not finish (%s)", tried)
 	}
 	start := diskClock.Now()
 	old, err := sqlitePath(path)
@@ -114,6 +124,9 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 	}
 	log.Printf("queue: rebuilding the database: about %d of its %d MiB are waste", waste>>20, size>>20)
 
+	if err := localfs.WriteDurable(tried, []byte("a rebuild began and has not succeeded\n")); err != nil {
+		return false, err
+	}
 	defer func() { err = errors.Join(err, RemoveCopy(next)) }() // renamed when done
 	if err := createPrivate(next); err != nil {
 		return false, err
@@ -166,6 +179,9 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 	}
 	if err := errors.Join(localfs.SyncParent(kept), localfs.RenameDurable(next, path)); err != nil {
 		return false, err
+	}
+	if err := os.Remove(tried); err != nil {
+		log.Printf("queue: cannot remove the mark of an unfinished rebuild: %v", err)
 	}
 	log.Printf("queue: rebuilt the database in %s: %d MiB, was %d; the old file stays until the new one has passed a full check", diskClock.Now().Sub(start).Round(time.Millisecond), info.Size()>>20, size>>20)
 	return true, nil

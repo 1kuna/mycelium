@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/startup"
 )
 
 // bloated is a queue database as releases left it that logged whole rows.
@@ -272,12 +273,10 @@ func TestShrinkRefusesADamagedPage(t *testing.T) {
 			t.Run(name+" "+state, func(t *testing.T) {
 				path := bloatedPages(t)
 				damageJobs(t, path, damage)
-				if state == "clean" {
-					if done, err := shrink(t.Context(), path); done || !errors.Is(err, ErrCorrupt) {
-						t.Fatalf("shrink: %v %v", done, err)
+				if state != "clean" {
+					if err := os.WriteFile(path+state, []byte("x"), 0o600); err != nil {
+						t.Fatal(err)
 					}
-				} else if err := os.WriteFile(path+state, []byte("x"), 0o600); err != nil {
-					t.Fatal(err)
 				}
 				for range 2 {
 					if _, err := Open(path, contract.SystemClock{}); !errors.Is(err, ErrCorrupt) {
@@ -490,6 +489,9 @@ func TestShrinkKeepsForeignTables(t *testing.T) {
 		if done, err := shrink(t.Context(), path); done || err == nil || errors.Is(err, ErrCorrupt) {
 			t.Fatalf("%s: shrink: %v %v", name, done, err)
 		}
+		if err := os.Remove(path + triedSuffix); err != nil {
+			t.Fatal(err)
+		}
 		direct(t, path, "DROP TABLE "+name)
 	}
 	was := dump()
@@ -534,6 +536,8 @@ func TestShrinkBehindASymlink(t *testing.T) {
 	if d, err := Open(link, contract.SystemClock{}); err == nil {
 		d.Close()
 		t.Error("made an empty queue behind a link to a missing one")
+	} else if startup.Passing(err) {
+		t.Errorf("a start would wait for ever: %v", err)
 	}
 }
 
@@ -558,5 +562,61 @@ func TestShrinkLeavesADatabaseThatIsBeingRead(t *testing.T) {
 	}
 	if err := errors.Join(d.Verify(t.Context()), d.Close()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The service manager starts a failed queue again within seconds, for ever.
+func TestStartsDoNotRepeatLongWork(t *testing.T) {
+	path := bloatedPages(t)
+	sound, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damageJobs(t, path, loseLeaf)
+	refused := func(again bool) {
+		t.Helper()
+		_, err := Open(path, contract.SystemClock{})
+		if !errors.Is(err, ErrCorrupt) || startup.Passing(err) || strings.Contains(err.Error(), "unchanged since") != again {
+			t.Fatalf("want a refusal without a check: %v, got %v", again, err)
+		}
+	}
+	age := func(suffix string) {
+		t.Helper()
+		if err := os.Chtimes(path+suffix, time.Time{}, time.Now().Add(-tryAgain)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused(false)
+	refused(true)
+	refused(true)
+	age(damagedSuffix) // the disk may have recovered
+	refused(false)
+	refused(true)
+	if err := os.WriteFile(path, sound, 0o600); err != nil { // restored
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + damagedSuffix); err != nil {
+		t.Fatal(err)
+	}
+	// A rebuild that killed its process left its mark.
+	if err := os.WriteFile(path+triedSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := shrink(t.Context(), path); done || err == nil {
+		t.Fatalf("a start would trust the last check after an unfinished rebuild: %v %v", done, err)
+	}
+	for _, small := range []bool{false, false, true} {
+		if small {
+			age(triedSuffix)
+		}
+		if err := openTest(t, path).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Size() < 1<<20 != small {
+			t.Fatalf("rebuilt: %v, want %v: %v", info.Size() < 1<<20, small, err)
+		}
+	}
+	if found, err := exists(path + triedSuffix); err != nil || found {
+		t.Fatalf("the mark stayed after a rebuild: %v", err)
 	}
 }

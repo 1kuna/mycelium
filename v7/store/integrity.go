@@ -28,10 +28,18 @@ var (
 	// ErrCorrupt means the database holds bytes the queue never wrote.
 	// Every later read and write returns it: a queue that guessed around a
 	// damaged row could run work twice.
-	ErrCorrupt = errors.New("store: queue database is corrupt; restore it from a backup")
+	ErrCorrupt error = damageError("store: queue database is corrupt; restore it from a backup")
 	// ErrInUse means another process already runs this queue.
 	ErrInUse = errors.New("store: another process is using this queue database")
 )
+
+type damageError string
+
+func (e damageError) Error() string { return string(e) }
+
+// Lasting tells a start not to wait for damage to pass (see startup.Passing),
+// even if a disk error revealed it.
+func (damageError) Lasting() bool { return true }
 
 // SQLite's integrity_check covers the shape of the file, never the content
 // of a row. row_sum covers a row's table, key, data and index columns. It
@@ -141,6 +149,47 @@ func corrupt(err error) error {
 // database is sound, for example after a restore.
 const damagedSuffix = ".damaged"
 
+// tryAgain is how long a start does not repeat long work on the database that
+// failed or never finished. The service manager starts a failed queue again
+// within seconds, without end.
+const tryAgain = time.Hour
+
+// refuseAgain returns the damage an earlier start found if this is still the
+// same file. After tryAgain it is checked again, because a disk can recover.
+func refuseAgain(path string) error {
+	mark, err := os.Stat(path + damagedSuffix)
+	if err != nil || diskClock.Now().Sub(mark.ModTime()) >= tryAgain {
+		return nil
+	}
+	found, err := os.ReadFile(path + damagedSuffix)
+	if err != nil {
+		return nil
+	}
+	file, err := fileState(path)
+	if err != nil || !bytes.HasSuffix(found, []byte(file)) {
+		return nil
+	}
+	return fmt.Errorf("%w (found %s ago and unchanged since): %s", ErrCorrupt, diskClock.Now().Sub(mark.ModTime()).Round(time.Second), bytes.TrimSpace(bytes.TrimSuffix(found, []byte(file))))
+}
+
+// recordRefusal records the damage a start found and the file it found it in.
+// The database must be closed: closing can change the file.
+func recordRefusal(path string, found error) error {
+	file, err := fileState(path)
+	if err != nil {
+		return err
+	}
+	return localfs.WriteDurable(path+damagedSuffix, []byte(found.Error()+"\n"+file))
+}
+
+func fileState(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("a start checked this file: %d bytes, changed %s\n", info.Size(), info.ModTime().UTC().Format(time.RFC3339Nano)), nil
+}
+
 // uncleanSuffix names the file that records a crash. Opening the database
 // folds in the WAL, which is the only other trace of one, so without this file
 // a start that is stopped during its check would let the next one skip it.
@@ -191,12 +240,17 @@ func (d *DB) Verify(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	return d.check(unreadable(err))
+}
+
+// unreadable marks a disk error during a check as damage: part of the database
+// can no longer be read at all.
+func unreadable(err error) error {
 	var native *sqlite.Error
-	if errors.As(err, &native) && native.Code()&0xff == sqlite3.SQLITE_IOERR {
-		// Part of the database can no longer be read at all.
-		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
+	if errors.As(err, &native) && native.Code()&0xff == sqlite3.SQLITE_IOERR && !errors.Is(err, ErrCorrupt) {
+		return fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
-	return d.check(err)
+	return err
 }
 
 // checker opens a connection for checks alone. One statement of a check can
@@ -265,7 +319,7 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 		}
 		start, size := diskClock.Now(), info.Size()>>20
 		log.Printf("queue: the last process did not close the database, so its %d MiB are checked before serving: about %s on a disk that reads 180 MiB/s", size, time.Duration(size/180+1)*time.Second)
-		if err := d.check(structure(ctx, d.r, "quick_check(1)")); err != nil {
+		if err := d.check(unreadable(structure(ctx, d.r, "quick_check(1)"))); err != nil {
 			return false, err
 		}
 		if err := os.Remove(d.path + uncleanSuffix); err != nil {

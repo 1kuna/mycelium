@@ -169,7 +169,8 @@ type DB struct {
 // process has open. Every read checks the rows it meets. A full check takes
 // seconds for each GiB, so it runs beside the queue, unless it or a backup's
 // check passed lately, and closes Damaged if it finds something. Only after a
-// crash, or once damage was found, does a check come before serving.
+// crash, or once damage was found, does a check come before serving. A file that
+// failed one is refused without another until it changes or an hour has passed.
 func Open(path string, clock contract.Clock) (*DB, error) {
 	// SQLite keeps its files beside the real database, and a rebuild replaces
 	// it: neither may meet a symlink instead.
@@ -183,14 +184,30 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseAgain(path); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	d, err := openLocked(path, clock)
+	if err = corrupt(err); err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			err = errors.Join(err, recordRefusal(path, err))
+		}
+		lock.Close()
+		return nil, err
+	}
+	d.lock = lock
+	return d, nil
+}
+
+// openLocked is Open while the caller holds the lock and keeps it on failure.
+func openLocked(path string, clock contract.Clock) (*DB, error) {
 	name, err := sqlitePath(path)
 	if err != nil {
-		lock.Close()
 		return nil, err
 	}
 	// SQLite would let everyone read a database it creates.
 	if err := createPrivate(path); err != nil && !errors.Is(err, os.ErrExist) {
-		lock.Close()
 		return nil, err
 	}
 	ctx, stop := context.WithCancel(context.Background())
@@ -202,27 +219,23 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 	}
 	if err != nil {
 		stop()
-		lock.Close()
 		return nil, err
 	}
 	_, unproven := shrink(ctx, path)
 	if err := unproven; err != nil {
 		log.Printf("queue: the database keeps its size: %v", err)
 		if errors.Is(err, ErrCorrupt) {
-			if err := recordDamage(path, err); err != nil {
+			if failed := recordDamage(path, err); failed != nil {
 				stop()
-				lock.Close()
-				return nil, err
+				return nil, errors.Join(err, failed)
 			}
 		}
 	}
 	d, err := openDatabase(name, nil, clock, standalone)
 	if err != nil {
 		stop()
-		lock.Close()
 		return nil, err
 	}
-	d.lock = lock
 	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
