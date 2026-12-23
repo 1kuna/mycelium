@@ -349,7 +349,7 @@ func Run(w *World, clair int) *Score {
 	slices.SortStableFunc(order, func(a, b *state) int { return cmp.Compare(a.At, b.At) })
 	left := len(s.js)
 	idleSince := 0.0 // nothing running and nothing due: work no machine will ever take
-	for steps := 0; left > 0 && steps < 2_000_000; steps++ {
+	for steps := 0; left > 0 && steps < 100_000+50*len(s.js); steps++ {
 		// arrivals
 		for arrival < len(order) && order[arrival].At <= s.now {
 			s.live = append(s.live, order[arrival])
@@ -481,8 +481,8 @@ func Run(w *World, clair int) *Score {
 		}
 		s.now = next
 	}
-	if left > 0 && s.score.Stuck == 0 {
-		s.score.Stuck = left
+	if left > 0 && s.score.Stuck == 0 { // out of steps with work left: going round in circles
+		s.score.Stuck, s.score.Livelock = left, true
 	}
 	s.finish()
 	return s.score

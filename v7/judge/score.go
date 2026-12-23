@@ -26,6 +26,7 @@ type Score struct {
 	Moved                              int     // stops that kept their progress
 	MovedHours                         float64 // the progress they kept
 	RefusedWhy                         map[string]float64
+	Livelock                           bool // decisions went on and on without finishing the work
 	TrialStops, TrialKills             int
 	Trials, Pauses                     int
 	TrialHours                         float64
@@ -219,7 +220,7 @@ func (c *Score) String() string {
 	f("  why", "%s", table(c.Reasons, 6, false))
 	f("waited", "%.1f h (%s)", c.Wait, table(c.WaitBy, 6, false))
 	f("production", "%d jobs, half within %.0f s, 95%% within %.0f s, worst %.0f s", len(c.Production), pick(c.Production, .5), pick(c.Production, .95), pick(c.Production, 1))
-	f("everything done", "%.2f h, %d done, %d never", c.Finish/3600, c.Done, c.Stuck)
+	f("everything done", "%.2f h, %d done, %d never%s", c.Finish/3600, c.Done, c.Stuck, map[bool]string{true: ", GOING IN CIRCLES"}[c.Livelock])
 	f("thrown away", "%.1f h (%s)", c.Lost, table(c.LostWhy, 5, false))
 	f("kept", "%d stops kept %.1f h of progress; %d trials took %.1f machine-hours (%d stopped, %d out of memory); %d pauses", c.Moved, c.MovedHours, c.Trials, c.TrialHours, c.TrialStops, c.TrialKills, c.Pauses)
 	f("thrash", "%d stops, %d memory kills, most starts for one job %d, bad orders %d %s", c.Stops, c.Kills, c.MaxTries, c.Refused, table(c.RefusedWhy, 4, false))
