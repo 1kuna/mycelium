@@ -372,13 +372,13 @@ func (q *Queue) load(tx *store.Tx) error {
 	for _, j := range q.jobs {
 		// Released attempts leave the live ledger. Restore a pending
 		// handoff once, while loading the queue, from the last grant.
-		if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+		if (j.PlannedStops > 0 || j.Checkpoint != nil) && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
 			var a store.Attempt
 			id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			j.YieldTo = yieldedTo(&a)
+			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
 		}
 		var parent *store.Job
 		if j.Parent != "" {

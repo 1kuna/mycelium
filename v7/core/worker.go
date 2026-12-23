@@ -871,7 +871,6 @@ func (w *txn) withdrawStop(a *store.Attempt) {
 	a.WorkerStop, a.WorkerStopAt, a.WorkerStopGrace, a.WorkerSaveProgress = "", time.Time{}, 0, contract.SaveProgress{}
 	if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
 		j = w.job(j.ID)
-		j.CarryTo = ""
 		if j.State == contract.StateStopping {
 			j.State = contract.StateRunning
 		}
@@ -1269,9 +1268,6 @@ func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, c contract.Checkin, caus
 	// ledger for replicated replay and any intervening pause or cancellation.
 	if j := w.jobOr(a.Ref.Job); !q.legacyPlacement && j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateQueued {
 		w.note(j.ID, "grant withdrawn before delivery: "+why)
-		if wa.Unsent && wa.Carried { // it never got there, so that is still where it is going
-			w.job(j.ID).CarryTo = wa.Machine
-		}
 	}
 }
 

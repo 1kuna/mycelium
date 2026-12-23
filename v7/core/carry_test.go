@@ -118,15 +118,15 @@ func TestWhereAFrozenProgramResumes(t *testing.T) {
 func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
 	e := newEnv(t)
 	id := e.submit(movable()).ID
-	ref := e.start("b", "s1")
-	r := running(ref)
+	from := e.start("b", "s1")
+	r := running(from)
 	r.CanMove = contract.MoveProgram
 	e.checkin("b", "s1", r)
 	e.checkin("a", "s1")
-	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, To: "a"})
+	e.planner.stop(contract.Stop{Ref: from, Cause: contract.StopMove, Save: true, To: "a"})
 	e.tick()
 	e.checkin("b", "s1", r)
-	if err := e.complete("b", "s1", ref, false, contract.OutcomePlanned, nil); err != nil {
+	if err := e.complete("b", "s1", from, false, contract.OutcomePlanned, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.tick()
@@ -148,6 +148,19 @@ func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
 	if v := e.viewOf(id); v.State != contract.StateQueued || v.CarryTo != "a" {
 		t.Fatalf("after the grant was taken back: %s, going to %q", v.State, v.CarryTo)
 	}
+	blob := ref(1)
+	e.blobs.add(blob)
+	j := e.stored(id)
+	j.Checkpoint = &store.Checkpoint{Generation: 1, Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
+		Files: contract.FileManifest{"generation-1/" + contract.CheckpointProgramFile: blob}}
+	if err := e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if v := e.viewOf(id); v.CarryTo != "a" {
+		t.Fatalf("after a restart, going to %q", v.CarryTo)
+	}
+	e.checkin("a", "s1")
 	e.tick()
 	if d := full(30 << 30); d == nil {
 		t.Fatal("never carried on")
