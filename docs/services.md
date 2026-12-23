@@ -721,8 +721,9 @@ one copy. The gateway adds a second when turns have waited, with every ready
 engine full, for as long as loading one takes. A burst that clears sooner
 loads nothing. Each further engine needs another wait that long. An added
 engine ranks below all other work and stops none of it. It must fit beside
-current work and every waiting job that could run on that machine, with room
-left on each card such a job could use. The queue builds the engine's Python
+current work and every waiting job that could start on that machine without a
+person acting first, with room left on each card such a job could use. Jobs
+waiting for another job, a project limit or a launch retry count too. The queue builds the engine's Python
 environment first if the machine lacks it. The gateway withdraws the engine if the burst ends before it
 starts. It counts as idle like any other engine. Set `--idle-seconds` once on the gateway to change the idle window
 for every alias. Clients share the loaded engine automatically.
@@ -744,8 +745,8 @@ tested and leave it listed. The gateway gives the queue the whole list and
 submits the one the queue names: the soonest to serve, counting the wait for
 room and the measured load. While a load is waiting, refused at launch or on a
 machine that stopped answering, later requests ask again. A machine that refused
-to launch a recipe isn't offered that recipe again until its worker restarts or
-changes. If the queue names a
+to launch a recipe is offered it again after a minute, then twice as long after
+each refusal in a row, up to 32 minutes. If the queue names a
 sooner place, the gateway submits that and then drops the stuck load. It leaves
 out a backend whose load failed for as long as a load takes, doubling with
 each failure in a row, unless no other is left. Give the gateway exclusive

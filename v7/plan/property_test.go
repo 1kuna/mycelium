@@ -86,27 +86,48 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 // An added engine is never what keeps a waiting job from starting, whichever
 // running work ends first. Replay generated fleets, end their work in random
 // order, and after each end check that nothing more could start without it.
+// It never gives way to a job that a person must act on first.
 func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
 	r := rand.New(rand.NewPCG(32, 49))
-	loaded, refused := 0, 0
-	for i := range 4000 {
+	loaded, refused, retried, second, pairs := 0, 0, 0, 0, 0
+	for i := range 2000 {
 		var nodes []contract.MachineView
 		for m := range 1 + r.IntN(3) {
+			id := fmt.Sprintf("m%d", m)
+			if r.IntN(4) == 0 {
+				nodes = append(nodes, mac(id, 8<<r.IntN(2), 32<<r.IntN(2)))
+				continue
+			}
 			var cards []card
 			for k := range r.IntN(4) {
 				cards = append(cards, card{fmt.Sprintf("cuda:%d", k), "cuda", 48})
 			}
-			nodes = append(nodes, node(fmt.Sprintf("m%d", m), 8<<r.IntN(3), 64<<r.IntN(2), cards...))
+			nodes = append(nodes, node(id, 8<<r.IntN(3), 64<<r.IntN(2), cards...))
 		}
 		some := func(id string) contract.JobView {
-			j := cpuJob(id, 1+r.IntN(12), uint64(4+r.IntN(60)))
-			if r.IntN(3) > 0 {
-				j = cardJob(id, "cuda", 1+r.IntN(4)/3, 1+r.IntN(6), uint64(4+r.IntN(40)), uint64(4+r.IntN(44)))
+			variant := func() contract.JobView {
+				switch r.IntN(4) {
+				case 0:
+					return cpuJob(id, 1+r.IntN(12), uint64(4+r.IntN(60)))
+				case 1:
+					return metalJob(id, 1+r.IntN(6), uint64(4+r.IntN(40)))
+				}
+				j := cardJob(id, "cuda", 1, 1+r.IntN(6), uint64(4+r.IntN(40)), uint64(4+r.IntN(44)))
+				if r.IntN(3) == 0 { // split over two cards
+					j.Variants[0].Shardable, j.Variants[0].FirstRunDevice = true, uint64(52+r.IntN(36))*gb
+				}
+				return j
 			}
-			j.Variants[0].Exclusive = r.IntN(4) == 0
+			j := variant()
+			if r.IntN(2) == 0 {
+				j.Variants = append(j.Variants, variant().Variants...)
+			}
+			for v := range j.Variants {
+				j.Variants[v].Exclusive = r.IntN(4) == 0
+			}
 			return j
 		}
-		f := &replay{nodes: nodes, on: map[string]contract.Start{}}
+		f := &replay{nodes: nodes, on: map[string]contract.Start{}, now: t0}
 		for k := range 1 + r.IntN(8) {
 			j := some(fmt.Sprintf("busy%d", k))
 			j.PinHost = nodes[r.IntN(len(nodes))].ID
@@ -117,39 +138,99 @@ func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
 		order := slices.Clone(f.jobs)
 		r.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
 
+		// The operator turns off cards that nothing uses.
+		for k := range nodes {
+			m := &nodes[k]
+			for _, d := range m.Inventory.Devices {
+				busy := slices.ContainsFunc(order, func(j contract.JobView) bool {
+					return f.on[j.ID].Machine == m.ID && slices.Contains(f.on[j.ID].Devices, d.ID)
+				})
+				if !busy && r.IntN(5) == 0 {
+					m.DevicesOff = map[string]string{d.ID: "off-limits"}
+				}
+			}
+		}
+		if r.IntN(4) == 0 {
+			f.limits = map[string]int{"limited": r.IntN(3)}
+		}
 		for k := range 1 + r.IntN(3) {
 			j := some(fmt.Sprintf("waiting%d", k))
 			if r.IntN(4) == 0 {
 				j.PinHost = nodes[r.IntN(len(nodes))].ID
 			}
+			if r.IntN(3) == 0 {
+				j.Project = "limited"
+			}
+			if len(order) > 0 && r.IntN(6) == 0 {
+				j.Ready, j.Upstream = false, order[r.IntN(len(order))].ID
+			}
+			j.LaunchFailures = map[string]map[string]contract.LaunchFailure{}
+			for _, m := range nodes {
+				j.LaunchFailures[m.ID] = map[string]contract.LaunchFailure{}
+				for _, v := range j.Variants {
+					failure := contract.LaunchFailure{Fingerprint: "fp", Detail: "refused"}
+					switch r.IntN(8) {
+					case 0:
+						failure.Unsupported = true
+					case 1, 2:
+						until := t0.Add(time.Duration(1+r.IntN(4)) * time.Minute)
+						failure.Until = &until
+					default:
+						continue
+					}
+					j.LaunchFailures[m.ID][contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))] = failure
+				}
+			}
 			f.jobs = append(f.jobs, j)
 		}
 		engine := cardJob("engine", "cuda", 1, 1+r.IntN(4), uint64(1+r.IntN(20)), uint64(4+r.IntN(44)))
+		if r.IntN(4) == 0 {
+			engine = metalJob("engine", 1+r.IntN(4), uint64(1+r.IntN(20)))
+		}
 		engine.Class, engine.Preemptible, engine.Replica, engine.Spare = "interactive", true, true, true
 		engine.Variants[0].Exclusive = r.IntN(2) == 0
 		f.jobs = append(f.jobs, engine)
-		for step := range len(order) + 1 {
-			if step > 0 {
-				f.end(order[step-1].ID)
+		// Each step a minute passes. Retry times come due, then work ends.
+		for step := range 5 + len(order) {
+			f.now = t0.Add(time.Duration(step) * time.Minute)
+			if step >= 5 {
+				f.end(order[step-5].ID)
 			}
-			if strings.Contains(f.settle(t)["engine"].Detail, "kept for") {
+			waits := f.settle(t)
+			if _, waiter, kept := strings.Cut(waits["engine"].Detail, "kept for "); kept {
 				refused++
+				if k := slices.IndexFunc(f.jobs, func(j contract.JobView) bool { return j.ID == waiter }); f.needsPerson(f.jobs[k], waits["engine"].Machine) {
+					t.Fatalf("fleet %d, step %d: %s keeps room on %s it can't use until a person acts", i, step, waiter, waits["engine"].Machine)
+				}
 			}
-			without := &replay{nodes: nodes, jobs: slices.Clone(f.jobs), on: maps.Clone(f.on)}
+			without := &replay{nodes: nodes, jobs: slices.Clone(f.jobs), on: maps.Clone(f.on), now: f.now, limits: f.limits}
 			without.end("engine")
 			without.settle(t)
-			for id := range without.on {
+			for id, st := range without.on {
 				if f.on[id].Job == "" {
-					t.Fatalf("fleet %d, after %d ends: the engine on %s keeps %s from starting", i, step, f.on["engine"].Machine, id)
+					t.Fatalf("fleet %d, step %d: the engine on %s keeps %s from starting", i, step, f.on["engine"].Machine, id)
+				}
+				if strings.HasPrefix(id, "waiting") && st.Variant > 0 {
+					second++
+				}
+				if len(st.Devices) > 1 {
+					pairs++
 				}
 			}
 		}
 		if f.on["engine"].Job != "" {
 			loaded++
 		}
+		for _, j := range f.jobs {
+			for _, failure := range j.LaunchFailures[f.on[j.ID].Machine] {
+				if failure.Until != nil {
+					retried++
+				}
+			}
+		}
 	}
-	t.Logf("the engine loaded in %d fleets and gave way %d times", loaded, refused)
-	if loaded < 500 || refused < 500 {
+	t.Logf("the engine loaded in %d fleets and gave way %d times; %d jobs ran after a retry, plans ran %d second variants and %d card pairs", loaded, refused, retried, second, pairs)
+	if min(loaded, refused, retried, second, pairs) < 300 {
 		t.Fatal("generator too narrow")
 	}
 }
@@ -157,14 +238,37 @@ func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
 // replay carries a fleet from plan to plan. Work stays where it started until
 // end removes it.
 type replay struct {
-	nodes []contract.MachineView
-	jobs  []contract.JobView
-	on    map[string]contract.Start
+	nodes  []contract.MachineView
+	jobs   []contract.JobView
+	on     map[string]contract.Start
+	now    time.Time
+	limits map[string]int
 }
 
 func (f *replay) end(id string) {
 	delete(f.on, id)
 	f.jobs = slices.DeleteFunc(f.jobs, func(j contract.JobView) bool { return j.ID == id })
+	for k := range f.jobs {
+		f.jobs[k].Ready = f.jobs[k].Ready || f.jobs[k].Upstream == id
+	}
+}
+
+// needsPerson reports a job that no passing of time or ended work can start on machine.
+func (f *replay) needsPerson(j contract.JobView, machine string) bool {
+	if limit, ok := f.limits[j.Project]; ok && limit == 0 {
+		return true
+	}
+	m := f.nodes[slices.IndexFunc(f.nodes, func(m contract.MachineView) bool { return m.ID == machine })]
+	return !slices.ContainsFunc(j.Variants, func(v contract.Variant) bool {
+		var on uint64
+		for _, d := range m.Inventory.Devices {
+			if m.DevicesOff[d.ID] == "" {
+				on += d.MemoryBytes
+			}
+		}
+		return v.Target.OS == m.Inventory.Kind.OS && (v.Target.Platform != "metal" || m.DevicesOff["metal:0"] == "") && (v.Target.Platform != "cuda" || on >= v.FirstRunDevice) &&
+			!j.LaunchFailures[machine][contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))].Unsupported
+	})
 }
 
 // settle plans until nothing more starts and returns what still waits.
@@ -172,12 +276,20 @@ func (f *replay) settle(t *testing.T) map[string]contract.Reason {
 	t.Helper()
 	for {
 		s := snapshot(nil, slices.Clone(f.jobs)...)
+		s.Now, s.Policy.Limits = f.now, f.limits
 		for _, m := range f.nodes {
-			m.Sample.Pools = slices.Clone(m.Sample.Pools)
+			m.Sample.Pools, m.Sample.At = slices.Clone(m.Sample.Pools), f.now
 			m.Allowance = 5 * time.Second
 			for k := range s.Jobs {
 				if st, ok := f.on[s.Jobs[k].ID]; ok && st.Machine == m.ID {
-					run(&m, &s.Jobs[k], t0.Add(-time.Hour), st.Devices...)
+					j := s.Jobs[k]
+					j.Variants = slices.Clone(j.Variants[st.Variant:])
+					for _, d := range st.Devices {
+						j.Variants[0].FirstRunDevice = st.Expected[d]
+					}
+					run(&m, &j, t0.Add(-time.Hour), st.Devices...)
+					s.Jobs[k].State, s.Jobs[k].Running = j.State, j.Running
+					s.Jobs[k].Running.Variant, m.Running[len(m.Running)-1].Variant = st.Variant, st.Variant
 				}
 			}
 			s.Machines = append(s.Machines, m)
