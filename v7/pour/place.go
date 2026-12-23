@@ -165,7 +165,7 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 	var best *claim
 	soonest := now.finish - min(now.r.spread, now.finish/2)
 	for _, r := range routes {
-		if !r.open() || !r.known {
+		if home := j.v.Typed.Home(r.m.v.ID); !r.open() || !r.known && !(home && now.r.known) { // once away it would otherwise never be tried at home
 			continue
 		}
 		at, devs, ok := p.opening(r, true)

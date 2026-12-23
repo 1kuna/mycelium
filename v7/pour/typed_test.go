@@ -49,3 +49,34 @@ func TestOnlyCoresNoJobWantsAreSpare(t *testing.T) {
 		t.Fatalf("spare while jobs wait: %v", p.Spare)
 	}
 }
+
+// A run away includes fetching files over the network, so a slow one is no
+// reason to expect the command to be slow where it was typed.
+func TestASlowRunAwayDoesNotKeepACommandAway(t *testing.T) {
+	home, other := box("home", 16, 64, "linux"), box("other", 16, 64, "linux")
+	for _, m := range []*contract.MachineView{&home, &other} {
+		m.Inventory.Sandbox = []string{contract.SandboxGuest}
+	}
+	w := newWorld(home, other)
+	for _, id := range strings.Split("LMNOabcdefg", "") {
+		c := work(id, time.Second, 4, 1, "linux")
+		c.v.Typed = &contract.Typed{Call: id, Machine: "home"}
+		w.submit(c)
+	}
+	s := w.snapshot()
+	for i := range s.Jobs {
+		on, took := "home", 2*time.Second
+		switch id := s.Jobs[i].ID; {
+		case id == "a":
+			on, took = "other", 50*time.Second
+		case id < "a": // these fill it for a while
+			took = 30 * time.Second
+		}
+		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{{Machine: on}: {Duration: took, Spread: took / 10, Setup: 0, SaveTime: contract.Unknown, Success: 1, Samples: 1, Cores: 4}}
+	}
+	for _, st := range New().Plan(s).Starts {
+		if st.Job == "a" && st.Machine != "home" {
+			t.Fatalf("it went to %q again: %s", st.Machine, st.Why)
+		}
+	}
+}

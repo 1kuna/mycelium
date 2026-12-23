@@ -165,6 +165,9 @@ func (p *pass) takes(r *route) {
 	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
 	if !r.known {
 		r.run = cmp.Or(r.j.usual, p.typical.run)
+		if r.j.v.Typed.Home(r.m.v.ID) { // away it also fetched its files, which says little about here
+			r.run = min(r.run, p.typical.run)
+		}
 		if x := p.typical.slower[rebuiltKind(r.v)]; x > 0 {
 			r.run = time.Duration(float64(r.run) * x)
 		}
