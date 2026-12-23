@@ -90,7 +90,8 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
    membership changes. Acknowledge mutations and issue starts only after
    quorum commit and local apply. Payload bytes remain on independent shared
    storage outside Raft.
-8. **No timers in waits.** No cooldown, back-off or exclusion timer. A
+8. **No timers in waits.** The one exception is a start that failed on a
+   machine: that route backs off (§4.4) and the job can start elsewhere. A
    waiting job has one `contract.Reason`; Mycelium-owned reasons carry `By`
    from measurements; everything else names its owner and next action.
 
@@ -886,9 +887,9 @@ launch without a separate round trip.
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
-   A refusal to create attempt directories, record custody, or launch the
-   prepared attempt closes that route for a minute, then twice as long after
-   each failure in a row, up to 32 minutes. A launch that works, or a new
+   Any other host failure before the command starts, such as staging, a
+   package build or the launch itself, closes that route for a minute, then
+   twice as long after each failure in a row, up to 32 minutes. A launch that works, or a new
    worker session, release or inventory fingerprint, clears the delay. The
    hold names the failed operation and last completed step. Other routes can
    take the same job.
@@ -1062,8 +1063,8 @@ classification.
   production is never stopped for non-production; a job with no history
   places exactly by the tie order; idle slots are listed and classified.
 - Table tests for the 2026-12-07 stuck cases (#2829, #2832, #2843): a job that
-  failed on one machine runs on another, and with no timer reruns on the same
-  machine when it is the only one; a 71 GB build with 150 GB free above the
+  failed on one machine runs on another, and reruns on the same machine after
+  its retry delay when it is the only one; a 71 GB build with 150 GB free above the
   floor is not refused; device setup on an idle card beside sibling work
   starts; "can't run anywhere" is never scoped to one machine.
 - One case each: the tail rule (`faster_elsewhere`), the backfill upper
@@ -1622,7 +1623,7 @@ exclusive), and rewrite only `wire.go`'s worker double against the v7 worker
 protocol. Each assertion that names a retired mechanism (`host_avoidance`,
 hold kinds) is rewritten to the v7 reason code, with the change named in the
 test. Add the never-stuck scenarios: a failed route reruns on the only
-machine with no timer; an evicted environment becomes `preparing`; device
+machine after its retry delay; an evicted environment becomes `preparing`; device
 setup runs beside sibling work; every waiting job has a valid reason after
 every tick.
 
