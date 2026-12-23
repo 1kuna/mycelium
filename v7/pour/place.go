@@ -426,7 +426,8 @@ func (p *pass) bearable(c *claim) time.Duration {
 
 // honors checks that every claim still fits beside n when its time comes, in
 // order, if the work g marks is gone. Unless n is out by then it must also
-// leave each claim all the cores it uses.
+// leave each claim all the cores it uses, less what work under the claim
+// shares with it.
 func (m *machine) honors(n *hold, g gone) bool {
 	var kept []*hold
 	defer func() {
@@ -441,7 +442,8 @@ func (m *machine) honors(n *hold, g gone) bool {
 			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.back && c.outranks(h))
 		}
 		devs, ok := m.fit(&at, out)
-		if !ok || !out(n) && n.cores > 0 && m.spare(out) < min(c.r.cores, m.cores) {
+		others := func(h *hold) bool { return h == n || out(h) }
+		if !ok || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
 			return false
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
@@ -525,7 +527,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait := contract.Unknown
 	for _, r := range routes {
-		if !r.open() || r.m.setups <= 0 && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		if !r.open() || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			continue
 		}
 		if at, _, ok := p.opening(r, false); ok {
@@ -536,7 +538,10 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
-		fits := func() bool { // nothing is stopped for room j would only borrow
+		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
+			if r.m.launches(removed) <= 0 {
+				return false
+			}
 			c, ok := p.fits(r, removed)
 			return ok && !c.back
 		}
@@ -596,7 +601,20 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		if now.r != nil && gain <= best.cost+best.r.spread {
 			return false // starting now is as good
 		}
-		if gain <= best.cost && !slices.ContainsFunc(best.out, func(l leave) bool { return p.atOnce(j, l.h) }) {
+		// What gives way at once does so whatever it loses. The rest has to
+		// be worth it by itself, and between equals by more than the forecast
+		// may be out, or the next pass could want it back.
+		owed, unsure, asked := time.Duration(0), time.Duration(0), false
+		for _, l := range best.out {
+			if p.atOnce(j, l.h) {
+				continue
+			}
+			owed, asked = owed+l.cost, true
+			if l.h.tier == j.tier {
+				unsure = best.r.spread
+			}
+		}
+		if asked && gain <= owed+unsure {
 			return false
 		}
 		others := slices.DeleteFunc(slices.Clone(routes), func(r *route) bool { return r.m == best.r.m })

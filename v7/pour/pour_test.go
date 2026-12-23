@@ -1931,3 +1931,96 @@ func TestStallHoldsOnlyWhatWouldAddToIt(t *testing.T) {
 		})
 	}
 }
+
+// crowded is a machine whose every core has a small job on it that would
+// start over. Its reading of free cores says none, whatever has just left.
+func crowded(free uint64) *world {
+	w := newWorld(box("a", 16, 62, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32)))
+	w.machines[0].Sample.FreeCPUs, w.machines[0].Sample.Pools[0].FreeBytes = 0, (18*2+free)*gb
+	for i := range 18 {
+		j := work(fmt.Sprintf("small%02d", i), 20*time.Minute, 1, 2, "linux")
+		j.v.Preemptible, j.v.Variants[0].FirstRunHost, j.n = true, 2*gb, 1
+		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+			Expected: map[string]uint64{"ram": 2 * gb}, StartedAt: t0.Add(time.Duration(i-180) * time.Second)}
+		w.submit(j)
+	}
+	return w
+}
+
+func (w *world) production(id string, cores float64, run time.Duration, card bool) {
+	p := work(id, run, cores, 7, "linux")
+	if card {
+		onGPU(p, "xpu", 31).v.Variants[0].Exclusive = true
+	}
+	p.v.Class, p.v.Priority, p.v.Variants[0].FirstRunHost = "production", "urgent", 7*gb
+	w.seen[w.key(p, 0, "a")] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: cores, SaveTime: contract.Unknown}
+	w.peaks[fmt.Sprint(p.v.Work, "/", contract.VariantKey(p.v.Variants[0]))] = [2]uint64{p.ram, p.card}
+	w.submit(p)
+}
+
+// Production starts at once and shares cores with the work it outranks. Only
+// memory or a launch it lacks is worth stopping work for, and only as much as
+// lets it start.
+func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		free          uint64
+		cards         int
+		building      bool // which holds the only launch a busy worker has
+		starts, stops int
+	}{
+		"a short step shares cores":        {free: 12, starts: 1},
+		"two cards share cores":            {free: 30, cards: 2, starts: 2},
+		"memory for the second is cleared": {free: 12, cards: 2, starts: 2, stops: 1},
+		"cores for a launch are cleared":   {free: 30, cards: 1, building: true, starts: 1, stops: 4},
+	} {
+		w := crowded(c.free)
+		w.machines[0].PreparationHeld = c.building
+		if c.cards == 0 {
+			w.production("step", 0.4, 15*time.Second, false)
+		}
+		for i := range c.cards {
+			w.production(fmt.Sprint("card", i), 0.8, 5*time.Minute, true)
+		}
+		starts, stops := 0, 0
+		for range 8 { // the same few seconds, in which the reading has not caught up
+			busy := 0.0
+			for _, j := range w.jobs {
+				if j.on != nil {
+					busy += j.cores
+				}
+			}
+			if w.machines[0].SetupPermits = 4; c.building { // as its worker counts them
+				w.machines[0].SetupPermits = max(1, int(16-busy))
+			}
+			pl := New().Plan(w.snapshot())
+			w.obey(pl)
+			starts, stops = starts+len(pl.Starts), stops+len(pl.Stops)
+			for id, j := range w.jobs {
+				if j.v.Opening = pl.Openings[id]; j.on != nil && j.on.Stopping {
+					j.on, j.ended = nil, true
+				}
+			}
+			w.now = w.now.Add(time.Second)
+		}
+		if starts != c.starts || stops != c.stops {
+			t.Errorf("%s: %d starts and %d stops, want %d and %d", name, starts, stops, c.starts, c.stops)
+		}
+	}
+}
+
+// Work a machine ran out of memory under goes back only to a larger opening.
+func TestARefusalNeedsALargerOpening(t *testing.T) {
+	t.Parallel()
+	for free, starts := range map[uint64]int{11: 0, 20: 1} {
+		w := newWorld(box("a", 8, 32, "linux"))
+		w.machines[0].Sample.Pools[0].FreeBytes = free * gb
+		j := work("big", time.Hour, 1, 8, "linux")
+		j.v.Variants[0].FirstRunHost = 8 * gb
+		j.v.RAMRetries = map[string]contract.RAMRetry{"a": {Needs: 12 * gb}}
+		w.submit(j)
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != starts {
+			t.Errorf("%d GiB free: %d starts, want %d (%+v)", free, len(pl.Starts), starts, pl.Reasons["big"])
+		}
+	}
+}
