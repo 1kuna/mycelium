@@ -21,6 +21,7 @@ import (
 )
 
 func TestReturnedMemberPipeline(t *testing.T) {
+	t.Parallel()
 	t.Run("successful handoff", func(t *testing.T) {
 		testReturnedMemberPipeline(t, false)
 	})
@@ -30,6 +31,7 @@ func TestReturnedMemberPipeline(t *testing.T) {
 }
 
 func TestReturnedMemberPipelineMeasuredStaging(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
 	m, _ := open()
@@ -82,6 +84,7 @@ func previewSpec(t *testing.T, view contract.View, s contract.Spec) environment.
 }
 
 func TestReturnedMemberPipelineProductionRank(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
 	m, _ := open()

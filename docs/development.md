@@ -68,13 +68,16 @@ build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
-Local macOS runs of core, paged, shared, store, and worker each use one
-Go execution thread. A focused `go test -run '^TestName$'` shares a pool
-across checkouts, with one slot per six logical CPUs, at least one and at
-most three. Whole-package runs and the native release gate run exclusively.
-The release gate uses its own Go parallelism. Replay and crash fixtures
-inherit their parent's locks. A dedicated CI runner with `CI=true` uses the
-regular Go scheduler and package parallelism.
+Local macOS runs of core, paged, shared, store, and worker take one of the
+host's test lanes, one per three logical CPUs, shared across checkouts. A
+focused `go test -run '^TestName$'` uses one Go execution thread and a whole
+package uses three. Replay and crash fixtures inherit their parent's lane. A
+dedicated CI runner with `CI=true` uses the regular Go scheduler and package
+parallelism.
+
+Core tests run in parallel with `t.Parallel()`. Leave it out of a test that
+asserts a wall-clock limit, runs real members on the system clock, or starts a
+child process.
 
 Go tests on macOS and Linux keep their temporary files in one locked folder
 per process, `$TMPDIR/myce-test-UID/N`, removed on exit. The next run clears
@@ -82,54 +85,6 @@ folders whose process was killed and detaches any build volume still mounted
 there. On macOS it also clears `go-build` folders left by a killed Go command.
 A new package whose tests write files needs the same `TestMain` as its
 neighbours.
-
-### Lima gates VM disk
-
-For a native Linux gate in a checkout inside a running Lima VZ guest:
-
-```sh
-bash scripts/gate-vm-disk.sh INSTANCE --gate /guest/path/to/mycelium quick
-```
-
-This runs `scripts/gate.sh`, with its usual `quick [BASE]` or `full` arguments.
-The guest wrapper serializes cycles and maintenance. Its dedicated Go build
-cache is trimmed to 2 GiB between runs so the laptop's 15 GiB cache allowance
-doesn't accumulate inside the VM. Its dedicated Go module cache is cleared
-with `go clean -modcache` when downloads and extracted modules together exceed
-1 GiB. A measured gate module set was about 0.5 GiB. Both limits apply between
-runs. The active gate can use more space while compiling or fetching modules.
-Test scratch, including uv and pixi test caches, is removed by the native gate
-on exit. After the gate exits the wrapper discards unused guest blocks if
-the guest has no running containers. Keep using the wrapper for each cycle.
-The Linux dead-code check covers Linux-only files. Run the gate on macOS to
-check Darwin and shared declarations with the native SDK.
-
-Use the guest's weekly `fstrim.timer` for recurring discard. Verify it
-with `bash scripts/gate-vm-disk.sh INSTANCE`. If the timer is disabled,
-enable it in the guest with `sudo systemctl enable --now fstrim.timer`.
-On Lima's VZ backend the guest discards unused blocks from the sparse
-raw disk. The host's allocated size can fall after the command returns.
-Compare the script's host `du` and guest `df` readings. The image's
-advertised capacity is independent of its allocated size.
-
-For an idle maintenance window, reserve the guest so no new gates
-can start and wait for existing gates to finish. Then run:
-
-```sh
-bash scripts/gate-vm-disk.sh INSTANCE --trim
-```
-
-This locks the default and dedicated guest build caches, releases downloaded APT packages, and trims
-the guest root filesystem without stopping the VM. If gates use custom
-Go cache locations, pass the absolute paths of all their guest caches
-after `--trim`. The VZ driver owns the image throughout the trim.
-
-The native gate pulls no container images and leaves the guest's Docker
-stores alone. Use `docker system df` during the same idle window to inspect
-container growth. Use `docker image prune` for dangling images and
-`docker builder prune` for unused build cache when those categories grow.
-Use the package managers' cache commands for download caches, such as
-`uv cache prune`. Run the trim again after releasing guest cache bytes.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
@@ -159,6 +114,9 @@ or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
 For ad-hoc tests, use
 `myce run --entry mycelium-go-test -- -race ./v7/scenario -run '^TestRestart$'`.
+`mycelium-core-darwin` and `mycelium-core-linux` split the whole core suite
+across the fleet from a commit you haven't pushed. Add
+`--priority low --preemptible` for background runs.
 
 ## Main CI and release gates
 
@@ -167,7 +125,12 @@ For ad-hoc tests, use
 `build-volume` job runs the FUSE tests on a native Linux runner with
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
-volume. Run the full gate before a release batch. For deployment, use the
+volume. Pull requests split the core suite across four Linux runners. Each push
+to `main` splits the native macOS tests across five macOS runners and runs the
+largest supported jobs on Linux. A deploy reads those results instead of
+testing the commit again, and runs only the tests that need a real Mac. To run one shard, use
+`scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
+Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 
 ### Local merge proof

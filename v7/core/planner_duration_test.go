@@ -215,6 +215,7 @@ func (r *durationReport) compare(baseline replayHistory, runs []replayRun, openi
 }
 
 func TestReplayDurationCausality(t *testing.T) {
+	t.Parallel()
 	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 	run := func(job string, grant, end int) replayRun {
 		return replayRun{int64(grant), int64(end), v, contract.Observation{
@@ -270,6 +271,7 @@ func TestReplayDurationCausality(t *testing.T) {
 }
 
 func TestReplayDurationProjection(t *testing.T) {
+	t.Parallel()
 	source := newEnv(t)
 	// One result predates the window and has since been folded.
 	source.submit(spec("earlier"))

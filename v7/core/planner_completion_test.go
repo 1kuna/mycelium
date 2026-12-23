@@ -134,6 +134,7 @@ func (r *completionReport) read(v *paged.View, live replayCohort, start, end int
 }
 
 func TestReplayCompletion(t *testing.T) {
+	t.Parallel()
 	for _, partial := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
 			checkReplayCompletion(t, partial)
