@@ -1298,6 +1298,14 @@ func (s *custodyStep) decide() error {
 			if err := q.fenced("checkpoint", s.f.Generation, files); err != nil {
 				return err
 			}
+			// The save it replaces keeps its file list on a page of its own.
+			if j := q.jobs[report.Ref.Job]; j.Checkpoint.Whole() {
+				old := *j.Checkpoint
+				if old.Files, err = readFileRange(s.v, paged.Key{Space: paged.Checkpoint, Owner: jobs[j.ID].CheckpointRef}); err != nil {
+					return err
+				}
+				j.Checkpoint = &old
+			}
 			result, err = d.acceptCheckpoint(report, files)
 			if err != nil {
 				return err

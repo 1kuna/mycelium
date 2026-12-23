@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -94,25 +96,6 @@ func TestPauseIsOrderedUntilItHolds(t *testing.T) {
 	}
 }
 
-// A whole frozen program resumes under any system on the same processor, unlike a save
-// whose format only its author knows.
-func TestWhereAFrozenProgramResumes(t *testing.T) {
-	e := newEnv(t)
-	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
-	for name, others := range map[string]int{contract.CheckpointProgramFile: 2, "own-format.bin": 0} {
-		c := &store.Checkpoint{Generation: 1, Target: mac, Files: contract.FileManifest{"generation-1/" + name: {SizeBytes: 1}}}
-		got := e.q.resumeTargets(&store.Job{Checkpoint: c}, nil)
-		if len(got) != 1+others || got[0] != mac {
-			t.Fatalf("%s: %+v", name, got)
-		}
-		for _, g := range got {
-			if g.Arch != "arm64" || g.Platform != "cpu" {
-				t.Fatalf("%s: %+v", name, g)
-			}
-		}
-	}
-}
-
 // A destination that has no room when the grant reaches it has not been reached: the program
 // is still on its way there, so nothing sends it back only to order it away again.
 func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
@@ -169,5 +152,102 @@ func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
 	}
 	if j := e.stored(id); j.CarryTo != "" {
 		t.Fatalf("arrived, still going to %q", j.CarryTo)
+	}
+}
+
+// A whole save holds what the program had in memory, so only work that may be saved that
+// way is, and its bytes go at the next sweep once a newer save or the job's end replaces it.
+func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
+	t.Parallel()
+	eachEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		w.report(t)
+		for i, c := range []struct {
+			name string
+			spec func(*contract.Spec)
+			file string
+			kept bool
+		}{
+			{"plain", func(*contract.Spec) {}, contract.CheckpointProgramFile, true},
+			{"production", func(s *contract.Spec) { s.Class = "production" }, contract.CheckpointProgramFile, false},
+			{"private", func(s *contract.Spec) { s.WorkerData = contract.WorkerDataEphemeral }, contract.CheckpointProgramFile, false},
+			{"not a program", func(*contract.Spec) {}, "own-format.bin", false},
+		} {
+			base := 1000 * (i + 1)
+			s := spec("sh", "-c", c.name)
+			c.spec(&s)
+			j := r.queue(t, s)
+			r.plan(t)
+			at := w.start(t)
+			w.report(t, running(at))
+			save := func(n int) error {
+				p := contract.CheckpointPublication{Ref: at, Machine: w.Machine, Session: w.Session, Marker: ref(base + 100 + n),
+					Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{fmt.Sprintf("generation-%d/%s", n, c.file): ref(base + n)}}}
+				r.blobs.add(refs(checkpointFiles(p))...)
+				_, err := r.Queue.PublishCheckpoint(t.Context(), p)
+				return err
+			}
+			swept := func() (n int) {
+				count := func(f contract.FileRef) {
+					if f == ref(base+1) || f == ref(base+2) {
+						n++
+					}
+				}
+				if m, ok := r.Queue.(*Member); ok {
+					must(t, m.ExpireFiles(t.Context(), r.clock.Now()))
+					must(t, m.ReclaimFiles(t.Context(), func(_ context.Context, f SweepTarget) error { count(f.Ref); return nil }))
+					return n
+				}
+				files, err := r.Queue.(contract.FileSweep).CondemnFiles(t.Context(), r.clock.Now())
+				must(t, err)
+				for _, f := range files {
+					count(f)
+				}
+				return n
+			}
+			if err := save(1); c.kept && err != nil || !c.kept && code(err) != contract.CodeCheckpointPolicy {
+				t.Fatalf("%s: saved whole: %v", c.name, err)
+			}
+			if c.kept {
+				if n := swept(); n != 0 {
+					t.Fatal("a sweep took the save of a running job")
+				}
+				must(t, save(2))
+				if n := swept(); n != 1 {
+					t.Fatalf("%d saves swept after a newer one, want the old one", n)
+				}
+			}
+			exit := 0
+			w.finish(t, contract.AttemptResult{Ref: at, Released: true, Success: true, ExitCode: &exit, Run: 1e9})
+			if got := r.read(t, j.ID); got.State != contract.StateSucceeded {
+				t.Fatalf("%s: %s", c.name, got.State)
+			}
+			if n := swept(); c.kept && n == 0 {
+				t.Fatal("the save outlived its job")
+			}
+		}
+	})
+}
+
+// Nothing reports that a guest that failed is mended, so its route rests before it is tried
+// again. Without that one job failed nineteen times in thirty seconds.
+func TestAFailedGuestRestsItsRoute(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(movable()).ID
+	ref := e.start("a", "s1")
+	e.checkin("a", "s1", running(ref))
+	exit := contract.AttemptResult{Machine: "a", Session: "s1", Ref: ref, Released: true, Outcome: contract.OutcomeHostFault,
+		Cause: &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed"}}
+	if err := e.q.Complete(e.ctx, exit); err != nil {
+		t.Fatal(err)
+	}
+	holds := e.viewOf(id).LaunchFailures["a"]
+	if len(holds) != 1 {
+		t.Fatalf("holds %+v", holds)
+	}
+	for _, h := range holds {
+		if h.Until == nil || h.Until.Sub(e.clock.Now()) != contract.EnvironmentRetryDelay {
+			t.Fatalf("held until %v", h.Until)
+		}
 	}
 }

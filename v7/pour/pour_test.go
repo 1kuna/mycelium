@@ -835,6 +835,23 @@ func TestAddedEnginesGiveWay(t *testing.T) {
 	}
 }
 
+// A Linux job on a Mac is the same program with its own machine's files, so
+// it is placed there like anywhere else and nothing has to be proven first.
+func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("home", 4, 16, "linux"), box("mac", 10, 16, "darwin"))
+	mac := &w.machines[1].Inventory
+	mac.Lanes = []contract.ExecutionLane{{Kind: mac.Kind}, {Kind: w.machines[0].Inventory.Kind, From: "home", Sandbox: []string{contract.SandboxGuest}}}
+	w.submit(work("one", time.Hour, 4, 1, "linux"), work("two", time.Hour, 4, 1, "linux"))
+	on := map[string]bool{}
+	for _, s := range New().Plan(w.snapshot()).Starts {
+		on[s.Machine] = true
+	}
+	if !on["home"] || !on["mac"] {
+		t.Fatalf("two jobs run on %v, want both machines", on)
+	}
+}
+
 // An unproven form never carries a job's result. Work that comes back has it
 // tried on room nothing else wants, once, and real work takes that room at once.
 func TestUnprovenFormsAreOnlyTried(t *testing.T) {

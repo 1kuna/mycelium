@@ -225,12 +225,12 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 		v.Environment == nil && v.Extension == "" && !v.Sidecars
 }
 
-// SupportsReadOnlyCache reports whether the lane can deny job writes
-// to a shared package tree even for unsandboxed commands.
 // SandboxGuest marks a lane that can run a job in a guest of its own, and so
 // wake one that was frozen whole.
 const SandboxGuest = "guest"
 
+// SupportsReadOnlyCache reports whether the lane can deny job writes
+// to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
 	if l.From != "" {
 		return true // what a guest writes over its donor's files stays in the guest
