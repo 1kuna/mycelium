@@ -330,6 +330,7 @@ const (
 	RetainedPublicEnvironment  = "public_package_environment"
 	RetainedPublicDownloads    = "public_package_downloads"
 	RetainedProjectEnvironment = "project_package_environment"
+	RetainedSharedModels       = "shared_model_snapshots"
 )
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
