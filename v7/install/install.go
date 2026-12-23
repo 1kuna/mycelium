@@ -748,18 +748,52 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 
 const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
 
-// drain leaves and waits until the queue holds no attempt from this
-// machine, and no file it keeps is the only copy: removing its state then
-// loses nothing.
+// drain waits until no file this machine keeps is the only copy, then leaves
+// and waits until the queue holds no attempt from it: removing its state then
+// loses nothing. The files go first, since a worker that has left stops.
 func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now bool, stdout io.Writer) error {
 	// A computer whose owner already detached it has nothing to wait for.
 	ended := func(err error) bool { return cfg.Attached && removed(err) }
-	asked := ctx
-	if now {
-		var cancel context.CancelFunc
-		asked, cancel = context.WithTimeout(ctx, goodbye)
-		defer cancel()
+	// quick is for someone who won't wait for a queue that doesn't answer.
+	quick := func() (context.Context, context.CancelFunc) {
+		if now {
+			return context.WithTimeout(ctx, goodbye)
+		}
+		return context.WithCancel(ctx)
 	}
+	kept := keeps(cfg)
+	leaving := func() (left contract.LeavingReply, err error) {
+		if kept != "" {
+			asked, cancel := quick()
+			defer cancel()
+			err = c.Call(asked, http.MethodPost, "/api/files/leaving", contract.Leaving{Machine: cfg.Host}, &left)
+		}
+		return left, err
+	}
+	started, said := time.Now(), false
+	for kept != "" {
+		left, err := leaving()
+		if ended(err) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("can't tell whether the only copy of a file is here: %w. To go without those files, delete %s first", err, kept)
+		}
+		if left.Known && left.Only == 0 {
+			break
+		}
+		if left.Known && !left.Present || !left.Known && time.Since(started) > 4*contract.IdlePeriod {
+			return fmt.Errorf("files here may be the only copy, and this computer's worker isn't running to hand them over. Start it and run this again, or delete %s first to go without them", kept)
+		}
+		if left.Known && !said {
+			said = true
+			fmt.Fprintln(stdout, onlyCopies(left.Only))
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+	asked, cancel := quick()
+	defer cancel()
 	waiting, err := c.Leave(asked, cfg.Host, now)
 	var api *contract.APIError
 	switch {
@@ -767,12 +801,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		return nil
 	case errors.As(err, &api) && api.Status == http.StatusNotFound: // it never checked in
 	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
-		// The queue is out of reach. It moves the work itself once this
-		// computer is silent, but can't say which files are only here.
-		if dir := keeps(cfg); dir != "" {
-			return fmt.Errorf("the queue can't be reached to ask whether the only copy of a file is here: %w. To go without them, delete %s first", err, dir)
-		}
-		return nil
+		return nil // the queue is out of reach: it moves the work itself once this computer is silent
 	case err != nil:
 		return err
 	}
@@ -787,31 +816,15 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 			return err
 		}
 		if len(st.Running) == 0 {
-			break
+			return nil
+		}
+		if _, err := leaving(); err != nil && !ended(err) { // or its copies would count again
+			return err
 		}
 		if err := pause(ctx); err != nil {
 			return err
 		}
 	}
-	for said := false; keeps(cfg) != ""; {
-		var left contract.LeavingReply
-		if err := c.Call(ctx, http.MethodPost, "/api/files/leaving", contract.Leaving{Machine: cfg.Host}, &left); ended(err) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if left.Known && left.Only == 0 {
-			return nil
-		}
-		if left.Known && !said {
-			said = true
-			fmt.Fprintln(stdout, onlyCopies(left.Only))
-		}
-		if err := pause(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // keeps is a folder where this machine keeps files for the queue, or ""

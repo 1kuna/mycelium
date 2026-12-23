@@ -59,16 +59,19 @@ type HoldingsReply struct {
 
 // Leaving is POST /api/files/leaving: Machine is about to leave the fleet
 // for good. What it keeps stops counting as a copy, so others are made. It
-// asks every second until no file is left that only it keeps, and then goes.
+// asks every second until no file is left that only it keeps, and on until it
+// has gone.
 type Leaving struct {
 	Machine string `json:"machine"`
 }
 
-// LeavingReply says how many files only that machine keeps. Known is false
-// while the queue doesn't have the list of what it keeps.
+// LeavingReply says how many files only that machine keeps, by the last list
+// it sent. Known is false while the queue has no list, as just after it
+// restarts. Without Present nothing can be copied from the machine.
 type LeavingReply struct {
-	Known bool `json:"known"`
-	Only  int  `json:"only"`
+	Known   bool `json:"known"`
+	Present bool `json:"present"`
+	Only    int  `json:"only"`
 }
 
 // FileSuspects is POST /api/files/holders/SHA256: the machines a download

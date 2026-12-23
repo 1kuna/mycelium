@@ -352,8 +352,9 @@ func (x *index) leaving(h *holding, now time.Time) bool {
 
 // leave hears that machine is about to leave. Its copies stop counting at
 // once, so others are made, and it reports the files no other machine keeps
-// yet. known: the queue can say, because it has the machine's list.
-func (x *index) leave(machine string) (only []contract.FileRef, known bool) {
+// yet, from the last list it sent. known: the queue has that list. present:
+// the machine is still there to copy them from.
+func (x *index) leave(machine string) (only []contract.FileRef, known, present bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	now := x.now()
@@ -363,13 +364,13 @@ func (x *index) leave(machine string) (only []contract.FileRef, known bool) {
 	x.look(now)
 	x.nudge()
 	for name, h := range x.machines {
-		if name != machine && h.via != machine || !h.present {
+		if name != machine && h.via != machine {
 			continue
 		}
 		if h.unlisted || x.listing != nil {
-			return nil, false
+			return nil, false, h.present
 		}
-		known = known || name == machine
+		known, present = known || name == machine, present || h.present
 		for sha := range h.kept {
 			size, _ := x.file(sha)
 			if _, condemned := x.condemned[sha]; !condemned && !slices.ContainsFunc(x.holdersOf(sha, size, false, false), CopyHolder.counts) {
@@ -377,7 +378,7 @@ func (x *index) leave(machine string) (only []contract.FileRef, known bool) {
 			}
 		}
 	}
-	return only, known
+	return only, known, present
 }
 
 // hosts is every host a machine needs to be reachable.

@@ -266,7 +266,7 @@ func TestUninstallAttached(t *testing.T) {
 			l, _ := localLayout(root, "worker")
 			var mu sync.Mutex
 			var asked []string
-			only, kept := 0, filepath.Join(l.State(), "cache", "inputs", "kept", "x")
+			left, only, kept := false, 0, filepath.Join(l.State(), "cache", "inputs", "kept", "x")
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/ping" {
 					w.Write([]byte("{}"))
@@ -279,10 +279,14 @@ func TestUninstallAttached(t *testing.T) {
 				case detached:
 					apiError(w, 401, contract.CodeMachineRemoved, "removed")
 				case call == "POST /api/workers/m-1/leave":
+					if only < 3 {
+						t.Error("left while it still had the only copy: a worker that has left stops")
+					}
+					left = true
 					w.Write([]byte(`{"waiting_for_non_resumable":false}`))
 				case call == "GET /api/hosts/m-1/maintenance":
 					var st contract.HostState
-					if len(asked) < 3 {
+					if left { // still running, until it is asked again
 						st.Running = []contract.AttemptRef{{Job: "j", Attempt: 1}}
 					}
 					json.NewEncoder(w).Encode(st)
@@ -290,8 +294,9 @@ func TestUninstallAttached(t *testing.T) {
 					if _, err := os.Stat(kept); err != nil {
 						t.Error("the only copy was removed")
 					}
+					left = false
 					only++
-					json.NewEncoder(w).Encode(contract.LeavingReply{Known: only > 1, Only: max(0, 3-only)})
+					json.NewEncoder(w).Encode(contract.LeavingReply{Known: only > 1, Present: true, Only: max(0, 3-only)})
 				case call == "DELETE /api/attach/self":
 					w.Write([]byte("{}"))
 				default:
@@ -317,7 +322,7 @@ func TestUninstallAttached(t *testing.T) {
 			if last := asked[len(asked)-1]; !detached && last != "DELETE /api/attach/self" {
 				t.Errorf("kept its access at the queue: %v", asked)
 			}
-			if !detached && only != 3 {
+			if !detached && only != 4 {
 				t.Errorf("left after asking %d times, before its last file was copied", only)
 			}
 			filepath.WalkDir(root, func(path string, d os.DirEntry, _ error) error {
