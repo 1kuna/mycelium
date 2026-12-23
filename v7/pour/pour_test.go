@@ -2774,3 +2774,28 @@ func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {
 		}
 	}
 }
+
+// A job no machine can run says so, whatever could never be tried in its
+// place: a Mac too small for it, or a rebuilt form slower than waiting.
+func TestAFormThatCannotHelpIsNoHope(t *testing.T) {
+	t.Parallel()
+	for name, small := range map[string]bool{"too small": true, "no GPU it was written for": false} {
+		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 24, "darwin", gpu("metal:0", "metal", 16)))
+		if !small {
+			w = newWorld(box("mac", 8, 24, "darwin", gpu("metal:0", "metal", 16)))
+		}
+		mac := &w.machines[len(w.machines)-1]
+		mac.Inventory.Forms = []string{contract.FormGPU}
+		j := onGPU(work("train", time.Hour, 2, 4, "linux"), "cuda", 8)
+		if small {
+			j.v.Variants[0].MinHostBytes = 100 * gb
+		}
+		b := j.v.Variants[0]
+		b.Target, b.Form = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		j.v.Variants, j.run = append(j.v.Variants, b), append(j.run, time.Hour)
+		w.submit(j)
+		if r := New().Plan(w.snapshot()).Reasons["train"]; r.Code != contract.ReasonCantRunAnywhere {
+			t.Errorf("%s: %s, %s", name, r.Code, r.Detail)
+		}
+	}
+}

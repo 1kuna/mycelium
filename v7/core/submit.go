@@ -720,7 +720,7 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 	if len(findings) == 0 && s.EffectiveClass() == "production" {
 		form, source := q.upstream(w, a).rebuilt, p.ID
 		if p.Trial != nil || !p.State.Terminal() && a.Piece == "" {
-			form = cmp.Or(p.MadeRebuilt(), q.pieces[p.ID].rebuilt) // some of it is known before it ends
+			form = p.RebuiltIn(a.Outputs, q.pieces[p.ID].forms) // some of it is known before it ends
 		}
 		if p.Trial != nil {
 			source = p.Trial.Source

@@ -221,13 +221,47 @@ func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant st
 // in a form that needs checking, so none of it is ever here to stop.
 func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	q := w.q
-	for _, a := range q.attempts {
+	for id := range q.jobs {
+		if j := w.view(id); j != nil && j.FormSave != nil && j.FormSave.Form == variant && q.program(j) == program {
+			w.dropFormSave(w.job(id))
+		}
+	}
+	for id, a := range q.attempts {
 		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
-		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
 			variants[a.Variant].Form == nil || a.VariantKey != variant || q.program(j) != program {
 			continue
 		}
-		q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+		w.attempt(id).FormRefused = true // also when it is already stopping for something else
+		if a.Stop == nil {
+			q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+		}
+	}
+}
+
+// dropFormSave leaves j only what it saved as written.
+func (w *txn) dropFormSave(j *store.Job) {
+	w.see = append(w.see, append(refs(j.FormSave.Files), j.FormSave.Marker)...)
+	j.FormSave = nil
+}
+
+// dropFormSaves drops what rebuilt runs saved for jobs that may no longer run
+// that way: production waits for them, they failed there, or the queue was
+// told to rebuild nothing for that GPU.
+func (q *Queue) dropFormSaves(w *txn) {
+	var fed map[string]bool
+	for id := range q.jobs {
+		j := w.view(id)
+		if j == nil || j.FormSave == nil {
+			continue
+		}
+		if fed == nil {
+			fed = q.forProduction()
+		}
+		off := q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, j.FormSave.Target.Platform)
+		if off || q.asWritten(j, fed) != "" {
+			w.dropFormSave(w.job(id))
+		}
 	}
 }
 
@@ -292,7 +326,7 @@ func (q *Queue) forProduction() map[string]bool {
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
 	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
-		(a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
+		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
 }
 
 // stopForProduction sends back work that was already running rebuilt when a

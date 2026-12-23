@@ -437,8 +437,8 @@ func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
 	defer q.mu.Unlock()
 	var out []contract.FileRef
 	for _, j := range q.jobs {
-		if c := j.Checkpoint; c != nil && !j.State.Terminal() {
-			out = append(append(out, refs(c.Files)...), c.Marker)
+		if !j.State.Terminal() {
+			out = append(out, j.SavedFiles()...)
 		}
 	}
 	return out, nil
@@ -599,9 +599,7 @@ func (q *Queue) held() map[string]bool {
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}
-		if c := j.Checkpoint; c != nil {
-			hold(append(refs(c.Files), c.Marker))
-		}
+		hold(j.SavedFiles())
 	}
 	for _, out := range q.pieces {
 		hold(refs(out.files))

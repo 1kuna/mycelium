@@ -1407,7 +1407,9 @@ A release from before rebuilt forms counts a rebuilt program's crash against
 the job itself, which also fails production waiting for it. Before going back
 to one after `pour` has been in charge:
 
-1. Set `"rebuild_for": []` and restart the queue role.
+1. Set `"rebuild_for": []` and restart the queue role. That also drops every
+   checkpoint a rebuilt run saved, so those jobs go on from their last save as
+   written, or start over.
 2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
    such a job's `execution_target` names a GPU platform its spec doesn't ask for.
 3. Install the older release. It also lets production take a result that was

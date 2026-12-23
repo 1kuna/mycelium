@@ -223,7 +223,8 @@ producer, map its output names directly. Status shows `dependency.state`
 (`upstream_cancelled`). Expired producer outputs give `result_expired`.
 Production that asks for a result made in a [rebuilt form](scheduling.md#gpu-forms)
 or a trial gets `result_rebuilt`: run the producer again with `--platform` and a
-new key, and submit `after` that job.
+new key, and submit `after` that job. Of a fan-out, only the pieces it takes
+files from matter.
 
 ## Keyed submission and cancellation
 

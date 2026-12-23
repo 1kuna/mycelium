@@ -225,7 +225,7 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil || v.FormSave != nil {
 		return v.ID
 	}
 	var b strings.Builder
@@ -856,7 +856,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 // one ordered in its place gets its full time before a third is.
 func (p *pass) overdue(j *job) bool {
 	return slices.ContainsFunc(p.routes(j), func(r *route) bool {
-		return r.never == "" && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
+		return r.never == "" && !r.trial && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
 	})
 }
 
@@ -896,27 +896,37 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var best *claim
 	soonest := contract.Unknown
+	for _, r := range routes {
+		if r.never != "" || r.trial || r.block != nil {
+			continue
+		}
+		if at, devs, ok := p.opening(r, true); ok {
+			f := at.Sub(p.now) + r.m.queued[r.width > 0] + r.ready + r.run
+			if j.gathers(r) {
+				f /= 2
+			}
+			if f < soonest {
+				soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
+			}
+		}
+	}
 	var near *contract.Reason
 	var there *route
 	var never []string
 	for _, r := range routes {
+		if best != nil {
+			break
+		}
+		if r.never == "" && r.trial {
+			if r = p.price(j, r.vi, r.m); worse(r) {
+				continue // place left out the priced ones
+			}
+		}
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
 				never = append(never, r.never)
 			}
 			continue
-		}
-		if r.block == nil && !r.trial {
-			if at, devs, ok := p.opening(r, true); ok {
-				f := at.Sub(p.now) + r.m.queued[r.width > 0] + r.ready + r.run
-				if j.gathers(r) {
-					f /= 2
-				}
-				if f < soonest {
-					soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
-				}
-				continue
-			}
 		}
 		why := p.whyNot(r)
 		if near == nil || nearer(why, *near) {

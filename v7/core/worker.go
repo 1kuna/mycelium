@@ -766,8 +766,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.WorkerStopAt = w.now
 			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
 				wa.WorkerStopGrace = q.window(wa.Machine)
-				if j := w.jobOr(a.Ref.Job); j != nil && j.Checkpoint != nil && j.Checkpoint.SaveSeconds > 0 {
-					wa.WorkerStopGrace += time.Duration(j.Checkpoint.SaveSeconds * float64(time.Second))
+				if j := w.jobOr(a.Ref.Job); j != nil {
+					if c := j.SaveFor(a.VariantKey); c != nil && c.SaveSeconds > 0 {
+						wa.WorkerStopGrace += time.Duration(c.SaveSeconds * float64(time.Second))
+					}
 				}
 			}
 			wa.ReleaseBy = w.now.Add(wa.WorkerStopGrace + q.window(wa.Machine))
@@ -1528,7 +1530,11 @@ func checkpointFiles(p contract.CheckpointPublication) contract.FileManifest {
 
 func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract.CheckpointAck, bool) {
 	var accepted int64
-	if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
+	j, a := q.jobs[p.Ref.Job], q.attempts[store.AttemptID(p.Ref)]
+	if q.formWithdrawn(j, a) {
+		return contract.CheckpointAck{Generation: p.Checkpoint.Generation}, false // nothing will go on from it
+	}
+	if c := j.SaveFor(a.VariantKey); c != nil {
 		accepted = c.Generation
 	}
 	if p.Checkpoint.Generation <= accepted {
@@ -1542,8 +1548,13 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		a := w.attempt(store.AttemptID(p.Ref))
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)
-		j.Checkpoint = &store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
+		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
+		if !contract.WrittenKey(a.VariantKey) {
+			j.FormSave = &store.FormSave{Checkpoint: c, Form: a.VariantKey, Version: q.machineForms(a.Machine)}
+		} else if j.Checkpoint = &c; j.FormSave != nil && j.FormSave.Generation <= c.Generation {
+			w.dropFormSave(j)
+		}
 		w.see = append(w.see, refs(files)...)
 		return nil
 	})
@@ -1787,7 +1798,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
 	}
-	if c := j.Checkpoint; c != nil {
+	if c := j.SaveFor(a.VariantKey); c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}

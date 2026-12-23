@@ -994,7 +994,7 @@ func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPe
 	if why := hardwareRule(jv, v, m.v); why != "" {
 		return why, ""
 	}
-	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+	if !jv.Resumes(v, lane.Kind) {
 		return "its checkpoint can't resume on this target", ""
 	}
 	for _, t := range v.Tools {

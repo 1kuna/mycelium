@@ -57,9 +57,15 @@ never in another form, and the form is refused if that succeeds. Running out of
 time or memory says nothing about its answers, so then the form only rests for
 a while. Work whose result a production job is waiting for runs as written, and
 is sent back if it had started rebuilt, even if it finishes before it hears.
+A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
+written as written, and saves its own beside it, but a run as written goes on only
+from its own last save, or starts over. Rebuilt saves are dropped when the form is
+refused, when production comes to wait for the job, or when it has got as far as
+written.
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
-message says to run that job again with `--platform` and a new `--key`. Services and other work without an end
+message says to run that job again with `--platform` and a new `--key`. Each
+piece of a fan-out is judged alone. Services and other work without an end
 get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
 The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
 when added. `torch.compile` is ignored in a rebuilt form, in trials and in real
@@ -82,7 +88,8 @@ Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
 have needed, and after one is stopped for memory, by twice what that one had.
 Each later success of the kind halves that raise; for a rebuilt program only
-its own successes do. Production is sized only by its own runs. A rebuilt
+its own successes do. A rebuilt program gets at least what others of its kind
+needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
 program is not tried on a machine that lends less than it has needed, or no
 more than it ran out at.
 First trials have wide timing uncertainty. When verified routes can start

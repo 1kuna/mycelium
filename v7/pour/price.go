@@ -78,7 +78,8 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 }
 
 // unproven is the route of a rebuilt form that no job may take now, or nil
-// for any other. Only try has a use for it, and prices it when it does.
+// for any other. Only a trial, or the reason a job waits, has a use for its
+// price: they ask price.
 func (p *pass) unproven(j *job, vi int, m *machine) *route {
 	v := &j.v.Variants[vi]
 	if !rebuilt(v) {
@@ -87,7 +88,8 @@ func (p *pass) unproven(j *job, vi int, m *machine) *route {
 	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
 	case !ok:
-		r.never = "nothing is rebuilt for it here"
+		r.never, _ = p.never(r)
+		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
 		return r
 	case e.Refused == "" && e.FormLeft <= 0:
 		r.trial = true
@@ -244,10 +246,17 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
 	}
+	// What others of its kind needed in this very form: a job new to it learns
+	// from them, however much less it uses as written.
+	var kindHost, kindCard int64
 	if v.Form != nil && tried(r.est.HostSource) {
+		if kindHost = clamp(r.est.KindHost); tried(r.est.CardSource) && !v.Exclusive {
+			kindCard = clamp(r.est.KindCard)
+		}
 		p.sizeLike(r, lane)
 	}
 	r.ram = clamp(r.est.PeakHost)
+	written := r.ram
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; r.est.KindHost > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && clamp(r.est.KindHost) > r.ram) {
 		r.guessed, r.ram = true, clamp(r.est.KindHost) // others of its kind have needed this much
 	} else if unknown {
@@ -257,6 +266,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
+	}
+	if kindHost > r.ram {
+		r.guessed, r.ram = true, kindHost
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
@@ -270,8 +282,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:
-	case rebuilt(v) && most > clamp(r.est.KindPast) && r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)):
-		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess
+	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
+		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
 	case rebuilt(v):
 		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
@@ -316,6 +328,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		if total = cmp.Or(r.est.KindCard, uint64(p.typical.card[v.Target.Platform])); total == 0 || r.whole {
 			r.rest, total = true, 0
 		}
+	}
+	if !unified && kindCard > clamp(total) {
+		r.guessed, total = true, max(total, min(uint64(kindCard), slices.Max(caps)))
 	}
 	total = max(total, uint64(leastCard))
 	width, share := contract.DeviceWidth(caps, total, v.Shardable && !unified)
@@ -496,7 +511,7 @@ func (p *pass) never(r *route) (why, pending string) {
 			return "its measured machine or GPU changed", ""
 		}
 	}
-	if j.ResumeTargets != nil && !slices.ContainsFunc(j.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+	if !j.Resumes(v, lane.Kind) {
 		return "its checkpoint cannot resume on this system", ""
 	}
 	for _, t := range v.Tools {

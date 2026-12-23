@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
@@ -1059,6 +1061,21 @@ func TestProductionRefusesRebuiltResults(t *testing.T) {
 		whole := forProductionAfter(id, "")
 		whole.After.Outputs = map[string]string{"in.json": piece + "/out.json"}
 		refused(t, f, whole, id)
+		f.q.cfg.RebuildFor = []string{} // the other piece runs as written
+		f.succeed(t, f.home)
+		for range 5 {
+			f.round(t)
+		}
+		f.succeed(t, f.home)
+		if p := f.q.storedJob(id); p.State != contract.StateSucceeded {
+			t.Fatalf("setup: %+v", p)
+		}
+		refused(t, f, whole, id)
+		refused(t, f, forProductionAfter(id, piece), id)
+		written := map[string]string{"a": "b", "b": "a"}[piece]
+		whole.After.Outputs = map[string]string{"in.json": written + "/out.json"}
+		f.queue(t, whole)
+		f.queue(t, forProductionAfter(id, written))
 	})
 }
 
@@ -1093,5 +1110,302 @@ func TestNamingThePlatformKeepsTheKey(t *testing.T) {
 	s.OnlyPlatform = true
 	if again := f.queue(t, s); again.ID != first.ID {
 		t.Fatalf("%s, then %s", first.ID, again.ID)
+	}
+}
+
+// resumableRun is rebuiltRun for a job that saves checkpoints.
+func (f *formRig) resumableRun(t *testing.T) string {
+	t.Helper()
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	f.occupyHome(t)
+	s := spec("python", "a.py", "--seed", "1")
+	s.Outputs = map[string]string{"out.json": "results"}
+	s.Resumable, s.Preemptible, s.CheckpointPolicy = true, true, "local_files"
+	id := f.queue(t, s).ID
+	f.runsOn(t, f.macs[0], id)
+	return id
+}
+
+// runsOn waits a few rounds for job id to start on s.
+func (f *formRig) runsOn(t *testing.T, s *station, id string) *contract.Directive {
+	t.Helper()
+	for range 6 {
+		if d := f.live[s]; d != nil && d.Ref.Job == id && d.Launch.Trial == "" {
+			return d
+		}
+		f.round(t)
+	}
+	t.Fatalf("job %s doesn't run on %s: %+v", id, s.Machine, f.q.plan.Reasons[id])
+	return nil
+}
+
+// save publishes generation n from the run on s as its worker would.
+func (f *formRig) save(t *testing.T, s *station, n int64, portable bool) contract.CheckpointAck {
+	t.Helper()
+	dir := fmt.Sprintf("%s%d/", contract.CheckpointGenerationDir, n)
+	name := dir + "state.pt"
+	if portable {
+		name = dir + contract.CheckpointPortableFile
+	}
+	ack, err := f.q.PublishCheckpoint(t.Context(), contract.CheckpointPublication{Ref: f.live[s].Ref, Machine: s.Machine, Session: s.Session, SaveSeconds: 1,
+		Checkpoint: contract.FileCheckpoint{Generation: n, Files: contract.FileManifest{name: f.blobs.keep(fmt.Sprint("weights from ", s.Machine, n))["out.json"]}},
+		Marker:     f.blobs.keep(fmt.Sprint("marker from ", s.Machine, n))["out.json"]})
+	must(t, err)
+	return ack
+}
+
+// moved is a run stopped to go on later.
+var moved = contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopYield}
+
+func resumes(d *contract.Directive) int64 {
+	if d.Launch.Resume == nil {
+		return 0
+	}
+	return d.Launch.Resume.Generation
+}
+
+// Work sent back to run as written starts from nothing its rebuilt run saved,
+// and is not held to the machine that saved it.
+func TestAWithdrawnFormsSavesAreOut(t *testing.T) {
+	t.Parallel()
+	refuse := func(f *formRig) {
+		f.know(t, metalForm, contract.FormResult{Refused: "it gives a different answer there"})
+	}
+	for name, withdraw := range map[string]func(*formRig, string){
+		"refused": func(f *formRig, _ string) { refuse(f) },
+		"refused while it stopped for something else": func(f *formRig, id string) {
+			f.q.mu.Lock()
+			err := f.q.tx(func(w *txn) error {
+				f.q.applyStop(w, contract.Stop{Ref: f.live[f.macs[0]].Ref, Cause: contract.StopYield, Save: true})
+				return nil
+			})
+			f.q.mu.Unlock()
+			must(t, err)
+			refuse(f)
+		},
+		"production": func(f *formRig, id string) {
+			f.queue(t, forProductionAfter(id, ""))
+			f.plan(t)
+		},
+	} {
+		for _, portable := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, portable %t", name, portable), func(t *testing.T) {
+				f := newFormRig(t, 1)
+				id := f.resumableRun(t)
+				if !f.save(t, f.macs[0], 1, portable).Accepted {
+					t.Fatal("setup: not saved")
+				}
+				withdraw(f, id)
+				if ack := f.save(t, f.macs[0], 2, portable); ack.Accepted || ack.Generation != 2 { // the worker lets it be
+					t.Errorf("a late save: %+v", ack)
+				}
+				if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint != nil {
+					t.Errorf("still saved: %+v, %+v", j.FormSave, j.Checkpoint)
+				}
+				f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopForm})
+				f.succeed(t, f.home)
+				if d := f.runsOn(t, f.home, id); d.Launch.Resume != nil {
+					t.Errorf("it goes on from the rebuilt program's save: %+v", d.Launch.Resume)
+				}
+				f.succeed(t, f.home)
+				if j := f.q.storedJob(id); j.State != contract.StateSucceeded || j.MadeRebuilt() != "" {
+					t.Errorf("%s, rebuilt %q", j.State, j.MadeRebuilt())
+				}
+			})
+		}
+	}
+}
+
+// Each form goes on from its own save: a rebuilt run from where it was, or
+// from where the job got as written, and a run as written only from its own.
+func TestASaveBelongsToItsForm(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	id := f.resumableRun(t)
+	f.save(t, mac, 1, true)
+	f.end(t, mac, moved)
+	f.restart(t)
+	if n := resumes(f.runsOn(t, mac, id)); n != 1 {
+		t.Fatalf("rebuilt again it goes on from save %d", n)
+	}
+	f.save(t, mac, 2, true)
+	if held, err := f.q.LiveCheckpoints(); err != nil || len(held) != 2 {
+		t.Errorf("files kept for it: %+v, %v", held, err)
+	}
+
+	// Its machine is lost, and the GPU it was written for is free.
+	f.end(t, mac, moved)
+	off := func(s *station, off bool) {
+		_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: s.Machine, Off: off, Reason: "test"})
+		must(t, err)
+	}
+	off(mac, true)
+	f.succeed(t, f.home)
+	if n := resumes(f.runsOn(t, f.home, id)); n != 0 {
+		t.Fatalf("as written it goes on from save %d of its rebuilt run", n)
+	}
+	if !f.save(t, f.home, 1, true).Accepted {
+		t.Error("its first save as written was refused")
+	}
+	if j := f.q.jobs[id]; j.FormSave == nil || j.FormSave.Generation != 2 || j.Checkpoint == nil || j.Checkpoint.Generation != 1 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	}
+	// Once it is as far as its rebuilt run was, that save is of no more use.
+	f.save(t, f.home, 2, true)
+	if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint.Generation != 2 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	}
+
+	// A rebuilt run that goes on from a save as written is still rebuilt, and
+	// so are its saves.
+	f.end(t, f.home, moved)
+	off(f.home, true)
+	off(mac, false)
+	if n := resumes(f.runsOn(t, mac, id)); n != 2 {
+		t.Fatalf("rebuilt it goes on from save %d", n)
+	}
+	f.save(t, mac, 3, true)
+	if j := f.q.jobs[id]; j.FormSave == nil || j.FormSave.Generation != 3 || j.Checkpoint.Generation != 2 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	}
+	f.succeed(t, mac)
+	if j := f.q.storedJob(id); j.State != contract.StateSucceeded || j.MadeRebuilt() != metalForm {
+		t.Errorf("%s, rebuilt %q", j.State, j.MadeRebuilt())
+	}
+}
+
+// A job that gave up keeps its rebuilt save, but not one from another version
+// of the translation: nobody dropped it if that version was refused meanwhile.
+func TestAReopenedJobKeepsItsOwnVersionsSave(t *testing.T) {
+	t.Parallel()
+	for version, kept := range map[string]bool{anygpu.Version(): true, "earlier": false} {
+		f := newFormRig(t, 1)
+		id := f.resumableRun(t)
+		f.save(t, f.macs[0], 1, true)
+		f.end(t, f.macs[0], moved)
+		f.q.mu.Lock()
+		err := f.q.tx(func(w *txn) error {
+			j := w.job(id)
+			j.FormSave.Version = version
+			f.q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "")
+			return nil
+		})
+		f.q.mu.Unlock()
+		must(t, err)
+		_, err = f.q.Resume(t.Context(), id, contract.ResumeJobRequest{IfRevision: f.q.storedJob(id).PauseRevision})
+		must(t, err)
+		if got := f.q.jobs[id].FormSave != nil; got != kept {
+			t.Errorf("saved by version %q: kept %t", version, got)
+		}
+	}
+}
+
+// Rebuilding nothing for a GPU drops what was saved there.
+func TestTurningRebuildsOffDropsTheirSaves(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	id := f.resumableRun(t)
+	f.save(t, f.macs[0], 1, false)
+	f.cfg.RebuildFor = []string{}
+	f.restart(t)
+	f.end(t, f.macs[0], moved)
+	f.plan(t)
+	if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint != nil {
+		t.Errorf("still saved: %+v, %+v", j.FormSave, j.Checkpoint)
+	}
+	f.succeed(t, f.home)
+	if d := f.runsOn(t, f.home, id); d.Launch.Resume != nil {
+		t.Errorf("it goes on from %+v", d.Launch.Resume)
+	}
+}
+
+// A form that ran out of memory gets more next time, whichever job of its
+// kind tries it and however little that one uses as written.
+func TestATrialLearnsFromTheLastOne(t *testing.T) {
+	t.Parallel()
+	const gib = uint64(1) << 30
+	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	machine := func(id, platform string, kind contract.MachineKind, pools ...contract.Pool) contract.MachineView {
+		kind.Platforms = []string{"cpu", platform}
+		return contract.MachineView{ID: id, Session: "s", Role: "node", Fresh: true, Lending: true, Allowance: 5 * time.Second, SetupPermits: 4,
+			Inventory: contract.Inventory{Kind: kind, LogicalCPUs: 12, RAMBytes: 32 * gib, Chassis: "server", Fingerprint: "fp", Forms: []string{contract.FormGPU},
+				Devices: []contract.Device{{ID: platform + ":0", Platform: platform, MemoryBytes: 32 * gib, Unified: kind.MemoryLayout == "unified", Fingerprint: "f"}}},
+			Sample: contract.Sample{FreeCPUs: 12, Pools: append(pools, contract.Pool{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: 32 * gib})}}
+	}
+	home := machine("home", "cuda", contract.MachineKind{OS: "linux", Arch: "amd64", MemoryLayout: "discrete"}, contract.Pool{Name: "cuda:0", CapacityBytes: 32 * gib, FreeBytes: 32 * gib})
+	mac := machine("mac", "metal", contract.MachineKind{OS: "darwin", Arch: "arm64", MemoryLayout: "unified"})
+	ran := func(name string, m contract.MachineView, variant string, run time.Duration, outcome contract.Outcome, peak contract.PoolPeak) contract.Observation {
+		o := contract.Observation{Job: name, Work: contract.WorkKey("sibling:" + name), MemoryWork: contract.WorkKey("recipe:" + name), Program: "prog", Variant: variant, Machine: m.ID,
+			At: at, Platform: m.Inventory.Kind, Outcome: outcome, Run: run, CPUCores: 1, Peaks: map[string]contract.PoolPeak{"ram": peak}}
+		if m.ID == "home" {
+			o.Peaks["card"] = peak
+		}
+		return o
+	}
+	small := contract.PoolPeak{Bytes: gib / 2, Expected: gib, Clean: true}
+	for _, again := range []bool{true, false} { // the same jobs still wait, or each day brings new ones
+		seen := []contract.Observation{ran("long", home, "linux/amd64/cuda/1", 50*time.Minute, contract.OutcomeAccepted, small),
+			ran("short", home, "linux/amd64/cuda/1", 5*time.Minute, contract.OutcomeAccepted, small)}
+		var given []uint64
+		for try := range 5 {
+			at = at.Add(25 * time.Hour)
+			home.Sample.At, mac.Sample.At = at, at
+			s := contract.Snapshot{Now: at, Usage: map[string]float64{}, RebuildFor: []string{"metal"}, Machines: []contract.MachineView{home, mac}}
+			for _, name := range []string{"long", "short"} {
+				w := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1}
+				b := w
+				b.Target, b.Form = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+				id := name
+				if !again {
+					id = fmt.Sprint(name, try)
+				}
+				s.Jobs = append(s.Jobs, contract.JobView{ID: id, Project: "p", Class: "experiment", State: contract.StateQueued, Ready: true, Queued: at,
+					Work: contract.WorkKey("sibling:" + name), MemoryWork: contract.WorkKey("recipe:" + id), Program: "prog", Variants: []contract.Variant{w, b}})
+			}
+			fillEstimates(&s, learn.Build(nil, seen, at))
+			pl := pour.New().Plan(s)
+			if len(pl.Trials) != 1 {
+				t.Fatalf("try %d: %+v, %+v", try, pl.Trials, pl.Reasons)
+			}
+			got := pl.Trials[0].Expected["ram"]
+			if given = append(given, got>>30); got >= 6*gib {
+				break
+			}
+			i := slices.IndexFunc(s.Jobs, func(j contract.JobView) bool { return j.ID == pl.Trials[0].Job })
+			o := ran("trial", mac, "darwin/arm64/metal/1/gpu-from-cuda", time.Minute, contract.OutcomeJobFault, contract.PoolPeak{Bytes: got, Expected: got, OverE: true})
+			o.Work, o.MemoryWork = s.Jobs[i].Work, s.Jobs[i].MemoryWork
+			seen = append(seen, o)
+		}
+		if !slices.Equal(given, []uint64{1, 2, 4, 8}) {
+			t.Errorf("the same jobs %t: GiB given, one trial after another: %v", again, given)
+		}
+	}
+}
+
+// Jobs of one kind share the estimate of a form they may not use yet, but one
+// that has run in it keeps what it learned there.
+func TestAnUnprovenFormKeepsAJobsOwnHistory(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	kind := contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}, MemoryLayout: "unified"}
+	mac := contract.MachineView{ID: "mac", Role: "node", Fresh: true, Inventory: contract.Inventory{Kind: kind, LogicalCPUs: 8, RAMBytes: 32 << 30,
+		Devices: []contract.Device{{ID: "metal:0", Platform: "metal", MemoryBytes: 32 << 30, Unified: true}}, Forms: []string{contract.FormGPU}}}
+	form := contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1,
+		Form: &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}}
+	s := contract.Snapshot{Now: at, RebuildFor: []string{"metal"}, Machines: []contract.MachineView{mac}}
+	for _, name := range []string{"a", "b", "c"} {
+		s.Jobs = append(s.Jobs, contract.JobView{ID: name, State: contract.StateQueued, Ready: true, Program: "prog", Work: contract.WorkKey("work " + name),
+			MemoryWork: contract.WorkKey("recipe " + name), Variants: []contract.Variant{form}})
+	}
+	est := learn.Build(nil, []contract.Observation{{Job: "trial", Work: "work b", MemoryWork: "recipe b", Program: "prog", Variant: contract.VariantKeyOn(form, kind), Machine: "mac",
+		Platform: kind, At: at, Outcome: contract.OutcomeAccepted, Run: time.Hour, CPUCores: 3, Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 9 << 30, Expected: 10 << 30, Clean: true}}}}, at)
+	fillEstimates(&s, est)
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		got, want := j.Estimates[contract.RouteKey{Machine: "mac"}], est.Estimate(j.EstimateInput(nil), form, mac)
+		if got.PeakHost != want.PeakHost || got.Duration != want.Duration || got.Cores != want.Cores {
+			t.Errorf("%s: %+v, want %+v", j.ID, got, want)
+		}
 	}
 }

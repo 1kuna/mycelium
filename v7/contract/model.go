@@ -1075,6 +1075,9 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 // The job's own attempts outrank its work's.
 type Estimator interface {
 	Estimate(input EstimateInput, variant Variant, machine MachineView) Estimate
+	// Met reports whether this job, or one whose work or recipe is the same,
+	// ever ran in this form. The rest of its kind are estimated alike.
+	Met(input EstimateInput, variant Variant, machine MachineView) bool
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1284,8 +1287,9 @@ type JobView struct {
 	Resumable     bool
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	YieldTo       string            `json:"-"` // job this attempt yielded to, until the next grant
+	ResumeTargets []ExecutionTarget // where its last save as written may resume (resume_compatibility); nil: anywhere
+	FormSave      *FormSave         `json:",omitempty"` // a rebuilt form's own save, which that form goes on from instead
+	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason        *Reason               // set by core for paused / needs_you; planner keeps it
@@ -1307,6 +1311,21 @@ type JobView struct {
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
+}
+
+// FormSave says which rebuilt form left a save, and where it may resume it.
+type FormSave struct {
+	Form    string            // variant key
+	Targets []ExecutionTarget // nil: anywhere
+}
+
+// Resumes reports whether v could go on from its save on machines of kind k.
+func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
+	targets := j.ResumeTargets
+	if j.FormSave != nil && v.Form != nil && VariantKeyOn(*v, k) == j.FormSave.Form {
+		targets = j.FormSave.Targets
+	}
+	return targets == nil || slices.ContainsFunc(targets, func(t ExecutionTarget) bool { return t.On(k) == v.Target.On(k) })
 }
 
 // PinnedOff reports a placement field that keeps the job off this slot.

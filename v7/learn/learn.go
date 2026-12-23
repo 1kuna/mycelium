@@ -688,6 +688,22 @@ func (w *window) current() uint64 {
 	return w.e()
 }
 
+// Met reports whether anything was learned of this job itself in form v.
+func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m contract.MachineView) bool {
+	kind := m.Inventory.KindFor(v.Target)
+	vk := contract.VariantKeyOn(v, kind)
+	if e.Routes[jobKey(input.Job, vk, m.ID)] != nil || e.Routes[platformKey(input.Work, vk, kind.MemoryLayout)] != nil {
+		return true
+	}
+	fam := family(vk, kind.MemoryLayout)
+	for _, pool := range []string{"ram", "card"} {
+		if lookup(e.Windows, input.MemoryWork, fam, pool) != nil || lookup(e.Siblings, input.Work, fam, pool) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.

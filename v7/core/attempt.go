@@ -180,8 +180,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if formFault != "" && onlyRoom(a, cause) {
 		o.Outcome = asReported // what it used is still evidence of what it needs
 	}
-	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
-		o.SaveSeconds = j.Checkpoint.SaveSeconds
+	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
+		o.SaveSeconds = c.SaveSeconds
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
@@ -689,9 +689,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)
 	}
-	if j.Checkpoint != nil {
-		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
-	}
+	w.see = append(w.see, j.SavedFiles()...)
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		if a.Ref.Job == j.ID {
@@ -774,7 +772,7 @@ func (q *Queue) settleParent(w *txn, id string) {
 	// holds them for retention as its own: it settles on refs a piece's
 	// result verified and retention never let go of.
 	w.pieces[id] = out
-	p.Rebuilt = out.rebuilt
+	p.Rebuilt, p.RebuiltPieces = out.rebuilt, out.forms
 	q.settleFamily(w, p, pending, len(out.failed) != 0, out.files, out.failure)
 }
 
@@ -853,6 +851,7 @@ type accepted struct {
 	failed   []string            // piece keys of finished pieces that didn't succeed
 	findings map[string]string   // terminal error by piece key
 	rebuilt  string              // a form some of files were made in
+	forms    map[string]string   // the form each rebuilt piece was made in, by piece key
 }
 
 // pieceEnd is how one finished piece ended.
@@ -878,7 +877,7 @@ func (a accepted) clone() accepted {
 	maps.Copy(c.done, a.done)
 	maps.Copy(c.ends, a.ends)
 	maps.Copy(c.findings, a.findings)
-	c.n, c.ran, c.failed, c.rebuilt = a.n, a.ran, slices.Clone(a.failed), a.rebuilt
+	c.n, c.ran, c.failed, c.rebuilt, c.forms = a.n, a.ran, slices.Clone(a.failed), a.rebuilt, maps.Clone(a.forms)
 	return c
 }
 
@@ -925,7 +924,12 @@ func (a *accepted) count(c *store.Job) {
 	for name, ref := range c.Outputs {
 		a.files[c.Piece+"/"+name] = ref
 	}
-	a.rebuilt = cmp.Or(a.rebuilt, end.rebuilt)
+	if end.rebuilt != "" {
+		if a.forms == nil {
+			a.forms = map[string]string{}
+		}
+		a.rebuilt, a.forms[c.Piece] = end.rebuilt, end.rebuilt
+	}
 	a.n++
 }
 
@@ -1081,7 +1085,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 			return edge{waiting: true}
 		}
 		return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled,
-			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, rebuilt: p.MadeRebuilt(), kept: p.FinishedAt}
+			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, rebuilt: p.RebuiltIn(a.Outputs, p.RebuiltPieces), kept: p.FinishedAt}
 	}
 	// A piece's outputs stay held while its parent is live; once the parent
 	// finishes, from the piece's finish, or the parent's if it succeeded on

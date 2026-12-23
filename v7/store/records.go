@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -24,6 +26,9 @@ type Job struct {
 	FormWhy    string `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
 	FormBy     string `json:"form_by,omitempty"`     // version of the translation it failed under
 	Rebuilt    string `json:"rebuilt,omitempty"`     // variant key of the derived form its result was made in
+
+	// RebuiltPieces names the form each rebuilt piece of a fan-out was made in.
+	RebuiltPieces map[string]string `json:"rebuilt_pieces,omitempty"`
 
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
@@ -88,7 +93,8 @@ type Job struct {
 	PieceHolds  []contract.PieceHold `json:"piece_holds,omitempty"`
 
 	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
-	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation
+	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation of the job as written
+	FormSave   *FormSave                 `json:"form_save,omitempty"`  // a rebuilt form's own, ahead of Checkpoint
 	Parent     string                    `json:"parent,omitempty"`     // fan-out parent
 	Piece      string                    `json:"piece,omitempty"`      // piece key under Parent
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
@@ -125,6 +131,22 @@ func PieceHold(p *Job) *contract.JobPause {
 	return &h
 }
 
+// RebuiltIn is the form any of the taken outputs was made in or from, given
+// the forms its finished pieces were made in: a fan-out names each output
+// after its piece. Taking none in particular takes them all.
+func (j *Job) RebuiltIn(taken, pieces map[string]string) string {
+	if len(pieces) == 0 || len(taken) == 0 {
+		return j.MadeRebuilt()
+	}
+	for _, dest := range slices.Sorted(maps.Keys(taken)) {
+		piece, _, _ := strings.Cut(taken[dest], "/")
+		if form := pieces[piece]; form != "" {
+			return form
+		}
+	}
+	return ""
+}
+
 // Checkpoint is one accepted checkpoint generation and where it was written.
 type Checkpoint struct {
 	Generation  int64                    `json:"generation"`
@@ -135,6 +157,49 @@ type Checkpoint struct {
 	Attempt     int                      `json:"attempt"`
 	Machine     string                   `json:"machine,omitempty"`
 	At          time.Time                `json:"at"`
+}
+
+// FormSave is the newest save of a run in a rebuilt form. Only that form goes
+// on from it: a job run as written never sees it, and neither does a release
+// that knows no rebuilt forms.
+type FormSave struct {
+	Checkpoint
+	Form    string `json:"form"`              // the variant key that wrote it
+	Version string `json:"version,omitempty"` // the translation it ran under
+}
+
+// SaveFor is what a run of the given variant goes on from, nil for the start.
+func (j *Job) SaveFor(variant string) *Checkpoint {
+	if j.FormSave != nil && j.FormSave.Form == variant {
+		return &j.FormSave.Checkpoint
+	}
+	return j.Checkpoint
+}
+
+// NewestSave is the job's furthest save, whichever form wrote it.
+func (j *Job) NewestSave() *Checkpoint {
+	if j.FormSave != nil {
+		return &j.FormSave.Checkpoint
+	}
+	return j.Checkpoint
+}
+
+// SavedFiles are all the files the job may still go on from.
+func (j *Job) SavedFiles() []contract.FileRef {
+	var out []contract.FileRef
+	add := func(c *Checkpoint) {
+		for _, name := range slices.Sorted(maps.Keys(c.Files)) {
+			out = append(out, c.Files[name])
+		}
+		out = append(out, c.Marker)
+	}
+	if j.Checkpoint != nil {
+		add(j.Checkpoint)
+	}
+	if j.FormSave != nil {
+		add(&j.FormSave.Checkpoint)
+	}
+	return out
 }
 
 // AppProgress is an attempt's newest application progress report, kept in
@@ -225,7 +290,8 @@ type Attempt struct {
 
 	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
 
-	Replacement *ReplacementStop `json:"replacement,omitempty"` // placement hold survives changes to Stop
+	FormRefused bool             `json:"form_refused,omitempty"` // its rebuilt form was shown wrong while it ran
+	Replacement *ReplacementStop `json:"replacement,omitempty"`  // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
