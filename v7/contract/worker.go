@@ -718,6 +718,10 @@ const EnvironmentCacheMiss = "cache_miss"
 
 const CauseQualificationFailed = "qualification_failed"
 
+// CauseFormRefused is a fact about one derived form of a kind of work: it
+// can't run there. It is no fault of the job or the machine.
+const CauseFormRefused = "form_refused"
+
 const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
 
 const (
@@ -851,6 +855,7 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	Trial                 string          `json:"trial,omitempty"` // TrialCheck or TrialNoise: the result is compared, never delivered
 	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
 	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
 	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`
@@ -909,7 +914,8 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
-	OutputsCached bool `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
+	Form          *FormReport `json:"form,omitempty"`
+	OutputsCached bool        `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`

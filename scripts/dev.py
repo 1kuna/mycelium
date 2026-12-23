@@ -39,10 +39,12 @@ def changed_paths(ancestor):
 
 
 def package_for(path):
-    # A fixture belongs to the package owning its testdata directory.
+    # A fixture belongs to the package owning its testdata directory, and an
+    # embedded shim to the package that installs it.
     parts = path.parts
-    if "testdata" in parts[:-1]:
-        parent = Path(*parts[:parts.index("testdata")])
+    owned = next((name for name in ("testdata", "shim") if name in parts[:-1]), None)
+    if owned:
+        parent = Path(*parts[:parts.index(owned)])
     elif parts[:2] == ("skills", "mycelium"):
         parent = Path("skills")
     elif path.suffix in GO_INPUTS:

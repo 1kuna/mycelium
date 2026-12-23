@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -92,6 +93,72 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	est := Build(nil, mixed, t0.Add(time.Hour))
 	if own, kind := est.Estimate(workInput("j1"), cpuVariant, m), est.Estimate(workInput("j2"), cpuVariant, m); own.Success >= kind.Success || own.Success > 0.4 {
 		t.Fatalf("own %v, kind %v", own.Success, kind.Success)
+	}
+}
+
+// A verdict on a form belongs to one kind of work, one form and one version of
+// the feature, on every machine of its kind, and outlives a restart.
+func TestFormVerdict(t *testing.T) {
+	v := cpuVariant
+	v.Target.Platform, v.Form = "cuda", &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
+	at := func(version string, shown bool, refused string) *State {
+		o := obs(0, "a", contract.OutcomePlanned, 0)
+		o.Variant, o.Form = contract.VariantKey(v), &contract.FormResult{Program: "w", Version: version, Shown: shown, Refused: refused}
+		s, restored := &State{}, &State{}
+		s.Fold([]contract.Observation{o}, nil)
+		b, err := json.Marshal(s)
+		if err == nil {
+			err = json.Unmarshal(b, restored)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return restored
+	}
+	now, other := t0.Add(time.Hour), workInput("")
+	other.Work = "w2"
+	shown := Build(at(anygpu.Version(), true, ""), nil, now)
+	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); e.FormLeft == 0 {
+		t.Error("shown on one machine, not on another of its kind")
+	}
+	for name, e := range map[string]contract.Estimate{
+		"other work":      shown.Estimate(other, v, machine("a", "fp1")),
+		"as written":      shown.Estimate(workInput(""), cpuVariant, machine("a", "fp1")),
+		"another version": Build(at("old", true, ""), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
+		"refused":         Build(at(anygpu.Version(), false, "no"), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
+	} {
+		if e.FormLeft > 0 || (e.Refused != "") != (name == "refused") {
+			t.Errorf("%s: shown %v, refused %q", name, e.FormLeft > 0, e.Refused)
+		}
+	}
+}
+
+// Verdicts under one version of the translation never touch another's, and a
+// machine goes by the version it runs.
+func TestFormVersionsStayApart(t *testing.T) {
+	v := cpuVariant
+	v.Target.Platform, v.Form = "cuda", &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
+	say := func(k int, r contract.FormResult) contract.Observation {
+		o := obs(k, "a", contract.OutcomePlanned, 0)
+		r.Program = "w"
+		o.Variant, o.Form = contract.VariantKey(v), &r
+		return o
+	}
+	est := Build(nil, []contract.Observation{say(0, contract.FormResult{Version: "new", Shown: true}), say(1, contract.FormResult{Version: "old", Refused: "wrong"}),
+		say(2, contract.FormResult{Version: "slow", Unsettled: "no network"})}, t0.Add(time.Hour))
+	on := func(version string) contract.Estimate {
+		m := machine("a", "fp1")
+		m.Inventory.FormVersion = version
+		return est.Estimate(workInput(""), v, m)
+	}
+	if e := on("new"); e.FormLeft != 2 || e.Refused != "" {
+		t.Errorf("new = %d left, refused %q", e.FormLeft, e.Refused)
+	}
+	if e := on("old"); e.FormLeft != 0 || e.Refused != "wrong" {
+		t.Errorf("old = %d left, refused %q", e.FormLeft, e.Refused)
+	}
+	if e := on("slow"); e.Refused != "" || !e.TryAfter.After(t0) {
+		t.Errorf("a failed download = refused %q, next try %v", e.Refused, e.TryAfter)
 	}
 }
 
@@ -343,6 +410,74 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	}
 }
 
+// What jobs of a kind have needed is told apart from what this work has: it
+// follows the largest of them, and a kill raises it for the next one.
+func TestAKindRemembersWhatItNeeded(t *testing.T) {
+	m := machine("a", "fp1")
+	kind := func(runs ...contract.Observation) contract.Estimate {
+		in := workInput("")
+		in.Work, in.MemoryWork, in.Program = "new", "new", "train"
+		return Build(nil, runs, t0.Add(time.Hour)).Estimate(in, cpuVariant, m)
+	}
+	run := func(k int, program contract.WorkKey, bytes uint64, killed bool) contract.Observation {
+		o := obs(k, "a", contract.OutcomeAccepted, time.Hour)
+		o.Program, o.MemoryWork = program, contract.WorkKey("seed"+string(rune('a'+k)))
+		o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: bytes, Clean: !killed, Killed: killed}}
+		if killed {
+			o.Outcome = contract.OutcomeJobFault
+		}
+		return o
+	}
+	none, small, big, other := kind(), run(0, "train", 4*gb, false), run(1, "train", 9*gb, false), run(2, "other", 30*gb, false)
+	dead, after, tiny := run(3, "train", 10*gb, true), run(4, "train", 11*gb, false), run(5, "train", gb, false)
+	over := dead // a worker's own stop is a job fault over what it expected, not a kernel kill
+	over.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 10 * gb, Expected: 4 * gb, Clean: true, OverE: true}}
+	elsewhere, rebuilt := tiny, tiny
+	elsewhere.Variant, rebuilt.Variant = "linux/arm64/cuda/1", "darwin/arm64/metal/1/gpu-from-cuda"
+	for _, c := range []struct {
+		name string
+		runs []contract.Observation
+		want uint64
+	}{
+		{"nothing seen", nil, 0},
+		{"another kind", []contract.Observation{other}, 0},
+		{"the largest", []contract.Observation{small, big, small}, 9 * gb},
+		{"after a kill", []contract.Observation{small, dead}, 20 * gb},
+		{"one more small job later", []contract.Observation{small, dead, tiny}, 10 * gb},
+		{"many small jobs later", []contract.Observation{dead, tiny, tiny, tiny, tiny, tiny, tiny}, gb},
+		{"small jobs in another form", []contract.Observation{dead, elsewhere, elsewhere}, 5 * gb},
+		{"stopped over its size", []contract.Observation{small, over}, 20 * gb},
+		{"a rebuilt form settles nothing", []contract.Observation{dead, rebuilt, rebuilt}, 20 * gb},
+		{"once one got past it", []contract.Observation{small, dead, after}, 11 * gb},
+	} {
+		got := kind(c.runs...)
+		if got.KindHost != c.want {
+			t.Errorf("%s: %d GiB, want %d", c.name, got.KindHost/gb, c.want/gb)
+		}
+		if got.HostSource != none.HostSource {
+			t.Errorf("%s: it counts as this work's own evidence: %s", c.name, got.HostSource)
+		}
+	}
+	// What a rebuilt form ran out at is settled by that form alone: the same
+	// jobs ending well on the maker's own card would shrink it to nothing.
+	stopped, form := over, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, Form: &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}}
+	stopped.Variant = rebuilt.Variant
+	for _, c := range []struct {
+		name string
+		runs []contract.Observation
+		want uint64
+	}{
+		{"jobs as written since", []contract.Observation{stopped, elsewhere, tiny, elsewhere}, 20 * gb},
+		{"one rebuilt since", []contract.Observation{stopped, rebuilt}, 10 * gb},
+	} {
+		in := workInput("")
+		in.Work, in.MemoryWork, in.Program = "new", "new", "train"
+		if got := Build(nil, c.runs, t0.Add(time.Hour)).Estimate(in, form, m); got.KindHost != c.want || got.KindPast != 10*gb {
+			t.Errorf("a rebuilt form, %s: %d GiB past %d, want %d past 10", c.name, got.KindHost/gb, got.KindPast/gb, c.want/gb)
+		}
+	}
+}
+
 // Record retention folds expired observations into State. Every estimate
 // built from the folded state plus the retained tail equals the estimate
 // from all raw observations, including through a JSON round trip.
@@ -547,5 +682,16 @@ func TestSharingCountsDeviceFaults(t *testing.T) {
 	}
 	if got, want := s.Clone().Sharing["xpu"], (contract.Sharing{Alone: 1, Shared: 2, SharedFaults: 1}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestAVerdictIsNoInterruption(t *testing.T) {
+	var s State
+	s.Fold([]contract.Observation{
+		{Machine: "m", Outcome: contract.OutcomePlanned, Form: &contract.FormResult{Program: "p", Shown: true}},
+		{Machine: "m", Outcome: contract.OutcomePlanned},
+	}, nil)
+	if s.Interruptions["m"] != 1 {
+		t.Fatalf("interruptions %v", s.Interruptions)
 	}
 }

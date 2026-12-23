@@ -142,7 +142,13 @@ func TestEntryKeysMatchR677(t *testing.T) {
 			if err := json.Unmarshal(want.Spec, &old); err != nil {
 				t.Fatal(err)
 			}
-			if got := canonical(t, sub.Spec); !reflect.DeepEqual(got, old) {
+			// Only a platform chosen by hand says more than r6.77 did.
+			if sub.Spec.OnlyPlatform != (c.Platform != nil && *c.Platform != "") {
+				t.Fatalf("chosen platform: %t", sub.Spec.OnlyPlatform)
+			}
+			plain := sub.Spec
+			plain.OnlyPlatform = false
+			if got := canonical(t, plain); !reflect.DeepEqual(got, old) {
 				g, _ := json.MarshalIndent(got, "", " ")
 				w, _ := json.MarshalIndent(old, "", " ")
 				t.Fatalf("wire spec differs\nv7:    %s\nr6.77: %s", g, w)

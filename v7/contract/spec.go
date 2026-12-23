@@ -81,6 +81,7 @@ type Spec struct {
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	RequirementReasons  map[string]string    `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 	RequireTarget       bool                 `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	OnlyPlatform        bool                 `json:"only_platform,omitempty" yaml:"-"` // the caller chose this GPU maker: run it there and nowhere else
 	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
@@ -206,7 +207,7 @@ func (s Spec) CheckIdentity() string {
 var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
-	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
+	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "only_platform", "outputs",
 	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
@@ -499,6 +500,7 @@ type EnvironmentRecipe struct {
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
+	Retarget         bool              `json:"retarget,omitempty" yaml:"-"` // the lock is for another GPU: rebuild it for Platform first
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
 	Manifest         string            `json:"manifest,omitempty" yaml:"manifest,omitempty"`

@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -19,9 +21,19 @@ type Job struct {
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
 
+	Trial      *Trial `json:"trial,omitempty"`       // this job only checks a form of another
+	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
+	FormWhy    string `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
+	FormBy     string `json:"form_by,omitempty"`     // version of the translation it failed under
+	Rebuilt    string `json:"rebuilt,omitempty"`     // variant key of the derived form its result was made in
+
+	// RebuiltPieces names the form each rebuilt piece of a fan-out was made in.
+	RebuiltPieces map[string]string `json:"rebuilt_pieces,omitempty"`
+
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
 	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
+	Program      contract.WorkKey  `json:"-"`    // cached kind of work
 	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
 	State        contract.JobState `json:"state"`
 	Revision     uint64            `json:"revision"`
@@ -84,7 +96,8 @@ type Job struct {
 	PieceHolds  []contract.PieceHold `json:"piece_holds,omitempty"`
 
 	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
-	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation
+	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation of the job as written
+	FormSave   *FormSave                 `json:"form_save,omitempty"`  // a rebuilt form's own, ahead of Checkpoint
 	Parent     string                    `json:"parent,omitempty"`     // fan-out parent
 	Piece      string                    `json:"piece,omitempty"`      // piece key under Parent
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
@@ -121,6 +134,22 @@ func PieceHold(p *Job) *contract.JobPause {
 	return &h
 }
 
+// RebuiltIn is the form any of the taken outputs was made in or from, given
+// the forms its finished pieces were made in: a fan-out names each output
+// after its piece. Taking none in particular takes them all.
+func (j *Job) RebuiltIn(taken, pieces map[string]string) string {
+	if len(pieces) == 0 || len(taken) == 0 {
+		return j.MadeRebuilt()
+	}
+	for _, dest := range slices.Sorted(maps.Keys(taken)) {
+		piece, _, _ := strings.Cut(taken[dest], "/")
+		if form := pieces[piece]; form != "" {
+			return form
+		}
+	}
+	return ""
+}
+
 // Checkpoint is one accepted checkpoint generation and where it was written.
 type Checkpoint struct {
 	Generation  int64                    `json:"generation"`
@@ -131,6 +160,49 @@ type Checkpoint struct {
 	Attempt     int                      `json:"attempt"`
 	Machine     string                   `json:"machine,omitempty"`
 	At          time.Time                `json:"at"`
+}
+
+// FormSave is the newest save of a run in a rebuilt form. Only that form goes
+// on from it: a job run as written never sees it, and neither does a release
+// that knows no rebuilt forms.
+type FormSave struct {
+	Checkpoint
+	Form    string `json:"form"`              // the variant key that wrote it
+	Version string `json:"version,omitempty"` // the translation it ran under
+}
+
+// SaveFor is what a run of the given variant goes on from, nil for the start.
+func (j *Job) SaveFor(variant string) *Checkpoint {
+	if j.FormSave != nil && j.FormSave.Form == variant {
+		return &j.FormSave.Checkpoint
+	}
+	return j.Checkpoint
+}
+
+// NewestSave is the job's furthest save, whichever form wrote it.
+func (j *Job) NewestSave() *Checkpoint {
+	if j.FormSave != nil {
+		return &j.FormSave.Checkpoint
+	}
+	return j.Checkpoint
+}
+
+// SavedFiles are all the files the job may still go on from.
+func (j *Job) SavedFiles() []contract.FileRef {
+	var out []contract.FileRef
+	add := func(c *Checkpoint) {
+		for _, name := range slices.Sorted(maps.Keys(c.Files)) {
+			out = append(out, c.Files[name])
+		}
+		out = append(out, c.Marker)
+	}
+	if j.Checkpoint != nil {
+		add(j.Checkpoint)
+	}
+	if j.FormSave != nil {
+		add(&j.FormSave.Checkpoint)
+	}
+	return out
 }
 
 // AppProgress is an attempt's newest application progress report, kept in
@@ -221,7 +293,8 @@ type Attempt struct {
 
 	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
 
-	Replacement *ReplacementStop `json:"replacement,omitempty"` // placement hold survives changes to Stop
+	FormRefused bool             `json:"form_refused,omitempty"` // its rebuilt form was shown wrong while it ran
+	Replacement *ReplacementStop `json:"replacement,omitempty"`  // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -267,11 +340,24 @@ type Submission struct {
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 }
 
+// MadeRebuilt is the rebuilt form j's result was made in or from, "" for one
+// made only by programs run as written. Production takes no other.
+func (j *Job) MadeRebuilt() string {
+	switch {
+	case j.Trial != nil:
+		return j.Trial.Variant
+	case j.Rebuilt == "" && j.Dependency != nil:
+		return j.Dependency.Rebuilt
+	}
+	return j.Rebuilt
+}
+
 // Fingerprint identifies a submission's content: the folded, normalized spec
 // without its key and authoring origin. An identical repeat under the same
 // key returns the bound job; a different fingerprint is a conflict.
 func Fingerprint(s contract.Spec) string {
 	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
+	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -283,15 +369,16 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt of one build on a worker. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	Fingerprint   string        `json:"fingerprint,omitempty"`
-	BuildElapsed  time.Duration `json:"build_elapsed,omitempty"`
-	DiskBytes     uint64        `json:"disk_bytes,omitempty"`
-	ID            string        `json:"id"`
-	Key           string        `json:"key"`
-	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
-	Recovering    bool          `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
-	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint   string              `json:"fingerprint,omitempty"`
+	BuildElapsed  time.Duration       `json:"build_elapsed,omitempty"`
+	DiskBytes     uint64              `json:"disk_bytes,omitempty"`
+	ID            string              `json:"id"`
+	Key           string              `json:"key"`
+	Form          *contract.FormBuild `json:"form,omitempty"`          // it is rebuilt for another GPU
+	ProgressUntil time.Time           `json:"progress_until,omitzero"` // end of the latest installer progress
+	Recovering    bool                `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
+	Fault         *BuildFault         `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool                `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
 
 // End stops the build's progress now. The receipt stays until the next plan
@@ -613,4 +700,21 @@ func (t *Tx) Observe(o contract.Observation) error {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// Trial is one internal run of a job in a form not yet shown right. Its
+// output is compared with the job's own accepted result.
+type Trial struct {
+	Job     string           `json:"job"`    // the run itself
+	Source  string           `json:"source"` // the job whose result is the reference
+	Work    contract.WorkKey `json:"work"`
+	Program contract.WorkKey `json:"program"` // the kind of work the verdict is for
+	Variant string           `json:"variant"` // VariantKeyOn the machine
+	Machine string           `json:"machine"`
+	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise
+
+	Check      string               `json:"check,omitempty"` // a noise run's ordinary run
+	NeedsNoise bool                 `json:"needs_noise,omitempty"`
+	Report     *contract.FormReport `json:"report,omitempty"`
+	Failed     string               `json:"failed,omitempty"` // the program failed there
 }
