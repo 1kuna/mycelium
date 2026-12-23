@@ -65,6 +65,10 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		if !ok || !ok2 {
 			return r, cache, p
 		}
+		if !body.Guests() {
+			log.Printf("worker: no Linux jobs here: this program was not signed with deploy/guest.entitlements")
+			return r, cache, p
+		}
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
 		l.Start(ctx)
 		// The same machine runs Intel programs too, translated.

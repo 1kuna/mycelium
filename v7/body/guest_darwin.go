@@ -2,12 +2,13 @@ package body
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -mmacosx-version-min=13.0
-#cgo LDFLAGS: -framework Foundation -framework Virtualization
+#cgo LDFLAGS: -framework Foundation -framework Virtualization -framework Security
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #import <Foundation/Foundation.h>
 #import <Virtualization/Virtualization.h>
+#import <Security/Security.h>
 
 @interface MyceGuest : NSObject <VZVirtualMachineDelegate>
 @property(strong) VZVirtualMachine *vm;
@@ -90,6 +91,16 @@ static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, 
 		if (failed) { *err = failed; return NULL; }
 		return (void *)CFBridgingRetain(g);
 	}
+}
+
+static int myce_guest_allowed(void) {
+	SecTaskRef t = SecTaskCreateFromSelf(NULL);
+	if (!t) return 0;
+	CFTypeRef v = SecTaskCopyValueForEntitlement(t, CFSTR("com.apple.security.virtualization"), NULL);
+	int yes = v == kCFBooleanTrue;
+	if (v) CFRelease(v);
+	CFRelease(t);
+	return yes;
 }
 
 static int myce_guest_intel(void) { return [VZLinuxRosettaDirectoryShare availability] == VZLinuxRosettaAvailabilityInstalled; }
@@ -177,6 +188,10 @@ func cError(e *C.char) error {
 	defer C.free(unsafe.Pointer(e))
 	return errors.New("guest: " + C.GoString(e))
 }
+
+// Guests reports whether macOS lets this program start guests: it must have
+// been signed for that.
+func Guests() bool { return C.myce_guest_allowed() != 0 }
 
 // Intel reports whether guests here can run Intel programs: Apple's
 // translator is on this machine.

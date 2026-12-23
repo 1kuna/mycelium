@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"debug/elf"
 	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
@@ -200,11 +201,26 @@ func (d *donor) runs(p string) bool {
 	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
 }
 
+// static says that a program needs nothing beside itself: it is all there is
+// in a guest that has just started.
+func static(p string) bool {
+	f, err := elf.Open(p)
+	if err != nil {
+		return true // not for Linux
+	}
+	defer f.Close()
+	return !slices.ContainsFunc(f.Progs, func(s *elf.Prog) bool { return s.Type == elf.PT_INTERP })
+}
+
 // load finds what every guest starts from: this program, which can't be
 // another version than the donor, and a kernel.
 func (d *donor) load() {
 	d.files.Do(func() {
 		if p, err := os.Executable(); err == nil {
+			if !static(p) {
+				log.Printf("follow: this program was built with cgo, so no guest can start from it; build it with CGO_ENABLED=0")
+				return
+			}
 			d.program.read(p)
 		}
 		d.kernel.read(filepath.Join(d.State, body.Kernel))

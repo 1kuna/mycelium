@@ -70,13 +70,8 @@ func Boot(dir string, program []byte, m Machine) (*Own, error) {
 	if err != nil {
 		return nil, err
 	}
-	for range 200 {
-		var c *os.File
-		if c, err = g.dial(controlPort); err == nil {
-			c.Close()
-			return &Own{g}, nil
-		}
-		time.Sleep(25 * time.Millisecond)
+	if err = answers(g); err == nil {
+		return &Own{g}, nil
 	}
 	g.close()
 	select {
@@ -84,6 +79,41 @@ func Boot(dir string, program []byte, m Machine) (*Own, error) {
 		return nil, fmt.Errorf("the guest did not start: %w: %s", err, s)
 	case <-time.After(time.Second):
 		return nil, fmt.Errorf("the guest did not start: %w", err)
+	}
+}
+
+// answers waits for a guest that has just started. One whose program can't run
+// starts over without end, and a connection to it neither succeeds nor fails.
+func answers(g guest) error {
+	up := make(chan bool, 1)
+	last := make(chan error, 1)
+	stop := time.Now().Add(20 * time.Second)
+	go func() {
+		for time.Now().Before(stop) {
+			c, err := g.dial(controlPort)
+			if err == nil {
+				c.Close()
+				up <- true
+				return
+			}
+			select {
+			case <-last:
+			default:
+			}
+			last <- err
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-up:
+		return nil
+	case <-time.After(time.Until(stop)):
+	}
+	select {
+	case err := <-last:
+		return err
+	default:
+		return errors.New("no answer")
 	}
 }
 

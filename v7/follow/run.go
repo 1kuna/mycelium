@@ -411,6 +411,9 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		}
 		slices.Sort(q.Child.Env)
 	}
+	if k.call != nil {
+		k.call.open(ctx, k.give, func(err error) { cancel(err); g.Close() })
+	}
 	out := gob.NewEncoder(c)
 	if err := out.Encode(q); err != nil {
 		return 0, false, err
@@ -423,9 +426,6 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	k.early = nil
 	k.mu.Unlock()
 	defer func() { k.mu.Lock(); k.send, k.pause = nil, nil; k.mu.Unlock() }()
-	if k.call != nil {
-		k.call.open(ctx, k.give, func(err error) { cancel(err); g.Close() })
-	}
 	in := gob.NewDecoder(c)
 	for {
 		var m said

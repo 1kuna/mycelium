@@ -19,6 +19,9 @@ import (
 // Intel reports whether guests here can run Intel programs.
 func Intel() bool { return false }
 
+// Guests reports whether the system lets this program start guests.
+func Guests() bool { return true }
+
 // GuestOS is what processes from elsewhere find here.
 const GuestOS = "linux"
 

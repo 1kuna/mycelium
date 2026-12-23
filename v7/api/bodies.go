@@ -83,7 +83,7 @@ func (s *server) body(w http.ResponseWriter, r *http.Request) {
 	old, known := s.bodies.seen[b.Machine]
 	s.bodies.seen[b.Machine] = seenBody{b, time.Now()}
 	delete(s.bodies.removed, b.Machine) // only a machine attached again can report
-	if !known || old.Pin != b.Pin || old.URL != b.URL || old.Places == 0 && b.Places > 0 {
+	if !known || old.Pin != b.Pin || old.URL != b.URL || (old.Places == 0) != (b.Places == 0) {
 		s.bodies.changedLocked()
 	}
 	s.bodies.mu.Unlock()

@@ -17,3 +17,6 @@ func startGuest(string, string, Machine, *os.File) (guest, error) {
 
 // Intel reports whether guests here can run Intel programs.
 func Intel() bool { return false }
+
+// Guests reports whether the system lets this program start guests.
+func Guests() bool { return true }

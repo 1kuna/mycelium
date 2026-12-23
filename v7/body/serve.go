@@ -171,6 +171,13 @@ func (h *host) serve(c net.Conn) {
 		_ = say(Reply{Err: "invalid program"})
 		return
 	}
+	h.mu.Lock()
+	room := h.lent > 0
+	h.mu.Unlock()
+	if !room {
+		_ = say(Reply{Err: "jobs need all of it now"})
+		return
+	}
 	initrd := filepath.Join(h.Dir, q.Init+".initrd")
 	if _, err := os.Stat(initrd); err != nil {
 		if say(Reply{Send: true}) != nil {
@@ -262,13 +269,8 @@ func (h *host) boot(initrd string) (guest, error) {
 	if err != nil {
 		return nil, err
 	}
-	for range 200 {
-		var c *os.File
-		if c, err = g.dial(controlPort); err == nil {
-			c.Close()
-			return g, nil
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err = answers(g); err == nil {
+		return g, nil
 	}
 	g.close()
 	return nil, fmt.Errorf("the guest did not start: %w", err)
