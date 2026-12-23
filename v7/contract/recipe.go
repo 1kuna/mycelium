@@ -68,6 +68,54 @@ func (s Spec) SiblingRecipe() WorkKey {
 	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
 
+// ProgramRecipe identifies a kind of work: the sibling recipe without what its
+// options are set to and what it is given to read. What one job shows about
+// running this code on another GPU speaks for the rest of its kind. A command
+// whose program can't be told from its values is a kind of its own.
+func (s Spec) ProgramRecipe() WorkKey {
+	if len(s.Reference) != 0 || len(s.ExtensionCheck) > 0 {
+		return s.SiblingRecipe()
+	}
+	command := s.Run.Command
+	if s.Execution != nil {
+		command = s.Execution.Main.Command
+	}
+	program := slices.IndexFunc(command, func(arg string) bool {
+		return !strings.HasPrefix(arg, "-") && !strings.ContainsAny(arg, " \n;") && (strings.HasSuffix(arg, ".py") || strings.HasSuffix(arg, ".sh"))
+	})
+	if module := slices.Index(command, "-m") + 1; module > 0 && module < len(command) && (program < 0 || module < program) {
+		program = module
+	}
+	if program < 0 && s.ExtensionDigest == "" {
+		return s.SiblingRecipe()
+	}
+	if program >= 0 {
+		command = append(slices.Clone(command[:program+1]), optionNames(command[program+1:])...)
+	}
+	if s.Execution != nil {
+		execution := *s.Execution
+		execution.Main.Command, s.Execution = command, &execution
+	} else {
+		s.Run.Command = command
+	}
+	s.Args, s.MemoryLimitGB = optionNames(s.Args), nil
+	return s.SiblingRecipe()
+}
+
+// optionNames keeps which options are given, in no order: they choose the code
+// that runs far more than their values do.
+func optionNames(args []string) []string {
+	var names []string
+	for _, arg := range args {
+		name, _, _ := strings.Cut(arg, "=")
+		if rest := strings.TrimLeft(name, "-"); rest != name && rest != "" && !strings.ContainsAny(rest[:1], ".0123456789") {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // MemoryRecipe identifies the actual execution and frozen inputs of a job
 // or piece. Scheduling metadata and first-run size hints leave it unchanged.
 func (s Spec) MemoryRecipe() WorkKey {

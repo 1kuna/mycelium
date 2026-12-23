@@ -499,16 +499,16 @@ func shareInputs(jobs []*store.Job) (store.SharedInputs, error) {
 }
 
 func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) string) []*store.Job {
-	sib := spec.SiblingRecipe()
+	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
-	j.WorkRecipe, j.MemoryRecipe = sib, spec.MemoryRecipe()
+	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
 	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
 	for i := range j.Children {
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.TakeInputs(common, own[child.Piece])
-		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
+		child.WorkRecipe, child.Program, child.MemoryRecipe = sib, program, child.Spec.MemoryRecipe()
 		jobs = append(jobs, child)
 	}
 	return jobs

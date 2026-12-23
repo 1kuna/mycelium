@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -255,8 +256,10 @@ func TestPourProvesThenUsesAForm(t *testing.T) {
 		delete(live, s)
 		s.report(t)
 	}
+	seed := 0
 	job := func() string {
-		s := spec("python", "a.py")
+		seed++ // every job is new work of the same kind
+		s := spec("python", "a.py", "--seed", strconv.Itoa(seed))
 		s.Outputs = map[string]string{"out.json": "results"}
 		return r.queue(t, s).ID
 	}
@@ -287,6 +290,66 @@ func TestPourProvesThenUsesAForm(t *testing.T) {
 		if got := r.read(t, id); got.State != contract.StateSucceeded {
 			t.Errorf("%s ended as %s", id, got.State)
 		}
+	}
+
+	// One matched check carries two results. Then the form is checked again.
+	job()
+	job()
+	round()
+	if live[mac] == nil || live[mac].Launch.Trial != "" {
+		t.Fatalf("second result: %+v", live[mac])
+	}
+	finish(mac, report)
+	finish(home, nil)
+	job()
+	job()
+	round()
+	if live[mac] == nil || live[mac].Launch.Trial != contract.TrialCheck {
+		t.Fatalf("no second check: %+v", live[mac])
+	}
+	finish(mac, report)
+	for len(r.q.trials) > 0 {
+		finish(home, nil)
+		must(t, r.q.judgeTrials(t.Context()))
+		round()
+	}
+
+	// A job fails in the form and works as written. The kind stops using the
+	// form, and the job still running in it goes back to run as written.
+	failed := live[mac]
+	if failed == nil {
+		job()
+		job()
+		round()
+		failed = live[mac]
+	}
+	if failed == nil || failed.Launch.Trial != "" {
+		t.Fatalf("checked again, but no real work: %+v", failed)
+	}
+	code := 1
+	mac.finish(t, contract.AttemptResult{Ref: failed.Ref, ExitCode: &code, Outcome: contract.OutcomeJobFault, Released: true,
+		Cause: &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}, Form: report})
+	delete(live, mac)
+	mac.report(t)
+	if live[home] != nil {
+		finish(home, nil)
+	}
+	job()
+	round()
+	other := live[mac]
+	if other == nil || other.Launch.Trial != "" || live[home] == nil || live[home].Ref.Job != failed.Ref.Job {
+		t.Fatalf("home %+v, mac %+v", live[home], other)
+	}
+	finish(home, nil)
+	if find(mac.report(t, running(other.Ref)), contract.ActStop) == nil {
+		t.Fatal("work goes on in a form that has been shown wrong")
+	}
+	delete(live, mac)
+	mac.finish(t, contract.AttemptResult{Ref: other.Ref, Outcome: contract.OutcomePlanned, StopKind: contract.StopForm, Released: true})
+	mac.report(t)
+	round()
+	if live[mac] != nil || live[home] == nil {
+		t.Fatalf("after the form was shown wrong: home %+v, mac %+v", live[home], live[mac])
 	}
 }
 

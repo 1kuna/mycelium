@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
@@ -131,6 +132,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
+		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
+			o.Form = &contract.FormResult{Program: q.program(j), Version: anygpu.Version()} // an extension checks itself each time
+		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -226,7 +230,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		if j.FormFailed != "" && a.VariantKey != j.FormFailed {
 			// The job was fine as written, so the form was at fault.
-			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Refused: j.FormWhy})
+			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:

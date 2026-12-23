@@ -404,6 +404,9 @@ func (q *Queue) load(tx *store.Tx) error {
 			}
 		}
 		j.WorkRecipe = workRecipe(j, parent)
+		if parent == nil && j.Trial == nil {
+			j.Program = j.Spec.ProgramRecipe()
+		}
 	}
 	for id, j := range q.jobs {
 		if len(j.Children) == 0 {

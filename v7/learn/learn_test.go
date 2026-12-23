@@ -103,7 +103,7 @@ func TestFormVerdict(t *testing.T) {
 	v.Target.Platform, v.Form = "cuda", &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
 	at := func(version string, shown bool, refused string) *State {
 		o := obs(0, "a", contract.OutcomePlanned, 0)
-		o.Variant, o.Form = contract.VariantKey(v), &contract.FormResult{Version: version, Shown: shown, Refused: refused}
+		o.Variant, o.Form = contract.VariantKey(v), &contract.FormResult{Program: "w", Version: version, Shown: shown, Refused: refused}
 		s, restored := &State{}, &State{}
 		s.Fold([]contract.Observation{o}, nil)
 		b, err := json.Marshal(s)

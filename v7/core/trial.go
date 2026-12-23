@@ -27,9 +27,9 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 		return
 	}
 	v := variants[st.Variant]
-	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Variant: contract.VariantKey(v), Machine: st.Machine, Kind: contract.TrialCheck}
+	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKey(v), Machine: st.Machine, Kind: contract.TrialCheck}
 	for _, other := range w.pendingTrials() {
-		if other.Work != t.Work || other.Variant != t.Variant {
+		if other.Program != t.Program || other.Variant != t.Variant {
 			continue
 		}
 		if !other.NeedsNoise || t.Check != "" {
@@ -134,6 +134,23 @@ func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant st
 	w.obs = append(w.obs, contract.Observation{Job: job, Work: work, Variant: variant, Machine: machine, At: w.now, Outcome: contract.OutcomePlanned, Form: &f})
 	w.observed = append(w.observed, contract.AttemptRef{Job: job})
 	w.kick = true
+	if f.Refused != "" {
+		w.withdrawForm(f.Program, variant)
+	}
+}
+
+// withdrawForm sends back every job of the kind still running in a form that
+// has just been shown wrong. They run again as written.
+func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
+	q := w.q
+	for _, a := range q.attempts {
+		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
+		if j == nil || j.Trial != nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+			variants[a.Variant].Form == nil || contract.VariantKey(variants[a.Variant]) != variant || q.program(j) != program {
+			continue
+		}
+		q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+	}
 }
 
 // startJudging compares finished trials in the background: reading two
@@ -185,6 +202,7 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 				return p, true
 			})
 			if verdict != (contract.FormResult{}) {
+				verdict.Program = t.Program
 				w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, verdict)
 			}
 			return nil

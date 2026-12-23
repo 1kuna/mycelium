@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -21,6 +22,17 @@ func workRecipe(j, parent *store.Job) contract.WorkKey {
 		return parent.Spec.SiblingRecipe()
 	}
 	return j.Spec.SiblingRecipe()
+}
+
+// program is the kind of work a form's proof belongs to. Pieces are one kind.
+func (q *Queue) program(j *store.Job) contract.WorkKey {
+	if j.Trial != nil {
+		return j.Trial.Program
+	}
+	if parent := q.jobs[j.Parent]; j.Program == "" && parent != nil {
+		return q.program(parent)
+	}
+	return cmp.Or(j.Program, j.Spec.ProgramRecipe())
 }
 
 func isWorkRecipe(k contract.WorkKey) bool {

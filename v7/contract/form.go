@@ -49,13 +49,46 @@ type FormReport struct {
 	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
 }
 
-// FormResult is a verdict on one form of one kind of work. Neither field set
-// means nothing was learned.
+// FormResult is a verdict on one form of one kind of work. With neither Shown
+// nor Refused, a real job of that kind used the form.
 type FormResult struct {
-	Version string `json:"version,omitempty"`
-	From    string `json:"from,omitempty"` // the lane's From, for files that follow a job
-	Shown   bool   `json:"shown,omitempty"`
-	Refused string `json:"refused,omitempty"`
+	Program WorkKey `json:"program,omitempty"` // the kind of work
+	Version string  `json:"version,omitempty"`
+	From    string  `json:"from,omitempty"` // the lane's From, for files that follow a job
+	Shown   bool    `json:"shown,omitempty"`
+	Refused string  `json:"refused,omitempty"`
+	// A proof made on some jobs is only a sample of its kind. Each check that
+	// matches lets twice as many results through before the next one is due,
+	// so what an unseen mismatch could touch stays in step with the evidence.
+	Checks int `json:"checks,omitempty"` // that matched
+	Used   int `json:"used,omitempty"`   // results since the last of them
+}
+
+// Holds reports whether real work may use the form now. When a check is due,
+// the form goes back to being a trial until one matches again.
+func (f FormResult) Holds() bool { return f.Shown && f.Used < 1<<min(f.Checks, 30) }
+
+// Then is what is known after one more verdict or use. The first refusal of a
+// version stands: no later match takes it back.
+func (f FormResult) Then(next FormResult) FormResult {
+	same := f.Version == next.Version && f.Program == next.Program
+	switch {
+	case next.Refused != "":
+		return next
+	case next.Shown && same:
+		if f.Refused != "" {
+			return f
+		}
+		next.Checks, next.Used = f.Checks+1, 0
+	case next.Shown:
+		next.Checks, next.Used = 1, 0
+	case same:
+		f.Used++
+		return f
+	default:
+		return f
+	}
+	return next
 }
 
 // FormBlocker says why a planner may not put a job on form v there, given what

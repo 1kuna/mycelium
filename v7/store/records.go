@@ -25,6 +25,7 @@ type Job struct {
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
 	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
+	Program      contract.WorkKey  `json:"-"`    // cached kind of work a form's proof belongs to
 	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
 	State        contract.JobState `json:"state"`
 	Revision     uint64            `json:"revision"`
@@ -569,6 +570,7 @@ type Trial struct {
 	Job     string           `json:"job"`    // the run itself
 	Source  string           `json:"source"` // the job whose result is the reference
 	Work    contract.WorkKey `json:"work"`
+	Program contract.WorkKey `json:"program"` // the kind of work the verdict is for
 	Variant string           `json:"variant"`
 	Machine string           `json:"machine"`
 	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise

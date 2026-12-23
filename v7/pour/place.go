@@ -1031,10 +1031,10 @@ func (p *pass) pausedCores(h *hold) float64 {
 
 // try runs forms nobody has proven yet, on machines no waiting job can use
 // as it is. What a trial proves pays off only when the same work comes again,
-// so it takes the work that recurs, shortest first, and each form once.
+// so it takes a kind of work that recurs, shortest first, and each form once.
 func (p *pass) try() {
 	key := func(j *job, v *contract.Variant, m *machine) string {
-		return j.v.Project + "\x00" + string(j.v.Work) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
+		return j.v.Project + "\x00" + string(kind(j)) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
 	}
 	trying := map[string]bool{}
 	for _, m := range p.machines {
@@ -1048,9 +1048,9 @@ func (p *pass) try() {
 	var order []*job
 	for i := range p.s.Jobs {
 		j := p.jobs[p.s.Jobs[i].ID]
-		again[j.v.Work]++
+		again[kind(j)]++
 		for _, e := range j.v.Estimates {
-			again[j.v.Work] = max(again[j.v.Work], 1+e.Samples)
+			again[kind(j)] = max(again[kind(j)], 1+e.Samples)
 		}
 		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check || v.Target.OS == "linux" }) {
 			order = append(order, j)
@@ -1072,7 +1072,7 @@ func (p *pass) try() {
 		})
 	}
 	for _, j := range order {
-		if again[j.v.Work] < 2 {
+		if again[kind(j)] < 2 {
 			continue
 		}
 		var now []choice
@@ -1097,5 +1097,8 @@ func (p *pass) try() {
 		}
 	}
 }
+
+// kind is what a form's proof speaks for.
+func kind(j *job) contract.WorkKey { return cmp.Or(j.v.Program, j.v.Work) }
 
 func (p *pass) lasts(j *job) time.Duration { return cmp.Or(j.usual, p.typical.run) }

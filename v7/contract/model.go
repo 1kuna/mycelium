@@ -992,6 +992,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 type EstimateInput struct {
 	Job                       string
 	Work, MemoryWork          WorkKey
+	Program                   WorkKey // the kind a form's proof belongs to; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
 	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
@@ -1016,7 +1017,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1234,7 +1235,8 @@ type JobView struct {
 	Priority      string
 	Work          WorkKey
 	MemoryWork    WorkKey
-	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
+	Program       WorkKey // Spec.ProgramRecipe, for a job with derived forms
+	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
@@ -1673,6 +1675,7 @@ const (
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
 	StopPause    StopCause = "pause" // myce pause --yield
+	StopForm     StopCause = "form"  // its form has been shown to give a different answer
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 

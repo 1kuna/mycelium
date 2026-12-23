@@ -428,7 +428,7 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 	return string(w) + "\x00" + variant + "\x00p:" + layout
 }
 
-// formKey names one form of one kind of work. The work's identity includes its
+// formKey names one form of one kind of work, whose identity includes its
 // project. Every machine of the variant's kind shares the verdict.
 func formKey(w contract.WorkKey, variant, from string) string {
 	return string(w) + "\x00" + variant + "\x00" + from
@@ -469,8 +469,9 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
-	if f := o.Form; f != nil && (f.Shown || f.Refused != "") {
-		s.Forms[formKey(o.Work, o.Variant, f.From)] = *f
+	if f := o.Form; f != nil {
+		key := formKey(f.Program, o.Variant, f.From)
+		s.Forms[key] = s.Forms[key].Then(*f)
 	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
@@ -660,8 +661,8 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if v.Form != nil {
 		lane, _ := m.Inventory.Lane(v.Target)
 		// Another version of the feature makes another form.
-		if f := e.Forms[formKey(work, vk, lane.From)]; v.Form.Kind != contract.FormGPU || f.Version == anygpu.Version() {
-			out.Shown, out.Refused = f.Shown, f.Refused
+		if f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From)]; v.Form.Kind != contract.FormGPU || f.Version == anygpu.Version() {
+			out.Shown, out.Refused = f.Holds(), f.Refused
 		}
 	}
 	if exact != nil && len(exact.Comparisons) > 0 {
