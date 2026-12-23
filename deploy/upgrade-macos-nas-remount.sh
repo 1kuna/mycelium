@@ -38,7 +38,9 @@ fi
 
 next_plist=$(mktemp "$plist.upgrade.XXXXXXXX")
 cp -p -- "$plist" "$next_plist"
-/usr/bin/plutil -replace ProgramArguments.5 -string "$identity" "$next_plist"
+# On an array, plutil -replace inserts a second value.
+/usr/bin/plutil -remove ProgramArguments.5 "$next_plist"
+/usr/bin/plutil -insert ProgramArguments.5 -string "$identity" "$next_plist"
 /usr/bin/plutil -lint -s "$next_plist"
 
 # Publish the helper first. It accepts the exact legacy pin if publication

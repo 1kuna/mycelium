@@ -63,18 +63,21 @@ To upgrade, unload the agent (below), then from the new checkout run
 | --- | --- |
 | 0 | Mounted at the configured path, no hold. |
 | 64 | Invalid arguments. |
+| 68 | The NAS name did not resolve; no login was tried. Retried every minute. |
 | 69 | `--check`: absent and eligible for recovery. |
 | 71 | Mount table unreadable. |
 | 73 | Attempt state unreadable or unwritable. |
-| 75 | Network failure; retried automatically, at most twice per 15 minutes. |
-| 77 | Held after a possible failed login; an operator must clear it. |
+| 75 | A mount attempt did not finish; retried automatically, at most twice per 15 minutes. |
+| 77 | The NAS rejected the saved login; an operator must fix it and clear the hold. |
 | 78 | URL, target or inventory check refused recovery. |
 | 79 | A mount landed at the wrong path or source; inspect it. |
 | 80 | Recovery directory missing or its pinned identity, owner or mode changed. |
 
-The helper never retries a possible failed login on its own: an
-authentication-like or unknown result writes `auth-hold` (77), and a wrong mount
-writes `refused-mount` (79).
+The helper starts at login, often before Wi-Fi, so it waits for the NAS name
+before it logs in. Only a login the NAS rejected writes `auth-hold` (77), so a
+wrong password can't lock the account. An unreachable NAS, an unknown result or
+a helper stopped partway is retried. A wrong mount writes `refused-mount` (79).
+On a dedicated Mac, `myce status` says when the share isn't mounted and why.
 
 ## Clear a hold or remove
 
@@ -82,8 +85,8 @@ writes `refused-mount` (79).
    `launchctl print "$domain/$label"` that it is gone and no helper is running.
 2. Inspect the mount table and fix the cause (credential, conflicting mount,
    recovery directory).
-3. Remove `auth-hold` or `refused-mount` from the recovery directory; keep
-   `network-retry`. Rerun `--check` with the plist's arguments, then bootstrap
+3. Remove `auth-hold` or `refused-mount` from the recovery directory.
+   Rerun `--check` with the plist's arguments, then bootstrap
    the plist again.
 
 To remove the helper, unload it and delete the plist; leave the recovery

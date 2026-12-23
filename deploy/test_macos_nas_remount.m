@@ -1,12 +1,16 @@
 // Replace OS calls with fixtures. No SMB or mount syscall runs in these tests.
 #include <sys/attr.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <netdb.h>
 #include <time.h>
 #include <unistd.h>
 @class NSString;
 static NSString *root;
 time_t fixtureTime(time_t *result);
 static int fixtureFsync(int fd);
+static unsigned int fixtureSleep(unsigned int seconds);
+static int fixtureGetaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **found);
 static int fixtureFstat(int fd, struct stat *info);
 static int fixtureLstat(const char *path, struct stat *info);
 static int fixtureFgetattrlist(int fd, void *request, void *buffer, size_t size, unsigned long options);
@@ -15,6 +19,9 @@ static int fixtureFgetattrlist(int fd, void *request, void *buffer, size_t size,
 #define getmntinfo fixtureMountInventory
 #define NetFSMountURLSync fixtureNetFSMount
 #define fsync fixtureFsync
+#define sleep fixtureSleep
+#define getaddrinfo fixtureGetaddrinfo
+#define freeaddrinfo(found) (void)(found)
 #define time fixtureTime
 #define fstat fixtureFstat
 #define lstat fixtureLstat
@@ -25,6 +32,9 @@ static int fixtureFgetattrlist(int fd, void *request, void *buffer, size_t size,
 #undef fstat
 #undef time
 #undef fsync
+#undef sleep
+#undef getaddrinfo
+#undef freeaddrinfo
 #undef main
 
 #include <assert.h>
@@ -35,7 +45,9 @@ static int inventoryCalls;
 static int mountCalls;
 static int mountStatus;
 static BOOL publishMount;
-static BOOL holdPresentAtCall;
+static BOOL attemptRecordedAtCall;
+static time_t nameAppears;
+static int lookups;
 static int syncCalls;
 static int failSyncAt;
 static time_t now;
@@ -105,6 +117,18 @@ static int fixtureFsync(int fd) {
     return fsync(fd);
 }
 
+static unsigned int fixtureSleep(unsigned int seconds) {
+    now += seconds;
+    return 0;
+}
+
+static int fixtureGetaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **found) {
+    assert(strcmp(host, "nas.example.test") == 0 && service == NULL && hints != NULL);
+    lookups++;
+    *found = NULL;
+    return now < nameAppears ? EAI_NONAME : 0;
+}
+
 static int fixtureFstat(int fd, struct stat *info) {
     int result = fstat(fd, info);
     if (result == 0 && S_ISDIR(info->st_mode)) {
@@ -154,7 +178,7 @@ int fixtureNetFSMount(CFURLRef url, CFURLRef mountpath, CFStringRef user, CFStri
     }
     mountCalls++;
     struct stat state;
-    holdPresentAtCall = lstat(hold.fileSystemRepresentation, &state) == 0;
+    attemptRecordedAtCall = lstat(retryState.fileSystemRepresentation, &state) == 0;
     mutateTargetBeforeMount();
     if (duringMount != NULL) {
         duringMount();
@@ -201,7 +225,8 @@ static void resetFixture(void) {
     entries = 1;
     setEntry(0, "apfs", "/", "/dev/fixture");
     inventoryCalls = mountCalls = mountStatus = 0;
-    publishMount = holdPresentAtCall = NO;
+    publishMount = attemptRecordedAtCall = NO;
+    nameAppears = lookups = 0;
     syncCalls = failSyncAt = 0;
     now = 10000;
     mountedSource = mountedPath = reportedPath = NULL;
@@ -218,6 +243,8 @@ static void assertNoHold(void) {
 }
 
 static void cleanFixture(void) {
+    NSString *partial = [retryState stringByAppendingString:@".next"];
+    assert(unlink(partial.fileSystemRepresentation) == 0 || errno == ENOENT);
     assert(unlink(hold.fileSystemRepresentation) == 0 || errno == ENOENT);
     assert(unlink(refusal.fileSystemRepresentation) == 0 || errno == ENOENT);
     assert(unlink(retryState.fileSystemRepresentation) == 0 || errno == ENOENT);
@@ -350,8 +377,9 @@ static void assertSyncFailurePreventsAuthentication(int failedSync) {
     assert(runRemount() == EX_CANTCREAT);
     assert(mountCalls == 0);
     assertNoHold();
+    now += retryBackoff;
     assert(runRemount() == EX_OK);
-    assert(holdPresentAtCall && mountCalls == 1);
+    assert(attemptRecordedAtCall && mountCalls == 1);
 }
 
 static void firstSyncFailurePreventsAuthentication(void) {
@@ -365,7 +393,7 @@ static void directorySyncFailurePreventsAuthentication(void) {
 static void retriesDisconnectsWithinBudget(void) {
     mountStatus = ENOTCONN;
     assert(runRemount() == EX_TEMPFAIL);
-    assert(holdPresentAtCall && mountCalls == 1);
+    assert(attemptRecordedAtCall && mountCalls == 1);
     assertNoHold();
     now += 119;
     assert(runRemount() == EX_TEMPFAIL && mountCalls == 1);
@@ -388,7 +416,7 @@ static void retriesDisconnectsWithinBudget(void) {
 static void retriesUncertainTimeoutWithinBudget(void) {
     mountStatus = ETIMEDOUT;
     assert(runRemount() == EX_TEMPFAIL);
-    assert(holdPresentAtCall && mountCalls == 1);
+    assert(attemptRecordedAtCall && mountCalls == 1);
     assertNoHold();
     assert(runCheck() == EX_UNAVAILABLE);
     now += 119;
@@ -408,22 +436,70 @@ static void retriesDisconnectClassesWithinBudget(void) {
     }
 }
 
-static void holdsNonTransientResults(void) {
-    const int nonTransient[] = {EAUTH, EIO};
-    for (size_t i = 0; i < sizeof(nonTransient) / sizeof(nonTransient[0]); i++) {
-        mountStatus = nonTransient[i];
+static void holdsOnlyRejectedLogins(void) {
+    const int rejected[] = {EAUTH, EACCES, ENETFSACCOUNTRESTRICTED};
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        mountStatus = rejected[i];
         assert(runRemount() == EX_NOPERM);
-        assert(holdPresentAtCall);
+        now += retryWindow;
         assert(runRemount() == EX_NOPERM);
         assert(mountCalls == (int)i + 1);
         clearHold();
     }
+    const int unknown[] = {ENOENT, EIO, -6600};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        mountStatus = unknown[i];
+        assert(runRemount() == EX_TEMPFAIL);
+        assertNoHold();
+        now += retryWindow;
+    }
+    assert(mountCalls == 6);
+}
+
+static void waitsForNameBeforeLogin(void) {
+    publishMount = YES;
+    nameAppears = now + 5;
+    assert(runRemount() == EX_OK);
+    assert(lookups == 6 && mountCalls == 1);
+
+    // A NAS that stays away spends no attempts and is found by a later run.
+    entries = 1;
+    nameAppears = now + 3600;
+    for (int i = 0; i < 5; i++) {
+        assert(runRemount() == EX_NOHOST);
+    }
+    assert(mountCalls == 1 && runCheck() == EX_UNAVAILABLE);
+    now = nameAppears;
+    assert(runRemount() == EX_OK && mountCalls == 2);
+    assertNoHold();
+}
+
+static void stopDuringLogin(void) {
+    _exit(0);
+}
+
+static void retriesAfterHelperStopsDuringLogin(void) {
+    duringMount = stopDuringLogin;
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        runRemount();
+        _exit(1);
+    }
+    int stopped;
+    assert(waitpid(child, &stopped, 0) == child && stopped == 0);
+    duringMount = NULL;
+    assertNoHold();
+    assert(runRemount() == EX_TEMPFAIL && mountCalls == 0);
+    now += retryBackoff;
+    publishMount = YES;
+    assert(runRemount() == EX_OK && mountCalls == 1);
 }
 
 static void holdsUnsupportedAuthentication(void) {
     mountStatus = ENETFSNOAUTHMECHSUPP;
     assert(runRemount() == EX_NOPERM);
-    assert(holdPresentAtCall);
+    assert(attemptRecordedAtCall);
     assert(runRemount() == EX_NOPERM);
     assert(mountCalls == 1);
 }
@@ -559,7 +635,7 @@ static void recreatesTargetRemovedByUnmount(void) {
     assert(runCheck() == EX_UNAVAILABLE && mountCalls == 0);
     publishMount = YES;
     assert(runRemount() == EX_OK && mountCalls == 1);
-    assert(holdPresentAtCall);
+    assert(attemptRecordedAtCall);
     assert(runCheck() == EX_OK);
     assertNoHold();
 }
@@ -622,7 +698,9 @@ int main(int argc, const char *argv[]) {
             {"retriesDisconnectsWithinBudget", retriesDisconnectsWithinBudget},
             {"retriesUncertainTimeoutWithinBudget", retriesUncertainTimeoutWithinBudget},
             {"retriesDisconnectClassesWithinBudget", retriesDisconnectClassesWithinBudget},
-            {"holdsNonTransientResults", holdsNonTransientResults},
+            {"holdsOnlyRejectedLogins", holdsOnlyRejectedLogins},
+            {"waitsForNameBeforeLogin", waitsForNameBeforeLogin},
+            {"retriesAfterHelperStopsDuringLogin", retriesAfterHelperStopsDuringLogin},
             {"holdsUnsupportedAuthentication", holdsUnsupportedAuthentication},
             {"rejectsReplacedAttemptStateBeforeNetFS", rejectsReplacedAttemptStateBeforeNetFS},
             {"rejectsReplacedAttemptStateAfterNetFS", rejectsReplacedAttemptStateAfterNetFS},
