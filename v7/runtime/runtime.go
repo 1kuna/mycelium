@@ -496,11 +496,14 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	}
 	// A plan from before the XPU field: its command names its devices, and
 	// its setup may belong to an XPU attempt.
-	p := plan{XPU: c.Ref.Attempt == 0}
+	var p plan
+	if c.Ref.Attempt == 0 {
+		p.XPU = c.Ref
+	}
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
-	p.XPU = p.XPU || p.hasDevice("xpu")
+	p.nameXPU()
 	g, err := r.host.openGroup(c, &p)
 	if err != nil {
 		return nil, err

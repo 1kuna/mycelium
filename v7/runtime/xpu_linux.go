@@ -14,8 +14,6 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
-
-	"mycelium/v7/contract"
 )
 
 // xpuMajors are the device numbers of /dev/dri and /dev/accel.
@@ -58,13 +56,13 @@ func xpuStopOf(step string) *xpuStop {
 // endAroundXPU ends one tree of an XPU attempt and returns once it is empty.
 // Without a cgroup nothing can hold a process still for the check, so
 // everything is only asked to exit.
-func endAroundXPU(g group, command bool) error {
+func endAroundXPU(g group, command bool, card *cardWait) error {
 	cg, ok := g.(*cgroupGroup)
 	if !ok {
-		return waitForDeviceExit(g)
+		return waitForDeviceExit(g, card)
 	}
 	step := cgroupTree{&cgroupGroup{path: cg.stepPath()}}
-	err := step.waitEvent("populated", 0, func() error { return stopStep(context.Background(), step, command) })
+	err := step.waitEvent("populated", 0, func() error { return stopStep(context.Background(), step, command, card) })
 	if err == nil {
 		xpuStops.Delete(step.path)
 	}
@@ -74,14 +72,20 @@ func endAroundXPU(g group, command bool) error {
 // stopStep is one round of ending a step. Everything in it is asked to exit.
 // Setup that holds no card is then killed. The command keeps as long as it
 // needs to save.
-func stopStep(ctx context.Context, step cgroupTree, command bool) error {
+func stopStep(ctx context.Context, step cgroupTree, command bool, card *cardWait) error {
 	s := xpuStopOf(step.path)
 	if !s.mu.TryLock() {
 		return nil // another caller is in a round
 	}
 	defer s.mu.Unlock()
-	if _, err := askToExit(step, s.asked); err != nil || command {
+	if _, err := askToExit(step, s.asked); err != nil {
 		return err
+	}
+	if pids, err := step.members(); err == nil {
+		card.name(pids)
+	}
+	if command {
+		return nil
 	}
 	if err := killWithoutXPU(ctx, step); err != nil && !cgroupGone(err) && ctx.Err() == nil {
 		return err
@@ -91,20 +95,16 @@ func stopStep(ctx context.Context, step cgroupTree, command bool) error {
 
 // stopAroundXPU is one round of ending every step in an XPU attempt's
 // container. A finished ctx sends nothing.
-func stopAroundXPU(ctx context.Context, container string) error {
+func stopAroundXPU(ctx context.Context, container string, card *cardWait) error {
 	steps, err := filepath.Glob(filepath.Join(container, stepPrefix+"*"))
 	if err != nil {
 		return err
 	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
-			if _, asked := xpuStops.Load(step); !asked {
-				continue
-			}
-			return &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved",
-				Reason: "a process of an XPU job has not exited after SIGTERM. It may hold the card, so it is not killed"}}
+			return err
 		}
-		if err := stopStep(ctx, cgroupTree{&cgroupGroup{path: step}}, filepath.Base(step) == commandStep); err != nil {
+		if err := stopStep(ctx, cgroupTree{&cgroupGroup{path: step}}, filepath.Base(step) == commandStep, card); err != nil {
 			return err
 		}
 	}
@@ -136,12 +136,24 @@ func (g cgroupTree) holdsXPU() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	pid, _, err := cardHolder(pids)
+	return pid != 0, err
+}
+
+// cardHolder is the first of pids that holds a card, with its name, or 0.
+func cardHolder(pids []int) (int, string, error) {
 	for _, pid := range pids {
-		if held, err := holdsXPU(filepath.Join("/proc", strconv.Itoa(pid))); held || err != nil {
-			return held, err
+		proc := filepath.Join("/proc", strconv.Itoa(pid))
+		held, err := holdsXPU(proc)
+		if err != nil {
+			return 0, "", err
+		}
+		if held {
+			comm, _ := os.ReadFile(filepath.Join(proc, "comm"))
+			return pid, strings.TrimSpace(string(comm)), nil
 		}
 	}
-	return false, nil
+	return 0, "", nil
 }
 
 // holdsXPU reports whether a process has a card open or mapped. Threads can

@@ -135,6 +135,7 @@ type launchStatus struct {
 	Eval     *evalProof    `json:"eval,omitempty"`
 	Ready    bool          `json:"ready,omitempty"`
 	Started  *time.Time    `json:"started,omitempty"`
+	Left     *time.Time    `json:"left,omitempty"` // the command of an XPU attempt exited; the launcher waits for the rest
 	Code     int           `json:"code"`
 	Signaled bool          `json:"signaled,omitempty"`
 	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
@@ -400,7 +401,7 @@ func supervise(path string, withWorker bool) int {
 		}
 	}()
 	var st launchStatus
-	var started *time.Time
+	var started, left *time.Time
 	ended := false
 	// After the final go-ahead a worker that takes this tree with it keeps
 	// the pipe open. Relay EOF to the launcher's owned-group teardown.
@@ -462,13 +463,20 @@ func supervise(path string, withWorker bool) int {
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
+		case line.Left != nil:
+			left = line.Left
+			recordLeft(record, left)
 		default:
 			st, ended = line, true
 		}
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		if err := reapOrphans(p.XPU); err != nil {
+		if p.xpu() && left == nil {
+			now := time.Now()
+			recordLeft(record, &now)
+		}
+		if err := reapOrphans(p.xpu()); err != nil {
 			return fault(err)
 		}
 	}
@@ -537,6 +545,15 @@ func recordJobMonitor(root string, pid int, codeHash string) error {
 }
 
 func jobMonitorPath(root string) string { return filepath.Join(root, ".myce-job-monitor") }
+
+// recordLeft tells the worker, through the pending exit record, that only
+// processes the command left behind are still running (see cardWait).
+func recordLeft(record *os.File, at *time.Time) {
+	data, _ := json.Marshal(exitRecord{Pending: true, Left: at})
+	if err := writeReserved(record, data); err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's exit:", err)
+	}
+}
 
 // recordRoom is the room reserved for the exit record: far more than any
 // record takes.
@@ -730,7 +747,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	// cgroup gets one too: the worker ends what is left (endTree).
 	waitAll := func() (all bool) {
 		var deadline <-chan time.Time
-		if !p.XPU || !p.command() && p.KernelGroup {
+		if !p.xpu() || !p.command() && p.KernelGroup {
 			deadline = time.After(sidecarGrace)
 		}
 		for _, r := range started {
@@ -743,7 +760,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		return true
 	}
 	endAll := func() {
-		if p.XPU {
+		if p.xpu() {
 			stopAll(syscall.SIGTERM)
 			waitAll()
 		} else {
@@ -814,7 +831,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		case <-main.done:
 			waiting = false
 		case <-terms:
-			if p.XPU {
+			if p.xpu() {
 				stopAll(syscall.SIGTERM)
 			} else {
 				send(main, syscall.SIGTERM)
@@ -824,7 +841,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			send(main, syscall.SIGTERM)
 		case <-eof:
 			endAll()
-			if p.XPU {
+			if p.xpu() {
 				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
@@ -833,13 +850,18 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	for _, r := range started[:len(started)-1] {
 		send(r, syscall.SIGTERM)
 	}
+	if p.xpu() {
+		now := time.Now()
+		data, _ := json.Marshal(launchStatus{Left: &now})
+		status.Write(append(data, '\n'))
+	}
 	if !waitAll() && meter != nil {
 		// A forced shutdown is never a clean measurement, even
 		// when the kill races the final wait observation.
 		meter.Close()
 		meter = nil
 	}
-	if !p.XPU {
+	if !p.xpu() {
 		stopAll(syscall.SIGKILL)
 	}
 	if main.observeErr != nil {

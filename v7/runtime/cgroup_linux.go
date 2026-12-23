@@ -772,20 +772,28 @@ func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill 
 	if err := r.init(); err != nil {
 		return err
 	}
+	var card *cardWait
+	if !kill {
+		card = cardWaitOf(c)
+	}
 	if slice := r.host.(linuxHost).slice; slice != "" {
 		path := filepath.Join(slice, containerCgroup(c))
-		if err := emptyCgroup(ctx, path, kill); err != nil {
+		if err := emptyCgroup(ctx, path, kill, card); err != nil {
 			return custodyError(err)
 		}
 	}
-	return awaitLease(ctx, c.Root, nil)
+	err := awaitLease(ctx, c.Root, nil)
+	if err == nil {
+		cardWaits.Delete(c.ID)
+	}
+	return err
 }
 
-func emptyCgroup(ctx context.Context, path string, kill bool) error {
+func emptyCgroup(ctx context.Context, path string, kill bool, card *cardWait) error {
 	g := &cgroupGroup{path: path}
 	stalled := ctx.Err
 	if !kill {
-		stalled = func() error { return stopAroundXPU(ctx, path) }
+		stalled = func() error { return stopAroundXPU(ctx, path, card) }
 	} else {
 		if err := g.write("cgroup.kill", "1"); cgroupGone(err) {
 			return nil

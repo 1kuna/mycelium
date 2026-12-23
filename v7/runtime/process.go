@@ -58,6 +58,7 @@ type group interface {
 type exitRecord struct {
 	Detail   string        `json:"detail,omitempty"`
 	Pending  bool          `json:"pending,omitempty"`
+	Left     *time.Time    `json:"left,omitempty"` // while pending: when the command of an XPU attempt exited, leaving others
 	Code     int           `json:"code"`
 	Signaled bool          `json:"signaled,omitempty"`
 	DiskFull bool          `json:"disk_full,omitempty"`
@@ -108,14 +109,19 @@ type process struct {
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
 	started    time.Time
+	card       *cardWait // nil without an XPU
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
-	return &process{
+	proc := &process{
 		host: h, plan: p, g: g, leader: leader, birth: birth,
 		finished: make(chan struct{}), gone: make(chan struct{}),
 		high: map[string]uint64{}, clean: true,
 	}
+	if p.xpu() {
+		proc.card = &cardWait{ref: p.XPU, record: exitPath(p.Dirs.Root)}
+	}
+	return proc
 }
 
 func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
@@ -163,6 +169,7 @@ func (p *process) Terminate() error {
 		return nil
 	default:
 	}
+	p.card.begin(false)
 	if p.g.contained() {
 		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
 	}
@@ -189,19 +196,20 @@ func (p *process) Started() (time.Time, bool) {
 }
 
 func (p *process) Kill() error {
-	if p.plan.XPU && p.plan.command() {
+	if p.plan.xpu() && p.plan.command() {
 		return p.Terminate() // it may be saving
 	}
-	return custodyError(endTree(p.g, p.plan))
+	return custodyError(endTree(p.g, p.plan, p.card))
 }
 
 // endTree is the one way a tree that ran anything is ended. SIGKILL during
 // XPU work can wedge the card, so an XPU attempt's tree goes through
 // endAroundXPU, which alone may kill any of it. Its launcher and supervisor
 // only ask: they can't tell who holds a card.
-func endTree(g group, p *plan) error {
-	if p.XPU {
-		return endAroundXPU(g, p.command())
+func endTree(g group, p *plan, card *cardWait) error {
+	if p.xpu() {
+		card.begin(true)
+		return endAroundXPU(g, p.command(), card)
 	}
 	return g.kill()
 }
@@ -409,13 +417,15 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
+	p.card.track()
+	defer p.card.end()
 	var exited *exec.ExitError
 	if err := wait(); err != nil && !errors.As(err, &exited) {
 		p.retain(err)
 		return
 	}
 	exit := p.recordedExit()
-	cleanup := func() error { return endTree(p.g, p.plan) }
+	cleanup := func() error { return endTree(p.g, p.plan, p.card) }
 	if err := cleanup(); err != nil {
 		p.retain(err)
 		// A launcher can still be exiting on EOF when its supervisor
@@ -452,11 +462,14 @@ func (p *process) watch(wait func() error) {
 
 // Give every XPU descendant SIGTERM before waiting. A parent may need
 // its children to finish before it can save and exit.
-func waitForDeviceExit(g group) error {
+func waitForDeviceExit(g group, card *cardWait) error {
 	sent := map[int]string{}
 	for {
 		if empty, err := askToExit(g, sent); err != nil || empty {
 			return err
+		}
+		if pids, err := g.members(); err == nil {
+			card.name(pids)
 		}
 		time.Sleep(capPeriod)
 	}

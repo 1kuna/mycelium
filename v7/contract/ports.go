@@ -453,6 +453,15 @@ type Runner interface {
 	EmptyContainer(ctx context.Context, c Container, kill bool) error
 }
 
+// CardWait is a wait for processes of an XPU attempt to exit. They are never
+// killed while they may hold a card, so only a person can end a stuck one.
+type CardWait struct {
+	Ref     AttemptRef
+	For     time.Duration
+	Left    bool   // the step or command itself has exited, or its worker has
+	Process string // one that holds a card, when known
+}
+
 type EvalInputs struct {
 	LaunchSHA256  string       `json:"launch_sha256,omitempty"` // verified launch pin on a replicated queue
 	Machine       string       `json:"machine"`
@@ -500,7 +509,7 @@ type ProcessSpec struct {
 	Logs            io.Writer
 
 	Container    Container   // the attempt that owns this tree; zero for a shared build
-	XPU          bool        // the attempt behind this tree uses an XPU, so nothing that may hold a card is killed; setup has no Devices to say so
+	XPU          AttemptRef  // the attempt behind this tree if it uses an XPU, so nothing that may hold a card is killed; setup has no Devices to say so
 	WithWorker   bool        // end the tree with the worker that started it: setup is replayed, never adopted
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	InputPaths   []string    // verified local shared inputs and snapshots

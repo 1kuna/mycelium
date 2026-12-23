@@ -379,7 +379,9 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if r := q.reason(j); r != nil {
 		s.Hold, s.Reason, s.VariantAdvice = r.Hold(), r.Code, r.VariantAdvice
 	}
-	s.Stall = q.stall(j)
+	if s.Reason != contract.ReasonCardHeld { // a stall's advice is to cancel, which can't end this
+		s.Stall = q.stall(j)
+	}
 	return s
 }
 
@@ -573,6 +575,9 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
+	if r := q.cardHeld(j); r != nil {
+		return r
+	}
 	if j.State == contract.StateRunning {
 		return nil
 	}

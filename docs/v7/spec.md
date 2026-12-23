@@ -914,8 +914,9 @@ launch without a separate round trip.
    Emptying kills what is left. In an XPU attempt on Linux, everything that
    ends a process sends SIGTERM, whether or not its worker is alive. Only
    the worker may then kill, and only a setup step it has frozen and found
-   with no card open or mapped. A process that stays is reported as needing
-   a person, and the attempt waits.
+   with no card open or mapped. A process that stays keeps the attempt
+   waiting. The wait itself records that, whichever part of Mycelium is
+   waiting, and the worker reports every such wait as needing a person.
    The container has limits:
    - Linux: an unsandboxed process can move itself to a sibling cgroup.
    - Linux without a cgroup: only the supervisor accounts for its processes.

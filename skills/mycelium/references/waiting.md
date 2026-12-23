@@ -109,6 +109,7 @@ observed by the planner.
 | `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
 | `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `xpu_process_running` | operator | A process of the job outlived its stop on an XPU and may hold the card, so Mycelium won't kill it. Canceling doesn't end it. Send the operator the machine and the process named in the hold. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Holds clear themselves or by their owner's action, and send no completion.

@@ -397,7 +397,8 @@ type MachineHealth struct {
 	Processes      []ProcessMemory     `json:"local_processes,omitempty"`
 	BlockedJobs    map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 
-	Environments map[string]int `json:"waiting_job_environments,omitempty"`
+	Environments map[string]int    `json:"waiting_job_environments,omitempty"`
+	Cleanup      *BuildCleanupHold `json:"cleanup_needs_operator,omitempty"`
 }
 
 // IdleReason is how long a CPU pool with a whole core free, or an unused

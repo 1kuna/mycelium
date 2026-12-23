@@ -202,6 +202,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		} else {
 			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Opportunity)
 		}
+		if h := m.Cleanup; h != nil {
+			fmt.Fprintf(&text, "  Needs you: %s. Next: %s.\n", strings.TrimSuffix(h.Cause.Reason, "."), strings.TrimSuffix(h.Next, "."))
+		}
 		for _, d := range m.Devices {
 			printDeviceFit(&text, d)
 		}

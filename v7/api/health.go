@@ -173,7 +173,10 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 	projects := map[string]string{}
 	if project == "" {
 		for _, m := range v.Machines {
-			machine(m.ID)
+			row := &machine(m.ID).row
+			if hold := m.BuildCleanup; hold != nil && hold.Owner == contract.OwnerOperator {
+				row.Cleanup = hold
+			}
 		}
 		for _, d := range v.Plan.DeviceFits {
 			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)

@@ -26,7 +26,7 @@ type plan struct {
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
 	Devices     []contract.Device    `json:"devices,omitempty"`
 	Eval        *contract.EvalInputs `json:"eval,omitempty"`
-	XPU         bool                 `json:"xpu"` // see endTree; always written, so its absence marks an older release's plan
+	XPU         contract.AttemptRef  `json:"xpu"` // the XPU attempt behind the tree, see endTree; always written, so its absence marks an older release's plan
 	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
@@ -103,6 +103,15 @@ type policy struct {
 	JobUser   string   `json:"job_user,omitempty"`   // Darwin plain-job account, exclusive to this process tree
 	JobUID    uint32   `json:"job_uid,omitempty"`
 	JobLease  string   `json:"job_lease,omitempty"`
+}
+
+func (p *plan) xpu() bool { return p.XPU != (contract.AttemptRef{}) }
+
+// nameXPU covers a tree that says it is XPU work only by its devices.
+func (p *plan) nameXPU() {
+	if !p.xpu() && p.hasDevice("xpu") {
+		p.XPU = p.Ref
+	}
 }
 
 // command reports whether this tree is an attempt's command. Setup and shared
@@ -220,7 +229,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
 		XPU: s.XPU, Cores: s.Cores, Background: s.Background, DiskWeight: s.DiskWeight, StreamLogsOnly: s.StreamLogsOnly, Exe: exe, Container: s.Container}
-	p.XPU = p.XPU || p.hasDevice("xpu")
+	p.nameXPU()
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

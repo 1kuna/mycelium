@@ -1630,6 +1630,10 @@ func (w *worker) checkin() contract.Checkin {
 		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
 	}
 	care := machine.Care()
+	var cardWaits []contract.CardWait
+	if runner, ok := w.cfg.Runner.(interface{ CardWaits() []contract.CardWait }); ok {
+		cardWaits = runner.CardWaits()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.inventory.MachineCare != care {
@@ -1695,7 +1699,7 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
-			cleanup.pending, nil, w.clock.Now().Sub(cleanup.since), 0)
+			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
 	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
@@ -1755,10 +1759,12 @@ func (w *worker) checkin() contract.Checkin {
 		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
-			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
-			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending, a.cleanupStuck,
+			c.Environments = putCleanupReport(c.Environments, contract.CleanupKey(a.ref), a.cleanupPending,
 				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
 		}
+	}
+	for _, wait := range cardWaits {
+		c.Environments = w.putCardWait(c.Environments, wait)
 	}
 	// An exit can race the sampler. Report the next paired reading
 	// promptly so the planner can refill the released room.

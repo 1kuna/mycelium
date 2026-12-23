@@ -696,7 +696,7 @@ func TestBwrapSupervisorExitLeavesLauncherInControl(t *testing.T) {
 	} {
 		p := &plan{Policy: policy{Enforcer: "bwrap", Tool: "bwrap", Sandbox: tc.sandbox}}
 		if tc.cooperative {
-			p.XPU = true
+			p.XPU = contract.AttemptRef{Job: "job", Attempt: 1}
 		}
 		args, err := confineArgv(p, []string{"launcher"})
 		if err != nil || slices.Contains(args, "--die-with-parent") != tc.dieWithParent ||

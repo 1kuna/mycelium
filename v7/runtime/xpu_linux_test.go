@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -65,11 +66,15 @@ func TestXPUSetupIsNeverKilledWithACard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			old := strings.Replace(string(data), `"xpu":true,`, "", 1)
-			if old == string(data) {
-				t.Fatal("the plan does not name an XPU attempt")
+			var old map[string]json.RawMessage
+			if err := json.Unmarshal(data, &old); err != nil || old["xpu"] == nil {
+				t.Fatalf("the plan does not name an XPU attempt: %v", err)
 			}
-			if err := os.WriteFile(planPath(s.Dirs.Root), []byte(old), 0o600); err != nil {
+			delete(old, "xpu")
+			if data, err = json.Marshal(old); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(planPath(s.Dirs.Root), data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			proc, err := r.Adopt(t.Context(), custody, nil, 0)
@@ -88,7 +93,7 @@ func TestXPUSetupIsNeverKilledWithACard(t *testing.T) {
 					script = "exec 9<>/dev/ptmx; " + script
 				}
 				s := inContainer(t, spec(t, script))
-				s.XPU, s.WithWorker = true, true
+				s.XPU, s.WithWorker = s.Container.Ref, true
 				contained := how != "older release"
 				group := filepath.Join(testSlice(), containerCgroup(s.Container))
 				if !contained {
@@ -122,12 +127,20 @@ func TestXPUSetupIsNeverKilledWithACard(t *testing.T) {
 				defer cancel()
 				if contained {
 					err := r.EmptyContainer(ctx, s.Container, false)
-					var stuck *contract.CauseError
-					if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &stuck) || stuck.Cause.Reason == "" {
-						t.Fatalf("a held card was not reported: %v", err)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("a held card read as empty: %v", err)
 					}
 				}
 				<-ctx.Done()
+				owner := s.XPU
+				if !contained {
+					owner = s.Ref // its plan doesn't name the attempt
+				}
+				if !slices.ContainsFunc(r.(*Runner).CardWaits(), func(w contract.CardWait) bool {
+					return w.Ref == owner && w.Left && w.For > time.Second && strings.Contains(w.Process, "(pid ")
+				}) {
+					t.Fatalf("a held card was not reported: %+v", r.(*Runner).CardWaits())
+				}
 				for _, pid := range readPids(t, filepath.Join(s.Dirs.Work, "pids")) {
 					if !alive(pid) {
 						t.Fatal("killed setup that held a card")
@@ -154,6 +167,9 @@ func TestXPUSetupIsNeverKilledWithACard(t *testing.T) {
 				}
 				if done != nil {
 					<-done
+				}
+				if left := r.(*Runner).CardWaits(); len(left) != 0 {
+					t.Fatalf("still waiting for %+v", left)
 				}
 			})
 		}

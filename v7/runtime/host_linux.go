@@ -233,7 +233,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	// launcher drain its own groups on control-pipe EOF there, and on
 	// an XPU attempt, whose processes the kernel must not kill either.
 	base := []string{pol.Tool, "--unshare-user"}
-	if pol.Sandbox && !p.XPU {
+	if pol.Sandbox && !p.xpu() {
 		base = append(base, "--die-with-parent")
 	}
 	a := slices.Clone(base)

@@ -103,16 +103,10 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.xpu {
 		return
 	}
-	grace := r.grace
+	grace := a.stopGrace(r)
 	var saveCap time.Time
 	now := w.clock.Now()
 	if r.save {
-		if grace <= 0 {
-			grace = contract.FirstSaveGrace
-			if a.launch.SaveTime > 0 {
-				grace = 2 * a.launch.SaveTime
-			}
-		}
 		if a.launch.CheckpointGrace > 0 {
 			saveCap = now.Add(a.launch.CheckpointGrace)
 		}
@@ -156,6 +150,17 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 			}
 		}
 	}()
+}
+
+// stopGrace is how long a stop lets the tree exit before it does more.
+func (a *attempt) stopGrace(r stopReq) time.Duration {
+	if !r.save || r.grace > 0 {
+		return r.grace
+	}
+	if a.launch.SaveTime > 0 {
+		return 2 * a.launch.SaveTime
+	}
+	return contract.FirstSaveGrace
 }
 
 // stopDeadline applies an explicit job cap to the save's current deadline.

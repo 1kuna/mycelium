@@ -80,11 +80,10 @@ type attempt struct {
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
-	cleanupStuck    error // the container holds a process only a person can end
-	settled         bool  // the queue has the result
-	discard         bool  // the queue explicitly released a refused or abandoned grant
-	cleaning        bool  // end has begun: nothing reads the attempt's files any more
-	letGo           bool  // stale, slept or released while held: clean, then forget
+	settled         bool // the queue has the result
+	discard         bool // the queue explicitly released a refused or abandoned grant
+	cleaning        bool // end has begun: nothing reads the attempt's files any more
+	letGo           bool // stale, slept or released while held: clean, then forget
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -130,6 +129,14 @@ func (a *attempt) report() contract.AttemptReport {
 		r.Checkpoint = a.checkpoint
 	}
 	return r
+}
+
+// xpuRef names the attempt to a runner that must not kill XPU work.
+func (a *attempt) xpuRef() contract.AttemptRef {
+	if !a.xpu {
+		return contract.AttemptRef{}
+	}
+	return a.ref
 }
 
 // mainStarted is when the command itself began: the runtime's record,
@@ -425,7 +432,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		if strings.HasPrefix(spec.Dirs.Root, a.dirs.Root+string(filepath.Separator)) {
 			spec.Container, spec.WithWorker = a.rec.Container, a.rec.Container.ID != ""
 		}
-		spec.XPU = a.xpu
+		spec.XPU = a.xpuRef()
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 		return w.trackSupervisor(a, spec)
 	}
@@ -774,7 +781,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Ref:             a.ref,
 		Dirs:            a.dirs,
 		Container:       a.rec.Container,
-		XPU:             a.xpu,
+		XPU:             a.xpuRef(),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),

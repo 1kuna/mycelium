@@ -1268,12 +1268,11 @@ func (lostExit) Kill() error { return nil }
 // until then a process that can't be ended is shown as needing a person.
 func TestEmptyContainerSettlesCanceledSetup(t *testing.T) {
 	h := newHarness(t)
-	card := &contract.CauseError{Err: context.DeadlineExceeded, Cause: contract.Cause{Class: "host", Code: "custody_unresolved", Reason: "holds the card"}}
 	var held atomic.Bool
 	held.Store(true)
 	h.runner.empty = func(context.Context, contract.Container, bool) error {
 		if held.Load() {
-			return card
+			return context.DeadlineExceeded
 		}
 		return nil
 	}
@@ -1287,8 +1286,8 @@ func TestEmptyContainerSettlesCanceledSetup(t *testing.T) {
 	h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
 	h.cycle()
 	h.until(func() bool {
-		cause := h.w.checkin().Environments["attempt/job-1/1"].Cause
-		return cause != nil && cause.DetailCode == contract.BuildCleanupStopFailed && cause.Reason == "holds the card"
+		c := h.w.checkin()
+		return c.BuildCleanup && c.Environments[contract.CleanupKey(ref1)].Cause != nil
 	}, false)
 	held.Store(false)
 	h.until(h.phase(ref1, contract.PhaseReleased), true)

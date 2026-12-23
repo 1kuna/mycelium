@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -79,7 +80,7 @@ func (plainBuilds) IsolatesBuilds() bool { return false }
 
 // Every step of an XPU attempt must say so: its devices don't.
 func (b plainBuilds) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
-	if s.XPU != b.xpu {
+	if (s.XPU != contract.AttemptRef{}) != b.xpu {
 		return nil, fmt.Errorf("step %v started with XPU %v", s.Ref, s.XPU)
 	}
 	return b.Runner.Start(ctx, s)
@@ -163,17 +164,9 @@ func lines(path string) []string {
 	return strings.Fields(string(data))
 }
 
-// A worker killed with SIGKILL at any stored step, or while setup or the job
-// runs, leaves a record its successor can finish from: the command starts
-// once, one result is accepted, and nothing of the attempt is left.
-func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
-	if data := os.Getenv("WORKER_CRASH_TEST"); data != "" {
-		var c crashWorker
-		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			t.Fatal(err)
-		}
-		t.Fatal(c.run())
-	}
+// crashQueue is a queue for real workers, and a folder for them.
+func crashQueue(t *testing.T) (base, url string, cl *client.Client) {
+	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -203,10 +196,25 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 		srv.Close()
 		node.Close()
 	})
-	cl, err := client.New(client.Config{Queue: srv.URL, Token: crashToken})
+	cl, err = client.New(client.Config{Queue: srv.URL, Token: crashToken})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return base, srv.URL, cl
+}
+
+// A worker killed with SIGKILL at any stored step, or while setup or the job
+// runs, leaves a record its successor can finish from: the command starts
+// once, one result is accepted, and nothing of the attempt is left.
+func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
+	if data := os.Getenv("WORKER_CRASH_TEST"); data != "" {
+		var c crashWorker
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal(c.run())
+	}
+	base, queue, cl := crashQueue(t)
 	for _, kind := range []string{"kept", "private", "xpu"} {
 		private, xpu := kind != "kept", kind == "xpu"
 		if xpu && goruntime.GOOS != "linux" {
@@ -215,7 +223,7 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 		// A run nobody interrupts shows how many writes there are.
 		name := kind + "-whole"
 		whole := crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, XPU: xpu}
-		if !t.Run(name, func(t *testing.T) { whole.check(t, cl, srv.URL, private) }) {
+		if !t.Run(name, func(t *testing.T) { whole.check(t, cl, queue, private) }) {
 			continue
 		}
 		data, _ := os.ReadFile(filepath.Join(whole.Root, "records"))
@@ -233,7 +241,7 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 				t.Run(p.String(), func(t *testing.T) {
 					t.Parallel()
 					name := kind + "-" + strings.ReplaceAll(p.String(), " ", "-")
-					crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, Crash: p, XPU: xpu}.check(t, cl, srv.URL, private)
+					crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, Crash: p, XPU: xpu}.check(t, cl, queue, private)
 				})
 			}
 		})
@@ -264,21 +272,27 @@ func (c crashWorker) forgetContainers(t *testing.T) {
 	}
 }
 
-func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, private bool) {
+// prepare lays out the machine. Its uv runs daemon while it installs.
+func (c *crashWorker) prepare(t *testing.T, queue, daemon string) {
+	t.Helper()
 	c.Node.Roles, c.Node.Queue, c.Node.Role = []string{"worker"}, queue, "node"
 	c.Node.StateRoot, c.Node.CacheRoot = filepath.Join(c.Root, "state"), filepath.Join(c.Root, "cache")
 	if err := os.MkdirAll(filepath.Join(c.Root, "bin"), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	daemon := ""
-	if c.XPU {
-		daemon = fmt.Sprintf("setsid sleep 300 >/dev/null 2>&1 & echo $! >>'%s'\n", filepath.Join(c.Root, "daemon"))
 	}
 	uv := "#!/bin/sh\nset -eu\nif [ \"$1 $2\" = 'pip compile' ]; then exit 1; fi\nif [ \"$1\" = pip ]; then\n" + daemon + mark(c.Root, "setup") +
 		"else\nmkdir -p venv/bin venv/lib/python3.12/site-packages; touch venv/bin/python\nfi\n"
 	if err := os.WriteFile(filepath.Join(c.Root, "bin", "uv"), []byte(uv), 0o700); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, private bool) {
+	daemon := ""
+	if c.XPU {
+		daemon = fmt.Sprintf("setsid sleep 300 >/dev/null 2>&1 & echo $! >>'%s'\n", filepath.Join(c.Root, "daemon"))
+	}
+	c.prepare(t, queue, daemon)
 	cmd := c.start(t)
 	exited := make(chan struct{})
 	go func() { cmd.Wait(); close(exited) }()
@@ -396,5 +410,113 @@ func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, privat
 				t.Errorf("%s process %d is still running", kind, pid)
 			}
 		}
+	}
+}
+
+// A process an XPU attempt leaves behind on the card is never killed, so the
+// job and the machine must say that they wait for it, with nobody canceling.
+func TestStuckCardHolderIsReported(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("only Linux workers have an XPU")
+	}
+	base, queue, cl := crashQueue(t)
+	for _, left := range []string{"setup", "command", "canceled"} {
+		t.Run(left, func(t *testing.T) {
+			t.Parallel()
+			c := crashWorker{Root: filepath.Join(base, left), Node: contract.NodeConfig{Host: left}, XPU: true}
+			// Mapping a file under /dev/dri/ is how a process holds a card.
+			shell, err := os.ReadFile("/bin/sh")
+			holder := filepath.Join(c.Root, "dev", "dri", "holder")
+			if err == nil {
+				err = os.MkdirAll(filepath.Dir(holder), 0o700)
+			}
+			if err == nil {
+				err = os.WriteFile(holder, shell, 0o700)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			hold := fmt.Sprintf("(trap '' TERM HUP INT; exec setsid '%s' -c 'while :; do sleep 1; done') >/dev/null 2>&1 & echo $! >>'%s'\n", holder, filepath.Join(c.Root, "holder"))
+			daemon, command := "", hold
+			switch left {
+			case "setup":
+				daemon, command = hold, ""
+			case "canceled":
+				command += "sleep 300\n"
+			}
+			c.prepare(t, queue, daemon)
+			cmd := c.start(t)
+			release := func() {
+				for _, p := range lines(filepath.Join(c.Root, "holder")) {
+					if pid, _ := strconv.Atoi(p); pid > 0 {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+			}
+			t.Cleanup(func() {
+				release()
+				cmd.Process.Kill()
+				cmd.Wait()
+				if t.Failed() {
+					log, _ := os.ReadFile(filepath.Join(c.Root, "log"))
+					t.Logf("worker log:\n%s", log)
+				}
+			})
+			job, err := cl.Submit(t.Context(), contract.Spec{Name: "stuck", Project: "proj", AllowedMachines: []string{left},
+				Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"xpu"}}, HostMemoryGB: 1},
+				Run:   contract.RunSpec{Command: []string{"sh", "-ec", command + "echo done >result.txt"}}, WorkerData: contract.WorkerDataEphemeral,
+				Outputs: map[string]string{"result.txt": "result.txt"},
+				Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+					Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}}}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func() (h contract.HealthReport, m contract.MachineHealth) {
+				if j, err := cl.Job(t.Context(), job.ID, ""); err == nil {
+					job = j
+				}
+				if err := cl.Call(t.Context(), http.MethodGet, "/api/health", nil, &h); err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range h.Machines {
+					if row.ID == left {
+						m = row
+					}
+				}
+				return h, m
+			}
+			until := func(what string, cond func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(40 * time.Second); !cond(); time.Sleep(50 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						_, m := read()
+						t.Fatalf("never: %s; job %s %q %+v, health %+v", what, job.State, job.Reason, job.Hold, m.Cleanup)
+					}
+				}
+			}
+			until("the holder runs", func() bool { return len(lines(filepath.Join(c.Root, "holder"))) == 1 })
+			if left == "canceled" {
+				until("the command runs", func() bool { read(); return job.StartedAt != nil })
+				if _, err := cl.Cancel(t.Context(), job.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			until("the job, its machine and health name the wait", func() bool {
+				h, m := read()
+				return job.Hold != nil && job.Hold.Code == contract.ReasonCardHeld && job.Hold.Owner == contract.OwnerOperator && job.Hold.Next != "" &&
+					m.Cleanup != nil && m.Cleanup.Cause.DetailCode == contract.CleanupHoldsCard &&
+					slices.ContainsFunc(h.Waiting, func(w contract.WaitState) bool { return w.ID == job.ID && w.Hold != nil && w.Hold.Code == contract.ReasonCardHeld })
+			})
+			t.Logf("%s: %s; next: %s", job.State, job.Hold.Detail, job.Hold.Next)
+			if pid, _ := strconv.Atoi(lines(filepath.Join(c.Root, "holder"))[0]); syscall.Kill(pid, 0) != nil {
+				t.Fatal("the holder was killed")
+			}
+			release()
+			want := contract.StateSucceeded
+			if left == "canceled" {
+				want = contract.StateCancelled
+			}
+			until("the job ends once the holder does", func() bool { _, m := read(); return job.State == want && m.Cleanup == nil })
+		})
 	}
 }
