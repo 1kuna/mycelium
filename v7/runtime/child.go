@@ -468,7 +468,7 @@ func supervise(path string, withWorker bool) int {
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
+		if err := reapOrphans(p.XPU); err != nil {
 			return fault(err)
 		}
 	}
@@ -725,14 +725,25 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			send(r, sig)
 		}
 	}
-	cooperative := p.hasDevice("xpu")
-	waitAll := func() {
-		for _, r := range started {
-			<-r.done
+	// waitAll waits for every member. Sidecars get a grace once main has
+	// exited, except where XPU work could still be running. XPU setup in a
+	// cgroup gets one too: the worker ends what is left (endTree).
+	waitAll := func() (all bool) {
+		var deadline <-chan time.Time
+		if !p.XPU || !p.command() && p.KernelGroup {
+			deadline = time.After(sidecarGrace)
 		}
+		for _, r := range started {
+			select {
+			case <-r.done:
+			case <-deadline:
+				return false
+			}
+		}
+		return true
 	}
 	endAll := func() {
-		if cooperative {
+		if p.XPU {
 			stopAll(syscall.SIGTERM)
 			waitAll()
 		} else {
@@ -803,7 +814,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		case <-main.done:
 			waiting = false
 		case <-terms:
-			if cooperative {
+			if p.XPU {
 				stopAll(syscall.SIGTERM)
 			} else {
 				send(main, syscall.SIGTERM)
@@ -813,7 +824,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			send(main, syscall.SIGTERM)
 		case <-eof:
 			endAll()
-			if cooperative {
+			if p.XPU {
 				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
@@ -822,25 +833,13 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	for _, r := range started[:len(started)-1] {
 		send(r, syscall.SIGTERM)
 	}
-	if cooperative {
-		waitAll()
-	} else {
-		deadline := time.NewTimer(sidecarGrace)
-		defer deadline.Stop()
-	drain:
-		for _, r := range started[:len(started)-1] {
-			select {
-			case <-r.done:
-			case <-deadline.C:
-				// A forced shutdown is never a clean measurement, even
-				// when the kill races the final wait observation.
-				if meter != nil {
-					meter.Close()
-					meter = nil
-				}
-				break drain
-			}
-		}
+	if !waitAll() && meter != nil {
+		// A forced shutdown is never a clean measurement, even
+		// when the kill races the final wait observation.
+		meter.Close()
+		meter = nil
+	}
+	if !p.XPU {
 		stopAll(syscall.SIGKILL)
 	}
 	if main.observeErr != nil {

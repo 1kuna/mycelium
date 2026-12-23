@@ -911,9 +911,11 @@ launch without a separate round trip.
    Windows. Every setup step and the command start inside it, except a
    shared environment build. Setup ends with its worker. A pre-start record
    is replayed only once its container is empty and its folder is gone.
-   Emptying kills what is left. In an XPU attempt on Linux it sends SIGTERM
-   and kills only a setup step that has no card open or mapped. A process
-   that stays is reported as needing a person, and the attempt waits.
+   Emptying kills what is left. In an XPU attempt on Linux, everything that
+   ends a process sends SIGTERM, whether or not its worker is alive. Only
+   the worker may then kill, and only a setup step it has frozen and found
+   with no card open or mapped. A process that stays is reported as needing
+   a person, and the attempt waits.
    The container has limits:
    - Linux: an unsandboxed process can move itself to a sibling cgroup.
    - Linux without a cgroup: only the supervisor accounts for its processes.

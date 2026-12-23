@@ -70,9 +70,20 @@ func crashRunner(n contract.NodeConfig) *runtime.Runner {
 }
 
 // These machines have no isolated builder: setup runs as plain steps.
-type plainBuilds struct{ *runtime.Runner }
+type plainBuilds struct {
+	*runtime.Runner
+	xpu bool
+}
 
 func (plainBuilds) IsolatesBuilds() bool { return false }
+
+// Every step of an XPU attempt must say so: its devices don't.
+func (b plainBuilds) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.XPU != b.xpu {
+		return nil, fmt.Errorf("step %v started with XPU %v", s.Ref, s.XPU)
+	}
+	return b.Runner.Start(ctx, s)
+}
 
 // run is the worker process. It logs every record it writes.
 func (c crashWorker) run() error {
@@ -116,7 +127,7 @@ func (c crashWorker) run() error {
 		devices = []probe.FakeDevice{{Platform: "xpu", MemoryGB: 8}}
 	}
 	return dev.RunWorker(context.Background(), dev.WorkerConfig{Node: c.Node, API: cl, Transfer: files.NewTransfer(c.Node.Queue, crashToken, nil),
-		Runner: plainBuilds{crashRunner(c.Node)}, Prober: probe.Fake(4, 8, devices), Clock: contract.SystemClock{}, Version: "v7-crash"})
+		Runner: plainBuilds{crashRunner(c.Node), c.XPU}, Prober: probe.Fake(4, 8, devices), Clock: contract.SystemClock{}, Version: "v7-crash"})
 }
 
 func (c crashWorker) start(t *testing.T) *exec.Cmd {

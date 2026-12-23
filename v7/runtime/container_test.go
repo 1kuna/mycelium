@@ -39,16 +39,20 @@ const stubbornTree = `trap "" HUP TERM INT; echo $$ >> pids; (trap "" HUP TERM I
 
 func treeStarted(t *testing.T, s contract.ProcessSpec) []int {
 	t.Helper()
+	return setupStarted(t, s, 2)
+}
+
+func setupStarted(t *testing.T, s contract.ProcessSpec, n int) []int {
+	t.Helper()
 	pids := filepath.Join(s.Dirs.Work, "pids")
-	waitFor(t, "the step's processes", func() bool { return len(readPids(t, pids)) == 2 })
+	waitFor(t, "the step's processes", func() bool { return len(readPids(t, pids)) == n })
 	return readPids(t, pids)
 }
 
-// A worker killed during setup leaves a container its successor can empty
-// from the name alone: no journal of the step, and no process left.
-func TestContainerEmptiesAfterWorkerKill(t *testing.T) {
-	s := inContainer(t, spec(t, stubbornTree))
-	s.WithWorker = true
+// startInWorker starts s in a worker process of its own. One that ends with
+// its worker keeps that process until the test kills it.
+func startInWorker(t *testing.T, s contract.ProcessSpec) (*exec.Cmd, contract.Custody) {
+	t.Helper()
 	data, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -56,9 +60,26 @@ func TestContainerEmptiesAfterWorkerKill(t *testing.T) {
 	worker := exec.Command(os.Args[0])
 	worker.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
 	worker.Stderr = os.Stderr
+	out, err := worker.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := worker.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var custody contract.Custody
+	if err := json.NewDecoder(out).Decode(&custody); err != nil {
+		t.Fatal(err)
+	}
+	return worker, custody
+}
+
+// A worker killed during setup leaves a container its successor can empty
+// from the name alone: no journal of the step, and no process left.
+func TestContainerEmptiesAfterWorkerKill(t *testing.T) {
+	s := inContainer(t, spec(t, stubbornTree))
+	s.WithWorker = true
+	worker, _ := startInWorker(t, s)
 	pids := treeStarted(t, s)
 	if err := worker.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -72,9 +93,8 @@ func TestContainerEmptiesAfterWorkerKill(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if slices.ContainsFunc(pids, alive) {
-		t.Fatalf("setup outlived its container: %v", pids)
-	}
+	// macOS counts a killed process as gone once it is exiting.
+	waitFor(t, "the step's processes to exit", func() bool { return !slices.ContainsFunc(pids, alive) })
 }
 
 // Losing the supervisor alone must not hide what it started.
@@ -94,9 +114,8 @@ func TestContainerFindsATreeWithoutItsSupervisor(t *testing.T) {
 	if err := r.EmptyContainer(ctx, s.Container, true); err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(pids, alive) {
-		t.Fatalf("processes outlived their container: %v", pids)
-	}
+	// macOS counts a killed process as gone once it is exiting.
+	waitFor(t, "the step's processes to exit", func() bool { return !slices.ContainsFunc(pids, alive) })
 	// Emptying it under the step's own watcher must not cost the exit.
 	waitExitOf(t, proc, 10*time.Second)
 }

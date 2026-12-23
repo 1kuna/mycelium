@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -39,34 +40,75 @@ func (g cgroupTree) members() ([]int, error) {
 	return all, err
 }
 
-// stopAroundXPU is one round of ending an XPU attempt. SIGKILL during XPU
-// work can wedge the card, so everything is asked to exit, and only a setup
-// step that holds no card is killed. The command keeps as long as it needs to
-// save. A finished ctx sends nothing.
-func stopAroundXPU(ctx context.Context, g *cgroupGroup, asked map[int]string) error {
-	if err := ctx.Err(); err != nil {
-		if len(asked) == 0 {
-			return err
-		}
-		return &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved",
-			Reason: "a process of an XPU job has not exited after SIGTERM. It may hold the card, so it is not killed"}}
+// xpuStop is the state of ending one step of an XPU attempt. The step's own
+// watcher, a cancel and EmptyContainer can all be ending it, and a thaw by
+// one must not come between another's check and kill.
+type xpuStop struct {
+	mu    sync.Mutex
+	asked map[int]string // processes already sent SIGTERM
+}
+
+var xpuStops sync.Map // step cgroup to *xpuStop
+
+func xpuStopOf(step string) *xpuStop {
+	s, _ := xpuStops.LoadOrStore(step, &xpuStop{asked: map[int]string{}})
+	return s.(*xpuStop)
+}
+
+// endAroundXPU ends one tree of an XPU attempt and returns once it is empty.
+// Without a cgroup nothing can hold a process still for the check, so
+// everything is only asked to exit.
+func endAroundXPU(g group, command bool) error {
+	cg, ok := g.(*cgroupGroup)
+	if !ok {
+		return waitForDeviceExit(g)
 	}
-	if _, err := askToExit(cgroupTree{g}, asked); err != nil {
+	step := cgroupTree{&cgroupGroup{path: cg.stepPath()}}
+	err := step.waitEvent("populated", 0, func() error { return stopStep(context.Background(), step, command) })
+	if err == nil {
+		xpuStops.Delete(step.path)
+	}
+	return err
+}
+
+// stopStep is one round of ending a step. Everything in it is asked to exit.
+// Setup that holds no card is then killed. The command keeps as long as it
+// needs to save.
+func stopStep(ctx context.Context, step cgroupTree, command bool) error {
+	s := xpuStopOf(step.path)
+	if !s.mu.TryLock() {
+		return nil // another caller is in a round
+	}
+	defer s.mu.Unlock()
+	if _, err := askToExit(step, s.asked); err != nil || command {
 		return err
 	}
-	steps, err := filepath.Glob(filepath.Join(g.path, stepPrefix+"*"))
+	if err := killWithoutXPU(ctx, step); err != nil && !cgroupGone(err) && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+// stopAroundXPU is one round of ending every step in an XPU attempt's
+// container. A finished ctx sends nothing.
+func stopAroundXPU(ctx context.Context, container string) error {
+	steps, err := filepath.Glob(filepath.Join(container, stepPrefix+"*"))
 	if err != nil {
 		return err
 	}
 	for _, step := range steps {
-		if filepath.Base(step) == commandStep {
-			continue
+		if err := ctx.Err(); err != nil {
+			if _, asked := xpuStops.Load(step); !asked {
+				continue
+			}
+			return &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved",
+				Reason: "a process of an XPU job has not exited after SIGTERM. It may hold the card, so it is not killed"}}
 		}
-		if err := killWithoutXPU(ctx, cgroupTree{&cgroupGroup{path: step}}); err != nil && !cgroupGone(err) && ctx.Err() == nil {
+		if err := stopStep(ctx, cgroupTree{&cgroupGroup{path: step}}, filepath.Base(step) == commandStep); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // killWithoutXPU kills a step once it is frozen without a card: a frozen

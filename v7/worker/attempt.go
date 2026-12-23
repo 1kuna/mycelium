@@ -425,6 +425,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		if strings.HasPrefix(spec.Dirs.Root, a.dirs.Root+string(filepath.Separator)) {
 			spec.Container, spec.WithWorker = a.rec.Container, a.rec.Container.ID != ""
 		}
+		spec.XPU = a.xpu
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 		return w.trackSupervisor(a, spec)
 	}
@@ -773,6 +774,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Ref:             a.ref,
 		Dirs:            a.dirs,
 		Container:       a.rec.Container,
+		XPU:             a.xpu,
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),

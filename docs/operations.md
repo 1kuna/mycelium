@@ -1412,7 +1412,9 @@ has not: install the release there, or switch its worker On.
 
 v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
-state. r6.77 can't read v7 state, and the cutover's
+state, or an earlier worker binary after a newer one has run. An earlier
+worker doesn't know the containers that hold a newer one's attempts, so it can
+strand them. r6.77 can't read v7 state, and the cutover's
 [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
 state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
 refuses an existing pre-v7 configuration before writing any files. Restore a

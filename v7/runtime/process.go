@@ -189,10 +189,21 @@ func (p *process) Started() (time.Time, bool) {
 }
 
 func (p *process) Kill() error {
-	if p.plan.hasDevice("xpu") {
-		return p.Terminate()
+	if p.plan.XPU && p.plan.command() {
+		return p.Terminate() // it may be saving
 	}
-	return custodyError(p.g.kill())
+	return custodyError(endTree(p.g, p.plan))
+}
+
+// endTree is the one way a tree that ran anything is ended. SIGKILL during
+// XPU work can wedge the card, so an XPU attempt's tree goes through
+// endAroundXPU, which alone may kill any of it. Its launcher and supervisor
+// only ask: they can't tell who holds a card.
+func endTree(g group, p *plan) error {
+	if p.XPU {
+		return endAroundXPU(g, p.command())
+	}
+	return g.kill()
 }
 
 func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
@@ -404,10 +415,7 @@ func (p *process) watch(wait func() error) {
 		return
 	}
 	exit := p.recordedExit()
-	cleanup := p.g.kill
-	if p.plan.hasDevice("xpu") {
-		cleanup = func() error { return waitForDeviceExit(p.g) }
-	}
+	cleanup := func() error { return endTree(p.g, p.plan) }
 	if err := cleanup(); err != nil {
 		p.retain(err)
 		// A launcher can still be exiting on EOF when its supervisor

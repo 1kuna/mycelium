@@ -500,6 +500,7 @@ type ProcessSpec struct {
 	Logs            io.Writer
 
 	Container    Container   // the attempt that owns this tree; zero for a shared build
+	XPU          bool        // the attempt behind this tree uses an XPU, so nothing that may hold a card is killed; setup has no Devices to say so
 	WithWorker   bool        // end the tree with the worker that started it: setup is replayed, never adopted
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	InputPaths   []string    // verified local shared inputs and snapshots

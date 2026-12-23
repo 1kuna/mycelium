@@ -774,20 +774,18 @@ func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill 
 	}
 	if slice := r.host.(linuxHost).slice; slice != "" {
 		path := filepath.Join(slice, containerCgroup(c))
-		asked, _ := r.asked.LoadOrStore(c.ID, map[int]string{})
-		if err := emptyCgroup(ctx, path, kill, asked.(map[int]string)); err != nil {
+		if err := emptyCgroup(ctx, path, kill); err != nil {
 			return custodyError(err)
 		}
-		r.asked.Delete(c.ID)
 	}
 	return awaitLease(ctx, c.Root, nil)
 }
 
-func emptyCgroup(ctx context.Context, path string, kill bool, asked map[int]string) error {
+func emptyCgroup(ctx context.Context, path string, kill bool) error {
 	g := &cgroupGroup{path: path}
 	stalled := ctx.Err
 	if !kill {
-		stalled = func() error { return stopAroundXPU(ctx, g, asked) }
+		stalled = func() error { return stopAroundXPU(ctx, path) }
 	} else {
 		if err := g.write("cgroup.kill", "1"); cgroupGone(err) {
 			return nil
@@ -813,6 +811,7 @@ func emptyCgroup(ctx context.Context, path string, kill bool, asked map[int]stri
 		return err
 	}
 	for _, group := range slices.Backward(groups) {
+		xpuStops.Delete(group)
 		if err := os.Remove(group); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

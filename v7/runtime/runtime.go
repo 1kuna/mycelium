@@ -83,7 +83,6 @@ type Runner struct {
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
-	asked    sync.Map   // container ID to the processes already sent SIGTERM; one caller empties a container at a time
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)
@@ -263,6 +262,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		defer out.Close()
 		relay(out, s.Logs)
 	}()
+	// No payload has run before the go-ahead, so nothing can hold a card.
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
 		cmd.Process.Kill()
@@ -494,10 +494,13 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
 	}
-	var p plan
+	// A plan from before the XPU field: its command names its devices, and
+	// its setup may belong to an XPU attempt.
+	p := plan{XPU: c.Ref.Attempt == 0}
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
+	p.XPU = p.XPU || p.hasDevice("xpu")
 	g, err := r.host.openGroup(c, &p)
 	if err != nil {
 		return nil, err
