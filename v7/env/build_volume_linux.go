@@ -37,8 +37,6 @@ func buildVolumeDependencyProblem() string {
 	return ""
 }
 
-func volumeCapacity(_, lendable uint64) uint64 { return lendable }
-
 func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	// Linux charges a file's writeback to the cgroup that first dirtied it.
 	// Created here, the image would carry the build's writes at the worker's
@@ -49,8 +47,11 @@ func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	if err := os.Truncate(v.image, int64(capacity)); err != nil {
 		return buildVolumeError("create backing file", err)
 	}
+	// fuse2fs rewrites every block group's bitmaps when a file closes. Large
+	// blocks make few groups. It reads the volume itself, so the kernel's own
+	// block size limit doesn't apply.
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if err := v.run(procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, v.image)); err != nil {
+	if err := v.run(procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-b", "16384", "-m", "0", "-O", "^has_journal", "-E", owner, v.image)); err != nil {
 		return buildVolumeError("format backing file", err)
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just

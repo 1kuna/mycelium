@@ -35,10 +35,6 @@ func runHdiutil(ctx context.Context, args ...string) error {
 
 func buildVolumeDependencyProblem() string { return "" }
 
-// A volume on a sparse image reports no more room than the disk under it has
-// free. Ballast could not bound a larger one once that disk gained room.
-func volumeCapacity(room, _ uint64) uint64 { return room }
-
 func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	if err := runHdiutil(ctx, "create", "-sectors", strconv.FormatUint(capacity/512, 10), "-type", "SPARSE",
 		"-nospotlight", "-fs", "Case-sensitive APFS", "-volname", "Mycelium environment build", v.image); err != nil {

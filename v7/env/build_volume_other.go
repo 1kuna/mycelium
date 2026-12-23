@@ -17,7 +17,6 @@ func buildVolumeDependencyProblem() string { return errBuildVolumeUnsupported.Er
 const ballastChunk = 1
 const ballastSplits = false
 
-func volumeCapacity(room, _ uint64) uint64                  { return room }
 func allocatedBytes(string) (uint64, error)                 { return 0, errBuildVolumeUnsupported }
 func allocateBallast(string, uint64) (*os.File, error)      { return nil, errBuildVolumeUnsupported }
 func (v *buildVolume) create(context.Context, uint64) error { return errBuildVolumeUnsupported }

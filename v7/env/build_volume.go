@@ -22,7 +22,7 @@ import (
 )
 
 // buildVolume is the filesystem one build writes to. It is as large as the
-// machine could lend, on a sparse image, and ballast files fill all of it
+// build could grow, on a sparse image, and ballast files fill all of it
 // except the bytes granted so far. Releasing ballast gives a running installer
 // more room at once. The filesystem itself refuses a write past the grant, so
 // the installer can't consume unreserved space between two disk samples.
@@ -79,14 +79,16 @@ func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes, capac
 	return v, v.fill(ctx)
 }
 
-// buildCapacity is the most a build's volume could grow to on this machine.
+// buildCapacity is the most a build's volume can grow to: half the room there
+// is now, because the published copy needs as much again. Don't make it larger.
+// fuse2fs works longer on every file the larger its volume is, and a sparse
+// image on macOS shows no more free space than the disk under it has.
 func (c *Cache) buildCapacity() (uint64, error) {
 	free, total, err := localfs.Usage(c.root)
 	if err != nil {
 		return 0, err
 	}
-	floor := files.Floor(total)
-	return volumeCapacity(free-min(free, floor), total-min(total, floor)), nil
+	return (free - min(free, files.Floor(total))) / 2, nil
 }
 
 // fill leaves only the granted bytes free. The image's own metadata counts
