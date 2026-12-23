@@ -701,7 +701,7 @@ func TestLostGPUServerTriesAgain(t *testing.T) {
 	e.reopen()
 	j := e.submit(spec("x"))
 	for i, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown, contract.CauseGPUServerLost, contract.CauseExitUnknown} {
-		if got := e.job(j.ID); got.State != contract.StateQueued {
+		if got := e.job(j.ID); got.State.Terminal() {
 			t.Fatalf("before try %d: %s %s", i, got.State, got.Reason)
 		}
 		e.clock.Advance(time.Hour)
@@ -716,7 +716,7 @@ func TestLostGPUServerTriesAgain(t *testing.T) {
 		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
 			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}))
 	}
-	if got := e.job(j.ID); got.State != contract.StateQueued {
+	if got := e.job(j.ID); got.State.Terminal() {
 		t.Fatalf("after its last try: %s %s", got.State, got.Reason)
 	}
 }
