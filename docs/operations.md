@@ -423,7 +423,50 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
+### Dedicate a Mac
+
+`myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
+then run with no display, keyboard or typed password. On the new Mac, sign in,
+join its Wi-Fi, leave FileVault off, install the Command Line Tools and run:
+
+```sh
+myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
+```
+
+A Mac that has already joined needs only `myce dedicate`. It asks for the
+computer's name, then the login password, once. It opens the right settings
+page for anything only a person can do and moves on when macOS reports it
+done. Run it again at any time; it changes only what differs.
+
+After that the root helper checks the Mac at every start, every five minutes
+and after each worker update. It keeps:
+
+- automatic login on and the screen lock off;
+- the Mac awake, and starting again after a power cut or a freeze;
+- Remote Login, Screen Sharing and Wi-Fi on;
+- the private networks exempt from the Local Network prompt;
+- macOS from installing updates by itself during a job;
+- Spotlight indexing off;
+- the job accounts, the worker service and the helper's own release.
+
+`myce dedicate --status` lists each item. `myce status` shows a machine that
+needs a person, with what to do. When a repair needs a restart, the helper
+stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
+restarts and lends again. It never replaces a hold somebody else placed.
+
+The login password is stored once, in the root-only file macOS itself uses for
+automatic login. Jobs run under other accounts, or under Seatbelt, which can't
+start `sudo`, so they can't read it or use the helper. Anyone who can touch the
+Mac can use it, and its disk isn't encrypted.
+
+The command refuses laptops, personal machines and shared or services hosts,
+and the record it writes works only on that Mac's hardware. To go back, run
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it.
+
 ### Enable plain macOS jobs
+
+`myce dedicate` does this for a dedicated Mac and refreshes the helper after
+each update. The steps below are for a Mac that is also used for other things.
 
 On an installed worker with noninteractive administrative access, provision
 a fixed pool of locked standard accounts using the verified release binary.
@@ -433,7 +476,7 @@ account for each concurrent plain attempt in addition to its measured CPU,
 memory and device requirements.
 
 ```sh
-sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
+sudo -n v7/machine/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 ```
 
 Before first-time provisioning, install the pool-capable worker release and
@@ -448,7 +491,7 @@ On an already provisioned worker, drain offers, then refresh the root helper
 from an administrator session with access to the macOS scheduler policy files:
 
 ```sh
-sudo -n deploy/macos-job-pool.sh --refresh-helper RELEASE_BINARY
+sudo -n v7/machine/macos-job-pool.sh --refresh-helper RELEASE_BINARY
 ```
 
 The installer denies scheduling for two alternating account names per slot
@@ -1568,6 +1611,12 @@ the new binary, finds that approval and re-reads the binary from the path,
 with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under
 launchd.
+
+A [dedicated Mac](#dedicate-a-mac) needs no approval. Its private networks are
+listed in Apple's `com.apple.network.local-network` settings, which exempt
+every program from the prompt after the next restart
+([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
+The rest of this section is for other Macs.
 
 That refresh happens only while no Local Network alert for the identifier
 is waiting on the Mac's screen. Never start a copy signed
