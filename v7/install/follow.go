@@ -24,7 +24,9 @@ func FollowQueue(config, queue, pin string) *http.Transport {
 	if err != nil || u.Scheme != "https" {
 		return t
 	}
-	f := &follower{pin: pin, home: u.Host, at: u.Host, dial: t.DialContext, moved: func(origin string) {
+	f := &follower{home: u.Host, at: u.Host, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
+		return isQueueAt(ctx, origin, pin)
+	}, moved: func(origin string) {
 		log.Printf("the queue is now at %s", origin)
 		if err := saveQueueAddress(config, origin); err != nil {
 			log.Printf("its new address isn't saved: %v", err)
@@ -35,9 +37,10 @@ func FollowQueue(config, queue, pin string) *http.Transport {
 }
 
 type follower struct {
-	pin, home string // home is the address requests name
-	dial      func(context.Context, string, string) (net.Conn, error)
-	moved     func(origin string)
+	home  string // the address requests name
+	dial  func(context.Context, string, string) (net.Conn, error)
+	moved func(origin string)
+	probe func(ctx context.Context, origin string) bool // the queue answers there
 
 	mu      sync.Mutex
 	at      string // where it is now
@@ -70,15 +73,20 @@ func (f *follower) look(at string) {
 		ctx, cancel := context.WithTimeout(context.Background(), browseFor)
 		defer cancel()
 		found := ""
-		if !f.isQueue(ctx, "https://"+at) {
+		if !f.probe(ctx, "https://"+at) {
 			if origins, err := discover(ctx); err == nil {
 				for origin := range origins {
-					if f.isQueue(ctx, origin) {
+					if f.probe(ctx, origin) {
 						found = origin
 						break
 					}
 				}
 			}
+		}
+		// A queue that only restarted keeps its address, even if it announced
+		// another of its own first.
+		if found != "" && f.probe(context.Background(), "https://"+at) {
+			found = ""
 		}
 		f.mu.Lock()
 		f.looking = false
@@ -92,11 +100,11 @@ func (f *follower) look(at string) {
 	}()
 }
 
-func (f *follower) isQueue(ctx context.Context, origin string) bool {
+func isQueueAt(ctx context.Context, origin, pin string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second) // the rest of the browse is for the others
 	defer cancel()
-	_, pin, err := dialPin(ctx, origin)
-	return err == nil && pin == f.pin
+	_, got, err := dialPin(ctx, origin)
+	return err == nil && got == pin
 }
 
 func saveQueueAddress(config, origin string) error {
