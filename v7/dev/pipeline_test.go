@@ -243,7 +243,8 @@ pipeline:
 			x.Pipeline.TaskID != y.Pipeline.TaskID || len(x.Pipeline.Attempts) != 1 ||
 			x.Pipeline.Attempts[0].Replica != replica || x.Pipeline.Attempts[0].DeletedAt == nil ||
 			y.Pipeline.Attempts[0].DeletedAt == nil {
-			t.Fatalf("item %d: %s %s %+v %+v", i, x.State, y.State, x.Pipeline, y.Pipeline)
+			first, _ := c.Job(ctx, x.Pipeline.Attempts[0].Replica.Job, "")
+			t.Fatalf("item %d: %s %s %+v %+v; its first resident: %s %s", i, x.State, y.State, x.Pipeline, y.Pipeline, first.State, first.Reason)
 		}
 	}
 	if got := transfer.audio.Load(); got != 31 {

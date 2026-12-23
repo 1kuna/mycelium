@@ -425,7 +425,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Classify after cleanup. A killed helper may report only its signal,
 	// while a recorded installer exit still describes a completed failure.
 	defer func() {
-		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !buildResourceRefusal(err) {
+		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !hostRefusal(err) {
 			err = canceled
 		}
 	}()

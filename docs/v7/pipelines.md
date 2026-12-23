@@ -132,7 +132,9 @@ temporary file beside its destination and renaming it into place.
    reset fails, publish `"reset":false` and stop serving work. The worker
    retires the resident and returns unfinished siblings to the queue.
 4. Watch for `DIR/cancel.json` and honor item deadlines. Clear state and
-   publish the reset result when the item is safe to clean. On SIGTERM,
+   publish the reset result when the item is safe to clean. The queue keeps
+   the resident while it holds other items. It stops a resident that
+   doesn't give up a cancelled or overdue item once that is all it holds. On SIGTERM,
    finish or abandon in-flight work at a safe device boundary and exit.
    XPU uses cooperative termination and retains its device reservation
    until exact exit is proven.

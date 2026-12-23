@@ -149,6 +149,7 @@ type Attempt struct {
 	PipelineParent     string     `json:"pipeline_parent,omitempty"`
 	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
 	PipelineDispatched bool       `json:"pipeline_dispatched,omitempty"`
+	PipelineSettledAt  *time.Time `json:"pipeline_settled_at,omitempty"` // when this resident last finished with an item
 
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
