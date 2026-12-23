@@ -430,6 +430,8 @@ func TestAKindRemembersWhatItNeeded(t *testing.T) {
 	}
 	none, small, big, other := kind(), run(0, "train", 4*gb, false), run(1, "train", 9*gb, false), run(2, "other", 30*gb, false)
 	dead, after, tiny := run(3, "train", 10*gb, true), run(4, "train", 11*gb, false), run(5, "train", gb, false)
+	over := dead // a worker's own stop is a job fault over what it expected, not a kernel kill
+	over.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 10 * gb, Expected: 4 * gb, Clean: true, OverE: true}}
 	elsewhere, rebuilt := tiny, tiny
 	elsewhere.Variant, rebuilt.Variant = "linux/arm64/cuda/1", "darwin/arm64/metal/1/gpu-from-cuda"
 	for _, c := range []struct {
@@ -444,6 +446,7 @@ func TestAKindRemembersWhatItNeeded(t *testing.T) {
 		{"one more small job later", []contract.Observation{small, dead, tiny}, 10 * gb},
 		{"many small jobs later", []contract.Observation{dead, tiny, tiny, tiny, tiny, tiny, tiny}, gb},
 		{"small jobs in another form", []contract.Observation{dead, elsewhere, elsewhere}, 5 * gb},
+		{"stopped over its size", []contract.Observation{small, over}, 20 * gb},
 		{"a rebuilt form settles nothing", []contract.Observation{dead, rebuilt, rebuilt}, 20 * gb},
 		{"once one got past it", []contract.Observation{small, dead, after}, 11 * gb},
 	} {
@@ -453,6 +456,24 @@ func TestAKindRemembersWhatItNeeded(t *testing.T) {
 		}
 		if got.HostSource != none.HostSource {
 			t.Errorf("%s: it counts as this work's own evidence: %s", c.name, got.HostSource)
+		}
+	}
+	// What a rebuilt form ran out at is settled by that form alone: the same
+	// jobs ending well on the maker's own card would shrink it to nothing.
+	stopped, form := over, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, Form: &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}}
+	stopped.Variant = rebuilt.Variant
+	for _, c := range []struct {
+		name string
+		runs []contract.Observation
+		want uint64
+	}{
+		{"jobs as written since", []contract.Observation{stopped, elsewhere, tiny, elsewhere}, 20 * gb},
+		{"one rebuilt since", []contract.Observation{stopped, rebuilt}, 10 * gb},
+	} {
+		in := workInput("")
+		in.Work, in.MemoryWork, in.Program = "new", "new", "train"
+		if got := Build(nil, c.runs, t0.Add(time.Hour)).Estimate(in, form, m); got.KindHost != c.want || got.KindPast != 10*gb {
+			t.Errorf("a rebuilt form, %s: %d GiB past %d, want %d past 10", c.name, got.KindHost/gb, got.KindPast/gb, c.want/gb)
 		}
 	}
 }

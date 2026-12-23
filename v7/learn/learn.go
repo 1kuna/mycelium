@@ -160,13 +160,23 @@ type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
-	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well as written, over all pools and forms
+	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well, over all pools (runsOf)
 	Since  uint64   `json:"since,omitempty"`  // of a kind: that count when it was raised
 }
 
-// kindNeeds is the most a kind of work has needed lately. A kill shows only
-// that one of the kind needs more, so what it adds halves with each job of
-// the kind that has ended well since, whatever form that ran in.
+// runsOf names the count of a kind's jobs that ended well which speaks for a
+// variant: one for every way it runs as written, and each rebuilt form's own,
+// since another maker's card says nothing about what a form needs.
+func runsOf(variant string) string {
+	if contract.WrittenKey(variant) {
+		return ""
+	}
+	return variant
+}
+
+// kindNeeds is the most a kind of work has needed lately. A stop for memory
+// shows only that one of the kind needs more, so what it adds halves with
+// each job of the kind that has ended well since (runsOf).
 func (w *window) kindNeeds(runs uint64) uint64 {
 	return max(w.e(), w.Raised>>min(runs-min(runs, w.Since), 63))
 }
@@ -567,11 +577,12 @@ func (s *State) fold(o *contract.Observation) {
 	fam := family(o.Variant, layout)
 	var kind *window
 	if o.Program != "" {
-		if kind = windowOf(s.Kinds, o.Program, "", ""); accepted && contract.WrittenKey(o.Variant) {
+		if kind = windowOf(s.Kinds, o.Program, runsOf(o.Variant), ""); accepted {
 			kind.Runs++
 		}
 	}
 	for pool, pk := range o.Peaks {
+		short := !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE) // it was stopped for wanting more
 		if kind != nil {
 			w := windowOf(s.Kinds, o.Program, fam, pool)
 			if accepted && pk.Clean {
@@ -579,7 +590,7 @@ func (s *State) fold(o *contract.Observation) {
 				if pk.Bytes >= w.From {
 					w.Raised, w.From = 0, 0
 				}
-			} else if past := max(pk.Bytes, pk.Expected); !accepted && pk.Killed && contract.AddBytes(past, past) > w.kindNeeds(kind.Runs) {
+			} else if past := max(pk.Bytes, pk.Expected); short && contract.AddBytes(past, past) > w.kindNeeds(kind.Runs) {
 				w.From, w.Raised, w.Since = past, contract.AddBytes(past, past), kind.Runs
 			}
 		}
@@ -596,7 +607,7 @@ func (s *State) fold(o *contract.Observation) {
 				s.Seen[fk] = true
 				s.Firsts[fam+"\x00"+pool] = append(s.Firsts[fam+"\x00"+pool], pk.Bytes)
 			}
-		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
+		case short:
 			w.From = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
 				w.From = max(w.From, w.current())
@@ -748,13 +759,22 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
-	if kind := e.Kinds[windowKey(input.Program, "", "")]; kind != nil && input.Program != "" {
-		out.KindRuns = kind.Runs
+	if input.Program != "" {
+		var ended uint64
+		if kind := e.Kinds[windowKey(input.Program, "", "")]; kind != nil {
+			out.KindRuns = kind.Runs
+		}
+		if kind := e.Kinds[windowKey(input.Program, runsOf(vk), "")]; kind != nil {
+			ended = kind.Runs
+		}
 		if w := e.Kinds[windowKey(input.Program, fam, "ram")]; w != nil {
-			out.KindHost = w.kindNeeds(kind.Runs)
+			out.KindHost = w.kindNeeds(ended)
+			if w.Raised > 0 {
+				out.KindPast = w.From
+			}
 		}
 		if w := e.Kinds[windowKey(input.Program, fam, "card")]; w != nil {
-			out.KindCard = w.kindNeeds(kind.Runs)
+			out.KindCard = w.kindNeeds(ended)
 		}
 	}
 	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {

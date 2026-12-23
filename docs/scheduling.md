@@ -77,10 +77,11 @@ the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
-have needed, and after one is killed for memory, by twice what that one had.
-Each later success of the kind halves that raise. Production is sized only by
-its own runs. A
-rebuilt program is not tried on a machine that lends less than that.
+have needed, and after one is stopped for memory, by twice what that one had.
+Each later success of the kind halves that raise; for a rebuilt program only
+its own successes do. Production is sized only by its own runs. A rebuilt
+program is not tried on a machine that lends less than it has needed, or no
+more than it ran out at.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the
 lower estimated time to a result, including setup. Equal estimates favor

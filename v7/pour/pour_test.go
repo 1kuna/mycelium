@@ -1131,14 +1131,17 @@ func TestAKindSizesItsNextJob(t *testing.T) {
 		class  string
 		shown  bool
 		wants  string
+		past   uint64 // the rebuilt form ran out of memory at this much
 	}{
-		{"fits", 64, 0, "experiment", false, "trial"},
-		{"more than the machine has", 16, 0, "experiment", false, ""},
-		{"more than was stated", 16, 4, "experiment", false, ""},
-		{"shown, more than the machine has", 16, 4, "experiment", true, ""},
-		{"shown", 64, 4, "experiment", true, "start"},
-		{"production, unproven", 64, 4, "production", false, ""},
-		{"production, shown", 64, 4, "production", true, ""},
+		{"fits", 64, 0, "experiment", false, "trial", 0},
+		{"more than the machine has", 16, 0, "experiment", false, "", 0},
+		{"ran out at less than the machine has", 48, 0, "experiment", false, "trial", 30},
+		{"ran out at all the machine has", 32, 0, "experiment", false, "", 32},
+		{"more than was stated", 16, 4, "experiment", false, "", 0},
+		{"shown, more than the machine has", 16, 4, "experiment", true, "", 0},
+		{"shown", 64, 4, "experiment", true, "start", 0},
+		{"production, unproven", 64, 4, "production", false, "", 0},
+		{"production, shown", 64, 4, "production", true, "", 0},
 	} {
 		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 24)), box("mac", 8, c.mac, "darwin", gpu("metal:0", "metal", c.mac)))
 		mac := &w.machines[1]
@@ -1161,6 +1164,9 @@ func TestAKindSizesItsNextJob(t *testing.T) {
 			}
 			if c.shown && k.Variant == 1 {
 				e.FormLeft = 1
+			}
+			if k.Variant == 1 && c.past > 0 {
+				e.KindPast, e.KindHost = c.past*gb, 2*c.past*gb
 			}
 			s.Jobs[1].Estimates[k] = e
 		}
