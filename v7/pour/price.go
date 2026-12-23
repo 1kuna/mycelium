@@ -43,6 +43,7 @@ type route struct {
 	works  float64 // chance that one try succeeds
 	known  bool    // run was measured, not assumed
 	away   bool    // not where its author pinned it
+	worse  bool    // a rebuilt form that takes longer than the job's own
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.
@@ -51,6 +52,8 @@ func isPrivate(j *contract.JobView, v *contract.Variant) bool {
 }
 
 func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
+
+func worse(r *route) bool { return r.worse }
 
 // route prices form vi of j on m, once per pass.
 func (p *pass) route(j *job, vi int, m *machine) *route {
@@ -101,6 +104,13 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	p.takes(r)
 	r.block = p.blocked(r, lane, pending)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	if r.missing != nil {
+		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
+			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
+			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
+			r.block = &x
+		}
+	}
 	return r
 }
 
@@ -124,10 +134,14 @@ func (p *pass) takes(r *route) {
 	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
 	if !r.known {
 		r.run = cmp.Or(r.j.usual, p.typical.run)
+		if x := p.typical.slower[rebuiltKind(r.v)]; x > 0 {
+			r.run = time.Duration(float64(r.run) * x)
+		}
 		r.spread = r.run
 	} else if r.spread == contract.Unknown {
 		r.spread = r.run
 	}
+	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
 		r.run = min(r.run, v.WallTime)
 	}
@@ -396,9 +410,26 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages || v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
 	}
-	f := j.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]
-	if f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now) {
-		return say(contract.ReasonLaunchFailure, nil, f.Detail)
+	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.v.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.v.LoadFailures[j.Work][key])
+	}
+	for _, f := range failures {
+		switch {
+		case !f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now):
+		case f.Unsupported:
+			x := say(contract.ReasonLaunchFailure, nil, f.Detail)
+			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
+			return x
+		case f.Until != nil:
+			if f.Failures > 1 {
+				f.Detail = fmt.Sprintf("failed %d times in a row. %s", f.Failures, f.Detail)
+			}
+			return say(contract.ReasonRetrying, f.Until, f.Detail)
+		default:
+			return say(contract.ReasonLaunchFailure, nil, f.Detail)
+		}
 	}
 	if t, ok := j.DiskRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
 		return say(contract.ReasonDiskHeadroom, nil, t.Reason)

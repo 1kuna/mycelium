@@ -98,6 +98,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
+		if q.cfg.Watch != nil {
+			q.cfg.Watch(snap, p)
+		}
 	}, hints, nil
 }
 
@@ -725,9 +728,6 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	}
 	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
 		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
-	if sp.To != "" {
-		w.job(j.ID).CarryTo = sp.To
-	}
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {

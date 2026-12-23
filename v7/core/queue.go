@@ -39,6 +39,7 @@ type Config struct {
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
 	Planner     contract.Planner
+	Watch       func(contract.Snapshot, contract.Plan) // sees each committed plan, under the lock; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
 	Portability contract.JobPortabilityFunc
@@ -379,7 +380,7 @@ func (q *Queue) load(tx *store.Tx) error {
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			j.YieldTo = yieldedTo(&a)
+			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
 		}
 		var parent *store.Job
 		if j.Parent != "" {

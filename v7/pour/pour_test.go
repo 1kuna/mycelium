@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -363,7 +364,7 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 				t.Fatalf("%v cannot be restarted and was stopped for %s", x.Ref, x.Cause)
 			}
 		}
-		if f := jobs[x.For]; f != nil && contract.JobTier(f.Class, f.Priority) > contract.JobTier(a.Class, j.Priority) {
+		if f := jobs[x.For]; f != nil && contract.BuildTier(f.Spare, f.Class, f.Priority) > contract.BuildTier(j.Spare, a.Class, j.Priority) {
 			t.Fatalf("%v stopped for lower-priority %s", x.Ref, x.For)
 		}
 	}
@@ -739,6 +740,97 @@ func TestAPinnedJobLeavesOnlyPrivately(t *testing.T) {
 		if got := p.on != nil && p.on.Machine == "other"; got != private {
 			t.Fatalf("private %t: on another machine %t", private, got)
 		}
+	}
+}
+
+// A rebuilt form that is slower than the job's own never takes a machine from
+// work made for it, however long the job has queued, and runs there otherwise.
+// No job starts somewhere slow when it is about to have somewhere fast.
+func TestSlowFormsTakeOnlyWhatIsLeft(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		native bool
+		left   time.Duration // the job on its own machine still takes this long
+		starts string
+	}{
+		{"nothing else wants it", false, 9 * time.Hour, "old on mac"},
+		{"made for it", true, 9 * time.Hour, "native on mac"},
+		{"its own machine is nearly free", false, time.Minute, ""},
+	} {
+		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 32)))
+		w.machines[1].Inventory.Forms = []string{contract.FormGPU}
+		seen := func(j *truth, vi int, on string, took time.Duration) {
+			w.seen[w.key(j, vi, on)] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown, Shown: true}
+		}
+		busy := onGPU(work("busy", 10*time.Hour, 2, 4, "linux"), "cuda", 14)
+		seen(busy, 0, "gpu", 10*time.Hour)
+		w.submit(busy)
+		w.step(t, 10*time.Hour-c.left)
+		old := onGPU(work("old", time.Hour, 2, 4, "linux"), "cuda", 14)
+		rebuilt := old.v.Variants[0]
+		rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
+		rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		old.v.Variants, old.run = append(old.v.Variants, rebuilt), append(old.run, 3*time.Hour)
+		seen(old, 0, "gpu", time.Hour)
+		seen(old, 1, "mac", 3*time.Hour)
+		w.submit(old)
+		if c.native {
+			w.now = w.now.Add(time.Second)
+			n := onGPU(work("native", time.Hour, 2, 4, "darwin"), "metal", 14)
+			n.v.Variants[0].Exclusive = true
+			seen(n, 0, "mac", time.Hour)
+			w.submit(n)
+		}
+		var got []string
+		for _, s := range New().Plan(w.snapshot()).Starts {
+			got = append(got, s.Job+" on "+s.Machine)
+		}
+		if strings.Join(got, ", ") != c.starts {
+			t.Errorf("%s: started %q, want %q", c.name, got, c.starts)
+		}
+	}
+}
+
+// An added engine never keeps a job waiting: whatever would start without it
+// starts beside it, or the engine is told to leave. It does get to run.
+func TestAddedEnginesGiveWay(t *testing.T) {
+	t.Parallel()
+	ran := 0
+	for seed := range uint64(150) {
+		r := rand.New(rand.NewPCG(seed, 49))
+		w := randomWorld(r)
+		engine := randomJob(r, "engine")
+		engine.v.Class, engine.v.Preemptible, engine.v.Replica, engine.v.Spare, engine.run = "interactive", true, true, true, []time.Duration{1000 * time.Hour}
+		engine.v.Variants, engine.v.WallTime = engine.v.Variants[:1], 0
+		w.submit(engine)
+		for step := range 40 {
+			if step%4 == 0 {
+				w.submit(randomJob(r, fmt.Sprintf("j%02d", step)))
+			}
+			with := New().Plan(w.snapshot())
+			order := w.order
+			w.order = order[1:]
+			alone := New().Plan(w.snapshot())
+			w.order = order
+			leaves := engine.on != nil && engine.on.Stopping || slices.ContainsFunc(with.Stops, func(s contract.Stop) bool { return s.Ref.Job == "engine" })
+			for _, st := range alone.Starts {
+				// Other work that ends as soon as the engine could leave will do.
+				if by := with.Reasons[st.Job].By; by != nil && !by.After(w.now.Add(2*w.machines[0].Allowance)) {
+					continue
+				}
+				if !leaves && !slices.ContainsFunc(with.Starts, func(o contract.Start) bool { return o.Job == st.Job }) {
+					t.Fatalf("seed %d, step %d: the engine keeps %s from starting on %s: %+v", seed, step, st.Job, st.Machine, with.Reasons[st.Job])
+				}
+			}
+			if engine.on != nil {
+				ran++
+			}
+			w.step(t, 30*time.Second)
+		}
+	}
+	if ran < 1000 {
+		t.Fatalf("the engine ran in only %d steps", ran)
 	}
 }
 
