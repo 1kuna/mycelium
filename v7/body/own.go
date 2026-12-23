@@ -28,6 +28,7 @@ type guest interface {
 	wait()
 	close()
 	pause(on bool) error
+	yield(on bool) error
 }
 
 // port is where a guest's program answers.
@@ -138,6 +139,9 @@ func (o *Own) Close() { o.g.close() }
 
 // Pause stops or restarts the guest's processors.
 func (o *Own) Pause(on bool) error { return o.g.pause(on) }
+
+// Yield makes the guest's processors give way to all else here, or not.
+func (o *Own) Yield(on bool) error { return o.g.yield(on) }
 
 // saveInit wraps a program as a guest's whole system.
 func saveInit(to string, program []byte) error {

@@ -6,6 +6,8 @@ package body
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <libproc.h>
+#include <sys/resource.h>
 #import <Foundation/Foundation.h>
 #import <Virtualization/Virtualization.h>
 #import <Security/Security.h>
@@ -21,6 +23,17 @@ package body
 @end
 
 static char *myce_text(NSError *e) { return strdup(e.localizedDescription.UTF8String ?: "unknown"); }
+
+// A guest's processors and memory belong to a process of the system's, which
+// macOS doesn't name. It is the other one that has the guest's disk open.
+static int myce_guest_pid(const char *disk) {
+	pid_t p[8];
+	int n = proc_listpidspath(PROC_ALL_PIDS, 0, disk, 0, p, sizeof p) / (int)sizeof(pid_t);
+	for (int i = 0; i < n; i++) if (p[i] != getpid()) return p[i];
+	return 0;
+}
+
+static int myce_yield(int pid, int on) { return setpriority(PRIO_DARWIN_PROCESS, pid, on ? PRIO_DARWIN_BG : 0); }
 
 // The guest gets a processor, memory, a console, one socket to this program,
 // and only the folders, disk and network it is given.
@@ -166,6 +179,7 @@ import (
 
 type vz struct {
 	p    unsafe.Pointer
+	pid  C.int // the process that is the guest, 0 if not found
 	stop sync.Once
 }
 
@@ -219,7 +233,7 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 	if p == nil {
 		return nil, cError(e)
 	}
-	return &vz{p: p}, nil
+	return &vz{p: p, pid: C.myce_guest_pid(dk)}, nil
 }
 
 func (g *vz) dial(port uint32) (*os.File, error) {
@@ -235,6 +249,16 @@ func (g *vz) dial(port uint32) (*os.File, error) {
 
 func (g *vz) pause(on bool) error {
 	return cError(C.myce_guest_pause(g.p, flag(on)))
+}
+
+func (g *vz) yield(on bool) error {
+	if g.pid == 0 {
+		return errors.New("guest: the process it runs in was not found")
+	}
+	if n, err := C.myce_yield(g.pid, flag(on)); n != 0 {
+		return err
+	}
+	return nil
 }
 
 func (g *vz) wait() { C.myce_guest_wait(g.p); runtime.KeepAlive(g) }
