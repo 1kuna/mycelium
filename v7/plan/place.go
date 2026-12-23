@@ -305,7 +305,7 @@ func (p *pass) backlog(j *job) int {
 func (p *pass) start(j *job, r *route, why string) {
 	p.quote(r)
 	delete(p.out.Environments, j.v.ID)
-	p.extra = nil // this start takes cards
+	p.kept = nil // this start takes room
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
@@ -433,9 +433,6 @@ func short(r *route) string {
 		}
 		if pin := r.j.v.PinDevice; pin != "" {
 			return "needs capacity on pinned device " + pin
-		}
-		if r.keptFor != "" {
-			return "needs a card that isn't kept for " + r.keptFor
 		}
 		return fmt.Sprintf("needs capacity on %d %s %s", r.width, r.v.Target.Platform, cards)
 	}

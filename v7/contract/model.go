@@ -32,14 +32,17 @@ type IdleRelease struct {
 // Each set is an alternative on the same snapshot. Pieces within one
 // set compete for room, just as they do on admission.
 type ReplicaPreviewRequest struct {
-	Sets     []Spec `json:"sets"`
-	Queued   bool   `json:"queued,omitempty"`
-	Replaces string `json:"replaces,omitempty"` // a queued job that leaves when one of these is chosen
+	Sets     []Spec   `json:"sets"`
+	Queued   bool     `json:"queued,omitempty"`
+	LoadMS   []int64  `json:"load_ms,omitempty"`  // how long each set takes from its start to serving
+	Replaces []string `json:"replaces,omitempty"` // replicas not serving yet, which leave if Best is set
 }
 
 type ReplicaPreview struct {
 	Sequence uint64           `json:"sequence"`
 	Sets     [][]ReplicaQuote `json:"sets"`
+	Best     *int             `json:"best"`              // the set to submit; null when none is better than waiting
+	Blocked  string           `json:"blocked,omitempty"` // why the nearest set can't start yet
 }
 
 type ReplicaQuote struct {
@@ -1469,6 +1472,14 @@ func JobTier(class, priority string) int {
 	default:
 		return band + 1
 	}
+}
+
+// BuildTier puts work for an added engine behind every other job's.
+func BuildTier(spare bool, class, priority string) int {
+	if spare {
+		return JobTier("experiment", "low") + 1
+	}
+	return JobTier(class, priority)
 }
 
 // A builder without live demand is released independently. A build with

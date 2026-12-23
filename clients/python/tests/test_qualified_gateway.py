@@ -196,14 +196,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         models = Path(str(base) + ".models")
         models.mkdir()
         idle = serving.PoolState(base, self.client, "consumer")
-        idle.save(holds={"expired": 1}, workflow_leases={"old": dict(model="Chat", used=False, until=1)})
+        idle.save(workflow_leases={"old": dict(model="Chat", used=False, until=1)})
         Path(str(base) + ".extra-notes").write_text("unrelated")
         gateway = QualifiedGateway(self.client, self.args, "caller")
         for path, live in (
             (base, dict(keys={"known": ["child"]})),
             (Path(str(base) + ".extra"), dict(keys={"unknown": None})),
             (Path(str(base) + ".extra11"), dict(retiring={"pending"})),
-            (models / "alias.json", dict(holds={"queue-waiting": 10**10})),
             (models / "leased.json", dict(workflow_leases={"w": dict(model="Chat", used=True, until=10**10)})),
         ):
             with self.subTest(path=path.name):

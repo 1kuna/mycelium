@@ -949,7 +949,7 @@ func (q *Queue) recipeTiers() map[string]int {
 		if !needsInputs(j.State) {
 			continue
 		}
-		tier := contract.JobTier(j.Spec.Class, j.Priority)
+		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
 		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
 			recordRecipeTier(tiers, key, tier)
 		})

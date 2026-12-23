@@ -355,6 +355,37 @@ func TestSpareReplicaLeavesEnoughCardsForAWaitingJob(t *testing.T) {
 	f.until("the spare replica takes the card nobody waits for", m.runsAny(engine))
 }
 
+// Each of two machines has a free card but too little RAM for a waiting job, and
+// nothing says which will have room first. A spare replica takes neither.
+func TestSpareReplicaWaitsForTheWholeJobToFit(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, largeGPU, largeGPU)
+	var beside []string
+	for _, id := range f.order {
+		s := sized(class(command("beside "+id), "experiment"), 200)
+		s.AllowedMachines = []string{id}
+		beside = append(beside, f.submit(s).ID)
+		f.until("RAM is taken", f.machine(id).runsAny(beside[len(beside)-1]))
+	}
+	waiting := f.submit(sized(class(gpu("waiting", 60), "experiment"), 100)).ID
+	f.step()
+	spare := replicaSpec("spare")
+	spare.FanOut.Pieces = spare.FanOut.Pieces[:1]
+	spare.Needs.Platform.Required = []string{"cuda"}
+	spare.ExclusiveDevice, spare.ReplicaDrainSeconds, spare.ReplicaSpare = true, 1800, true
+	engine := queueReplica(t, f, spare).FanOut.Children[0]
+	f.wait(10 * time.Second)
+	if f.state(engine) != contract.StateQueued || !strings.Contains(f.job(engine).Hold.Detail, waiting) {
+		t.Fatalf("spare replica %s: %+v", f.state(engine), f.job(engine).Hold)
+	}
+	last := f.machine(f.order[1])
+	if err := last.exit(beside[1], 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("the job starts where RAM came back", last.runsAny(waiting))
+	f.until("the engine takes the other card", f.machine(f.order[0]).runsAny(engine))
+}
+
 // An added engine must be able to ask for its environment, and a model's own
 // waiting load must not count against the recipe that would replace it.
 func TestSpareReplicaPreparesAndReplacesAWaitingLoad(t *testing.T) {
@@ -382,12 +413,12 @@ func TestSpareReplicaPreparesAndReplacesAWaitingLoad(t *testing.T) {
 	ready := func(replaces string) bool {
 		t.Helper()
 		_, body := f.call("POST", "/api/resolve?replica_preview=1",
-			contract.ReplicaPreviewRequest{Sets: []contract.Spec{small}, Queued: true, Replaces: replaces})
+			contract.ReplicaPreviewRequest{Sets: []contract.Spec{small}, Queued: true, Replaces: []string{replaces}})
 		var q contract.ReplicaPreview
-		if json.Unmarshal(body, &q) != nil || len(q.Sets) != 1 {
-			t.Fatalf("preview: %s", body)
+		if err := json.Unmarshal(body, &q); err != nil {
+			t.Fatal(err)
 		}
-		return q.Sets[0][0].Ready
+		return q.Best != nil
 	}
 	if ready("") || !ready(engine) {
 		t.Fatal("only the load being replaced should hold the card against its replacement")
@@ -398,6 +429,72 @@ func TestSpareReplicaPreparesAndReplacesAWaitingLoad(t *testing.T) {
 	if ready(engine) {
 		t.Fatal("a running engine still holds its card")
 	}
+}
+
+// The queue names the one recipe to load, and none while the load it would
+// replace stands as well.
+func TestPreviewChoosesWhereToLoad(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, largeGPU, xpuHost)
+	cuda, xpu := f.machine("large-gpu-a"), f.machine("xpu-b")
+	recipe := func(platform string) contract.Spec {
+		s := replicaSpec(platform)
+		s.FanOut.Pieces = s.FanOut.Pieces[:1]
+		s.Needs.Platform.Required, s.ExclusiveDevice = []string{platform}, true
+		return s
+	}
+	check := func(want int, replaces ...string) {
+		t.Helper()
+		_, body := f.call("POST", "/api/resolve?replica_preview=1", contract.ReplicaPreviewRequest{Queued: true,
+			Sets: []contract.Spec{recipe("cuda"), recipe("xpu")}, LoadMS: []int64{40000, 30000}, Replaces: replaces})
+		var q contract.ReplicaPreview
+		if json.Unmarshal(body, &q) != nil || (q.Best == nil) != (want < 0) || q.Best != nil && *q.Best != want {
+			t.Fatalf("want %d: %s", want, body)
+		}
+	}
+	const none, onCUDA, onXPU = -1, 0, 1
+	check(onXPU) // the faster load
+	var production []string
+	for _, d := range xpuHost.devices {
+		busy := xpuJob("busy "+d.ID, "production", "")
+		busy.ExclusiveDevice = true
+		production = append(production, f.submit(busy).ID)
+		f.until("XPU busy", xpu.runsAny(production[len(production)-1]))
+	}
+	f.step()
+	check(onCUDA)
+	stuck := queueReplica(t, f, recipe("xpu")).FanOut.Children[0]
+	f.step()
+	check(onCUDA, stuck)
+
+	cuda.refuse = &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"}
+	refused := queueReplica(t, f, recipe("cuda")).FanOut.Children[0]
+	f.until("the launch was refused", func() bool { j := f.job(refused); return j.Attempt > 0 && j.State == contract.StateQueued })
+	f.step()
+	check(none, refused, stuck)
+	if _, err := f.c.Cancel(f.ctx, refused); err != nil {
+		t.Fatal(err)
+	}
+	cuda.refuse = nil
+	engine := recipe("cuda")
+	engine.SubmissionKey = "again"
+	lost := queueReplica(t, f, engine).FanOut.Children[0]
+	f.until("the engine started", cuda.runsAny(lost))
+	f.step()
+	check(none, lost)
+	for _, id := range production {
+		if err := xpu.exit(id, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.c.Cancel(f.ctx, stuck); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	check(none, lost)
+	cuda.online = false
+	f.wait(time.Minute)
+	check(onXPU, lost)
 }
 
 func TestReplicaResizeBeforeRelease(t *testing.T) {

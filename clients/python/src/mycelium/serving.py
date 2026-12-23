@@ -35,9 +35,6 @@ ACTIVE_SECONDS = 10 * 60
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 GROWTH_SECONDS = 30  # how often waiting turns look for a card that opened
-OPENING = ("releasing", "preparing")  # the planner has chosen a machine
-NO_ROUTE = ("cant_run_anywhere", "machine_off", "owner_busy")
-READY, SOON, WAITING, NOWHERE = range(4)  # how close a load is to starting
 TUNING_SECONDS = 30  # how often to look for a finished trial
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
@@ -86,14 +83,12 @@ class PoolState:
         self.activity_pending = False
         self.chatting = {}
         self.workflow_only = set()
-        self.spare = set()  # added engines, which take only room that waiting jobs leave
         self.workflow_leases = {}
         self.reload_ms = {}
         self.usage = {}  # day -> [turns, request bytes], kept only while tuning needs it
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
         self.pending_releases = set()
-        self.holds = {}
         self.persistent = False
         self.slots = None
         if path.exists():
@@ -104,7 +99,6 @@ class PoolState:
             self.activity = saved.get("activity", {})
             self.chatting = saved.get("chatting", {})
             self.workflow_only = set(saved.get("workflow_only", ()))
-            self.spare = set(saved.get("spare", ()))
             self.workflow_leases = saved.get("workflow_leases", {})
             # Earlier journals recorded one binding for the entire model.
             for lease in self.workflow_leases.values():
@@ -113,8 +107,6 @@ class PoolState:
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
             self.usage = saved.get("usage", {})
-            # Callers could once hold a model unloaded. Nothing can end such a hold now.
-            self.holds = {key: until for key, until in saved.get("holds", {}).items() if key.startswith("queue-")}
             self.retiring = set(saved.get("retiring", []))
             self.pending_releases = set(saved.get("pending_releases", ()))
             self.recipe = saved["recipe"]
@@ -142,12 +134,12 @@ class PoolState:
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
-            "retiring": self.retiring, "pending_releases": self.pending_releases, "holds": self.holds,
-            "workflow_only": self.workflow_only, "spare": self.spare, "workflow_leases": self.workflow_leases,
+            "retiring": self.retiring, "pending_releases": self.pending_releases,
+            "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
             "slots": self.slots, "chatting": self.chatting, "usage": self.usage,
         }
         record.update(changes)
-        for name in ("workflow_only", "spare", "retiring", "pending_releases"):
+        for name in ("workflow_only", "retiring", "pending_releases"):
             record[name] = sorted(record[name])
         _atomic_local(self.path, json.dumps(record).encode())
         vars(self).update(changes)
@@ -176,7 +168,6 @@ class PoolState:
                 else:
                     del keys[name]
         self.save(keys=keys, retiring=self.retiring - removed, workflow_only=self.workflow_only - removed,
-                  spare=self.spare - removed,
                   pending_releases=self.pending_releases.union(pending),
                   activity={k: v for k, v in self.activity.items() if k not in removed},
                   chatting={k: v for k, v in self.chatting.items() if k not in removed},
@@ -273,10 +264,9 @@ def check_cutover(base, client, project, *, qualified):
     for path in paths:
         state = PoolState(path, client, project)
         if (state.keys or state.retiring or outstanding(client, state.pending_releases)
-                or any(t > now for t in state.holds.values())
                 or any(lease["until"] > now for lease in state.workflow_leases.values())
                 or (state.deployment or {}).get("handoff", {}).get("until", 0) > now):
-            raise ValueError(f"drain the {previous} gateway and finish pending releases, leases and holds before switching")
+            raise ValueError(f"drain the {previous} gateway and finish pending releases and leases before switching")
 
 
 class WorkflowDemand:
@@ -1007,7 +997,7 @@ class Gateway:
         states = {key: job and job["state"] for key, job in zip(missing, jobs)}
         for child in finished:
             if self.loading.pop(child, None) is not None and states[child] == "failed":
-                self.note_failure()
+                self.failures, self.failed_at = self.failures + 1, self.capacity.clock()
         for key, children in list(self.sets.items()):
             if key in self.releasing or not finished.intersection(children):
                 continue
@@ -1016,22 +1006,17 @@ class Gateway:
             else:
                 del self.sets[key]
 
-    def note_failure(self):
-        self.failures, self.failed_at = self.failures + 1, self.capacity.clock()
-
     def submit_intent(self, spec, count, queue):
         self.state.save(keys={**self.state.keys, spec["submission_key"]: None})
 
     def accepted_children(self, key, parent):
         return parent["fan_out"]["children"]
 
-    async def submit_set(self, job, count, *, queue=False, spare=False, deadline=None):
+    async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
         if self.tuner:
             job = await asyncio.to_thread(self.tuner.configure, self.job, job)
         spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
-        if spare:
-            spec["replica_spare"] = True
         self.submit_intent(spec, count, queue)
         self.submitted.clear()
         started = time.monotonic()
@@ -1060,7 +1045,7 @@ class Gateway:
         finally:
             self.submitted.set()
 
-    async def reserve(self, count, job, *, chat=True, queue=True, spare=False):
+    async def reserve(self, count, job, *, chat=True, queue=True):
         # Fan-out children have independent custody. Keep ready children in
         # place and remove each surplus child only after its cancellation ACK.
         delta = count - self.requested
@@ -1073,9 +1058,9 @@ class Gateway:
         if delta <= 0:
             self.state.save(persistent=True)
             return
-        key = await self.submit_set(job, delta, queue=queue, spare=spare)
+        key = await self.submit_set(job, delta, queue=queue)
         try:
-            self.publish(key, chat=chat, spare=spare)
+            self.publish(key, chat=chat)
         except (OSError, RuntimeError):
             await self.stop(key)
             raise
@@ -1101,9 +1086,6 @@ class Gateway:
             if self.published <= self.state.workflow_only and not self.workflows.active():
                 self.replacement = "failed"
                 self.wake.set()
-                return
-            if self.reload_held():
-                self.replacement = "failed"
                 return
             self.replacement_task = asyncio.create_task(self.replace_engine())
 
@@ -1151,12 +1133,11 @@ class Gateway:
             self.notify_change()
             self.wake.set()
 
-    def publish(self, key, *, chat=True, spare=False):
+    def publish(self, key, *, chat=True):
         children = list(self.sets[key])
         self.state.save(keys={**self.state.keys, key: children}, persistent=True,
                         activity={**self.state.activity, **dict.fromkeys(children, self.clock())},
-                        workflow_only=self.state.workflow_only.union(() if chat else children),
-                        spare=self.state.spare.union(children if spare else ()))
+                        workflow_only=self.state.workflow_only.union(() if chat else children))
         self.published.update(children)
         if not chat:
             self.wake.set()
@@ -1188,13 +1169,8 @@ class Gateway:
         body = await self.read(request)
         return await serve(request, body, [self], self.admission, self.capacity.reserve)
 
-    def reload_held(self):
-        """An idle engine just gave its room to a waiting job."""
-        now = self.clock()
-        return any(until > now for until in self.state.holds.values())
-
     def hold_for_queue(self, advice, until):
-        self.state.holds["queue-" + advice["head"]] = until
+        """The planner decides when this card can load again."""
 
     def fence(self, children):
         # Admission and counters are owned by one event loop. Fence the
@@ -1247,10 +1223,6 @@ class Gateway:
             if not restoring:
                 await self.expire_idle()
             return
-        now = self.clock()
-        holds = {key: until for key, until in self.state.holds.items() if until > now}
-        if len(holds) != len(self.state.holds):
-            self.state.save(holds=holds)
         for key in list(self.releasing):
             await self.stop(key)
         for child in list(self.state.retiring):
@@ -1305,7 +1277,6 @@ class Capacity:
         return pool.job
 
     async def candidates(self):
-        """Backends with their jobs, the one that should serve soonest first."""
         rows = []
         for pool in self.pools:
             if pool.replacement or pool.closing:
@@ -1315,110 +1286,38 @@ class Capacity:
             except Refusal as exc:
                 if exc.status != 409:
                     raise
-        return sorted(rows, key=lambda row: (self.failing(row[0]), self.load_seconds(row[0]), -row[0].slots))
+        # A recipe whose load failed sits out, twice as long after each failure.
+        now = self.clock()
+        return [(pool, job) for pool, job in rows if not pool.failures
+                or now - pool.failed_at >= self.load_seconds(pool) * 2 ** (pool.failures - 1)] or rows
 
-    def failing(self, pool):
-        """Seconds a recipe still waits after its load failed, doubling each time."""
-        if not pool.failures:
-            return 0
-        return max(0, pool.failed_at + self.load_seconds(pool) * 2 ** (pool.failures - 1) - self.clock())
-
-    async def reserve(self, *, waiting=(), chat=True):
+    async def reserve(self, *, chat=True):
         """Load an engine for a request that none can serve."""
-        if waiting:
-            await self.move_waiting(waiting)
-            return
         rows = await self.candidates()
         if not rows:
             raise Refusal(503, "not_ready", "waiting for an engine measurement")
-        # A backend that just gave its room to a waiting job may still load
-        # where no waiting job needs the card.
-        held = [row for row in rows if row[0].reload_held()]
-        ranked = [row for row in rows if not row[0].reload_held()]
-        state, choice = WAITING, ranked[0] if ranked else None
-        if len(rows) > 1 and ranked:
-            state, choice = await self.soonest(ranked)
-        if held and state > SOON:
-            state, extra = await self.soonest(held, spare=True)
-            if state <= SOON:
-                await self.load(extra, chat=chat, spare=True)
-                return
-        if choice:
-            await self.load(choice, chat=chat)
+        await self.load(rows, chat=chat)
 
-    async def load(self, row, **options):
-        pool, job = row
-        before = set(pool.published)
-        await pool.reserve(pool.requested + 1, job, **options)
-        child, = pool.published - before
-        return child
+    def loading(self):
+        return [(pool, child) for pool in self.pools for child in pool.published - pool.connected.keys()]
 
-    async def soonest(self, rows, *, spare=False, replaces=None):
-        """Only the planner knows what each card is running and promised to."""
-        jobs = [dict(job, replica_spare=True) if spare else job for _, job in rows]
-        reply = await asyncio.to_thread(rows[0][0].client.preview_replicas, jobs, queue_replicas=True, replaces=replaces)
-
-        def order(item):
-            (pool, _), (quote,) = item
-            state, wait = progress(quote["reason"]["code"], quote["ready"]), quote["wait_us"]
-            return (state == NOWHERE, self.failing(pool), state, *((wait is None, wait or 0) if state == WAITING else ()))
-
-        row, (quote,) = min(zip(rows, reply["sets"], strict=True), key=order)
-        return progress(quote["reason"]["code"], quote["ready"]), row
-
-    async def loads(self):
-        """Each engine that isn't connected, its job, and how close it is to serving."""
-        waiting = [(pool, child) for pool in self.pools for child in pool.published - pool.connected.keys()]
-        jobs = await asyncio.gather(*(asyncio.to_thread(pool.client.get, child) for pool, child in waiting))
-        silent = set()
-        if any(job["state"] != "queued" and job.get("machine") for job in jobs):
-            status = await asyncio.to_thread(self.pools[0].client.status, sections="machines")
-            silent = {machine["id"] for machine in status["machines"] if machine.get("silent")}
-        rows = []
-        for (pool, child), job in zip(waiting, jobs):
-            if job["state"] == "queued":
-                state = progress((job.get("hold") or {}).get("code"))
-            else:
-                # A machine that stopped answering may never come back.
-                state = WAITING if job.get("machine") in silent else READY
-            rows.append((pool, child, job, state))
-        return rows
-
-    async def drop(self, pool, child, job):
-        """Give up a load. A grant wins over giving up one that never started."""
-        if job["state"] == "queued" and not job.get("attempt"):
-            return await pool.withdraw(child)
-        if job["state"] == "queued" and (job.get("hold") or {}).get("code") == "launch_failure":
-            pool.note_failure()
-        await pool.retire(child)
+    async def load(self, rows, *, added=False, chat=True):
+        """Submit the recipe the queue names, in place of any load it says is stuck."""
+        stuck = self.loading()
+        jobs = [dict(job, replica_spare=True) if added else job for _, job in rows]
+        best = (await asyncio.to_thread(
+            self.pools[0].client.preview_replicas, jobs, queue_replicas=True, replaces=[child for _, child in stuck],
+            load_ms=[round(1000 * self.load_seconds(pool)) for pool, _ in rows]))["best"]
+        if best is None:
+            return False
+        chosen, before = rows[best][0], set(rows[best][0].published)
+        chat = chat or any(child not in pool.state.workflow_only for pool, child in stuck)
+        await chosen.reserve(chosen.requested + 1, jobs[best], chat=chat)
+        new, = chosen.published - before
+        for pool, child in stuck:
+            pool.workflows.move(child, new)
+            await pool.retire(child)
         return True
-
-    async def move_waiting(self, coming):
-        """Another machine may have opened since these engines were requested."""
-        if any(child in pool.connected for pool, child in coming):
-            return
-        rows = [row for row in await self.candidates() if not row[0].reload_held() and not self.failing(row[0])]
-        loads = await self.loads()
-        if not rows or not loads:
-            return
-        # An added engine waits behind all other work. The first one doesn't.
-        loads = [(pool, child, job, NOWHERE + 1 if child in pool.state.spare and job["state"] == "queued" else state)
-                 for pool, child, job, state in loads]
-        current = min(state for *_, state in loads)
-        if current <= SOON:
-            return
-        pool, child, job, _ = max(loads, key=lambda load: (load[3], load[2]["state"] == "queued"))
-        queued = job["state"] == "queued"
-        if queued and child not in pool.state.spare:
-            rows = [row for row in rows if row[0] is not pool]  # its own job shows what this recipe waits for
-        if not rows:
-            return
-        state, choice = await self.soonest(rows, replaces=child if queued else None)
-        if state >= current:
-            return
-        chat = child not in pool.state.workflow_only
-        if await self.drop(pool, child, job):
-            pool.workflows.move(child, await self.load(choice, chat=chat))
 
     def note_load(self):
         """Add up the time turns wait while every ready engine is full."""
@@ -1447,55 +1346,24 @@ class Capacity:
         return min(map(self.load_seconds, self.pools)) - self.waited - (self.clock() - self.full_since)
 
     def adding(self):
-        """An added engine that hasn't connected may still lose its card."""
-        return any(pool.state.spare & pool.published - pool.connected.keys() for pool in self.pools)
+        """An engine loading beside one that serves. Requests ask for the first one themselves."""
+        return targets(self.pools) and self.loading()
 
     async def grow(self):
         for pool in self.pools:
             await pool.remove_finished()
-        loads = [load for load in await self.loads() if load[2]["state"] == "queued" or load[3] == READY]
-        added = next((load for load in loads if load[2]["state"] == "queued" and load[1] in load[0].state.spare), None)
-        if len(loads) > (added is not None):
-            return  # an engine is on its way
-        if added:
-            await self.recheck(*added)
-        elif self.due() <= 0:
-            waited = self.waited + self.clock() - self.full_since
-            rows = [row for row in await self.candidates()
-                    if self.load_seconds(row[0]) <= waited and not self.failing(row[0])]
-            if not rows:
-                return
-            state, choice = await self.soonest(rows, spare=True)
-            if state <= SOON:
-                await self.load(choice, spare=True)
+        adding = self.adding()
+        if adding and self.full_since is None and self.clock() - self.full_until >= min(map(self.load_seconds, self.pools)):
+            for pool, child in adding:
+                await pool.withdraw(child)  # nobody waits, unless it has started
+        elif adding or self.due() <= 0:
+            waited = self.waited + (0 if self.full_since is None else self.clock() - self.full_since)
+            rows = [row for row in await self.candidates() if adding or self.load_seconds(row[0]) <= waited]
+            if targets(self.pools) and rows and await self.load(rows, added=True):
                 # The next engine, or a retry if this one fails, waits as long again.
                 self.waited = 0
                 if self.full_since is not None:
                     self.full_since = self.clock()
-
-    async def recheck(self, pool, child, job, state):
-        """Keep an added engine only while it is wanted and has the best opening."""
-        if self.full_since is None and self.clock() - self.full_until >= self.load_seconds(pool):
-            await self.drop(pool, child, job)
-            return
-        if state == READY:
-            return
-        best, choice = NOWHERE, None
-        if rows := [row for row in await self.candidates() if row[0] is not pool and not self.failing(row[0])]:
-            best, choice = await self.soonest(rows, spare=True, replaces=child)
-        if best < state and best <= SOON:
-            if await self.drop(pool, child, job):
-                await self.load(choice, spare=True)
-        elif state > SOON and await self.drop(pool, child, job):
-            self.waited = self.load_seconds(pool)  # turns already waited for it
-
-
-def progress(code, ready=False):
-    if ready or code in (None, "starting"):
-        return READY
-    if code in OPENING:
-        return SOON
-    return NOWHERE if code in NO_ROUTE else WAITING
 
 
 @contextlib.asynccontextmanager
@@ -1740,8 +1608,7 @@ def residency(pools, resident_only=False, *, ready=None):
         state = "not_loaded"
     serving = sum(engine["in_flight"] for engine in engines) - waiting
     row = dict(model=pools[0].model, state=state, engines=engines, loading=loading, draining=draining,
-               requests_serving=serving, requests_waiting=waiting,
-               reload_held=all(pool.reload_held() for pool in pools))
+               requests_serving=serving, requests_waiting=waiting)
     if resident_only:
         row["resident_allocation"] = allocation(ready)
     return row
@@ -1760,12 +1627,8 @@ async def request_capacity(pools, load, *, chat=True):
     if all(pool.replacement for pool in pools):
         return
     # An engine that is draining for other work won't serve again.
-    coming = [(pool, child) for pool in pools for child in pool.published
-              if child not in pool.connected or not pool.connected[child].draining]
-    if not coming:
+    if not any(child in pool.connected and not pool.connected[child].draining for pool in pools for child in pool.published):
         await load(chat=chat)
-    else:
-        await load(waiting=coming)
 
 
 async def request_turn_capacity(pools, lock, load, workflow):

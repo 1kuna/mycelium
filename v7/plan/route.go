@@ -37,7 +37,6 @@ type route struct {
 	wholeDev       bool
 	wholeHost      bool
 	cands          []*device // cards it may use, in ID order
-	keptFor        string    // the waiting job that keeps some of them from a spare replica
 	ruled          string    // the machine can never run this variant: why
 	block          *contract.Reason
 	devices        []string // its cards now, or at its earliest start
@@ -308,9 +307,9 @@ func (p *pass) admit(template route) *route {
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
 	if r.j.v.Spare {
-		if waiter := p.leaveCards(r); waiter != "" {
+		if waiter := p.leaveRoom(r); waiter != "" {
 			by := p.soon(m)
-			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "needs a card that isn't kept for "+waiter)
+			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "its room is kept for "+waiter)
 			r.block = &b
 			return r
 		}
@@ -324,80 +323,83 @@ func (p *pass) admit(template route) *route {
 	return r
 }
 
-// leaveCards drops each card that a waiting job would miss from a spare
-// replica's choices. It names such a job when too few cards remain.
-func (p *pass) leaveCards(r *route) string {
-	if p.extra == nil {
-		// Spare replicas come last, so every other start is decided.
-		p.extra = map[*device]extraCards{}
-		for _, j := range p.order {
-			if !j.v.Spare && j.started == nil && j.v.Ready && j.v.Reason == nil && p.limit(j) == "" {
-				p.countExtra(j)
-			}
-		}
-	}
-	waiter := ""
-	r.cands = slices.DeleteFunc(slices.Clone(r.cands), func(d *device) bool {
-		e, wanted := p.extra[d]
-		if !wanted || e.count >= r.width {
-			return false
-		}
-		waiter = e.waiter
-		return true
-	})
-	r.keptFor = waiter
-	if r.hasCardSet(r.cands) {
-		return ""
-	}
-	return waiter
+// keep is the room that waiting jobs need, so a spare replica leaves it.
+type keep struct {
+	homes []*route           // where each whole job fits once current releases finish
+	cards map[*device]string // for a job that fits nowhere yet, every open card it could use
 }
 
-// extraCards is how many cards a machine can lose before the waiting job that
-// needs them most has too few.
-type extraCards struct {
-	waiter string
-	count  int
-}
-
-// countExtra counts the cards a waiting job could use that are free or being
-// released. With enough of them on two machines, it can lose either machine.
-func (p *pass) countExtra(j *job) {
-	usable := map[*machine][]*device{}
-	extra := map[*machine]int{}
-	enough := 0
-	for _, m := range p.machines {
-		for vi := range j.v.Variants {
-			r := p.template(j, vi, m)
-			if r.ruled != "" || r.block != nil && r.block.Owner != contract.OwnerMycelium {
-				continue
-			}
-			if r.width == 0 {
-				return
-			}
-			var cards []*device
-			for _, d := range r.cands {
-				if d.off == "" && m.cardFree(d, r, (*holder).releasing) {
-					cards = append(cards, d)
-				}
-			}
-			if n, seen := extra[m]; len(cards) > 0 && (!seen || len(cards)-r.width > n) {
-				usable[m], extra[m] = cards, len(cards)-r.width
-			}
-		}
-		if n, seen := extra[m]; seen && n >= 0 {
-			enough++
-		}
-	}
-	for m, cards := range usable {
-		if enough > 1 || enough == 1 && extra[m] < 0 {
+func (p *pass) keepRoom() *keep {
+	k := &keep{cards: map[*device]string{}}
+	var spent []placement
+	// Spare replicas come last, so every other start is decided.
+	for _, j := range p.order {
+		if j.v.Spare || j.started != nil || !j.v.Ready || j.v.Reason != nil || p.limit(j) != "" {
 			continue
 		}
-		for _, d := range cards {
-			if e, seen := p.extra[d]; !seen || extra[m] < e.count {
-				p.extra[d] = extraCards{j.v.ID, extra[m]}
+		if home := p.home(j); home != nil {
+			k.homes = append(k.homes, home)
+			spent = append(spent, p.hold(home, home.devices, &holder{}, true))
+			continue
+		}
+		for _, m := range p.machines {
+			for vi := range j.v.Variants {
+				if r := p.template(j, vi, m); r.ruled == "" && (r.block == nil || r.block.Owner == contract.OwnerMycelium) {
+					for _, d := range m.freeCards(r, (*holder).releasing) {
+						k.cards[d] = cmp.Or(k.cards[d], j.v.ID)
+					}
+				}
 			}
 		}
 	}
+	p.restore(spent...)
+	return k
+}
+
+func (p *pass) home(j *job) *route {
+	for _, m := range p.machines {
+		for vi := range j.v.Variants {
+			r := *p.template(j, vi, m)
+			if !r.open() || !r.diskFits() {
+				continue
+			}
+			if cards, ok := m.fit(&r, (*holder).releasing); ok {
+				r.devices = cards
+				return &r
+			}
+		}
+	}
+	return nil
+}
+
+// leaveRoom limits a spare replica to cards that no waiting job needs. If too
+// few are left, it names such a job.
+func (p *pass) leaveRoom(r *route) string {
+	if _, ok := r.m.fit(r, nil); !ok {
+		return ""
+	}
+	if p.kept == nil {
+		p.kept = p.keepRoom()
+	}
+	waiter := ""
+	r.cands = slices.DeleteFunc(r.m.freeCards(r, nil), func(d *device) bool {
+		waiter = cmp.Or(p.kept.cards[d], waiter)
+		return p.kept.cards[d] != ""
+	})
+	var spent []placement
+	for _, home := range p.kept.homes {
+		if home.m == r.m {
+			waiter = home.j.v.ID
+			spent = append(spent, p.hold(home, home.devices, &holder{}, true))
+		}
+	}
+	cards, ok := r.m.fit(r, (*holder).releasing)
+	p.restore(spent...)
+	if !ok {
+		return waiter
+	}
+	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !slices.Contains(cards, d.d.ID) })
+	return ""
 }
 
 // routeTemplate resolves worker-specific needs and eligibility.

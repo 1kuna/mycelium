@@ -91,7 +91,7 @@ private path for a new origin. Both launchers remember that path under
 `~/.local/state/mycelium/serving/origins` and lock the origin and file.
 Changing the configuration filename keeps the same recovery path. Before
 switching between job files and a qualified config, drain the previous
-gateway, finish releases and let outstanding leases and holds end.
+gateway, finish releases and let outstanding leases end.
 Rehearse on private copies offline. Preserve the old journals for rollback.
 Legacy jobs lack the qualified launch evidence and must be replaced.
 The gateway refuses a switch with outstanding work in the other journals.
@@ -107,7 +107,7 @@ journal until the queue confirms physical release.
 For rollback to a binary predating these checks, **first** stop new
 requests, drain all engines with the current launcher, and verify each
 cancelled job's `cancellation.release` is `confirmed` or `not_applicable`.
-Let leases and holds expire, stop the current launcher, and explicitly
+Let leases expire, stop the current launcher, and explicitly
 pass the same absolute `--state-file` to the older binary. Older launchers
 know only the file lock and cannot enforce the origin check.
 
@@ -462,12 +462,9 @@ For voluntary reclaim, send `only_if_idle: true` on the drain. HTTP 409
 
 You don't need to drain an engine to make room for a job. Submit the job
 and let the queue decide. When a waiting job needs an idle engine's memory,
-the gateway releases that engine. For up to two minutes afterwards, its
-backend can load again only on room that waiting jobs can spare
-(`reload_held` once this applies to every backend). The qualified gateway
-instead pauses new loads on that card, or on that host if the job needs
-host memory too, until the job starts or leaves the queue. Other engines
-keep serving in both cases.
+the gateway releases that engine and other engines keep serving. The
+qualified gateway also pauses new loads on that card, or on that host if the
+job needs host memory too, until the job starts or leaves the queue.
 
 ### Resident-only turns
 
@@ -723,12 +720,12 @@ the API key. `GET /v1/models` lists the alias. The first chat request starts
 one copy. The gateway adds a second when turns have waited, with every ready
 engine full, for as long as loading one takes. A burst that clears sooner
 loads nothing. Each further engine needs another wait that long. An added
-engine takes only free room. It stops no running work, and it leaves each
-waiting job as many free or releasing cards as that job needs. The queue
-builds its Python environment first if the machine lacks it. The gateway
-withdraws it if the burst ends or its card goes to other work before it
-starts. It counts as idle like
-any other engine. Set `--idle-seconds` once on the gateway to change the idle window
+engine ranks below all other work and stops none of it. It leaves each waiting
+job a place where the whole job fits, cards, memory and CPU, once current
+releases finish. If the job fits nowhere yet, it leaves every open card the
+job could use. The queue builds the engine's Python environment first if the
+machine lacks it. The gateway withdraws the engine if the burst ends before it
+starts. It counts as idle like any other engine. Set `--idle-seconds` once on the gateway to change the idle window
 for every alias. Clients share the loaded engine automatically.
 
 The planner applies normal priority rules. For a ranked reclaim, the relay
@@ -744,12 +741,13 @@ context per request. Its job supplies the project, supported `targets`, Python
 3.12 environment with aiohttp, and pinned `model_snapshots.chat` selection.
 Repeat `--extra-job FILE` for additional qualified backends
 for the same project, alias, weights and context. List every backend you have
-tested and leave it listed. The gateway loads whichever has room, the
-fastest measured load first. If none has, it queues the one the planner
-expects to open first. When a later request finds that load still waiting,
-refused at launch or on a machine that stopped answering, it moves to a
-backend that can start sooner. A backend whose load fails goes last for as
-long as a load takes, doubling with each failure in a row. Give the gateway exclusive
+tested and leave it listed. The gateway gives the queue the whole list and
+submits the one the queue names: the soonest to serve, counting the wait for
+room and the measured load. While a load is waiting, refused at launch or on a
+machine that stopped answering, later requests ask again. If the queue names a
+sooner place, the gateway submits that and then drops the stuck load. It leaves
+out a backend whose load failed for as long as a load takes, doubling with
+each failure in a row, unless no other is left. Give the gateway exclusive
 use of the state file, its `.extra` journal and the adjacent `.models` directory.
 Keep the same primary job, origin, certificate and state file when
 enabling deployment on an existing service.

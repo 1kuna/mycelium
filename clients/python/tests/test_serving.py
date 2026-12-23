@@ -1941,14 +1941,15 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
         return Replica(Mock(closed=False, close=AsyncMock()), 1)
 
-    def quotes(self, client, **codes):
-        """Answer previews by recipe name: None is ready, else what the planner waits for."""
-        def preview(jobs, *, queue_replicas, replaces=None):
+    def quotes(self, client, **answers):
+        """Stand in for the queue's choice: which recipes have room, and whether a pending load is stuck."""
+        def preview(jobs, *, queue_replicas, load_ms, replaces):
             assert queue_replicas
-            return dict(sets=[[dict(ready=codes.get(job.get("name")) is None, wait_us=None,
-                                    reason=dict(code=codes.get(job.get("name")) or ""))] for job in jobs])
+            fits = [(ms, i) for i, (job, ms) in enumerate(zip(jobs, load_ms, strict=True)) if answers.get(job.get("name"), True)]
+            stands = replaces and not answers.get("stuck")
+            return dict(best=None if stands or not fits else min(fits)[1], blocked="" if fits else "no room")
         client.preview_replicas.side_effect = preview
-        return codes
+        return answers
 
     def one_worker(self):
         kind = dict(os="darwin", arch="arm64", memory_layout="unified")
@@ -1957,6 +1958,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         machine = dict(inventory=dict(kind=kind, devices=[device]), sample=dict(pools=[ram]),
                        fresh=True, lending=True)
         client = Mock(url="test")
+        self.quotes(client)
         client.cancel.return_value = dict(will_not_run=True, release="confirmed")
         client.cancel_submission.return_value = dict(will_not_run=True, release="confirmed")
         client.status.return_value = {"machines": [machine]}
@@ -2319,7 +2321,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(refusal.status, 409)
                 self.assertEqual((await refusal.json())["error"]["code"], "engine_not_idle")
                 self.assertEqual((await status())["engines"], [engine])
-                self.assertFalse((await status())["reload_held"])
+                old = await http.post("/v1/drain", headers=headers, json=dict(model="demo", engine="two", hold_until=1))
+                self.assertEqual((old.status, "hold_until" in (await old.json())["error"]["message"]), (400, True))
                 drain = asyncio.create_task(http.post("/v1/drain", headers=headers,
                                                       json=dict(model="demo", engine="two")))
                 await asyncio.wait_for(pool.connected["two"].drain_started.wait(), 2)
@@ -2614,14 +2617,13 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
                 with patch("asyncio.to_thread", side_effect=race):
                     await handoff([pool])
-                self.assertFalse(state.retiring or state.holds)
+                self.assertFalse(state.retiring)
                 self.assertEqual(pool.published, {"a", "b"})
 
             state.activity["b"] = 100 - ACTIVE_SECONDS
             client._call.return_value = advice
             def cancel(job):
                 self.assertFalse(pool.published)
-                self.assertTrue(pool.reload_held())
                 self.assertIn(job, state.retiring)
                 return client.cancel.return_value
 
@@ -2629,58 +2631,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             await handoff([pool])
             self.assertEqual(client.cancel.call_count, 2)
             self.assertEqual(len(client._call.call_args.args[2]), 2)
-            self.assertEqual(PoolState(state.path, client, "fixture").holds, {"queue-waiting": 220})
-
-    async def test_engine_that_gave_way_reloads_only_into_spare_room(self):
-        from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState
-
-        client = self.one_worker()
-        quotes = self.quotes(client, only="waiting_for_room")
-        client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("spare", "normal")]
-        with tempfile.TemporaryDirectory() as tmp:
-            now = 100
-            state = PoolState(Path(tmp, "state"), client, "fixture")
-            state.save(holds={"queue-waiting": 150, "a-caller": 10 ** 10})
-            restored = PoolState(state.path, client, "fixture")
-            self.assertEqual(restored.holds, {"queue-waiting": 150})
-            pool = Gateway(client, {"project": "fixture", "name": "only"}, "demo", "caller", restored, 4, clock=lambda: now)
-            async with TestClient(TestServer(pool.app())) as http:
-                headers = {"Authorization": "Bearer caller"}
-
-                async def chat():
-                    reply = await http.post("/v1/chat/completions", headers=headers, json={"model": "demo"})
-                    self.assertEqual((reply.status, (await reply.json())["error"]["code"]), (503, "not_ready"))
-                    return client.submit.call_args
-
-                self.assertIsNone(await chat())
-                quotes["only"] = "preparing"
-                call = await chat()
-                self.assertTrue(call.args[0]["replica_spare"])
-                self.assertTrue(call.kwargs["queue_replicas"])
-                self.assertEqual((pool.published, PoolState(state.path, client, "fixture").spare), ({"spare"}, {"spare"}))
-                # The job that took the room has had its chance. Chat no
-                # longer waits behind all other work.
-                now = 150
-                client.get.side_effect = lambda job: dict(id=job, state="queued", attempt=0, hold=dict(code="preparing"))
-                client.withdraw_replica.return_value = dict(job_id="spare", state="cancelled",
-                                                            will_not_run=True, release="not_applicable")
-                call = await chat()
-                self.assertNotIn("replica_spare", call.args[0])
-                self.assertTrue(call.kwargs["queue_replicas"])
-                self.assertEqual((pool.published, pool.state.spare), ({"normal"}, set()))
-
-                reply = await http.post("/v1/drain", headers=headers,
-                                        json={"model": "demo", "engine": "normal", "hold_until": now + 60})
-                self.assertEqual(reply.status, 400)
-                self.assertIn("hold_until", (await reply.json())["error"]["message"])
 
     def busy_group(self, tmp, loads, *, slots=1):
         """A model with one ready engine, and backends with these load times."""
         from mycelium.serving import Capacity, Gateway, PoolState
 
         client = self.one_worker()
-        self.quotes(client)
         pools = []
         for name, seconds in loads.items():
             state = PoolState(Path(tmp, name), client, "fixture")
@@ -2747,38 +2703,33 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             client, group, turns = self.busy_group(tmp, {"only": 40})
             pool, = group.pools
-            quotes = self.quotes(client, only="waiting_for_room")
+            quotes = self.quotes(client, only=False)
             client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("broken", "fixed")]
             turns(3, 0)
             turns(3, 40)
             await group.grow()
             client.submit.assert_not_called()
             # The card opened. This engine then fails to start.
-            quotes["only"] = None
+            quotes["only"] = True
             turns(3, 70)
             await group.grow()
             self.assertEqual(pool.published, {"engine", "broken"})
             client.get.side_effect = lambda job: dict(id=job, state="failed" if job == "broken" else "running", attempt=1,
                                                       release_confirmed=True, memory_attempts=[])
-            turns(3, 80)
+            turns(3, 109)
             await group.grow()
             self.assertEqual(pool.published, {"engine"})
-            self.assertEqual(group.due(), 30)
-            turns(3, 119)
-            await group.grow()
             client.submit.assert_called_once()
-            turns(3, 120)
+            turns(3, 110)
             await group.grow()
             self.assertEqual(client.submit.call_count, 2)
 
-    async def test_added_engine_leaves_when_unwanted_or_its_card_goes(self):
+    async def test_added_engine_moves_or_leaves_before_it_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
             client, group, turns = self.busy_group(tmp, {"first": 40, "second": 60})
             first, second = group.pools
-            quotes = self.quotes(client, second="waiting_for_room")
-            code = "preparing"
-            client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("a", "b", "c")]
-            client.get.side_effect = lambda job: dict(id=job, state="queued", attempt=0, hold=dict(code=code))
+            quotes = self.quotes(client)
+            client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("a", "b")]
             client.withdraw_replica.side_effect = lambda child: dict(
                 job_id=child, state="cancelled", will_not_run=True, release="not_applicable")
             turns(3, 0)
@@ -2786,26 +2737,18 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             await group.grow()
             await group.grow()
             self.assertEqual((first.published, second.published), ({"engine", "a"}, set()))
-            # Its card went to other work while the other recipe's opened.
-            code, quotes["second"] = "waiting_for_room", None
+            quotes.update(first=False, stuck=True)
             await group.grow()
             self.assertEqual((first.published, second.published), ({"engine"}, {"b"}))
-            self.assertEqual(client.preview_replicas.call_args.kwargs["replaces"], "a")
-            # Nothing is open. The next one needn't wait for a load again.
-            quotes.update(first="waiting_for_room", second="waiting_for_room")
-            await group.grow()
-            self.assertEqual((first.published, second.published), ({"engine"}, set()))
-            code, quotes["first"] = "preparing", None
-            await group.grow()
-            self.assertEqual(first.published, {"engine", "c"})
-            # The burst ended before the build did.
+            client.cancel.assert_called_once_with("a")
+            quotes["stuck"] = False
             turns(1, 70)
             await group.grow()
-            self.assertEqual(first.published, {"engine", "c"})
-            turns(1, 110)
+            self.assertEqual(second.published, {"b"})
+            turns(1, 110)  # the burst is over
             await group.grow()
-            self.assertEqual(first.published, {"engine"})
-            self.assertFalse(group.adding())
+            client.withdraw_replica.assert_called_once_with("b")
+            self.assertFalse(second.published or group.adding())
 
     async def test_one_models_growth_cannot_stop_anothers(self):
         from mycelium import serving
@@ -2889,19 +2832,37 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         group.clock = lambda: now[0]
         return client, group, quotes, now
 
-    async def test_first_engine_queues_at_its_own_rank_where_it_can_start_soonest(self):
+    async def test_first_engine_follows_the_queues_choice(self):
+        from mycelium.client import APIError
         from mycelium.serving import request_capacity
 
-        for codes, chosen in (({}, "fast"), (dict(fast="preparing"), "slow"), (dict(fast="waiting_for_room"), "slow"),
-                              (dict(fast="cant_run_anywhere", slow="waiting_for_room"), "slow")):
-            with self.subTest(codes), tempfile.TemporaryDirectory() as tmp:
-                client, group, quotes, _ = self.cold_group(tmp, slow=272, fast=31)
-                quotes.update(codes)
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, answers, _ = self.cold_group(tmp, slow=272, fast=31)
+            slow, fast = group.pools
+
+            async def request():
                 await request_capacity(group.pools, group.reserve)
-                await request_capacity(group.pools, group.reserve)
-                call, = client.submit.call_args_list
-                self.assertEqual((call.args[0]["name"], call.kwargs["queue_replicas"]), (chosen, True))
-                self.assertNotIn("replica_spare", call.args[0])
+                return slow.published, fast.published
+
+            answers.update(slow=False, fast=False)
+            self.assertEqual(await request(), (set(), set()))
+            answers["fast"] = True
+            self.assertEqual(await request(), (set(), {"fast-1"}))
+            self.assertNotIn("replica_spare", client.submit.call_args.args[0])
+            self.assertTrue(client.submit.call_args.kwargs["queue_replicas"])
+            answers["slow"] = True
+            self.assertEqual(await request(), (set(), {"fast-1"}))
+            # The old load stays until its replacement is in the queue.
+            answers.update(stuck=True, fast=False)
+            submit, client.submit.side_effect = client.submit.side_effect, APIError(400, "{}")
+            with self.assertRaises(APIError):
+                await request()
+            self.assertEqual(fast.published, {"fast-1"})
+            client.cancel.assert_not_called()
+            client.submit.side_effect = submit
+            self.assertEqual(await request(), ({"slow-2"}, set()))
+            self.assertEqual(client.preview_replicas.call_args.kwargs["replaces"], ["fast-1"])
+            client.cancel.assert_called_once_with("fast-1")
 
     async def test_turns_spread_by_engine_width(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2918,9 +2879,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         from mycelium.serving import request_capacity
 
         with tempfile.TemporaryDirectory() as tmp:
-            client, group, quotes, now = self.cold_group(tmp, broken=None, works=100)
+            client, group, _, now = self.cold_group(tmp, broken=None, works=100)
             broken, works = group.pools
-            broken.slots = 4
             ended = set()
             client.get.side_effect = lambda job: dict(id=job, state="failed" if job in ended else "running", attempt=1,
                                                       release_confirmed=True)
@@ -2929,50 +2889,20 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 now[0] = at
                 await request_capacity(group.pools, group.reserve)
                 child, = broken.published | works.published
+                ended.add(child)
                 return child
 
-            self.assertEqual(await request(0), "broken-1")
-            ended.add("broken-1")
+            self.assertEqual(await request(0), "broken-1")  # no load measured, so as slow as the other
             self.assertEqual(await request(10), "works-2")
-            ended.add("works-2")  # both fail, so the one that failed first is next
-            quotes["works"] = "waiting_for_room"
-            self.assertEqual(await request(111), "broken-3")
-            ended.add("broken-3")
-            quotes["works"] = None
-            self.assertEqual(await request(115), "works-4")
-            self.assertTrue(group.failing(broken))
-            now[0] = 310
-            self.assertTrue(group.failing(broken))
-            now[0] = 315
-            self.assertFalse(group.failing(broken))
-
-    async def test_only_a_load_that_cannot_start_moves(self):
-        from mycelium.client import APIError
-        from mycelium.serving import request_capacity
-
-        queued = dict(state="queued", attempt=0, hold=dict(code="waiting_for_room"))
-        refused = dict(state="queued", attempt=1, hold=dict(code="launch_failure"))
-        running = dict(state="running", attempt=1, machine="here")
-        building = dict(queued, hold=dict(code="preparing"))
-        for name, job, silent, other, moves in (
-                ("no room", queued, False, None, True), ("no better place", queued, False, "waiting_for_room", False),
-                ("granted meanwhile", dict(queued, granted=True), False, None, False),
-                ("still building", building, False, "preparing", False), ("refused launch", refused, False, None, True),
-                ("loading", running, False, None, False), ("lost machine", running, True, None, True)):
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                client, group, quotes, _ = self.cold_group(tmp, first=10, second=20)
-                first, second = group.pools
-                await request_capacity(group.pools, group.reserve)
-                client.get.side_effect = lambda child: dict(job, id=child)
-                client.status.return_value = dict(machines=[dict(id="here", silent=silent)])
-                quotes.update(first="machine_silent" if silent else "waiting_for_room", second=other)
-                if job.get("granted"):
-                    client.withdraw_replica.side_effect = APIError(409, '{"code":"replica_not_queued"}')
-                await request_capacity(group.pools, group.reserve)
-                self.assertEqual((first.published, second.published),
-                                 (set(), {"second-2"}) if moves else ({"first-1"}, set()))
-                self.assertEqual(client.cancel.called, moves and job["attempt"] > 0)
-                self.assertEqual(first.failures, name == "refused launch")
+            works.failures, ended = 0, {"broken-1"}
+            for child in list(works.published):
+                await works.retire(child)
+            self.assertEqual(await request(109), "works-3")
+            await works.retire("works-3")
+            ended.discard("works-3")
+            self.assertEqual(await request(110), "broken-4")
+            self.assertEqual(await request(309), "works-5")
+            self.assertEqual(broken.failures, 2)
 
     async def test_one_worker_stops_before_unmeasured_growth(self):
         from mycelium.deployments import measure
@@ -3256,6 +3186,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             client.cancel_submission.assert_not_called()
             gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
             from mycelium.serving import request_capacity
+            self.quotes(client)
             await request_capacity([gateway], gateway.capacity.reserve)
             client.submit.assert_not_called()
             self.assertEqual(PoolState(state.path, client, "fixture").keys, {"old": ["reloading"]})
@@ -3689,9 +3620,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         card = dict(platform=["fake"], memory_gb=6, host_memory_gb=1)
         busy = await self.occupy("busy", "fake-1", card, advanced={"exclusive": "device"})
         await self.until("one card is busy", lambda: self.running(busy))
-        # Fake cards report no peak, which a second copy of one recipe waits for.
-        recipe = dict(allowed_machines=["fake-1"])
-        async with self.group(recipe, dict(recipe, flags=["--parallel", "2"])) as group:
+        async with self.group(dict(allowed_machines=["fake-1"])) as group:
             await self.chat("hello")
             only, = await self.until("an engine serves", lambda: asyncio.sleep(0, self.engines(group)))
             pair = await self.occupy("pair", "fake-1", dict(card, memory_gb=14, gpu={"shardable": True}),

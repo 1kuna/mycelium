@@ -106,7 +106,11 @@ async def measured_copy(pool):
         job = await asyncio.to_thread(pool.client.get, child)
         if job["state"] != "running" or job["attempt"] != replica.attempt:
             raise Refusal(409, "model_loading", "model is loading, retry later")
-        for name, value in measured(job).items():
+        try:
+            peaks = measured(job)
+        except Refusal:
+            continue  # this machine can't report one, so use the saved peak or the declared size
+        for name, value in peaks.items():
             state.high_water[name] = max(value, state.high_water.get(name, 0))
     if state.high_water:
         state.save()

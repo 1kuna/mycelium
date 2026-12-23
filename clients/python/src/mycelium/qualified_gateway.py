@@ -565,7 +565,7 @@ class QualifiedGateway:
                     row = residency(pools, resident_only, ready=ready)
                 else:
                     row = dict(model=model, state="not_loaded", engines=[], loading=0, draining=0,
-                               requests_serving=0, requests_waiting=0, reload_held=False)
+                               requests_serving=0, requests_waiting=0)
                     if resident_only:
                         row["resident_allocation"] = None
                 ready_context = max((pool.route["window"] for pool, _, _ in ready), default=0)

@@ -123,6 +123,9 @@ func addDemand(d contract.PrewarmDemand, j *contract.JobView, inv contract.Inven
 	if d.Lead == "" {
 		d.Lead = j.ID
 		d.DiskWeight = contract.DiskWeight(j.Class, j.Priority)
+		if j.Spare {
+			d.DiskWeight = 1
+		}
 		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk,
 			Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
 		if !j.LegacyPlan && inv.SupportsTargetedStaging() {
