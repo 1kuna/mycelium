@@ -469,9 +469,20 @@ func settle(was []body.Read, ws []body.Write) error {
 			changed[r.Path] = true
 		}
 	}
-	ws = slices.DeleteFunc(ws, func(w body.Write) bool { return changed[w.Path] && (cached(w.Path) || same(w)) })
+	kept := map[string]bool{} // what others made of a file stays, so a link to it would lead to other contents
+	ws = slices.DeleteFunc(ws, func(w body.Write) bool {
+		if !changed[w.Path] {
+			return false
+		}
+		if same(w) {
+			return true
+		}
+		kept[w.Path] = cached(w.Path)
+		return kept[w.Path]
+	})
+	ws = slices.DeleteFunc(ws, func(w body.Write) bool { return w.Kind == 'h' && kept[w.Link] && cached(w.Path) })
 	for _, w := range ws {
-		if w.Kind != 'd' && changed[w.Path] {
+		if w.Kind != 'd' && changed[w.Path] || w.Kind == 'h' && kept[w.Link] {
 			return errors.New("something else changed " + w.Path + " meanwhile")
 		}
 	}

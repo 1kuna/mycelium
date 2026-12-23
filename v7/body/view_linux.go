@@ -165,22 +165,14 @@ func (v *View) saw(p, sig string) {
 
 type node struct {
 	fs.Inode
-	v *View
-	p string
-	m *Meta
+	v  *View
+	p  string
+	m  *Meta
+	id uint64
 }
 
-// number is the entry's inode with room above it, where the overlay says which
-// layer a file is in: a folder and what is in it are then on one device.
-func (m *Meta) number() uint64 {
-	if m.Ino>>56 == 0 {
-		return m.Ino
-	}
-	return m.Ino * 0x9e3779b97f4a7c15 >> 8
-}
-
-func fill(o *fuse.Attr, m *Meta) {
-	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), m.number()
+func fill(o *fuse.Attr, m *Meta, id uint64) {
+	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), id
 	o.Blocks, o.Blksize = uint64(m.Size+511)/512, 4096
 	o.Mtime, o.Mtimensec = uint64(m.Mtime/1e9), uint32(m.Mtime%1e9)
 	o.Ctime, o.Ctimensec = uint64(m.Ctime/1e9), uint32(m.Ctime%1e9)
@@ -207,12 +199,13 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		n.v.Distrust("meets a pipe at home: " + p) // opening it here would wait for nobody
 		return nil, syscall.EIO
 	}
-	fill(&out.Attr, m)
-	return n.NewInode(ctx, &node{v: n.v, p: p, m: m}, fs.StableAttr{Mode: m.Mode & syscall.S_IFMT, Ino: m.number()}), 0
+	id, who := identity(p, m)
+	fill(&out.Attr, m, id)
+	return n.NewInode(ctx, &node{v: n.v, p: p, m: m, id: id}, fs.StableAttr{Mode: m.Mode & syscall.S_IFMT, Ino: id, Gen: who}), 0
 }
 
 func (n *node) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	fill(&out.Attr, n.m)
+	fill(&out.Attr, n.m, n.id)
 	return 0
 }
 
@@ -226,7 +219,8 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	n.v.saw("\x00"+n.p, l.Names())
 	var es []fuse.DirEntry
 	for _, k := range slices.Sorted(maps.Keys(l.Ents)) { // the same order every time, for a job that is halfway through
-		es = append(es, fuse.DirEntry{Name: k, Mode: l.Ents[k].Mode & syscall.S_IFMT, Ino: l.Ents[k].number()})
+		id, _ := identity(join(n.p, k), l.Ents[k])
+		es = append(es, fuse.DirEntry{Name: k, Mode: l.Ents[k].Mode & syscall.S_IFMT, Ino: id})
 	}
 	return fs.NewListDirStream(es), 0
 }

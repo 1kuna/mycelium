@@ -11,6 +11,8 @@
 package body
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -40,6 +42,23 @@ func (m *Meta) Sig() string {
 		return fmt.Sprintf("d%o", m.Mode)
 	}
 	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
+}
+
+// identity is who a file in a view is, and the number shown for it. Who it is
+// comes from its path alone. Home's number can't say: folders are listed at
+// different moments, and a number one file gave up in between can be another's
+// by then, whose contents would then be shown under both names. The number
+// shown keeps the half of home's that git compares, so that it doesn't read
+// every file again. Links to one file show one number, as they do at home. It
+// leaves the top byte free, where overlay says which layer a file is in.
+func identity(p string, m *Meta) (shown, who uint64) {
+	sum := func(s string) uint64 { h := sha256.Sum256([]byte(s)); return binary.LittleEndian.Uint64(h[:]) }
+	who = sum(p)
+	shown = who
+	if m.Nlink > 1 && m.Regular() {
+		shown = sum(m.Sig())
+	}
+	return 1<<55 | shown>>9<<32&(1<<55-1) | m.Ino&(1<<32-1), who
 }
 
 func (m *Meta) Dir() bool     { return m != nil && m.Mode&syscall.S_IFMT == syscall.S_IFDIR }
