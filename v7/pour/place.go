@@ -358,7 +358,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.stalls(r, nil) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -418,7 +418,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 		if c.soon || leaves > p.bearable(c) {
 			return false
 		}
-		if c.at.After(p.now) || !r.m.stalls(c.r, nil) {
+		if c.at.After(p.now) || !r.m.noServer(c.r) {
 			left = min(left, c.at.Sub(p.now))
 		}
 	}
@@ -559,7 +559,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				return false // j can already share: only cores of its own are worth more
 			}
 			c, ok := p.fits(r, removed)
-			return ok && !c.back && !r.m.stalls(r, removed)
+			return ok && !c.back && !r.m.noServer(r)
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
@@ -861,8 +861,8 @@ func (p *pass) overdue(j *job) bool {
 }
 
 // opening is the first time r would have room if nothing new started there,
-// with back once r's job has put back the work that only borrows it. Room a
-// memory stall keeps r out of is none: nothing says when that ends. Urgent
+// with back once r's job has put back the work that only borrows it. Where r
+// lacks a GPU server it gets none: nothing says when one will start. Urgent
 // work keeps its place there all the same, and worthBack lends it out.
 func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 	m := r.m
@@ -882,7 +882,7 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		g := by(t)
 		m.asOf = t
 		out := func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }
-		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.stalls(r, out)) {
+		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.noServer(r)) {
 			return t, devs, true
 		}
 	}

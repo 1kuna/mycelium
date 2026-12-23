@@ -136,7 +136,7 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case yields || v.BuildRAM > 0 || m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
+	case yields || v.BuildRAM > 0 || m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
 		return false
 	}
 	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
@@ -182,7 +182,7 @@ func (p *pass) wantDisk(r *route) {
 // is all j lacks there.
 func (p *pass) yieldDisk(j *job, r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.tight || m.stalls(r, nil) || len(m.claims) > 0 {
+	if _, taken := p.out.Yields[id]; taken || m.tight || m.noServer(r) || len(m.claims) > 0 {
 		return false
 	}
 	if _, fits := m.fit(r, nil); !fits {

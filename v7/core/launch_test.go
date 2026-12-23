@@ -691,6 +691,41 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 
 // A sidecar that isn't ready in time is a launch that failed: the command
 // never started, so the job tries again, elsewhere first.
+// A lost GPU server is the machine's fault, until a job loses one every time.
+// A lost GPU server is the machine's fault however often it happens. A job that
+// lost two starts without one.
+func TestLostGPUServerTriesAgain(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	for i, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown, contract.CauseGPUServerLost, contract.CauseExitUnknown} {
+		if got := e.job(j.ID); got.State.Terminal() {
+			t.Fatalf("before try %d: %s %s", i, got.State, got.Reason)
+		}
+		e.clock.Advance(time.Hour)
+		e.checkin("m1", "s1")
+		e.tick()
+		d := find(e.checkin("m1", "s1"), contract.ActStart)
+		if d == nil || d.Launch.NoGPUServer != (i == 3) {
+			t.Fatalf("try %d: %+v", i, d)
+		}
+		ref := d.Ref
+		if i == 0 { // lost by the extension check before the job
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "qualification", Class: "host", Code: code}})
+			continue
+		}
+		e.checkin("m1", "s1", running(ref))
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
+			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}))
+	}
+	if got := e.job(j.ID); got.State.Terminal() {
+		t.Fatalf("after its last try: %s %s", got.State, got.Reason)
+	}
+}
+
 func TestSidecarNotReadyTriesAgain(t *testing.T) {
 	t.Parallel()
 	for _, detail := range []string{"sidecar_readiness_timeout", "sidecar_exited_before_ready"} {

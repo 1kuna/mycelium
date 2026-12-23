@@ -420,6 +420,8 @@ func short(r *route) string {
 		return "qualified host sharing limit"
 	case m.crowdsCUDALaunch(r, nil):
 		return fmt.Sprintf("pending shared CUDA launch: needs %s, %s immediately free after reservations", gib(r.host), gib(max(0, m.cudaSlack(nil))))
+	case r.width > 0 && slices.ContainsFunc(r.cands, func(d *device) bool { return m.noServer(d, r) }):
+		return contract.NoGPUServerDetail
 	case r.width > 0:
 		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
 			for _, d := range r.cands {

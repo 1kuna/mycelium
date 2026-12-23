@@ -59,7 +59,9 @@ type Job struct {
 	Refused        map[string]int                               `json:"refused,omitempty"`
 	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
-	SidecarFailures int                           `json:"sidecar_failures,omitempty"`
+	SidecarFailures int `json:"sidecar_failures,omitempty"`
+	// GPUServerLosses counts attempts that lost their GPU server.
+	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
 	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
 	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
 

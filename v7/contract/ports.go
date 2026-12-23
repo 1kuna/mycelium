@@ -465,6 +465,7 @@ type ProcessSpec struct {
 	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
 	Sidecars        []Sidecar
 	Devices         []Device
+	GPUServer       bool // give it the GPU server its host keeps ready, if that host keeps one
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
@@ -616,6 +617,10 @@ type Exit struct {
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
 
+// CauseGPUServerLost is the host-class cause of an attempt whose GPU server
+// ended first. Its GPU work fails or never returns.
+const CauseGPUServerLost = "gpu_server_lost"
+
 // MemoryPeriod is memory v2's detection period on a pool the kernel doesn't
 // contain: how often the worker reads memory for the immediate stop (R4)
 // while an attempt runs, and the period in keep's stop term. The check-in
@@ -696,6 +701,7 @@ type EnvRequest struct {
 	Check                   bool                      // run the variant's check (qualification) after building
 	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout            time.Duration             // bounds the check command itself; 0 = none
+	NoGPUServer             bool                      // run the check without a GPU server, as its job would
 	QualificationRoot       string                    // attempt-owned work and custody for a supervised check
 	PrepareStep             func(*ProcessSpec) func() // install release checks and return cleanup for this step
 	OOMScoreAdj             int

@@ -452,6 +452,46 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
+	for _, planner := range []string{"", "pour"} {
+		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
+			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+			f := newFleet(t, unified)
+			f.planner = planner
+			f.restart()
+			m := f.machine("unified-a")
+			m.noGPUServer = true
+			m.checkin()
+			card, plain := f.submit(gpu("card", 20)), f.submit(sized(command("plain"), 1))
+			f.until("the plain command starts", m.runsAny(plain.ID))
+			for range 8 {
+				f.step()
+			}
+			if j := f.job(card.ID); j.Attempt != 0 || j.State != contract.StateQueued || j.Hold == nil || !strings.Contains(j.Hold.Detail, contract.NoGPUServerDetail) {
+				t.Fatalf("GPU job: attempt %d, state %s, hold %+v", j.Attempt, j.State, j.Hold)
+			}
+			m.noGPUServer = false
+			f.until("the GPU job starts", m.runsAny(card.ID))
+
+			// After losing two servers it doesn't wait for a third.
+			for losses := range 2 {
+				a := m.attempt(card.ID)
+				err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				a.phase = contract.PhaseExited
+				m.mu.Unlock()
+				m.noGPUServer = losses == 1
+				f.until("the GPU job starts again", m.runsAny(card.ID))
+			}
+			if got := f.job(card.ID).Attempt; got != 3 {
+				t.Fatalf("attempt %d", got)
+			}
+		})
+	}
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
