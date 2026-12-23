@@ -708,6 +708,8 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return err
 }
 
+var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
+
 // end stops the role's service for good, with whatever a worker still runs. A
 // plain stop leaves jobs running for the next worker, and here none follows.
 // A computer lent only while a command ran never had a service.
