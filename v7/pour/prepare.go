@@ -105,12 +105,12 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return true
 	}
 	state := v.Environments[r.missing.Key]
-	switch ram := m.pools["ram"]; {
+	switch {
 	case !v.Prewarm || m.block != nil || state.WaitingToRetry(p.now, v.Sample) || state.Cause.BuildRepairDetail() != "":
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case v.BuildRAM > 0 || ram == nil || ram.free <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(ram.free)):
+	case v.BuildRAM > 0 || m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
 		return false
 	}
 	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
