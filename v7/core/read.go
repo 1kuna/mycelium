@@ -169,7 +169,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			out.Portability.Comparisons = lines
 		}
 	}
-	out, err = q.history(out, j.Checkpoint, lastGranted)
+	out, err = q.history(out, j.NewestSave(), lastGranted)
 	if err != nil {
 		return contract.Job{}, err
 	}
@@ -338,7 +338,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if a.Ref.Attempt == j.Attempt {
 			cur = a
 		} else {
-			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
+			out.Copies = append(out.Copies, attemptCopy(j.NewestSave(), a))
 		}
 	}
 	if pipelineTask(j) && j.Attempt > 0 {
@@ -350,7 +350,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if pipelineResident(j) {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
-		current(&out, j.Checkpoint, cur)
+		current(&out, j.NewestSave(), cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
@@ -786,7 +786,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
 	}
-	if c := j.Checkpoint; c != nil {
+	if c := j.NewestSave(); c != nil {
 		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
 		out.Progress = c.Generation
 	}
@@ -805,7 +805,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
 		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
-		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired || j.Diagnostic == contract.CodeResultRebuilt {
 		out.Next = out.FailureAction()
 	}
 	return out

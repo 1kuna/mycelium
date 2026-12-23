@@ -357,6 +357,9 @@ func (c *Cache) attemptCache(root string) *Cache {
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Recipe.Retarget {
+		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
+	}
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	routes := c
 	if r.AttemptOnly {
@@ -470,7 +473,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		var v contract.ExtensionVariant
 		var ok bool
 		if r.Extension != nil && recipe.Key == "" {
-			v, ok = variantFor(r.Extension, r.Target)
+			v, ok = requestVariant(r)
 		}
 		if !ok || v.Execution.Main.Environment != "" {
 			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
@@ -528,7 +531,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 // only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return invalidRecipe(invalid("extension_variant_missing",
 			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
@@ -643,7 +646,7 @@ func requestExtensionCache(r contract.EnvRequest, act contract.Activation) strin
 // leaves no record and runs again on the next launch.
 func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return nil // command reports the missing variant
 	}
@@ -1089,10 +1092,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
-	steps, err := plan(r, dir, c.root)
-	if err != nil {
-		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
-	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
@@ -1115,6 +1114,35 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
+	}
+	if r.Retarget {
+		uv, err := c.tool(ctx, "uv", env["PATH"])
+		if err != nil {
+			return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
+		}
+		if err := retarget(ctx, &r, dir, logs, func(args ...string) error {
+			argv := append([]string{uv}, args...)
+			_, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil && noResolution(output.tail) {
+				return errNoResolution
+			}
+			if err != nil {
+				return installerFailure(r.Key, err, output, installerLock{}, nil)
+			}
+			return nil
+		}); err != nil {
+			if req.BackgroundRAM == 0 && ctx.Err() == nil {
+				os.RemoveAll(dir)
+			}
+			return marker{}, err
+		}
+		env["UV_INDEX_STRATEGY"], env["UV_PRERELEASE"] = "unsafe-best-match", "allow"
+	}
+	steps, err := plan(r, dir, c.root)
+	if err != nil {
+		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
 	for _, step := range steps {
 		argv := step.argv
@@ -1539,7 +1567,7 @@ func qualificationFailure(err error) bool {
 // req.Devices, unless a passed check already matches their fingerprints.
 func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
@@ -1549,7 +1577,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		}
 		return nil
 	}
-	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
+	key := contract.VariantKey(contract.Variant{Target: r.Target, Form: r.Form, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
 		devices[d.ID] = checkFingerprint(d)

@@ -4742,6 +4742,10 @@
           "format": "date-time",
           "type": "string"
         },
+        "rebuilt": {
+          "description": "The rebuilt form some of these files were made in, directly or further up; absent when all were made as written.",
+          "type": "string"
+        },
         "state": {
           "enum": [
             "blocked",

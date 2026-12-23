@@ -1463,7 +1463,27 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
-Restart the queue role after either change. An unknown name stops it from
+`"rebuild_for"` names the GPU platforms that jobs written for another maker may
+run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
+`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
+written. What already runs in a rebuilt form finishes, and proofs are kept. Only
+`pour` uses rebuilt forms: under the default planner jobs have none, proven or
+not, whatever `rebuild_for` says.
+
+A release from before rebuilt forms counts a rebuilt program's crash against
+the job itself, which also fails production waiting for it. Before going back
+to one after `pour` has been in charge:
+
+1. Set `"rebuild_for": []` and restart the queue role. That also drops every
+   checkpoint a rebuilt run saved, so those jobs go on from their last save as
+   written, or start over.
+2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
+   such a job's `execution_target` names a GPU platform its spec doesn't ask for.
+3. Install the older release. It also lets production take a result that was
+   made in a rebuilt form earlier, so run such a job again first if production
+   needs it.
+
+Restart the queue role after any of these changes. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
 gateway's preview all come from the planner in charge.
 

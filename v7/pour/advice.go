@@ -397,6 +397,7 @@ func (p *pass) aboutJob(j *job, m *machine) []change {
 		view.Variants, view.Estimates = []contract.Variant{v}, e
 		view.PinHost, view.PinDevice, view.Allowed, view.Excluded = "", "", nil, nil
 		k := *j
+		k.look = ""
 		k.v, k.routes = &view, nil
 		return p.price(&k, 0, m)
 	}

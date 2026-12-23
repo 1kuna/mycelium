@@ -121,7 +121,8 @@ type Inventory struct {
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
 
-	Forms []string `json:"forms,omitempty"` // derived forms this worker can run (Form.Kind)
+	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
+	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
 }
 
 const NoRetainedData = "no-retained-data"
@@ -579,9 +580,10 @@ type Variant struct {
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
-	BuildRecipe      string     `json:"build_recipe,omitempty"`
-	Comparison       Comparison `json:"comparison,omitzero"`
-	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
+	BuildRecipe      string      `json:"build_recipe,omitempty"`
+	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
+	Comparison       Comparison  `json:"comparison,omitzero"`
+	ReadyEnvironment bool        `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -589,6 +591,7 @@ type Observation struct {
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
+	Program     WorkKey             `json:"program,omitempty"`     // the kind of work, Spec.ProgramRecipe
 	Variant     string              `json:"variant"`               // VariantKey
 	Machine     string              `json:"machine"`
 	Platform    MachineKind         `json:"platform"`
@@ -979,28 +982,33 @@ type Estimate struct {
 	Comparisons Comparisons `json:"comparisons,omitempty"`
 	// Resolve uses the displaced trial to key a repeat. A fresh PATH
 	// answer during a first trial must not create a second submission.
-	Superseded   Comparisons   `json:"-"`
-	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
-	Sharing      Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
-	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
-	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
-	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
-	Setup        time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
-	Success      float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
-	Samples      float64       `json:"samples"`                 // effective sample count
-	PeakHost     uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
-	HostSource   MemorySource  `json:"-"`
-	CardSource   MemorySource  `json:"-"`
-	HostPast     uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
-	CardPast     uint64        `json:"-"`         // the same for its GPU
-	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
-	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
-	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
-	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
-	FetchRate    float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
+	Superseded         Comparisons   `json:"-"`
+	DeviceTiming       DeviceTiming  `json:"device_timing,omitzero"`
+	Sharing            Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
+	MissingBytes       uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
+	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
+	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
+	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
+	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
+	Samples            float64       `json:"samples"`                 // effective sample count
+	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
+	HostSource         MemorySource  `json:"-"`
+	CardSource         MemorySource  `json:"-"`
+	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
+	HostPast           uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
+	KindPast           uint64        `json:"-"`         // one of its kind ran out of memory here at this much, and KindHost is double it
+	CardPast           uint64        `json:"-"`         // the same for its GPU
+	DeclaredHost       bool          `json:"-"`         // changing the declared size would change PeakHost
+	PeakCard           uint64        `json:"peak_card"` // total balanced device need on discrete cards
+	Cores              float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
+	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
-	Refused string `json:"refused,omitempty"` // why this form can never run this work here
+	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
+	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
+	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
+	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
+	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1031,6 +1039,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 type EstimateInput struct {
 	Job                       string
 	Work, MemoryWork          WorkKey
+	Program                   WorkKey // the kind of work; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
 	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
@@ -1055,7 +1064,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1097,6 +1106,9 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 // The job's own attempts outrank its work's.
 type Estimator interface {
 	Estimate(input EstimateInput, variant Variant, machine MachineView) Estimate
+	// Met reports whether this job, or one whose work or recipe is the same,
+	// ever ran in this form. The rest of its kind are estimated alike.
+	Met(input EstimateInput, variant Variant, machine MachineView) bool
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1122,6 +1134,8 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
+	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1285,7 +1299,8 @@ type JobView struct {
 	Priority      string
 	Work          WorkKey
 	MemoryWork    WorkKey
-	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
+	Program       WorkKey // Spec.ProgramRecipe
+	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
@@ -1304,7 +1319,8 @@ type JobView struct {
 	Resumable     bool
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
+	ResumeTargets []ExecutionTarget // where its last save as written may resume (resume_compatibility); nil: anywhere
+	FormSave      *FormSave         `json:",omitempty"` // a rebuilt form's own save, which that form goes on from instead
 	NoGuest       string            `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
@@ -1325,7 +1341,24 @@ type JobView struct {
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
+	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
+
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
+}
+
+// FormSave says which rebuilt form left a save, and where it may resume it.
+type FormSave struct {
+	Form    string            // variant key
+	Targets []ExecutionTarget // nil: anywhere
+}
+
+// Resumes reports whether v could go on from its save on machines of kind k.
+func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
+	targets := j.ResumeTargets
+	if j.FormSave != nil && v.Form != nil && VariantKeyOn(*v, k) == j.FormSave.Form {
+		targets = j.FormSave.Targets
+	}
+	return targets == nil || slices.ContainsFunc(targets, func(t ExecutionTarget) bool { return t.On(k) == v.Target.On(k) })
 }
 
 // PinnedOff reports a placement field that keeps the job off this slot.
@@ -1714,6 +1747,9 @@ type Plan struct {
 	// Trials run an unproven form on capacity nothing else wants. Each is
 	// checked against the job's normal result and never delivered.
 	Trials []Start `json:",omitempty"`
+	// Quiet are the machines no waiting job could use. A rebuild that began
+	// for a trial may finish there after its job has ended.
+	Quiet []string `json:",omitempty"`
 
 	// Failed is a crash of the planner. The queue sets it on the last plan
 	// that worked, with nothing in it left to do, and keeps going.
@@ -1742,7 +1778,8 @@ func NoRecordedBuilds() RecordedBuilds {
 // does not grow with their number.
 type Build struct {
 	Recipe *EnvironmentRecipe
-	Jobs   []string `json:",omitempty"` // in rank order
+	Jobs   []string   `json:",omitempty"` // in rank order
+	Form   *FormBuild `json:",omitempty"` // it is rebuilt for this form, and its failure is charged to no job
 
 	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
 	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
@@ -1861,6 +1898,7 @@ const (
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
 	StopPause    StopCause = "pause" // myce pause --yield
+	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 
@@ -1901,6 +1939,12 @@ type IdleSlot struct {
 // Planner is the pure placement function (package plan).
 type Planner interface {
 	Plan(s Snapshot) Plan
+}
+
+// Rebuilder is a planner that tries programs rebuilt for another GPU. Under
+// any other, a job has only the variants its author wrote.
+type Rebuilder interface {
+	Rebuilds()
 }
 
 // Deliverer is a planner that also rechecks its own grants.

@@ -414,6 +414,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	if r.ruled == "" {
+		r.ruled = v.FormBlocker(m.v.Inventory, e)
+	}
 	if r.ruled == "" && v.Cards == 0 {
 		r.ruled = e.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 	}
@@ -1001,7 +1004,7 @@ func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPe
 	if why := hardwareRule(jv, v, m.v); why != "" {
 		return why, ""
 	}
-	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+	if !jv.Resumes(v, lane.Kind) {
 		return "its checkpoint can't resume on this target", ""
 	}
 	for _, t := range v.Tools {
@@ -1089,6 +1092,9 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 // against registered capacity. It excludes mutable health, workloads and
 // qualification, and returns the RAM ceiling for memory-stop diagnosis.
 func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineView) (uint64, string) {
+	if v.Form != nil && v.Form.Check {
+		return 0, "it was not written for this GPU" // rebuilt for it, it may run there, but nobody can count on that
+	}
 	if why := hardwareRule(j, v, mv); why != "" {
 		return 0, why
 	}

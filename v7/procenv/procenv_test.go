@@ -62,6 +62,16 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 	}
 }
 
+// A program running in a form still sees the GPU it was written for.
+func TestDerivedFormNamesTheProgramsOwnGPU(t *testing.T) {
+	l := &contract.Launch{Variant: contract.Variant{Target: contract.ExecutionTarget{Platform: "metal"}, Cards: 1,
+		Form: &contract.Form{Kind: contract.FormGPU, From: "xpu"}}}
+	env := Attempt(nil, l, contract.AttemptDirs{}, contract.Activation{}, nil, nil, "")
+	if env["MYCE_PLATFORM"] != "xpu" || env["MYCE_DEVICE"] != "xpu:0" {
+		t.Errorf("platform %q, device %q", env["MYCE_PLATFORM"], env["MYCE_DEVICE"])
+	}
+}
+
 func TestSourceDigestAbsentWithoutArchive(t *testing.T) {
 	l := &contract.Launch{Env: map[string]string{contract.EnvSourceDigest: "authored"}}
 	act := contract.Activation{Env: map[string]string{"myce_source_digest": "activation"}}
