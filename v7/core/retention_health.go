@@ -1,14 +1,24 @@
 package core
 
-import "mycelium/v7/contract"
+import (
+	"sync/atomic"
 
-func (m *Member) RecordRetentionHealth() contract.RecordRetentionHealth {
-	if status := m.retentionStatus.Load(); status != nil {
+	"mycelium/v7/contract"
+)
+
+// retentionHealth is the current or most recent retention pass. Reading it
+// takes no queue lock.
+type retentionHealth struct {
+	status atomic.Pointer[contract.RecordRetentionHealth]
+}
+
+func (h *retentionHealth) RecordRetentionHealth() contract.RecordRetentionHealth {
+	if status := h.status.Load(); status != nil {
 		return *status
 	}
 	return contract.RecordRetentionHealth{State: "waiting"}
 }
 
-func (m *Member) publishRetentionStatus(status contract.RecordRetentionHealth) {
-	m.retentionStatus.Store(&status)
+func (h *retentionHealth) publishRetentionStatus(status contract.RecordRetentionHealth) {
+	h.status.Store(&status)
 }

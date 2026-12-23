@@ -157,6 +157,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	// A memory stop recast as planned above is still no evidence of need.
+	// Voters replay ends that were committed without this field.
+	o.Stopped = !q.legacyPlacement && a.StartedAt != nil && o.Outcome == outcome &&
+		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
@@ -511,7 +515,11 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	w.see = append(w.see, refs(stored(j.Spec))...)
+	if inputsHeld(j, w.view(j.Parent)) {
+		w.see = append(w.see, refs(j.OwnInputs)...)
+	} else {
+		w.see = append(w.see, refs(stored(j.Spec))...)
+	}
 	w.see = append(w.see, refs(j.Outputs)...)
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)

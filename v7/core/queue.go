@@ -58,6 +58,7 @@ const DefaultFileRetention = 72 * time.Hour
 // Queue is the queue authority.
 type Queue struct {
 	checkinHints
+	retentionHealth
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
@@ -76,6 +77,7 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	demand       demand
 	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
@@ -87,6 +89,8 @@ type Queue struct {
 	plan         contract.Plan
 	portAdvice   plan.PortAdvice
 	fleet        contract.FleetRelease
+	moved        *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following    map[string]follower // machines still sending that queue's numbered rounds
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call
 	fence        map[string]uint64 // file -> epoch of its last condemnation change
@@ -251,6 +255,10 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := q.checkImport(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	q.lastSeq = db.Seq()
 	db.SubscribeStream(q.publish)
 	if err := q.resolveOpened(); err != nil {
@@ -266,12 +274,23 @@ func Open(cfg Config) (*Queue, error) {
 func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
 func (q *Queue) DamageErr() error         { return q.db.Err() }
 
+// ID names this queue: a move to it is signed for this number.
+func (q *Queue) ID() uint64 { return q.db.ID() }
+
+// Generation tells this queue from copies restored from its backups.
+func (q *Queue) Generation() uint64 { return q.db.Generation() }
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.openedAt = q.clock.Now()
+}
+
+// Backup copies one committed state to a new local file and checks it.
+func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
+	return q.db.Backup(ctx, path)
 }
 
 // resolveOpened decides every waiting consumer as the queue opens. A stage
@@ -328,8 +347,12 @@ func claimStateRoot(dir, dbName string) error {
 		name := e.Name()
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
-			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+			message := "state root has no .myce-format marker, and it already holds " + name
+			if name == "queue-backup.json" {
+				message += "; move that file out, start the queue once, then put it back"
+			}
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
 	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
@@ -455,6 +478,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}
 	p.Revision = doc.Revision
 	q.policy, q.policyDoc = p, doc
+	if err := q.loadMove(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 		return err
 	}
@@ -870,6 +896,7 @@ func (w *txn) install() {
 	for id, out := range w.pieces {
 		q.pieces[id] = out
 	}
+	q.demand.stale = q.demand.stale || len(w.jobs) > 0
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
 			delete(q.jobs, id)

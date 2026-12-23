@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1365,6 +1367,217 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 	if after := e.stored(first.Job).Revision; after != before {
 		t.Fatalf("finished sibling rewritten: revision %d -> %d", before, after)
+	}
+}
+
+// A chunk continues the log exactly where it ends, whatever the worker lost,
+// and an ended cluster's worker learns which of its sessions the queue holds.
+func TestLogSpansAndQueueMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	r := e.start("m1", "s1")
+	send := func(offset int64, data string) error {
+		return e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r,
+			Span: &contract.LogSpan{Stream: "combined", Offset: offset, Count: int64(len(data)), Data: []byte(data)}}}})
+	}
+	must(t, send(0, "caf\xc3"))
+	for _, offset := range []int64{0, 9} { // a lost reply, and a gap
+		var refusal *contract.APIError
+		if err := send(offset, "caf\xc3"); !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil || *refusal.LogOffset != 4 {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+	}
+	e.move(nil)
+	e.reopen()
+	must(t, send(4, "\xa9\n"))
+	logs, err := e.q.Logs(e.ctx, r.Job, 0)
+	if err != nil || len(logs) != 2 || logs[0].Text+logs[1].Text != "café\n" {
+		t.Fatalf("logs %q %v", logs, err)
+	}
+	for machine, session := range map[string]string{"m1": "s1", "unknown": ""} {
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s2", PreviousSession: "s1", Round: 3})
+		if err != nil || reply.Moved == nil || reply.Moved.Cluster != "old" || reply.Moved.Session != session {
+			t.Fatalf("%s: %+v %v", machine, reply.Moved, err)
+		}
+	}
+	must(t, send(6, "still s1\n"))
+}
+
+// move stores a signed move to this queue, after edit has changed it.
+func (e *env) move(edit func(*contract.QueueMoveRecord)) {
+	e.t.Helper()
+	key, signer, err := ed25519.GenerateKey(rand.Reader)
+	must(e.t, err)
+	m := contract.QueueMoveRecord{QueueMove: contract.QueueMove{Cluster: "old", Term: 7, Queue: contract.QueueID(e.q.ID())}, SealKey: key}
+	m.Signature = ed25519.Sign(signer, m.SigningBytes())
+	if edit != nil {
+		edit(&m)
+	}
+	raw, err := json.Marshal(m)
+	must(e.t, err)
+	must(e.t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, raw))
+}
+
+func numbered(machine string, round uint64) contract.Checkin {
+	inv := inventory
+	return contract.Checkin{Machine: machine, Session: "s1", Round: round, Inventory: &inv,
+		Sample: contract.Sample{At: t0, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}}
+}
+
+// logWithoutEnd stores a log row that doesn't say where the stream stands.
+func (e *env) logWithoutEnd(r contract.AttemptRef) {
+	e.t.Helper()
+	must(e.t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "AAAA"}}}))
+}
+
+// expire leaves the attempt's machine offline until the attempt expires.
+func (e *env) expire(r contract.AttemptRef) {
+	e.t.Helper()
+	for range 60 {
+		e.clock.Advance(10 * time.Second)
+		e.tick()
+		e.q.mu.Lock()
+		a := e.q.attempts[store.AttemptID(r)]
+		expired := a.ExpiredAt != nil && a.EndedAt == nil
+		e.q.mu.Unlock()
+		if expired {
+			return
+		}
+	}
+	e.t.Fatal("the attempt never expired")
+}
+
+func TestQueueMoveRefusesIncompleteImport(t *testing.T) {
+	for name, damage := range map[string]func(*env, contract.AttemptRef){
+		"empty move": func(e *env, _ contract.AttemptRef) {
+			e.move(func(m *contract.QueueMoveRecord) { *m = contract.QueueMoveRecord{} })
+		},
+		"unsigned move": func(e *env, _ contract.AttemptRef) { e.move(func(m *contract.QueueMoveRecord) { m.Signature = nil }) },
+		"signed for another queue": func(e *env, _ contract.AttemptRef) {
+			other := newEnv(e.t)
+			other.move(func(m *contract.QueueMoveRecord) {
+				raw, err := json.Marshal(m)
+				must(e.t, err)
+				must(e.t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, raw))
+			})
+		},
+		"log without its end": (*env).logWithoutEnd,
+		"expired attempt's log without its end": func(e *env, r contract.AttemptRef) {
+			e.logWithoutEnd(r)
+			e.expire(r) // its worker can return and recover it
+		},
+		"live attempt without its machine": func(e *env, _ contract.AttemptRef) {
+			_, err := e.q.db.Write(func(tx *store.Tx) error { return tx.Delete(store.Machines, "m1") })
+			must(e.t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.submit(spec("run"))
+			r := e.start("m1", "s1")
+			e.move(nil)
+			damage(e, r)
+			must(t, e.q.Close())
+			for range 2 { // a refusal doesn't count as a check
+				if q, err := Open(e.cfg); err == nil {
+					q.Close()
+					t.Fatal("opened")
+				} else {
+					t.Log(err)
+				}
+			}
+		})
+	}
+}
+
+// Once a complete import has opened, the check of its records is over: the
+// queue restarts whatever its own rows look like by then.
+func TestServedQueueRestartsAfterMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	r := e.start("m1", "s1")
+	must(t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r,
+		Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("AAAA")}}}}))
+	e.expire(r)
+	e.move(nil)
+	e.reopen()
+	custodyCheckin(e, "m1", "s1", "", contract.AttemptReport{Ref: r, Phase: contract.PhaseRunning, LiveTree: true, StartedAt: &t0})
+	if j := e.job(r.Job); j.State != contract.StateRunning || j.Attempt != r.Attempt {
+		t.Fatalf("the attempt did not recover: %s, attempt %d", j.State, j.Attempt)
+	}
+	e.reopen()
+	e.logWithoutEnd(r)
+	e.reopen()
+}
+
+// A machine still in numbered rounds keeps its running job, takes no new
+// one, and is named.
+func TestMachineThatCannotMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	live := e.start("m1", "s1")
+	e.checkin("m2", "s1")
+	waiting := e.submit(spec("wait"))
+	e.tick()
+	id := store.AttemptID(contract.AttemptRef{Job: waiting.ID, Attempt: 1})
+	if a := e.q.attempts[id]; a == nil || !a.Unsent {
+		t.Fatalf("no unsent grant to test: %+v", a)
+	}
+	e.move(nil)
+	e.reopen()
+
+	// A write in progress must not let the round pass as an ordinary check-in.
+	writing, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		e.q.mu.Lock()
+		e.q.mu.outside(func() { close(writing); <-release })
+		e.q.mu.Unlock()
+	}()
+	<-writing
+	replies := make(chan contract.CheckinReply, 1)
+	go func() {
+		reply, err := e.q.Checkin(e.ctx, numbered("m2", 1))
+		if err != nil {
+			t.Error(err)
+		}
+		replies <- reply
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if reply := <-replies; reply.Moved == nil || !e.q.machines["m2"].lastSeen.IsZero() {
+		t.Fatalf("answered as an ordinary check-in: %+v", reply)
+	}
+	if a := e.q.attempts[id]; a != nil {
+		t.Fatalf("a machine that cannot start it still holds the job: %+v", a)
+	}
+	for n := range uint64(130) { // over two hours
+		e.clock.Advance(time.Minute)
+		for _, m := range []string{"m1", "m2"} {
+			if _, err := e.q.Checkin(e.ctx, numbered(m, n+2)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.tick()
+	}
+	if a := e.q.attempts[store.AttemptID(live)]; a == nil || !a.Executable() {
+		t.Fatalf("the running job was given up: %+v", a)
+	}
+	named := func() (out []string) {
+		v, err := e.q.View(e.ctx)
+		must(t, err)
+		for _, a := range v.Alerts {
+			if a.Code == contract.AlertQueueMovePending {
+				out = append(out, a.Machine)
+			}
+		}
+		return out
+	}
+	if got := named(); !slices.Equal(got, []string{"m1", "m2"}) {
+		t.Fatalf("named %v", got)
+	}
+	e.checkin("m1", "s1", running(live))
+	if got := named(); !slices.Equal(got, []string{"m2"}) {
+		t.Fatalf("named %v after m1 moved", got)
 	}
 }
 
@@ -4131,8 +4344,11 @@ func TestRecordRetention(t *testing.T) {
 		return n
 	}
 	e.clock.Advance(RecordRetention - 30*time.Minute)
-	if err := e.q.prune(); err != nil {
+	if err := e.q.PruneRecords(e.ctx); err != nil {
 		t.Fatal(err)
+	}
+	if got := e.q.RecordRetentionHealth(); got.State != "idle" || got.JobsExamined != 1 || got.FamiliesDetached != 1 || got.JobsDetached != 1 || got.FamiliesDeferred != 0 || got.LastPass.IsZero() {
+		t.Errorf("retention health %+v", got)
 	}
 	for _, c := range []struct {
 		table, where string

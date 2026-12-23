@@ -1,0 +1,159 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/localfs"
+
+	"modernc.org/sqlite"
+)
+
+// Backup copies one committed state of the queue to a new file at path, then
+// checks the copy's structure and every row. Decisions continue during the
+// copy. The path should be on a local disk: the WAL cannot be reused until
+// the copy ends.
+func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
+	if err := d.usable(); err != nil {
+		return 0, err
+	}
+	conn, err := d.r.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// The first read fixes the state that every step below copies.
+	var pages, pageSize uint64
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0), page_count, page_size
+		FROM pragma_page_count, pragma_page_size`).Scan(&seq, &pages, &pageSize); err != nil {
+		return 0, d.check(err)
+	}
+	// Filling the disk would stop the live queue.
+	free, _, err := localfs.Usage(filepath.Dir(path))
+	if err != nil {
+		return 0, err
+	}
+	if size := pages * pageSize; free <= size {
+		return 0, fmt.Errorf("store: a backup needs %d free bytes beside the queue, and %d are free", size, free)
+	}
+	if err := createPrivate(path); err != nil {
+		return 0, err
+	}
+	err = conn.Raw(func(raw any) error {
+		copier, err := quietsql.Raw(raw).(interface {
+			NewBackup(string) (*sqlite.Backup, error)
+		}).NewBackup(sqliteDSN(path, "mode=rwc"))
+		if err != nil {
+			return err
+		}
+		for more := true; more && err == nil; {
+			if err = ctx.Err(); err == nil {
+				more, err = copier.Step(256)
+			}
+		}
+		return errors.Join(err, copier.Finish())
+	})
+	if err := errors.Join(err, tx.Rollback()); err != nil {
+		return 0, d.check(err)
+	}
+	copied, err := verifyFile(ctx, path)
+	if err == nil && copied != seq {
+		err = fmt.Errorf("store: backup holds sequence %d, want %d", copied, seq)
+	}
+	return seq, err
+}
+
+// verifyFile checks a closed copy and leaves it as one file, without a WAL.
+func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
+	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
+	defer func() { err = errors.Join(err, c.Close()) }()
+	c.SetMaxOpenConns(1)
+	var mode string
+	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return 0, err
+	}
+	if mode != "delete" {
+		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
+	}
+	if err := errors.Join(structure(ctx, c, "quick_check(1)"), verifyTables(ctx, c)); err != nil {
+		return 0, err
+	}
+	err = c.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
+	return seq, err
+}
+
+// Restore puts a verified copy in place as the queue database at path.
+// fill writes the copy, which must hold sequence want. An existing database,
+// or a WAL that SQLite would replay into the restored one, refuses the
+// restore. Nothing is at path unless Restore succeeds or fails in its last
+// step, the rename.
+func Restore(ctx context.Context, path string, want uint64, fill func(*os.File) error) (err error) {
+	lock, err := lockDatabase(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); err == nil {
+			return fmt.Errorf("store: %s exists; restore needs a directory without a queue", path+suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	stage := path + ".restore"
+	if err := RemoveCopy(stage); err != nil { // left by a killed restore
+		return err
+	}
+	defer RemoveCopy(stage)
+	f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(fill(f), f.Close()); err != nil {
+		return err
+	}
+	seq, err := verifyFile(ctx, stage)
+	if err != nil {
+		return err
+	}
+	if seq != want {
+		return fmt.Errorf("store: the copy holds sequence %d, want %d", seq, want)
+	}
+	if err := renewGeneration(ctx, stage); err != nil {
+		return err
+	}
+	if f, err = os.OpenFile(stage, os.O_RDWR, 0); err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return localfs.RenameDurable(stage, path)
+}
+
+func renewGeneration(ctx context.Context, path string) error {
+	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
+	_, err := c.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES('generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", randomID())
+	return errors.Join(err, c.Close())
+}
+
+// RemoveCopy deletes an unpublished copy with the files SQLite keeps beside
+// it. A journal left behind would be replayed into the next copy.
+func RemoveCopy(path string) (failed error) {
+	for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
+}

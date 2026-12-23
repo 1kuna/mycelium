@@ -543,8 +543,9 @@ type Observation struct {
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
-	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
-	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
+	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`   // "ram", "card" -> peak
+	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
+	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
@@ -1208,6 +1209,12 @@ type JobView struct {
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 }
 
+// PinnedOff reports a placement field that keeps the job off this slot.
+func (j *JobView) PinnedOff(machine, slot string) bool {
+	return j.PinHost != "" && j.PinHost != machine || j.PinDevice != "" && j.PinDevice != slot ||
+		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine)
+}
+
 type SetupDisk struct {
 	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
@@ -1219,8 +1226,9 @@ type SetupDisk struct {
 
 // StagingDisk accounts for downloads and writable copies in both live
 // preflight and queue admission. Only known content can share a download.
-// Pass a fresh setup to request the per-volume breakdown.
-func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
+// Pass a fresh setup to request the per-volume breakdown. Files in shared
+// add to those in the spec.
+func (s *Spec) StagingDisk(pagedBytes uint64, shared *SharedFiles, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
 	var d DiskNeeds
 	if s.Disk != nil {
 		d = *s.Disk
@@ -1229,9 +1237,21 @@ func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *
 	if setup != nil {
 		setup.Copies, setup.UnkeyedCache = pagedBytes, pagedBytes
 	}
+	borrowed := false
+	if shared != nil {
+		copies, sizes := shared.disk()
+		inputs = AddBytes(inputs, AddBytes(copies, copies))
+		if setup != nil {
+			setup.Copies = AddBytes(setup.Copies, copies)
+			setup.Cache, borrowed = sizes, true
+		}
+	}
 	cache := func(key string, size uint64) {
 		inputs = AddBytes(inputs, size)
 		if setup != nil {
+			if borrowed {
+				setup.Cache, borrowed = maps.Clone(setup.Cache), false
+			}
 			if setup.Cache == nil {
 				setup.Cache = map[string]uint64{}
 			}

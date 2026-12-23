@@ -32,6 +32,7 @@ import (
 	"mycelium/v7/install"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 )
 
 // version is this binary's release, set by the build (-X main.version).
@@ -69,7 +70,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, dev.ReturnQueue(context.Background(), args[3], args[2], stdin, stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
 			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP MEMBER_DIR"))
+				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP MEMBER_DIR|STATE_DIR"))
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -387,6 +388,13 @@ func workerRole(args []string) error {
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
 		hc.Transport = contract.PinnedTransport(pin)
+	}
+	moved, err := worker.MovedTo(n.StateRoot)
+	if err != nil {
+		return err
+	}
+	if moved != "" {
+		hc.Transport = client.OnlyQueue(moved, hc.Transport)
 	}
 	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
 	if err != nil {

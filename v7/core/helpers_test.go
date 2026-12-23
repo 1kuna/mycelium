@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -314,4 +315,11 @@ func register(e contract.Extension) (contract.Extension, error) {
 	sum := sha256.Sum256(data)
 	e.Digest = hex.EncodeToString(sum[:])
 	return e, nil
+}
+
+// pieceFiles is what one piece of a fan-out receives.
+func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
+	common, own := splitFiles(files)
+	maps.Copy(common, own[key])
+	return common
 }

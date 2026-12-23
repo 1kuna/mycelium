@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,12 +9,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
 
 	"modernc.org/sqlite"
@@ -63,7 +67,7 @@ func init() {
 }
 
 // summed lists the tables whose rows carry a checksum.
-var summed = slices.DeleteFunc(slices.Clone(sourceTables), func(table string) bool {
+var summed = slices.DeleteFunc(append(slices.Clone(sourceTables), manifests), func(table string) bool {
 	return columns(table, false) == nil
 })
 
@@ -104,7 +108,8 @@ func corruptRow(table, id string) error {
 	return fmt.Errorf("%w: %s row %q does not match its checksum", ErrCorrupt, table, id)
 }
 
-// check remembers the first corruption, from a checksum or from SQLite.
+// check remembers the first error that must stop the queue: corruption, from
+// a checksum or from SQLite, or a commit whose result cannot be read back.
 func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
@@ -113,11 +118,22 @@ func (d *DB) check(err error) error {
 	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
-	if errors.Is(err, ErrCorrupt) && d.damage.CompareAndSwap(nil, &err) {
+	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
+		if d.path != "" && errors.Is(err, ErrCorrupt) {
+			// A restart must not serve again until it finds the same damage.
+			if err := localfs.WriteDurable(d.path+damagedSuffix, []byte(err.Error()+"\n")); err != nil {
+				log.Printf("queue: cannot record the damage: %v", err)
+			}
+		}
 		close(d.damaged)
 	}
 	return err
 }
+
+// damagedSuffix names the file beside a database that was found damaged. The
+// next Open checks everything before it serves, and removes the file if the
+// database is sound, for example after a restore.
+const damagedSuffix = ".damaged"
 
 func (d *DB) usable() error {
 	if err := d.damage.Load(); err != nil {
@@ -126,39 +142,123 @@ func (d *DB) usable() error {
 	return nil
 }
 
-// Damaged closes when the database is found corrupt. Err then says where.
+// Damaged closes when the database can no longer be trusted. Err says why.
 func (d *DB) Damaged() <-chan struct{} { return d.damaged }
 
-// Err is the corruption that stopped this database, if any.
+// Err is the error that stopped this database, if any.
 func (d *DB) Err() error { return d.usable() }
 
-// Verify reads the whole database: its structure, then every row.
+// Verify reads the whole database: every table with its indexes, then every
+// row. It works in short transactions, because the WAL cannot be reused
+// while one is open.
 func (d *DB) Verify(ctx context.Context) error {
-	tx, err := d.r.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	path, err := sqlitePath(d.path)
 	if err != nil {
-		return d.check(err)
+		return err
 	}
-	defer tx.Rollback()
-	return d.check(verifyRows(ctx, tx))
+	c := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	defer c.Close()
+	c.SetMaxOpenConns(1)
+	err = verifyTables(ctx, c)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var native *sqlite.Error
+	if errors.As(err, &native) && native.Code()&0xff == sqlite3.SQLITE_IOERR {
+		// Part of the database can no longer be read at all.
+		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	return d.check(err)
 }
 
-func verifyRows(ctx context.Context, tx *sql.Tx) error {
+// checkOpened checks the structure, and everything if this database was found
+// damaged before.
+func (d *DB) checkOpened(ctx context.Context) (suspect bool, err error) {
+	if err := d.check(structure(ctx, d.r, "quick_check(1)")); err != nil {
+		return false, err
+	}
+	before, err := os.ReadFile(d.path + damagedSuffix)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	log.Printf("queue: checking the whole database before serving, because of: %s", bytes.TrimSpace(before))
+	if err := d.Verify(ctx); err != nil {
+		return true, err
+	}
+	return true, os.Remove(d.path + damagedSuffix)
+}
+
+// verify is the full check while the queue runs, at low disk priority.
+func (d *DB) verify(ctx context.Context) {
+	defer d.background.Done()
+	defer localfs.BackgroundIO()()
+	start := d.clock.Now()
+	if err := d.Verify(ctx); err == nil {
+		log.Printf("queue: checked the whole database in %s", d.clock.Now().Sub(start).Round(time.Millisecond))
+	} else if ctx.Err() == nil {
+		log.Printf("queue: checking the whole database: %v", err)
+	}
+}
+
+// structure runs one of SQLite's own checks.
+func structure(ctx context.Context, q querier, check string) error {
 	var result string
-	if err := tx.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&result); err != nil {
+	if err := q.QueryRowContext(ctx, "PRAGMA "+check).Scan(&result); err != nil {
 		return err
 	}
 	if result != "ok" {
 		return fmt.Errorf("%w: %s", ErrCorrupt, result)
 	}
-	for _, table := range summed {
-		// NOT INDEXED reads every row, even one its index has lost.
-		var row string
-		err := tx.QueryRowContext(ctx, "SELECT "+keyColumn(table)+" FROM "+table+" NOT INDEXED WHERE sum IS NOT "+rowSum(table, "")+" LIMIT 1").Scan(&row)
-		if err == nil {
-			return corruptRow(table, row)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+	return nil
+}
+
+type querier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// verifyBatch is how many rows one transaction reads.
+const verifyBatch = 1000
+
+func verifyTables(ctx context.Context, c *sql.DB) error {
+	var tables []string
+	rows, err := c.QueryContext(ctx, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			rows.Close()
 			return err
+		}
+		tables = append(tables, table)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if err := structure(ctx, c, "integrity_check('"+table+"')"); err != nil {
+			return fmt.Errorf("table %s: %w", table, err)
+		}
+		if !slices.Contains(summed, table) {
+			continue
+		}
+		// NOT INDEXED reads every row, even one its index has lost.
+		batch := "SELECT count(*), max(at), min(CASE WHEN bad THEN name END) FROM (SELECT rowid AS at, " + keyColumn(table) + " AS name, sum IS NOT " + rowSum(table, "") +
+			" AS bad FROM " + table + " NOT INDEXED WHERE rowid>? ORDER BY rowid LIMIT ?)"
+		for after, n := int64(math.MinInt64), verifyBatch; n == verifyBatch; {
+			var last sql.NullInt64
+			var bad sql.NullString
+			if err := c.QueryRowContext(ctx, batch, after, verifyBatch).Scan(&n, &last, &bad); err != nil {
+				return fmt.Errorf("table %s: %w", table, err)
+			}
+			if bad.Valid {
+				return corruptRow(table, bad.String)
+			}
+			after = last.Int64
 		}
 	}
 	return nil

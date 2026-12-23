@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2820,6 +2821,41 @@ func TestOfflineBuffersLogsInOrder(t *testing.T) {
 	}
 }
 
+// A reader shows each chunk as text, so a chunk never splits a character.
+func TestLogChunksKeepCharactersWhole(t *testing.T) {
+	s, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	write := func(text string) {
+		if _, err := s.Write([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(last bool, want string) {
+		t.Helper()
+		got, err := s.next(last)
+		if err != nil || string(got) != want {
+			t.Fatalf("chunk of %d bytes, want %d: %v", len(got), len(want), err)
+		}
+		s.sent += int64(len(got))
+	}
+	write("caf\xc3")
+	read(false, "caf")
+	read(false, "") // wait for the rest
+	write("\xa9 ")
+	read(false, "\u00e9 ")
+	long := strings.Repeat("\u20ac", contract.LogSpanLimit/3+1) // no line break, and 3 does not divide the limit
+	write(long)
+	whole := contract.LogSpanLimit / 3 * 3
+	read(true, long[:whole])
+	read(true, long[whole:])
+	write("end\xe2\x82") // not text, and nothing follows
+	read(false, "end")
+	read(true, "\xe2\x82")
+}
+
 // Round-9 B5: a production command never begins after its start cutoff:
 // the worker refuses the launch, and nothing runs. A command that begins
 // is reported started only once main itself has (after its sidecars were
@@ -5515,5 +5551,42 @@ func TestBesideExcludesOwnUse(t *testing.T) {
 	see(25, 8, 150, 10) // host counters restarted
 	if got := b.load(); got.DiskBytesPerSecond != 15 {
 		t.Fatalf("a counter reset changed the average: %+v", got)
+	}
+}
+
+type neededSweeper struct {
+	fakeSweeper
+	keys map[string]string
+}
+
+func (s *neededSweeper) SetNeeded(keys map[string]string) { s.keys = keys }
+
+// The queue leaves out demand the worker already protects. Its silence must
+// not release those files.
+func TestUnchangedDemandStaysProtected(t *testing.T) {
+	h := newHarness(t)
+	sweep := &neededSweeper{}
+	h.w.cfg.Sweeper = sweep
+	want := map[string]string{"file/1": "production"}
+	h.api.push(contract.CheckinReply{Needed: want, NeededVersion: "v1"})
+	h.cycle()
+	for _, step := range []struct {
+		reply contract.CheckinReply
+		sent  string
+		want  map[string]string
+	}{
+		{contract.CheckinReply{NeededVersion: "v1"}, "v1", want},
+		{contract.CheckinReply{NeededVersion: "v2"}, "v1", nil}, // nothing is needed now
+		{contract.CheckinReply{NoRetainedData: true, Needed: want, NeededVersion: "v3"}, "v2", nil},
+		{contract.CheckinReply{Needed: want, NeededVersion: "v3"}, "", want}, // asks again after dropping it
+	} {
+		h.api.push(step.reply)
+		h.cycle()
+		if got := h.api.last().NeededVersion; got != step.sent {
+			t.Fatalf("check-in named %q, want %q", got, step.sent)
+		}
+		if !maps.Equal(sweep.keys, step.want) {
+			t.Fatalf("after %+v the worker protects %v, want %v", step.reply, sweep.keys, step.want)
+		}
 	}
 }

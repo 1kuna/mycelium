@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // FoldAdvanced moves the advanced section onto the flat fields (MY-54) and
@@ -243,6 +244,41 @@ func InputKeys(files FileManifest, shared map[string]SharedInput, models map[str
 	}
 	slices.Sort(keys)
 	return slices.Compact(keys)
+}
+
+// SharedFiles is a file list that many jobs stage. Its cache keys and sizes
+// are worked out once for all of them.
+type SharedFiles struct {
+	Files FileManifest
+
+	once   sync.Once
+	keys   []string
+	copies uint64
+	sizes  map[string]uint64
+}
+
+func (s *SharedFiles) price() {
+	s.once.Do(func() {
+		s.sizes = make(map[string]uint64, len(s.Files))
+		for _, f := range s.Files {
+			key, size := FileKey(f), uint64(max(0, f.SizeBytes))
+			s.copies = AddBytes(s.copies, size)
+			s.sizes[key] = max(s.sizes[key], size)
+		}
+		s.keys = slices.Sorted(maps.Keys(s.sizes))
+	})
+}
+
+// Keys are the files' cache keys, sorted and unique. The caller must not
+// change them.
+func (s *SharedFiles) Keys() []string {
+	s.price()
+	return s.keys
+}
+
+func (s *SharedFiles) disk() (copies uint64, sizes map[string]uint64) {
+	s.price()
+	return s.copies, s.sizes
 }
 
 func identity(parts ...string) string {
