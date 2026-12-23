@@ -125,6 +125,14 @@ func (q *Queue) noteContact(c contract.Checkin) {
 	q.contacts[c.Machine] = bound
 }
 
+// overtaken reports a check-in that arrives after a newer one from the same
+// worker process. It can't know about a start the newer one was given, so
+// reading its omission as "never arrived" would run the job a second time.
+func (q *Queue) overtaken(c contract.Checkin) bool {
+	m := q.machines[c.Machine]
+	return m != nil && c.DeliveryNumber != 0 && c.DeliverySession == m.sender && c.DeliveryNumber <= m.delivery
+}
+
 // Checkin records a machine's state, reconciles the attempts it reports and
 // returns every directive for it.
 func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -139,6 +147,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return q.answerMoved(c)
 	}
 	q.mu.state.Lock()
+	if q.overtaken(c) {
+		q.mu.state.Unlock()
+		return contract.CheckinReply{}, contract.ErrStale
+	}
 	if q.mu.reserved {
 		if err := ctx.Err(); err != nil {
 			q.mu.state.Unlock()
@@ -155,6 +167,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
+	}
+	if q.overtaken(c) { // while it waited
+		return contract.CheckinReply{}, contract.ErrStale
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
@@ -445,6 +460,9 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	delete(q.following, c.Machine)
 	q.publishContact(c, now, changed, reply)
+	if m := q.machines[c.Machine]; m != nil && c.DeliveryNumber != 0 {
+		m.sender, m.delivery = c.DeliverySession, c.DeliveryNumber
+	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
 	reply.NeededVersion = demand.version
@@ -1528,7 +1546,7 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 
 func (q decision) sleep(n contract.SleepNotice) error {
 	m := q.machines[n.Machine]
-	if m == nil || m.rec.Session != n.Session {
+	if m == nil || m.rec.Session != n.Session || n.Delivery != 0 && m.sender == n.Session && n.Delivery < m.delivery {
 		return contract.ErrStale
 	}
 	err := q.change(func(w *txn) error {
@@ -1547,6 +1565,9 @@ func (q decision) sleep(n contract.SleepNotice) error {
 	})
 	if err == nil {
 		m.lost = true
+		if n.Delivery != 0 {
+			m.sender, m.delivery = n.Session, n.Delivery // an older check-in can't wake it
+		}
 	}
 	return err
 }
@@ -1718,6 +1739,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
 	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true, contract.CauseImplementationChanged: true,
+	contract.CauseContactLost: true,
 }
 
 // retainProgress keeps an attempt's newest application progress report

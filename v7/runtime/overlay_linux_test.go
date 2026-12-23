@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -96,6 +98,39 @@ func requireOverlay(t *testing.T, r *Runner, view *contract.EnvironmentOverlay, 
 		t.Skipf("host cannot prepare a volatile environment overlay: %v", err)
 	}
 	t.Cleanup(view.Close)
+}
+
+// Bubblewrap killed as it starts leaves a child that never exits and keeps
+// its output open. A cancel must not wait for it, or a worker can't stop.
+func TestCanceledOverlayEndsBubblewrapsChild(t *testing.T) {
+	dir := t.TempDir()
+	tool, started := filepath.Join(dir, "bwrap"), filepath.Join(dir, "started")
+	script := "#!/bin/sh\nsleep 60 &\necho $! > " + started + ".new\nmv " + started + ".new " + started + "\nwait\n"
+	if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runOverlayCommand(ctx, procenv.CommandContext(ctx, tool)) }()
+	var child int
+	for deadline := time.Now().Add(10 * time.Second); child == 0; time.Sleep(5 * time.Millisecond) {
+		data, _ := os.ReadFile(started)
+		child, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in never started its child")
+		}
+	}
+	defer syscall.Kill(child, syscall.SIGKILL)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancel is waiting for bubblewrap's child")
+	}
 }
 
 func TestPreparedEnvironmentOverlayStages(t *testing.T) {

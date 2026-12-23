@@ -3656,7 +3656,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(group.report()["blocked"])
 
             await asyncio.to_thread(client.cancel, last)
-            await self.until("a second engine builds its environment and fills the open card", loaded(2))
+            # A Mac builds at background priority, which took a minute on a busy one.
+            await self.until("a second engine builds its environment and fills the open card", loaded(2), 120)
             other, = self.engines(group) - {only}
             self.assertEqual(await self.running(other), "fake-1")
             self.assertFalse(any(turn.done() for turn in turns))

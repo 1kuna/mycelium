@@ -1166,6 +1166,13 @@ func (s *custodyStep) decide() error {
 		}
 		result = state
 	case contract.SleepNotice:
+		var last placementSample
+		if err := readWorkerJSON(s.v, workerKey(workerSample, s.machine), &last); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		if report.Round != 0 && last.Report.Session == report.Session && report.Round < last.Report.Round {
+			return contract.ErrStale
+		}
 		if err := d.sleep(report); err != nil {
 			return err
 		}
