@@ -25,13 +25,14 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
 func TestMain(m *testing.M) {
 	runtime.RunChild()
-	os.Exit(m.Run())
+	os.Exit(testhost.Run(m))
 }
 
 func TestIsolatedUVSourceBuild(t *testing.T) {
@@ -761,25 +762,20 @@ const (
 	allPlatformScratch = 896 << 20
 )
 
-func stagingFillRunner(scratch int64) *stepRunner {
+func stagingFillRunner(scratch uint64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
 		if slices.Contains(spec.Command, compileImage) {
 			return nil
 		}
-		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
+		// TestIsolatedStagingCannotExceedDiskBudget fills a real volume.
+		free, _, err := localfs.Usage(spec.Workdir)
 		if err != nil {
 			return err
 		}
-		_, err = io.CopyN(f, zeroes{}, scratch)
-		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
-			// uv removes its partial extraction before exiting, so the
-			// volume looks nearly empty afterwards.
+		if free < scratch {
 			runner.fail = true
-			fmt.Fprintln(spec.Logs, "Git operation failed\nfatal: cannot create directory: No\n      space left on device")
-			return os.Remove(f.Name())
-		}
-		if err != nil {
+			_, err := fmt.Fprintln(spec.Logs, "Git operation failed\nfatal: cannot create directory: No\n      space left on device")
 			return err
 		}
 		runner.fail = false
@@ -908,13 +904,6 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 		t.Fatalf("retry left its stage: %v", err)
 	}
 	t.Logf("native overflow grew from 513 MiB to %d MiB staging and publication each within a 3 GiB loan", corrected>>20)
-}
-
-type zeroes struct{}
-
-func (zeroes) Read(b []byte) (int, error) {
-	clear(b)
-	return len(b), nil
 }
 
 func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {

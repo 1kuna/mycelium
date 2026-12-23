@@ -868,6 +868,7 @@ type AttemptResult struct {
 	Disk            *DiskUse            `json:"disk,omitempty"`
 	Beside          *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	Released        bool                `json:"released"`         // processes, devices and memory released exactly
+	Quiet           time.Duration       `json:"quiet,omitempty"`  // longest stretch without a sign of work
 }
 
 // MemoryPeak is the public per-attempt peak in the job reply.

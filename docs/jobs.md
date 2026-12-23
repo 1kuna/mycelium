@@ -287,11 +287,6 @@ can retry on accelerators on other eligible hosts. The recorded host stays
 excluded from accelerator placement for that job. Healthy cards on that host
 can still run other jobs. The quarantined device needs its own clearance.
 
-After a staging failure on one host, that host cools down for the job
-(`host_cooldown`, recorded in `host_avoidance`). Another eligible host can
-take it meanwhile, and after repeated stops placement prefers a ready
-alternative.
-
 ## Production stages and drains
 
 Queued production jobs, including stages waiting on `after:`, are protected
@@ -303,8 +298,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 `myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
-or cancellation, 2 on a usage or API error, 3 on `--timeout` and 4 on
-interruption. A timeout or interruption leaves the jobs running. Resume the
+or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
+interruption and 5 for a hold you need to fix or when only
+[stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 

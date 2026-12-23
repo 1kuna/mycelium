@@ -85,9 +85,7 @@ folded into `keep_on_failure` at submit.
 
 ## Outputs come back through the queue
 
-Fetch outputs with `myce result` (or `--out DIR`). NAS output delivery was
-removed (MY-69). An `output_delivery` field or `--output-delivery-root` flag
-receives the generic unknown-input error.
+Fetch outputs with `myce result` (or `--out DIR`).
 
 ### Moving extensions and stages off NAS paths
 
@@ -218,8 +216,7 @@ entry shows what it keeps, its room and whether it is marked as storage.
 
 ## How long files stay
 
-Finished jobs' files are kept for 72 hours by default (queue
-`--file-retention`; `0` keeps every file), then return `result_expired`. An upload nothing references,
+Finished jobs' files are kept for 72 hours, then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
 waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
@@ -235,8 +232,8 @@ job whose need doesn't fit above the floor placement uses, or a refused write
 to the queue's own store on that volume. Each is one demand on the disk, met
 by one pass: caches nobody needs, then the oldest failures by when they
 failed (asking the queue again just before each removal), then caches queued
-work needs, production's last. The pass stops once the demand fits. Live and resumable attempts, local checkpoint jobs' scratch,
-`--file-retention 0` holds and unreleased files are never candidates. An old folder
+work needs, production's last. The pass stops once the demand fits. Live and resumable attempts, local checkpoint jobs' scratch
+and unreleased files are never candidates. An old folder
 with no verifiable attempt identity stays protected. The queue's copies keep
 their full retention.
 

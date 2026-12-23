@@ -260,6 +260,11 @@ func Open(cfg Config) (*Queue, error) {
 	return q, nil
 }
 
+// Damaged closes when the queue database is found corrupt, and DamageErr
+// says where. The queue refuses every decision from then on.
+func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
+func (q *Queue) DamageErr() error         { return q.db.Err() }
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {

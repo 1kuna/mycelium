@@ -40,8 +40,16 @@ func TestLeave(t *testing.T) {
 		for range 5 {
 			f.step()
 		}
-		if f.machine("cpu-a").runs(j.ID) {
+		m := f.machine("cpu-a")
+		if m.runs(j.ID) {
 			t.Fatal("a leaving machine started work")
+		}
+		if !m.reply.Leaving {
+			t.Fatal("a leaving machine was not told")
+		}
+		m.restartWorker()
+		if m.checkin().Leaving {
+			t.Fatal("a new worker session is still leaving")
 		}
 	})
 	t.Run("leave --now moves running work to a peer", func(t *testing.T) {
@@ -602,10 +610,15 @@ func TestRestart(t *testing.T) {
 	j := f.submit(keyed(command("survivor"), "keep-1"))
 	f.until("running", m.runsAny(j.ID))
 	f.restart()
+	f.clock.Advance(2 * time.Minute) // preparing to serve takes longer than the whole grace
+	f.node.StartServing()
 	f.clock.Advance(10 * time.Second) // inside the restart grace
 	f.tick()
 	if f.state(j.ID) != contract.StateRunning {
 		t.Fatalf("requeued before the worker reported: %s", f.state(j.ID))
+	}
+	if v, err := f.node.Queue.View(f.ctx); err != nil || len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v %v", v.Machines, err)
 	}
 	m.checkin()
 	for range 30 {
@@ -644,9 +657,36 @@ func TestCustody(t *testing.T) {
 		if !found {
 			t.Fatalf("stale %v", reply.Stale)
 		}
+		stale := func(what string, err error) {
+			t.Helper()
+			if code(err) != contract.CodeRequestStale {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+		current := m.attempt(j.ID).ref
+		result := contract.AttemptResult{Ref: bogus, Machine: m.id, Session: m.session, Success: true, Released: true, Outcome: contract.OutcomeAccepted}
+		stale("another attempt's result", m.c.Complete(f.ctx, result))
+		result.Ref, result.Session = current, "other"
+		stale("another session's result", m.c.Complete(f.ctx, result))
+		_, err := m.c.PublishCheckpoint(f.ctx, contract.CheckpointPublication{Ref: bogus, Machine: m.id, Session: m.session, Checkpoint: contract.FileCheckpoint{Generation: 1}})
+		stale("another attempt's save", err)
+		stale("another session's logs", m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: "other", Chunks: []contract.LogChunk{{Ref: current, Text: "no"}}}))
+		stale("logs that include another attempt's", m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: m.session,
+			Chunks: []contract.LogChunk{{Ref: current, Text: "ok\n"}, {Ref: bogus, Text: "no"}}}))
+		if err := m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: m.session, Chunks: []contract.LogChunk{{Ref: current, Text: "ok\n"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if logs, err := f.c.Logs(f.ctx, j.ID, 0); err != nil || len(logs) != 1 || logs[0].Text != "ok\n" {
+			t.Fatalf("logs %+v %v", logs, err)
+		}
 		if _, err := m.save(j.ID, 1, "s"); err != nil {
 			t.Fatalf("the current attempt's save: %v", err)
 		}
+		result.Session = m.session
+		if err := m.c.Complete(f.ctx, result); err != nil {
+			t.Fatalf("the current attempt's result: %v", err)
+		}
+		stale("a second result", m.c.Complete(f.ctx, result))
 	})
 	t.Run("a newer restarted worker adopts its running attempt", func(t *testing.T) {
 		f := newFleet(t, cpuBox)

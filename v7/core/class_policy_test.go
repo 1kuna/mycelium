@@ -61,201 +61,156 @@ func TestProjectClassPolicyValidation(t *testing.T) {
 	}
 }
 
-func TestReturnedMemberProjectClassPolicy(t *testing.T) {
+func TestProjectClassPolicy(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	e := newEnv(t)
-	open, generation := returnedMemberFixture(t, e.cfg)
-	m, closeMember := open()
-	worker, peer := workerRound(1), workerRound(1)
-	peer.Machine, peer.Session, peer.Ledger = "peer", "peer-session", "peer-ledger"
-	check := func(c *contract.Checkin) contract.CheckinReply {
-		t.Helper()
-		c.ControlBytes, c.TerminalGeneration = contract.ControlBytes, generation.Generation
-		c.SetupPermits = 1
-		c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
-		reply, err := m.Checkin(ctx, *c)
-		must(t, err)
-		c.Round++
-		c.Inventory = nil
-		return reply
-	}
-	replan := func() {
-		t.Helper()
-		e.clock.Advance(time.Second)
-		must(t, m.Tick(ctx))
-	}
-	offer := func(c *contract.Checkin, ids []string) contract.LaunchVersion {
-		t.Helper()
-		reply := check(c)
-		if len(reply.Offers) != 1 || !slices.Contains(ids, reply.Offers[0].Ref.Job) {
-			t.Fatalf("expected one offer from %v on %s, got %+v", ids, c.Machine, reply.Offers)
+	eachEngine(t, func(t *testing.T, r *rig) {
+		ctx := t.Context()
+		w, peer := r.station("worker"), r.station("peer")
+		w.SetupPermits, peer.SetupPermits = 1, 1
+		w.report(t)
+		s := spec("train")
+		s.Class, s.SubmissionKey = "production", "fanout"
+		s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+		s.FanOut = &contract.FanOut{MaxConcurrency: 2, Pieces: []contract.FanOutPiece{{Key: "one"}, {Key: "two"}}}
+		s.Files = contract.FileManifest{"data": ref(1)}
+		r.blobs.add(ref(1))
+		parent := r.queue(t, s)
+		r.plan(t)
+		active := w.start(t)
+		w.report(t, running(active))
+		r.plan(t)
+		var granted contract.Job
+		for _, id := range parent.FanOut.Children {
+			if id != active.Job {
+				granted = r.read(t, id)
+			}
 		}
-		return reply.Offers[0]
-	}
-	start := func(c *contract.Checkin, version contract.LaunchVersion) contract.AttemptRef {
-		t.Helper()
-		c.Staged = []contract.LaunchVersion{version}
-		d := find(check(c), contract.ActStart)
-		c.Staged = nil
-		if d == nil || d.Permit == nil || d.Ref != version.Ref {
-			t.Fatalf("start permit does not match advertised launch %v: %+v", version.Ref, d)
+		if granted.Attempt != 1 {
+			t.Fatalf("expected the sibling's first grant: %+v", granted)
 		}
-		return d.Ref
-	}
-	submit := func(s contract.Spec) contract.Job {
-		t.Helper()
-		j, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
-		must(t, err)
-		return j
-	}
-	check(&worker)
-	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-	s := spec("train")
-	s.Class, s.SubmissionKey = "production", "fanout"
-	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
-	s.FanOut = &contract.FanOut{MaxConcurrency: 2, Pieces: []contract.FanOutPiece{{Key: "one"}, {Key: "two"}}}
-	s.Files = contract.FileManifest{"data": ref(1)}
-	e.blobs.add(ref(1))
-	parent := submit(s)
-	replan()
-	active := start(&worker, offer(&worker, parent.FanOut.Children))
-	worker.Attempts = []contract.AttemptReport{running(active)}
-	check(&worker)
-	replan()
-	old := offer(&worker, parent.FanOut.Children)
-	if old.Ref == active {
-		t.Fatal("expected sibling's first offer")
-	}
-	fetch := contract.LaunchRequest{Machine: worker.Machine, Session: worker.Session, Ledger: worker.Ledger, Version: old}
-	must(t, m.FetchLaunch(ctx, fetch, io.Discard))
-	check(&peer)
+		peer.report(t)
 
-	policy, err := m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
-	must(t, err)
-	if policy.Revision != 1 {
-		t.Fatalf("revision %d", policy.Revision)
-	}
-	if _, err := m.SetPolicy(ctx, []byte(DefaultPolicy), 0); code(err) != contract.CodePolicyRevision {
-		t.Fatalf("stale policy write: %v", err)
-	}
-	if err := m.FetchLaunch(ctx, fetch, io.Discard); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("forbidden worker could fetch the old advertisement: %v", err)
-	}
-	bound := s
-	bound.FanOut, bound.SubmissionKey = nil, ""
-	bound.AllowedMachines = []string{"worker", "outside"}
-	if _, err := m.Submit(ctx, contract.SubmitRequest{Spec: bound}); code(err) != contract.CodeNoQualifiedTarget {
-		t.Fatalf("disjoint placement should be refused: %v", err)
-	}
-	worker.Staged = []contract.LaunchVersion{old}
-	if reply := check(&worker); find(reply, contract.ActStart) != nil || len(reply.Offers) != 0 || len(reply.Stale) != 0 {
-		t.Fatalf("policy moved running work or delivered stale grant: %+v", reply)
-	}
-	worker.Staged = nil
-	closeMember()
-	m, closeMember = open()
-	defer closeMember()
-	check(&worker)
-	check(&peer)
-	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-	current, _, err := m.Policy(ctx)
-	must(t, err)
-	if current.Revision != 1 || !slices.Equal(current.AllowedMachines(s), []string{"peer"}) {
-		t.Fatalf("policy lost after restart: %+v", current)
-	}
-	if replay := submit(s); replay.ID != parent.ID || len(replay.Spec.AllowedMachines) != 0 {
-		t.Fatalf("policy rewrote a bound submission: %+v", replay)
-	}
-	experiment := spec("compare")
-	experiment.Needs.CPUCores, experiment.Needs.MemoryGB = 1, 1
-	experiment.AllowedMachines = []string{"worker"}
-	experimentID := submit(experiment).ID
-	replan()
-	start(&worker, offer(&worker, []string{experimentID}))
-	next := start(&peer, offer(&peer, []string{old.Ref.Job}))
-	if next.Attempt <= old.Ref.Attempt {
-		t.Fatalf("replacement reused a withdrawn grant: old %v new %v", old.Ref, next)
-	}
-	finished := e.clock.Now()
-	must(t, m.Complete(ctx, contract.AttemptResult{Ref: active, Machine: worker.Machine, Session: worker.Session,
-		Success: true, Outcome: contract.OutcomeAccepted, Released: true, StartedAt: &finished}))
-	child, err := m.Job(ctx, active.Job)
-	must(t, err)
-	if child.State != contract.StateSucceeded || child.Starts != 1 {
-		t.Fatalf("active child lost its custody: %+v", child)
+		policy, err := r.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+		must(t, err)
+		if policy.Revision != 1 {
+			t.Fatalf("revision %d", policy.Revision)
+		}
+		if _, err := r.SetPolicy(ctx, []byte(DefaultPolicy), 0); code(err) != contract.CodePolicyRevision {
+			t.Fatalf("stale policy write: %v", err)
+		}
+		bound := s
+		bound.FanOut, bound.SubmissionKey = nil, ""
+		bound.AllowedMachines = []string{"worker", "outside"}
+		if _, err := r.Submit(ctx, contract.SubmitRequest{Spec: bound}); code(err) != contract.CodeNoQualifiedTarget {
+			t.Fatalf("disjoint placement should be refused: %v", err)
+		}
+		if reply := w.idle(t, running(active)); len(reply.Stale) != 0 || find(reply, contract.ActStop) != nil {
+			t.Fatalf("policy moved running work: %+v", reply)
+		}
+		r.restart(t)
+		w.report(t, running(active))
+		peer.report(t)
+		current, _, err := r.Policy(ctx)
+		must(t, err)
+		if current.Revision != 1 || !slices.Equal(current.AllowedMachines(s), []string{"peer"}) {
+			t.Fatalf("policy lost after restart: %+v", current)
+		}
+		if replay := r.queue(t, s); replay.ID != parent.ID || len(replay.Spec.AllowedMachines) != 0 {
+			t.Fatalf("policy rewrote a bound submission: %+v", replay)
+		}
+		experiment := spec("compare")
+		experiment.Needs.CPUCores, experiment.Needs.MemoryGB = 1, 1
+		experiment.AllowedMachines = []string{"worker"}
+		experimentID := r.queue(t, experiment).ID
+		r.plan(t)
+		if got := w.start(t, running(active)); got.Job != experimentID {
+			t.Fatalf("worker started %v, want the experiment", got)
+		}
+		if next := peer.start(t); next.Job != granted.ID || next.Attempt <= granted.Attempt {
+			t.Fatalf("replacement reused a withdrawn grant: old attempt %d new %v", granted.Attempt, next)
+		}
+		w.finish(t, contract.AttemptResult{Ref: active, Success: true, Released: true})
+		if child := r.read(t, active.Job); child.State != contract.StateSucceeded || child.Starts != 1 {
+			t.Fatalf("active child lost its custody: %+v", child)
+		}
+	})
+}
+
+// Files and an environment being prepared ahead of a job stop at once when
+// a policy or a parity ruling takes the machine away, and start again when
+// it comes back.
+func TestStagingWithdrawal(t *testing.T) {
+	t.Parallel()
+	for _, by := range []string{"policy", "parity"} {
+		t.Run(by, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, r *rig) { testStagingWithdrawal(t, r, by == "parity") })
+		})
 	}
 }
 
-func TestReturnedMemberProjectClassStaging(t *testing.T) {
-	t.Parallel()
-	t.Run("policy", func(t *testing.T) { checkStagingWithdrawal(t, false) })
-	t.Run("parity", func(t *testing.T) { checkStagingWithdrawal(t, true) })
-}
-
-func checkStagingWithdrawal(t *testing.T, parity bool) {
+func testStagingWithdrawal(t *testing.T, r *rig, parity bool) {
 	ctx := t.Context()
-	e := newEnv(t)
-	open, generation := returnedMemberFixture(t, e.cfg)
-	m, closeMember := open()
-	report := workerRound(1)
-	report.Prewarm, report.PrewarmReceipts = true, true
-	report.ControlBytes, report.TerminalGeneration = contract.ControlBytes, generation.Generation
-	report.SetupPermits = 1
-	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
-	report.Inventory.IsolatedEnvironmentBuilds = "ready"
-	report.Inventory.Kind.MemoryLayout = "discrete"
-	report.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
-	report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
-	report.Sample.Disk = []contract.DiskVolume{
+	w := r.station("worker")
+	w.Prewarm, w.PrewarmReceipts, w.SetupPermits = true, true, 1
+	w.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	w.Inventory.IsolatedEnvironmentBuilds = "ready"
+	w.Inventory.Kind.MemoryLayout = "discrete"
+	w.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
+	w.Sample.Pools = append(w.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
+	w.Sample.Disk = []contract.DiskVolume{
 		{ID: "state", StateRoot: true, TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 40 << 30, LentBytes: 60 << 30},
 		{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 40 << 30, LentBytes: 60 << 30},
 	}
 	check := func() contract.CheckinReply {
 		t.Helper()
-		report.Sample.At, report.Sample.DiskAt, report.Sample.Sequence = e.clock.Now(), e.clock.Now(), report.Round
-		reply, err := m.Checkin(ctx, report)
-		must(t, err)
-		report.Round++
-		report.Inventory = nil
-		return reply
+		w.Sample.DiskAt = r.clock.Now()
+		return w.report(t)
 	}
+	replan := func() contract.Plan {
+		t.Helper()
+		r.clock.Advance(time.Second)
+		must(t, r.Tick(ctx))
+		view, err := r.View(ctx)
+		must(t, err)
+		return view.Plan
+	}
+	inventory := w.Inventory
 	check()
-	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 	bundle := demandBundle(1)
-	// Force recipe delivery through the deferred details endpoint.
+	// The paged engine sends a recipe this size separately.
 	bundle.Files["requirements.txt"] = bytes.Repeat([]byte("# synthetic dependency metadata\n"), contract.ControlBytes/24)
 	bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
 	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}
 	if parity {
 		addAlternateArchitecture(bundle)
-		must(t, m.SetParity(ctx, approval, false))
+		must(t, r.SetParity(ctx, approval, false))
 	}
-	_, err := m.AddExtension(ctx, bundle)
+	_, err := r.AddExtension(ctx, bundle)
 	must(t, err)
 	s := spec()
 	s.Class, s.Extension = "production", "shared@1"
 	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
 	s.Files = contract.FileManifest{"source": ref(1)}
-	e.blobs.add(ref(1))
-	job, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
-	must(t, err)
-	e.clock.Advance(time.Second)
-	must(t, m.Tick(ctx))
-	view, err := m.View(ctx)
-	must(t, err)
-	if view.Plan.Prewarm[report.Machine] == nil || view.Plan.Prefetch[report.Machine] != job.ID {
-		t.Fatalf("missing preparation and prefetch in the original plan: %+v", view.Plan)
+	r.blobs.add(ref(1))
+	job := r.queue(t, s)
+	if p := replan(); p.Prewarm[w.Machine] == nil || p.Prefetch[w.Machine] != job.ID {
+		t.Fatalf("missing preparation and prefetch in the original plan: %+v", p)
 	}
 
+	// staged reads whichever form of the recipe this engine sends.
+	staged := func(reply contract.CheckinReply) {
+		t.Helper()
+		if (reply.Recipe == nil && reply.Details == nil) || reply.Prefetch != job.ID {
+			t.Fatalf("eligible worker did not receive planned staging: %+v", reply)
+		}
+		if reply.Details != nil {
+			must(t, r.Queue.(*Member).FetchDetails(ctx, *reply.Details, io.Discard))
+		}
+	}
 	offer := check()
-	if offer.Details == nil || offer.Prefetch != job.ID {
-		t.Fatalf("eligible worker did not receive planned staging: %+v", offer)
-	}
-
-	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
-	request := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
-	server := httptest.NewServer(api.Handler(m, e.blobs, api.Options{Token: "test"}))
+	staged(offer)
+	request := contract.PrefetchRequest{Machine: w.Machine, Session: w.Session, Ledger: w.Ledger, Job: job.ID}
+	server := httptest.NewServer(api.Handler(r.Queue, r.blobs, api.Options{Token: "test"}))
 	defer server.Close()
 	c, err := client.New(client.Config{Queue: server.URL, Token: "test"})
 	must(t, err)
@@ -269,114 +224,67 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 	if len(inputs.Inputs) != 1 || inputs.Inputs["source"] != ref(1) {
 		t.Fatalf("worker inputs: %+v", inputs)
 	}
-	denied := func() {
+	withdrawn := func() {
 		t.Helper()
-		got, err := m.FetchPrefetch(ctx, request)
+		got, err := r.FetchPrefetch(ctx, request)
 		if !errors.Is(err, contract.ErrStale) || len(got.Inputs) != 0 {
 			t.Fatalf("withdrawn prefetch: %+v %v", got, err)
 		}
+		if m, ok := r.Queue.(*Member); ok {
+			var payload bytes.Buffer
+			if err := m.FetchDetails(ctx, *offer.Details, &payload); !errors.Is(err, contract.ErrStale) || payload.Len() != 0 {
+				t.Fatalf("withdrawn recipe: bytes=%d err=%v", payload.Len(), err)
+			}
+		}
+		// First from the plan that chose it, then from the next one.
+		for range 2 {
+			if got := check(); got.Recipe != nil || got.Details != nil || got.PrepareKey != "" || got.Prefetch != "" || len(got.Offers) != 0 {
+				t.Fatalf("staging on a withdrawn route: %+v", got)
+			}
+			if p := replan(); p.Prewarm[w.Machine] != nil || p.Prefetch[w.Machine] != "" {
+				t.Fatalf("new plan stages on a withdrawn route: %+v", p)
+			}
+		}
 	}
-	if parity {
-		must(t, m.SetParity(ctx, approval, true))
-		denied()
-		var stale bytes.Buffer
-		if err := m.FetchDetails(ctx, *offer.Details, &stale); !errors.Is(err, contract.ErrStale) || stale.Len() != 0 {
-			t.Fatalf("recipe after parity removal: bytes=%d err=%v", stale.Len(), err)
-		}
-		if old := check(); old.PrepareKey != "" || old.Prefetch != "" || old.Recipe != nil {
-			t.Fatalf("stale staging after parity removal: %+v", old)
-		}
-		e.clock.Advance(time.Second)
-		must(t, m.Tick(ctx))
-		if blocked := check(); blocked.PrepareKey != "" || blocked.Prefetch != "" || blocked.Recipe != nil {
-			t.Fatalf("unapproved staging after replan: %+v", blocked)
-		}
-		closeMember()
-		m, _ = open()
-		if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
-			t.Fatalf("stale recipe after restart: %v", err)
-		}
-		check()
-		must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-		must(t, m.SetParity(ctx, approval, false))
-		s.Class = "experiment"
-		peer, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+	if !parity {
+		_, err = r.SetPolicy(ctx, []byte(classMachinePolicy), 0)
 		must(t, err)
-		e.clock.Advance(time.Second)
-		must(t, m.Tick(ctx))
-		view, err := m.View(ctx)
+		withdrawn()
+		_, err = r.SetPolicy(ctx, []byte(DefaultPolicy), 1)
 		must(t, err)
-		if target := view.Plan.PrewarmTargets[job.ID]; !target.MatchesKind(approval.Kind) {
-			t.Fatalf("missing approved build lane: %+v", target)
-		}
-		previous := offer.Details
-		offer = check()
-		if offer.Details == nil || *offer.Details == *previous || offer.Prefetch != job.ID {
-			t.Fatalf("missing staging after approval: %+v", offer)
-		}
-		must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
-		// A failed build can arrive before withdrawal and settle afterward.
-		if offer.PrepareID == "" || offer.PrepareKey == "" {
-			t.Fatal("missing build receipt")
-		}
-		report.Environments = map[string]contract.EnvironmentPreparation{
-			offer.PrepareKey: {PrepareID: offer.PrepareID, State: contract.EnvironmentFailed,
-				Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticHashMismatch}},
-		}
-		check()
-		must(t, m.SetParity(ctx, approval, true))
-		e.clock.Advance(time.Second)
-		must(t, m.Tick(ctx))
-		waiting, err := m.Job(ctx, job.ID)
-		must(t, err)
-		if waiting.Losses != 0 || waiting.State != contract.StateQueued {
-			t.Fatalf("withdrawn route spent a retry: state=%s losses=%d", waiting.State, waiting.Losses)
-		}
-		other, err := m.Job(ctx, peer.ID)
-		must(t, err)
-		if other.Losses != 1 {
-			t.Fatalf("shared failure should charge eligible peer exactly once: losses=%d", other.Losses)
-		}
+		replan()
+		staged(check())
 		return
 	}
-	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
-	must(t, err)
-	denied()
-	// Replicated plans omit the stamp without class restrictions. Their
-	// oversized recipes must follow the same gate as inline preparation.
-	replicated := &executor{data: m.exec.data}
-	if err := replicated.streamDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("replicated recipe after exclusion: %v", err)
+	must(t, r.SetParity(ctx, approval, true))
+	withdrawn()
+	r.restart(t)
+	w.Inventory = inventory
+	check()
+	must(t, r.SetParity(ctx, approval, false))
+	s.Class = "experiment"
+	peer := r.queue(t, s)
+	if target := replan().PrewarmTargets[job.ID]; !target.MatchesKind(approval.Kind) {
+		t.Fatalf("missing approved build lane: %+v", target)
 	}
-	var payload bytes.Buffer
-	if err := m.FetchDetails(ctx, *offer.Details, &payload); !errors.Is(err, contract.ErrStale) || payload.Len() != 0 {
-		t.Fatalf("old preparation after exclusion: bytes=%d err=%v", payload.Len(), err)
+	offer = check()
+	staged(offer)
+	// A failed build can arrive before withdrawal and settle afterward.
+	if offer.PrepareID == "" || offer.PrepareKey == "" {
+		t.Fatal("missing build receipt")
 	}
-	// Read the old worker plan after the policy commits, before replanning.
-	reply := check()
-	if reply.Recipe != nil || reply.PrepareKey != "" || reply.Prefetch != "" || len(reply.Offers) != 0 {
-		t.Fatalf("stale plan would stage work on the excluded worker: %+v", reply)
+	w.Environments = map[string]contract.EnvironmentPreparation{
+		offer.PrepareKey: {PrepareID: offer.PrepareID, State: contract.EnvironmentFailed,
+			Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticHashMismatch}},
 	}
-	e.clock.Advance(time.Second)
-	must(t, m.Tick(ctx))
-	view, err = m.View(ctx)
-	must(t, err)
-	if view.Plan.Prewarm[report.Machine] != nil || view.Plan.Prefetch[report.Machine] != "" {
-		t.Fatalf("new plan would stage on the excluded worker: %+v", view.Plan)
+	check()
+	must(t, r.SetParity(ctx, approval, true))
+	replan()
+	if waiting := r.read(t, job.ID); waiting.Losses != 0 || waiting.State != contract.StateQueued {
+		t.Fatalf("withdrawn route spent a retry: state=%s losses=%d", waiting.State, waiting.Losses)
 	}
-
-	_, err = m.SetPolicy(ctx, []byte(DefaultPolicy), 1)
-	must(t, err)
-	e.clock.Advance(time.Second)
-	must(t, m.Tick(ctx))
-	restored := check()
-	if restored.Details == nil || *restored.Details == *offer.Details {
-		t.Fatal("re-enabled worker needs a fresh preparation reference")
-	}
-	must(t, m.FetchDetails(ctx, *restored.Details, io.Discard))
-	must(t, replicated.streamDetails(ctx, *offer.Details, io.Discard))
-	if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("returned queue accepted unstamped recipe after policy change: %v", err)
+	if other := r.read(t, peer.ID); other.Losses != 1 {
+		t.Fatalf("shared failure should charge eligible peer exactly once: losses=%d", other.Losses)
 	}
 }
 

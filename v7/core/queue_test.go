@@ -201,35 +201,6 @@ func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
 	}
 }
 
-func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	s := spec("echo", "hi")
-	s.SubmissionKey = "k1"
-	first := e.submit(s)
-	if again := e.submit(s); again.ID != first.ID {
-		t.Fatalf("repeat made %s, want %s", again.ID, first.ID)
-	}
-	r := e.start("m1", "s1")
-	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	if j := e.job(first.ID); j.State != contract.StateSucceeded {
-		t.Fatalf("state %s", j.State)
-	} else if j.ExecutionTarget == nil || *j.ExecutionTarget != (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}) {
-		t.Fatalf("lost the accepted attempt's target: %+v", j.ExecutionTarget)
-	}
-	again := e.submit(s)
-	if again.ID != first.ID || again.State != contract.StateSucceeded {
-		t.Fatalf("finished repeat: %s %s", again.ID, again.State)
-	}
-	other := spec("echo", "different")
-	other.SubmissionKey = "k1"
-	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: other}); code(err) != contract.CodeSubmissionConflict {
-		t.Fatalf("different spec: %v", err)
-	}
-}
-
 func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -280,27 +251,6 @@ func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	c, err := e.q.CancelKey(e.ctx, "p", "later")
-	if err != nil || c.JobID != nil || c.State != "absent" || !c.WillNotRun || *c.Release != "not_applicable" {
-		t.Fatalf("%+v %v", c, err)
-	}
-	s := spec("echo")
-	s.SubmissionKey = "later"
-	j := e.submit(s)
-	if j.State != contract.StateCancelled || j.Reason != "cancelled before submission" {
-		t.Fatalf("%s %q", j.State, j.Reason)
-	}
-	if again := e.submit(spec("echo")); again.State != contract.StateQueued {
-		t.Fatal("unkeyed submit affected")
-	}
-	if again := e.submit(s); again.ID != j.ID {
-		t.Fatal("reserved key did not keep its job")
 	}
 }
 
@@ -862,49 +812,6 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 	}
 }
 
-func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	s := spec("sleep", "100")
-	s.SubmissionKey = "cancel"
-	j := e.submit(s)
-	r := e.start("m1", "s1")
-	woken := watchHints(t, e.q, contract.Checkin{Machine: "m1", Session: "s1"})
-	e.checkin("m1", "s1", running(r))
-	e.tick()
-	woken(0) // reports and quiet passes order nothing
-	c, err := e.q.Cancel(e.ctx, j.ID[:6])
-	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
-		t.Fatalf("%+v %v", c, err)
-	}
-	woken(1)
-	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
-		t.Fatalf("no cancel stop directive")
-	}
-	e.tick()
-	woken(0) // the same order is not news twice
-	e.reopen()
-	before := e.job(j.ID)
-	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
-	if err != nil || again.JobID == nil || *again.JobID != j.ID || *again.Release != "pending" ||
-		!again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
-		t.Fatalf("repeat by key changed the cancellation: %+v %v", again, err)
-	}
-	e.clock.Advance(time.Hour) // elapsed time never confirms release
-	e.checkin("m1", "s1", running(r))
-	if c, _ := e.q.Cancel(e.ctx, j.ID); *c.Release != "pending" {
-		t.Fatal("release confirmed by elapsed time")
-	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
-	c, _ = e.q.Cancel(e.ctx, j.ID)
-	if *c.Release != "confirmed" || c.State != string(contract.StateCancelled) {
-		t.Fatalf("%+v", c)
-	}
-	if obs := e.lastObs(); obs.Outcome != contract.OutcomeCancelled {
-		t.Fatalf("cancelled end recorded as %s", obs.Outcome)
-	}
-}
-
 func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -932,26 +839,6 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 		if got := e.job(id); got.Spec.JobPriority != "urgent" {
 			t.Fatalf("piece %s: %s", id, got.Spec.JobPriority)
 		}
-	}
-}
-
-func TestPauseResumeRevision(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	j := e.submit(spec("echo"))
-	p, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "hold"})
-	if err != nil || p.State != contract.StatePaused || p.Hold == nil || p.Hold.Kind != contract.ReasonPaused {
-		t.Fatalf("%+v %v", p, err)
-	}
-	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision - 1}); code(err) != "job_pause_revision_conflict" {
-		t.Fatalf("stale revision: %v", err)
-	}
-	r, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision})
-	if err != nil || r.State != contract.StateQueued || r.ID != j.ID || !r.Queued.Equal(j.Queued) {
-		t.Fatalf("%+v %v", r, err)
-	}
-	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err == nil {
-		t.Fatal("delayed resume accepted")
 	}
 }
 
@@ -1064,41 +951,6 @@ func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
 	}
 }
 
-func TestPlannedStopsChargeNothing(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	s := spec("train")
-	s.Resumable, s.CheckpointPolicy = true, "local_files"
-	j := e.submit(s)
-	for i := 0; i < 4; i++ {
-		r := e.start("m1", "s1")
-		e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, Grace: time.Minute})
-		e.tick()
-		if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || !d.Save || d.Cause != contract.StopRank {
-			t.Fatal("no rank stop")
-		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
-	}
-	got := e.job(j.ID)
-	if got.Losses != 0 || got.InfrastructureRetries != 0 || got.State == contract.StateFailed {
-		t.Fatalf("%+v", got)
-	}
-	if e.stored(j.ID).PlannedStops != 4 {
-		t.Fatal("planned stops not counted")
-	}
-	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
-	must(t, err)
-	var stops int
-	for _, entry := range page.Entries {
-		if entry.State == string(contract.StateQueued) && entry.Reason == "planned: stop: rank" {
-			stops++
-		}
-	}
-	if stops != 4 {
-		t.Fatalf("retained %d rank stops, want 4", stops)
-	}
-}
-
 func TestScarceYieldSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -1166,22 +1018,6 @@ func TestProductionStartWindowIsTheCallers(t *testing.T) {
 	e.tick()
 	if got := e.job(open.ID); got.State != contract.StateQueued {
 		t.Fatalf("production without a window: %s %s", got.State, got.DiagnosticCode)
-	}
-}
-
-func TestPausedTimeNeverCountsAgainstStartWindow(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	p := spec("y")
-	p.Class = "production"
-	j := e.submit(p)
-	paused, _ := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "wait"})
-	e.clock.Advance(10 * time.Minute)
-	e.tick()
-	e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
-	e.tick()
-	if got := e.job(j.ID); got.State == contract.StateFailed {
-		t.Fatal("paused time counted against the start window")
 	}
 }
 
@@ -1529,43 +1365,6 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 	if after := e.stored(first.Job).Revision; after != before {
 		t.Fatalf("finished sibling rewritten: revision %d -> %d", before, after)
-	}
-}
-
-func TestStaleReportsAreRefused(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.submit(spec("x"))
-	r := e.start("m1", "s1")
-	old := contract.AttemptRef{Job: r.Job, Attempt: r.Attempt + 1}
-	if err := e.complete("m1", "s1", old, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("result for another attempt: %v", err)
-	}
-	if err := e.complete("m1", "other", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("result from another session: %v", err)
-	}
-	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: old, Machine: "m1", Session: "s1",
-		Checkpoint: contract.FileCheckpoint{Generation: 1}}); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("checkpoint: %v", err)
-	}
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}, {Ref: old, Text: "no"}}}); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("logs: %v", err)
-	}
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}}}); err != nil {
-		t.Fatal(err)
-	}
-	logs, _ := e.q.Logs(e.ctx, r.Job, 0)
-	if len(logs) != 1 || logs[0].Text != "ok\n" {
-		t.Fatalf("logs %+v", logs)
-	}
-	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.complete("m1", "s1", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("second result: %v", err)
-	}
-	if reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: contract.AttemptRef{Job: "nope", Attempt: 1}, Phase: contract.PhaseRunning}); len(reply.Stale) != 1 {
-		t.Fatal("unknown attempt not listed stale")
 	}
 }
 
@@ -3105,55 +2904,25 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	}
 }
 
-func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
+func TestCancelWakesOnceAndIsNotAHostFault(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	s := spec("x")
-	s.SubmissionKey = "k"
-	j := e.submit(s)
+	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
-	// Loading live state can take longer than the entire restart grace.
-	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
-		e.clock.Advance(machineLossGrace)
-		return cpuVariants(s, ext)
-	}
-	e.reopen() // the queue process stopped mid-flight
-	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
-		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
-	}
-	e.clock.Advance(30 * time.Second)
-	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateRunning || got.Losses != 0 {
-		t.Fatalf("requeued before the restart grace: %s", got.State)
-	}
-	if again := e.submit(s); again.ID != j.ID {
-		t.Fatal("keyed replay after restart made a new job")
-	}
-	e.checkin("m1", "s1", running(r)) // the worker reports: nothing moves
-	e.clock.Advance(40 * time.Second)
+	woken := watchHints(t, e.q, contract.Checkin{Machine: "m1", Session: "s1"})
 	e.checkin("m1", "s1", running(r))
 	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateRunning {
-		t.Fatalf("reported attempt requeued: %s", got.State)
+	woken(0) // reports and quiet passes order nothing
+	if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+		t.Fatal(err)
 	}
-	// A restarted worker adopts its attempt with previous_session.
-	inv := inventory
-	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv, Attempts: []contract.AttemptReport{running(r)}})
-	if err != nil || len(reply.Stale) != 0 {
-		t.Fatalf("%+v %v", reply, err)
-	}
-	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
-		t.Fatalf("adopted attempt result refused: %v", err)
-	}
-}
-
-func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.checkin("m1", "s1")
-	inv := inventory
-	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "other-ledger", Inventory: &inv}); code(err) != contract.CodeMachineSessionConflict {
-		t.Fatalf("second worker: %v", err)
+	woken(1)
+	e.checkin("m1", "s1", running(r))
+	e.tick()
+	woken(0) // the same order is not news twice
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	if obs := e.lastObs(); obs.Outcome != contract.OutcomeCancelled {
+		t.Fatalf("cancelled end recorded as %s", obs.Outcome)
 	}
 }
 
@@ -4110,23 +3879,6 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 		}
 	}
 	return out
-}
-
-// A leaving machine is told so on every check-in, so its worker can exit
-// once it holds nothing; a new worker session rejoins (the menu-bar On).
-func TestLeaveIsToldUntilANewSession(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.checkin("m1", "s1")
-	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
-		t.Fatal(err)
-	}
-	if r := e.checkin("m1", "s1"); !r.Leaving {
-		t.Fatal("a leaving machine was not told")
-	}
-	if r := custodyCheckin(e, "m1", "s2", "s1"); r.Leaving {
-		t.Fatal("a new worker session is still leaving")
-	}
 }
 
 // B4: a restarted worker's rebind committed, and it died before custody

@@ -21,16 +21,6 @@ import (
 	"mycelium/v7/runtime"
 )
 
-// The prepare command runs this binary again in a systemd unit, and the
-// runtime runs it again for each build step.
-func TestMain(m *testing.M) {
-	runtime.RunChild()
-	if len(os.Args) > 1 && os.Args[1] == "prepare" {
-		os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
-	}
-	os.Exit(m.Run())
-}
-
 // The whole switch with real uv: build beside an installed worker's cache,
 // start the next worker on it, and find nothing left to build.
 func TestPrepareBeforeSwitch(t *testing.T) {

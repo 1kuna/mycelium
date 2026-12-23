@@ -25,6 +25,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/contract/pinned"
 	"mycelium/v7/env"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -162,7 +163,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("V7DEV_AS_MYCE") == "1" {
 		os.Exit(cli.Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
-	os.Exit(m.Run())
+	os.Exit(testhost.Run(m))
 }
 
 // The acceptance command, on the real queue, API, workers and runner with

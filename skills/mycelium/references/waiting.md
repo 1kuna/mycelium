@@ -22,6 +22,34 @@ actionable hold, resolve it and repeat the wait with the same IDs. After
 timeout or interruption, wait again with those IDs. A wait ending early
 leaves the jobs in the queue.
 
+It also exits 5 once every job still pending has stalled, with the counts,
+each stall's evidence and the finished jobs' failures in one report. Jobs that
+share a cause share a line. Other running jobs keep the wait open. The
+stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
+wait through.
+
+### Stalled or slow
+
+`stall` in `myce status ID --json` and wait replies means a running command
+showed no sign of work for more than twice the longest finished run of the
+same project and job name, or `20/n` times it while only `n` runs are known.
+Signs of work are disk and GPU activity, output, progress-file updates, saves,
+and CPU use above a twentieth of the command's own average, since hung
+processes often poll. It clears if the job works again. A job waiting on
+a stalled upstream names it, and a fan-out stalls when all its unfinished
+pieces have.
+
+A job is never called stalled without a finished run to compare with, in the
+`interactive` class, or on a GPU whose activity the worker can't
+read (Metal, and CUDA through WSL). `quiet_seconds` in job status still says
+how long a measured command has been silent. A hung job that keeps printing or
+computing isn't detected; put a time limit in the command if you know one.
+
+### Find the outcome later
+
+`myce status --project PROJECT [--since DURATION]` prints one line of counts
+for the project's retained jobs, then what failed or stalled and what to do.
+
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.
 Keep the queued job and its ID. A successful probe can resume placement.
@@ -115,7 +143,8 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** Check `exit_code`. With logging enabled, a
+- **Your command's exit:** Check `exit_code`. A command ended by a signal has
+  no exit code; the reason names the signal. With logging enabled, a
   failed command can include a hint about Python or Node imports, native
   libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
   A command that redirects its output can leave the log empty.
