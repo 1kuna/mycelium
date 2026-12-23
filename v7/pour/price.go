@@ -70,28 +70,34 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	}
 	r := &j.routes[m.i*len(j.v.Variants)+vi]
 	if *r == nil {
-		*r = p.price(j, vi, m)
+		if *r = p.unproven(j, vi, m); *r == nil {
+			*r = p.price(j, vi, m)
+		}
 	}
 	return *r
 }
 
-func (p *pass) price(j *job, vi int, m *machine) *route {
-	if v := &j.v.Variants[vi]; rebuilt(v) {
-		e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
-		switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
-		case !ok:
-			r.never = "nothing is rebuilt for it here"
-			return r
-		case e.Refused == "" && e.FormLeft <= 0:
-			r.trial = true // only try has a use for it, and works out the rest
-			r.never, _ = p.never(r)
-			return r
-		}
+// unproven is the route of a rebuilt form that no job may take now, or nil
+// for any other. Only try has a use for it, and prices it when it does.
+func (p *pass) unproven(j *job, vi int, m *machine) *route {
+	v := &j.v.Variants[vi]
+	if !rebuilt(v) {
+		return nil
 	}
-	return p.priced(j, vi, m)
+	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
+	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
+	case !ok:
+		r.never = "nothing is rebuilt for it here"
+		return r
+	case e.Refused == "" && e.FormLeft <= 0:
+		r.trial = true
+		r.never, _ = p.never(r)
+		return r
+	}
+	return nil
 }
 
-func (p *pass) priced(j *job, vi int, m *machine) *route {
+func (p *pass) price(j *job, vi int, m *machine) *route {
 	est, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	if !ok {
 		est = noHistory(&j.v.Variants[vi], m)

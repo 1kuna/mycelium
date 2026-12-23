@@ -856,6 +856,8 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac := gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
 			for _, s := range []*station{f.home, mac} {
 				s.Prewarm, s.PrewarmReceipts, s.SetupPermits = true, true, 4
+				// Real workers report their disks, and the queue checks a build against them.
+				s.Sample.Disk = []contract.DiskVolume{{ID: "data", StateRoot: true, CacheRoot: true, TotalBytes: 1 << 40, FreeBytes: 1 << 39, RoomBytes: 1 << 39, LentBytes: 1 << 39}}
 				s.report(t)
 			}
 			first := f.job(t)

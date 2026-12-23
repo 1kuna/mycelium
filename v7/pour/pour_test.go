@@ -1070,6 +1070,13 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 	if pl = New().Plan(s); pl.Build("mac1", "rebuilt") == nil || len(pl.Builds["mac2"]) != 0 || !slices.Contains(pl.Quiet, "mac1") {
 		t.Fatalf("builds %+v, quiet %v", pl.Builds, pl.Quiet)
 	}
+	// While its trial runs, it holds the memory it was given.
+	running := w.snapshot()
+	running.Machines[1].Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "train", Attempt: 1}, Variant: 1, Trial: true, Guessed: true,
+		Devices: []string{"metal:0"}, Expected: map[string]uint64{"ram": 8 * gb}, StartedAt: running.Now.Add(-time.Minute)}}
+	if h := newPass(&running).machines[1].holds; len(h) != 1 || h[0].need["ram"] != int64(8*gb) || h[0].r.width != 1 {
+		t.Fatalf("a running trial is charged %+v", h)
+	}
 	// A job that could use that machine, and waits, ends it.
 	real := work("real", time.Hour, 8, 40, "darwin")
 	real.v.Variants[0].MinHostBytes = 20 * gb

@@ -1179,7 +1179,7 @@ func (p *pass) try() {
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
 				continue
 			}
-			if r = p.priced(j, r.vi, r.m); r.never != "" {
+			if r = p.price(j, r.vi, r.m); r.never != "" {
 				continue
 			}
 			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
