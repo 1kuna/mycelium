@@ -73,7 +73,7 @@ func isolatedInstallerFailure(key string, err error, output installerOutput, loc
 }
 
 func logInstallerFailure(key string, err error, output installerOutput) {
-	log.Printf("worker: environment %q: installer failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
+	log.Printf("worker: environment %q: build step failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
 }
 
 func buildResourceRefusal(err error) bool {

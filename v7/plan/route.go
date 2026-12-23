@@ -360,6 +360,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &b
 		return r
 	}
+	if fault := v.ImageFault(m.v.Inventory); fault != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, fault)
+		reason.Clears = "the worker attaches an environment copy again, which it keeps trying"
+		reason.Next = "check disk room, bubblewrap and the environment cache on that machine"
+		r.block = &reason
+		return r
+	}
 	if v.InstallsInAttempt() && m.v.Inventory.ImageSupportPending() {
 		by := p.soon(m)
 		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to verify that it can build environment images")

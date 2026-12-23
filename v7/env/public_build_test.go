@@ -87,14 +87,19 @@ func emptyWheelLock() contract.EnvironmentRecipe {
 func writeTestImage(t *testing.T, c *Cache, key string) string {
 	t.Helper()
 	dir := c.envDir(key)
-	b, err := json.Marshal(marker{Key: key, IsolatedBuild: true, ImageBuildVersion: imageBuildVersion, WheelRecordsChecked: true,
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+dir+"/python/cpython-3.12/bin\n"), 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), []byte("fixture"), 0700)
+	mustWrite(t, filepath.Join(dir, "venv", "lib", "python3.12", "site-packages", "fixture.py"), []byte("value = 1\n"), 0600)
+	tree, err := imageTree(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(marker{Key: key, IsolatedBuild: true, ImageBuildVersion: imageBuildVersion, WheelRecordsChecked: true, Tree: tree,
 		Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
-	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), []byte("fixture"), 0700)
 	return dir
 }
 
@@ -329,12 +334,10 @@ func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 			clock.Advance(time.Hour)
 			if name == "private view" {
 				req.ViewRoot = filepath.Join(t.TempDir(), "view")
+				req.ImageCopyRoot = filepath.Join(ProjectWheelCache(cache.root), contract.ImageCopiesDir, "attempt") // where reflinks are refused
 				req.CacheOnly = true
 			}
 			act, err := cache.public.prepareImage(t.Context(), req)
-			if errors.Is(err, contract.ErrPublicViewUnavailable) {
-				t.Skip("test volume cannot clone or reflink files")
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -814,6 +817,31 @@ func TestImageForgetsItsBuildDirectory(t *testing.T) {
 		"assert v == {'INCLUDEPY': sys.base_prefix + '/include', 'MAXPATHLEN': 1}, v", config).CombinedOutput()
 	if err != nil {
 		t.Fatalf("sysconfig does not follow the interpreter: %v\n%s", err, out)
+	}
+	// Wherever it goes, home names the interpreter there, other images that
+	// share the file keep theirs, and the digest stays the same.
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.Link(filepath.Join(image, imageConfig), other); err != nil {
+		t.Fatal(err)
+	}
+	want, err := imageTree(t.Context(), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{image, "/somewhere/else"} {
+		if err := setImageHome(image, root); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(image, imageConfig))
+		if err != nil || !bytes.HasPrefix(b, []byte("home = "+root+"/python/cpython-3.12/bin\n")) {
+			t.Fatalf("home: %q, %v", b, err)
+		}
+		if got, err := imageTree(t.Context(), image); err != nil || got != want {
+			t.Fatalf("the digest depends on where the image is: %v", err)
+		}
+	}
+	if b, err := os.ReadFile(other); err != nil || !bytes.Contains(b, []byte(imageRoot)) {
+		t.Fatalf("rewrote a shared file in place: %q, %v", b, err)
 	}
 	mustWrite(t, filepath.Join(bin, "handmade"), []byte("#!"+image+"/venv/bin/python3\n"), 0700)
 	if err := forgetBuildPath(image, image); err == nil || !strings.Contains(err.Error(), "handmade") {

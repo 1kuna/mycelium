@@ -34,10 +34,10 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 		sum := sha256.Sum256(b)
 		return fmt.Sprintf("%s,sha256=%s,%d\n", name, base64.RawURLEncoding.EncodeToString(sum[:]), len(b))
 	}
-	mustWrite(t, filepath.Join(dir, "python", "bin", "python3.12"), []byte("interpreter"), 0755)
-	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+imageRoot+"/python/bin\n"), 0644)
+	mustWrite(t, filepath.Join(dir, "python", "cpython-3.12", "bin", "python3.12"), []byte("interpreter"), 0755)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+dir+"/python/cpython-3.12/bin\n"), 0644)
 	mustWrite(t, filepath.Join(dir, "venv", "bin", "tool"), launcher, 0755)
-	if err := os.Symlink("../../python/bin/python3.12", filepath.Join(dir, "venv", "bin", "python")); err != nil {
+	if err := os.Symlink("../../python/cpython-3.12/bin/python3.12", filepath.Join(dir, "venv", "bin", "python")); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(site, "pkg", "__init__.py"), module, 0644)
@@ -46,6 +46,10 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 	m := marker{Key: r.Key, IsolatedBuild: true, ImageBuildVersion: imageBuildVersion, WheelRecordsChecked: true, Build: time.Minute,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
 	m.Bytes = treeBytes(dir)
+	var err error
+	if m.Tree, err = imageTree(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
 	b, _ := json.Marshal(m)
 	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
 	if err := checkWheelRecords(t.Context(), dir, m); err != nil {
@@ -275,7 +279,12 @@ func TestImagesStoreSharedFilesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := c.public.linkSharedFiles(t.Context(), stage)
-	if err != nil || saved != size {
+	// Only the file that names the image's own directory differs.
+	config, statErr := os.Stat(filepath.Join(stage, imageConfig))
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if err != nil || saved+uint64(config.Size()) != size {
 		t.Fatalf("saved %d of %d bytes, %v", saved, size, err)
 	}
 	inode := func(path string) os.FileInfo {

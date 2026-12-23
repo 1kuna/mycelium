@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -36,13 +37,17 @@ version: "1"
 purpose: test
 variants:
   - target: {os: %s, arch: %s, platform: cpu}
-    environments: {app: {backend: uv, python: "3.12", lock_file: requirements.txt}}
+    environments: {app: {backend: uv, python: "3.12.8", lock_file: requirements.txt}}
     needs: {memory_gb: 0}
     execution: {main: {command: [python, -c, pass], environment: app}}
     check: [python, -c, pass]
     baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
 `, goruntime.GOOS, goruntime.GOARCH)}}
 	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/status" {
+			_, _ = io.WriteString(w, `{"machines":[{"id":"fixture","sample":{"disk":[{"cache_root":true,"writes":[{"remaining":1048576}]}]}}]}`)
+			return
+		}
 		if r.URL.Path != "/api/extensions/fixture@1" {
 			http.NotFound(w, r)
 			return
@@ -68,10 +73,10 @@ variants:
 	if err := os.Mkdir(n.StateRoot, 0700); err != nil {
 		t.Fatal(err)
 	}
-	prepare := func() string {
+	prepare := func(flags ...string) string {
 		t.Helper()
 		var out bytes.Buffer
-		if code := run([]string{"prepare", "--config", config, "fixture@1"}, nil, io.MultiWriter(&out, t.Output()), t.Output()); code != 0 {
+		if code := run(append(append([]string{"prepare", "--config", config}, flags...), "fixture@1"), nil, io.MultiWriter(&out, t.Output()), t.Output()); code != 0 {
 			t.Fatalf("exit %d", code)
 		}
 		if strings.Count(out.String(), " ready, ") != 1 {
@@ -85,13 +90,25 @@ variants:
 	}
 
 	live := filepath.Join(n.CacheRoot, "environments")
+	// Damage to a finished image is caught by the next check and repaired.
+	module, err := filepath.Glob(filepath.Join(env.PreparedRoot(live), "*", "envs-v2", key, "venv", "lib", "python*", "site-packages", "docopt", "__init__.py"))
+	if err != nil || len(module) != 1 {
+		t.Fatalf("prepared package: %v, %v", module, err)
+	}
+	if err := os.Truncate(module[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	if out := prepare(); !strings.HasPrefix(out, key) || !strings.Contains(out, "built in") {
+		t.Fatalf("a damaged image is ready: %q", out)
+	}
+
 	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, BuildDataRoot: n.CacheRoot, EnvironmentCache: live,
 		PublicImages: env.PublicImageRoot(live), PrivateWheelCache: env.ProjectWheelCache(live)})
 	cache := env.NewWithProjectWheels(live, files.NewSweeper(0), runner, nil, nil)
 	if err := cache.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if out := prepare(); !strings.HasPrefix(out, key) || !strings.Contains(out, "already present") {
+	if out := prepare("--adopted"); !strings.HasPrefix(out, key) || !strings.Contains(out, "in the worker's cache") {
 		t.Fatalf("after the switch: %q", out)
 	}
 	x, err = env.Register(x)
@@ -102,9 +119,22 @@ variants:
 	if err != nil {
 		t.Fatal(err)
 	}
-	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: vs[0].Environment.SelectImage(), CacheOnly: true})
+	recipe := vs[0].Environment.SelectImage()
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true})
 	if err != nil {
 		t.Fatalf("a production launch would build: %v", err)
 	}
 	cache.Release(act.Key)
+	// Python 3.12.8 is one of the releases that need their base directory.
+	dir, _, err := env.CheckImage(t.Context(), live, recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(root, "own")
+	for _, argv := range [][]string{{filepath.Join(dir, "venv", "bin", "python"), "-c", "import docopt, pygments"},
+		{filepath.Join(dir, "venv", "bin", "python"), "-m", "venv", "--without-pip", own}, {filepath.Join(own, "bin", "python"), "-c", "import json"}} {
+		if out, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%q: %v\n%s", argv, err, out)
+		}
+	}
 }

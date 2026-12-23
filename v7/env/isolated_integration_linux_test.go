@@ -27,7 +27,7 @@ func TestProjectImageFallbackIsPrivateFromPlainSibling(t *testing.T) {
 	c.cloneTree = func(context.Context, string, string) string { return "" }
 	key := strings.Repeat("a", 64)
 	image := c.envDir(key)
-	mustWrite(t, filepath.Join(image, markerFile), []byte(`{"key":"`+key+`","isolated_build":true,"image_build_version":1,"wheel_records_checked":true}`), 0600)
+	mustWrite(t, filepath.Join(image, markerFile), []byte(`{"key":"`+key+`","isolated_build":true,"image_build_version":2,"wheel_records_checked":true}`), 0600)
 	mustWrite(t, filepath.Join(image, "package"), []byte("project package"), 0600)
 	mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = "+image+"\n"), 0600)
 	mustWrite(t, filepath.Join(image, "venv", "bin", "python"), []byte("fixture"), 0700)

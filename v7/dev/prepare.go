@@ -35,12 +35,15 @@ type PrepareConfig struct {
 	Call   func(ctx context.Context, method, path string, in, out any) error
 	Out    io.Writer // one line per environment
 	Logs   io.Writer
+
+	Adopted bool // only check that the worker's own cache has every environment
+	Discard bool // only remove what an abandoned preparation left
 }
 
 // Prepare builds every environment the named extensions use on this machine
 // under this release's keys, while an older worker keeps running. The next
-// worker to start moves them into its cache. Each line it prints is an
-// environment that is present and whose installed files passed their check.
+// worker to start moves them into its cache. It prints one line for each
+// environment, once all of them are present with the files they were built with.
 func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error {
 	n := cfg.Node
 	if goruntime.GOOS == "linux" && n.Slice != "" {
@@ -69,6 +72,19 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 	}
 
 	live := filepath.Join(n.CacheRoot, "environments")
+	if cfg.Adopted {
+		var failures error
+		for _, r := range recipes {
+			if dir, bytes, err := env.CheckImage(ctx, live, r); err == nil {
+				reportImage(cfg.Out, r, dir, bytes, "in the worker's cache")
+			} else if errors.Is(err, fs.ErrNotExist) {
+				failures = errors.Join(failures, fmt.Errorf("environment %s is not in the worker's cache, so its next job builds it. The worker's log says why", r.Key))
+			} else {
+				failures = errors.Join(failures, fmt.Errorf("environment %s: %w", r.Key, err))
+			}
+		}
+		return failures
+	}
 	lock, err := env.LockPrepared(live)
 	if err != nil {
 		if localfs.LockBusy(err) {
@@ -78,76 +94,139 @@ func Prepare(ctx context.Context, cfg PrepareConfig, extensions []string) error 
 	}
 	defer lock.Close()
 	prepared := env.PreparedRoot(live)
-	var missing []contract.EnvironmentRecipe
-	for _, r := range recipes {
-		if ok, err := reportImage(ctx, cfg.Out, r, 0, live, prepared); err != nil {
-			return err
-		} else if !ok {
-			missing = append(missing, r)
-		}
-	}
-	if len(missing) == 0 {
-		return nil
-	}
-	for _, r := range missing {
-		if !r.IsolatedImage() {
-			return fmt.Errorf("environment %s (%s) has no movable image, so only the running worker can build it", r.Key, r.LockFile)
-		}
-	}
 	home, _ := os.UserHomeDir()
 	hidden, credentials := hiddenPaths(home, n)
 	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: !n.Personal, Slice: n.Slice,
 		Hide: hidden, Credentials: credentials, BuildDataRoot: n.CacheRoot,
 		PublicImages: env.PublicImageRoot(prepared), PrivateWheelCache: env.ProjectWheelCache(prepared), EnvironmentCache: prepared,
 		EnvironmentEntryParents: env.EnvironmentEntryParents(prepared)})
-	cache := env.NewWithProjectWheels(prepared, files.NewSweeper(files.LentBytes(n.StorageGB)), runner, nil, nil)
+	sweep := files.NewSweeper(files.LentBytes(n.StorageGB))
+	cache := env.NewWithProjectWheels(prepared, sweep, runner, nil, nil)
 	if err := cache.RecoverBuilds(ctx); err != nil {
 		return err
 	}
-	for _, r := range missing {
-		start := time.Now()
-		for {
-			ram, err := preparationRAM(ctx, prober)
-			if err != nil {
-				return err
+	if cfg.Discard {
+		return os.RemoveAll(prepared)
+	}
+
+	type image struct {
+		dir   string
+		bytes uint64
+	}
+	built, held := map[string]time.Duration{}, map[string]bool{}
+	for {
+		// A build can take many minutes, and the running worker can evict an
+		// image from its own cache meanwhile. Finish on a pass that finds all.
+		found := make([]image, len(recipes))
+		var missing []contract.EnvironmentRecipe
+		for i, r := range recipes {
+			dir, bytes, err := env.CheckImage(ctx, live, r)
+			if env.DamagedImage(err) {
+				fmt.Fprintf(cfg.Logs, "environment %s: replacing the worker's copy: %v\n", r.Key, err)
 			}
-			// Keep each finished image held, so a later build can't evict it.
-			_, err = cache.Prepare(ctx, contract.EnvRequest{Recipe: r, BackgroundRAM: ram, OOMScoreAdj: 1000, Logs: cfg.Logs})
-			var failure *contract.CauseError
-			if errors.As(err, &failure) && failure.Cause.BuildDiskReservationGrew() {
-				continue // the next pass reserves what this one learned it needs
-			}
 			if err != nil {
+				// Hold it first, so that no build here evicts it.
+				if !held[r.Key] {
+					_, miss := cache.Prepare(ctx, contract.EnvRequest{Recipe: r, CacheOnly: true})
+					held[r.Key] = miss == nil
+				}
+				dir, bytes, err = env.CheckImage(ctx, prepared, r)
+			}
+			switch {
+			case err == nil:
+				found[i] = image{dir, bytes}
+				continue
+			case built[r.Key] != 0:
+				return fmt.Errorf("environment %s was built but is no longer usable: %w", r.Key, err)
+			case env.DamagedImage(err):
+				fmt.Fprintf(cfg.Logs, "environment %s: building it again: %v\n", r.Key, err)
+				if held[r.Key] {
+					cache.Release(r.Key)
+					held[r.Key] = false
+				}
+				if err := os.RemoveAll(dir); err != nil {
+					return err
+				}
+			case !errors.Is(err, fs.ErrNotExist):
 				return fmt.Errorf("environment %s: %w", r.Key, err)
 			}
-			break
+			if !r.IsolatedImage() {
+				return fmt.Errorf("environment %s (%s) has no movable image, so only the running worker can build it", r.Key, r.LockFile)
+			}
+			missing = append(missing, r)
 		}
-		if ok, err := reportImage(ctx, cfg.Out, r, time.Since(start), prepared); err != nil {
-			return err
-		} else if !ok {
-			return fmt.Errorf("environment %s was built but is not in the cache", r.Key)
+		if len(missing) == 0 {
+			for i, r := range recipes {
+				how := "already present"
+				if d := built[r.Key]; d != 0 {
+					how = "built in " + d.Round(time.Second).String()
+				}
+				reportImage(cfg.Out, r, found[i].dir, found[i].bytes, how)
+			}
+			return nil
+		}
+		for _, r := range missing {
+			start := time.Now()
+			if err := buildImage(ctx, cfg, prober, cache, sweep, prepared, r); err != nil {
+				return fmt.Errorf("environment %s: %w", r.Key, err)
+			}
+			built[r.Key], held[r.Key] = max(1, time.Since(start)), true
 		}
 	}
-	return nil
 }
 
-func reportImage(ctx context.Context, out io.Writer, r contract.EnvironmentRecipe, built time.Duration, roots ...string) (bool, error) {
-	for _, root := range roots {
-		bytes, err := env.CheckImage(ctx, root, r)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+// buildImage builds one image and keeps it held.
+func buildImage(ctx context.Context, cfg PrepareConfig, prober contract.Prober, cache contract.Environments, sweep contract.Sweeper, prepared string, r contract.EnvironmentRecipe) error {
+	for {
+		ram, err := preparationRAM(ctx, prober)
 		if err != nil {
-			return false, err
+			return err
 		}
-		how := "already present"
-		if built > 0 {
-			how = "built in " + built.Round(time.Second).String()
+		promised, err := promisedDisk(ctx, cfg)
+		if err != nil {
+			return err
 		}
-		_, err = fmt.Fprintf(out, "%s ready, %.2f GiB, %s\n", r.Key, float64(bytes)/(1<<30), how)
-		return true, err
+		hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(prepared, "promised"), Bytes: promised, NoEvict: true})
+		if err != nil {
+			return fmt.Errorf("the running worker still has %.1f GiB to write: %w", float64(promised)/(1<<30), err)
+		}
+		_, err = cache.Prepare(ctx, contract.EnvRequest{Recipe: r, BackgroundRAM: ram, OOMScoreAdj: 1000, Logs: cfg.Logs})
+		hold.Release()
+		var failure *contract.CauseError
+		if errors.As(err, &failure) && failure.Cause.BuildDiskReservationGrew() {
+			continue // the next pass reserves what this one learned it needs
+		}
+		return err
 	}
-	return false, nil
+}
+
+// promisedDisk is what the running worker has admitted to the cache volume
+// and not written yet. Free space alone doesn't show it.
+func promisedDisk(ctx context.Context, cfg PrepareConfig) (uint64, error) {
+	var status struct {
+		Machines []struct {
+			ID     string          `json:"id"`
+			Sample contract.Sample `json:"sample"`
+		} `json:"machines"`
+	}
+	if err := cfg.Call(ctx, http.MethodGet, "/api/status?sections=machines", nil, &status); err != nil {
+		return 0, err
+	}
+	var bytes uint64
+	for _, m := range status.Machines {
+		for _, v := range m.Sample.Disk {
+			for _, w := range v.Writes {
+				if m.ID == cfg.Node.Host && v.CacheRoot {
+					bytes = contract.AddBytes(bytes, w.Remaining)
+				}
+			}
+		}
+	}
+	return bytes, nil
+}
+
+func reportImage(out io.Writer, r contract.EnvironmentRecipe, dir string, bytes uint64, how string) {
+	fmt.Fprintf(out, "%s ready, %.2f GiB, %s: %s\n", r.Key, float64(bytes)/(1<<30), how, dir)
 }
 
 // extensionRecipes compiles the extension as this release's queue will and

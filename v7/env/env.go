@@ -103,9 +103,10 @@ const npmBuildVersion = 1
 // builds put only bin/ on PATH, which hid tools packages install elsewhere.
 const pixiBuildVersion = 1
 
-// imageBuildVersion 1 images run from any directory. During a release an
-// older worker can build an image under its new key in the old layout.
-const imageBuildVersion = 1
+// imageBuildVersion 2 images carry a digest of their whole tree. Version 1
+// named a base directory that does not exist, which stops Python 3.11.13,
+// 3.12.11, 3.13.5 and older releases of each from starting.
+const imageBuildVersion = 2
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
@@ -126,6 +127,7 @@ type marker struct {
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	RecipeKey           string            `json:"recipe_key,omitempty"`    // unscoped recipe for registered image protection
+	Tree                string            `json:"tree,omitempty"`          // imageTree of an isolated build
 }
 
 // check records one passed qualification and what it ran against.

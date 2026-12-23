@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -20,11 +21,8 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 	}
 	before := NewWithProjectWheels(PreparedRoot(root), nil, &isolatingExecRunner{}, nil, nil).(*Cache)
 	public, project := testImageRecipe(emptyWheelLock()), testImageRecipe(pythonRequirements("example @ https://example.invalid/example-1.tar.gz#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"))
-	for _, dir := range []string{writeTestImage(t, before.public, public.Key), writeTestImage(t, before.project, project.Key)} {
-		if err := os.MkdirAll(filepath.Join(dir, "venv", "lib", "python3.12", "site-packages"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeTestImage(t, before.public, public.Key)
+	writeTestImage(t, before.project, project.Key)
 	if err := before.project.recordBytes(project.Key, 42); err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +46,12 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range []contract.EnvironmentRecipe{public, project} {
-		if _, err := CheckImage(t.Context(), root, r); err != nil {
-			t.Errorf("image %s: %v", r.Key, err)
+		dir, _, err := CheckImage(t.Context(), root, r)
+		if err != nil {
+			t.Fatalf("image %s: %v", r.Key, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, imageConfig)); err != nil || !strings.HasPrefix(string(b), "home = "+dir+"/python/") {
+			t.Errorf("the moved image names another interpreter: %q, %v", b, err)
 		}
 		act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
 		if err != nil {
@@ -60,7 +62,55 @@ func TestWorkerAdoptsPreparedImages(t *testing.T) {
 	if got := c.project.measuredBytes(project.Key); got != 42 {
 		t.Errorf("learned size %d", got)
 	}
-	if _, err := CheckImage(t.Context(), root, contract.EnvironmentRecipe{Key: other}); !errors.Is(err, fs.ErrNotExist) || exists(PreparedRoot(root)) {
+	if _, _, err := CheckImage(t.Context(), root, contract.EnvironmentRecipe{Key: other}); !errors.Is(err, fs.ErrNotExist) || exists(PreparedRoot(root)) {
 		t.Errorf("an unusable image stayed: %v", err)
+	}
+}
+
+// Each of these once passed as ready.
+func TestDamagedImageIsNeitherReadyNorAdopted(t *testing.T) {
+	r := testImageRecipe(emptyWheelLock())
+	lib := filepath.Join("venv", "lib", "python3.12", "site-packages")
+	for name, damage := range map[string]func(dir string) error{
+		"emptied package file": func(dir string) error { return os.Truncate(filepath.Join(dir, lib, "fixture.py"), 0) },
+		"changed package file": func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, lib, "fixture.py"), []byte("value = 2\n"), 0)
+		},
+		"missing package":   func(dir string) error { return os.RemoveAll(filepath.Join(dir, lib)) },
+		"empty interpreter": func(dir string) error { return os.Truncate(filepath.Join(dir, "venv", "bin", "python"), 0) },
+		"unrunnable":        func(dir string) error { return os.Chmod(filepath.Join(dir, "venv", "bin", "python"), 0600) },
+		"other base directory": func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, imageConfig), []byte("home = /usr/bin\n"), 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			c := NewWithProjectWheels(root, nil, &isolatingExecRunner{}, nil, nil).(*Cache)
+			before := NewWithProjectWheels(PreparedRoot(root), nil, &isolatingExecRunner{}, nil, nil).(*Cache)
+			if err := damage(writeTestImage(t, before.public, r.Key)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := CheckImage(t.Context(), PreparedRoot(root), r); !DamagedImage(err) {
+				t.Fatalf("a damaged image is ready: %v", err)
+			}
+			if err := c.RecoverBuilds(t.Context()); err != nil || exists(c.public.envDir(r.Key)) {
+				t.Fatalf("the worker took a damaged image: %v", err)
+			}
+
+			// A good copy replaces a damaged one in the worker's cache.
+			if err := os.RemoveAll(before.public.envDir(r.Key)); err != nil {
+				t.Fatal(err)
+			}
+			writeTestImage(t, before.public, r.Key)
+			if err := damage(writeTestImage(t, c.public, r.Key)); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.RecoverBuilds(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := CheckImage(t.Context(), root, r); err != nil {
+				t.Fatalf("the worker kept its damaged image: %v", err)
+			}
+		})
 	}
 }

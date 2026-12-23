@@ -59,7 +59,7 @@ func TestStopDuringEnvironmentViewPreparation(t *testing.T) {
 			key := strings.Repeat("a", 64)
 			image := filepath.Join(env.PublicImageRoot(root), key)
 			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"),
-				fmt.Sprintf(`{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600)
+				fmt.Sprintf(`{"key":%q,"isolated_build":true,"image_build_version":2,"wheel_records_checked":true}`, key), 0600)
 			w.setWheelViewsProven(true)
 			if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
 				t.Fatalf("initial wheel-image eligibility: %+v", inv)
@@ -188,6 +188,9 @@ exec %[4]q "$@"
 				func(context.Context, string, contract.FileRef, string) error {
 					return errors.New("the reused fixture should not download wheels")
 				}, nil)}
+			w.mu.Lock()
+			w.isolatesBuilds = true
+			w.mu.Unlock()
 			w.setWheelViewsProven(true)
 
 			spec := contract.Spec{Name: "copy-mount", Project: "fixture", Extension: "copy-mount@1"}
@@ -232,9 +235,9 @@ variants:
 			if err != nil {
 				t.Fatal(err)
 			}
-			key := variants[0].Environment.Key
+			key := variants[0].Environment.SelectImage().Key
 			image := filepath.Join(env.PublicImageRoot(root), key)
-			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"), fmt.Sprintf(`{"key":%q,"public":true,"wheel_records_checked":true}`, key), 0600)
+			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"), fmt.Sprintf(`{"key":%q,"public":true,"isolated_build":true,"image_build_version":2,"wheel_records_checked":true}`, key), 0600)
 			writeCopyTestFile(t, filepath.Join(image, "venv", "pyvenv.cfg"), "home = /usr/bin\n", 0600)
 			writeCopyTestFile(t, filepath.Join(image, "venv", "bin", "python"), "", 0700)
 
@@ -305,15 +308,25 @@ variants:
 				t.Fatalf("job was granted while wheel views were unavailable: state=%s attempt=%d err=%v", job.State, job.Attempt, err)
 			}
 
-			// Simulate fresh proof of view capability after repairing the
-			// mount. The job can start again without advancing the clock.
+			// The worker tries again by itself. It takes the job only once a
+			// copy attaches, without a restart and without advancing the clock.
+			copies := w.cfg.Envs.(forcedImageCopyEnvs).Environments.(*env.Cache)
+			w.wheelViewProbe = func(context.Context, string, func()) error { return nil }
+			w.imageAttachProbe = func(ctx context.Context, views, root string) error {
+				err := copies.ProbeImageAttachment(ctx, views, root)
+				if errors.Is(err, contract.ErrPublicViewUnavailable) {
+					return nil // this volume has no views, and every launch here is a forced copy
+				}
+				return err
+			}
+			w.refreshWheelViews(h.ctx)
+			if inv := w.checkin().Inventory; inv != nil && inv.WheelImageViewFailure == "" {
+				t.Fatal("the worker takes image jobs while a copy still can't attach")
+			}
 			if err := os.Remove(failBind); err != nil {
 				t.Fatal(err)
 			}
-			w.mu.Lock()
-			w.inventory.WheelImageViewFailure, w.sentInv = "", false
-			w.mu.Unlock()
-			w.setWheelViewsProven(true)
+			w.refreshWheelViews(h.ctx)
 			h.cycle()
 			h.until(func() bool {
 				if err := q.Tick(h.ctx); err != nil {
@@ -361,7 +374,7 @@ func TestUnusableCopyDirectoryWithdrawsWheelViews(t *testing.T) {
 	if err := os.MkdirAll(image, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), fmt.Appendf(nil, `{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), fmt.Appendf(nil, `{"key":%q,"isolated_build":true,"image_build_version":2,"wheel_records_checked":true}`, key), 0600); err != nil {
 		t.Fatal(err)
 	}
 	parent := filepath.Join(env.ProjectWheelCache(root), contract.ImageCopiesDir)

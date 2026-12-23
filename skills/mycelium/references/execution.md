@@ -68,14 +68,15 @@ A [`pylock.toml` wheel recipe](submit.md#prebuilt-python-wheels) requires a
 verified image. If a Linux worker cannot create a launch view for a wheel
 recipe or isolated image, the attempt uses a writable copy protected from
 other attempts if the worker can reserve enough disk above its floor. Plain
-`myce status` shows the failed worker and reason. The worker stops advertising
-views until a fresh probe succeeds after restart.
-If the protected copy cannot be attached, `environment_not_ready` leaves the
-job waiting on that worker without spending a retry or recording a failed check.
+`myce status` shows the failed worker and reason. If the protected copy
+cannot be attached either, the worker takes no job that needs an image. The job
+runs on another machine that can, or waits with the fault in its reason, without
+spending a retry or recording a failed check. The worker keeps retrying and
+takes those jobs again by itself.
 
 Only a lock that fixes what it installs becomes a reusable image. That means
-exact pins, with SHA-256 hashes for packages from outside PyPI and PyTorch, a
-`uv.lock`, full Git commits or hashed archives. With any other lock, each attempt
+exact pins or a `uv.lock`, with SHA-256 hashes for files from outside PyPI and
+PyTorch, full Git commits or hashed archives. With any other lock, each attempt
 installs the whole environment into its own folder after the grant, and the
 install counts against the start window. While it runs,
 `environment_view.reason` starts with

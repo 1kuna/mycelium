@@ -94,6 +94,34 @@ class ReleaseTests(unittest.TestCase):
                     deploy.deploy(cfg, 1)
                 self.assertEqual(calls['run'].call_count, 1)  # verified the release, approved nothing
 
+    def test_prepares_again_right_before_approval_and_on_resume(self):
+        for state, release, want in (
+                ('fresh', 'old', [(), (), ('--adopted',)]),
+                ('stopped before the queue upgrade', 'old', [(), (), ('--adopted',)]),
+                ('interrupted in the queue upgrade', None, [('--adopted',)])):
+            with self.subTest(state), tempfile.TemporaryDirectory() as tmp:
+                spec = dict(shell='true', artifact='myce-linux-amd64')
+                cfg = dict(ledger=tmp, publisher_url='https://example.test', prepare=['x'], queue_upgrade=spec)
+                if state != 'fresh':
+                    config = deploy.hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+                    (Path(tmp) / 'commit.json').write_text(json.dumps(dict(
+                        version='new', publisher='https://example.test', artifacts={}, published=True, roster={}, expected=[],
+                        upgrade_from='old', upgrade_config=config)))
+                order = []
+                mac = Mock()
+                mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+                with patch.multiple(
+                        deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT, check_ci=DEFAULT,
+                        check_real_mac=DEFAULT, publish=fake_publish, run=DEFAULT,
+                        status=lambda *_: release and dict(queue_release=release, machines=[]),
+                        prepare_environments=lambda *args: order.append(args[3:]),
+                        upgrade_queue=lambda *_: order.append('upgrade'),
+                        convergence=lambda *_, **__: dict(all_converged=True, queue=dict(version='new', converged_s=1), machines=[])), \
+                        contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual([step for step in order if step != 'upgrade'], want)
+                self.assertEqual(order[-2:], ['upgrade', ('--adopted',)])
+
     def test_offline_queue_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

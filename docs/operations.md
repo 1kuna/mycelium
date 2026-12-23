@@ -436,17 +436,27 @@ machine that runs them:
 
 The driver sends the new binary to that machine and runs
 `myce prepare NAME@VERSION...`, which you can also run by hand. It prints one
-line for each environment that is present and whose files match their package
-records. A repeat checks them again and builds nothing.
+line, with the image's path, for each environment that is present and whose
+files all match the digest recorded when it was built. A repeat checks them
+again and builds only what is missing or damaged. The driver repeats it right
+before it asks for approval, because the old worker can evict an image it was
+already using, and again when a deploy resumes before the queue has upgraded.
 
 - The images go to `project-wheels/prepared` in the worker's environment
   cache. A worker started from the old release never lists, evicts or writes
-  that folder. The new worker moves the images into its cache as it starts.
+  that folder. The new worker checks the images and moves them into its cache
+  as it starts. The driver then runs `myce prepare --adopted NAME@VERSION...`.
+  If one didn't arrive, it says so, records `environments_ready: false` in the
+  receipt and exits 1. The release stays live, and the first job that needs that
+  environment waits for a build.
+- If you abandon the deploy, run `myce prepare --discard` on that machine to
+  delete the images.
 - It builds one environment at a time at background priority. A build
   reserves the image and its staging copy above the disk floor. It may use
   the memory that is free above the machine's reserve when it starts, and it
   is the first to be killed if memory runs out. The running worker counts
-  that disk and memory as used by the machine.
+  that disk and memory as used by the machine. A build also leaves room for
+  the disk the running worker has reserved but not written.
 - On Linux it runs in its own user unit, `myce-prepare.service`.
   `systemctl --user stop myce-prepare` stops it.
 - Old images stay until the disk needs the room, so the old and new sets

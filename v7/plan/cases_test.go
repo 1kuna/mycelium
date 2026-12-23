@@ -699,6 +699,23 @@ func TestPythonJobWaitsForImageSupportProof(t *testing.T) {
 	if p = planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
 		t.Fatalf("a worker without image support should start the job: %+v", p)
 	}
+	// One that lost it to a fault takes no such job, and says why.
+	const fault = "the worker could not verify access to the protected environment copy"
+	m.Inventory.IsolatedEnvironmentBuilds, m.Inventory.WheelImageViewFailure = fault, fault
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if r := p.Reasons[j.ID]; len(p.Starts) != 0 || len(p.Prewarm) != 0 || r.Code != contract.ReasonLaunchFailure || !strings.Contains(r.Detail, fault) {
+		t.Fatalf("a broken worker should hold the job and name its fault: %+v", p)
+	}
+	well := node("b", 8, 32)
+	well.Inventory.IsolatedEnvironmentBuilds, well.Ready = "ready", []string{"image"}
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m, well}, j)), j.ID); s == nil || s.Machine != well.ID {
+		t.Fatalf("the job should run on the working machine: %+v", s)
+	}
+	// It still runs a lock that never has an image.
+	j.Variants[0].Environment.ImageKey = ""
+	if p = planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("the fault stopped a job that needs no image: %+v", p)
+	}
 }
 
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {

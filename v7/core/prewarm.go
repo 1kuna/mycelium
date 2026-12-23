@@ -57,7 +57,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 }
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" || v.InstallsInAttempt() && inv.ImageSupportPending() {
+	if v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" || v.InstallsInAttempt() && inv.ImageSupportPending() || v.ImageFault(*inv) != "" {
 		return false
 	}
 	if !v.UsesLockedNPM() {

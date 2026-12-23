@@ -733,6 +733,20 @@ func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineVi
 	return m.Inventory.RetainsData(0) && !v.InstallsInAttempt() && (!ephemeral || r.IsolatedImage())
 }
 
+// ImageFault is why a worker that builds images can't attach one to this
+// variant's launch. The job waits for it or runs elsewhere: installing in
+// every attempt instead would hide a broken machine.
+func (v Variant) ImageFault(inv Inventory) string {
+	reason := inv.WheelImageViewFailure
+	if reason == "" || inv.IsolatedEnvironmentBuilds != reason {
+		return ""
+	}
+	if r := v.Environment; r != nil && r.ImageKey != "" || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return r.ImageKey != "" }) {
+		return reason
+	}
+	return ""
+}
+
 // InstallsInAttempt reports a Python environment with no image selected.
 // Its worker installs everything the launch needs in the attempt's folder.
 func (v Variant) InstallsInAttempt() bool {

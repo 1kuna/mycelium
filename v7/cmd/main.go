@@ -354,15 +354,18 @@ func listenQueue(ctx context.Context, address string, listen func(string, string
 func prepare(args []string, stdout, stderr io.Writer) error {
 	var flags *flag.FlagSet
 	var unit string
+	var adopted, discard bool
 	n, token, pin, err := node(args, "worker", func(f *flag.FlagSet) {
 		flags = f
 		f.StringVar(&unit, "unit", "", "the systemd user unit this process already runs in")
+		f.BoolVar(&adopted, "adopted", false, "only check that the worker's cache has every environment")
+		f.BoolVar(&discard, "discard", false, "only remove what an abandoned preparation left")
 	})
 	if err != nil {
 		return err
 	}
-	if flags.NArg() == 0 {
-		return errors.New("usage: myce prepare [--config FILE] EXTENSION@VERSION...")
+	if (flags.NArg() == 0) != discard || adopted && discard {
+		return errors.New("usage: myce prepare [--config FILE] [--adopted] EXTENSION@VERSION... | myce prepare [--config FILE] --discard")
 	}
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
@@ -374,7 +377,7 @@ func prepare(args []string, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	return dev.Prepare(ctx, dev.PrepareConfig{Node: n, Unit: unit, Args: args, Prober: probe.Local, Call: c.Call, Out: stdout, Logs: stderr}, flags.Args())
+	return dev.Prepare(ctx, dev.PrepareConfig{Node: n, Unit: unit, Args: args, Prober: probe.Local, Call: c.Call, Out: stdout, Logs: stderr, Adopted: adopted, Discard: discard}, flags.Args())
 }
 
 // workerRole runs this machine's worker against the queue its install

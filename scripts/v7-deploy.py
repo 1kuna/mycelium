@@ -260,12 +260,13 @@ def release_binary(cfg, out, target, artifact):
     return binary
 
 
-def prepare_environments(cfg, out, target):
-    """Build what the named extensions need under the new release's keys, beside each running worker."""
+def prepare_environments(cfg, out, target, *flags):
+    """Build what the named extensions need under the new release's keys, beside each running worker.
+    What is already built is only checked. With --adopted, check that the new worker took it over."""
     for spec in cfg.get('prepare', []):
         # The remote binary goes away with the shell. The images it built stay.
         script = ('t=$(mktemp "$HOME/.myce-prepare.XXXXXX") && trap \'rm -f "$t"\' EXIT && cat > "$t" && chmod 700 "$t" && "$t" prepare '
-                  + shlex.join(spec['extensions']))
+                  + shlex.join([*flags, *spec['extensions']]))
         subprocess.run(shlex.split(spec['shell']) + [script], stdout=sys.stderr, check=True,
                        input=release_binary(cfg, out, target, spec['artifact']).read_bytes())
 
@@ -352,9 +353,14 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
         save(intent, target)
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
-        if 'upgrade_from' not in target and cfg.get('prepare'):
+        # An interrupted queue upgrade must finish first: preparing needs the queue.
+        preparing = cfg.get('prepare') and ('upgrade_from' not in target or
+                                            (status(cli, auth) or {}).get('queue_release') == target['upgrade_from'])
+        if preparing:
             prepare_environments(cfg, out, target)
             t = mark('prepare', t)
+        elif cfg.get('prepare'):
+            print('prepare: skipped, the queue upgrade has already begun', file=sys.stderr, flush=True)
         if prepare_only:
             print(json.dumps(dict(version=version, commit=commit, log=str(log))))
             return 0
@@ -378,6 +384,10 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
                 target.update(upgrade_from=running,
                               upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
             save(intent, target)
+        if preparing:
+            # The running workers may have evicted an image during a long build elsewhere.
+            prepare_environments(cfg, out, target)
+            t = mark('recheck', t)
         if 'upgrade_from' in target:
             roster, expected = target['roster'], set(target['expected'])
             if not target.get('upgraded'):
@@ -405,9 +415,16 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
+        if cfg.get('prepare'):
+            try:
+                prepare_environments(cfg, out, target, '--adopted')
+                receipt['environments_ready'] = True
+            except subprocess.CalledProcessError:
+                receipt['environments_ready'] = False
+                print('some prepared environments are not in use: see the lines above before production resumes', file=sys.stderr)
         save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
-        return 0 if receipt['all_converged'] else 1
+        return 0 if receipt['all_converged'] and receipt.get('environments_ready', True) else 1
 
 
 def main():

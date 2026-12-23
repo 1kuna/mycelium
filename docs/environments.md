@@ -71,7 +71,8 @@ attempt and shares nothing. Pin registry
 requirements to exact versions. A range or a branch means whatever it resolves to at the
 time, so each attempt installs it. A pin or a wheel URL needs a SHA-256 hash
 unless it comes from PyPI or PyTorch, and so does every package once
-`requirements.txt` names another index. Use a full commit for Git or an
+`requirements.txt` names another index. `uv.lock` follows the same rule: each
+file it lists from anywhere else needs its hash. Use a full commit for Git or an
 explicit URL and SHA-256 for a source archive in `requirements.txt`.
 Without hashes, the first build decides which files an exact version
 means. Later attempts and other machines reuse that image without asking
@@ -135,6 +136,16 @@ retry policy. Status and the worker log report a stable code, such as
 repository, background preparation lets uv wait for the checkout lock up to
 the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
+
+Before an image counts as ready, the worker starts its Python and records a
+digest of every file in it. `myce prepare`, a new worker taking over prepared
+images and a worker fetching an image from another machine all check that
+digest and refuse an image that doesn't match.
+
+A worker that can no longer attach an image copy takes no job that needs one.
+The job runs on another machine that can, or waits and names the fault. The
+worker keeps retrying the attachment and takes those jobs again once it works.
+
 Background preparation holds one setup permit, so uv installs wheels into the
 environment with one thread (`UV_CONCURRENT_INSTALLS=1`) and downloads and
 extracts at most eight at once (`UV_CONCURRENT_DOWNLOADS=8`). Foreground

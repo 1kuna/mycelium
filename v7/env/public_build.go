@@ -268,6 +268,10 @@ func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, lo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	dst := c.envDir(m.Key)
+	if err := setImageHome(image, dst); err != nil {
+		return err
+	}
 	if err := c.shareFiles(ctx, image, m.Key, logs); err != nil {
 		return err
 	}
@@ -283,7 +287,6 @@ func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, lo
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	dst := c.envDir(m.Key)
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}

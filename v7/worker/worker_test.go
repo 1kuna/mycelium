@@ -4695,6 +4695,10 @@ type wheelProbeEnvs struct {
 	probe func(context.Context, string) error
 }
 
+func (e wheelProbeEnvs) ProbeImageAttachment(ctx context.Context, root, _ string) error {
+	return e.probe(ctx, root)
+}
+
 func (wheelProbeEnvs) SupportsWheelImages() bool { return true }
 
 func (e wheelProbeEnvs) ProbeWheelViews(ctx context.Context, root string, _ func()) error {

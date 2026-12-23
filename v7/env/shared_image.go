@@ -33,6 +33,7 @@ const (
 	imageFormat = "environment-image-v2"
 	imageRoot   = "/myce-shared-environment-image"
 	sharesDir   = "image-shares"
+	imageConfig = "venv/pyvenv.cfg"
 )
 
 // ImageShare publishes and finds built images through the queue. A record
@@ -57,11 +58,30 @@ type ImageRecords interface {
 var errNotRelocatable = errors.New("image is not relocatable")
 
 func sharedImageID(r contract.EnvironmentRecipe) string {
-	return hash(struct{ Format, Host, Platform, Key string }{imageFormat, HostKind(), r.Platform, r.Key})
+	return hash(struct {
+		Format, Host, Platform, Key string
+		Build                       int
+	}{imageFormat, HostKind(), r.Platform, r.Key, imageBuildVersion})
 }
 
+// imageTree is the digest of every file, link and mode in the image at dir.
+func imageTree(ctx context.Context, dir string) (string, error) {
+	return packImage(ctx, dir, io.Discard)
+}
+
+// checkImageTree reports an image that changed since it was built.
+func checkImageTree(ctx context.Context, dir string, m marker) error {
+	tree, err := imageTree(ctx, dir)
+	if err == nil && tree != m.Tree {
+		err = fmt.Errorf("%w: its files changed since it was built", errDamagedImage)
+	}
+	return err
+}
+
+var errDamagedImage = errors.New("damaged environment image")
+
 // packImage writes the canonical tar of the image at dir to w and returns
-// its SHA-256.
+// its SHA-256. It names no directory, not even the image's own.
 func packImage(ctx context.Context, dir string, w io.Writer) (string, error) {
 	sum := sha256.New()
 	tw := tar.NewWriter(io.MultiWriter(sum, w))
@@ -99,6 +119,19 @@ func packImage(ctx context.Context, dir string, w io.Writer) (string, error) {
 			return fmt.Errorf("%w: %s is a special file", errNotRelocatable, rel)
 		}
 		h.Typeflag = tar.TypeReg
+		if h.Name == imageConfig {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			b = rehome(b, imageRoot)
+			h.Size = int64(len(b))
+			if err := tw.WriteHeader(h); err != nil {
+				return err
+			}
+			_, err = tw.Write(b)
+			return err
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return err
@@ -271,11 +304,11 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if err := os.Remove(archive); err != nil {
 		return marker{}, err
 	}
-	tree, err := packImage(ctx, image, io.Discard)
+	tree, err := imageTree(ctx, image)
 	if err != nil {
 		return marker{}, err
 	}
-	if tree != published.Tree {
+	if tree != published.Tree || tree != m.Tree {
 		return marker{}, fmt.Errorf("installed image packs to %s, not the published %s", short(tree), short(published.Tree))
 	}
 	if err := checkWheelRecords(ctx, image, m); err != nil {

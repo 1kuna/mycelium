@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -106,6 +108,51 @@ func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string, invalidate
 	}
 	c.viewStorage = current
 	return nil
+}
+
+// ProbeImageAttachment repeats, after a launch could not attach an image,
+// what that launch needed: on Linux a protected copy inside the sandbox, then
+// fresh views on every volume.
+func (c *Cache) ProbeImageAttachment(ctx context.Context, viewRoot, copyRoot string) error {
+	if copyRoot != "" {
+		if err := c.project.probeImageCopy(ctx, viewRoot, copyRoot); err != nil {
+			return err
+		}
+	}
+	c.viewMu.Lock()
+	c.viewStorage = nil
+	c.viewMu.Unlock()
+	return c.ProbeWheelViews(ctx, viewRoot, func() {})
+}
+
+func (c *Cache) probeImageCopy(ctx context.Context, viewRoot, copyRoot string) (err error) {
+	builds := filepath.Join(c.root, publicBuilds)
+	if err := errors.Join(os.MkdirAll(builds, 0700), os.MkdirAll(filepath.Dir(viewRoot), 0700)); err != nil {
+		return err
+	}
+	source, err := os.MkdirTemp(builds, ".view-probe-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(source)) }()
+	if err := os.WriteFile(filepath.Join(source, "sample"), []byte{0}, 0600); err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(filepath.Dir(viewRoot), ".view-probe-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(work)) }()
+	view := filepath.Join(work, "main")
+	remove := func() error { return os.RemoveAll(copyRoot) }
+	act, err := c.copyLaunchImage(ctx, source, contract.EnvRequest{ViewRoot: view, ImageCopyRoot: copyRoot, ResetImageCopies: remove}, marker{})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, remove()) }()
+	_, err = c.exec(ctx, []string{"/bin/sh", "-c", `test -f "$1"`, "probe", filepath.Join(act.Dir, "sample")}, work, map[string]string{},
+		nil, nil, false, contract.EnvRequest{}, 0, io.Discard, "", &act, view, contract.OverlaySetup)
+	return err
 }
 
 // ViewProbe carries only the storage and isolation needed to test a view.
@@ -218,7 +265,9 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	}
 	activationRoot := dest
 	if overlay != nil {
-		activationRoot = overlay.Image
+		activationRoot = overlay.Image // mounted over the image, whose home is right
+	} else if err := setImageHome(dest, dest); err != nil {
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	act := activation(activationRoot, m)
 	act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
@@ -294,6 +343,9 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		}
 	}()
 	if err := os.CopyFS(dest, os.DirFS(source)); err != nil {
+		return contract.Activation{}, err
+	}
+	if err := setImageHome(dest, dest); err != nil {
 		return contract.Activation{}, err
 	}
 	act := activation(dest, m)
@@ -386,7 +438,7 @@ func forgetBuildPath(image, built string) error {
 		return os.WriteFile(path, append(neutral, suffix...), 0)
 	}
 	venv := filepath.Join(image, "venv")
-	// Python finds its base through the interpreter link, not through home.
+	// setImageHome names the real base wherever the image goes.
 	if err := rewrite(filepath.Join(venv, "pyvenv.cfg"), ""); err != nil {
 		return err
 	}
@@ -424,6 +476,44 @@ func forgetBuildPath(image, built string) error {
 		}
 	}
 	return nil
+}
+
+// imageHome matches the directory of the managed interpreter in pyvenv.cfg.
+var imageHome = regexp.MustCompile(`(?m)^home = .*(/python/[^/\n]+/bin)$`)
+
+func rehome(cfg []byte, root string) []byte {
+	return imageHome.ReplaceAllFunc(cfg, func(line []byte) []byte {
+		return slices.Concat([]byte("home = "), []byte(root), imageHome.FindSubmatch(line)[1])
+	})
+}
+
+// setImageHome points the environment in tree at the interpreter it carries,
+// for use at root. Many Python releases don't start when home is missing,
+// and a job's own "python -m venv" needs it on others. It is the only path in
+// an image, and imageTree leaves it out.
+func setImageHome(tree, root string) error {
+	path := filepath.Join(tree, imageConfig)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // starting Python reports it
+	}
+	if err != nil {
+		return err
+	}
+	homed := rehome(b, root)
+	if bytes.Equal(b, homed) {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	// Images share files by hard link, so replace this one.
+	tmp := path + ".myce-home"
+	if err := os.WriteFile(tmp, homed, info.Mode().Perm()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 const sysconfigRebase = `

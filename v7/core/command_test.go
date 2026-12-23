@@ -5062,7 +5062,7 @@ func TestCommandLaunchCacheLoss(t *testing.T) {
 	e.q.cfg.Variants = environment.Variants
 	s := spec("run")
 	s.Needs.Platform = contract.Platform{Required: []string{"fake"}}
-	s.Environment = contract.Environment{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{"uv.lock": bytes.Repeat([]byte("x"), 85000), "pyproject.toml": []byte("y")}}
+	s.Environment = contract.Environment{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{"uv.lock": append([]byte("version = 1\n#"), bytes.Repeat([]byte("x"), 85000)...), "pyproject.toml": []byte("y")}}
 	variants, err := environment.Variants(s, nil)
 	must(t, err)
 	c := workerRound(1)

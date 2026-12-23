@@ -472,6 +472,34 @@ func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
 	}
 }
 
+// The same uv.lock installed different content after the wheel behind it was
+// replaced, so it follows the rule for requirements.txt.
+func TestUnhashedUVLockCannotSelectRetainedImage(t *testing.T) {
+	hash := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, pkg string
+		image     bool
+	}{
+		{"hashed", `source = { registry = "https://registry.invalid/simple" }
+wheels = [{ url = "https://registry.invalid/example-1-py3-none-any.whl", hash = "` + hash + `" }]`, true},
+		{"unhashed from PyTorch", `source = { registry = "https://download.pytorch.org/whl/xpu" }
+wheels = [{ url = "https://download.pytorch.org/whl/xpu/example-1-py3-none-any.whl" }]`, true},
+		{"unhashed wheel", `source = { registry = "https://registry.invalid/simple" }
+wheels = [{ url = "https://registry.invalid/example-1-py3-none-any.whl" }]`, false},
+		{"one unhashed file", `source = { registry = "https://registry.invalid/simple" }
+sdist = { url = "https://registry.invalid/example-1.tar.gz" }
+wheels = [{ url = "https://registry.invalid/example-1-py3-none-any.whl", hash = "` + hash + `" }]`, false},
+		{"commit", `source = { git = "https://example.invalid/example?rev=main#` + strings.Repeat("b", 40) + `" }`, true},
+		{"branch", `source = { git = "https://example.invalid/example?rev=main" }`, false},
+	} {
+		r := contract.EnvironmentRecipe{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+			"uv.lock": []byte("version = 1\n[[package]]\nname = \"example\"\nversion = \"1\"\n" + tc.pkg + "\n"), "pyproject.toml": []byte("[project]\n")}}
+		if key := imageKey(r, "project"); (key != "") != tc.image {
+			t.Errorf("%s: image %q, want one: %t", tc.name, key, tc.image)
+		}
+	}
+}
+
 func pythonRequirements(lock string) contract.EnvironmentRecipe {
 	return contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
 		Files: map[string][]byte{"requirements.txt": []byte(lock)}}

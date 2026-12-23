@@ -56,7 +56,8 @@ func PrivateInstallReason(r *contract.EnvironmentRecipe) string {
 // whatever it resolves to today, so each attempt installs it. Only a lock whose every package is
 // a hashed wheel from a public registry is shared between projects.
 func imageKey(r contract.EnvironmentRecipe, project string) string {
-	if !r.PythonLock() || path.Base(r.LockFile) == "requirements.txt" && !frozenRequirements(string(r.Files["requirements.txt"])) {
+	if !r.PythonLock() || path.Base(r.LockFile) == "requirements.txt" && !frozenRequirements(string(r.Files["requirements.txt"])) ||
+		path.Base(r.LockFile) == "uv.lock" && !frozenUVLock(r.Files["uv.lock"]) {
 		return ""
 	}
 	if publicPythonRecipe(r) {
@@ -318,6 +319,35 @@ func frozenRequirements(requirements string) bool {
 	return !unhashed || !otherIndex
 }
 
+// frozenUVLock applies the same rule to uv.lock, which records the exact
+// version, source and files of every package.
+func frozenUVLock(data []byte) bool {
+	var lock uvImageLock
+	if toml.Unmarshal(data, &lock) != nil {
+		return false
+	}
+	for _, p := range lock.Package {
+		if git, ok := p.Source["git"]; ok {
+			u, err := url.Parse(git)
+			if err != nil || !fullCommit.MatchString(u.Fragment) {
+				return false
+			}
+			continue
+		}
+		files := p.Wheels
+		if p.SDist != nil {
+			files = append(slices.Clone(files), *p.SDist)
+		}
+		for _, f := range files {
+			digest, hashed := strings.CutPrefix(f.Hash, "sha256:")
+			if !(hashed && wheelDigest.MatchString(digest)) && !publicRegistryURL(f.URL) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func networkArtifact(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -573,6 +603,20 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := forgetBuildPath(publish, image); err != nil {
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
+	// Start the copy away from where it was built, as every attempt does.
+	// Nothing after this changes it but the directory its home names.
+	if err := setImageHome(publish, publish); err != nil {
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+	}
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{filepath.Join(publish, "venv", "bin", "python"), "-I", "-B", "-c", startImage}, environ, req, lock, publish); err != nil {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
+			return marker{}, err
+		}
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, fmt.Errorf("the finished environment's Python does not start: %w", err))
+	}
+	if m.Tree, err = imageTree(ctx, publish); err != nil {
+		return marker{}, err
+	}
 	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		if canceled := ctx.Err(); canceled != nil {
 			return marker{}, canceled
@@ -593,6 +637,11 @@ const compileImage = `import compileall, multiprocessing, sys
 if __name__ == "__main__":
     multiprocessing.set_start_method("spawn")
     sys.exit(not compileall.main())`
+
+// startImage passes when the interpreter finds its standard library and the
+// environment's packages.
+const startImage = `import json, sys
+assert any(p.startswith(sys.prefix) and p.endswith("site-packages") for p in sys.path), sys.path`
 
 func pythonMarker(r contract.EnvironmentRecipe) marker {
 	bin := "bin"
@@ -757,7 +806,7 @@ func (source isolatedUVSource) stage(ctx context.Context, volume string) (string
 	return uv, nil
 }
 
-func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock) (contract.AttemptReading, error) {
+func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock, read ...string) (contract.AttemptReading, error) {
 	reading, output, err := runInstaller(ctx, req, argv[0] == uv, environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
 		tmp := environ["TMPDIR"]
 		spec := contract.ProcessSpec{
@@ -765,7 +814,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 			// if another launch later uses the same stage.
 			Ref:     contract.AttemptRef{Job: "env-" + rand.Text()},
 			Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
-			Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
+			Workdir: work, Command: argv, Env: environ, ReadRoots: append([]string{uv}, read...),
 			IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
 			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, DiskWeight: req.DiskWeight,
 		}

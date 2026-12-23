@@ -137,6 +137,7 @@ type worker struct {
 	environ           []string // the worker's own environment, read once; jobs get the filtered part
 	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
 	wheelViewProbe    func(context.Context, string, func()) error
+	imageAttachProbe  func(ctx context.Context, viewRoot, copyRoot string) error // the same machinery after a launch failed on it
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -632,9 +633,10 @@ func (w *worker) start(ctx context.Context) error {
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
 		ProbeWheelViews(context.Context, string, func()) error
+		ProbeImageAttachment(context.Context, string, string) error
 	}); ok && support.SupportsWheelImages() {
 		w.shieldsWheelCache = true
-		w.wheelViewProbe = support.ProbeWheelViews
+		w.wheelViewProbe, w.imageAttachProbe = support.ProbeWheelViews, support.ProbeImageAttachment
 		w.inventory.WheelImageProbePending = true
 	}
 	if err := w.recover(ctx); err != nil {
@@ -1512,13 +1514,15 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 		return
 	}
 	w.mu.Lock()
+	views := filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view")
 	if w.inventory.WheelImageViewFailure != "" {
 		w.mu.Unlock()
+		w.retryImageAttachment(ctx, views)
 		return
 	}
 	logFailure := !w.wheelViewsChecked || w.wheelViewsProven
 	w.mu.Unlock()
-	err := w.wheelViewProbe(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"), func() {
+	err := w.wheelViewProbe(ctx, views, func() {
 		w.mu.Lock()
 		w.wheelViewsChecked, w.wheelViewsProven = false, false
 		w.mu.Unlock()
@@ -1528,6 +1532,24 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 	if err != nil && logFailure {
 		log.Printf("worker: verified wheel image view unavailable: %v", err)
 	}
+}
+
+// retryImageAttachment takes image jobs again once an attachment like the
+// failed one works.
+func (w *worker) retryImageAttachment(ctx context.Context, views string) {
+	copies := ""
+	if runtime.GOOS == "linux" {
+		copies = w.imageCopyRoot("attachment-probe")
+	}
+	if err := w.imageAttachProbe(ctx, views, copies); err != nil {
+		return // the launch that failed was logged, and status names the fault
+	}
+	log.Print("worker: environment images attach again")
+	w.mu.Lock()
+	w.inventory.WheelImageViewFailure, w.sentInv = "", false
+	w.wheelViewsChecked, w.wheelViewsProven = true, true
+	w.mu.Unlock()
+	w.poke()
 }
 
 func (w *worker) setWheelViewsProven(proven bool) {
