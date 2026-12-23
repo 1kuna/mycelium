@@ -196,14 +196,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         models = Path(str(base) + ".models")
         models.mkdir()
         idle = serving.PoolState(base, self.client, "consumer")
-        idle.save(holds={"expired": 1}, workflow_leases={"old": dict(model="Chat", used=False, until=1)})
+        idle.save(workflow_leases={"old": dict(model="Chat", used=False, until=1)})
         Path(str(base) + ".extra-notes").write_text("unrelated")
         gateway = QualifiedGateway(self.client, self.args, "caller")
         for path, live in (
             (base, dict(keys={"known": ["child"]})),
             (Path(str(base) + ".extra"), dict(keys={"unknown": None})),
             (Path(str(base) + ".extra11"), dict(retiring={"pending"})),
-            (models / "alias.json", dict(holds={"operator": 10**10})),
             (models / "leased.json", dict(workflow_leases={"w": dict(model="Chat", used=True, until=10**10)})),
         ):
             with self.subTest(path=path.name):
@@ -1665,18 +1664,6 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 reply = await self.chat(http)
                 self.assertEqual((await reply.json())["model"], "Chat")
                 self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
-                # An operator hold with a similar name still pauses all growth
-                # for Chat, independently of the queue's machine handback.
-                hold = dict(model="Chat", hold_id="queue-waiting")
-                drain = dict(hold, engine="child-2", only_if_idle=True, hold_until=int(held.clock()) + 600)
-                self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
-                self.client._wait_batch.return_value = [dict(id="waiting", state="succeeded")]
-                self.assertEqual((await self.chat(http)).status, 503)
-                self.assertEqual(len(self.submissions), 2)
-                self.assertEqual((await self.chat(http, model="Other")).status, 503)
-                self.assertEqual(self.jobs["child-3"]["machine"], "worker")
-                response = await http.post("/v1/resume", headers=AUTH, json=hold)
-                self.assertFalse((await response.json())["reload_held"])
 
     async def test_host_and_device_handbacks_on_a_two_card_worker(self):
         self.config["allowed_machines"] = ["worker"]
@@ -1684,8 +1671,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
             pool, = gateway.pools()
-            until = pool.clock() + 120
-            pool.hold_for_queue(dict(head="waiting"), until)
+            pool.fence([], dict(head="waiting"))
             await pool.retire("child-1")
             self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
             sibling = self.additional_recipe("Chat", "worker", device="cuda:1")
@@ -1693,7 +1679,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.fixture.store.approve("team", sibling, self.fixture.store.generation)
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(len(self.submissions), 1)
-            pool.hold_for_queue(dict(head="waiting", device_only=True), until)
+            pool.fence([], dict(head="waiting", device_only=True))
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(self.jobs["child-2"]["allocated_devices"], ["cuda:1"])
             self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)

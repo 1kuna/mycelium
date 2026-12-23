@@ -341,7 +341,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			for _, key := range entry.staging {
 				keys[key] = true
 				if needsInputs(j.State) {
-					recordRecipeTier(next.tiers, key, contract.JobTier(j.Spec.Class, j.Priority))
+					recordRecipeTier(next.tiers, key, contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority))
 				}
 			}
 		}

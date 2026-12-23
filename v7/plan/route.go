@@ -284,16 +284,21 @@ func (p *pass) fitRoute(r *route) *route {
 	return r
 }
 
-// Retry a failed route after new worker evidence, not on another report of
-// the same session, software and execution environment. A failure with a
-// retry time also clears then.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
+// A failure keeps its route closed until its retry time or new worker
+// evidence, not on another report of the same session, software and
+// execution environment.
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) contract.LaunchFailure {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
-	failure := j.LaunchFailures[m.ID][key]
-	if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
-		return failure.Detail
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.LoadFailures[j.Work][key])
 	}
-	return ""
+	for _, failure := range failures {
+		if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
+			return failure
+		}
+	}
+	return contract.LaunchFailure{}
 }
 
 // admit applies the checks that change as this pass places work.
@@ -306,6 +311,14 @@ func (p *pass) admit(template route) *route {
 		return r
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
+	if r.j.v.Spare {
+		if waiter := p.leaveRoom(r); waiter != "" {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "its room is kept for "+waiter)
+			r.block = &b
+			return r
+		}
+	}
 	if deficit := r.startDeficit(); deficit != "" {
 		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
@@ -313,6 +326,65 @@ func (p *pass) admit(template route) *route {
 		r.block = &b
 	}
 	return r
+}
+
+// leaveRoom keeps a spare replica from delaying a waiting job. The replica may
+// stay for good and nothing says which work ends first, so it must fit beside
+// current work and every waiting job that could run here, each on all the cards
+// it could use. Then whatever ends, those jobs have the room they would have had
+// alone. It names the first job without enough. A job that can't start here until
+// a person acts keeps no room.
+func (p *pass) leaveRoom(r *route) string {
+	m := r.m
+	if _, ok := m.fit(r, nil); !ok {
+		return ""
+	}
+	var waiting []*job
+	for _, j := range p.order {
+		if !j.v.Spare && j.started == nil && !p.jobNeedsPerson(j) {
+			waiting = append(waiting, j)
+		}
+	}
+	var spent []placement
+	defer func() { p.restore(spent...) }()
+	for _, j := range waiting {
+		for vi := range j.v.Variants {
+			w := p.template(j, vi, m)
+			if w.ruled != "" || w.block != nil && needsPerson(*w.block) {
+				continue
+			}
+			cards := slices.DeleteFunc(slices.Clone(w.cands), func(d *device) bool { return d.off != "" })
+			if j.v.Variants[vi].Cards > 0 && !w.hasCardSet(cards) {
+				continue
+			}
+			spent = append(spent, p.hold(w, cardIDs(cards), &holder{}, false))
+		}
+		if _, ok := m.fit(r, nil); !ok || !r.diskFits() {
+			return j.v.ID
+		}
+	}
+	r.cands = m.freeCards(r, nil)
+	return ""
+}
+
+func needsPerson(r contract.Reason) bool {
+	if r.Code == contract.ReasonMemoryHeadroom || r.Code == contract.ReasonDiskHeadroom {
+		return false // the worker's next reading can clear these
+	}
+	return r.Owner != contract.OwnerMycelium
+}
+
+// jobNeedsPerson reports a job no machine can start until a person acts on it
+// or on the work it waits for. A project limit of zero is such a wait.
+func (p *pass) jobNeedsPerson(j *job) bool {
+	if j.v.Reason != nil && needsPerson(*j.v.Reason) || p.slotLimit(j, 0, 0) != "" {
+		return true
+	}
+	if j.v.Ready {
+		return false
+	}
+	producer := p.jobs[j.v.Upstream]
+	return producer != nil && producer.v.Running == nil && p.jobNeedsPerson(producer)
 }
 
 // routeTemplate resolves worker-specific needs and eligibility.
@@ -365,15 +437,20 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
-		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
-		switch failure := j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]; {
+	if failure := launchFailure(j.v, m.v, *v, p.now); failure.Detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Detail)
+		switch {
 		case failure.Unsupported:
 			reason.Clears = "another machine that can install the packages has room"
 			reason.Next = "wait for that machine, or resubmit with packages that support this platform"
 		case failure.Until != nil:
+			detail := failure.Detail
+			if failure.Failures > 1 {
+				detail = fmt.Sprintf("failed %d times in a row. %s", failure.Failures, detail)
+			}
+			reason = p.reason(contract.ReasonRetrying, m.v.ID, failure.Until, detail)
 			reason.Clears = "the retry delay passes, or the worker restarts"
-			reason.Next = "restore the storage this input comes from"
+			reason.Next = "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"
 		}
 		r.block = &reason
 		return r
