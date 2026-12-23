@@ -238,7 +238,7 @@ func TestOnlyXPUWorkOpensACard(t *testing.T) {
 				if xpu {
 					s.XPU = s.Ref
 				}
-				waitExitOf(t, start(t, r, s), 20*time.Second)
+				waitExitOf(t, start(t, r, s))
 				if got := strings.Contains(logs.String(), "opened"); got != xpu || !strings.Contains(logs.String(), "ran") {
 					t.Fatalf("opened = %v: %s", got, logs.String())
 				}
