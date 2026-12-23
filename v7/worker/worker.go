@@ -127,6 +127,7 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
+	heard             bool            // the latest check-in was confirmed, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
 	launches          launchCache
@@ -301,7 +302,8 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	signals := w.cfg.Prober.Signals()
 	for {
-		idle, confirmed := w.offIdle(), w.lastCheckin
+		idle := w.offIdle()
+		w.heard = false
 		w.cycle(ctx)
 		if w.upgraded {
 			w.stopPreparation()
@@ -320,7 +322,7 @@ func (w *worker) run(ctx context.Context) error {
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
 			return nil
 		}
-		if idle && w.lastCheckin.Equal(confirmed) {
+		if idle && !w.heard {
 			// Off, nothing running, and the queue doesn't answer. Custody and
 			// results stay on disk for the next On, as after any restart.
 			log.Printf("worker: %s is off; the queue will hear the rest when it is next on", w.cfg.Node.Host)
@@ -879,7 +881,7 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
 		}
-		w.lastCheckin = w.clock.Now()
+		w.lastCheckin, w.heard = w.clock.Now(), true
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -897,7 +899,7 @@ func (w *worker) cycle(ctx context.Context) {
 			}
 		}
 	} else {
-		w.lastCheckin = w.clock.Now()
+		w.lastCheckin, w.heard = w.clock.Now(), true
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {

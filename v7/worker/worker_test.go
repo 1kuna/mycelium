@@ -1388,6 +1388,61 @@ func TestOffWithoutTheQueue(t *testing.T) {
 	}
 }
 
+// Two answered check-ins can carry the same clock reading: Windows' clock
+// moves in half-millisecond steps. Off once took that for an unreachable queue
+// and exited with the finished attempt still in custody. Here the clock stands
+// still while the queue answers, so Off must wait for the release.
+func TestOffSettlesWhileTheQueueAnswers(t *testing.T) {
+	h := makeHarness(t)
+	off := make(chan os.Signal, 2)
+	cfg := h.config()
+	cfg.Off = off
+	h.api.custodyProofs = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), cfg) }()
+	h.wait(func() bool { return h.runner.count() == 1 }, false, func() {})
+	off <- os.Interrupt
+	proc := h.runner.proc(0)
+	h.wait(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false, func() {})
+	proc.exit(contract.Exit{Code: 143})
+	exited := func() int {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		n := 0
+		for _, c := range h.api.checkins {
+			for _, r := range c.Attempts {
+				if r.Phase == contract.PhaseExited {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	h.wait(func() bool { return exited() > 0 }, false, func() {})
+	select {
+	case err := <-done:
+		t.Fatalf("Off ended before the queue released the attempt: %v, custody: %v", err, CheckStorageIdle(h.root))
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+	h.clock.Advance(firstPeriod)
+	h.wait(func() bool {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		last := h.api.checkins[len(h.api.checkins)-1]
+		return len(last.Attempts) == 0 || last.Attempts[0].Phase == contract.PhaseReleased
+	}, true, func() {})
+	h.api.push(contract.CheckinReply{Leaving: true})
+	h.wait(func() bool { return len(done) == 1 }, true, func() {})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStorageIdle(h.root); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A restarted worker adopts a live tree and reports it with
 // previous_session; a tree that cannot be adopted is preserved.
 func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
