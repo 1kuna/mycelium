@@ -215,10 +215,21 @@ func RefusedNeed(err error) map[string]uint64 {
 	return map[string]uint64{id: max(refusal.need, 1)}
 }
 
+// RefusedContent is the shared cache entry a refused write was for, and its
+// part of RefusedNeed.
+func RefusedContent(err error) (key string, bytes uint64) {
+	var refusal *noWriteRoom
+	if errors.As(err, &refusal) {
+		return refusal.content.Content, refusal.content.Peak
+	}
+	return "", 0
+}
+
 type noWriteRoom struct {
 	path       string
 	room, need uint64
-	kept       bool // more room is there, for waiting production
+	kept       bool                  // more room is there, for waiting production
+	content    contract.PendingWrite // the refused write, when it is for a shared entry
 }
 
 func (*noWriteRoom) Error() string { return ErrNoRoom.Error() }
@@ -265,6 +276,9 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	if err != nil {
 		var refusal *noWriteRoom
 		if errors.As(err, &refusal) {
+			if reservation.receipt.Content != "" {
+				refusal.content = reservation.receipt
+			}
 			refusal.need = contract.AddBytes(refusal.need, s.heldBy(dev, reservation.receipt.Owner))
 		}
 		return nil, err
@@ -342,7 +356,12 @@ func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]ui
 		var refusal *noWriteRoom
 		if errors.As(err, &refusal) && !h.reservation.ownedBy(extra.receipt.Owner) { // else already in it
 			h.sweep.spaceMu.Lock()
-			refusal.need = contract.AddBytes(refusal.need, h.reservation.receipt.Peak)
+			held := h.reservation.receipt
+			refusal.need = contract.AddBytes(refusal.need, held.Peak)
+			if held.Content != "" {
+				held.Peak = contract.AddBytes(held.Peak, extra.receipt.Peak)
+				refusal.content = held
+			}
 			h.sweep.spaceMu.Unlock()
 		}
 		return err
@@ -779,8 +798,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 		s.spaceMu.Lock()
 		free, total, err := s.disk(path)
 		reach, need := s.reachLocked(dev, free, total, idle), contract.AddBytes(s.pendingLocked(dev), bytes)
-		if keep := s.keep[dev]; spare && bytes >= keep {
-			need = contract.AddBytes(need, keep)
+		// Eviction that reaches the room kept for production hands it over.
+		if keep := contract.AddBytes(s.pendingLocked(dev), s.keep[dev]); spare && reach >= keep {
+			need = contract.AddBytes(need, s.keep[dev])
 		}
 		s.spaceMu.Unlock()
 		if err != nil {

@@ -152,6 +152,7 @@ func (b *fakeBlobs) Remove(context.Context, contract.FileRef) error         { re
 func (b *fakeBlobs) Handler() http.Handler                                  { return http.NotFoundHandler() }
 
 type env struct {
+	cached  []string // what ledgerQueue's machine reports holding
 	t       *testing.T
 	q       *Queue
 	clock   *contract.FakeClock

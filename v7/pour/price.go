@@ -168,7 +168,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
-	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Need)
+	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Missing(m.v))
 	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
 	return r, lane, pending
 }
