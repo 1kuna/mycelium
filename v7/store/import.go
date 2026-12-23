@@ -261,7 +261,7 @@ func PagedTables() []string {
 // RemoveDatabase deletes a database that never became a queue.
 func RemoveDatabase(path string) error {
 	var errs []error
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock", checkedSuffix} {
 		if err := os.Remove(filepath.Clean(path) + suffix); !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}

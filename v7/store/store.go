@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -147,8 +148,9 @@ type DB struct {
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
-	committed  chan struct{}  // wakes the checkpoint after a commit
-	background sync.WaitGroup // the checkpoint loop and the full check
+	committed  chan struct{}   // wakes the checkpoint after a commit
+	background sync.WaitGroup  // the checkpoint loop and the full check
+	ctx        context.Context // of background work, ended by Close
 	stop       context.CancelFunc
 
 	wmu        sync.Mutex // serializes writes and publication
@@ -164,9 +166,10 @@ type DB struct {
 }
 
 // Open opens or creates the database at path. It refuses a database another
-// process has open, and one whose structure is damaged. Every read checks the
-// rows it meets; the full check of the rest runs beside the queue, because it
-// takes seconds for each GiB, and closes Damaged if it finds something.
+// process has open. Every read checks the rows it meets. A full check takes
+// seconds for each GiB, so it runs beside the queue, unless it or a backup's
+// check passed lately, and closes Damaged if it finds something. Only after a
+// crash, or once damage was found, does a check come before serving.
 func Open(path string, clock contract.Clock) (*DB, error) {
 	lock, err := lockDatabase(path)
 	if err != nil {
@@ -182,22 +185,42 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		lock.Close()
 		return nil, err
 	}
+	ctx, stop := context.WithCancel(context.Background())
+	suspect, err := pendingWAL(path)
+	if err != nil {
+		stop()
+		lock.Close()
+		return nil, err
+	}
+	rebuilt, err := shrink(ctx, path)
+	if err != nil {
+		log.Printf("queue: the database keeps its size: %v", err)
+		if errors.Is(err, ErrCorrupt) {
+			if err := recordDamage(path, err); err != nil {
+				stop()
+				lock.Close()
+				return nil, err
+			}
+		}
+	}
 	d, err := openDatabase(name, nil, clock, standalone)
 	if err != nil {
+		stop()
 		lock.Close()
 		return nil, err
 	}
 	d.lock = lock
-	ctx, stop := context.WithCancel(context.Background())
-	d.path, d.stop, d.committed = path, stop, make(chan struct{}, 1)
+	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
-	suspect, err := d.checkOpened(ctx)
+	checked, err := d.checkOpened(ctx, suspect && !rebuilt)
 	if err != nil {
 		d.Close()
 		return nil, err
 	}
-	if !suspect {
+	if checked || rebuilt {
+		d.markChecked()
+	} else if suspect || !d.checkedLately() {
 		d.background.Add(1)
 		go d.verify(ctx)
 	}
@@ -325,12 +348,12 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 }
 
 func (d *DB) Close() error {
+	if d.stop != nil {
+		d.stop() // first: a backup holds migration
+	}
 	d.migration.Lock()
 	defer d.migration.Unlock()
-	if d.stop != nil {
-		d.stop()
-		d.background.Wait()
-	}
+	d.background.Wait()
 	err := errors.Join(d.r.Close(), d.w.Close())
 	if d.seed != nil {
 		err = errors.Join(err, d.seed.Close())

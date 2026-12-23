@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
 
 	"modernc.org/sqlite"
@@ -121,7 +120,7 @@ func (d *DB) check(err error) error {
 	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
 		if d.path != "" && errors.Is(err, ErrCorrupt) {
 			// A restart must not serve again until it finds the same damage.
-			if err := localfs.WriteDurable(d.path+damagedSuffix, []byte(err.Error()+"\n")); err != nil {
+			if err := recordDamage(d.path, err); err != nil {
 				log.Printf("queue: cannot record the damage: %v", err)
 			}
 		}
@@ -134,6 +133,10 @@ func (d *DB) check(err error) error {
 // next Open checks everything before it serves, and removes the file if the
 // database is sound, for example after a restore.
 const damagedSuffix = ".damaged"
+
+func recordDamage(path string, found error) error {
+	return localfs.WriteDurable(path+damagedSuffix, []byte(found.Error()+"\n"))
+}
 
 func (d *DB) usable() error {
 	if err := d.damage.Load(); err != nil {
@@ -150,16 +153,18 @@ func (d *DB) Err() error { return d.usable() }
 
 // Verify reads the whole database: every table with its indexes, then every
 // row. It works in short transactions, because the WAL cannot be reused
-// while one is open.
+// while one is open, and leaves the disk to others between them.
 func (d *DB) Verify(ctx context.Context) error {
 	path, err := sqlitePath(d.path)
 	if err != nil {
 		return err
 	}
-	c := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	c, err := checker(path, "mode=ro&_pragma=query_only(1)")
+	if err != nil {
+		return err
+	}
 	defer c.Close()
-	c.SetMaxOpenConns(1)
-	err = verifyTables(ctx, c)
+	err = verifyTables(ctx, c, true)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -171,11 +176,60 @@ func (d *DB) Verify(ctx context.Context) error {
 	return d.check(err)
 }
 
-// checkOpened checks the structure, and everything if this database was found
-// damaged before.
-func (d *DB) checkOpened(ctx context.Context) (suspect bool, err error) {
-	if err := d.check(structure(ctx, d.r, "quick_check(1)")); err != nil {
-		return false, err
+// checker opens a connection for checks alone. One statement of a check can
+// read for minutes, so ending ctx interrupts it: unlike the queue's own
+// connections (see quietsql), this one has no transaction to lose.
+func checker(path, query string) (*sql.DB, error) {
+	c, err := sql.Open("sqlite", sqliteDSN(path, query))
+	if err == nil {
+		c.SetMaxOpenConns(1)
+	}
+	return c, err
+}
+
+// backgroundRate leaves most of a disk to the work that shares it.
+const backgroundRate = 50 << 20
+
+// Yield rests after background work that began at start and moved size bytes:
+// at least as long as it took, and long enough to stay under backgroundRate.
+// Disk priority is not enough, because the owner of the service can override it.
+func Yield(ctx context.Context, start time.Time, size int64) error {
+	took := time.Since(start)
+	rest := time.NewTimer(max(took, time.Duration(size)*time.Second/backgroundRate-took))
+	defer rest.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-rest.C:
+		return nil
+	}
+}
+
+// checkedSuffix names an empty file beside the database. Its time is when
+// every page and row last passed a check, here or in a backup's copy.
+const checkedSuffix = ".checked"
+
+// checkEvery is how long that spares a restart from checking again.
+const checkEvery = 24 * time.Hour
+
+func (d *DB) checkedLately() bool {
+	info, err := os.Stat(d.path + checkedSuffix)
+	return err == nil && time.Since(info.ModTime()) < checkEvery
+}
+
+func (d *DB) markChecked() {
+	if err := os.WriteFile(d.path+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
+		log.Printf("queue: cannot record the check: %v", err)
+	}
+}
+
+// checkOpened checks the structure of a suspect database, and everything if
+// it was found damaged before.
+func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err error) {
+	if suspect {
+		if err := d.check(structure(ctx, d.r, "quick_check(1)")); err != nil {
+			return false, err
+		}
 	}
 	before, err := os.ReadFile(d.path + damagedSuffix)
 	if errors.Is(err, os.ErrNotExist) {
@@ -197,6 +251,7 @@ func (d *DB) verify(ctx context.Context) {
 	defer localfs.BackgroundIO()()
 	start := d.clock.Now()
 	if err := d.Verify(ctx); err == nil {
+		d.markChecked()
 		log.Printf("queue: checked the whole database in %s", d.clock.Now().Sub(start).Round(time.Millisecond))
 	} else if ctx.Err() == nil {
 		log.Printf("queue: checking the whole database: %v", err)
@@ -222,7 +277,8 @@ type querier interface {
 // verifyBatch is how many rows one transaction reads.
 const verifyBatch = 1000
 
-func verifyTables(ctx context.Context, c *sql.DB) error {
+// verifyTables checks every row and, with shape, the structure of each table.
+func verifyTables(ctx context.Context, c *sql.DB, shape bool) error {
 	var tables []string
 	rows, err := c.QueryContext(ctx, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
 	if err != nil {
@@ -240,8 +296,14 @@ func verifyTables(ctx context.Context, c *sql.DB) error {
 		return err
 	}
 	for _, table := range tables {
-		if err := structure(ctx, c, "integrity_check('"+table+"')"); err != nil {
-			return fmt.Errorf("table %s: %w", table, err)
+		if shape {
+			start := time.Now()
+			if err := structure(ctx, c, "integrity_check('"+table+"')"); err != nil {
+				return fmt.Errorf("table %s: %w", table, err)
+			}
+			if err := Yield(ctx, start, 0); err != nil {
+				return err
+			}
 		}
 		if !slices.Contains(summed, table) {
 			continue
@@ -252,6 +314,7 @@ func verifyTables(ctx context.Context, c *sql.DB) error {
 		for after, n := int64(math.MinInt64), verifyBatch; n == verifyBatch; {
 			var last sql.NullInt64
 			var bad sql.NullString
+			start := time.Now()
 			if err := c.QueryRowContext(ctx, batch, after, verifyBatch).Scan(&n, &last, &bad); err != nil {
 				return fmt.Errorf("table %s: %w", table, err)
 			}
@@ -259,6 +322,9 @@ func verifyTables(ctx context.Context, c *sql.DB) error {
 				return corruptRow(table, bad.String)
 			}
 			after = last.Int64
+			if err := Yield(ctx, start, 0); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

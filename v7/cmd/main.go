@@ -253,11 +253,17 @@ func queueRole(args []string) error {
 	}
 	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, Shadow: n.Shadow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	// Opening can check or rebuild the database first. A crash at any point of
+	// that is safe, so a stop does not wait for it.
+	opened := context.AfterFunc(ctx, func() { os.Exit(0) })
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
 		return err
 	}
 	defer q.Close()
+	if !opened() {
+		select {} // the stop came first
+	}
 	if q.RemoteMember() != (memberDir != "") {
 		return errors.New("queue member role differs from enrollment")
 	}

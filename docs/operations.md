@@ -1424,14 +1424,29 @@ disaster recovery queue to workers.
 
 ### When a plain queue finds damage
 
-A queue kept in plain SQLite rows checks the structure of its database when it
-opens, and each row when it reads it. After it starts serving, it checks every
-index and row once in the background, at low disk priority on Linux. If any
-check fails, the queue stops, logs what is damaged and records it in
+A queue kept in plain SQLite rows checks each row when it reads it. After a
+clean stop it serves at once. After a crash it first checks the structure of
+its database, which takes seconds for each GiB. Each backup checks every page
+and row of its copy. If that has not happened for a day, or after a crash, the
+queue checks its own database in the background once it serves. The empty file
+`queue.db.checked` carries the time of the last full check. Background checks
+and backups rest at least as long as they work, and end when the queue stops.
+If any check fails, the queue stops, logs what is damaged and records it in
 `queue.db.damaged`. While that file exists, each start checks the whole
 database before serving and refuses to serve if it is still damaged. Restore a
 backup as described below. The next start removes the record once the database
 passes.
+
+### When a plain queue's database is mostly waste
+
+If more than half of the database, and at least 1 GiB, is free pages or change
+log rows that an earlier release stored whole, the next start rebuilds it
+before serving. It copies every other row, checked against its checksum, to
+`queue.db.shrink`, checks the new file and renames it over `queue.db`. The time
+depends on the rows kept, not on the waste, and the log gives both sizes. It needs free
+space for twice the rows kept; without it the queue starts at its old size and
+logs why. If it is interrupted, the old database is untouched and the next
+start tries again.
 
 ### Schedule backups of a plain queue
 
@@ -1439,7 +1454,8 @@ A queue kept in plain SQLite rows uses the same `queue-backup.json`, NAS copy
 allowance and health report. It publishes `queue-backup.db`. Each pass copies
 one committed state to a file beside `queue.db`, checks every page and row
 there, then copies it to the mount and checks that copy before replacing the
-previous backup. Allow local space for one copy of the database, and space on
+previous backup. After a restart the next pass waits until the published backup
+is as old as the interval. Allow local space for one copy of the database, and space on
 the mount for the previous backup and the new one. A pass refuses to replace a
 backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
