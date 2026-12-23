@@ -3,12 +3,15 @@
 
 One device lock makes turns share the accelerator. Decoding several turns at
 once costs more than taking them in order, ubatch 1024 is fastest, and ubatch
-2048 is faster still but corrupts answers.
+2048 is faster still but corrupts answers. FAKE_GATE is a local port: each turn
+connects and waits there until the test hangs up.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
@@ -53,6 +56,9 @@ def main():
             if self.path == "/tokenize":
                 self.reply({"tokens": list(range(len(body["content"]) // 4))})
                 return
+            if gate := os.environ.get("FAKE_GATE"):
+                with socket.create_connection(("127.0.0.1", int(gate))) as conn:
+                    conn.recv(1)
             prompt = body["messages"][0]["content"]
             lines = prompt.splitlines()
             numbers = re.search(r"Copy records ([\d, ]+) exactly", prompt)[1].split(", ")

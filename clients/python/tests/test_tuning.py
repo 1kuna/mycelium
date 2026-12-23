@@ -4,9 +4,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -106,6 +108,25 @@ class DecisionTests(unittest.TestCase):
                                  "--spec-draft-n-max", "4"])
 
 
+class Gate(socketserver.ThreadingTCPServer):
+    """Holds the fake engine's turns open until the test releases them."""
+    daemon_threads, request_queue_size = True, 64
+
+    def __init__(self):
+        self.measuring, self.released = threading.Event(), threading.Event()
+        super().__init__(("127.0.0.1", 0), None)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def finish_request(self, *_):
+        self.measuring.set()
+        self.released.wait()
+
+    def close(self):
+        self.released.set()
+        self.shutdown()
+        self.server_close()
+
+
 class LoopTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -156,6 +177,8 @@ class LoopTests(unittest.TestCase):
         knobs = patch("mycelium.tuning.KNOBS", ("parallel", "ubatch"))
         knobs.start()
         self.addCleanup(knobs.stop)
+        gate = Gate()
+        self.addCleanup(gate.close)
         client = Client(timeout=15)
         launch = self.root / "launch.sh"
         launch.write_text(LAUNCH)
@@ -166,7 +189,8 @@ class LoopTests(unittest.TestCase):
         needs = dict(platform=["fake"], memory_gb=6, host_memory_gb=1)
         job = {"name": "chat", "project": "fixture", "files": files, "needs": needs, "run": {
             "command": ["python3", "relay.py"], "sidecars": [{
-                "name": "engine", "port": 0, "command": ["sh", "launch.sh"], "env": {"ENGINE_MEMORY_GB": "6"},
+                "name": "engine", "port": 0, "command": ["sh", "launch.sh"], "env": {
+                    "ENGINE_MEMORY_GB": "6", "FAKE_GATE": str(gate.server_address[1])},
                 "readiness": {"path": "/health", "timeout": "30s"}}]}}
         pool = SimpleNamespace(model="demo", job=job, state=SimpleNamespace(usage={}))
         tuner = Tuner(client, lambda: [pool], self.root / "store")
@@ -177,14 +201,11 @@ class LoopTests(unittest.TestCase):
         def pending():
             return next(iter(tuner.read()["pending"].values()), None)
 
-        # A real job arrives while the first trial is measuring.
+        # A real job arrives while the first trial is measuring. The trial's turn is
+        # held open, so the real job can only finish if the trial is stopped for it.
         tuner.step()
         trial = pending()["job"]
-        deadline = time.time() + 60
-        while not (client.get(trial).get("worker_started_at") or client.get(trial)["state"] == "running"):
-            self.assertLess(time.time(), deadline)
-            time.sleep(0.1)
-        time.sleep(2)
+        self.assertTrue(gate.measuring.wait(60))
         arrived = time.time()
         real = client.submit({"name": "real", "project": "fixture", "class": "experiment", "needs": needs,
                               "advanced": {"exclusive": "device"}, "run": {"command": ["true"]}})
@@ -192,6 +213,7 @@ class LoopTests(unittest.TestCase):
         print(f"real job finished {time.time() - arrived:.1f}s after it arrived", file=sys.stderr)
         self.assertNotEqual(client.get(trial)["state"], "succeeded")
         self.assertEqual(tuner.status()[0]["trials"], [])
+        gate.released.set()
 
         # A restarted gateway picks the same trial up again.
         tuner = Tuner(client, lambda: [pool], self.root / "store")
