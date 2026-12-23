@@ -76,7 +76,8 @@ dedicated CI runner with `CI=true` uses the regular Go scheduler and package
 parallelism.
 
 Core tests run in parallel with `t.Parallel()`. Leave it out of a test that
-asserts a wall-clock limit or starts a child process.
+asserts a wall-clock limit, runs real members on the system clock, or starts a
+child process.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
