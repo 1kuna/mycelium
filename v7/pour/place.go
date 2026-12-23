@@ -42,6 +42,7 @@ func (p *pass) place(j *job) {
 			if c := p.best(slices.DeleteFunc(p.roomy(j), worse), nil); c.r != nil {
 				h := c.r.m.add(c.r, c.devs, p.now.Add(c.r.ready))
 				h.end, h.sure = p.endOf(h), p.hardEnd(h)
+				p.count(v, 1)
 			}
 		}
 		return

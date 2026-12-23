@@ -1801,3 +1801,26 @@ func TestANextStepKeepsItsPlace(t *testing.T) {
 		}
 	}
 }
+
+// The next step goes ahead of its own project's due work only while no other
+// project has had less: else each step would put off that project's turn.
+func TestBegunWorkLeavesOthersTheirTurn(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		used float64 // by the other project; this one has used 100
+		want string
+	}{{200, "next"}, {0, "due"}} {
+		w := newWorld(box("a", 8, 32, "linux", gpu("xpu:0", "xpu", 32)))
+		next, due, other := onGPU(work("next", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("due", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("other", time.Hour, 1, 4, "linux"), "xpu", 31)
+		for _, j := range []*truth{next, due, other} {
+			j.v.Class, j.v.Variants[0].Exclusive, j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = "production", true, j.ram, j.card
+		}
+		next.v.Stage, other.v.Project = 1, "other"
+		due.v.Opening = &contract.Opening{Since: t0, By: t0, Machine: "a", Devices: []string{"xpu:0"}}
+		w.usage["p"], w.usage["other"] = 100, c.used
+		w.submit(next, due, other)
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 || pl.Starts[0].Job != c.want {
+			t.Errorf("the other project has used %v: starts %+v, want %s", c.used, pl.Starts, c.want)
+		}
+	}
+}

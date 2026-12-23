@@ -149,7 +149,7 @@ func (p *pass) next(v *contract.JobView) bool { return v.Ready || p.ended[v.Upst
 
 // finishBegun keeps a project's own order when the room one of its jobs has
 // been waiting for is due: the next step of work it has begun still goes
-// before work it has not.
+// before work it has not. Another project's turn is still its own.
 func (p *pass) finishBegun() {
 	type own struct {
 		tier    int
@@ -162,7 +162,16 @@ func (p *pass) finishBegun() {
 			due[k] = j.v.Stage
 		}
 	}
+	turn := map[int]*job{} // whose turn it is at each rank
 	for _, j := range p.waiting {
+		if l := turn[j.tier]; j.v.Ready && j.v.Reason == nil && (l == nil || j.usage < l.usage) {
+			turn[j.tier] = j
+		}
+	}
+	for _, j := range p.waiting {
+		if l := turn[j.tier]; l != nil && l.v.Project != j.v.Project && l.usage < j.usage {
+			continue // another project has had less
+		}
 		at, ok := due[own{j.tier, j.v.Project}]
 		j.owed = j.owed || ok && j.v.Stage > at && p.next(j.v)
 	}
