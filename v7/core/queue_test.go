@@ -1879,7 +1879,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				case "ram-first":
 					want = "RAM is short"
 				case "ineligible-first":
-					want = "no variant"
+					want = "can't run linux/amd64/cpu"
 				}
 				if last.Attempt != 1 || !strings.Contains(last.Reason, want) {
 					t.Fatalf("withdrawal lost %q: %+v", want, last)
