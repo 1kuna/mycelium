@@ -266,12 +266,8 @@ func Open(cfg Config) (*Queue, error) {
 func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
 func (q *Queue) DamageErr() error         { return q.db.Err() }
 
-// ID names this queue in its backups. Backup copies one committed state to
-// a new local file and checks it.
+// ID names this queue: a move to it is signed for this number.
 func (q *Queue) ID() uint64 { return q.db.ID() }
-func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
-	return q.db.Backup(ctx, path)
-}
 
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
@@ -279,6 +275,11 @@ func (q *Queue) StartServing() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.openedAt = q.clock.Now()
+}
+
+// Backup copies one committed state to a new local file and checks it.
+func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
+	return q.db.Backup(ctx, path)
 }
 
 // resolveOpened decides every waiting consumer as the queue opens. A stage
