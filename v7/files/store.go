@@ -49,6 +49,7 @@ type Store struct {
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
 	index      *index
+	imageMu    sync.Mutex // environment image records, never their archives
 
 	mu       sync.Mutex // the upload writer table
 	writers  map[string]*writer

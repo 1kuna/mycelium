@@ -597,7 +597,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	var images env.ImageShare
 	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
-		images = imageShare{records, stager}
+		images = imageShare{records, stager, n.Host}
 	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
@@ -654,7 +654,10 @@ func wrapLoop(name string, err error) error {
 // keeps each uploaded archive in this machine's file cache for peers.
 type imageShare struct {
 	env.ImageRecords
-	cache *files.Stager
+	cache   *files.Stager
+	machine string
 }
+
+func (i imageShare) Machine() string { return i.machine }
 
 func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,10 +40,12 @@ const (
 )
 
 // ImageShare publishes and finds built images through the queue. A record
-// is either a published image or a want: a machine of that kind needed
-// the image and found none.
+// is either a published image or a want naming the machines of that kind
+// that needed the image and found none.
 type ImageShare interface {
 	ImageRecords
+	// Machine names this machine in the wants it records.
+	Machine() string
 	// Adopt keeps a copy of an archive about to be uploaded in this
 	// machine's file cache, so peers can fetch it from here.
 	Adopt(ctx context.Context, f *os.File)
@@ -270,8 +273,8 @@ func shebangsFit(image string) error {
 }
 
 // fetchImage installs a published image of this recipe, if one exists,
-// at its final path. Otherwise it records that a machine of this kind
-// wants it, so the next machine that uses it publishes it. A missing,
+// at its final path. Otherwise it records that this machine wants it, so
+// another machine that has it publishes it on its next use. A missing,
 // unreachable or unverifiable publication is a cache miss: the caller
 // builds.
 func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io.Writer) (marker, bool) {
@@ -300,11 +303,8 @@ func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io
 		}
 		log.Printf("worker: environment %s: shared image %s not used: %v", short(r.Key), short(record.Tree), err)
 	}
-	c.mu.Lock()
-	c.wanted[id] = true
-	c.mu.Unlock()
-	if !found {
-		if err := c.images.PutEnvironmentImage(ctx, id, contract.EnvironmentImage{}); err != nil && ctx.Err() == nil {
+	if me := c.images.Machine(); !found || !record.Published() && !slices.Contains(record.WantedBy, me) {
+		if err := c.images.PutEnvironmentImage(ctx, id, contract.EnvironmentImage{WantedBy: []string{me}}); err != nil && ctx.Err() == nil {
 			log.Printf("worker: environment %s: could not ask for a shared image: %v", short(r.Key), err)
 		}
 	}
@@ -391,11 +391,9 @@ func (c *Cache) offerImage(r contract.EnvironmentRecipe, m marker) {
 
 func (c *Cache) offer(ctx context.Context, r contract.EnvironmentRecipe, m marker) error {
 	id := sharedImageID(r)
-	c.mu.Lock()
-	mine := c.wanted[id]
-	c.mu.Unlock()
-	record, found, err := c.images.GetEnvironmentImage(ctx, id)
-	if err != nil || !found || record.Published() || mine {
+	record, _, err := c.images.GetEnvironmentImage(ctx, id)
+	peer := func(machine string) bool { return machine != c.images.Machine() }
+	if err != nil || record.Published() || !slices.ContainsFunc(record.WantedBy, peer) {
 		return err
 	}
 	start := time.Now()
