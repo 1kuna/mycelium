@@ -57,8 +57,8 @@ address and TLS pin.
    Apple Silicon Mac. It keeps the job list and can also run jobs.
 2. Which other computers should join, and how can you reach each one (a terminal
    on it, SSH, or the user pasting commands)?
-3. Where is the shared network drive (NAS) mounted on the hub for the queue
-   installation below?
+3. Is there a shared network drive (NAS) to use, and where is it mounted? It is
+   optional.
 
 ### Shared orchestration hosts
 
@@ -71,9 +71,9 @@ holds before enabling lending.
 
 - **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
 - **Network:** the same local network, with the hub reachable from the others.
-- **Shared drive:** mount the NAS on the hub if using the installed queue below.
-  Workers automatically use a matching mount when available. A worker without
-  one can still join and take jobs that can run without it. For a worker that
+- **Shared drive (optional):** mount the NAS on the hub and pass `--nas PATH`
+  below. Workers automatically use a matching mount when available. A worker
+  without one can still join and take jobs that can run without it. For a worker that
   needs direct access to the drive, mount it through the OS and use `--nas PATH`
   if automatic discovery cannot select it.
 - **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
@@ -95,29 +95,24 @@ go build -o myce ./v7/cmd
 ```
 
 Find the hub's local network address (HUB_IP, for example from `ip -4 addr` or
-`ipconfig getifaddr en0`). Then create the private fleet credential without
-displaying it:
+`ipconfig getifaddr en0`). Install the hub service on that address, so other
+machines can reach it. Add `--nas NAS_PATH` if there is a shared drive:
 
 ```sh
-mkdir -p ~/.config/myce && umask 077
-printf 'MYCE_TOKEN=%s\nMYCE_QUEUE=http://HUB_IP:7331\n' "$(openssl rand -hex 32)" \
-  > ~/.config/myce/fleet.env
-chmod 600 ~/.config/myce/fleet.env
+./myce install queue --listen HUB_IP:7331 --dry-run
+./myce install queue --listen HUB_IP:7331
 ```
 
-Install the hub service, which listens on the local network, so other machines can reach it:
-
-```sh
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH --dry-run
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH
-```
+A new hub creates its own secret token and keeps it in
+`~/.local/share/mycelium/queue/credentials.json`, mode `0600`. Set `MYCE_TOKEN`
+first to use a token you already have. Installing again keeps the token.
 
 Both install commands act on the local machine. The dry run checks prerequisites
-and prints the installation plan. Install measures the rest: hardware, chassis,
-the mounted NAS, and the credential in `~/.config/myce/fleet.env`. Afterwards,
+and prints the installation plan. The worker measures its hardware, chassis and
+mounted NAS by itself. Afterwards,
 `myce status` lists anything wrong with this machine's services as `health:`
-lines. On Linux, if the installer reports `lingering_permission_required`, ask
-the user to run `sudo loginctl enable-linger USER` once, then repeat the install.
+lines. On Linux, run `sudo loginctl enable-linger USER` once, so
+the services keep running when that user is logged out.
 
 Install takes only what it can't measure:
 
@@ -126,15 +121,10 @@ Install takes only what it can't measure:
 | `--queue URL` | The queue's address, when it moved or can't be discovered. |
 | `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
 | `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
-| `--file-store`, `--checkpoints` (queue) | The queue's file store and checkpoint locations. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
-| `--environment-config` | Where you keep the environment catalog the queue and workers share. |
-| `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
-| `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
-| `--config PATH` | An existing installation outside the default place. |
 
 Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
 binaries while jobs run. If an initial install fails partway, fix the cause
@@ -147,7 +137,7 @@ and rerun it. Existing installations keep their saved settings.
 ./myce install worker
 ```
 
-It uses the same fleet credential file, so there is nothing to pass.
+It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
 
@@ -208,25 +198,25 @@ complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
-machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
-`0600`) to it by private means such as `scp`. Build the binary on that machine,
+machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
+private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
---dry-run` and `./myce install worker` there. For later releases use
+myce ./v7/cmd`; build a Mac binary on a Mac). Load the copy there with
+`set -a; . ./credentials.json; set +a`, run `./myce install worker --dry-run`
+and `./myce install worker`, then delete the copy. For later releases use
 [rolling fleet upgrades](#rolling-fleet-upgrades).
 
 ### 5. Verify
 
-On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set +a`):
+On the hub:
 
 ```sh
 ./myce status
 ```
 
-Every machine should appear with its GPUs, CPU and memory. A machine reporting
-`ready` takes work now. `polite_waiting` means it's waiting for its user to step
-away, which is also a success. `disabled` or `drained` means someone paused it
-(`myce host on HOST` turns it back on). See [status fields](status.md).
+The first line counts the machines that joined and how many are available. A
+personal machine becomes available when its user steps away. If someone turned
+a machine off, `myce host on HOST` turns it back on. See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -795,7 +785,7 @@ space needs headroom, and fetch an affected blob by SHA-256.
 ### v7 worker storage reservation
 
 Each worker lends Mycelium one storage reservation, `storage_gb` in its
-config (`myce join --storage-gb N` or `myce install worker --storage-gb N`).
+config (`myce install worker --storage-gb N`).
 Its caches, environments, inputs, models and attempt writes all count
 against it, and it never takes the volume below the MY-58 floor. Without
 `storage_gb`, writes may use the room above the floor and the hourly pass
@@ -1038,7 +1028,6 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 ## Recover
 
 - [Worker restart and queue reconnect](#foreground-and-service-control)
-- [Missing worker runtime proof](#recover-a-worker-missing-fleet-runtime-proof)
 - [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
 
 ## Foreground and service control
@@ -1056,47 +1045,27 @@ connection failures. It keeps its running attempts and verifies the invitation's
 certificate pin and credential before switching to a reachable member. The last
 successful check-in address stays available alongside discovery at startup and
 during reconnects. The original joining address still identifies local attempt
-state. An explicit `myce join --queue` selects a fixed endpoint for that run.
+state.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
-installation. `--dry-run` previews the local removal without contacting the
-queue. For a temporary departure, use `myce leave` and rejoin later. Leave closes
-admission before prompting about any running job that cannot save.
+Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
+and rejoin later.
 
-Uninstall closes admission and uses the ordinary leave rules. Resumable work
-requeues through the checkpoint and release fences. Non-resumable work finishes
-on the worker by default. Add `--now` to stop it and requeue it from scratch.
-Once the queue confirms release, uninstall stops and disables the service,
-retires the worker, removes its installed credential copy, and moves its service
-definition and role directory to recoverable Trash. The final worker on a host
-also clears its host maintenance status. Shared credential files, external
-data directories and NAS data stay in place.
+Uninstall stops new work and waits for the queue to hold nothing from this
+machine. Resumable work saves and moves. Other work finishes on the worker, or
+`--now` stops it and restarts it elsewhere. Then uninstall stops the service and
+deletes the binary, configuration, credential copy, log and worker state.
+External data directories and NAS data stay in place. Keep the queue reachable
+until it finishes. If it stops partway through, run it again.
+
+`myce uninstall --role queue` stops the local queue and deletes its state,
+including its jobs and database. Follow the queue backup procedures first.
 
 Run `myce leave --name MACHINE --now` from any authorized machine to forget
 a retired machine. The queue can forget a silent machine with no holds, or
 one past the custody deadline whose expired work has all been offered to
 peers. If its worker returns, it introduces itself with its inventory.
-
-Keep the queue reachable during removal. If the command stops partway through,
-rerun it with the same installation config to finish. `myce uninstall --config
-CONFIG` for a queue installation still stops its local service and archives its
-role files. Follow the queue maintenance procedures before removing a queue.
-
-## Recover a worker missing fleet runtime proof
-
-A worker that sends no runtime proof can't take a live replacement. On that
-worker, run the approved release's binary with its saved config:
-
-```sh
-NEW_MYCE install worker --config WORKER_CONFIG --dry-run
-NEW_MYCE install worker --config WORKER_CONFIG
-```
-
-The install takes the local update lock, replaces the binary and restarts the
-service, as the fleet updater does. Check its fresh session and release in
-`myce status`.
 
 ## Queue backup, restore and relocation
 
@@ -1316,16 +1285,12 @@ distinct; `--queue` is not a TLS listener flag. Preserve the certificate identit
 the pin is SHA-256 of certificate DER, not an SPKI pin. Discovery supplies
 candidate addresses; the existing pin and credential authenticate them.
 
-Point a worker at the moved queue with its saved config:
+Point an installed worker at the moved queue. It keeps its other settings:
 
 ```sh
-myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN --dry-run
-myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN
+myce install worker --queue NEW_QUEUE_ORIGIN --dry-run
+myce install worker --queue NEW_QUEUE_ORIGIN
 ```
-
-If the installer reports `worker_unit_argv`, keep the incumbent unit and
-reconcile the named settings with the saved worker configuration before
-retrying. The installer refuses the rewrite before it publishes the new unit.
 
 A pinned worker repairs its saved joining address with the saved certificate
 pin, so pass the new HTTPS joining origin. Discovery can also locate the
@@ -1479,11 +1444,8 @@ advanced:
 It starts on that card once nothing else holds it, and nothing joins it while
 it runs; the host's other cards and CPU keep working. A check that needs the
 whole host uses `myce extension check --reserve` until whole-host exclusivity
-arrives with the placement rewrite (single-path item 4). `myce reserve` and
-the reservation routes were removed and now receive the generic unknown-route error. A reservation opened
-before the upgrade, or by `myce extension check --reserve`, shows as a
-`reservation_active` hold in `myce status` and ends with its job; cancel the
-job to end it early.
+arrives with the placement rewrite (single-path item 4). It ends with its job;
+cancel the job to end it early.
 
 ### Project policy
 
@@ -1532,9 +1494,7 @@ attempt pins. Queued and paused jobs fetch their snapshots again when placed.
 When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
-Model snapshots stage against live disk headroom, like every other cache;
-`--model-cache-bytes` is retired and ignored. Installers no longer
-write it; already installed services may still pass it for one release. A
+Model snapshots stage against live disk headroom, like every other cache. A
 storage refusal records the bytes that admission still needed. The queue charges them on that
 host's cache volume and offers the job there again only on a newer disk
 reading with room, so the job holds on `disk_headroom` instead of retrying on
@@ -1593,7 +1553,7 @@ Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
 authenticate it by the certificate pin in their invitation; the advertisement
 carries no names or token. Discovery needs no other software. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
-`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. The
+`myce invite --queue HTTPS_ORIGIN`. The
 queue serves joining machines on a fixed port (`myce install queue
 --joining-listen`, default `:7332`), so a saved address survives restarts. Workers save the last working address. Don't disable
 firewalls to fix discovery.
