@@ -2293,7 +2293,7 @@ func TestNoRoomIsHeldForWorkAStallKeepsOut(t *testing.T) {
 	}{
 		{"others start", "experiment", true, false, false, true, false},
 		{"nothing stops", "experiment", true, true, true, false, false},
-		{"nothing stops for production", "production", true, true, true, false, false},
+		{"production stops what takes its memory", "production", true, true, true, false, true},
 		{"production keeps its place", "production", true, false, false, false, false},
 		{"production lends its place", "production", true, false, true, true, false},
 		{"stopping work frees enough without the GPU", "production", false, true, true, false, true},
@@ -2338,6 +2338,93 @@ func TestNoRoomIsHeldForWorkAStallKeepsOut(t *testing.T) {
 				t.Errorf("not its turn once the stall is over: starts %+v, stops %+v; reasons %+v", pl.Starts, pl.Stops, pl.Reasons)
 			}
 		})
+	}
+}
+
+// A stall that lasts whatever production stops costs each job there one stop
+// at most, and what starts in the meantime none.
+func TestAStallCostsNoJobTwoStops(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	ram := &m.Sample.Pools[0]
+	ram.ReclaimableBytes, ram.ReleasableBytes, ram.Pressure = 20*gb, 20*gb, true
+	w := newWorld(m)
+	job := func(id, class, priority string, need uint64) *truth {
+		j := work(id, 2*time.Hour, 1, need, "linux")
+		j.v.Class, j.v.Priority, j.v.Preemptible, j.v.Variants[0].FirstRunHost = class, priority, true, need*gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+		return j
+	}
+	for i := range 12 {
+		j := job(fmt.Sprint("low", i), "experiment", "low", uint64(10+5*(i%3)))
+		if i < 4 {
+			j.n = 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": j.ram}, StartedAt: t0.Add(-time.Minute)}
+		}
+		w.submit(j)
+	}
+	big := onGPU(job("big", "production", "urgent", 100), "cuda", 0)
+	w.submit(big)
+	stops := map[string]int{}
+	for range 6 * 60 {
+		for _, x := range w.step(t, 10*time.Second).Stops {
+			stops[x.Ref.Job]++
+		}
+	}
+	for id, n := range stops {
+		if n > 1 {
+			t.Errorf("%s was stopped %d times", id, n)
+		}
+	}
+	if len(stops) == 0 || len(stops) > 4 {
+		t.Errorf("stopped %v", stops)
+	}
+	w.machines[0].Sample.Pools[0].Pressure = false
+	for range 6 {
+		w.step(t, 10*time.Second)
+	}
+	if big.on == nil {
+		t.Error("production has not started a minute after the stall")
+	}
+}
+
+// Production of unknown size beside other production needs its own room, not
+// that of everything that might still grow.
+func TestUnsizedProductionStopsOnlyWhatIsInItsWay(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		ram   uint64
+		stops int
+	}{{256, 0}, {48, 1}} {
+		w := newWorld(box("a", 32, tc.ram, "linux"))
+		add := func(id, class string) *truth {
+			j := work(id, time.Hour, 1, 4, "linux")
+			j.v.Class, j.v.Preemptible = class, true
+			w.submit(j)
+			return j
+		}
+		for i := range 11 {
+			class := "experiment"
+			if i == 0 {
+				class = "production"
+			}
+			j := add(fmt.Sprint("on", i), class)
+			j.n = 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1, Guessed: true,
+				Expected: map[string]uint64{"ram": 4 * gb}, StartedAt: t0.Add(-10 * time.Minute)}
+		}
+		next := add("next", "production")
+		stops := 0
+		for range 6 {
+			stops += len(w.step(t, 5*time.Second).Stops)
+		}
+		if stops > tc.stops || next.on == nil {
+			t.Errorf("%d GiB: %d stops, started %t", tc.ram, stops, next.on != nil)
+		}
 	}
 }
 

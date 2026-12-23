@@ -539,6 +539,10 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
+		if r.m.stalls(r, nil) { // the most memory first, and what borrows room keeps it until that is of use
+			outs = slices.DeleteFunc(outs, func(l leave) bool { return j.lent(l.h) })
+			slices.SortStableFunc(outs, func(a, b leave) int { return cmp.Compare(b.h.need["ram"], a.h.need["ram"]) })
+		}
 		o := option{r: r, tier: trialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
@@ -550,8 +554,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
+			if r.m.stalls(r, removed) && !(len(o.out) > 0 && r.m.stallsForWork(r)) {
+				return false
+			}
 			c, ok := p.fits(r, removed)
-			return ok && !c.back && !r.m.stalls(r, removed)
+			return ok && !c.back
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])

@@ -456,7 +456,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 }
 
 // bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large, as one like it may have.
+// job of unknown size beside it turns out large, as one like it may have. More
+// such work starts whatever others may take: should memory run short, what it
+// outranks goes back, and stopping that beforehand would cost it for nothing.
 func (m *machine) bears(r *route, g gone) bool {
 	left, room := m.free("ram", g)-r.ram, m.lends(g)
 	serves, guess := false, r.guessed
@@ -473,7 +475,7 @@ func (m *machine) bears(r *route, g gone) bool {
 			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
 		}
 	}
-	return !serves || !guess || !r.guessed && urgent(r.j) || left >= 0
+	return !serves || !guess || urgent(r.j) || left >= 0
 }
 
 // widens says whether one more job of unknown size may start. What others have
@@ -741,6 +743,11 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 func (m *machine) stalls(r *route, g gone) bool {
 	return m.stalled && (r.ram > m.bare(g) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
 }
+
+// stallsForWork says whether r may stop work it outranks to end the stall that
+// holds it: only urgent work, and only while it lacks memory that is wholly
+// free. Once it has that, something else is why, and more stops add nothing.
+func (m *machine) stallsForWork(r *route) bool { return urgent(r.j) && m.bare(nil) < r.ram }
 
 // forBuilds is the RAM a new build may use.
 func (m *machine) forBuilds() int64 {
