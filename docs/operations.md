@@ -1215,22 +1215,36 @@ retired directory private until the restarted queue and backup are verified.
 The new projection releases surplus free pages a page at a time in the
 background collector.
 
-### Move workers to a plain queue
+### Move the queue to a plain database
 
-Install the release that serves the plain queue on every worker first. An
-older worker keeps its running jobs but can't follow the move. Then start the
-plain queue at the same address, and only then let workers check in: a plain
-queue from an older release stores log chunks from a new worker as empty text.
+`myce queue move` turns a queue that returned from replication into a plain
+database in the same folder. The address, TLS identity, token and
+file store stay as they are, and running jobs keep running.
 
-The new database has its own ID, fixed when it is created. Sign the move for
-that ID. The queue refuses to start if the move is unsigned, was signed for
-another database, or came without the session or log offset of a running
-attempt. Log offsets count each attempt's own bytes.
+1. Install this release on the queue and on every worker, including workers
+   that are off. The command refuses while a machine last ran another release;
+   update it, or [remove it for good](#remove-a-worker-for-good). An older
+   worker keeps its running jobs but can't follow the move, and would send log
+   text a plain queue can't read.
+2. Rehearse on a [restored backup](#queue-backup-restore-and-relocation), on a host that no
+   worker can reach. The rehearsal needs the copy's own `return.key`.
+   `myce queue move --check QUEUE_DB` builds the new database, compares what
+   both queues say about every job and machine, reports the time it took, and
+   removes it again.
+3. Stop the queue service and run `myce queue move --apply QUEUE_DB`.
+4. Start the service. `myce status --sections alerts` names each machine that
+   was told to move and has not: install the release there, or switch its
+   worker On.
 
-A moved worker accepts answers only from that queue. If the ended queue comes
-back at the address, workers treat it as an outage and keep their jobs,
-results and logs. `myce status --sections alerts` names each machine that was told to move and
-has not: install the release there, or switch its worker On.
+Until the command says that the old queue has ended, nothing has changed:
+start the service again to carry on with the old queue. After that there is no
+way back. If the command is interrupted, the service refuses to start; run it
+again and it finishes the same move. No release can open the old queue
+afterwards. If a copy of it comes back at the address, workers treat it as an
+outage and keep their jobs, results and logs.
+
+The old records, with the cluster's private keys, stay in `member-ended`.
+Delete that folder once the new queue has a verified backup.
 
 ### No release rollback
 

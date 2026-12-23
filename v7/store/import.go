@@ -34,8 +34,13 @@ type Import struct {
 // is only whole once this returns: it is written without a journal, so
 // after a crash the caller deletes it and starts again.
 func ImportPaged(ctx context.Context, path string, clock contract.Clock, v *paged.View, fill func(*Import) error) error {
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return errors.Join(err, fmt.Errorf("store: import into %s: it exists", path))
+	// Its records are private, and SQLite gives its logs the same mode.
+	own, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := own.Close(); err != nil {
+		return err
 	}
 	d, err := Open(path, clock)
 	if err != nil {
