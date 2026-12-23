@@ -52,12 +52,6 @@ func newRig(t *testing.T, e *env, returned bool) *rig {
 	}
 	r.open(t)
 	r.load(t)
-	t.Cleanup(func() {
-		// Whatever a test leaves in the paged queue must survive a move.
-		if r.returned && !t.Failed() {
-			r.convert(t, context.Background())
-		}
-	})
 	return r
 }
 
@@ -66,6 +60,13 @@ func (r *rig) open(t *testing.T) {
 	t.Helper()
 	if r.returned {
 		r.Queue, r.closeQueue = r.openMember()
+		last := r.Queue
+		t.Cleanup(func() {
+			// Whatever a test leaves in the paged queue must survive a move.
+			if r.Queue == last && !t.Failed() {
+				r.convert(t, context.Background())
+			}
+		})
 		return
 	}
 	r.env.open()
