@@ -31,11 +31,15 @@ func CheckMovable(v *paged.View, version string) error {
 	return errors.Join(err, errors.Join(errs...))
 }
 
-// SameAnswers asks both queues for everything they say about every job and
-// machine, and names the first difference. It returns the number of jobs.
+// SameAnswers reads the new queue's whole database back, then asks both
+// queues for everything they say about every job and machine, and names the
+// first difference. It returns the number of jobs.
 func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error) {
 	var jobs, machines []string
 	settings := []string{}
+	if err := is.db.Verify(ctx); err != nil {
+		return 0, err
+	}
 	if err := is.db.Read(func(tx *store.Tx) error {
 		for table, ids := range map[string]*[]string{store.Jobs: &jobs, store.Machines: &machines, store.Settings: &settings} {
 			if err := tx.Scan(table, "1 ORDER BY id", nil, func(id string, _ []byte) error {
