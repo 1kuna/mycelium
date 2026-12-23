@@ -19,9 +19,10 @@ func main() {
 	fleet := flag.String("fleet", "", "machines for the week (json)")
 	world := flag.String("world", "", "a random world instead: laptop, odd, one, two, three, five, attach, leave, churn")
 	seed := flag.Uint64("seed", 1, "seed for a random world")
-	on := flag.String("forms", "", "muscles switched on: unpin,share,anycpu,guest,anygpu")
+	on := flag.String("forms", "", "muscles switched on: unpin,share,anycpu,guest,anygpu,move,pause")
 	slow := flag.String("slow", "anygpu=2,guest=1.3,anycpu=1", "each muscle's run time against the job's own form")
 	cold := flag.String("cold", "anygpu=60,guest=55,anycpu=55", "each muscle's one-off seconds")
+	unport := flag.Float64("unportable", 0, "share of GPU work whose rebuilt form never gives the right answer")
 	clair := flag.Bool("best", false, "schedule with full knowledge instead of the planner, and print the best of several orders")
 	speed := flag.Float64("load", 1, "how much faster the work arrives")
 	out := flag.String("json", "", "also write the score here")
@@ -40,6 +41,7 @@ func main() {
 	for _, f := range strings.Split(*on, ",") {
 		set[f] = true
 	}
+	w.On, w.Unportable = set, *unport
 	nudge := rand.New(rand.NewPCG(*jitter, 3))
 	for _, j := range w.Jobs {
 		j.At /= *speed

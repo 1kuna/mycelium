@@ -7,6 +7,7 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -15,7 +16,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 )
 
 const gib = float64(1 << 30)
@@ -38,6 +38,7 @@ type Job struct {
 	Cores, MinCores, Mem, HostMem          float64 // declared; 0 = not said
 	Allowed, Excluded                      []string
 	PinWhy, Outcome, Work, MemWork, EnvKey string
+	NameKey, LikeKey                       string
 	RanOn, RanAs                           string
 	Run, Setup, Ram, Card, Cpu, Staged     float64 // the truth
 	RealWait                               [][2]float64
@@ -54,6 +55,7 @@ type Form struct {
 	Ready  float64 // one-off seconds the first time this environment reaches a machine
 	Share  bool    // may share its card although the submitter asked for a whole one
 	AnyPin bool    // may run on machines the submitter did not name
+	Check  bool    // counts only after a trial matched a known result
 }
 
 type Machine struct {
@@ -70,17 +72,19 @@ type Machine struct {
 }
 
 type World struct {
-	Name      string
-	Machines  []Machine
-	Jobs      []*Job
-	Span      float64 // score waiting and idling up to here; 0 = until done
-	Pinned    string  // project whose production and deadline work policy keeps on PinnedTo
-	PinnedTo  string
-	ShareSlow float64 // each extra tenant of a shared card adds this share of run time
-	Rate      float64 // MiB/s for files that must travel
-	Loss      float64 // seconds before a silent machine's work may start again
-	Stops     bool
-	Trace     func(float64, contract.Snapshot, contract.Plan) `json:"-"`
+	Name       string
+	Machines   []Machine
+	Jobs       []*Job
+	Span       float64 // score waiting and idling up to here; 0 = until done
+	Pinned     string  // project whose production and deadline work policy keeps on PinnedTo
+	PinnedTo   string
+	ShareSlow  float64                                         // each extra tenant of a shared card adds this share of run time
+	Rate       float64                                         // MiB/s for files that must travel
+	Loss       float64                                         // seconds before a silent machine's work may start again
+	Stops      bool                                            // print every stop
+	On         map[string]bool                                 // muscles, for those that are not forms: move, pause
+	Unportable float64                                         // share of kinds of work whose rebuilt form never matches
+	Trace      func(float64, contract.Snapshot, contract.Plan) `json:"-"`
 }
 
 type run struct {
@@ -95,6 +99,9 @@ type run struct {
 	stopAt   float64 // when a stopped attempt is gone; 0 = not stopping
 	cause    string
 	cardOver bool
+	paused   bool
+	trial    bool
+	to       string
 }
 
 type state struct {
@@ -110,7 +117,9 @@ type state struct {
 	waited  float64
 	view    contract.JobView
 	tries   int
-	raise   float64
+	arch    string // where a frozen program can carry on
+	carry   string
+	kept    bool // left counts work already done
 }
 
 type interval struct {
@@ -137,6 +146,8 @@ type sim struct {
 	last    contract.Plan
 	clair   int // >0: ignore the planner and schedule with full knowledge
 	stretch []*stretch
+	serial  int
+	shown   map[string]bool // form key -> a trial matched (true) or never will (false)
 }
 
 func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
@@ -157,9 +168,16 @@ func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
 			j.Forms[i].Share = true
 		}
 	}
-	if on["unpin"] && j.PinWhy != "architecture" {
-		for i := range j.Forms {
-			j.Forms[i].AnyPin = true
+	if on["unpin"] && j.PinWhy != "architecture" && (len(j.Allowed)+len(j.Excluded) > 0 || j.Class == "production" || j.Class == "deadline") {
+		for _, f := range slices.Clone(j.Forms) {
+			if separateForms {
+				f.Muscle, f.AnyPin = "away", true
+				j.Forms = append(j.Forms, f)
+				continue
+			}
+			for i := range j.Forms {
+				j.Forms[i].AnyPin = true
+			}
 		}
 	}
 	kinds := [][3]string{{"linux", "amd64", "cpu"}, {"linux", "arm64", "cpu"}, {"darwin", "arm64", "cpu"}}
@@ -174,7 +192,7 @@ func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
 	if on["anygpu"] && own != "cpu" {
 		for _, k := range [][3]string{{"linux", "amd64", "xpu"}, {"linux", "arm64", "cuda"}, {"darwin", "arm64", "metal"}} {
 			if k[2] != own {
-				add(Form{Target: k, Muscle: "anygpu", Slow: slow["anygpu"], Ready: cold["anygpu"], Share: on["share"], AnyPin: on["unpin"]})
+				add(Form{Target: k, Muscle: "anygpu", Slow: slow["anygpu"], Ready: cold["anygpu"], Check: true, Share: on["share"], AnyPin: on["unpin"]})
 			}
 		}
 	}
@@ -196,10 +214,13 @@ func (s *sim) allowed(j *state, f *Form, mi int) bool {
 	if !m.fits(f.Target) {
 		return false
 	}
+	if f.AnyPin {
+		return true // its data leaves with it, so neither the job's pin nor the project's policy binds
+	}
 	if j.Project == s.w.Pinned && (j.Class == "production" || j.Class == "deadline") && s.w.PinnedTo != m.ID {
 		return false
 	}
-	return f.AnyPin || (len(j.Allowed) == 0 || slices.Contains(j.Allowed, m.ID)) && !slices.Contains(j.Excluded, m.ID)
+	return (len(j.Allowed) == 0 || slices.Contains(j.Allowed, m.ID)) && !slices.Contains(j.Excluded, m.ID)
 }
 
 // trueRam is what the form needs of a machine's memory: a card's share
@@ -237,7 +258,9 @@ func (s *sim) use(mi int) usage {
 		f := &r.j.Forms[r.form]
 		ram, card := s.trueRam(r.j, f, mi)
 		if s.now >= r.start {
-			u.cpu += r.j.Cpu
+			if !r.paused {
+				u.cpu += r.j.Cpu
+			}
 			u.ram += ram
 		}
 		for _, d := range r.att.Devices {
@@ -272,7 +295,7 @@ func (s *sim) rates() {
 					r.rate /= 1 + s.w.ShareSlow*float64(u.dev[d]-1)
 				}
 			}
-			if s.silent(mi) {
+			if s.silent(mi) || r.paused {
 				r.rate = 0
 			}
 		}
@@ -280,7 +303,7 @@ func (s *sim) rates() {
 }
 
 func (s *sim) begin() {
-	s.usage, s.est = map[string]float64{}, learn.BuildCommitted(nil, nil)
+	s.usage, s.est, s.shown = map[string]float64{}, learn.BuildCommitted(nil, nil), map[string]bool{}
 	s.envs = make([]map[string]bool, len(s.w.Machines))
 	s.stretch = make([]*stretch, len(s.w.Machines))
 	for i := range s.envs {
@@ -298,8 +321,10 @@ func (s *sim) begin() {
 				x.Cards, x.Exclusive = 1, j.Whole && !f.Share
 				x.FirstRunDevice, x.FirstRunHost = uint64(j.Mem*gib), uint64(j.HostMem*gib)
 			}
+			seamVariant(j, &f, &x)
 			v.Variants = append(v.Variants, x)
 		}
+		v.Entry = j.NameKey
 		st.view = v
 		s.js = append(s.js, st)
 	}
@@ -317,7 +342,7 @@ func jobID(i int) string {
 
 // Run plays the world to the end.
 func Run(w *World, clair int) *Score {
-	s := &sim{w: w, pl: plan.New(), clair: clair, score: &Score{Reasons: map[string]float64{}}}
+	s := &sim{w: w, pl: newPlanner(), clair: clair, score: &Score{Reasons: map[string]float64{}}}
 	s.begin()
 	arrival := 0
 	order := slices.Clone(s.js)
@@ -338,6 +363,8 @@ func Run(w *World, clair int) *Score {
 			case s.silent(r.m):
 			case r.stopAt > 0 && s.now >= r.stopAt:
 				s.end(r, contract.OutcomePlanned, r.cause)
+			case s.now >= r.start && r.left <= 1e-6 && r.trial:
+				s.endTrial(r)
 			case s.now >= r.start && r.left <= 1e-6:
 				o := contract.OutcomeAccepted
 				if r.j.Outcome == "failed" {
@@ -482,14 +509,15 @@ func (s *sim) waits(j *state) bool {
 	return true
 }
 
-// squeezeOut kills the newest attempt on a machine or card whose true use
-// has passed what is there, as the kernel would.
+// squeezeOut kills on a machine or card whose true use has passed what is
+// there: the attempt furthest over what it was granted, the newest on a tie.
 func (s *sim) squeezeOut() {
 	for mi := range s.w.Machines {
 		for {
 			u := s.use(mi)
 			m := &s.w.Machines[mi]
 			var bad *run
+			worst := 0.0
 			for _, r := range s.runs {
 				if r.m != mi || s.now < r.start {
 					continue
@@ -498,42 +526,92 @@ func (s *sim) squeezeOut() {
 				for _, d := range r.att.Devices {
 					over = over || m.CardRam > 0 && u.card[d] > m.CardRam
 				}
-				if over && (bad == nil || r.start > bad.start) {
-					bad = r
+				ram, card := s.trueRam(r.j, &r.j.Forms[r.form], mi)
+				past := ram - float64(r.att.Expected["ram"])/gib
+				if len(r.att.Devices) > 0 && u.ram <= m.Ram {
+					past = card - float64(r.att.Expected[r.att.Devices[0]])/gib
+				}
+				past = max(0, past)
+				if over && (bad == nil || past > worst || past == worst && r.start > bad.start) {
+					bad, worst = r, past
 					bad.cardOver = u.ram <= m.Ram
 				}
 			}
 			if bad == nil {
 				break
 			}
-			s.score.Kills++
+			if bad.trial {
+				s.score.TrialKills++
+			} else {
+				s.score.Kills++
+			}
 			s.end(bad, contract.OutcomeJobFault, "memory ran out")
 		}
 	}
 }
 
+// shape names a kind of work in one derived form: what a trial proves.
+func (s *sim) shape(j *state, fi int) string {
+	f := &j.Forms[fi]
+	return j.Work + "/" + strings.Join(f.Target[:], "/")
+}
+
+func (s *sim) endTrial(r *run) {
+	s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return x == r })
+	k := s.shape(r.j, r.form)
+	h := fnv.New32a()
+	h.Write([]byte(k))
+	s.shown[k] = float64(h.Sum32()%1000)/1000 >= s.w.Unportable
+	s.score.Trials++
+	s.score.TrialHours += (s.now - r.granted) / 3600
+	s.learn(r, contract.OutcomeAccepted, false)
+}
+
 func (s *sim) end(r *run, o contract.Outcome, cause string) {
+	if r.trial {
+		s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return x == r })
+		s.score.TrialHours += (s.now - r.granted) / 3600
+		if cause == "memory ran out" {
+			s.learn(r, o, true)
+		}
+		return
+	}
 	j := r.j
-	ran := max(0, s.now-r.start)
 	s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return x == r })
 	j.r, j.view.Running, j.view.State = nil, nil, contract.StateQueued
-	m := &s.w.Machines[r.m]
-	f := &j.Forms[r.form]
 	s.log = append(s.log, interval{r.m, r.granted, r.start, s.now, r.att.Cores, r.att.Devices, string(o), cause, j.Class})
 	lost := o != contract.OutcomeAccepted && cause != "" && cause != "withdrawn by its owner"
-	if lost && j.Resumable && o == contract.OutcomePlanned {
-		j.left = r.left // it saved
+	j.arch, j.carry = "", r.to
+	if lost && o == contract.OutcomePlanned && r.left < j.Run && (j.Resumable || s.frozen(r)) {
+		j.left, j.kept = r.left, true
+		if !j.Resumable {
+			j.arch = s.w.Machines[r.m].Arch
+		}
+		s.score.Moved++
+		s.score.MovedHours += (j.Run - r.left) / 3600
 		lost = false
 	} else if lost {
+		j.kept = false
 		s.score.Lost += (s.now - r.granted) / 3600
 		j.left = j.Run
 		s.score.LostWhy = addTo(s.score.LostWhy, cause, (s.now-r.granted)/3600)
 	}
+	s.learn(r, o, cause == "memory ran out")
+}
+
+// frozen: only Linux programs without a GPU have been shown to stop whole
+// and carry on, and only on the same processor type.
+func (s *sim) frozen(r *run) bool {
+	return s.w.On["move"] && r.j.Forms[r.form].Target[2] == "cpu" && s.now > r.start
+}
+
+func (s *sim) learn(r *run, o contract.Outcome, killed bool) {
+	j, m, f := r.j, &s.w.Machines[r.m], &r.j.Forms[r.form]
+	ran := max(0, s.now-r.start)
 	ob := contract.Observation{Job: j.id, Work: j.view.Work, MemoryWork: j.view.MemoryWork, Variant: contract.VariantKeyOn(j.view.Variants[r.form], s.kind(r.m)),
 		Machine: m.ID, Platform: s.kind(r.m), Fingerprint: "fp", At: at(s.now), Outcome: o, Run: dur(ran), Setup: dur(r.start - r.granted), Prepared: f.Muscle == "",
 		CPUCores: j.Cpu, Peaks: map[string]contract.PoolPeak{}}
 	ram, card := s.trueRam(j, f, r.m)
-	killed := cause == "memory ran out"
 	if ran > 0 {
 		ob.Peaks["ram"] = contract.PoolPeak{Bytes: uint64(ram * gib), Expected: r.att.Expected["ram"], Clean: true, Killed: killed && !r.cardOver}
 		if m.CardRam > 0 && len(r.att.Devices) > 0 {
@@ -611,11 +689,15 @@ func (s *sim) picture() contract.Snapshot {
 					}
 				}
 			}
+			seamAttempt(s, r, &a)
 			v.Running = append(v.Running, a)
 			v.Sample.Attempts = append(v.Sample.Attempts, contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Clean: true, CPUSeconds: r.j.Cpu * max(0, s.now-r.start)})
-			ra := a
-			r.j.view.Running = &ra
+			if !r.trial {
+				ra := a
+				r.j.view.Running = &ra
+			}
 		}
+		seamMachine(s, mi, u, &v)
 		snap.Machines = append(snap.Machines, v)
 	}
 	return snap
@@ -636,10 +718,10 @@ func (s *sim) decide(waiting []*state) {
 		if len(v.Allowed) == 0 {
 			v.Allowed = nil
 		}
-		if j.Project == s.w.Pinned && (j.Class == "production" || j.Class == "deadline") {
-			v.Allowed = []string{s.w.PinnedTo}
-		} else if j.Forms[0].AnyPin {
+		if j.Forms[0].AnyPin {
 			v.Allowed = nil
+		} else if j.Project == s.w.Pinned && (j.Class == "production" || j.Class == "deadline") {
+			v.Allowed = []string{s.w.PinnedTo}
 		}
 		if !j.Forms[0].AnyPin {
 			v.Excluded = j.Excluded
@@ -656,10 +738,12 @@ func (s *sim) decide(waiting []*state) {
 						}
 						e.Setup = dur(f.Ready)
 					}
+					seamEstimate(s, j, i, &e)
 					v.Estimates[contract.RouteKey{Variant: i, Machine: m.ID}] = e
 				}
 			}
 		}
+		seamJob(j, &v)
 		snap.Jobs = append(snap.Jobs, v)
 	}
 	t := time.Now()
@@ -673,32 +757,37 @@ func (s *sim) decide(waiting []*state) {
 		j.view.Opening = p.Openings[j.id]
 	}
 	for _, st := range p.Starts {
-		if j := s.byID(st.Job); !s.launch(j, st) {
-			s.score.Refused++
-		}
+		s.launch(s.byID(st.Job), st, false)
 	}
 	for _, sp := range p.Stops {
-		j := s.byID(sp.Ref.Job)
-		if j == nil || j.r == nil || j.r.stopAt > 0 {
+		i := slices.IndexFunc(s.runs, func(r *run) bool { return r.att.Ref == sp.Ref })
+		if i < 0 || s.runs[i].stopAt > 0 {
 			continue
 		}
-		s.score.Stops++
-		if s.w.Stops {
-			fmt.Printf("%.3f h stop %s after %.0f s (%s %s) for %s cause %s\n", s.now/3600, sp.Ref.Job, s.now-j.r.granted, j.Class, j.Priority, sp.For, sp.Cause)
-		}
+		r := s.runs[i]
+		j := r.j
 		grace := 10.0
 		if j.Resumable {
 			grace = 30
 		}
-		r := j.r
 		r.stopAt, r.cause = s.now+grace, "stopped: "+string(sp.Cause)
+		r.att.Stopping, r.att.StopAt, r.att.ReleaseBy = true, at(s.now), at(r.stopAt+5)
+		if r.trial {
+			s.score.TrialStops++
+			continue
+		}
+		s.score.Stops++
+		if s.w.Stops {
+			fmt.Printf("%.3f h stop %s after %.0f s (%s %s) for %s cause %s\n", s.now/3600, sp.Ref.Job, s.now-r.granted, j.Class, j.Priority, sp.For, sp.Cause)
+		}
 		j.view.YieldTo = ""
 		if sp.Cause == contract.StopYield {
 			j.view.YieldTo = sp.For // until its next grant, as the queue records it
 		}
-		r.att.Stopping, r.att.StopAt, r.att.ReleaseBy = true, at(s.now), at(r.stopAt+5)
 		j.view.State = contract.StateStopping
+		seamStop(s, sp, r)
 	}
+	seamPlan(s, p)
 }
 
 func (s *sim) anywhere(j *state, ms []contract.MachineView) time.Duration {
@@ -728,19 +817,35 @@ func (s *sim) byID(id string) *state {
 
 // launch refuses what a worker would: work already running, a machine that
 // isn't there, a form that cannot run there, a card held whole.
-func (s *sim) launch(j *state, st contract.Start) bool {
+func (s *sim) refuse(why string) {
+	s.score.Refused++
+	s.score.RefusedWhy = addTo(s.score.RefusedWhy, why, 1)
+}
+
+func (s *sim) launch(j *state, st contract.Start, trial bool) bool {
 	mi := slices.IndexFunc(s.w.Machines, func(m Machine) bool { return m.ID == st.Machine })
-	if j == nil || j.r != nil || mi < 0 || !s.up(mi) || s.silent(mi) || st.Variant >= len(j.Forms) || !s.allowed(j, &j.Forms[st.Variant], mi) {
+	if j == nil || j.r != nil && !trial || mi < 0 || !s.up(mi) || s.silent(mi) || st.Variant >= len(j.Forms) || !s.allowed(j, &j.Forms[st.Variant], mi) {
+		s.refuse("not there, not waiting or not allowed")
 		return false
 	}
 	f := &j.Forms[st.Variant]
 	u := s.use(mi)
 	for _, d := range st.Devices {
 		if u.whole[d] || st.Whole && u.dev[d] > 0 {
+			s.refuse("card held whole")
 			return false
 		}
 	}
 	if f.Target[2] != "cpu" && len(st.Devices) == 0 {
+		s.refuse("GPU form without a card")
+		return false
+	}
+	if ok, tried := s.shown[s.shape(j, st.Variant)]; f.Check && separateForms && !trial && !(ok && tried) {
+		s.refuse("form not shown yet")
+		return false // nobody has seen this form give the right answer
+	}
+	if s.limited(j) && !trial {
+		s.refuse("over the submitter's limit")
 		return false
 	}
 	setup := max(1, j.Setup)
@@ -748,10 +853,30 @@ func (s *sim) launch(j *state, st contract.Start) bool {
 		setup += f.Ready + j.Staged*1024/s.w.Rate
 	}
 	s.envs[mi][j.EnvKey] = true
+	if trial {
+		s.serial++
+		r := &run{j: j, m: mi, form: st.Variant, granted: s.now, start: s.now + setup, left: j.Run, trial: true}
+		r.att = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.id, Attempt: 1000 + s.serial}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices,
+			Whole: st.Whole, Cores: st.Cores, Expected: st.Expected, StartedAt: at(s.now), Launching: true, Class: j.Class}
+		seamStart(st, r.att)
+		s.runs = append(s.runs, r)
+		return true
+	}
+	if j.kept && j.arch != "" && (j.arch != s.w.Machines[mi].Arch || f.Target[2] != "cpu") {
+		// a frozen program can't change processor type: it starts over
+		s.score.Lost += (j.Run - j.left) / 3600
+		s.score.LostWhy = addTo(s.score.LostWhy, "frozen, then started over", (j.Run-j.left)/3600)
+		j.left, j.kept = j.Run, false
+	}
+	if j.kept && j.arch != "" {
+		setup = 2 + 14*j.Ram // measured tonight: 1 GiB in 14 s, 2 GiB in 29 s
+	}
 	j.tries++
 	r := &run{j: j, m: mi, form: st.Variant, granted: s.now, start: s.now + setup, left: j.left}
 	r.att = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.id, Attempt: j.tries}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
 		Cores: st.Cores, Expected: st.Expected, StartedAt: at(s.now), Launching: true, Resumable: j.Resumable, Backfill: st.Backfill, Class: j.Class}
+	seamStart(st, r.att)
+	j.carry = ""
 	j.r, j.view.State, j.view.Running = r, contract.StateRunning, r.att
 	j.view.YieldTo = ""
 	if j.first < 0 {
@@ -759,6 +884,20 @@ func (s *sim) launch(j *state, st contract.Start) bool {
 	}
 	s.runs = append(s.runs, r)
 	return true
+}
+
+// limited: its submitter asked for no more of these at once.
+func (s *sim) limited(j *state) bool {
+	if j.Limit == 0 {
+		return false
+	}
+	n := 0
+	for _, r := range s.runs {
+		if r.j.Group == j.Group && !r.trial {
+			n++
+		}
+	}
+	return n >= j.Limit
 }
 
 // omniscient is the yardstick: it knows every true size and run time, and
@@ -809,7 +948,7 @@ func (s *sim) omniscient(waiting []*state) {
 			}
 		}
 		if !math.IsInf(bt, 1) {
-			s.launch(j, best)
+			s.launch(j, best, false)
 		}
 	}
 }
@@ -818,7 +957,7 @@ func (s *sim) omniscient(waiting []*state) {
 func (s *sim) room(j *state, fi, mi int) (contract.Start, bool) {
 	f := &j.Forms[fi]
 	m := &s.w.Machines[mi]
-	if !s.up(mi) || s.silent(mi) || !s.allowed(j, f, mi) || m.Leave > 0 && s.clair > 0 && s.now+j.left > m.Leave {
+	if !s.up(mi) || s.silent(mi) || !s.allowed(j, f, mi) || s.limited(j) || m.Leave > 0 && s.clair > 0 && s.now+j.left > m.Leave {
 		return contract.Start{}, false
 	}
 	u := s.use(mi)
