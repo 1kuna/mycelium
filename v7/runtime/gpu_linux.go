@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,8 +92,10 @@ func deviceUse(devices []contract.Device, pids []int, cuda computeMemory) (devic
 		}
 	}
 	if len(byPCI) != 0 {
+		engines := map[string]engineTime{}
+		use.engines = engines
 		for _, pid := range pids {
-			cycles, err := drmUse(fmt.Sprintf("/proc/%d", pid), byPCI, out)
+			cycles, err := drmUse(fmt.Sprintf("/proc/%d", pid), byPCI, out, engines)
 			if err != nil {
 				return use, err
 			}
@@ -156,6 +159,7 @@ type cudaMeter struct {
 	mu   sync.Mutex
 	at   time.Time
 	work map[string]uint64
+	busy map[string]float64 // the last answer, 0 to 1
 }
 
 func (m *cudaMeter) read(ctx context.Context) map[string]uint64 {
@@ -164,19 +168,42 @@ func (m *cudaMeter) read(ctx context.Context) map[string]uint64 {
 	if time.Since(m.at) < 5*time.Second {
 		return m.work
 	}
+	busy := map[string]float64{}
 	next := map[string]uint64{} // a card the driver does not answer for is unmetered
 	raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,utilization.gpu", "--format=csv,noheader,nounits").Output()
 	if err == nil {
 		for line := range strings.Lines(string(raw)) {
-			pci, busy, _ := strings.Cut(line, ",")
-			if n, err := strconv.ParseUint(strings.TrimSpace(busy), 10, 64); err == nil {
+			pci, percent, _ := strings.Cut(line, ",")
+			if n, err := strconv.ParseUint(strings.TrimSpace(percent), 10, 64); err == nil {
 				pci = normalizePCI(pci)
 				next[pci] = m.work[pci] + n
+				busy[pci] = float64(n) / 100
 			}
 		}
 	}
-	m.at, m.work = time.Now(), next
+	m.at, m.work, m.busy = time.Now(), next, busy
 	return next
+}
+
+// DevicesBusy is each CUDA card's own activity over the driver's last
+// sample period, 0 to 1, by everything on the machine. Intel's driver keeps
+// that figure from users, so its cards are absent.
+func DevicesBusy(ctx context.Context, devices []contract.Device) map[string]float64 {
+	if !slices.ContainsFunc(devices, func(d contract.Device) bool { return d.Platform == "cuda" && !d.Guest }) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a wedged driver must not hang the sampler
+	defer cancel()
+	cudaWork.read(ctx)
+	cudaWork.mu.Lock()
+	defer cudaWork.mu.Unlock()
+	out := map[string]float64{}
+	for _, d := range devices {
+		if b, ok := cudaWork.busy[strings.ToLower(d.Identity)]; ok && d.Platform == "cuda" {
+			out[d.ID] = b
+		}
+	}
+	return out
 }
 
 // normalizePCI turns nvidia-smi's 00000000:01:00.0 into sysfs 0000:01:00.0.
@@ -191,7 +218,7 @@ func normalizePCI(s string) string {
 // drmUse adds one process's resident VRAM per DRM client, counting each
 // client once however many descriptors share it, and returns the engine time
 // its clients have used.
-func drmUse(proc string, byPCI map[string]string, out map[string]uint64) (work uint64, err error) {
+func drmUse(proc string, byPCI map[string]string, out map[string]uint64, engines map[string]engineTime) (work uint64, err error) {
 	dir := filepath.Join(proc, "fdinfo")
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -218,6 +245,7 @@ func drmUse(proc string, byPCI map[string]string, out map[string]uint64) (work u
 		}
 		var pdev, client string
 		var vram, cycles uint64
+		busy := map[string]engineTime{}
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			k, v, ok := strings.Cut(sc.Text(), ":")
@@ -232,9 +260,18 @@ func drmUse(proc string, byPCI map[string]string, out map[string]uint64) (work u
 				client = v
 			case strings.HasPrefix(k, "drm-resident-vram"):
 				vram += drmBytes(v)
+			case strings.HasPrefix(k, "drm-total-cycles-"):
+				name := strings.TrimPrefix(k, "drm-total-cycles-")
+				e := busy[name]
+				e.total, _ = strconv.ParseUint(v, 10, 64)
+				busy[name] = e
 			case strings.HasPrefix(k, "drm-cycles-"), strings.HasPrefix(k, "drm-engine-") && !strings.HasPrefix(k, "drm-engine-capacity-"):
 				n, _ := strconv.ParseUint(strings.TrimSuffix(v, " ns"), 10, 64)
 				cycles += n
+				name := strings.TrimPrefix(strings.TrimPrefix(k, "drm-cycles-"), "drm-engine-")
+				e := busy[name]
+				e.used, e.nanoseconds = n, strings.HasSuffix(v, " ns")
+				busy[name] = e
 			}
 		}
 		f.Close()
@@ -246,6 +283,10 @@ func drmUse(proc string, byPCI map[string]string, out map[string]uint64) (work u
 			seen[key] = true
 			out[id] += vram
 			work += cycles
+			for name, e := range busy {
+				e.device = id
+				engines[key+"/"+name] = e
+			}
 		}
 	}
 	return work, nil

@@ -67,6 +67,9 @@ func ownerSignals() owner { return owner{ac: true, cool: true} }
 
 type pressureReading struct{}
 
+func readStalls() waits                      { return waits{} }
+func waitedForCPU() *float64                 { return nil }
+func swappedOut() uint64                     { return 0 }
 func openPressure() pressureReading          { return pressureReading{} }
 func (pressureReading) read(time.Time) bool  { return false }
 func allowSleep()                            {}

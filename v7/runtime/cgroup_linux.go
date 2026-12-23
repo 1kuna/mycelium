@@ -613,11 +613,28 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path)}
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path), wait: pressureSeconds(filepath.Join(g.path, "cpu.pressure"))}
 	if _, ok := st["kernel"]; !ok {
 		return u, fmt.Errorf("runtime: memory.stat has no kernel counter")
 	}
 	return u, nil
+}
+
+// pressureSeconds is how long some task of a cgroup has waited, from one of
+// its pressure files; nil where the kernel keeps none.
+func pressureSeconds(path string) *float64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	some, _, _ := strings.Cut(string(data), "\n")
+	_, total, ok := strings.Cut(some, "total=")
+	usec, err := strconv.ParseUint(total, 10, 64)
+	if !ok || err != nil {
+		return nil
+	}
+	seconds := float64(usec) / 1e6
+	return &seconds
 }
 
 // HostDiskBytes counts every byte moved on the host's physical disks.
@@ -634,12 +651,8 @@ func groupDisk(path string) *contract.DiskUse {
 		_, err := os.Stat("/sys/dev/block/" + dev + "/device")
 		return err == nil
 	})
-	pressure, _ := os.ReadFile(filepath.Join(path, "io.pressure"))
-	if some, _, ok := strings.Cut(string(pressure), "\n"); ok {
-		if _, total, ok := strings.Cut(some, "total="); ok {
-			usec, _ := strconv.ParseUint(total, 10, 64)
-			use.StallSeconds = float64(usec) / 1e6
-		}
+	if waited := pressureSeconds(filepath.Join(path, "io.pressure")); waited != nil {
+		use.StallSeconds = *waited
 	}
 	return use
 }

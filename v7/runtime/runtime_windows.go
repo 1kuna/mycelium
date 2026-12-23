@@ -492,3 +492,6 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 	}
 	return out
 }
+
+// DevicesBusy: no GPU counter is read on Windows itself.
+func DevicesBusy(context.Context, []contract.Device) map[string]float64 { return nil }

@@ -224,14 +224,19 @@ func (darwinHost) renumbers(bool) bool { return false }
 
 func (darwinHost) protectsPublicImages() bool { return true }
 
-type computeMemory struct{}
-
-func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
-
 func setOOMScore(int) error { return nil }
 
-func (darwinHost) devices(*plan, []int, computeMemory) (deviceUsage, error) {
-	return deviceUsage{}, nil // unified: phys_footprint already counts Metal memory
+// devices reports no memory of its own: phys_footprint already counts
+// Metal memory.
+func (darwinHost) devices(p *plan, pids []int, gpu computeMemory) (deviceUsage, error) {
+	if len(p.Devices) == 0 || !gpu.read {
+		return deviceUsage{}, nil
+	}
+	used := 0.0
+	for _, pid := range pids {
+		used += gpu.seconds[pid]
+	}
+	return deviceUsage{seconds: map[string]float64{p.Devices[0].ID: used}, work: uint64(used * 1e9), metered: true}, nil
 }
 
 func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {

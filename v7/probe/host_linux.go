@@ -331,6 +331,75 @@ func ownerSignals() owner {
 	return owner{idle: loginIdle(), ac: onMains(), cool: cool()}
 }
 
+// pressureTotals reads one /proc/pressure file: seconds some task, and every
+// task that could run, have waited since boot.
+func pressureTotals(resource string) (some, full *float64) {
+	data, err := os.ReadFile("/proc/pressure/" + resource)
+	if err != nil {
+		return nil, nil
+	}
+	for line := range strings.Lines(string(data)) {
+		kind, _, _ := strings.Cut(line, " ")
+		_, total, ok := strings.Cut(strings.TrimSpace(line), "total=")
+		usec, err := strconv.ParseUint(total, 10, 64)
+		if !ok || err != nil {
+			continue
+		}
+		seconds := float64(usec) / 1e6
+		if kind == "some" {
+			some = &seconds
+		} else {
+			full = &seconds
+		}
+	}
+	return some, full
+}
+
+func readStalls() waits {
+	var w waits
+	w.cpu, _ = pressureTotals("cpu")
+	w.memory, w.memoryFull = pressureTotals("memory")
+	w.disk, _ = pressureTotals("io")
+	return w
+}
+
+// waitedForCPU adds up the time every task spent ready to run without a
+// core, from the scheduler's own per-CPU counters.
+func waitedForCPU() *float64 {
+	data, err := os.ReadFile("/proc/schedstat")
+	if err != nil {
+		return nil
+	}
+	total, found := 0.0, false
+	for line := range strings.Lines(string(data)) {
+		if f := strings.Fields(line); len(f) >= 10 && strings.HasPrefix(f[0], "cpu") {
+			ns, err := strconv.ParseUint(f[8], 10, 64)
+			if err != nil {
+				return nil
+			}
+			total, found = total+float64(ns)/1e9, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &total
+}
+
+func swappedOut() uint64 {
+	data, err := os.ReadFile("/proc/vmstat")
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(data)) {
+		if v, ok := strings.CutPrefix(line, "pswpout "); ok {
+			pages, _ := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+			return pages * uint64(os.Getpagesize())
+		}
+	}
+	return 0
+}
+
 type pressureReading struct {
 	file  *os.File
 	until time.Time

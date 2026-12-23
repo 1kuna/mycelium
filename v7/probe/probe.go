@@ -36,6 +36,8 @@ type local struct {
 	lastAt   time.Time
 	owner    pauses
 	here     bool
+	sense    senses
+	swapped  uint64
 	pressure pressureReading
 }
 
@@ -130,6 +132,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
 	p.mu.Unlock()
+	activity := p.sense.devices(inv.Devices, runtime.DevicesBusy(ctx, inv.Devices), s)
 	pres := presence(p.cfg, inv.Chassis)
 	if pres.Personal {
 		s.LocalProcesses = ownerProcesses(ctx, attempts)
@@ -143,6 +146,9 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	p.lastAt = s.At
 	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
 	s.DiskBytes = diskBytes()
+	s.Waited = waitedForCPU()
+	s.Stalls = p.sense.stalls(readStalls(), s.At)
+	s.Devices = activity
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
 	for _, v := range s.Disk {
@@ -184,8 +190,14 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		if !unifiedCUDA {
 			ram.ReclaimableBytes = 0
 		}
+		s.Swapped = swappedOut()
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)
+		// Linux tasks also wait for memory while the kernel drops file
+		// cache with plenty left. Writing to swap at the same time means
+		// there is not. A macOS warning is a level and stands alone.
+		ram.Short = ram.OSWarning && (goruntime.GOOS != "linux" || p.swapped > 0 && s.Swapped > p.swapped)
+		p.swapped = s.Swapped
 		p.mu.Unlock()
 		ram.Pressure = noStartRoom(ram.OSWarning, unifiedCUDA)
 		s.Pools = append(s.Pools, ram)
