@@ -205,7 +205,7 @@ func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
 	if on["anygpu"] && own != "cpu" {
 		for _, k := range [][3]string{{"linux", "amd64", "xpu"}, {"linux", "arm64", "cuda"}, {"darwin", "arm64", "metal"}} {
 			if k[2] != own {
-				add(Form{Target: k, Muscle: "anygpu", Slow: slow["anygpu"], Ready: cold["anygpu"], Check: true, Share: shares(k[2]), AnyPin: on["unpin"]})
+				add(Form{Target: k, Muscle: "anygpu", Slow: cmp.Or(slow[own+">"+k[2]], slow["anygpu"]), Ready: cold["anygpu"], Check: true, Share: shares(k[2]), AnyPin: on["unpin"]})
 			}
 		}
 	}
