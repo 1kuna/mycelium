@@ -267,6 +267,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
+		if m := w.machine(a.Machine); laneFrom(m, a.Target) {
+			// Nothing built it ahead of the grant, where failures are paced.
+			holdRoute(j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
+				Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case qualificationRefusal:
 		j.Cause = cause
@@ -326,6 +331,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+detail)
 	}
+}
+
+func laneFrom(m *store.Machine, t contract.ExecutionTarget) bool {
+	lane, ok := m.Inventory.Lane(t)
+	return ok && lane.From != ""
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {

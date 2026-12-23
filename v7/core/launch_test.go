@@ -560,6 +560,38 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	}
 }
 
+// Another machine's environment is built after the grant. When that fails, the
+// retry is paced instead of being offered again at every check-in.
+func TestFailedBorrowedEnvironmentWaits(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	borrowed := inventory
+	borrowed.Lanes = []contract.ExecutionLane{{Kind: inventory.Kind, Sandbox: inventory.Sandbox, Tools: inventory.Tools, From: "donor"}}
+	in := func(r ...contract.AttemptReport) contract.CheckinReply {
+		return e.checkinInventory(e.clock.Now(), "m1", "s1", borrowed, r...)
+	}
+	e.submit(spec("x"))
+	in()
+	e.tick()
+	first := find(in(), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing first offer")
+	}
+	in(contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "environment", Class: "host",
+		Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticSetup}})
+	e.tick()
+	if again := find(in(), contract.ActStart); again != nil {
+		t.Fatalf("offered again at once: %+v", again.Ref)
+	}
+	e.clock.Advance(contract.EnvironmentRetryDelay)
+	in()
+	e.tick()
+	if find(in(), contract.ActStart) == nil {
+		t.Fatal("not tried again after the delay")
+	}
+}
+
 // A machine whose NAS mount is gone refuses the same job on every offer.
 // It waits out the retry delay while another machine takes the job.
 func TestRefusedStagingHoldsTheMachine(t *testing.T) {
