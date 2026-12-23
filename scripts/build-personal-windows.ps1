@@ -1,6 +1,5 @@
 param(
     [Parameter(Mandatory)][string] $Output,
-    [Parameter(Mandatory)][string] $Version,
     [string] $CertThumbprint
 )
 
@@ -23,15 +22,18 @@ function Sign-Artifact([string] $Path) {
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    # Windows replaces an installed copy only when this number grows, so it is
-    # the commit's time: year.month.minute of the month.
-    $at = [DateTimeOffset]::FromUnixTimeSeconds([long](git log -1 --format=%ct)).UtcDateTime
+    # The version the fleet deploy gives this commit (v7-deploy.py). Windows
+    # replaces an installed copy only when the installer's own number grows:
+    # year.month.minute of the month.
+    $commit = git rev-parse HEAD
+    $at = [DateTimeOffset]::FromUnixTimeSeconds([long](git show -s --format=%ct HEAD)).UtcDateTime
+    $version = 'v7.0.{0:yyyyMMddHHmmss}-g{1}' -f $at, $commit.Substring(0, 9)
     $installerVersion = '{0}.{1}.{2}' -f ($at.Year - 2000), $at.Month, ($at.Day * 1440 + $at.Hour * 60 + $at.Minute)
     New-Item -ItemType Directory -Path (Join-Path $stage 'payload') | Out-Null
     $payload = Join-Path $stage 'payload'
     Write-Host 'Publishing the Windows tray app'
     dotnet publish (Join-Path $project 'Mycelium.Windows.csproj') -c Release -r win-x64 --self-contained `
-        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
+        -p:Version=$installerVersion -p:InformationalVersion=$version -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
         --artifacts-path (Join-Path $stage 'obj') -o $payload
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
@@ -39,10 +41,10 @@ try {
     $env:GOWORK = 'off'
     $worker = Join-Path $payload 'myce.exe'
     Write-Host 'Building the Windows worker payload'
-    go build -trimpath -ldflags "-X main.version=$Version" -o $worker ./v7/cmd
+    go build -trimpath -ldflags "-X main.version=$version" -o $worker ./v7/cmd
     $env:GOOS = 'linux'
     Write-Host 'Building the Linux worker payload'
-    go build -trimpath -ldflags "-X main.version=$Version" -o (Join-Path $payload 'myce-linux-amd64') ./v7/cmd
+    go build -trimpath -ldflags "-X main.version=$version" -o (Join-Path $payload 'myce-linux-amd64') ./v7/cmd
     Sign-Artifact (Join-Path $payload 'Mycelium.exe')
     Sign-Artifact $worker
     $object = Join-Path $stage 'Mycelium.wixobj'
@@ -54,7 +56,8 @@ try {
     & (Join-Path $wix 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `
         -out $outputPath $object
     Sign-Artifact $outputPath
-    Get-FileHash -Algorithm SHA256 $outputPath
+    Get-FileHash -Algorithm SHA256 $outputPath | Out-Host
+    $version
 }
 finally {
     Pop-Location

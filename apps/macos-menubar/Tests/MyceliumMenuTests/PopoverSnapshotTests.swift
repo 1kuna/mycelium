@@ -72,6 +72,21 @@ struct PopoverSnapshotTests {
         #expect(stopping.size.height > off.size.height + 20)
     }
 
+    /// A ready update offers its one button; the other states only inform.
+    @Test(arguments: [false, true])
+    func updating(dark: Bool) throws {
+        var state = PopoverState.previewLending
+        state.update = .ready(notes: ["Finish jobs before Off ends", "Show what each job uses"])
+        let ready = try Self.render(state, dark: dark, name: "update-ready")
+        var off = PopoverState.previewOff
+        off.update = .behind
+        let behind = try Self.render(off, dark: dark, name: "update-behind")
+        off.update = .failed("The download is damaged.")
+        let failed = try Self.render(off, dark: dark, name: "update-failed")
+        #expect(ready.size.height > (try Self.render(.previewLending, dark: dark, name: "on")).size.height + 40)
+        #expect(Self.greenPixels(behind) == 0 && Self.greenPixels(failed) == 0)
+    }
+
     @Test(arguments: [false, true])
     func enrolling(dark: Bool) throws {
         let rep = try Self.render(EnrollmentView(code: .constant("K7QM-4XHT-9RWD"), folder: "~/Library/Application Support/Mycelium Worker Data",

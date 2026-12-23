@@ -22,7 +22,7 @@ From the repository root, on the signing Mac:
 ```sh
 swift test --package-path apps/macos-menubar
 python3 scripts/build-personal-mac.py --output /tmp/Mycelium-macOS-arm64.zip \
-  --version RELEASE --notary-profile PROFILE
+  --version RELEASE --build NUMBER --worker SIGNED_MYCE
 ```
 
 The builder uses the fleet Developer ID certificate. The app has its own

@@ -6,6 +6,8 @@ import Foundation
 public struct FleetStatus: Decodable, Sendable, Equatable {
     public var jobs: [Job]
     public var local: Local?
+    /// The version the fleet runs.
+    public var queueRelease: String?
 
     public struct Job: Decodable, Sendable, Equatable {
         public var id: String
@@ -44,17 +46,19 @@ public struct FleetStatus: Decodable, Sendable, Equatable {
         public var host: String?
     }
 
-    enum CodingKeys: String, CodingKey { case jobs, local }
+    enum CodingKeys: String, CodingKey { case jobs, local, queueRelease = "queue_release" }
 
-    public init(jobs: [Job] = [], local: Local? = nil) {
+    public init(jobs: [Job] = [], local: Local? = nil, queueRelease: String? = nil) {
         self.jobs = jobs
         self.local = local
+        self.queueRelease = queueRelease
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         jobs = try c.decodeIfPresent([Job].self, forKey: .jobs) ?? []
         local = try c.decodeIfPresent(Local.self, forKey: .local)
+        queueRelease = try c.decodeIfPresent(String.self, forKey: .queueRelease)
     }
 
     /// Jobs running on this Mac, oldest first. An installed Mac worker's name

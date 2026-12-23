@@ -21,12 +21,20 @@ public final class MenuModel {
     /// Whether a fleet answers on this network; nil until known.
     public private(set) var fleetNearby: Bool?
     public var location: String { service.location }
+    /// The version this app was built as, and the one its fleet runs.
+    public let release = AppRelease(Bundle.main.object(forInfoDictionaryKey: "MyceRelease") as? String)
+    public private(set) var fleetRelease: AppRelease?
+    /// Set by the updater, which also provides the two actions.
+    public var update: AppUpdate?
+    public var installUpdate: () -> Void = {}
+    public var lookForUpdate: () -> Void = {}
     private var pending: LendMode?
     private var stoppingNow = false
     private let service = WorkerService()
     private var counters: CounterSnapshot?
     private var loop: Task<Void, Never>?
     private var refreshing = false
+    private var statusAt = Date.distantPast
     private let laptop = UsageReader.isLaptop
 
     public var menuOpen = false {
@@ -49,7 +57,12 @@ public final class MenuModel {
 
     public var state: PopoverState {
         PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, stoppingNow: stoppingNow, usage: usage, history: history,
-                     jobs: jobs, now: .now, statusPage: statusPage, error: error)
+                     jobs: jobs, now: .now, statusPage: statusPage, error: error, update: update ?? (behind ? .behind : nil))
+    }
+
+    private var behind: Bool {
+        guard let release, let fleetRelease else { return false }
+        return release.isOlder(than: fleetRelease)
     }
 
     public func choose(_ mode: LendMode) {
@@ -141,10 +154,15 @@ public final class MenuModel {
             error = "Mycelium's worker stopped."
         }
         await sample()
-        if phase == .lending || phase == .stopping || menuOpen {
+        // While Off and closed, an occasional read still notices a new fleet version.
+        if phase == .lending || phase == .stopping || menuOpen || phase == .off && statusAt.timeIntervalSinceNow < -1800 {
+            statusAt = .now
             if let status = await service.status() {
                 jobs = phase == .off ? [] : status.localJobs()
                 statusPage = status.statusPage
+                let known = fleetRelease
+                fleetRelease = AppRelease(status.queueRelease) ?? known
+                if fleetRelease != known && behind { lookForUpdate() }
             } else {
                 jobs = []
                 statusPage = nil
