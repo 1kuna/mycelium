@@ -301,7 +301,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		return
 	}
 	if a.cause.Code == contract.CauseDiskHeadroom {
-		a.refusedDisk = diskRefusal(w.sample)
+		a.refusedDisk = diskRefusal(w.sample, nil)
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
@@ -1091,8 +1091,9 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-func diskRefusal(sample contract.Sample) *contract.DiskRetry {
+func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
+	reading.Need = files.RefusedNeed(err)
 	return &reading
 }
 
@@ -1110,7 +1111,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	var refusedRAM *contract.RAMRetry
 	if cause.Code == contract.CauseDiskHeadroom {
 		w.mu.Lock()
-		refusedDisk = diskRefusal(w.sample)
+		refusedDisk = diskRefusal(w.sample, err)
 		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {

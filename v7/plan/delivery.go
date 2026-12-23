@@ -73,7 +73,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 			continue
 		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
-			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
+			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.DiskRetries[m.ID].Need), false) {
 			return true
 		}
 	}

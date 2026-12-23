@@ -259,7 +259,7 @@ func (r *route) sizeHost() {
 	}
 	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
-		r.writes = setupDemand(r.j.v, *v, r.m.v, nil, 0)
+		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.DiskRetries[r.m.v.ID].Need)
 		r.scratch = clampBytes(r.writes.state)
 	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
@@ -307,10 +307,22 @@ func (p *pass) admit(template route) *route {
 	if r.ruled == "" && !r.diskPossible() {
 		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
 	}
+	retry, refused := r.j.v.DiskRetries[m.v.ID]
+	refused = refused && r.ruled == "" && r.block == nil && retry.Waiting(m.v.Sample)
+	if refused {
+		r.missing = nil
+	}
 	if !r.open() {
 		return r
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
+	if refused {
+		b := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
+		b.Clears = "a fresh worker sample shows more disk room"
+		b.Next = "wait for the worker to free idle files, or free room on its volume"
+		r.block, r.diskBlocked = &b, true
+		return r
+	}
 	if r.j.v.Spare {
 		if waiter := p.leaveRoom(r); waiter != "" {
 			by := p.soon(m)
@@ -452,13 +464,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			reason.Clears = "the retry delay passes, or the worker restarts"
 			reason.Next = "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"
 		}
-		r.block = &reason
-		return r
-	}
-	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		reason := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
-		reason.Clears = "a fresh worker sample shows more disk room"
-		reason.Next = "free room on the worker volume or wait for the sweep"
 		r.block = &reason
 		return r
 	}

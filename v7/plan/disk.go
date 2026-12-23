@@ -156,6 +156,19 @@ func (d diskRoom) additional(w diskDemand, id string) uint64 {
 	return n
 }
 
+// atLeast raises w to the room a refused write turned out to need.
+func (d diskRoom) atLeast(w diskDemand, need map[string]uint64) diskDemand {
+	for id, bytes := range need {
+		more := bytes - min(bytes, d.additional(w, id))
+		if id == d.state {
+			w.state = contract.AddBytes(w.state, more)
+		} else if id == d.cache {
+			w.cache = contract.AddBytes(w.cache, more)
+		}
+	}
+	return w
+}
+
 func (d diskRoom) fits(w diskDemand, ceiling bool) bool {
 	if d.state == "" || d.cache == "" {
 		return ceiling
@@ -251,6 +264,7 @@ func (p *pass) yieldDisk(r *route) bool {
 		}
 		return on.fits(r.writes, false)
 	})
+	ok = ok && key != "" // no build is in a refused launch's way when it seems to fit
 	if ok {
 		if p.out.Yields == nil {
 			p.out.Yields = map[string]string{}
@@ -272,7 +286,7 @@ func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machin
 		on.disk = m.diskCeil
 		return &on, uint64(need - m.disk)
 	}
-	demand := setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0)
+	demand := m.volumes.atLeast(setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Need)
 	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
 		return m, 0
 	}

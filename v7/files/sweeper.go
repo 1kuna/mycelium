@@ -16,6 +16,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
+	"mycelium/v7/localfs"
 )
 
 // sweeper is the one disk sweep per machine. The worker lends Mycelium
@@ -189,7 +190,24 @@ func ReservationRoom(err error, fallback uint64) uint64 {
 	return fallback
 }
 
-type noWriteRoom struct{ room uint64 }
+// RefusedNeed is the room a refused write needs on its volume, beyond other
+// writers', or nil for errors outside the sweeper.
+func RefusedNeed(err error) map[string]uint64 {
+	var refusal *noWriteRoom
+	if !errors.As(err, &refusal) {
+		return nil
+	}
+	id, err := localfs.Volume(refusal.path)
+	if err != nil {
+		return nil
+	}
+	return map[string]uint64{id: max(refusal.need, 1)}
+}
+
+type noWriteRoom struct {
+	path       string
+	room, need uint64
+}
 
 func (*noWriteRoom) Error() string { return ErrNoRoom.Error() }
 func (*noWriteRoom) Unwrap() error { return ErrNoRoom }
@@ -291,6 +309,12 @@ func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]ui
 	}
 	room, err := h.sweep.reserve(ctx, h.volume, extra)
 	if err != nil {
+		var refusal *noWriteRoom
+		if errors.As(err, &refusal) { // another try starts without the hold
+			h.sweep.spaceMu.Lock()
+			refusal.need = contract.AddBytes(refusal.need, h.reservation.receipt.Peak)
+			h.sweep.spaceMu.Unlock()
+		}
 		return err
 	}
 	h.sweep.spaceMu.Lock()
@@ -474,7 +498,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 	if reserve != nil {
 		bytes = reserve.receipt.Remaining
 	}
-	refusal := noWriteRoom{}
+	refusal := noWriteRoom{path: path, need: bytes}
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {

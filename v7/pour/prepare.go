@@ -26,7 +26,8 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			p.out.Environments[j.v.ID] = state
 			return
 		}
-		if r.never != "" || r.trial || r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
+		refused := r.block != nil && r.block.Code == contract.ReasonDiskHeadroom
+		if r.never != "" || r.trial || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
@@ -35,6 +36,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			if full == nil && r.missing != nil {
 				full = r
 			}
+			continue
+		}
+		if refused {
 			continue
 		}
 		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {

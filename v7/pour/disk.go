@@ -136,6 +136,19 @@ func (d disk) added(w writes, id string) uint64 {
 	return n
 }
 
+// atLeast raises w to the room a refused write turned out to need.
+func (d disk) atLeast(w writes, need map[string]uint64) writes {
+	for id, bytes := range need {
+		more := bytes - min(bytes, d.added(w, id))
+		if id == d.state {
+			w.state = contract.AddBytes(w.state, more)
+		} else if id == d.cache {
+			w.cache = contract.AddBytes(w.cache, more)
+		}
+	}
+	return w
+}
+
 // fits asks for room now, or with empty for room once everything else on
 // the machine is gone.
 func (d disk) fits(w writes, empty bool) bool {

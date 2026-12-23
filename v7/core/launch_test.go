@@ -2,6 +2,8 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -11,6 +13,8 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 )
@@ -755,5 +759,90 @@ func TestSidecarNotReadyTriesAgain(t *testing.T) {
 		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed", DetailCode: "sidecar_start_failed"}}))
 	if got := e.job(j.ID); got.State != contract.StateFailed {
 		t.Fatalf("a sidecar that can't be executed: %s", got.State)
+	}
+}
+
+type storeEntries struct{ entries []contract.CacheEntry }
+
+func (s *storeEntries) Entries() []contract.CacheEntry { return slices.Clone(s.entries) }
+
+func (s *storeEntries) Remove(_ context.Context, key string) error {
+	s.entries = slices.DeleteFunc(s.entries, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
+}
+
+// A launch refused for disk asks its worker for the room the write needed, not
+// only what its plan expected (#3972). It starts once other files can go, and
+// is not tried again while they can't.
+func TestRefusedLaunchAsksForRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = planner
+			e.reopen()
+			root := t.TempDir()
+			id, err := localfs.Volume(root)
+			must(t, err)
+			store, sweep := &storeEntries{}, files.NewSweeper(8*gib)
+			sweep.Register(store)
+			must(t, sweep.Trim(e.ctx, root, false))
+			reserve := func() error { return files.CheckHeadroom(e.ctx, sweep, root, 3*gib) }
+			sample := func() contract.Sample {
+				now := e.clock.Now()
+				return contract.Sample{At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
+					Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}
+			}
+			start := func(reports ...contract.AttemptReport) *contract.Directive {
+				t.Helper()
+				e.clock.Advance(time.Minute)
+				inv := inventory
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Sample: sample(), Attempts: reports})
+				must(t, err)
+				for _, need := range r.DiskNeed {
+					_ = files.CheckHeadroom(e.ctx, sweep, root, need) // the worker's maintenance pass
+				}
+				e.tick()
+				return find(r, contract.ActStart)
+			}
+			start()
+			s := spec("x")
+			s.Disk = &contract.DiskNeeds{MinScratchBytes: 2 * gib}
+			e.submit(s)
+			e.tick()
+			first := start()
+			if first == nil {
+				t.Fatal("no first launch")
+			}
+			for i := range 6 { // leaves the 2 GiB the plan expects
+				store.entries = append(store.entries, contract.CacheEntry{Key: fmt.Sprint("input/", i), Volume: root, Bytes: gib, InUse: true})
+			}
+			must(t, sweep.Trim(e.ctx, root, false))
+			refusal := reserve()
+			if !errors.Is(refusal, files.ErrNoRoom) {
+				t.Fatal(refusal)
+			}
+			retry := sample().DiskRetry("")
+			retry.Need = files.RefusedNeed(refusal)
+			reports := []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+				Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
+			for minute := range 60 {
+				if start(reports...) != nil {
+					t.Fatalf("tried again after %d minutes with the files still in use", minute)
+				}
+				reports = nil
+			}
+			for i := range store.entries {
+				store.entries[i].InUse = false
+			}
+			for range 5 {
+				if start() != nil {
+					must(t, reserve())
+					return
+				}
+			}
+			t.Fatal("still waiting for room its worker could free")
+		})
 	}
 }

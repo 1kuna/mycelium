@@ -4071,6 +4071,12 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
 	h.cycle()
 	awaitSweep(3 << 30)
+
+	// Files in use at that sweep can be idle a minute later.
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
+	h.cycle()
+	awaitSweep(3 << 30)
 }
 
 func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) {

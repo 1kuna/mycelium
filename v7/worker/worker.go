@@ -203,6 +203,7 @@ type worker struct {
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
+	diskAsked         time.Time         // last sweep for diskNeed
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchEvictions uint64
 	prefetchHint      string // coalesce an uninterrupted series of successful hints
@@ -1271,10 +1272,15 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 		}
 	}
 	w.mu.Lock()
-	same := maps.Equal(w.diskNeed, need)
+	// Files that were in use at the last sweep may be idle by now.
+	now := w.clock.Now()
+	due := !maps.Equal(w.diskNeed, need) || !now.Before(w.diskAsked.Add(time.Minute))
+	if due {
+		w.diskAsked = now
+	}
 	w.diskNeed = need
 	w.mu.Unlock()
-	if !same && len(need) > 0 {
+	if due && len(need) > 0 {
 		select {
 		case w.diskWake <- struct{}{}:
 		default:
