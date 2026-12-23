@@ -509,6 +509,8 @@ func (p *pass) begin(j *job, c choice) *hold {
 	m.setups--
 	j.start = h
 	p.starts = append(p.starts, h)
+	k := own{j.tier, j.v.Project}
+	p.runs[k], p.asked = append(p.runs[k], h), nil
 	p.count(j.v, 1)
 	return h
 }
@@ -520,6 +522,8 @@ func (p *pass) undo(h *hold) {
 	m.setups++
 	m.disk = m.base
 	p.starts = slices.DeleteFunc(p.starts, func(o *hold) bool { return o == h })
+	k := own{h.j.tier, h.j.v.Project}
+	p.runs[k] = slices.DeleteFunc(p.runs[k], func(o *hold) bool { return o == h })
 	for _, o := range p.starts {
 		if o.r.m == m {
 			m.disk = m.disk.spend(o.r.writes)

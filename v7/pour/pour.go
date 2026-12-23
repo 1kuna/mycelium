@@ -46,7 +46,10 @@ func (p *pass) pour() {
 			tier = tier[:n]
 		}
 		i += len(tier)
-		for _, j := range tier {
+		for k, j := range tier {
+			for l := p.longer(j, tier[k:]); l != nil && !j.placed; l = p.longer(j, tier[k:]) {
+				p.place(l)
+			}
 			// Work that made room for another job lets it have that room first.
 			if u := p.jobs[j.v.YieldTo]; u != nil && u.pos > j.pos && u.tier == j.tier && !u.placed && u.waits() {
 				p.place(u)
@@ -72,7 +75,16 @@ type pass struct {
 	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
 	stuck    map[string]stuck // shape -> why its last job found no room, until room appears
 	starts   []*hold
+	runs     map[own][]*hold // running work, and what this pass starts
+	longest  time.Duration   // of the waiting jobs whose time is known
+	asked    *job            // no job like it has to let a longer one pass, until something starts
 	out      contract.Plan
+}
+
+// own is the work a project has at one rank.
+type own struct {
+	tier    int
+	project string
 }
 
 type job struct {
@@ -106,7 +118,7 @@ type typical struct {
 
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
-		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
+		ended: map[string]bool{}, stuck: map[string]stuck{}, runs: map[own][]*hold{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
 		m := &s.Machines[i]
@@ -141,6 +153,14 @@ func newPass(s *contract.Snapshot) *pass {
 		p.machines = append(p.machines, m)
 		p.byID[m.v.ID] = m
 	}
+	for _, j := range p.jobs {
+		if j.on != nil {
+			k := own{j.tier, j.v.Project}
+			p.runs[k] = append(p.runs[k], j.on)
+		} else if j.waits() {
+			p.longest = max(p.longest, j.usual)
+		}
+	}
 	return p
 }
 
@@ -152,10 +172,6 @@ func (p *pass) next(v *contract.JobView) bool { return v.Ready || p.ended[v.Upst
 // been waiting for is due: the next step of work it has begun still goes
 // before work it has not. Another project's turn is still its own.
 func (p *pass) finishBegun() {
-	type own struct {
-		tier    int
-		project string
-	}
 	due := map[own]int{} // the earliest stage of those jobs
 	for _, j := range p.waiting {
 		k := own{j.tier, j.v.Project}
@@ -184,6 +200,55 @@ func (p *pass) finishBegun() {
 func compareRank(a, b *job) int {
 	return cmp.Or(cmp.Compare(a.tier, b.tier), falseFirst(!a.owed, !b.owed), cmp.Compare(a.usage, b.usage), strings.Compare(a.v.Project, b.v.Project),
 		cmp.Compare(b.v.Stage, a.v.Stage), compareDeadline(a.v.Deadline, b.v.Deadline), a.v.Queued.Compare(b.v.Queued), strings.Compare(a.v.ID, b.v.ID))
+}
+
+// longer is the longest job that should go before j, whose turn it is. Left
+// for last, a long job keeps one place busy after all others. So it goes once
+// the shorter work of its project ahead of it would be done, on the places it
+// leaves, before it is itself. None passes work queued longer before it than
+// it runs, or work whose room is due. rest is j and those behind it.
+func (p *pass) longer(j *job, rest []*job) *job {
+	line := func(l *job) bool {
+		return l.tier == j.tier && l.owed == j.owed && l.v.Project == j.v.Project && l.v.Stage == j.v.Stage && compareDeadline(l.v.Deadline, j.v.Deadline) == 0
+	}
+	if urgent(j) || p.asked != nil && line(p.asked) {
+		return nil
+	}
+	p.asked = j
+	var best *job
+	before, most := time.Duration(0), p.beside(j, p.longest, true) // what the work ahead takes, and where nothing can pass it
+	for _, l := range rest {
+		if before > most || !line(l) {
+			break
+		}
+		if l.placed || l.v.Reason != nil || !p.next(l.v) {
+			continue
+		}
+		if l.usual > max(p.lasts(j), p.lasts(cmp.Or(best, j))) && l.v.Queued.Add(-l.usual).Before(j.v.Queued) && before <= p.beside(j, l.usual, true) &&
+			(before <= p.beside(j, l.usual, false) || p.best(slices.DeleteFunc(p.roomy(l), worse), nil).r != nil) {
+			best = l
+		}
+		before += p.lasts(l)
+	}
+	return best
+}
+
+// beside is how much time other work of j's project gets, on the places where
+// such work runs now, before a job that takes this long is done. Unless room
+// is free, that job takes the first of them.
+func (p *pass) beside(j *job, takes time.Duration, free bool) (sum time.Duration) {
+	left := []time.Duration{}
+	for _, h := range p.runs[own{j.tier, j.v.Project}] {
+		left = append(left, max(0, h.end.Sub(p.now)))
+	}
+	if !free && len(left) > 0 {
+		slices.Sort(left)
+		takes, left = takes+left[0], left[1:]
+	}
+	for _, l := range left {
+		sum += max(0, takes-l)
+	}
+	return sum
 }
 
 func compareDeadline(a, b *time.Time) int {

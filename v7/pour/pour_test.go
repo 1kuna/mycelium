@@ -2999,3 +2999,54 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		})
 	}
 }
+
+// Two places, 100 minutes of short work, and an hour-long job submitted last.
+// Started last, it would end after 110 minutes. The short work keeps its turn
+// until the long job has to start, and with one place it always does.
+func TestLongWorkIsNotLeftForLast(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		boxes int
+		early time.Duration // how long before the long job the short work came
+		first int           // short jobs begun before it
+		took  time.Duration
+	}{
+		{"two places", 2, 0, 5, 80 * time.Minute},
+		{"one place", 1, 0, 10, 160 * time.Minute},
+		{"short work that waited longer than it runs", 2, 61 * time.Minute, 10, 110 * time.Minute},
+	} {
+		w := newWorld()
+		w.every = time.Minute
+		for i := range c.boxes {
+			w.machines = append(w.machines, box(fmt.Sprint("m", i), 1, 16, "linux"))
+		}
+		add := func(id string, run, early time.Duration) {
+			j := work(id, run, 1, 1, "linux")
+			j.v.Project = "p"
+			for _, m := range w.machines {
+				w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: run, Spread: time.Second, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
+			}
+			w.submit(j)
+			j.v.Queued = t0.Add(-early)
+		}
+		for i := range 10 {
+			add(fmt.Sprint("a", i), 10*time.Minute, c.early)
+		}
+		add("long", time.Hour, 0)
+		first := 0
+		for w.busy() && w.now.Sub(t0) < 5*time.Hour {
+			w.step(t, w.every)
+			if w.jobs["long"].on != nil && first == 0 {
+				for id, j := range w.jobs {
+					if id != "long" && (j.on != nil || j.ended) {
+						first++
+					}
+				}
+			}
+		}
+		if took := w.now.Sub(t0); took > c.took+10*time.Minute || first != c.first { // each start comes up to a step late
+			t.Errorf("%s: done after %v with %d short jobs before the long one, want %v and %d", c.name, took, first, c.took, c.first)
+		}
+	}
+}
