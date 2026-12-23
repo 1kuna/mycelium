@@ -32,6 +32,7 @@ import (
 	"mycelium/v7/install"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 )
 
 // version is this binary's release, set by the build (-X main.version).
@@ -409,6 +410,13 @@ func workerRole(args []string) error {
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
 		hc.Transport = contract.PinnedTransport(pin)
+	}
+	moved, err := worker.MovedTo(n.StateRoot)
+	if err != nil {
+		return err
+	}
+	if moved != "" {
+		hc.Transport = client.OnlyQueue(moved, hc.Transport)
 	}
 	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
 	if err != nil {

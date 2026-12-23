@@ -89,6 +89,8 @@ type Queue struct {
 	plan         contract.Plan
 	portAdvice   plan.PortAdvice
 	fleet        contract.FleetRelease
+	moved        *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following    map[string]follower // machines still sending that queue's numbered rounds
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call
 	fence        map[string]uint64 // file -> epoch of its last condemnation change
@@ -249,6 +251,10 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	if err := db.Read(q.load); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := q.checkImport(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -464,6 +470,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}
 	p.Revision = doc.Revision
 	q.policy, q.policyDoc = p, doc
+	if err := q.loadMove(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 		return err
 	}

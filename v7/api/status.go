@@ -287,6 +287,8 @@ func alertNext(a contract.Alert) string {
 	switch a.Code {
 	case "machine_silent":
 		return "check that " + a.Machine + " is up and its worker running"
+	case contract.AlertQueueMovePending:
+		return "install the queue's release on " + a.Machine
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":

@@ -15,10 +15,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// maxLogChunk bounds one log request body however long the worker was
-// offline; the spool sends the rest in order on the following requests.
-const maxLogChunk = 1 << 20
-
 // spool keeps an attempt's output on its own disk, in order, until the
 // queue has it. Offline, nothing is lost and memory doesn't grow; after a
 // worker restart the sent offset carries on from the file beside it.
@@ -136,7 +132,7 @@ func (s *spool) close() {
 	}
 }
 
-// next reads the unsent bytes, at most maxLogChunk, ending at a line break
+// next reads the unsent bytes, at most one span, ending at a line break
 // when a full chunk holds one. Caller holds s.send.
 func (s *spool) next() ([]byte, error) {
 	s.mu.Lock()
@@ -150,11 +146,11 @@ func (s *spool) next() ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, min(size-s.sent, maxLogChunk))
+	buf := make([]byte, min(size-s.sent, contract.LogSpanLimit))
 	if _, err := f.ReadAt(buf, s.sent); err != nil && err != io.EOF {
 		return nil, err
 	}
-	if len(buf) == maxLogChunk {
+	if len(buf) == contract.LogSpanLimit {
 		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 			buf = buf[:i+1]
 		}
@@ -183,22 +179,17 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		if err != nil || len(chunk) == 0 {
 			return err
 		}
-		entry := contract.LogChunk{Ref: a.ref}
-		if w.cfg.Cluster != "" {
-			chunk = chunk[:min(len(chunk), contract.LogSpanLimit)]
-			entry.Span = &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
-		} else {
-			entry.Text = string(chunk)
-		}
+		span := &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
+		entry := contract.LogChunk{Ref: a.ref, Span: span}
 		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session, Chunks: []contract.LogChunk{entry}}
 		next := s.sent + int64(len(chunk))
 		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
 			var refusal *contract.APIError
-			if entry.Span == nil || !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil {
+			if !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil {
 				return err
 			}
 			cursor := *refusal.LogOffset
-			if cursor < 0 || cursor > s.length()-s.base || cursor == entry.Span.Offset {
+			if cursor < 0 || cursor > s.length()-s.base || cursor == span.Offset {
 				return errors.New("log spool: invalid server offset")
 			}
 			next = s.base + cursor
