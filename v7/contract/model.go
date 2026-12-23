@@ -1119,12 +1119,9 @@ type MachineView struct {
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
-	Reserve      uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM  bool   // an immediate stop needs a newer memory reading
-	// Jobs of unknown size that ended here one after the other without
-	// trouble over memory, and when the last did.
-	Unsized     int       `json:"-"`
-	UnsizedLast time.Time `json:"-"`
+	Reserve      uint64       // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM  bool         // an immediate stop needs a newer memory reading
+	Unsized      []UnsizedRun `json:"-"` // the last jobs of unknown size that ended here
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -1135,6 +1132,14 @@ type MachineView struct {
 	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
 	BuildStaging       map[string]uint64
+}
+
+// UnsizedRun is one job that ended before anybody knew its size.
+type UnsizedRun struct {
+	Work       WorkKey
+	Start, End time.Time
+	RAM        uint64 // the most it was seen to use
+	Well, Over bool   // it ended by itself, or in trouble over memory
 }
 
 type RunningAttempt struct {
@@ -1572,7 +1577,7 @@ func ReplaceableBuild(tier int, builds map[string]int, active []string) string {
 }
 
 // YieldForDisk says whether a job of tier that lacks only disk on m would fit
-// once less urgent builds gave up what they have reserved and not yet written,
+// once less urgent builds gave up what they have reserved, written or not,
 // and which of them stops next. That is "" while the disk of those already
 // stopped is on its way. fits is asked with the bytes freed on each volume.
 func (m *MachineView) YieldForDisk(tier int, tiers map[string]int, fits func(freed map[string]uint64) bool) (key string, ok bool) {
@@ -1584,12 +1589,12 @@ func (m *MachineView) YieldForDisk(tier int, tiers map[string]int, fits func(fre
 			switch {
 			case !isBuild || w.Remaining == 0:
 			case !slices.Contains(active, build):
-				freed[v.ID] = AddBytes(freed[v.ID], w.Remaining)
+				freed[v.ID] = AddBytes(freed[v.ID], w.Peak)
 			default:
 				if held[build] == nil {
 					held[build] = map[string]uint64{}
 				}
-				held[build][v.ID] = AddBytes(held[build][v.ID], w.Remaining)
+				held[build][v.ID] = AddBytes(held[build][v.ID], w.Peak)
 			}
 		}
 	}

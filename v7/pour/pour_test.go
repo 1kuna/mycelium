@@ -292,8 +292,10 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			took := time.Duration(float64(j.run[j.on.Variant]) / w.fast(j.on.Machine))
 			w.seen[k] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 20, Cores: j.cores, SaveTime: contract.Unknown}
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[j.on.Variant]))] = [2]uint64{j.ram, j.card}
+			w.ran(j, false)
 			j.ended, j.on = true, nil
 		case j.on.Stopping && !w.now.Before(j.leaves):
+			w.ran(j, true)
 			if !j.v.Resumable {
 				w.thrown += w.now.Sub(j.on.StartedAt)
 				j.done = 0
@@ -302,6 +304,16 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 		}
 	}
 	return pl
+}
+
+// ran remembers how a job of unknown size that ended did, as the queue does.
+func (w *world) ran(j *truth, stopped bool) {
+	for i := range w.machines {
+		if m := &w.machines[i]; j.on.Guessed && m.ID == j.on.Machine {
+			m.Unsized = append(m.Unsized, contract.UnsizedRun{Work: j.v.Work, Start: j.on.StartedAt, End: w.now, RAM: j.foot(w.now.Sub(j.on.StartedAt)),
+				Well: !stopped, Over: stopped && j.on.StopFor == ""})
+		}
+	}
 }
 
 func (w *world) obey(pl contract.Plan) {
@@ -721,7 +733,11 @@ func TestProductionStartsAtOnce(t *testing.T) {
 		p.v.Class = "production"
 		p.v.Variants[0].FirstRunHost = m.Inventory.RAMBytes / 2
 		w.submit(p)
-		w.drive(t, "prod", time.Minute, nil)
+		for from := w.now; p.begun.IsZero(); { // the queue plans every second
+			if w.step(t, 5*time.Second); w.now.Sub(from) > 30*time.Second {
+				t.Fatalf("seed %d: production has not started after %v", seed, w.now.Sub(from))
+			}
+		}
 	})
 }
 
@@ -1388,7 +1404,7 @@ func TestGuessesLeaveALiveModelItsRoom(t *testing.T) {
 		for i := range 6 {
 			w.submit(work(fmt.Sprint("job", i), time.Hour, 1, 12, "linux"))
 		}
-		for range 3 {
+		for range 5 { // they join as those before them stay level
 			w.step(t, time.Minute)
 		}
 		n := 0
@@ -1650,7 +1666,7 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 		{"large, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, true, 150, 12},
 		{"large and all different, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, false, 150, 20},
 		{"small, nothing has run", false, 40, 3, 10 * time.Second, 2 * time.Second, false, 70, 0},
-		{"small, small ones ran before", true, 40, 3, 10 * time.Second, 2 * time.Second, false, 50, 0},
+		{"small, small ones ran before", true, 40, 3, 10 * time.Second, 2 * time.Second, false, 70, 0}, // other work says nothing about these
 	} {
 		w := newWorld(box("a", 10, 16, "darwin"))
 		w.every = 2 * time.Second
@@ -1689,6 +1705,231 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 		if most > 14*gb || took > time.Duration(c.within)*time.Second || w.stops > c.stops {
 			t.Errorf("%s: took %v with %d stops and %.1f GiB at most", c.name, took, w.stops, float64(most)/float64(gb))
 		}
+	}
+}
+
+// Jobs that turn out to take half the machine each, and that nobody sized,
+// share it with production. Whatever ran before, and however fast they grow,
+// they never take more than there is, never cost production its run, and keep
+// it waiting only for as long as one of them takes to leave.
+func TestUnknownWorkStaysInsideProductionsMachine(t *testing.T) {
+	t.Parallel()
+	for _, before := range []string{"nothing", "small work", "small work of its platform"} {
+		for _, climb := range []time.Duration{0, 20 * time.Second, 2 * time.Minute} {
+			for _, order := range []string{"first", "second", "never"} {
+				name := fmt.Sprintf("%s ran before, %v to grow, production comes %s", before, climb, order)
+				w := newWorld(box("a", 16, 62, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32)))
+				w.every = 5 * time.Second
+				w.machines[0].Allowance = w.every
+				switch before {
+				case "small work":
+					for i := range 10 {
+						s := work(fmt.Sprint("seen", i), time.Hour, 1, 1, "linux")
+						s.v.State = contract.StatePaused
+						w.submit(s)
+						w.peaks[fmt.Sprint(s.v.Work, "/", contract.VariantKey(s.v.Variants[0]))] = [2]uint64{gb, 0}
+						w.machines[0].Unsized = append(w.machines[0].Unsized, contract.UnsizedRun{Work: "small", Well: true, RAM: gb, Start: w.now.Add(-6 * time.Second), End: w.now})
+					}
+				case "small work of its platform":
+					w.median = gb
+				}
+				production := func() {
+					for i := range 2 {
+						w.production(fmt.Sprint("prod", i), 1, 30*time.Minute, true)
+					}
+				}
+				if order == "first" {
+					production()
+					w.step(t, w.every)
+				}
+				for i := range 8 {
+					j := work(fmt.Sprint("big", i), 10*time.Minute, 1, 30, "linux")
+					j.climbs, j.wakes = climb, time.Second
+					w.submit(j)
+				}
+				most, busy := uint64(0), 0
+				for k := range 240 {
+					if order == "second" && k == 3 {
+						production()
+					}
+					for _, x := range w.step(t, w.every).Stops {
+						if strings.HasPrefix(x.Ref.Job, "prod") {
+							t.Errorf("%s: production was stopped", name)
+						}
+					}
+					all := uint64(0)
+					for _, j := range w.jobs {
+						if j.on != nil {
+							all, busy = all+j.foot(w.now.Sub(j.on.StartedAt)), busy+1
+						}
+					}
+					most = max(most, all)
+				}
+				if most > 62*gb {
+					t.Errorf("%s: %.0f of 62 GiB in use", name, float64(most)/float64(gb))
+				}
+				if want := map[string]int{"first": 3, "second": 3, "never": 2}[order]; busy < want*230 { // all that fit
+					t.Errorf("%s: %.1f jobs run on average, want %d", name, float64(busy)/240, want)
+				}
+				for i := range 2 {
+					if late := w.waited[fmt.Sprint("prod", i)]; late > 2*w.every {
+						t.Errorf("%s: production waited %v", name, late)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Beside production, small work that ended well says nothing about other work
+// that came with it. Nor does one large job make all the small ones wait.
+func TestMixedUnknownWorkBesideProduction(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		jobs   int
+		run    time.Duration
+		large  func(i int) bool
+		within time.Duration
+	}{
+		"small ones first, then eight large ones": {20, 20 * time.Second, func(i int) bool { return i >= 12 }, 10 * time.Minute},
+		"one large among a hundred":               {100, time.Minute, func(i int) bool { return i == 3 }, 16 * time.Minute},
+	} {
+		w := newWorld(box("a", 16, 62, "linux"))
+		w.every, w.machines[0].Allowance = 3*time.Second, 3*time.Second
+		w.median = gb
+		w.production("prod", 1, 5*time.Hour, false)
+		w.step(t, time.Minute)
+		for i := range c.jobs {
+			j := work(fmt.Sprintf("j%03d", i), c.run, 1, 1, "linux")
+			if c.large(i) {
+				j.ram, j.wakes = 30*gb, time.Second
+			}
+			w.submit(j)
+		}
+		most, took := uint64(0), time.Duration(0)
+		for left := true; left && took <= c.within; took += w.every {
+			w.step(t, w.every)
+			all := uint64(0)
+			left = false
+			for id, j := range w.jobs {
+				if j.on != nil {
+					all += j.foot(w.now.Sub(j.on.StartedAt))
+				}
+				left = left || id != "prod" && !j.ended
+			}
+			most = max(most, all)
+		}
+		if most > 62*gb || took > c.within {
+			t.Errorf("%s: %v with %d of 62 GiB at most, want under %v", name, took, most/gb, c.within)
+		}
+	}
+}
+
+// What holds back work of unknown size is only what may still grow beside it.
+func TestUnknownWorkWaitsOnlyForNews(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		launching     bool
+		begins        time.Duration // the start of the other job of unknown size, from now
+		climbs        time.Duration
+		alone, beside int // jobs that start now, and with production there
+	}{
+		"it has only begun":                       {false, -time.Second, 0, 0, 0},
+		"it has stayed level":                     {false, -time.Minute, 0, 1, 1},
+		"it climbs, and only one reading says so": {false, -4 * time.Second, time.Minute, 0, 0},
+		"it climbs, and two say how fast":         {false, -7 * time.Second, time.Minute, 1, 1},
+		"its command begins about now":            {true, 0, 0, 0, 0},
+		"it will be in setup for a while":         {true, 10 * time.Minute, 0, 1, 1},
+		"its setup takes longer than usual":       {true, -10 * time.Minute, 0, 1, 0},
+	} {
+		for _, serves := range []bool{false, true} {
+			w := newWorld(box("a", 16, 64, "linux"))
+			w.every, w.machines[0].Allowance = time.Second, 3*time.Second
+			if serves {
+				w.production("prod", 1, time.Hour, false)
+				w.step(t, time.Minute)
+			}
+			other := work("other", time.Hour, 1, 1, "linux")
+			other.n, other.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "other", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Guessed: true,
+				Expected: map[string]uint64{"ram": gb}, StartedAt: w.now.Add(c.begins), LastSave: w.now}
+			if c.launching {
+				other.on.Launching, other.on.StartedAt, other.on.ForecastStart = true, w.now.Add(-20*time.Minute), w.now.Add(c.begins)
+			}
+			other.climbs = c.climbs
+			w.submit(other)
+			w.submit(work("new", time.Hour, 1, 1, "linux"))
+			want := c.alone
+			if serves {
+				want = c.beside
+			}
+			if pl := New().Plan(w.snapshot()); len(pl.Starts) != want {
+				t.Errorf("%s, beside production %t: %d start, want %d", name, serves, len(pl.Starts), want)
+			}
+		}
+	}
+
+	// One that got large says how large those that came with it may get. Beside
+	// production they wait until that much is free.
+	for name, c := range map[string]struct {
+		ram    uint64
+		ran    time.Duration // when it started, from when the new job came
+		starts int
+	}{
+		"large, and ran since":  {60, time.Minute, 0},
+		"small, and ran since":  {2, time.Minute, 1},
+		"large, but ran before": {60, -time.Hour, 1},
+	} {
+		w := newWorld(box("a", 16, 64, "linux"))
+		w.production("prod", 1, time.Hour, false)
+		w.step(t, time.Minute)
+		w.submit(work("new", time.Hour, 1, 1, "linux"))
+		at := w.jobs["new"].v.Queued.Add(c.ran)
+		w.now = w.now.Add(5 * time.Minute)
+		w.machines[0].Unsized = []contract.UnsizedRun{{Work: "other", Over: true, RAM: c.ram * gb, Start: at, End: at.Add(time.Minute)}}
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != c.starts {
+			t.Errorf("one was %s: %d start, want %d", name, len(pl.Starts), c.starts)
+		}
+		w.jobs["new"].v.Class = "production"
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 {
+			t.Errorf("one was %s: production of unknown size does not start", name)
+		}
+	}
+
+	// Nor does work of known size take the room that one there may yet need.
+	for large, want := range map[bool]int{true: 0, false: 1} {
+		w := newWorld(box("a", 16, 64, "linux"))
+		w.production("prod", 1, time.Hour, false)
+		w.submit(work("other", time.Hour, 1, 1, "linux"))
+		w.step(t, time.Minute)
+		if large {
+			w.machines[0].Unsized = []contract.UnsizedRun{{Work: "like it", Over: true, RAM: 40 * gb, Start: w.now.Add(-30 * time.Second), End: w.now}}
+		}
+		known := work("known", time.Hour, 1, 20, "linux")
+		w.peaks[fmt.Sprint(known.v.Work, "/", contract.VariantKey(known.v.Variants[0]))] = [2]uint64{known.ram, 0}
+		w.submit(known)
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != want {
+			t.Errorf("one like it got large %t: %d start beside it, want %d", large, len(pl.Starts), want)
+		}
+	}
+
+	// A place kept for later work of unknown size holds nobody back.
+	w := newWorld(box("a", 16, 64, "linux", gpu("xpu:0", "xpu", 32)))
+	w.machines[0].Allowance = 3 * time.Second
+	whole := func(id string, known bool) {
+		j := onGPU(work(id, time.Hour, 1, 8, "linux"), "xpu", 20)
+		j.v.Variants[0].Exclusive = true
+		if known {
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, j.card}
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: time.Hour, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
+		}
+		w.submit(j)
+		w.step(t, time.Minute)
+	}
+	whole("runs", true)
+	whole("later", false)
+	w.submit(work("small", time.Minute, 1, 1, "linux"))
+	if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 || pl.Starts[0].Job != "small" {
+		t.Errorf("%+v start beside a place kept for an hour from now, want the small one", pl.Starts)
 	}
 }
 
@@ -2165,8 +2406,7 @@ func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
 	for _, run := range []time.Duration{2 * time.Second, 4 * time.Second} {
 		w := newWorld(box("a", 20, 64, "linux"))
 		w.every = time.Second
-		m := &w.machines[0]
-		m.Allowance = 3 * time.Second
+		w.machines[0].Allowance = 3 * time.Second
 		small := func(i int) *truth {
 			j := work(fmt.Sprintf("j%03d", i), run, 1, 1, "linux")
 			j.ram, j.climbs = gb/5, run
@@ -2175,32 +2415,10 @@ func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
 		for i := range 300 {
 			w.submit(small(i))
 		}
-		// As the queue does: a job that ended counts, and teaches no size.
-		step := func() {
-			ended := map[string]bool{}
-			for id, j := range w.jobs {
-				ended[id] = j.ended
-			}
-			began := map[string]time.Time{}
-			for id, j := range w.jobs {
-				if j.on != nil {
-					began[id] = j.on.StartedAt
-				}
-			}
-			w.step(t, w.every)
-			clear(w.peaks)
-			for id, j := range w.jobs {
-				if j.ended && !ended[id] {
-					if began[id].Sub(m.UnsizedLast) > m.Allowance {
-						m.Unsized = 0
-					}
-					m.Unsized, m.UnsizedLast = m.Unsized+1, w.now
-				}
-			}
-		}
 		took := time.Duration(0)
 		for w.busy() && took < 20*time.Minute {
-			step()
+			w.step(t, w.every)
+			clear(w.peaks) // it fails, and teaches no size
 			took += w.every
 		}
 		if took > 100*time.Second {
@@ -2262,6 +2480,38 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
 				t.Errorf("the worker refuses what was started: %s", why)
 			}
+		}
+	}
+}
+
+// A job that keeps growing holds others back only by what it may take while
+// they run, however long it has grown. There is room for all of them here.
+func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {
+	t.Parallel()
+	for _, ram := range []uint64{3, 8} {
+		w := newWorld(box("a", 16, 62, "linux"))
+		w.every = 5 * time.Second
+		w.production("prod", 1, 5*time.Hour, false)
+		grower := work("grower", 4*time.Hour, 1, ram, "linux")
+		grower.climbs = 4 * time.Hour
+		w.submit(grower)
+		for range 2 {
+			w.step(t, time.Hour)
+		}
+		for i := range 60 {
+			w.submit(work(fmt.Sprint("small", i), 5*time.Minute, 1, 1, "linux"))
+		}
+		for range 28 * time.Minute / w.every { // 14 cores need 22, and the first few start one by one
+			w.step(t, w.every)
+		}
+		left := 0
+		for id, j := range w.jobs {
+			if strings.HasPrefix(id, "small") && !j.ended {
+				left++
+			}
+		}
+		if left > 0 || w.jobs["prod"].on == nil || w.jobs["grower"].on == nil {
+			t.Errorf("beside a job that grows to %d GiB, %d of 60 small jobs are left", ram, left)
 		}
 	}
 }

@@ -1247,7 +1247,8 @@ func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
 			})}})
 			h.cycle()
 			var r contract.AttemptResult
-			h.until(func() (ok bool) { r, ok = h.api.result(); return ok }, false)
+			// No check-in: an answered one would rightly let the command begin.
+			h.wait(func() (ok bool) { r, ok = h.api.result(); return ok }, false, func() {})
 			if _, err := os.Stat(ran); !os.IsNotExist(err) {
 				t.Errorf("the command ran after the sleep notice: %v", err)
 			}

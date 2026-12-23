@@ -168,3 +168,7 @@ lists supported scope and deferred work.
 
 [`examples/`](examples) has callers, scenarios and a starter extension, and
 [`env/`](env) has environment recipes.
+
+## License
+
+Mycelium is available under the [MIT License](LICENSE).
