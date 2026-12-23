@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -526,16 +527,71 @@ var discover = Discover
 // browseFor bounds the discovery a failed join address falls back to.
 var browseFor = 5 * time.Second
 
-// Advertise announces the queue's joining endpoint on the local network.
+// Advertise announces the queue's joining endpoint on the local network, and
+// again whenever this machine's addresses change: an announcement stays with
+// the network ports it began on, and computers look for a hub that moved.
 func Advertise(port int, fingerprint string) (stop func(), err error) {
 	host, _ := os.Hostname()
 	name := "mycelium-" + strings.TrimSuffix(host, ".local")
 	name = name[:min(len(name), 63)] // the longest name DNS can carry
-	s, err := zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
+	announce := func() (*zeroconf.Server, error) {
+		return zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
+	}
+	at := addresses()
+	s, err := announce()
 	if err != nil {
 		return nil, err
 	}
-	return s.Shutdown, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			select {
+			case <-ctx.Done():
+				if s != nil {
+					s.Shutdown()
+				}
+				return
+			case <-time.After(browseFor): // no computer looks for less long
+			}
+			now := addresses()
+			if now == at && s != nil || now == "" {
+				continue
+			}
+			if s != nil {
+				s.Shutdown()
+			}
+			if s, err = announce(); err != nil {
+				s = nil // tried again next time
+				continue
+			}
+			at = now
+		}
+	}()
+	return func() { cancel(); <-ended }, nil
+}
+
+// addresses is every network port here with its addresses.
+func addresses() string {
+	all, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var out []string
+	for _, i := range all {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		at, _ := i.Addrs()
+		for _, a := range at {
+			if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil { // IPv6 ones come and go by design
+				out = append(out, fmt.Sprint(i.Index, i.Name, a))
+			}
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, " ")
 }
 
 func writeFile(path string, data []byte, mode os.FileMode) error {
