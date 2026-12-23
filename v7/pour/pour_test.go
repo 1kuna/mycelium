@@ -881,6 +881,11 @@ func TestUnprovenFormsAreOnlyTried(t *testing.T) {
 	if len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref || len(pl.Trials) != 0 {
 		t.Fatalf("stops %+v, trials %+v", pl.Stops, pl.Trials)
 	}
+	// It does so too once its own job has finished and gone, and however soon it would end.
+	s.Jobs, s.Machines[1].Running[0].StartedAt = s.Jobs[len(s.Jobs)-1:], s.Now
+	if pl = New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref {
+		t.Fatalf("a trial nobody waits for keeps its room: %+v", pl.Reasons["real"])
+	}
 }
 
 func BenchmarkPlan(b *testing.B) {

@@ -225,8 +225,11 @@ func urgent(j *job) bool {
 // wants. But low work that starts over does so once: if every arrival could
 // send it back again it would never finish, and all of its time is lost.
 func (p *pass) atOnce(j *job, h *hold) bool {
-	if urgent(j) || h.a == nil || j.tier >= h.tier || j.v.Spare {
-		return urgent(j)
+	switch {
+	case urgent(j) || h.a != nil && h.a.Trial: // the trial's own job may have finished and gone
+		return true
+	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
+		return false
 	}
 	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Ref.Attempt <= 1 || h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
 }
