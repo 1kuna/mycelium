@@ -222,8 +222,8 @@ func (s *Store) Holdings() contract.HoldingsSummary { return s.index.Summary() }
 // Leaving hears that machine is about to leave the fleet, and says how many
 // files only it keeps so far.
 func (s *Store) Leaving(machine string) contract.LeavingReply {
-	only, known := s.index.leave(machine)
-	out := contract.LeavingReply{Known: known}
+	only, known, present := s.index.leave(machine)
+	out := contract.LeavingReply{Known: known, Present: present}
 	for _, ref := range only {
 		if s.cold != nil {
 			if f, _, _, err := s.cold.find(ref.SHA256, ref.SizeBytes); err == nil && f != nil {

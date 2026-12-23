@@ -670,6 +670,14 @@ func TestALeavingMachineHandsOverItsCopies(t *testing.T) {
 	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 0 {
 		t.Fatalf("b should keep it now: %+v", out)
 	}
+	f.kill("b")
+	f.kill("a")
+	if out := f.q.store.Leaving("a"); !out.Known || out.Present || out.Only != 1 {
+		t.Fatalf("a has gone with the only copy: %+v", out)
+	}
+	f.start("a")
+	f.start("b")
+	f.settle(nil)
 	if x.mayDrop(ref.SHA256, "b") {
 		t.Fatal("b could drop the last copy against a leaving machine")
 	}

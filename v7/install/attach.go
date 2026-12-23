@@ -249,8 +249,8 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string, n
 	}
 	id := match[0]
 	if !now && d.only != nil {
-		if n := d.only(id).Only; n > 0 {
-			apiError(w, 409, codeOnlyCopies, onlyCopies(n))
+		if left := d.only(id); left.Present && left.Only > 0 {
+			apiError(w, 409, codeOnlyCopies, onlyCopies(left.Only))
 			return
 		}
 	}
