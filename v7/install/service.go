@@ -1,9 +1,11 @@
 package install
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -33,6 +35,52 @@ func workerUnitCmd(ctx context.Context, l Layout, dry bool, stdout io.Writer) er
 		return err
 	}
 	return s.applyUnit(ctx)
+}
+
+// keepRunningText has systemd always start the service again, a little later
+// each time. Its default gives up for good after five quick failures. It is a
+// drop-in so a running install gains it without its unit changing under it.
+const keepRunningText = `# Written by Mycelium.
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=on-failure
+RestartSec=1
+RestartSteps=4
+RestartMaxDelaySec=15
+`
+
+func (l Layout) keepRunningFile() string {
+	return filepath.Join(l.Unit()+".d", "10-keep-running.conf")
+}
+
+// KeepRunning gives an installed role's service the current restart rule. Each
+// role applies it as it starts, before anything that could fail, so an update
+// carries it to every install. launchd needs none: it never gives up on a job.
+func KeepRunning(ctx context.Context, role, config, exe string) error {
+	l, err := localLayout("", role)
+	if err != nil || l.OS != "linux" || cmp.Or(config, l.Config()) != l.Config() || exe != l.Binary() {
+		return nil
+	}
+	if _, err := os.Stat(l.Unit()); err != nil {
+		return nil // nothing installed here starts this process
+	}
+	changed, err := l.writeKeepRunning()
+	if err != nil || !changed {
+		return err
+	}
+	return Service(ctx, "systemctl", "--user", "daemon-reload")
+}
+
+func (l Layout) writeKeepRunning() (changed bool, err error) {
+	if l.OS != "linux" {
+		return false, nil
+	}
+	if got, err := os.ReadFile(l.keepRunningFile()); err == nil && string(got) == keepRunningText {
+		return false, nil
+	}
+	return true, writeFile(l.keepRunningFile(), []byte(keepRunningText), 0o644)
 }
 
 // WorkerService says whether the installed unit is the one this release

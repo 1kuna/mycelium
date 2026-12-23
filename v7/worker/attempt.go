@@ -150,6 +150,9 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+// stuck reports a killed setup step that only the kernel still holds.
+func (a *attempt) stuck() bool { return a.cleanupPending != nil && a.cleanupPending.Stuck() }
+
 // tree is the process tree whose memory a probe charges to the attempt: its
 // command, or the setup step running before it.
 func (a *attempt) tree() contract.Process {

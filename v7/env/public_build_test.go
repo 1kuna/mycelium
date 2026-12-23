@@ -130,8 +130,11 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
 	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
 	reopened := newCacheWithClock(cache.root, nil, run, contract.SystemClock{})
-	if err := reopened.RecoverBuilds(t.Context()); err != nil {
-		t.Fatal(err)
+	if reopened.RecoverBuilds(t.Context()); reopened.public.buildStage(req.Recipe.Key) == stage {
+		t.Fatal("a new build would use a folder that is still being cleared")
+	}
+	for deadline := time.Now().Add(10 * time.Second); reopened.public.buildStage(req.Recipe.Key) != stage && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
 	}
 	if _, err := os.Stat(stage); !os.IsNotExist(err) || len(run.adopted) != 1 {
 		t.Fatalf("startup left build state: stat=%v adopted=%d", err, len(run.adopted))
@@ -1293,4 +1296,30 @@ func TestFailedOrdinaryBuildKeepsWheelImageReason(t *testing.T) {
 	if !attemptedImage || !errors.Is(err, ordinaryErr) || act.ViewReason != "verified wheel preparation failed. Check the attempt log" {
 		t.Fatalf("tried image = %t, ordinary build error = %v, view reason = %q", attemptedImage, err, act.ViewReason)
 	}
+}
+
+// A stat of a build disk whose server has stalled never returns, so the
+// clear-up can't report itself. The worker still says what it waits for.
+func TestLeftoverOnAStalledDiskIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+		stage := filepath.Join(c.public.root, publicBuilds, strings.Repeat("a", 64))
+		done := c.public.leaveBehind(stage)
+		answers := make(chan struct{})
+		go func() {
+			if c.public.recoverStage(t.Context(), stage, func(context.Context) error { <-answers; return nil }) {
+				done()
+			}
+		}()
+		time.Sleep(2 * leftoverRetry)
+		synctest.Wait()
+		if l := c.Leftovers(); len(l) != 1 || l[0].Reason == "" {
+			t.Fatalf("a stalled leftover is not reported: %+v", l)
+		}
+		close(answers)
+		synctest.Wait()
+		if l := c.Leftovers(); len(l) != 0 {
+			t.Fatalf("a cleared leftover is still reported: %+v", l)
+		}
+	})
 }
