@@ -309,7 +309,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		proc.exits = stream
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
-		_, err := io.WriteString(hold, goAhead)
+		_, err := io.WriteString(hold, goLine(s.StartDeadline()))
 		return err
 	}); err != nil {
 		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))

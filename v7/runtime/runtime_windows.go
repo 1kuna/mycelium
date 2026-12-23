@@ -218,7 +218,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("resume Windows launcher: %w", err))
 	}
 	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
-		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer, startDeadline: s.StartDeadline,
 	}, func() error {
 		return s.ReleaseSupervisor(p.custody, nil)
 	})

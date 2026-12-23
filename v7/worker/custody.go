@@ -57,6 +57,18 @@ type record struct {
 	LogBase     int64                   `json:"log_base,omitempty"`
 	Result      *contract.AttemptResult `json:"result,omitempty"`       // set once settled, before delivery
 	ExitReceipt string                  `json:"exit_receipt,omitempty"` // runtime record to collect after journaling Result
+	// Stopped is set at exit when Mycelium had stopped the tree. The runtime
+	// keeps the exit but not why, and the result can wait on the queue past
+	// this worker's end.
+	Stopped *stopped `json:"stopped,omitempty"`
+}
+
+// stopped is what a stop makes of the attempt it ended.
+type stopped struct {
+	Kind    contract.StopCause          `json:"kind"`
+	Outcome contract.Outcome            `json:"outcome"`
+	Cause   *contract.Cause             `json:"cause"`
+	Memory  *contract.MemoryStopReading `json:"memory,omitempty"`
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }

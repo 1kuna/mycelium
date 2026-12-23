@@ -498,7 +498,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 		})
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {
+		if ctx.Err() != nil && !IsInstallerExit(err) && !hostRefusal(err) {
 			return context.Cause(ctx)
 		}
 		return installerFailure(r.Key, err, output, lock, version)
@@ -685,7 +685,7 @@ func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, lo
 }
 
 func publicStep(message string, err error, ctx context.Context) error {
-	if buildResourceRefusal(err) {
+	if hostRefusal(err) {
 		return err
 	}
 	if cause := context.Cause(ctx); cause != nil && !IsInstallerExit(err) {
