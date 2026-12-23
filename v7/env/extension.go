@@ -73,7 +73,7 @@ func Register(in contract.Extension) (contract.Extension, error) {
 			v.Environments[name] = r
 		}
 	}
-	x.SandboxDefault, x.ProductionParityRequired = true, true
+	x.SandboxDefault, x.ProductionParityRequired = true, len(x.Variants) > 1
 	return x, nil
 }
 

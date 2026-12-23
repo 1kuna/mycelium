@@ -1280,6 +1280,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			}
 			target := register(2)
 			active := register(1)
+			must(t, e.q.SetParity(t.Context(), contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}, false))
 			s := spec()
 			s.Extension = "shared@2"
 			s.Class, s.JobPriority = "production", "urgent"
@@ -1460,6 +1461,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		_, err := e.q.AddExtension(t.Context(), bundle)
 		must(t, err)
 		key := e.q.exts[e.q.latestExt["shared"]].Variants[0].Environments["one"].Key
+		must(t, e.q.SetParity(t.Context(), contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}, false))
 		var jobs []string
 		for i := range n {
 			s := spec(fmt.Sprintf("waiting-%d", i))

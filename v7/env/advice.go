@@ -437,7 +437,7 @@ func extensionFor(s contract.Spec, recipe *contract.Extension, v contract.View) 
 			// The client can strip source files for preview. Apply the same
 			// rule as registration even when it omitted the derived flag.
 			x := *recipe
-			x.ProductionParityRequired = true
+			x.ProductionParityRequired = x.ProductionParityRequired || len(x.Variants) > 1
 			return &x
 		}
 		if x, err := Register(*recipe); err == nil {

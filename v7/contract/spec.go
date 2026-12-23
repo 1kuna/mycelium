@@ -474,7 +474,8 @@ type Extension struct {
 	Files              map[string][]byte                       `json:"files,omitempty" yaml:"-"`
 	FilesRef           *FileRef                                `json:"files_ref,omitempty" yaml:"-"`
 	Digest             string                                  `json:"digest" yaml:"-"`
-	// Always true now. Kept because stored extensions are decoded strictly.
+	// ProductionParityRequired no longer decides anything. It stays because
+	// changing a stored extension would change how recorded commands replay.
 	ProductionParityRequired bool `json:"production_parity_required,omitempty" yaml:"-"`
 }
 
