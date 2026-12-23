@@ -3,6 +3,30 @@
 `myce status` shows current work, machines, holds and health. For one job:
 `myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`.
 
+<a id="watching-it-work"></a>
+
+## Watching it work
+
+`myce watch` opens a live picture of every computer as one body. Each cell is a
+computer, sized by its processor cores and filled to how busy they are, with a
+ring for memory and a small cell for graphics. Every dot inside a cell is a job.
+You see work arrive, get a place, move and finish, and the whole grow or heal
+as computers come and go. Below it the same facts are plain lists, with why
+anything waits. It only looks: it can't change anything.
+
+- `--phone` lets a phone on your network open it too. Anyone with the printed
+  address can look while the command runs.
+- `--no-open` prints the address without opening a browser.
+- Names start hidden, since they can say whose work it is. **Show names** on the
+  page turns them on until you close it.
+
+This is the queue's web page: it is served at `/` (user `myce`, password the
+fleet token) and draws `/api/watch`. The queue notes its state for it at least
+once a second, so looking never takes the queue's lock.
+A reading nobody takes is shown as not measured, never guessed. The comparison
+with one computer uses finished runs only, and credits the quickest computer
+with the most jobs it ever ran at once. Its history starts when the queue does.
+
 <a id="reading-myce-status"></a>
 
 ## Reading `myce status`
@@ -17,8 +41,6 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
 - The first two lines summarize the fleet. The first is the state (`ok` or `attention`),
   the counts of running, waiting and paused jobs and available hyphae, and
   the first thing that needs someone; the second is `next:` and its action.
-  The queue's web page at `/` shows each machine and job from the same
-  document, plus seven-day usage charts when opened with `?sections=usage`.
 - Waiting reasons come from one published fleet plan, the plan that makes
   offers, solved for the last committed state. Default, filtered and detailed
   status, `myce wait`, run and history print the same reason and next action.
