@@ -635,7 +635,6 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 
-// AlertQueueMovePending: a machine was told to follow a move and has not.
 const AlertQueueMovePending = "queue_move_pending"
 
 type Alert struct {

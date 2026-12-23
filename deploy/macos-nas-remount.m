@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <os/log.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,15 +27,16 @@ enum {
     retryLimit = 2,
     retryWindow = 15 * 60,
     retryBackoff = 2 * 60,
+    nameWait = 50, // launchd starts the next run after a minute
 };
 
 static const char *const authHold = "auth-hold";
 static const char *const refusedMount = "refused-mount";
-static const char *const networkRetry = "network-retry";
+static const char *const networkRetry = "network-retry"; // every unfinished attempt
 
 typedef struct {
     int64_t windowStart;
-    int64_t lastFailure;
+    int64_t lastAttempt;
     int64_t attempts;
 } RetryState;
 
@@ -130,13 +132,6 @@ static BOOL missingDefaultTarget(NSString *point) {
     return missing;
 }
 
-static BOOL holdAtPath(int directory, int hold) {
-    struct stat byFD, byPath;
-    return fstat(hold, &byFD) == 0 &&
-           fstatat(directory, authHold, &byPath, AT_SYMLINK_NOFOLLOW) == 0 &&
-           S_ISREG(byPath.st_mode) && sameNode(byFD, byPath);
-}
-
 static BOOL recoveryDirectoryAtPath(int directory, const char *path) {
     struct stat info;
     return fstat(directory, &info) == 0 && (info.st_mode & 07777) == 0700 && directoryAtPath(directory, path);
@@ -170,7 +165,7 @@ static int checkRetryBudget(int directory, RetryState *retry) {
     BOOL valid = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
                  info.st_size == sizeof(*retry) && read(fd, retry, sizeof(*retry)) == sizeof(*retry);
     close(fd);
-    if (!valid || retry->windowStart <= 0 || retry->lastFailure < retry->windowStart ||
+    if (!valid || retry->windowStart <= 0 || retry->lastAttempt < retry->windowStart ||
         retry->attempts < 1 || retry->attempts > retryLimit) {
         return EX_CANTCREAT;
     }
@@ -178,62 +173,88 @@ static int checkRetryBudget(int directory, RetryState *retry) {
     if (now <= 0) {
         return EX_CANTCREAT;
     }
-    if (now - retry->lastFailure < retryBackoff ||
+    if (now - retry->lastAttempt < retryBackoff ||
         (now - retry->windowStart < retryWindow && retry->attempts == retryLimit)) {
-        os_log(OS_LOG_DEFAULT, "Mycelium NAS remount deferred by network retry budget");
+        os_log(OS_LOG_DEFAULT, "Mycelium NAS remount deferred by retry budget");
         return EX_TEMPFAIL;
     }
     return EX_OK;
 }
 
-static BOOL recordNetworkFailure(int directory, RetryState retry, int result) {
+// recordAttempt spends the budget before NetFS can authenticate, so a helper
+// that is stopped partway still counts the attempt. The rename keeps a power
+// cut from leaving half a record.
+static BOOL recordAttempt(int directory, RetryState retry) {
+    static const char *const next = "network-retry.next";
     time_t now = time(NULL);
-    if (now <= 0 || now < retry.lastFailure) {
+    if (now <= 0 || now < retry.lastAttempt) {
         return NO;
     }
     if (retry.attempts == 0 || now - retry.windowStart >= retryWindow) {
         retry = (RetryState){.windowStart = now};
     }
-    retry.lastFailure = now;
+    retry.lastAttempt = now;
     retry.attempts++;
-    int fd = openat(directory, networkRetry, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = openat(directory, next, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         return NO;
     }
-    // The synced attempt hold stays in place if this record cannot be saved.
-    BOOL saved = write(fd, &retry, sizeof(retry)) == sizeof(retry) && syncState(fd, directory);
+    BOOL saved = write(fd, &retry, sizeof(retry)) == sizeof(retry) && fsync(fd) == 0 &&
+                 renameat(directory, next, directory, networkRetry) == 0 && syncState(fd, directory);
     close(fd);
-    if (saved) {
-        os_log(OS_LOG_DEFAULT, "Mycelium NAS remount NetFS status %{public}d used network retry budget %{public}lld/%{public}d",
-               result, (long long)retry.attempts, retryLimit);
-    }
     return saved;
 }
 
-// NetFS returns a status without the SMB phase. With an unchanged, valid saved
-// credential a transport error is not a rejected login, so transport errors
-// retry automatically, bounded by the per-window budget and backoff. A lost
-// rejection reply can surface as a transport error, so the budget (not the
-// errno) bounds failed logins; rejected or unknown results hold.
-static BOOL networkError(int status) {
+static BOOL writeHold(int directory, const char *name) {
+    int fd = openat(directory, name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return NO;
+    }
+    BOOL saved = syncState(fd, directory);
+    close(fd);
+    return saved;
+}
+
+// The NAS answered and refused this login, so another try could lock the
+// account. Any other result retries within the budget, which also bounds
+// logins whose rejection was lost on the way back.
+static BOOL loginRejected(int status) {
     switch (status) {
-        case ENETDOWN:
-        case ENETUNREACH:
-        case EHOSTDOWN:
-        case EHOSTUNREACH:
-        case ECONNREFUSED:
-        case ENOTCONN:
-        case ENETRESET:
-        case ECONNABORTED:
-        case EPIPE:
-        case ETIMEDOUT:
+        case EAUTH:
+        case ENEEDAUTH:
+        case EACCES:
+        case EPERM:
+        case ENETFSPWDNEEDSCHANGE:
+        case ENETFSPWDPOLICY:
+        case ENETFSACCOUNTRESTRICTED:
+        case ENETFSNOSHARESAVAIL:
+        case ENETFSNOAUTHMECHSUPP:
             return YES;
         default:
             return NO;
     }
 }
 
-static int mountShare(NSURL *url, NSString *point, const char *source, DIR *target, int *netfsStatus) {
+// Login starts this helper before Wi-Fi is up. Only the name is looked up:
+// macOS blocks a connection from a program without Local Network permission,
+// while NetFS connects through a system service that has it.
+static BOOL waitForName(NSString *host) {
+    for (time_t end = time(NULL) + nameWait;;) {
+        struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *found = NULL;
+        int result = getaddrinfo(host.UTF8String, NULL, &hints, &found);
+        if (result == 0) {
+            freeaddrinfo(found);
+            return YES;
+        }
+        if (time(NULL) >= end) {
+            os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount cannot find the NAS: %{public}s", gai_strerror(result));
+            return NO;
+        }
+        sleep(1);
+    }
+}
+
+static int mountShare(NSURL *url, NSString *point, const char *source, DIR *target) {
     const char *path = point.fileSystemRepresentation;
     // NetAuth can reuse the saved login in this GUI session. Supply no password
     // and request no authentication UI.
@@ -252,7 +273,6 @@ static int mountShare(NSURL *url, NSString *point, const char *source, DIR *targ
                                   (__bridge CFURLRef)mountURL,
                                   NULL, NULL, (__bridge CFMutableDictionaryRef)session,
                                   (__bridge CFMutableDictionaryRef)options, &mounted);
-    *netfsStatus = result;
     CFIndex count = mounted == NULL ? 0 : CFArrayGetCount(mounted);
     BOOL exactPath = count == 1 && CFEqual(CFArrayGetValueAtIndex(mounted, 0), (__bridge CFStringRef)point);
     if (mounted != NULL) {
@@ -280,76 +300,49 @@ static int mountShare(NSURL *url, NSString *point, const char *source, DIR *targ
         return exitRefusedMount;
     }
     os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount failed, NetFS status %{public}d", result);
-    return EX_NOPERM;
+    return loginRejected(result) ? EX_NOPERM : EX_TEMPFAIL;
 }
 
-static int mountWithHold(NSURL *url, NSString *point, const char *source, DIR *target,
-                         int directory, const char *directoryPath) {
+static int attemptMount(NSURL *url, NSString *point, const char *source, DIR *target,
+                        int directory, const char *directoryPath) {
     RetryState retry = {0};
     int status = checkRetryBudget(directory, &retry);
     if (status != EX_OK) {
         return status;
     }
-
-    int hold = openat(directory, authHold, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (hold < 0) {
-        return errno == EEXIST ? EX_NOPERM : EX_CANTCREAT;
+    if (!waitForName(url.host)) {
+        return EX_NOHOST;
     }
 
-    // A stopped process or any uncertain outcome leaves an attempt hold.
-    // Persist the file and the directory entry before NetFS can authenticate.
-    BOOL called = NO;
-    int netfsStatus = 0;
-    status = EX_CANTCREAT;
-    if (syncState(hold, directory)) {
-        const char *path = point.fileSystemRepresentation;
-        status = checkMount(path, source);
-        if (status == EX_UNAVAILABLE) {
-            BOOL validTarget = target == NULL ? missingDefaultTarget(point) :
-                               emptyDirectory(target) && directoryAtPath(dirfd(target), path);
-            if (!validTarget) {
-                status = EX_CONFIG;
-            } else if (!holdAtPath(directory, hold)) {
-                status = EX_CANTCREAT;
-            } else if (!recoveryDirectoryAtPath(directory, directoryPath)) {
-                status = exitStateMismatch;
-            } else {
-                called = YES;
-                status = mountShare(url, point, source, target, &netfsStatus);
-            }
-        }
+    const char *path = point.fileSystemRepresentation;
+    status = checkMount(path, source);
+    if (status != EX_UNAVAILABLE) {
+        return status;
     }
-
-    if (!called) {
-        os_log(OS_LOG_DEFAULT, "Mycelium NAS remount skipped NetFS before call, helper status %{public}d", status);
-    } else if (status == exitRefusedMount) {
-        // A rename keeps either the durable attempt hold or the refusal
-        // visible. A later exact mount cannot clear either record.
-        if (!holdAtPath(directory, hold) || renameat(directory, authHold, directory, refusedMount) != 0 ||
-            fsync(directory) != 0 || fcntl(hold, F_FULLFSYNC) != 0) {
-            status = EX_CANTCREAT;
-        }
+    if (target == NULL ? !missingDefaultTarget(point) :
+                         !emptyDirectory(target) || !directoryAtPath(dirfd(target), path)) {
+        return EX_CONFIG;
     }
-    BOOL transient = NO;
-    if (called && networkError(netfsStatus)) {
-        if (!recordNetworkFailure(directory, retry, netfsStatus)) {
-            status = EX_CANTCREAT;
-        } else if (status == EX_NOPERM) {
-            transient = YES;
-            status = EX_TEMPFAIL;
-        }
-    }
-
-    if (!called || status == EX_OK || transient) {
-        if (!holdAtPath(directory, hold) || unlinkat(directory, authHold, 0) != 0 || fsync(directory) != 0) {
-            status = EX_CANTCREAT;
-        }
-    }
-    close(hold);
     if (!recoveryDirectoryAtPath(directory, directoryPath)) {
         return exitStateMismatch;
     }
-    if (called && status == EX_OK) {
+    if (!recordAttempt(directory, retry)) {
+        return EX_CANTCREAT;
+    }
+
+    status = mountShare(url, point, source, target);
+    BOOL saved = status == EX_OK || status == EX_TEMPFAIL ||
+                 writeHold(directory, status == EX_NOPERM ? authHold : refusedMount);
+    if (saved && status != EX_TEMPFAIL) {
+        saved = unlinkat(directory, networkRetry, 0) == 0 && fsync(directory) == 0;
+    }
+    if (!recoveryDirectoryAtPath(directory, directoryPath)) {
+        return exitStateMismatch;
+    }
+    if (!saved) {
+        return EX_CANTCREAT;
+    }
+    if (status == EX_OK) {
         os_log(OS_LOG_DEFAULT, "Mycelium NAS remount restored the expected SMB volume");
     }
     return status;
@@ -448,7 +441,7 @@ static int checkOrMount(NSURL *url, NSString *point, const char *source, const c
     }
     status = EX_CONFIG;
     if (target == NULL ? missingDefaultTarget(point) : emptyDirectory(target)) {
-        status = checkOnly ? EX_UNAVAILABLE : mountWithHold(url, point, source, target, directory, directoryPath);
+        status = checkOnly ? EX_UNAVAILABLE : attemptMount(url, point, source, target, directory, directoryPath);
     } else {
         os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount refused the target directory");
     }
@@ -512,7 +505,7 @@ int main(int argc, const char *argv[]) {
                 os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount recovery directory identity or mode mismatch");
                 break;
             case EX_NOPERM:
-                os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount authentication attempt held");
+                os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount held: the NAS rejected the saved login");
                 break;
             case EX_CANTCREAT:
                 os_log_error(OS_LOG_DEFAULT, "Mycelium NAS remount could not read or persist attempt state");

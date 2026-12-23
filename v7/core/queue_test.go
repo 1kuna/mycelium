@@ -1424,6 +1424,29 @@ func numbered(machine string, round uint64) contract.Checkin {
 		Sample: contract.Sample{At: t0, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}}
 }
 
+// logWithoutEnd stores a log row that doesn't say where the stream stands.
+func (e *env) logWithoutEnd(r contract.AttemptRef) {
+	e.t.Helper()
+	must(e.t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "AAAA"}}}))
+}
+
+// expire leaves the attempt's machine offline until the attempt expires.
+func (e *env) expire(r contract.AttemptRef) {
+	e.t.Helper()
+	for range 60 {
+		e.clock.Advance(10 * time.Second)
+		e.tick()
+		e.q.mu.Lock()
+		a := e.q.attempts[store.AttemptID(r)]
+		expired := a.ExpiredAt != nil && a.EndedAt == nil
+		e.q.mu.Unlock()
+		if expired {
+			return
+		}
+	}
+	e.t.Fatal("the attempt never expired")
+}
+
 func TestQueueMoveRefusesIncompleteImport(t *testing.T) {
 	for name, damage := range map[string]func(*env, contract.AttemptRef){
 		"empty move": func(e *env, _ contract.AttemptRef) {
@@ -1438,8 +1461,10 @@ func TestQueueMoveRefusesIncompleteImport(t *testing.T) {
 				must(e.t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, raw))
 			})
 		},
-		"log without its end": func(e *env, r contract.AttemptRef) {
-			must(e.t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "AAAA"}}}))
+		"log without its end": (*env).logWithoutEnd,
+		"expired attempt's log without its end": func(e *env, r contract.AttemptRef) {
+			e.logWithoutEnd(r)
+			e.expire(r) // its worker can return and recover it
 		},
 		"live attempt without its machine": func(e *env, _ contract.AttemptRef) {
 			_, err := e.q.db.Write(func(tx *store.Tx) error { return tx.Delete(store.Machines, "m1") })
@@ -1451,17 +1476,38 @@ func TestQueueMoveRefusesIncompleteImport(t *testing.T) {
 			e.submit(spec("run"))
 			r := e.start("m1", "s1")
 			e.move(nil)
-			e.reopen() // complete: it opens
 			damage(e, r)
 			must(t, e.q.Close())
-			if q, err := Open(e.cfg); err == nil {
-				q.Close()
-				t.Fatal("opened")
-			} else {
-				t.Log(err)
+			for range 2 { // a refusal doesn't count as a check
+				if q, err := Open(e.cfg); err == nil {
+					q.Close()
+					t.Fatal("opened")
+				} else {
+					t.Log(err)
+				}
 			}
 		})
 	}
+}
+
+// Once a complete import has opened, the check of its records is over: the
+// queue restarts whatever its own rows look like by then.
+func TestServedQueueRestartsAfterMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	r := e.start("m1", "s1")
+	must(t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r,
+		Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("AAAA")}}}}))
+	e.expire(r)
+	e.move(nil)
+	e.reopen()
+	custodyCheckin(e, "m1", "s1", "", contract.AttemptReport{Ref: r, Phase: contract.PhaseRunning, LiveTree: true, StartedAt: &t0})
+	if j := e.job(r.Job); j.State != contract.StateRunning || j.Attempt != r.Attempt {
+		t.Fatalf("the attempt did not recover: %s, attempt %d", j.State, j.Attempt)
+	}
+	e.reopen()
+	e.logWithoutEnd(r)
+	e.reopen()
 }
 
 // A machine still in numbered rounds keeps its running job, takes no new

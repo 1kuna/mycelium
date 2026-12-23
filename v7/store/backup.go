@@ -46,6 +46,9 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	if size := pages * pageSize; free <= size {
 		return 0, fmt.Errorf("store: a backup needs %d free bytes beside the queue, and %d are free", size, free)
 	}
+	if err := createPrivate(path); err != nil {
+		return 0, err
+	}
 	err = conn.Raw(func(raw any) error {
 		copier, err := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
@@ -82,54 +85,75 @@ func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
 	if mode != "delete" {
 		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
 	}
-	tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+	if err := errors.Join(structure(ctx, c, "quick_check(1)"), verifyTables(ctx, c)); err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	if err := verifyRows(ctx, tx); err != nil {
-		return 0, err
-	}
-	err = tx.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
+	err = c.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
 	return seq, err
 }
 
 // Restore puts a verified copy in place as the queue database at path.
-// fill writes the copy. An existing database, or a WAL that SQLite would
-// replay into the restored one, refuses the restore.
-func Restore(ctx context.Context, path string, fill func(*os.File) error) (seq uint64, err error) {
+// fill writes the copy, which must hold sequence want. An existing database,
+// or a WAL that SQLite would replay into the restored one, refuses the
+// restore. Nothing is at path unless Restore succeeds or fails in its last
+// step, the rename.
+func Restore(ctx context.Context, path string, want uint64, fill func(*os.File) error) (err error) {
 	lock, err := lockDatabase(path)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer lock.Close()
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		if _, err := os.Lstat(path + suffix); err == nil {
-			return 0, fmt.Errorf("store: %s exists; restore needs a directory without a queue", path+suffix)
+			return fmt.Errorf("store: %s exists; restore needs a directory without a queue", path+suffix)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return err
 		}
 	}
 	stage := path + ".restore"
-	if err := os.Remove(stage); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, err
+	if err := RemoveCopy(stage); err != nil { // left by a killed restore
+		return err
 	}
-	defer os.Remove(stage)
+	defer RemoveCopy(stage)
 	f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if err := errors.Join(fill(f), f.Close()); err != nil {
-		return 0, err
+		return err
 	}
-	if seq, err = verifyFile(ctx, stage); err != nil {
-		return 0, err
+	seq, err := verifyFile(ctx, stage)
+	if err != nil {
+		return err
+	}
+	if seq != want {
+		return fmt.Errorf("store: the copy holds sequence %d, want %d", seq, want)
+	}
+	if err := renewGeneration(ctx, stage); err != nil {
+		return err
 	}
 	if f, err = os.OpenFile(stage, os.O_RDWR, 0); err != nil {
-		return 0, err
+		return err
 	}
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return 0, err
+		return err
 	}
-	return seq, localfs.RenameDurable(stage, path)
+	return localfs.RenameDurable(stage, path)
+}
+
+func renewGeneration(ctx context.Context, path string) error {
+	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
+	_, err := c.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES('generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", randomID())
+	return errors.Join(err, c.Close())
+}
+
+// RemoveCopy deletes an unpublished copy with the files SQLite keeps beside
+// it. A journal left behind would be replayed into the next copy.
+func RemoveCopy(path string) (failed error) {
+	for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
 }

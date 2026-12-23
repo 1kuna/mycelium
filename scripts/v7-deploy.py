@@ -28,7 +28,7 @@ REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.1
                f'exists and identifier "{IDENTIFIER}"')
 TARGETS = [('linux', 'amd64', '0'), ('linux', 'arm64', '0'), ('darwin', 'arm64', '1')]
 POLL = 0.5  # seconds between status reads: the receipt's time resolution
-CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; CI starts when the commit lands on main
+CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; the limit is for a run to appear, not to finish
 # main-quick's `release` job passes only after every macOS, Linux and envelope
 # job it needs. windows-commands is one leg of a matrix, so it is named here.
 RELEASE_JOBS = ('release', 'windows-commands')
@@ -138,7 +138,7 @@ def check_ci(commit, out, deadline):
                               '--commit', commit, '--limit', '1', '--json', 'databaseId'))
         if runs:
             number = runs[0]['databaseId']
-            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,jobs'))
+            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,conclusion,jobs'))
             if evidence['headSha'] != commit:
                 raise ValueError(f'main-quick run {number} is not for {commit}')
             jobs = {job['name']: job for job in evidence['jobs']}
@@ -146,13 +146,16 @@ def check_ci(commit, out, deadline):
             failed = [name for name in done if jobs[name]['conclusion'] != 'success']
             if evidence['status'] == 'completed':
                 failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed and evidence['conclusion'] == 'cancelled':
+                raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
+                                 'replaced it; deploy a newer commit')
             if failed:
                 raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
             if len(done) == len(RELEASE_JOBS):
                 print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
                 return
-        if time.monotonic() > deadline:
-            raise ValueError(f'main-quick for {commit} did not finish in time')
+        elif time.monotonic() > deadline:
+            raise ValueError(f'main-quick never started for {commit}')
         time.sleep(CI_POLL)
 
 

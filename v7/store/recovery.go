@@ -8,6 +8,8 @@ import (
 	"log"
 
 	"mycelium/v7/internal/quietsql"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // errUnsettled stops the queue. Its memory and its database may disagree
@@ -17,7 +19,15 @@ var errUnsettled = errors.New("store: cannot tell whether the last decision was 
 // settle finds out what became of a commit that reported an error. The
 // commit may still be durable: treating it as failed would leave the queue
 // one decision behind its own database, and every later write would fail.
+//
+// After a disk error there is no answer to read. SQLite ignores what it
+// wrote before a failed sync, but those bytes can be complete, and opening
+// the database after a crash would bring the decision back.
 func (d *DB) settle(next uint64, failed error) error {
+	var native interface{ Code() int }
+	if errors.As(failed, &native) && native.Code()&0xff == sqlite3.SQLITE_IOERR {
+		return fmt.Errorf("%w: %w", errUnsettled, failed)
+	}
 	d.renewWriter()
 	var saved uint64
 	err := d.w.QueryRow("SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&saved)
@@ -52,7 +62,7 @@ const checkpointPages = 1000
 // crosses the interval, so one decision would pay for a thousand pages and
 // two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
-	defer close(d.checkpointed)
+	defer d.background.Done()
 	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous(FULL)"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)
@@ -72,7 +82,9 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 			// A pass counts the pages written before it began. Ask again for
 			// those that landed meanwhile: SQLite reuses the WAL only once
 			// nothing is left, and steady commits would never allow that, so
-			// hold the next one for this short remainder.
+			// hold the next one for this short remainder. If a whole interval
+			// (4 MiB) landed during the pass, holding would stall decisions, so
+			// the WAL grows until commits slow down.
 			if _, err = run("PASSIVE"); err == nil {
 				left, err = run("NOOP")
 			}

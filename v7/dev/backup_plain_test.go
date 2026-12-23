@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,7 +20,6 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/internal/testhost"
-	"mycelium/v7/store"
 )
 
 func plainNode(t *testing.T, dir string) *QueueNode {
@@ -59,21 +61,51 @@ func TestPlainBackupRestores(t *testing.T) {
 
 	require(n.Queue.SetSetting(ctx, "later", []byte(`1`)))
 	require(n.Close())
-	damaged := bytes.ReplaceAll(saved, []byte(`"kept"`), []byte(`"kepT"`))
-	if bytes.Equal(damaged, saved) {
-		t.Fatal("the marker is not in the backup")
+	older, err := os.ReadFile(filepath.Join(base, "queue.db")) // whole: closing empties the WAL
+	require(err)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(base, "queue.db"))
+		require(err)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("others can read the queue: %v", info.Mode())
+		}
 	}
 
-	// Restoring needs an empty place, and refuses a damaged image.
+	// Restoring needs an empty place, and refuses a damaged image. Neither
+	// SQLite's check nor the row checksums cover its file header.
 	if err := RestoreQueueBackup(ctx, image, base, io.Discard); err == nil {
 		t.Fatal("restore replaced an existing queue")
 	}
-	bad := filepath.Join(t.TempDir(), "bad")
-	require(os.WriteFile(bad, damaged, 0o600))
 	recovery := t.TempDir()
-	if err := RestoreQueueBackup(ctx, bad, recovery, io.Discard); !errors.Is(err, store.ErrCorrupt) {
-		t.Fatalf("damaged image: %v", err)
+	start := binary.Size(plainBackupHeader{})
+	for _, at := range []int{start - sha256.Size - 9, start + 18, bytes.Index(saved, []byte(`"kept"`)) + 1} {
+		bad := filepath.Join(t.TempDir(), "bad")
+		damaged := bytes.Clone(saved)
+		damaged[at] ^= 1
+		require(os.WriteFile(bad, damaged, 0o600))
+		if err := RestoreQueueBackup(ctx, bad, recovery, io.Discard); !errors.Is(err, errDamagedBackup) {
+			t.Fatalf("byte %d damaged: %v", at, err)
+		}
 	}
+	// A failed restore leaves nothing that would start.
+	h, err := readPlainHeader(bytes.NewReader(saved))
+	require(err)
+	h.Sequence++
+	h.Digest, err = h.digest(bytes.NewReader(saved[start:]))
+	require(err)
+	if err := restorePlain(ctx, bytes.NewReader(saved[start:]), h, recovery, io.Discard); err == nil {
+		t.Fatal("restored a queue at another sequence than its backup says")
+	}
+	if _, err := os.Stat(filepath.Join(recovery, "queue.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed restore left a queue: %v", err)
+	}
+	// A start would open the member instead of the restored queue.
+	member := filepath.Join(recovery, "member")
+	require(os.Mkdir(member, 0o700))
+	if err := RestoreQueueBackup(ctx, image, recovery, io.Discard); err == nil {
+		t.Fatal("restored a queue beside a member")
+	}
+	require(os.Remove(member))
 	require(RestoreQueueBackup(ctx, image, recovery, io.Discard))
 	r := plainNode(t, recovery)
 	value, err := r.Queue.Setting(ctx, "marker")
@@ -82,13 +114,27 @@ func TestPlainBackupRestores(t *testing.T) {
 		t.Fatalf("restored %s", value)
 	}
 
-	// Another queue's backup, and a later one, stay where they are.
+	// A later backup, and one from another queue or another copy of this
+	// one, stay where they are.
 	n = plainNode(t, base)
-	require(publishPlain(ctx, n, mount)) // now ahead of the restored queue
+	require(n.Queue.SetSetting(ctx, "later", []byte(`2`)))
+	require(publishPlain(ctx, n, mount))
 	newer, err := os.ReadFile(image)
 	require(err)
-	if err := publishPlain(ctx, r, mount); err == nil || !strings.Contains(err.Error(), "newer") {
-		t.Fatalf("a restored queue replaced a newer backup: %v", err)
+	behind := t.TempDir()
+	require(os.WriteFile(filepath.Join(behind, "queue.db"), older, 0o600))
+	stale := plainNode(t, behind)
+	if err := publishPlain(ctx, stale, mount); err == nil || !strings.Contains(err.Error(), "newer") {
+		t.Fatalf("an older queue replaced a newer backup: %v", err)
+	}
+	for range 5 {
+		require(r.Queue.SetSetting(ctx, "later", []byte(`3`))) // ahead of the original
+	}
+	if err := publishPlain(ctx, r, mount); err == nil || !strings.Contains(err.Error(), "another restored copy") {
+		t.Fatalf("a restored queue replaced the original's backup: %v", err)
+	}
+	if a, b := n.Queue.(*core.Queue), r.Queue.(*core.Queue); a.ID() != b.ID() {
+		t.Fatal("machines that moved to the queue would refuse the restored one")
 	}
 	other := plainNode(t, t.TempDir())
 	if err := publishPlain(ctx, other, mount); err == nil || !strings.Contains(err.Error(), "another queue") {
@@ -99,7 +145,7 @@ func TestPlainBackupRestores(t *testing.T) {
 	if !bytes.Equal(kept, newer) {
 		t.Fatal("a refused pass changed the backup")
 	}
-	require(errors.Join(n.Close(), r.Close(), other.Close()))
+	require(errors.Join(n.Close(), r.Close(), stale.Close(), other.Close()))
 }
 
 // Killed while copying, checking or renaming, the last published backup

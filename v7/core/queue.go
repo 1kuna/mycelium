@@ -256,6 +256,10 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := q.checkImport(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	q.lastSeq = db.Seq()
 	db.SubscribeStream(q.publish)
 	if err := q.resolveOpened(); err != nil {
@@ -273,6 +277,9 @@ func (q *Queue) DamageErr() error         { return q.db.Err() }
 
 // ID names this queue: a move to it is signed for this number.
 func (q *Queue) ID() uint64 { return q.db.ID() }
+
+// Generation tells this queue from copies restored from its backups.
+func (q *Queue) Generation() uint64 { return q.db.Generation() }
 
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
@@ -342,7 +349,11 @@ func claimStateRoot(dir, dbName string) error {
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
 		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
-			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
+			message := "state root has no .myce-format marker, and it already holds " + name
+			if name == "queue-backup.json" {
+				message += "; move that file out, start the queue once, then put it back"
+			}
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
 	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)

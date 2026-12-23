@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -140,48 +141,63 @@ type DB struct {
 	seed  *seedFile
 	lock  *localfs.HeldLock // held until Close: one process owns a standalone queue
 
+	path    string // of a standalone queue
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
-	committed    chan struct{} // wakes the checkpoint after a commit
-	checkpointed chan struct{} // closes when the checkpoint loop has ended
-	stop         context.CancelFunc
+	committed  chan struct{}  // wakes the checkpoint after a commit
+	background sync.WaitGroup // the checkpoint loop and the full check
+	stop       context.CancelFunc
 
-	wmu      sync.Mutex // serializes writes and publication
-	seq      uint64
-	id       uint64
-	subs     []func(Commit)
-	streams  []func(Commit)
-	advanced chan struct{}
+	wmu        sync.Mutex // serializes writes and publication
+	seq        uint64
+	id         uint64
+	generation uint64
+	subs       []func(Commit)
+	streams    []func(Commit)
+	advanced   chan struct{}
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
 }
 
 // Open opens or creates the database at path. It refuses a database another
-// process has open, and one whose contents are damaged.
+// process has open, and one whose structure is damaged. Every read checks the
+// rows it meets; the full check of the rest runs beside the queue, because it
+// takes seconds for each GiB, and closes Damaged if it finds something.
 func Open(path string, clock contract.Clock) (*DB, error) {
 	lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, err
 	}
-	path, err = sqlitePath(path)
+	name, err := sqlitePath(path)
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
-	d, err := openDatabase(path, nil, clock, standalone)
+	// SQLite would let everyone read a database it creates.
+	if err := createPrivate(path); err != nil && !errors.Is(err, os.ErrExist) {
+		lock.Close()
+		return nil, err
+	}
+	d, err := openDatabase(name, nil, clock, standalone)
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
 	d.lock = lock
 	ctx, stop := context.WithCancel(context.Background())
-	d.stop, d.committed, d.checkpointed = stop, make(chan struct{}, 1), make(chan struct{})
-	go d.checkpoint(ctx, path)
-	if err := d.Verify(context.Background()); err != nil {
+	d.path, d.stop, d.committed = path, stop, make(chan struct{}, 1)
+	d.background.Add(1)
+	go d.checkpoint(ctx, name)
+	suspect, err := d.checkOpened(ctx)
+	if err != nil {
 		d.Close()
 		return nil, err
+	}
+	if !suspect {
+		d.background.Add(1)
+		go d.verify(ctx)
 	}
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
 		d.Close()
@@ -192,6 +208,14 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+func createPrivate(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 type databaseRole int
@@ -298,7 +322,7 @@ func (d *DB) Close() error {
 	defer d.migration.Unlock()
 	if d.stop != nil {
 		d.stop()
-		<-d.checkpointed
+		d.background.Wait()
 	}
 	err := errors.Join(d.r.Close(), d.w.Close())
 	if d.seed != nil {
