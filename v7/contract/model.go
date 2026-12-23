@@ -1144,6 +1144,7 @@ type RunningAttempt struct {
 	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
+	ExitedAt           time.Time         `json:",omitzero"`  // when it reported that; its result is accepted a moment later
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
@@ -1224,7 +1225,7 @@ type JobView struct {
 	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
 	State         JobState
 	Ready         bool   // dependencies accepted; false => ReasonUpstream
-	Upstream      string // the producer job while not Ready
+	Upstream      string // the producer job while not Ready: of one split into pieces, the last piece still to come
 	Queued        time.Time
 	Deadline      *time.Time
 	StartBy       *time.Time
