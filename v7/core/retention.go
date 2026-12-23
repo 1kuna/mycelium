@@ -82,11 +82,22 @@ func namedByLive(j *store.Job, named map[string]bool) {
 
 // ---- Standalone SQLite ----
 
-// PruneRecords runs one retention pass.
-func (q *Queue) PruneRecords(context.Context) error { return q.prune() }
-
-func (q *Queue) pruneWith(db pruningStore) error {
-	now := q.clock.Now()
+// PruneRecords runs one retention pass. It touches no
+// in-memory queue state except under q.mu, and every statement reads only
+// the rows it deletes through an index, in short transactions: after
+// downtime the backlog is large, and every check-in's commit waits for the
+// writer.
+func (q *Queue) PruneRecords(context.Context) (err error) {
+	db, now := q.maintenance(), q.clock.Now()
+	status := contract.RecordRetentionHealth{State: "pruning_history", Cutoff: now.Add(-RecordRetention)}
+	q.publishRetentionStatus(status)
+	defer func() {
+		status.State, status.LastPass = "idle", q.clock.Now()
+		if err != nil {
+			status.State = "deferred"
+		}
+		q.publishRetentionStatus(status)
+	}()
 	if _, err := db.Write(func(tx *store.Tx) error {
 		return tx.ExpireCompletions(now.Add(-contract.WebhookRetention), pruneBatch)
 	}); err != nil {
@@ -104,11 +115,10 @@ func (q *Queue) pruneWith(db pruningStore) error {
 	if err := q.pruneCapacity(db); err != nil {
 		return err
 	}
-	cutoff := now.Add(-RecordRetention)
-	if err := q.foldObservations(db, cutoff); err != nil {
+	if err := q.foldObservations(db, status.Cutoff); err != nil {
 		return err
 	}
-	return q.expireJobs(db, cutoff)
+	return q.expireJobs(db, &status)
 }
 
 // foldObservations folds observations past cutoff into the learned state
@@ -192,7 +202,9 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 
 // expireJobs removes jobs that finished before cutoff with their
 // attempts, logs, ledger and submission binding, in finish order.
-func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
+func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHealth) error {
+	cutoff := status.Cutoff
+	status.State = "retiring"
 	q.mu.Lock()
 	named := map[string]bool{}
 	for _, j := range q.jobs {
@@ -220,11 +232,20 @@ func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
 		}); err != nil {
 			return err
 		}
+		status.JobsExamined += seen
 		for _, j := range expired {
-			if err := expireSQLiteFamily(db, j.ID, cutoff); err != nil {
+			removed, err := expireSQLiteFamily(db, j.ID, cutoff)
+			if err != nil {
 				return err
 			}
+			if removed == 0 {
+				status.FamiliesDeferred++
+			} else {
+				status.FamiliesDetached++
+				status.JobsDetached += removed
+			}
 		}
+		q.publishRetentionStatus(*status)
 		if seen < pruneBatch {
 			return nil
 		}
@@ -233,8 +254,9 @@ func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
 
 // The SQLite queue can delete a family in one transaction. Check
 // finish, custody and references again on the write snapshot.
-func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
-	_, err := db.Write(func(tx *store.Tx) error {
+// It returns how many jobs it removed: the whole family or none.
+func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) (removed int, err error) {
+	_, err = db.Write(func(tx *store.Tx) error {
 		root, err := tx.Job(id)
 		if err != nil || root == nil || root.Parent != "" {
 			return err
@@ -288,6 +310,12 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
 				return err
 			}
 		}
+		removed = len(family)
+		if root.Inputs != "" {
+			if err := tx.ExpireInputs(root.Inputs); err != nil {
+				return err
+			}
+		}
 		if root.Spec.SubmissionKey == "" {
 			return nil
 		}
@@ -298,7 +326,7 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
 		_, err = tx.Expire(store.Submissions, "id=?", store.SubmissionID(sub.Project, sub.Key))
 		return err
 	})
-	return err
+	return removed, err
 }
 
 // ---- Paged projection (members) ----

@@ -463,7 +463,11 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	w.see = append(w.see, refs(stored(j.Spec))...)
+	if inputsHeld(j, w.view(j.Parent)) {
+		w.see = append(w.see, refs(j.OwnInputs)...)
+	} else {
+		w.see = append(w.see, refs(stored(j.Spec))...)
+	}
 	w.see = append(w.see, refs(j.Outputs)...)
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)

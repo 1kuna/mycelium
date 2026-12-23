@@ -445,7 +445,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	delete(q.following, c.Machine)
 	q.publishContact(c, now, changed, reply)
-	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
+	demand := q.currentDemand()
+	releasePreparations(c, reply, demand.live)
+	reply.NeededVersion = demand.version
+	if c.NeededVersion != demand.version {
+		reply.Needed = demand.needed
+	}
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
