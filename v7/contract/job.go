@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -134,6 +135,43 @@ type Job struct {
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
 
 	EnvironmentPreparation *EnvironmentPreparation `json:"environment_preparation,omitempty"`
+
+	Stall *Stall `json:"stall,omitempty"`
+	// QuietSeconds is how long the running command has shown no sign of
+	// work. Alone it proves nothing: Stall is the judgment.
+	QuietSeconds float64 `json:"quiet_seconds,omitempty"`
+}
+
+// Stall is evidence that a running job has stopped working: it has been
+// silent for far longer than finished runs of the same job took in full. The
+// job keeps running, and the evidence clears if it works again.
+type Stall struct {
+	QuietSeconds      float64 `json:"quiet_seconds"`
+	LongestRunSeconds float64 `json:"longest_run_seconds"`
+	Runs              int     `json:"runs"` // finished runs compared
+	Machine           string  `json:"machine"`
+	Pieces            int     `json:"pieces,omitempty"`   // a fan-out's stalled pieces
+	Piece             string  `json:"piece,omitempty"`    // the first of them
+	Upstream          string  `json:"upstream,omitempty"` // this job waits for the stalled one
+}
+
+func (s Stall) String() string {
+	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
+	text := fmt.Sprintf("no CPU, disk, GPU or output for %s on %s; %d finished runs took at most %s", span(s.QuietSeconds), s.Machine, s.Runs, span(s.LongestRunSeconds))
+	switch {
+	case s.Upstream != "":
+		return "waits for stalled job " + s.Upstream + ": " + text
+	case s.Pieces > 0:
+		return fmt.Sprintf("all %d unfinished pieces stalled, first %s: %s", s.Pieces, s.Piece, text)
+	}
+	return "stalled: " + text
+}
+
+// Action is the owner's choice for stalled job id: only they can tell
+// whether its work is worth keeping.
+func (s Stall) Action(id string) string {
+	id = cmp.Or(s.Upstream, s.Piece, id)
+	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
 }
 
 // ApplicationProgress is the current attempt's own progress file
@@ -452,6 +490,7 @@ type WaitState struct {
 	Revision      uint64      `json:"revision"`
 	Spec          *WaitSpec   `json:"spec,omitempty"`
 	StartedAt     *time.Time  `json:"started_at,omitempty"`
+	Stall         *Stall      `json:"stall,omitempty"`
 }
 
 type WaitSpec struct {
@@ -563,6 +602,7 @@ type CompactJob struct {
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
 	ID            string      `json:"id"`
+	Parent        string      `json:"parent,omitempty"` // the fan-out this job is a piece of
 	Name          string      `json:"name"`
 	Project       string      `json:"project"`
 	SubmissionKey string      `json:"submission_key,omitempty"`
@@ -574,6 +614,7 @@ type CompactJob struct {
 	Reason        string      `json:"reason,omitempty"`
 	Next          string      `json:"next,omitempty"`
 	VariantAdvice []string    `json:"variant_advice,omitempty"`
+	Stall         *Stall      `json:"stall,omitempty"`
 }
 
 type CompactMachine struct {

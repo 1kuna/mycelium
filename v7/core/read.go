@@ -309,7 +309,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	}
 	if !j.State.Terminal() {
 		wait := q.waitState(j)
-		out.Hold, out.PieceHolds, out.VariantAdvice = wait.Hold, wait.PieceHolds, wait.VariantAdvice
+		out.Hold, out.PieceHolds, out.VariantAdvice, out.Stall = wait.Hold, wait.PieceHolds, wait.VariantAdvice, wait.Stall
 		out.Reason = wait.Reason
 		if out.Hold != nil {
 			out.Reason = out.Hold.Reason
@@ -350,6 +350,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
+		if j.State == contract.StateRunning {
+			out.QuietSeconds = q.quiet(cur).Seconds()
+		}
 	}
 	return out
 }
@@ -369,6 +372,7 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if r := q.reason(j); r != nil {
 		s.Hold, s.Reason, s.VariantAdvice = r.Hold(), r.Code, r.VariantAdvice
 	}
+	s.Stall = q.stall(j)
 	return s
 }
 

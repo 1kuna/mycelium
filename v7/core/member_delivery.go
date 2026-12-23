@@ -195,6 +195,7 @@ type deliveryReport struct {
 	PieceHolds     []contract.PieceHold `json:"piece_holds"`
 	StartBuildWait *store.BuildWait     `json:"start_build_wait"`
 	Spec           struct {
+		Name            string     `json:"name"`
 		Logs            string     `json:"logs"`
 		Supersedes      string     `json:"supersedes"`
 		Deadline        *time.Time `json:"deadline"`
