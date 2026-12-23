@@ -67,6 +67,7 @@ type admission struct {
 	epoch     uint64
 	preflight error
 	jobs      []*store.Job
+	inputs    store.SharedInputs // what a.jobs have in common, if anything
 }
 
 func foldSubmission(r contract.SubmitRequest) *admission {
@@ -102,6 +103,7 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 	err := q.preflightSubmission(ctx, a)
 	if err == nil && a.preflight == nil {
 		a.jobs = prepareJobs(a.spec, a.fp, a.request.NotifyTarget)
+		a.inputs, err = shareInputs(a.jobs)
 	}
 	return err
 }
@@ -179,6 +181,9 @@ func (q decision) admit(a *admission, rows map[string]*store.Job) (*store.Job, e
 			return err
 		}
 		j = q.createJobs(w, a.jobs)
+		if a.inputs.ID != "" {
+			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutInputs(a.inputs) })
+		}
 		if r.Replicas {
 			if err := q.grantReplicas(w, a.jobs, a.variants); err != nil {
 				return err
@@ -465,14 +470,39 @@ func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
 	return prepareJobsWithIDs(spec, fp, notify, func(int) string { return newID() })
 }
 
+// shareInputs stores the files a fan-out's jobs have in common once.
+func shareInputs(jobs []*store.Job) (store.SharedInputs, error) {
+	parent := jobs[0]
+	common, _ := splitFiles(parent.Spec.Files)
+	if len(jobs) == 1 || len(common) == 0 {
+		return store.SharedInputs{}, nil
+	}
+	shared, err := store.ShareInputs(common)
+	if err != nil {
+		return shared, err
+	}
+	private := contract.FileManifest{}
+	for name, ref := range parent.Spec.Files {
+		if strings.HasPrefix(name, piecePrefix) {
+			private[name] = ref
+		}
+	}
+	parent.TakeInputs(shared, private)
+	for _, j := range jobs[1:] {
+		j.TakeInputs(shared, j.OwnInputs)
+	}
+	return shared, nil
+}
+
 func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) string) []*store.Job {
 	sib := spec.SiblingRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.MemoryRecipe = sib, spec.MemoryRecipe()
 	jobs := []*store.Job{j}
+	common, own := splitFiles(spec.Files)
 	for i := range j.Children {
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
-		child.Spec.Files = pieceFiles(spec.Files, child.Piece)
+		child.TakeInputs(store.SharedInputs{Files: common}, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
 		jobs = append(jobs, child)
 	}
@@ -595,18 +625,22 @@ func pieceSpec(spec contract.Spec, p contract.FanOutPiece) contract.Spec {
 	return c
 }
 
-func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
-	out := contract.FileManifest{}
+// splitFiles separates the files every piece gets from those named for one.
+func splitFiles(files contract.FileManifest) (common contract.FileManifest, own map[string]contract.FileManifest) {
+	common, own = contract.FileManifest{}, map[string]contract.FileManifest{}
 	for name, ref := range files {
-		if rest, ok := strings.CutPrefix(name, piecePrefix+key+"/"); ok {
-			out[rest] = ref
-		} else if !strings.HasPrefix(name, piecePrefix) {
-			if _, overridden := out[name]; !overridden {
-				out[name] = ref
-			}
+		rest, private := strings.CutPrefix(name, piecePrefix)
+		if !private {
+			common[name] = ref
+			continue
 		}
+		piece, rest, _ := strings.Cut(rest, "/")
+		if own[piece] == nil {
+			own[piece] = contract.FileManifest{}
+		}
+		own[piece][rest] = ref
 	}
-	return out
+	return common, own
 }
 
 // stored is every file a spec names in the queue's store: its uploaded

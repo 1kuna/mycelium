@@ -787,6 +787,19 @@ func migrateCommands(t *testing.T, source *env) (*executor, *store.Journal, *sto
 func migrateInto(t *testing.T, source *env, replica *executor) (*executor, *store.Journal, *store.DB) {
 	t.Helper()
 	ctx := t.Context()
+	// The paged engine predates shared manifests: give each job its own copy.
+	_, err := source.q.db.Write(func(tx *store.Tx) error {
+		var jobs []*store.Job
+		err := tx.Jobs("", nil, func(j *store.Job) error { jobs = append(jobs, j); return nil })
+		for _, j := range jobs {
+			if j.Inputs != "" && err == nil {
+				j.Inputs = ""
+				err = tx.PutJob(j)
+			}
+		}
+		return err
+	})
+	must(t, err)
 	j, err := source.q.db.StartJournal()
 	if err != nil {
 		t.Fatal(err)

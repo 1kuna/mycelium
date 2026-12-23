@@ -844,12 +844,26 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 			protected[digest] = true
 		}
 	}
+	type group struct{ inputs, class string }
+	walked := map[group]bool{} // pieces share a manifest and a class
 	for _, j := range q.jobs {
 		if !needsInputs(j.State) {
 			continue
 		}
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
 			protected[j.Spec.ExtensionDigest] = true
+		}
+		if j.Inputs != "" {
+			g := group{j.Inputs, j.Spec.Class}
+			if !walked[g] {
+				walked[g] = true
+				for _, k := range contract.InputKeys(j.CommonInputs, nil, nil) {
+					need(k, j.Spec.Class)
+				}
+			}
+			own := *j
+			own.Spec.Files = j.OwnInputs
+			j = &own
 		}
 		for _, k := range inputKeys(j) {
 			need(k, j.Spec.Class)
