@@ -1,0 +1,259 @@
+package install
+
+// The one line that attaches a computer that has never seen Mycelium.
+//
+//	any computer in it: myce attach     prints the line, then asks yes or no
+//	new computer:       curl … | sh -s CODE
+//
+// The queue serves both the script and myce itself, so nothing has to be
+// published anywhere. The line names the queue's key, so curl accepts only
+// that queue; the script names each program's SHA-256. The code is the one the
+// new computer would otherwise show, chosen on the owner's side instead.
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+const (
+	RouteLine    = "/attach"      // unauthenticated, TLS only: the script
+	RouteProgram = "/attach/myce" // unauthenticated, TLS only: myce for ?os=&arch=
+	RouteDoor    = "/api/attach/door"
+)
+
+// Door is where new computers reach this queue.
+type Door struct {
+	Port int    `json:"port"`
+	Key  string `json:"key"` // curl's --pinnedpubkey
+}
+
+// PublicKey is the queue identity's key as curl pins it.
+func PublicKey(c tls.Certificate) (string, error) {
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	return "sha256//" + base64.StdEncoding.EncodeToString(sum[:]), nil
+}
+
+// LineHandler serves the script and the program. exe is this queue's own
+// binary: a computer of the same kind gets that, others the approved release.
+func LineHandler(q contract.Queue, door Door, exe string) http.Handler {
+	own := sync.OnceValues(func() (string, error) { sum, _, err := fileSum(exe); return sum, err })
+	here := runtime.GOOS + "/" + runtime.GOARCH
+	release := func(ctx context.Context) (r Release, ok bool) {
+		raw, err := q.Setting(ctx, contract.SettingRelease)
+		return r, err == nil && len(raw) > 0 && json.Unmarshal(raw, &r) == nil && len(r.Targets) > 0
+	}
+	m := http.NewServeMux()
+	m.HandleFunc("GET "+RouteDoor, func(w http.ResponseWriter, _ *http.Request) { reply(w, door) })
+	m.HandleFunc("GET "+RouteLine, func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || !plainHost.MatchString(r.Host) {
+			apiError(w, 403, "attach_needs_tls", "use the line myce attach prints")
+			return
+		}
+		sum, err := own()
+		if err != nil {
+			apiError(w, 500, "request_failed", "the queue cannot read its own program")
+			return
+		}
+		programs := map[string]string{here: sum}
+		if rel, ok := release(r.Context()); ok {
+			for _, a := range rel.Manifest.Artifacts {
+				if kind := a.OS + "/" + a.Arch; kind != here && a.OS != "windows" {
+					programs[kind] = a.SHA256
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		io.WriteString(w, attachScript("https://"+r.Host, programs))
+	})
+	m.HandleFunc("GET "+RouteProgram, func(w http.ResponseWriter, r *http.Request) {
+		goos, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
+		if r.TLS == nil {
+			apiError(w, 403, "attach_needs_tls", "use the line myce attach prints")
+			return
+		}
+		if goos+"/"+arch == here {
+			http.ServeFile(w, r, exe)
+			return
+		}
+		if rel, ok := release(r.Context()); ok {
+			if a, ok := rel.Manifest.Artifact(goos, arch); ok {
+				serveArtifact(w, r, rel, a)
+				return
+			}
+		}
+		apiError(w, 404, contract.CodeArtifactUnknown, "this queue has no myce for that computer")
+	})
+	return m
+}
+
+var plainHost = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]{1,255}$`)
+
+// attachScript gets the right myce for the computer it runs on and starts
+// attaching. It is one function, so a cut-off download runs nothing.
+func attachScript(origin string, programs map[string]string) string {
+	cases := ""
+	kinds := make([]string, 0, len(programs))
+	for kind := range programs {
+		kinds = append(kinds, kind)
+	}
+	slices.Sort(kinds)
+	for _, kind := range kinds {
+		cases += "  " + kind + ") sum=" + programs[kind] + " ;;\n"
+	}
+	return `# Attaches this computer to the Mycelium at ` + origin + `
+set -eu
+main() {
+os=$(uname -s | tr A-Z a-z); arch=$(uname -m)
+case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+case $os/$arch in
+` + cases + `  darwin/amd64) echo "Intel Macs can't attach. It needs a Mac with Apple silicon, or a Linux computer." >&2; exit 1 ;;
+  linux/amd64|linux/arm64|darwin/arm64) cat >&2 <<X
+Your queue has no program for this kind of computer ($os/$arch) yet. Build it here (needs Git and Go):
+  git clone https://github.com/1kuna/mycelium.git && cd mycelium && go build -o myce ./v7/cmd
+  ./myce attach --queue ` + origin + ` ${1:+--code $1}
+X
+    exit 1 ;;
+  *) echo "Mycelium doesn't run on $os/$arch. It needs Linux or a Mac with Apple silicon." >&2; exit 1 ;;
+esac
+dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM
+echo "Getting Mycelium from your own queue..." >&2
+curl -fSk --progress-bar -o "$dir/myce" "` + origin + RouteProgram + `?os=$os&arch=$arch" || {
+  echo "Couldn't get it from ` + origin + `. Check that both computers are on the same network, then run the line again." >&2; exit 1; }
+got=$( (sha256sum "$dir/myce" 2>/dev/null || shasum -a 256 "$dir/myce") | cut -d ' ' -f 1)
+[ "$got" = "$sum" ] || { echo "The download didn't arrive whole. Run the line again." >&2; exit 1; }
+chmod 700 "$dir/myce"
+case ${1-} in [0-9]*) set -- --code "$@" ;; esac
+"$dir/myce" attach --queue ` + origin + ` "$@"
+}
+main "$@"
+`
+}
+
+// newCode is two digits that pick the waiting computer, then its passkey.
+func newCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
+	return fmt.Sprintf("%08d", n), err
+}
+
+// attachAnother prints the line for a new computer, waits for it to be run
+// there and asks the owner once.
+func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Reader, stdout io.Writer) error {
+	var door Door
+	if err := c.Call(ctx, http.MethodGet, RouteDoor, nil, &door); err != nil {
+		return err
+	}
+	host, err := hubHost(c.Queue())
+	if err != nil {
+		return err
+	}
+	code, err := newCode()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Paste this line into a terminal on the new computer:\n\n  curl -fsSk --pinnedpubkey '%s' https://%s%s | sh -s %s\n\nWaiting for it. Ctrl-C stops.\n",
+		door.Key, net.JoinHostPort(host, strconv.Itoa(door.Port)), RouteLine, code)
+	in := bufio.NewReader(stdin)
+	for {
+		var waiting []pendingComputer
+		if err := c.Call(ctx, http.MethodGet, routeAttachPending, nil, &waiting); err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(waiting, func(w pendingComputer) bool { return w.Select == code[:2] }); i >= 0 {
+			w := waiting[i]
+			fmt.Fprintln(stdout)
+			return approveOne(ctx, c, code, w, yes, in, stdout)
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// approveOne asks the owner about one waiting computer and tells the queue.
+func approveOne(ctx context.Context, c *client.Client, code string, w pendingComputer, yes bool, in *bufio.Reader, stdout io.Writer) error {
+	req := map[string]any{"code": code, "session": w.Session}
+	if !yes {
+		fmt.Fprintf(stdout, "%s\nAttach it? [Y/n] ", w.Computer)
+		answer, err := in.ReadString('\n')
+		if err != nil {
+			return errors.New("not attached: nobody answered. Use myce attach --yes to attach without asking")
+		}
+		switch strings.ToLower(strings.TrimSpace(answer)) {
+		case "", "y", "yes":
+		default:
+			req["no"] = true
+			if err := c.Call(ctx, http.MethodPost, routeAttachApprove, req, nil); err != nil {
+				return err
+			}
+			return errors.New("not attached")
+		}
+	}
+	var out map[string]string
+	if err := c.Call(ctx, http.MethodPost, routeAttachApprove, req, &out); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(stdout, "Attached: %s. See it work: myce watch\n", out["attached"])
+	return err
+}
+
+// hubHost is the queue's address as another computer reaches it.
+func hubHost(queue string) (string, error) {
+	u, err := url.Parse(queue)
+	if err != nil {
+		return "", err
+	}
+	if host := u.Hostname(); !isLoopback(host) {
+		return host, nil
+	}
+	// This is the hub. Nothing is sent: this only picks the network it uses.
+	d := net.Dialer{Timeout: time.Second}
+	conn, err := d.Dial("udp", "192.0.2.1:9")
+	if err != nil {
+		return "", errors.New("this computer isn't on a network, so no other can reach it. Connect it and run myce attach again")
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).IP.String(), nil
+}
+
+// isMember says whether this computer is already in, so that myce attach
+// here means adding another one.
+func isMember(ctx context.Context) bool {
+	l, err := localLayout("", "worker")
+	if err != nil {
+		return false
+	}
+	if prev, err := readPrevious(l.Config()); err == nil && prev.Queue != "" {
+		return !prev.Attached || !detached(ctx, l)
+	}
+	l.Role = "queue"
+	_, err = os.Stat(l.Config())
+	return err == nil
+}

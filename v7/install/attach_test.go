@@ -135,7 +135,7 @@ func TestAttachExchange(t *testing.T) {
 			q, srv, pin := attachServer(t)
 			var shown screen
 			got := make(chan error, 1)
-			go func() { got <- pairAt(t.Context(), srv.URL, pin, testKnock, &shown, newGuesses(nil)) }()
+			go func() { got <- pairAt(t.Context(), srv.URL, pin, "", testKnock, &shown, newGuesses(nil)) }()
 			code := shown.code(t)
 			status, body := typeCode(t, srv, c.typed(code))
 			err := <-got
@@ -166,7 +166,7 @@ func TestAttachRefusesRelay(t *testing.T) {
 	var shown screen
 	got := make(chan error, 1)
 	pin := contract.Fingerprint(relay.TLS.Certificates[0].Certificate[0])
-	go func() { got <- pairAt(t.Context(), relay.URL, pin, testKnock, &shown, newGuesses(nil)) }()
+	go func() { got <- pairAt(t.Context(), relay.URL, pin, "", testKnock, &shown, newGuesses(nil)) }()
 	status, _ := typeCode(t, srv, shown.code(t))
 	if err := <-got; status == 200 || err == nil || q.stored() != 0 {
 		t.Fatalf("relay joined: status %d, new computer %v, stored %d", status, err, q.stored())
@@ -282,7 +282,7 @@ func TestAttachLimitsGuesses(t *testing.T) {
 		_, srv, pin := attachServer(t) // each time a queue it has not met
 		var shown screen
 		got := make(chan error, 1)
-		go func() { got <- pairAt(t.Context(), srv.URL, pin, testKnock, &shown, g) }()
+		go func() { got <- pairAt(t.Context(), srv.URL, pin, "", testKnock, &shown, g) }()
 		code := shown.code(t)
 		typeCode(t, srv, code[:7]+string('0'+(code[7]-'0'+1)%10))
 		if err := <-got; errors.Is(err, errNoGuesses) != (i == maxGuesses) {
@@ -312,7 +312,7 @@ func TestAttachShowsTheComputerFirst(t *testing.T) {
 	}
 	var shown screen
 	got := make(chan error, 1)
-	go func() { got <- pairAt(t.Context(), srv.URL, pin, testKnock, &shown, newGuesses(nil)) }()
+	go func() { got <- pairAt(t.Context(), srv.URL, pin, "", testKnock, &shown, newGuesses(nil)) }()
 	code := shown.code(t)
 	for answer, want := range map[string]bool{"n\n": false, "": false, "y\n": true} {
 		var out bytes.Buffer

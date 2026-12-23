@@ -90,6 +90,11 @@ func (s *server) routes() {
 	if s.o.Attach != nil {
 		m.Handle("/api/attach/", s.o.Attach)
 	}
+	if s.o.Line != nil {
+		m.Handle("GET /attach", s.o.Line)
+		m.Handle("GET /attach/myce", s.o.Line)
+		m.Handle("GET /api/attach/door", s.o.Line)
+	}
 	if s.o.Dev != nil {
 		m.Handle("/api/dev/", s.o.Dev)
 	}
