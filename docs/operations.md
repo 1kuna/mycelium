@@ -1341,12 +1341,18 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"shadow": "pour"` lets it decide beside the default without acting. Where it
   would have started or stopped something else, it adds a line to `shadow.jsonl`
   beside the queue database. The file keeps at most two 64 MB parts.
+  It decides after the queue has moved on, and skips a pass while it still
+  works on the last one.
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
 Restart the queue role after either change. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
 gateway's preview all come from the planner in charge.
+
+If either planner crashes while in charge, nothing new starts, running work goes
+on, and `myce health` shows `planner_failed` with the cause. The queue tries
+again at every pass. The crash itself is in the queue's log.
 
 ### Schedule backups of a terminal queue
 
