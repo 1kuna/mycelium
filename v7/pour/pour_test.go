@@ -2998,7 +2998,8 @@ func TestNoGPUServerStopsWorkOnce(t *testing.T) {
 // Urgent production kept its place on a machine that found no GPU server for
 // three hours, and a healthy one gave its freed room to lower work meanwhile.
 // Then it did so only until it could stop work on the failing one. It also has
-// to get its place there when that recovers in seconds.
+// to get its place there when that recovers in seconds, or when the healthy one
+// has no disk for it: lower work took that place for hours.
 func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 	t.Parallel()
 	card := gpu("cuda:0", "cuda", 121)
@@ -3007,16 +3008,20 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		name        string
 		spell, busy time.Duration // without a server on a, and with work on b
 		most        time.Duration
+		room        uint64 // of disk on b
 	}{
-		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute},
-		{"one of twenty minutes", 20 * time.Minute, 10 * time.Minute, 15 * time.Minute},
-		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute},
+		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute, 500},
+		{"one of twenty minutes", 20 * time.Minute, 10 * time.Minute, 15 * time.Minute, 500},
+		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute, 500},
+		{"no disk on the other", time.Hour, 10 * time.Minute, 65 * time.Minute, 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ms []contract.MachineView
-			for _, id := range []string{"a", "b"} {
+			for i, id := range []string{"a", "b"} {
 				m := box(id, 20, 121, "linux", card)
 				m.Inventory.Kind.MemoryLayout = "unified"
+				room := []uint64{500, tc.room}[i] * gb
+				m.Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: room, TotalBytes: 1000 * gb, RoomBytes: room, LentBytes: 900 * gb, Idle: &contract.IdleDisk{}}}
 				ms = append(ms, m)
 			}
 			w := newWorld(ms...)
@@ -3041,6 +3046,7 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 			low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
 				Expected: map[string]uint64{"ram": low.ram}, StartedAt: t0.Add(-time.Hour)}
 			big := onGPU(job("big", "urgent", time.Hour, 100), "cuda", 0)
+			big.v.PrivateDisk.ScratchBytes = 50 * gb
 			for _, m := range ms {
 				w.seen[w.key(big, 0, m.ID)] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
 			}
@@ -3053,7 +3059,7 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 				ram := &w.machines[0].Sample.Pools[0]
 				ram.NoGPUServer, ram.NoGPUServerSince = waited < tc.spell, t0
 				for _, stop := range New().Plan(w.snapshot()).Stops {
-					if stop.Ref.Job == "low" && stop.For == "big" && ram.NoGPUServer {
+					if stop.Ref.Job == "low" && stop.For == "big" && ram.NoGPUServer && tc.room == 500 {
 						t.Error("low work was stopped on the machine that finds no server")
 					}
 				}

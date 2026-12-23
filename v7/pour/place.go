@@ -278,8 +278,8 @@ func (p *pass) limit(v *contract.JobView) string {
 }
 
 // routes lists the ways j could run. A machine that has found no GPU server
-// for a while is none of them while another could take j: the next server may
-// be hours away.
+// for a while is none of them while another will have room for j: the next
+// server may be hours away.
 func (p *pass) routes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
 	fails := false
@@ -291,7 +291,11 @@ func (p *pass) routes(j *job) []*route {
 		}
 	}
 	if fails && slices.ContainsFunc(out, func(r *route) bool {
-		return r.never == "" && !r.trial && r.block == nil && !r.worse && (r.holds || !r.squeezed) && !r.m.fails(p.now, r)
+		if r.never != "" || r.trial || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
+			return false
+		}
+		_, _, ok := p.opening(r, true)
+		return ok
 	}) {
 		out = slices.DeleteFunc(out, func(r *route) bool { return r.m.fails(p.now, r) })
 	}
