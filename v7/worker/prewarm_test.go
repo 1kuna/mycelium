@@ -1154,6 +1154,36 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	}
 }
 
+type meteredTree struct {
+	contract.Process
+	seconds float64
+}
+
+func (m *meteredTree) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{CPUSeconds: m.seconds}, nil
+}
+
+// Builds give their cores up to any job, yet a busy one made the machine look
+// full and jobs waited beside it.
+func TestBuildCoresCountAsFree(t *testing.T) {
+	h := newHarness(t)
+	w, tree := h.w, &meteredTree{seconds: 100}
+	h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 0.5 })
+	w.mu.Lock()
+	w.inventory.LogicalCPUs = 8
+	w.preparations = map[string]*preparation{"a": {key: "a", ctx: t.Context(), tree: tree}}
+	w.mu.Unlock()
+	defer func() { w.mu.Lock(); w.preparations = nil; w.mu.Unlock() }()
+	for _, want := range []float64{0.5, 6.5, 8} { // no rate yet, 6 cores, never more than there are
+		w.observe(t.Context(), true)
+		if s := w.checkin().Sample; s.FreeCPUs != want {
+			t.Fatalf("free cores %v, want %v", s.FreeCPUs, want)
+		}
+		h.clock.Advance(2 * time.Second)
+		tree.seconds = tree.seconds*2 - 88 // 12 seconds more, then 24
+	}
+}
+
 func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h := newHarness(t)
 	entered := make(chan struct{}, 1)
