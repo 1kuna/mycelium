@@ -71,15 +71,22 @@ func setupSlice(slice string) (string, error) {
 			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
-	controllers := "+cpu +memory"
-	if available, err := os.ReadFile(filepath.Join(slice, "cgroup.controllers")); err == nil && slices.Contains(strings.Fields(string(available)), "io") {
-		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
-	}
-	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
-		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
+	if err := enableControllers(slice); err != nil {
+		return "", err
 	}
 	setWorkerDiskWeight(slice, self)
 	return slice, nil
+}
+
+func enableControllers(group string) error {
+	controllers := "+cpu +memory"
+	if available, err := os.ReadFile(filepath.Join(group, "cgroup.controllers")); err == nil && slices.Contains(strings.Fields(string(available)), "io") {
+		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
+	}
+	if err := os.WriteFile(filepath.Join(group, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
+		return fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, group, err)
+	}
+	return nil
 }
 
 func setWorkerDiskWeight(slice, self string) {
@@ -134,8 +141,21 @@ func ownCgroup() (string, error) {
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
-	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(h.slice, name), weight: cpuWeight(p.Cores)}
+	g := &cgroupGroup{path: filepath.Join(h.slice, attemptCgroup(p.Ref)), weight: cpuWeight(p.Cores)}
+	if p.Container.ID != "" {
+		container := filepath.Join(h.slice, containerCgroup(p.Container))
+		if err := os.Mkdir(container, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
+		}
+		if err := enableControllers(container); err != nil {
+			return nil, err
+		}
+		step := commandStep
+		if p.Ref != p.Container.Ref {
+			step = stepPrefix + unsafeName.ReplaceAllString(p.Ref.Job, "_")
+		}
+		g.path = filepath.Join(container, step)
+	}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
 	}
@@ -166,8 +186,15 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 // memory.max can select the inner group. Both contain just this attempt.
 const limitLeaf = "limit"
 
+// stepPrefix names the cgroup of one step inside its attempt's cgroup.
+// commandStep is the attempt's command; every other step is setup.
+const (
+	stepPrefix  = "step-"
+	commandStep = stepPrefix + "run"
+)
+
 func (g *cgroupGroup) configure(weight int, limit uint64) error {
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+	if err := g.setCPUWeight(weight); err != nil {
 		return err
 	}
 	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
@@ -267,6 +294,14 @@ func (p *process) SetDiskWeight(weight int) error {
 
 func attemptCgroup(ref contract.AttemptRef) string {
 	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
+}
+
+// containerMark separates a container's ID from its attempt's name, which
+// cannot contain it.
+const containerMark = "+"
+
+func containerCgroup(c contract.Container) string {
+	return attemptCgroup(c.Ref) + containerMark + c.ID
 }
 
 // VerifyLegacyReleases corroborates an operator's evidence of historical
@@ -430,7 +465,7 @@ func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool)
 		if !d.IsDir() {
 			return nil
 		}
-		name := d.Name()
+		name, _, _ := strings.Cut(d.Name(), containerMark)
 		setup := strings.HasPrefix(name, "attempt-env-") || strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope")
 		if !setup && !groups[name] {
 			return nil
@@ -500,7 +535,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 func (g *cgroupGroup) pids(file string) ([]int, error) {
 	data, err := os.ReadFile(filepath.Join(g.path, file))
-	if os.IsNotExist(err) {
+	if cgroupGone(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -521,7 +556,7 @@ func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) e
 	pause := time.Millisecond
 	for {
 		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
+		if cgroupGone(err) {
 			return nil
 		}
 		if err != nil {
@@ -556,20 +591,28 @@ func (g *cgroupGroup) thaw(background bool) error {
 	if background {
 		weight = 1
 	}
-	if err := os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
+	if err := g.setCPUWeight(weight); err != nil {
 		return err
 	}
 	return g.write("cgroup.freeze", "0")
 }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
+	err := g.write("cgroup.kill", "1")
+	if err == nil {
+		err = g.waitKilled(statFields)
+	}
+	if cgroupGone(err) {
 		return nil
 	}
-	if err := g.write("cgroup.kill", "1"); err != nil {
-		return err
-	}
-	return g.waitKilled(statFields)
+	return err
+}
+
+// cgroupGone reports that a group was removed, before or after its file was
+// opened. Only an empty group can be. A step's watcher and EmptyContainer
+// both remove groups, so either can find one already gone.
+func cgroupGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV)
 }
 
 // Once the kernel accepts SIGKILL, the same uninterruptible threads in
@@ -693,24 +736,101 @@ func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
 	// even after a failed local allocation. Older kernels and single-level
 	// custody record only local OOMs and victims as evidence of a cap hit.
 	local := ev["oom"] > 0
-	if counted && g.attemptPath() != g.path {
+	if counted && g.stepPath() != g.path {
 		local = groups > 0
 	}
 	return victim || groups > 0, victim && local
 }
 
-// Custody records the leaf. Uncapped and pre-upgrade attempts have one level.
-func (g *cgroupGroup) attemptPath() string {
+// Custody records the leaf: a step, or the limit inside a capped one.
+func (g *cgroupGroup) stepPath() string {
 	if filepath.Base(g.path) == limitLeaf {
 		return filepath.Dir(g.path)
 	}
 	return g.path
 }
 
+// attemptPath is the group whose siblings are other attempts, so the one
+// that carries this attempt's share. Shared builds and attempts started
+// before containers have no level above the step.
+func (g *cgroupGroup) attemptPath() string {
+	step := g.stepPath()
+	if strings.HasPrefix(filepath.Base(step), stepPrefix) {
+		return filepath.Dir(step)
+	}
+	return step
+}
+
+func (g *cgroupGroup) setCPUWeight(weight int) error {
+	return os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0)
+}
+
+// EmptyContainer waits until the kernel reports the attempt's cgroup empty
+// and removes it. With kill it ends everything there first; without, it asks
+// everything to exit and kills only setup that holds no XPU.
+func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
+	if err := r.init(); err != nil {
+		return err
+	}
+	var card *cardWait
+	if !kill {
+		card = cardWaitOf(c)
+	}
+	if slice := r.host.(linuxHost).slice; slice != "" {
+		path := filepath.Join(slice, containerCgroup(c))
+		if err := emptyCgroup(ctx, path, kill, card); err != nil {
+			return custodyError(err)
+		}
+	}
+	err := awaitLease(ctx, c.Root, nil)
+	if err == nil {
+		cardWaits.Delete(c.ID)
+	}
+	return err
+}
+
+func emptyCgroup(ctx context.Context, path string, kill bool, card *cardWait) error {
+	g := &cgroupGroup{path: path}
+	stalled := ctx.Err
+	if !kill {
+		stalled = func() error { return stopAroundXPU(ctx, path, card) }
+	} else {
+		if err := g.write("cgroup.kill", "1"); cgroupGone(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+	if err := g.waitEvent("populated", 0, stalled); err != nil {
+		return err
+	}
+	// Only directories can be removed from a cgroup, deepest first.
+	var groups []string
+	err := filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err == nil && d.IsDir() {
+			groups = append(groups, path)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, group := range slices.Backward(groups) {
+		xpuStops.Delete(group)
+		if err := os.Remove(group); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (g *cgroupGroup) close() {
 	g.started(0, "")
 	os.Remove(g.path)
-	if outer := g.attemptPath(); outer != g.path {
+	if outer := g.stepPath(); outer != g.path {
 		os.Remove(outer)
 	}
 }

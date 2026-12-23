@@ -365,6 +365,45 @@ and published bytes. If approval stops because the queue is down, restore
 queue authority first. A signature or digest refusal requires investigating
 the publisher and fixing forward. Keep the running service in charge.
 
+### Approve the first release with attempt containers
+
+Do this once per machine with an XPU, when a worker there is updated from a
+release before [#3869](https://github.com/1kuna/mycelium/pull/3869). The older
+release's setup steps keep running its launcher, which sends SIGKILL to
+whatever a step leaves behind, even on the card. The new worker can't change
+that. A command that has started is safe to carry across.
+
+1. Publish without approving: run the deploy command with `--prepare-only`.
+2. Stop new XPU grants. Turn off each of the machine's XPU cards. Work already
+   on them continues, and the CPU stays in use:
+
+   ```sh
+   myce host off HOST xpu:0 --reason "release approval"
+   ```
+
+3. Repeat this until no line says `wait`. It waits for XPU attempts that are
+   staging, preparing or still stopping. A job reads `running` from its grant,
+   so `started_at` is what shows that its command has begun. An error is not a
+   pass:
+
+   ```sh
+   myce host status HOST | jq -r '.running[]? | "\(.id) \(.attempt)"' |
+   while read -r id attempt; do
+     myce status "$id" --json </dev/null | jq -r --argjson held "$attempt" '
+       (if .attempt != $held then "wait"
+        elif any(.allocated_devices[]?; startswith("xpu:")) | not then "ok"
+        elif .state == "running" and .started_at then "ok"
+        else "wait" end) + " \(.id) attempt \($held), job \(.state)"'
+   done
+   ```
+
+   An attempt its job has already moved on from says `wait` whatever it ran on.
+   An older worker doesn't say when a process is stuck. If a `wait` stays, check
+   the machine for a process of that job, and never send it SIGKILL.
+4. Approve: run the deploy command again from the same commit and ledger. Wait
+   until `myce status --sections machines` shows the new version there.
+5. Turn each card back on with `myce host on HOST xpu:0`.
+
 ### Diagnose queue retention on a copy
 
 The queue retires finished records after seven days once releases, receipts
@@ -1412,7 +1451,9 @@ has not: install the release there, or switch its worker On.
 
 v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
-state. r6.77 can't read v7 state, and the cutover's
+state, or an earlier worker binary after a newer one has run. An earlier
+worker doesn't know the containers that hold a newer one's attempts, so it can
+strand them. r6.77 can't read v7 state, and the cutover's
 [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
 state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
 refuses an existing pre-v7 configuration before writing any files. Restore a
@@ -1536,7 +1577,15 @@ attempt or change the queue database directly.
 ## Recover an empty private installer journal after a Linux reboot
 
 An interrupted installation can leave an empty `.myce-build-step.json`
-on older workers. Keep the attempt reserved while investigating. Verify
+on older workers. Before an update, list them on each host, and settle any
+it prints while the current release still runs. This reads only file names
+and sizes:
+
+```sh
+find STATE_ROOT/attempts CACHE_ROOT/environments -name .myce-build-step.json -size 0
+```
+
+Keep the attempt reserved while investigating. Verify
 the previous and current boots in the host journal, the original private
 grant, the worker installation and its managed cgroup containment.
 Require independent evidence that the installer ran before the reboot,
@@ -1740,6 +1789,13 @@ the owner changes to `operator`. Follow `next` by draining the host with
 `myce host off HOST` and inspecting the worker logs for the stalled installer.
 The worker keeps the RAM reserved until both the stop call and the installer
 tree finish. Confirm quiescence before changing the profile or resuming.
+
+A process that an XPU attempt leaves running is never killed, because SIGKILL
+during XPU work can wedge the card. After five seconds, or the stop's own
+allowance if longer, the job's status, `myce health` and `build_cleanup` say
+so with code `xpu_process_running`, and name the process when it holds the
+card. The attempt keeps its card until the process exits. Let it finish, make
+it exit without SIGKILL, or restart the machine.
 
 ### Network and discovery
 

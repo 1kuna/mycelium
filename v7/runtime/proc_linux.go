@@ -234,7 +234,7 @@ func reapOrphans(cooperative bool) error {
 			if err != nil {
 				return err
 			}
-			if err := waitForDeviceExit(g); err != nil {
+			if err := waitForDeviceExit(g, nil); err != nil {
 				return err
 			}
 			continue // collect the exited children

@@ -180,16 +180,16 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
-	if p.needsAttachment() {
+	if root := p.leaseRoot(); root != "" {
 		// Keep the attempt tree and all its views pinned even if this
 		// worker re-execs before the supervisor can record normal custody.
-		lease, err := os.Open(s.Dirs.Root)
+		lease, err := os.Open(root)
 		if err != nil {
 			return nil, err
 		}
 		defer lease.Close()
 		if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
-			return nil, fmt.Errorf("lease environment attachment: %w", err)
+			return nil, fmt.Errorf("lease attempt folder: %w", err)
 		}
 		leases = append(leases, lease)
 	}
@@ -227,8 +227,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		os.Remove(jobMonitorPath(s.Dirs.Root))
 	}
 	role := "supervise"
-	if r.cfg.Disposable {
-		role = "supervise-dev"
+	withWorker := r.cfg.Disposable || s.WithWorker
+	if withWorker {
+		role = "supervise-with-worker"
 	}
 	cmd := exec.Command(r.exe, childArg, role, planPath(s.Dirs.Root))
 	if p.Background && !p.KernelGroup {
@@ -261,6 +262,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		defer out.Close()
 		relay(out, s.Logs)
 	}()
+	// No payload has run before the go-ahead, so nothing can hold a card.
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
 		cmd.Process.Kill()
@@ -312,16 +314,16 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}); err != nil {
 		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))
 	}
-	// A disposable attempt keeps the write end until exit.
+	// A tree that ends with its worker keeps the write end until exit.
 	// A crash closes it in the kernel, even if no cleanup code runs.
-	if !r.cfg.Disposable {
+	if !withWorker {
 		hold.Close()
 	}
 	// The relay owns its pipe independently of cmd.Wait. Publish tree exit
 	// as soon as cleanup completes, but keep Done behind the last log byte.
 	proc.drained = relayed
 	go proc.watch(func() error {
-		if r.cfg.Disposable {
+		if withWorker {
 			defer hold.Close()
 		}
 		return cmd.Wait()
@@ -363,9 +365,43 @@ func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe f
 	return out, hold, exit, nil
 }
 
+// awaitLease waits until no supervisor holds the attempt folder and, after
+// that, empty finds nothing else of the attempt alive. Only a supervisor
+// starts processes, so nothing can join once its lease is gone.
+func awaitLease(ctx context.Context, root string, empty func() (bool, error)) error {
+	pause := time.Millisecond
+	for {
+		held := folderLeased(root)
+		if held != nil && !errors.Is(held, unix.EWOULDBLOCK) {
+			return held
+		}
+		clear, err := true, error(nil)
+		if empty != nil {
+			clear, err = empty()
+		}
+		if err != nil {
+			return err
+		}
+		if held == nil && clear {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+		pause = min(2*pause, 50*time.Millisecond)
+	}
+}
+
 // OverlayViewsIdle checks for mount creators or supervisors in the handoff
 // window before a preparation or main process has journaled its custody.
 func (r *Runner) OverlayViewsIdle(root string) error {
+	return folderLeased(root)
+}
+
+// folderLeased returns an error while a supervisor or view holds root.
+func folderLeased(root string) error {
 	dir, err := os.Open(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -458,10 +494,16 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
 	}
+	// A plan from before the XPU field: its command names its devices, and
+	// its setup may belong to an XPU attempt.
 	var p plan
+	if c.Ref.Attempt == 0 {
+		p.XPU = c.Ref
+	}
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
+	p.nameXPU()
 	g, err := r.host.openGroup(c, &p)
 	if err != nil {
 		return nil, err

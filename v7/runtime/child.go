@@ -95,8 +95,8 @@ func RunChild() {
 	var err error
 	code := 0
 	switch os.Args[2] {
-	case "supervise", "supervise-dev":
-		code = supervise(os.Args[3], os.Args[2] == "supervise-dev")
+	case "supervise", "supervise-with-worker":
+		code = supervise(os.Args[3], os.Args[2] == "supervise-with-worker")
 	case "dev-command":
 		code, err = runDevCommand(os.Args[3:])
 	case "launch":
@@ -172,6 +172,7 @@ type launchStatus struct {
 	Eval     *evalProof    `json:"eval,omitempty"`
 	Ready    bool          `json:"ready,omitempty"`
 	Started  *time.Time    `json:"started,omitempty"`
+	Left     *time.Time    `json:"left,omitempty"` // the command of an XPU attempt exited; the launcher waits for the rest
 	Code     int           `json:"code"`
 	Signaled bool          `json:"signaled,omitempty"`
 	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
@@ -231,7 +232,7 @@ func closeInheritedFiles(first int) error {
 // log file, relays the save request, and records the exit for the worker,
 // which may have restarted meanwhile. Every way it ends records an exit:
 // the launcher's report of the command, or the host's fault.
-func supervise(path string, disposable bool) int {
+func supervise(path string, withWorker bool) int {
 	// fd 3 carries the exit to the worker that started this tree, so a full
 	// or unwritable disk never hides it from that worker. After a worker
 	// restart nobody reads it, and the record file is what the next one reads.
@@ -291,7 +292,7 @@ func supervise(path string, disposable bool) int {
 	if p.PreparedOverlays {
 		first += 2 * len(p.overlays())
 	}
-	if p.needsAttachment() {
+	if p.leaseRoot() != "" {
 		syscall.CloseOnExec(first)
 		first++
 	}
@@ -443,12 +444,12 @@ func supervise(path string, disposable bool) int {
 		}
 	}()
 	var st launchStatus
-	var started *time.Time
+	var started, left *time.Time
 	ended := false
-	// After the final go-ahead the dev harness keeps this pipe open for
-	// its lifetime. Relay EOF to the launcher's owned-group teardown.
-	watchHarness := func() {
-		if disposable {
+	// After the final go-ahead a worker that takes this tree with it keeps
+	// the pipe open. Relay EOF to the launcher's owned-group teardown.
+	watchWorker := func() {
+		if withWorker {
 			go func() {
 				_, _ = worker.ReadByte()
 				ctl.Close()
@@ -473,7 +474,7 @@ func supervise(path string, disposable bool) int {
 			permit <- ok
 		}()
 	} else {
-		watchHarness()
+		watchWorker()
 	}
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
@@ -491,7 +492,7 @@ func supervise(path string, disposable bool) int {
 					ctl.Close()
 					continue
 				}
-				watchHarness()
+				watchWorker()
 			}
 			// The launcher has finished confinement. No payload has run.
 			io.WriteString(ctl, goLine(before))
@@ -507,13 +508,20 @@ func supervise(path string, disposable bool) int {
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
+		case line.Left != nil:
+			left = line.Left
+			recordLeft(record, left)
 		default:
 			st, ended = line, true
 		}
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
+		if p.xpu() && left == nil {
+			now := time.Now()
+			recordLeft(record, &now)
+		}
+		if err := reapOrphans(p.xpu()); err != nil {
 			return fault(err)
 		}
 	}
@@ -582,6 +590,15 @@ func recordJobMonitor(root string, pid int, codeHash string) error {
 }
 
 func jobMonitorPath(root string) string { return filepath.Join(root, ".myce-job-monitor") }
+
+// recordLeft tells the worker, through the pending exit record, that only
+// processes the command left behind are still running (see cardWait).
+func recordLeft(record *os.File, at *time.Time) {
+	data, _ := json.Marshal(exitRecord{Pending: true, Left: at})
+	if err := writeReserved(record, data); err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's exit:", err)
+	}
+}
 
 // recordRoom is the room reserved for the exit record: far more than any
 // record takes.
@@ -776,14 +793,25 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			send(r, sig)
 		}
 	}
-	cooperative := p.hasDevice("xpu")
-	waitAll := func() {
-		for _, r := range started {
-			<-r.done
+	// waitAll waits for every member. Sidecars get a grace once main has
+	// exited, except where XPU work could still be running. XPU setup in a
+	// cgroup gets one too: the worker ends what is left (endTree).
+	waitAll := func() (all bool) {
+		var deadline <-chan time.Time
+		if !p.xpu() || !p.command() && p.KernelGroup {
+			deadline = time.After(sidecarGrace)
 		}
+		for _, r := range started {
+			select {
+			case <-r.done:
+			case <-deadline:
+				return false
+			}
+		}
+		return true
 	}
 	endAll := func() {
-		if cooperative {
+		if p.xpu() {
 			stopAll(syscall.SIGTERM)
 			waitAll()
 		} else {
@@ -854,7 +882,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		case <-main.done:
 			waiting = false
 		case <-terms:
-			if cooperative {
+			if p.xpu() {
 				stopAll(syscall.SIGTERM)
 			} else {
 				send(main, syscall.SIGTERM)
@@ -864,7 +892,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			send(main, syscall.SIGTERM)
 		case <-eof:
 			endAll()
-			if cooperative {
+			if p.xpu() {
 				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
@@ -873,25 +901,18 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	for _, r := range started[:len(started)-1] {
 		send(r, syscall.SIGTERM)
 	}
-	if cooperative {
-		waitAll()
-	} else {
-		deadline := time.NewTimer(sidecarGrace)
-		defer deadline.Stop()
-	drain:
-		for _, r := range started[:len(started)-1] {
-			select {
-			case <-r.done:
-			case <-deadline.C:
-				// A forced shutdown is never a clean measurement, even
-				// when the kill races the final wait observation.
-				if meter != nil {
-					meter.Close()
-					meter = nil
-				}
-				break drain
-			}
-		}
+	if p.xpu() {
+		now := time.Now()
+		data, _ := json.Marshal(launchStatus{Left: &now})
+		status.Write(append(data, '\n'))
+	}
+	if !waitAll() && meter != nil {
+		// A forced shutdown is never a clean measurement, even
+		// when the kill races the final wait observation.
+		meter.Close()
+		meter = nil
+	}
+	if !p.xpu() {
 		stopAll(syscall.SIGKILL)
 	}
 	if main.observeErr != nil {

@@ -701,6 +701,10 @@ const (
 
 const CauseBuildCleanup = "build_cleanup_pending"
 const BuildCleanupStopFailed = "installer_stop_failed"
+const CleanupHoldsCard = "xpu_process_running" // only a person can end it
+
+// CleanupKey names an attempt's cleanup among a worker's environment reports.
+func CleanupKey(ref AttemptRef) string { return fmt.Sprintf("attempt/%s/%d", ref.Job, ref.Attempt) }
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 const EnvironmentCacheMiss = "cache_miss"

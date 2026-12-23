@@ -1851,22 +1851,28 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 			h.w.cfg.Envs = check
 			h.api.push(contract.CheckinReply{CustodyProofs: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Check = true })}})
 			h.cycle()
-			var custody contract.Custody
 			select {
-			case custody = <-check.started:
+			case <-check.started:
 			case <-time.After(5 * time.Second):
 				t.Fatal("qualification did not start")
 			}
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
 			var exited atomic.Bool
-			probed := make(chan contract.Custody, 1)
-			h.runner.exited = func(c contract.Custody) bool {
+			probed := make(chan contract.Container, 1)
+			h.runner.empty = func(_ context.Context, c contract.Container, _ bool) error {
 				select {
 				case probed <- c:
 				default:
 				}
-				return exited.Load() && c == custody
+				if !exited.Load() {
+					return errors.New("the old qualification is still running")
+				}
+				return nil
+			}
+			recs, err := readRecords(h.root)
+			if err != nil || len(recs) != 1 || recs[0].Container.ID == "" {
+				t.Fatalf("grant did not name its container: %+v, %v", recs, err)
 			}
 			h.restart()
 			if cancelled {
@@ -1875,8 +1881,8 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 			h.cycle()
 			select {
 			case got := <-probed:
-				if got != custody {
-					t.Fatalf("wrong qualification custody: %+v", got)
+				if got != recs[0].Container {
+					t.Fatalf("wrong qualification container: %+v", got)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the successor did not inspect the old tree")
@@ -2712,6 +2718,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				// acknowledge release. The record must survive re-exec.
 				h.restart()
 				h.api.setOffline(false)
+				h.untilReleased(ref1, false)
 				h.cycle()
 				if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased {
 					t.Fatalf("lost release evidence on re-exec: %+v", r)
@@ -3107,6 +3114,7 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Fatalf("the attempt's files were removed: %v", err)
 	}
+	h.until(h.gone(ref1), false)
 	if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
 		t.Fatal("custody record left")
 	}
@@ -3261,6 +3269,8 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	h.w.signal(h.ctx, contract.SignalSleepSoon)
 	p := h.runner.proc(0)
 	h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+	h.untilReleased(ref1, false)
+	h.w.signal(h.ctx, contract.SignalWoke)
 	h.until(h.gone(ref1), false)
 	if _, ok := h.api.result(); ok {
 		t.Fatal("a slept attempt sent a result")
@@ -3876,7 +3886,8 @@ func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) 
 		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key,
 		Dirs: attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
 	})
-	h.w.finishDeletion(a)
+	h.w.attempts[ref1] = a
+	h.w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView != nil ||
 		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
@@ -3995,6 +4006,7 @@ func TestRestartPreservesReleasedTreeWithoutDeletionAuthorization(t *testing.T) 
 	}
 	h.api.custodyProofs = true
 	h.restart()
+	h.untilReleased(ref1, false)
 	h.cycle()
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased || r.Deletion != nil {
 		t.Fatalf("report of preserved legacy tree: %+v", r)
@@ -4009,7 +4021,6 @@ func TestPreservedReleaseRemovesLaunchCopy(t *testing.T) {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
 			h := newHarness(t)
 			h.api.custodyProofs = true
-			h.w.custodyProofs = true
 			h.w.cfg.Node.CacheRoot = t.TempDir()
 			dirs := attemptDirs(h.root, "job-1-1")
 			if err := makeDirs(dirs); err != nil {
@@ -4469,7 +4480,8 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
 		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key, EnvironmentView: &method, Dirs: dirs,
 	})
-	h.w.finishDeletion(a)
+	h.w.attempts[ref1] = a
+	h.w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != method ||
 		!slices.Equal(got.Retained, []string{contract.RetainedPublicEnvironment}) ||
@@ -4798,7 +4810,8 @@ func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
 	a := w.newAttempt(l, record{
 		Ref: ref1, Session: w.session, Launch: l, PrivateData: true, EnvironmentView: &view, Dirs: dirs,
 	})
-	w.finishDeletion(a)
+	w.attempts[ref1] = a
+	w.release(a, deleteWithReceipt)
 	got := a.rec.Deletion
 	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != view ||
 		len(got.Retained) != 0 || len(got.RetainedArtifacts) != 0 || len(got.IsolatedEnvironments) != 0 {

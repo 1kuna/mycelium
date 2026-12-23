@@ -896,7 +896,9 @@ launch without a separate round trip.
 4. On exit the worker uploads outputs, then calls
    `POST /api/workers/complete`. The queue verifies the outputs, commits
    acceptance or failure, and the next reply says `release N`. The worker
-   cleans N and stops reporting it.
+   empties N's container, stores what will happen to its folder, does it,
+   and reports the release until the queue acknowledges it. Every release
+   takes this path, so a restart resumes from the stored step.
 5. A worker restart creates a new session. Send `previous_session`, ledger
    proof and the recovered inventory. Atomically rebind current attempts
    and fence predecessor sessions, including delayed inventories and
@@ -904,6 +906,26 @@ launch without a separate round trip.
    proven pre-start records after reconciliation. Preserve ambiguous
    custody. Use `Stale` to stop displaced attempts through the worker stop
    path. Re-execute upgrades only between `Runner.Start` calls.
+   The grant's record names the attempt's container before anything runs in
+   it: a cgroup on Linux, a Seatbelt mark on macOS and a Job Object on
+   Windows. Every setup step and the command start inside it, except a
+   shared environment build. Setup ends with its worker. A pre-start record
+   is replayed only once its container is empty and its folder is gone.
+   Emptying kills what is left. In an XPU attempt on Linux, everything that
+   ends a process sends SIGTERM, whether or not its worker is alive. Only
+   the worker may then kill, and only a setup step it has frozen and found
+   with no card open or mapped. A process that stays keeps the attempt
+   waiting. The wait itself records that, whichever part of Mycelium is
+   waiting, and the worker reports every such wait as needing a person.
+   The container has limits:
+   - Linux: an unsandboxed process can move itself to a sibling cgroup.
+   - Linux without a cgroup: only the supervisor accounts for its processes.
+     If it is killed, what it started is not found.
+   - macOS: a plain job under its own account carries no mark. The worker
+     tracks it by account, and waits for that account to be empty before it
+     releases the attempt.
+   - Windows: the job ends with its worker or its stop call. Emptying only
+     waits for it.
 6. After launch, local bookkeeping errors do not decide a result. Resume
    logs from the queue's committed stream offset. Collect successful
    outputs and retry delivery until the queue settles them. A final

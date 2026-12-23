@@ -103,16 +103,10 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.xpu {
 		return
 	}
-	grace := r.grace
+	grace := a.stopGrace(r)
 	var saveCap time.Time
 	now := w.clock.Now()
 	if r.save {
-		if grace <= 0 {
-			grace = contract.FirstSaveGrace
-			if a.launch.SaveTime > 0 {
-				grace = 2 * a.launch.SaveTime
-			}
-		}
 		if a.launch.CheckpointGrace > 0 {
 			saveCap = now.Add(a.launch.CheckpointGrace)
 		}
@@ -158,6 +152,17 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	}()
 }
 
+// stopGrace is how long a stop lets the tree exit before it does more.
+func (a *attempt) stopGrace(r stopReq) time.Duration {
+	if !r.save || r.grace > 0 {
+		return r.grace
+	}
+	if a.launch.SaveTime > 0 {
+		return 2 * a.launch.SaveTime
+	}
+	return contract.FirstSaveGrace
+}
+
 // stopDeadline applies an explicit job cap to the save's current deadline.
 func stopDeadline(deadline, cap time.Time) time.Time {
 	if !cap.IsZero() && cap.Before(deadline) {
@@ -201,11 +206,10 @@ func (w *worker) watchSaving(a *attempt) {
 // released once. Releasing a tree that still runs kills it first.
 func (w *worker) releaseLocked(a *attempt) {
 	if a.settled || a.phase == contract.PhaseRefused {
-		a.keepReport = true
 		a.releaseOnce.Do(func() { close(a.released) })
 		return
 	}
-	w.abandonLocked(a, true)
+	w.abandonLocked(a)
 }
 
 // abandonLocked lets go of an attempt the queue no longer wants here (a
@@ -213,11 +217,11 @@ func (w *worker) releaseLocked(a *attempt) {
 // through the stop path, with no save (the queue has moved the job, and its
 // save would be refused), and let the life goroutine clean after exact
 // exit. An XPU tree already asked to stop has had its SIGTERM.
-func (w *worker) abandonLocked(a *attempt, keepReport bool) {
+func (w *worker) abandonLocked(a *attempt) {
 	if a.letGo {
 		return
 	}
-	a.letGo, a.keepReport = true, keepReport
+	a.letGo = true
 	a.cancel()
 	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
 		w.stopTreeLocked(a, stopReq{})

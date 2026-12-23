@@ -206,7 +206,6 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
@@ -225,6 +224,9 @@ type worker struct {
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
 }
+
+// syncJournal is a variable so the crash test can stop at each write.
+var syncJournal = (*os.File).Sync
 
 func newWorker(cfg Config) (*worker, error) {
 	if cfg.Node.SetupPermits < 0 {
@@ -254,7 +256,7 @@ func newWorker(cfg Config) (*worker, error) {
 		logWake:     make(chan struct{}, 1),
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
-		syncFile:    (*os.File).Sync,
+		syncFile:    syncJournal,
 		contact:     noContact,
 		contacted:   make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
@@ -965,7 +967,6 @@ func (w *worker) cycle(ctx context.Context) {
 		return slices.Contains(reply.ReleaseAcks, r.Ref)
 	})
 	w.mu.Lock()
-	w.custodyProofs = reply.CustodyProofs
 	if w.prepLog == c.PreparationLog {
 		w.prepLog = nil
 	}
@@ -1015,7 +1016,7 @@ func (w *worker) cycle(ctx context.Context) {
 		} else if reply.CustodyProofs && !slices.Contains(reply.ReleaseAcks, r.Ref) {
 			continue
 		}
-		if a := w.attempts[r.Ref]; r.Deletion == nil && a != nil && (a.rec.Released || a.recoveredHold == nil && a.rec.Custody != nil && a.rec.Result == nil) {
+		if r.Deletion == nil && w.attempts[r.Ref] != nil {
 			if err := w.removeRecordLocked(r.Ref); err != nil {
 				log.Printf("worker: %v: remove released custody: %v", r.Ref, err)
 				continue
@@ -1689,6 +1690,10 @@ func (w *worker) checkin() contract.Checkin {
 		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
 	}
 	care := machine.Care()
+	var cardWaits []contract.CardWait
+	if runner, ok := w.cfg.Runner.(interface{ CardWaits() []contract.CardWait }); ok {
+		cardWaits = runner.CardWaits()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.inventory.MachineCare != care {
@@ -1814,10 +1819,12 @@ func (w *worker) checkin() contract.Checkin {
 		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
-			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
-			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
+			c.Environments = putCleanupReport(c.Environments, contract.CleanupKey(a.ref), a.cleanupPending,
 				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
 		}
+	}
+	for _, wait := range cardWaits {
+		c.Environments = w.putCardWait(c.Environments, wait)
 	}
 	// An exit can race the sampler. Report the next paired reading
 	// promptly so the planner can refill the released room.
@@ -1949,7 +1956,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 	defer w.mu.Unlock()
 	for _, ref := range reply.Stale {
 		if a := w.attempts[ref]; a != nil {
-			w.abandonLocked(a, reply.CustodyProofs)
+			w.abandonLocked(a)
 		}
 	}
 	for _, d := range reply.Directives {
@@ -2072,7 +2079,7 @@ func (w *worker) sleep(ctx context.Context) {
 			w.haltLocked(a, stopReq{})
 			continue
 		}
-		w.abandonLocked(a, false)
+		w.abandonLocked(a)
 	}
 }
 

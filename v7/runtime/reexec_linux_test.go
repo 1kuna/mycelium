@@ -312,7 +312,7 @@ func (g *changedMembership) members() ([]int, error) {
 
 func TestXPUCleanupRechecksCgroupAfterPin(t *testing.T) {
 	g := &changedMembership{pid: unrelatedSession(t)}
-	if err := waitForDeviceExit(g); err != nil {
+	if err := waitForDeviceExit(g, nil); err != nil {
 		t.Fatal(err)
 	}
 }

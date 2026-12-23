@@ -46,15 +46,17 @@ func newHost(cfg Config) (host, error) {
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return nil, err
 	}
-	m := sandboxMode()
-	h := linuxHost{enforcer: m.enforcer, tool: m.tool, probePidfd: checkPidfd}
+	var slice string
 	if cfg.Slice != "" {
-		slice, err := setupSlice(cfg.Slice)
-		if err != nil {
+		// Before any child: recent kernels keep one in its cgroup for a
+		// moment after it is reaped, and the slice itself must be empty.
+		var err error
+		if slice, err = setupSlice(cfg.Slice); err != nil {
 			return nil, err
 		}
-		h.slice = slice
 	}
+	m := sandboxMode()
+	h := linuxHost{enforcer: m.enforcer, tool: m.tool, slice: slice, probePidfd: checkPidfd}
 	return h, nil
 }
 
@@ -229,9 +231,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	// Parent death stops a whole PID namespace. In the host namespace
 	// it can kill just the launcher, stranding its payload. Let the
 	// launcher drain its own groups on control-pipe EOF there, and on
-	// cooperative devices where termination must allow a save.
+	// an XPU attempt, whose processes the kernel must not kill either.
 	base := []string{pol.Tool, "--unshare-user"}
-	if pol.Sandbox && !p.hasDevice("xpu") {
+	if pol.Sandbox && !p.xpu() {
 		base = append(base, "--die-with-parent")
 	}
 	a := slices.Clone(base)

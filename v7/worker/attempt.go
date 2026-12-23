@@ -84,7 +84,6 @@ type attempt struct {
 	discard         bool // the queue explicitly released a refused or abandoned grant
 	cleaning        bool // end has begun: nothing reads the attempt's files any more
 	letGo           bool // stale, slept or released while held: clean, then forget
-	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -130,6 +129,14 @@ func (a *attempt) report() contract.AttemptReport {
 		r.Checkpoint = a.checkpoint
 	}
 	return r
+}
+
+// xpuRef names the attempt to a runner that must not kill XPU work.
+func (a *attempt) xpuRef() contract.AttemptRef {
+	if !a.xpu {
+		return contract.AttemptRef{}
+	}
+	return a.ref
 }
 
 // mainStarted is when the command itself began: the runtime's record,
@@ -280,6 +287,7 @@ func (w *worker) startLocked(l contract.Launch) {
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
+		rec.Container = newContainer(l.Ref, rec.Dirs.Root)
 	}
 	a := w.newAttempt(l, rec)
 	w.owners.generation++
@@ -420,6 +428,11 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			spec.MemoryLimit = a.launch.MemoryLimit
 		}
 		spec.Background = spec.Background || ownerHere
+		// A shared build serves other attempts too, so it keeps its own.
+		if strings.HasPrefix(spec.Dirs.Root, a.dirs.Root+string(filepath.Separator)) {
+			spec.Container, spec.WithWorker = a.rec.Container, a.rec.Container.ID != ""
+		}
+		spec.XPU = a.xpuRef()
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 		if a.launch.CheckOnly { // the check is this job's command
 			spec.Record = func(contract.Custody) error {
@@ -538,12 +551,22 @@ func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending)
 	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()
 	w.poke()
-	select {
-	case <-w.ctx.Done():
+	// A stop that failed is tried again. This is immediate for a shared
+	// build, which runs outside the attempt's container.
+	if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
 		return
-	case <-pending.KillReturned:
 	}
-	w.poke()
+	w.mu.Lock()
+	contained := pending.ContainerEmptied()
+	w.mu.Unlock()
+	if !contained {
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-pending.KillReturned:
+		}
+		w.poke()
+	}
 	select {
 	case <-w.ctx.Done():
 		return
@@ -560,11 +583,6 @@ func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending)
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
-	// A resumed attempt may choose a view after its previous worker fell
-	// back to an attempt-local install. Settle the old writer first.
-	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
-		return nil
-	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
@@ -780,6 +798,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
 		Dirs:            a.dirs,
+		Container:       a.rec.Container,
+		XPU:             a.xpuRef(),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),
@@ -1828,7 +1848,7 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	}
 	log.Printf("worker: %v: %s: %v; letting go", a.ref, step, err)
 	w.mu.Lock()
-	w.abandonLocked(a, false)
+	w.abandonLocked(a)
 	w.mu.Unlock()
 }
 
@@ -1884,9 +1904,8 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 	})
 }
 
-// end cleans the attempt after its tree is gone and its result settled or
-// refused: directories, logs and custody record. A released attempt is
-// reported once more as released; anything else is forgotten at once.
+// end releases the attempt after its tree is gone and its result settled or
+// refused.
 func (w *worker) end(a *attempt) {
 	w.lockRecord(a)
 	a.cleaning = true
@@ -1896,66 +1915,24 @@ func (w *worker) end(a *attempt) {
 		a.spool.close()
 		a.spool.send.Unlock()
 	}
+	defer w.cfg.Envs.Release(a.envKeys...)
 	w.mu.Lock()
-	private := a.rec.PrivateData
-	noProcess := a.rec.Custody == nil
-	accepted := a.settled
+	private, accepted := a.rec.PrivateData, a.settled
 	keep := !accepted && (private || a.rec.Custody != nil) || !private && keepFiles(a.rec.Result)
 	if a.launch.NoRetainedData && a.discard {
 		keep = false
 	}
-	w.mu.Unlock()
-	defer w.cfg.Envs.Release(a.envKeys...)
-	if private && noProcess && !w.settlePrivateInstall(a) {
-		return
-	}
-	// The queue accepted the result, or released the attempt knowing it
-	// holds none (abandoned or refused): delete with a receipt either way,
-	// so every ephemeral attempt the queue lets go ends with proof.
-	if private && (accepted || a.discard) {
-		w.finishDeletion(a)
-		return
-	}
-	if !w.retryCustody(a, func() error {
-		w.lockRecord(a)
-		defer w.mu.Unlock()
-		if a.dirs.Root == "" || !a.launch.NoRetainedData && !w.custodyProofs && w.cfg.Cluster == "" {
-			return nil
-		}
-		a.keepReport = true
-		return w.rememberReleaseLocked(a, keep)
-	}) {
-		return
-	}
+	f := deleteFolder
 	switch {
-	case a.dirs.Root == "":
+	case private && (accepted || a.discard):
+		// The queue accepted the result, or released the attempt knowing it
+		// holds none (abandoned or refused): either way it gets proof.
+		f = deleteWithReceipt
 	case keep:
-		if !w.retryCustody(a, func() error {
-			if err := w.releaseImageCopy(a.dirs.Root); err != nil {
-				return err
-			}
-			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
-		}) {
-			return
-		}
-	default:
-		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
-			return
-		}
-	}
-	w.mu.Lock()
-	if !a.rec.Released {
-		if err := w.removeRecordLocked(a.ref); err != nil {
-			log.Printf("worker: %v: custody record: %v", a.ref, err)
-		}
-	}
-	if a.keepReport {
-		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil
-	} else if w.attempts[a.ref] == a {
-		delete(w.attempts, a.ref)
+		f = preserveFolder
 	}
 	w.mu.Unlock()
-	w.poke()
+	w.release(a, f)
 }
 
 func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {

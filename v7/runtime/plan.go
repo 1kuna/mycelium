@@ -26,6 +26,7 @@ type plan struct {
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
 	Devices     []contract.Device    `json:"devices,omitempty"`
 	Eval        *contract.EvalInputs `json:"eval,omitempty"`
+	XPU         contract.AttemptRef  `json:"xpu"` // the XPU attempt behind the tree, see endTree; always written, so its absence marks an older release's plan
 	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
@@ -38,6 +39,7 @@ type plan struct {
 	LogStart         int64                         `json:"log_start,omitempty"`
 	StreamLogsOnly   bool                          `json:"stream_logs_only,omitempty"`
 	Policy           policy                        `json:"policy"`
+	Container        contract.Container            `json:"container,omitzero"`
 	Overlay          *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
 	SidecarOverlays  []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
 	Exe              string                        `json:"exe"`
@@ -47,6 +49,18 @@ type plan struct {
 func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
 
 func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
+
+// leaseRoot is the folder this tree's supervisor holds a shared lock on
+// while it lives, "" for none.
+func (p *plan) leaseRoot() string {
+	if p.Container.ID != "" {
+		return p.Container.Root
+	}
+	if p.needsAttachment() {
+		return p.Dirs.Root
+	}
+	return ""
+}
 
 func (p *plan) overlays() []contract.EnvironmentOverlay {
 	if p.Overlay == nil {
@@ -90,6 +104,19 @@ type policy struct {
 	JobUID    uint32   `json:"job_uid,omitempty"`
 	JobLease  string   `json:"job_lease,omitempty"`
 }
+
+func (p *plan) xpu() bool { return p.XPU != (contract.AttemptRef{}) }
+
+// nameXPU covers a tree that says it is XPU work only by its devices.
+func (p *plan) nameXPU() {
+	if !p.xpu() && p.hasDevice("xpu") {
+		p.XPU = p.Ref
+	}
+}
+
+// command reports whether this tree is an attempt's command. Setup and shared
+// builds run under references of their own, without an attempt number.
+func (p *plan) command() bool { return p.Ref.Attempt != 0 }
 
 func (p *plan) hasDevice(platform string) bool {
 	return slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == platform })
@@ -201,7 +228,8 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, DiskWeight: s.DiskWeight, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		XPU: s.XPU, Cores: s.Cores, Background: s.Background, DiskWeight: s.DiskWeight, StreamLogsOnly: s.StreamLogsOnly, Exe: exe, Container: s.Container}
+	p.nameXPU()
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

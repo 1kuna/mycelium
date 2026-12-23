@@ -356,6 +356,8 @@ type fakeRunner struct {
 	adoptLogs io.Writer
 	adoptFrom int64
 	exited    func(contract.Custody) bool
+	empty     func(context.Context, contract.Container, bool) error
+	emptied   []contract.Container
 	// waiting: main hasn't begun when the tree starts (sidecars not ready)
 	waiting bool
 	// recorded, when set, is signalled once a start's custody is on disk;
@@ -396,6 +398,9 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if rec.Ref != s.Ref || rec.Dirs != s.Dirs || rec.Custody == nil {
 		return nil, errors.New("job would run before its custody was recorded")
 	}
+	if s.Container.ID == "" || s.Container != rec.Container {
+		return nil, errors.New("job would run outside its recorded container")
+	}
 	r.starts, r.procs = append(r.starts, s), append(r.procs, p)
 	r.ev.add("start")
 	return p, nil
@@ -409,6 +414,17 @@ func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, logs io.Writer
 		return p, nil
 	}
 	return nil, errors.New("tree gone")
+}
+
+func (r *fakeRunner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
+	r.mu.Lock()
+	empty := r.empty
+	r.emptied = append(r.emptied, c)
+	r.mu.Unlock()
+	if empty != nil {
+		return empty(ctx, c, kill)
+	}
+	return nil
 }
 
 func (r *fakeRunner) Exited(c contract.Custody) bool {

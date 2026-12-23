@@ -54,6 +54,7 @@ const (
 	ReasonOwnerBusy           = "owner_busy"          // machine_owner: lending off or owner pressure
 	ReasonProjectLimit        = "project_limit"       // policy_owner: project limit or fan-out concurrency
 	ReasonLaunchFailure       = "launch_failure"      // operator: a launch prerequisite failed on this route
+	ReasonCardHeld            = "xpu_process_running" // operator: a process of the job outlived its stop and may hold the card
 	ReasonStorageDown         = "storage_unavailable" // operator: a declared NAS root is unreachable
 )
 
@@ -64,7 +65,7 @@ var reasonOwners = map[string]Owner{
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou, ReasonParityRequired: OwnerYou,
 	ReasonExtensionDeviceHold: OwnerOperator, ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
-	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator, ReasonLaunchFailure: OwnerOperator,
+	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator, ReasonCardHeld: OwnerOperator, ReasonLaunchFailure: OwnerOperator,
 }
 
 // ReasonOwner returns the fixed owner of a code, and false for an unknown code.

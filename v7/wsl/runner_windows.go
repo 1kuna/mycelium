@@ -24,6 +24,7 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 	s := local
 	s.Dirs, s.Workdir = r.Guest.dirs(s.Dirs), r.Guest.translate(s.Workdir)
 	s.Record, s.AuthorizeStart, s.StartBefore, s.Logs, s.Observe = nil, nil, nil, nil, nil
+	s.Container = contract.Container{} // names a Windows folder; the guest keeps its own custody
 	s.Env = maps.Clone(local.Env)
 	for k, v := range s.Env {
 		s.Env[k] = r.Guest.translate(v)
@@ -49,6 +50,12 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return nil, err
 	}
 	return r.process(c, id, logs, from), nil
+}
+
+// EmptyContainer covers setup, which runs natively. A guest command is
+// recorded and adopted by its own custody.
+func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
+	return r.Native.EmptyContainer(ctx, c, kill)
 }
 
 func (r *Runner) Exited(c contract.Custody) bool {

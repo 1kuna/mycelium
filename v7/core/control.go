@@ -612,6 +612,24 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 	return q.hostState(machine), nil
 }
 
+const cardHeldNext = "let the process finish or make it exit on its machine without SIGKILL, which can wedge the card, or restart the machine"
+
+// cardHeld is why a job can't end or restart by itself: its worker is waiting
+// for a process it must not kill.
+func (q *Queue) cardHeld(j *store.Job) *contract.Reason {
+	ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+	a := q.attempts[store.AttemptID(ref)]
+	if a == nil || q.machines[a.Machine] == nil {
+		return nil
+	}
+	cause := q.machines[a.Machine].environments[contract.CleanupKey(ref)].Cause
+	if cause == nil || cause.DetailCode != contract.CleanupHoldsCard {
+		return nil
+	}
+	return &contract.Reason{Code: contract.ReasonCardHeld, Owner: contract.OwnerOperator, Machine: a.Machine,
+		Clears: "the process exits", Next: cardHeldNext, Detail: cause.Reason}
+}
+
 // Cleanup remains with the worker until there is a reported stop failure.
 // Only a new report can release the RAM.
 func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
@@ -627,6 +645,9 @@ func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
 		if report.Cause.DetailCode == contract.BuildCleanupStopFailed {
 			hold.Owner = contract.OwnerOperator
 			hold.Next = "Drain the host and inspect the failed installer stop in worker logs. Confirm cleanup before resuming."
+		}
+		if report.Cause.DetailCode == contract.CleanupHoldsCard {
+			hold.Owner, hold.Next = contract.OwnerOperator, cardHeldNext
 		}
 		if pending == nil || pending.Owner != contract.OwnerOperator && hold.Owner == contract.OwnerOperator {
 			pending = hold
