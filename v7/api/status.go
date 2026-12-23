@@ -289,6 +289,8 @@ func alertNext(a contract.Alert) string {
 		return "check that " + a.Machine + " is up and its worker running"
 	case contract.AlertQueueMovePending:
 		return "install the queue's release on " + a.Machine
+	case contract.AlertPlannerFailed:
+		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
@@ -423,6 +425,10 @@ func Alerts(v contract.View) []contract.Alert {
 		if !slices.ContainsFunc(out, func(o contract.Alert) bool { return o.Code == a.Code && o.Machine == a.Machine }) {
 			out = append(out, a)
 		}
+	}
+	if f := v.Plan.Failed; f != nil {
+		add(contract.Alert{Code: contract.AlertPlannerFailed, Owner: contract.OwnerOperator, Since: f.Since,
+			Text: "the planner crashed, so nothing new starts; what runs goes on: " + f.Text})
 	}
 	machines := map[string]contract.MachineView{}
 	for _, m := range v.Machines {

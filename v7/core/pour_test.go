@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +26,13 @@ func TestPourRunsTheQueue(t *testing.T) {
 			watched, shown := 0, contract.Snapshot{}
 			var runs []contract.Observation
 			e.cfg.Show = func(s contract.Snapshot, _ contract.Plan, finished []contract.Observation) { shown, runs = s, finished }
-			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) { watched += len(p.Starts) }
+			// A shadow plans on what it was shown while the queue moves on.
+			var shadow sync.WaitGroup
+			defer shadow.Wait()
+			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) {
+				watched += len(p.Starts)
+				shadow.Go(func() { pour.New().Plan(s) })
+			}
 			r := newRig(t, e, returned)
 			w := r.station("worker")
 			w.report(t)
@@ -120,6 +127,93 @@ func TestPourRunsTheQueue(t *testing.T) {
 				}
 				shown, runs = contract.Snapshot{}, nil
 				r.restart(t)
+			}
+		})
+	}
+}
+
+type brittle struct {
+	contract.Planner
+	plans, checks bool // which of them crash
+}
+
+func (b *brittle) Plan(s contract.Snapshot) contract.Plan {
+	if b.plans {
+		panic("lost its way")
+	}
+	return b.Planner.Plan(s)
+}
+
+func (b *brittle) Delivery(now time.Time, p contract.Policy, m contract.MachineView, jobs []contract.JobView) contract.Delivery {
+	return &brittleDelivery{b.Planner.(contract.Deliverer).Delivery(now, p, m, jobs), b.checks}
+}
+
+type brittleDelivery struct {
+	contract.Delivery
+	crashes bool
+}
+
+func (d *brittleDelivery) Check(s contract.Start) (string, bool) {
+	if d.crashes {
+		panic("lost its place")
+	}
+	return d.Delivery.Check(s)
+}
+
+// A planner that crashes, planning or checking a grant, starts nothing and
+// says so. Machines still check in, results still land, and the first pass
+// that works goes on from there.
+func TestAPlannerCrashCostsOnlyItsPass(t *testing.T) {
+	t.Parallel()
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			t.Parallel()
+			e, b := newEnv(t), &brittle{Planner: pour.New()}
+			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, b
+			r := newRig(t, e, returned)
+			w := r.station("worker")
+			w.report(t)
+			first := r.queue(t, spec("first"))
+			r.plan(t)
+			d := find(w.exchange(t), contract.ActStart)
+			if d == nil {
+				t.Fatal("setup")
+			}
+			w.report(t, running(d.Ref))
+			b.plans = true
+			second := r.queue(t, spec("second"))
+			var since time.Time
+			for range 2 {
+				r.plan(t)
+				view, err := r.View(t.Context())
+				must(t, err)
+				f := view.Plan.Failed
+				if f == nil || f.Text != "lost its way" || !since.IsZero() && !f.Since.Equal(since) {
+					t.Fatalf("the crash is not shown, or not since it began: %+v", f)
+				}
+				since = f.Since
+				if again := find(w.exchange(t, running(d.Ref)), contract.ActStart); again != nil {
+					t.Fatalf("started %+v from a plan that failed", again.Ref)
+				}
+			}
+			zero := 0
+			w.finish(t, contract.AttemptResult{Ref: d.Ref, Released: true, Success: true, ExitCode: &zero, Outcome: contract.OutcomeAccepted, Run: 60e9})
+			if got := r.read(t, first.ID); got.State != contract.StateSucceeded {
+				t.Fatalf("the job that ran ended as %s", got.State)
+			}
+			b.plans, b.checks = false, true
+			r.plan(t)
+			if d = find(w.exchange(t), contract.ActStart); d != nil {
+				t.Fatalf("delivered %+v without a check", d.Ref)
+			}
+			b.checks = false
+			w.report(t)
+			r.plan(t)
+			if d = find(w.exchange(t), contract.ActStart); d == nil || d.Ref.Job != second.ID {
+				t.Fatalf("after the crashes the waiting job got %+v: %+v", d, r.read(t, second.ID).Reason)
+			}
+			if view, err := r.View(t.Context()); err != nil || view.Plan.Failed != nil {
+				t.Fatalf("the alert stays: %+v, %v", view.Plan.Failed, err)
 			}
 		})
 	}

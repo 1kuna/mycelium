@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 )
 
 const gb = uint64(1) << 30
@@ -1201,6 +1202,138 @@ func TestMemoryIsTakenFromProductionLast(t *testing.T) {
 		if pl := New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != want {
 			t.Errorf("alone %t: stops %+v, want %s", alone, pl.Stops, want)
 		}
+	}
+}
+
+// The planner this one replaces is the measure: whatever a machine holds and
+// however its reading looks, production is stopped only where that one would
+// stop it too.
+func TestProductionStopsOnlyWhereItDidBefore(t *testing.T) {
+	t.Parallel()
+	stopped := func(s contract.Snapshot, pl contract.Plan) map[string]string { // machine -> production stopped on it
+		out := map[string]string{}
+		for _, x := range pl.Stops {
+			for _, m := range s.Machines {
+				for _, a := range m.Running {
+					if a.Ref == x.Ref && a.Class == "production" {
+						out[m.ID] = a.Ref.Job
+					}
+				}
+			}
+		}
+		return out
+	}
+	// crowd gives every machine running work in any state, short of memory.
+	crowd := func(r *rand.Rand) contract.Snapshot {
+		w := randomWorld(r)
+		for i := range 2 + r.IntN(4) {
+			j := randomJob(r, fmt.Sprintf("waits%d", i))
+			j.card *= uint64(1 + r.IntN(3))
+			w.submit(j)
+		}
+		for i := range w.machines {
+			m := &w.machines[i]
+			for k := range 1 + r.IntN(4) {
+				j := randomJob(r, fmt.Sprintf("%s-%d", m.ID, k))
+				j.v.Class = []string{"production", "production", "experiment"}[r.IntN(3)]
+				j.v.Variants[0].Target.OS = m.Inventory.Kind.OS
+				j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: m.ID, Class: j.v.Class, Cores: j.cores, Resumable: j.v.Resumable,
+					StartedAt: t0.Add(-time.Duration(r.IntN(3600)) * time.Second), Expected: map[string]uint64{"ram": uint64(float64(j.ram) * (0.5 + r.Float64()))},
+					Guessed: r.IntN(2) == 0, Launching: r.IntN(8) == 0, Exited: r.IntN(8) == 0}
+				if j.on.Guessed && r.IntN(2) == 0 {
+					j.on.Known = map[string]uint64{"ram": uint64(float64(j.ram) * r.Float64())}
+				}
+				if j.v.Class != "production" && len(w.machines) > 1 && r.IntN(4) == 0 {
+					j.on.Stopping, j.on.StopTo, j.on.ReleaseBy = true, w.machines[(i+1)%len(w.machines)].ID, t0.Add(time.Minute)
+				}
+				w.submit(j)
+			}
+		}
+		s := w.snapshot()
+		for i := range s.Machines {
+			sample := &s.Machines[i].Sample
+			ram := &sample.Pools[0]
+			ram.ReserveBytes = uint64(r.IntN(5)) * gb
+			ram.FreeBytes = min(ram.FreeBytes, uint64(float64(ram.ReserveBytes)*1.3*r.Float64()))
+			for k := range sample.Attempts {
+				sample.Attempts[k].Growth = map[string]float64{"ram": float64(r.IntN(8)) * 1e6}
+			}
+			if r.IntN(6) == 0 {
+				sample.Attempts = sample.Attempts[1:]
+			}
+		}
+		return s
+	}
+	seen := make([]bool, 2000)
+	for seed := range seen {
+		s := crowd(rand.New(rand.NewPCG(uint64(seed), 7)))
+		before, now := stopped(s, plan.New().Plan(s)), stopped(s, New().Plan(s))
+		for m, job := range now {
+			if before[m] == "" {
+				t.Fatalf("seed %d: production %s stopped on %s, where the planner before stops none", seed, job, m)
+			}
+		}
+		seen[seed] = len(now) > 0
+	}
+	if !slices.Contains(seen, true) {
+		t.Error("no production was ever stopped, so this checked nothing")
+	}
+
+	run := func(id, class string, granted, uses uint64) *truth {
+		j := work(id, time.Hour, 1, uses, "linux")
+		j.v.Class = class
+		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: "a", Class: class, Cores: 1, StartedAt: t0.Add(-time.Minute), Expected: map[string]uint64{"ram": granted * gb}}
+		return j
+	}
+	for _, c := range []struct {
+		name string
+		set  func(w *world)
+	}{
+		{"a neighbour has just exited", func(w *world) {
+			gone := run("gone", "experiment", 20, 20)
+			gone.on.Exited = true
+			w.submit(run("prod", "production", 10, 8), gone)
+		}},
+		{"work is on its way there", func(w *world) {
+			w.machines = append(w.machines, box("b", 8, 32, "linux"))
+			comes := run("comes", "experiment", 20, 20)
+			comes.on.Machine, comes.on.Stopping, comes.on.StopTo, comes.on.ReleaseBy = "b", true, "a", t0.Add(time.Minute)
+			w.submit(run("prod", "production", 8, 8), comes)
+		}},
+		{"work like it was smaller", func(w *world) {
+			prod := run("prod", "production", 6, 6)
+			prod.on.Guessed, prod.on.Known = true, map[string]uint64{"ram": 3 * gb}
+			w.submit(prod)
+		}},
+	} {
+		w := newWorld(box("a", 8, 32, "linux"))
+		c.set(w)
+		s := w.snapshot()
+		for k := range s.Machines[0].Sample.Attempts {
+			s.Machines[0].Sample.Attempts[k].Growth = map[string]float64{"ram": 1e9}
+		}
+		s.Machines[0].Sample.Pools[0].FreeBytes, s.Machines[0].Sample.Pools[0].ReserveBytes = 2*gb, 2*gb
+		if got := stopped(s, New().Plan(s)); len(got) > 0 {
+			t.Errorf("%s: production stopped", c.name)
+		}
+	}
+}
+
+// Cards of one make can differ in size. What waits for the larger one says so
+// of the smaller, too.
+func TestUnequalCards(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24), gpu("cuda:1", "cuda", 12)))
+	for _, id := range []string{"runs", "waits"} {
+		j := onGPU(work(id, time.Hour, 1, 4, "linux"), "cuda", 20)
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = j.ram, j.card
+		w.submit(j)
+		w.step(t, time.Minute)
+	}
+	pl := New().Plan(w.snapshot())
+	i := slices.IndexFunc(pl.DeviceFits, func(f contract.DeviceFit) bool { return f.Slot == "cuda:1" })
+	if i < 0 || len(pl.DeviceFits[i].Obstacles) == 0 || !strings.Contains(pl.DeviceFits[i].Obstacles[0].Detail, "cuda:1 has 12.0 GiB") {
+		t.Errorf("the smaller card is unused because of %+v", pl.DeviceFits)
 	}
 }
 

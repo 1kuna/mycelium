@@ -1596,6 +1596,15 @@ type Plan struct {
 	// Trials run an unproven form on capacity nothing else wants. Each is
 	// checked against the job's normal result and never delivered.
 	Trials []Start `json:",omitempty"`
+
+	// Failed is a crash of the planner. The queue sets it on the last plan
+	// that worked, with nothing in it left to do, and keeps going.
+	Failed *PlanFailure `json:",omitempty"`
+}
+
+type PlanFailure struct {
+	Since time.Time
+	Text  string
 }
 
 // PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.

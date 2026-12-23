@@ -18,12 +18,10 @@ type shadow struct {
 	planner contract.Planner
 	path    string
 
-	busy   sync.Mutex // held while it decides
+	busy   sync.Mutex // held while it decides; a pass meanwhile goes unwatched
 	last   string     // the differences last written
 	passes int        // since then
 	worst  time.Duration
-
-	mu sync.Mutex // guards the file
 }
 
 type shadowStart struct {
@@ -51,13 +49,19 @@ type shadowDiff struct {
 	Failed       string        `json:"failed,omitempty"`
 }
 
-// watch runs under the queue's lock, which keeps the snapshot still, so it
-// only computes. The file is written after.
+// watch runs under the queue's lock, so it only takes the snapshot, which
+// nothing changes any more, and decides after.
 func (s *shadow) watch(snap contract.Snapshot, live contract.Plan) {
 	if !s.busy.TryLock() {
 		return
 	}
-	defer s.busy.Unlock()
+	go func() {
+		defer s.busy.Unlock()
+		s.decide(snap, live)
+	}()
+}
+
+func (s *shadow) decide(snap contract.Snapshot, live contract.Plan) {
 	began := time.Now()
 	diff := s.compare(snap, live)
 	s.passes, s.worst = s.passes+1, max(s.worst, time.Since(began))
@@ -67,7 +71,7 @@ func (s *shadow) watch(snap contract.Snapshot, live contract.Plan) {
 	}
 	line := fmt.Appendf(nil, `{"at":%q,"passes":%d,"worst_ms":%.1f,"diff":%s}`+"\n", snap.Now.Format(time.RFC3339), s.passes, float64(s.worst.Microseconds())/1e3, body)
 	s.last, s.passes, s.worst = string(body), 0, 0
-	go s.write(line)
+	s.write(line)
 }
 
 func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDiff) {
@@ -114,8 +118,6 @@ func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDi
 }
 
 func (s *shadow) write(line []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Days of differences fit in this, and it must never fill the queue's disk.
 	if at, err := os.Stat(s.path); err == nil && at.Size() > 64<<20 {
 		_ = os.Rename(s.path, s.path+".1")

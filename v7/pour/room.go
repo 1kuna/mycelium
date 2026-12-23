@@ -34,6 +34,7 @@ type machine struct {
 	short  bool  // memory is at the reserve
 	under  bool  // and below it
 	tight  bool  // too short of something for any start until work leaves
+	coming int64 // RAM kept for work on its way here
 	lagged bool  // the reading still includes an attempt that has gone
 	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
 	agreed bool  // its starts were weighed when they were planned
@@ -189,7 +190,7 @@ func (p *pass) account(m *machine) {
 				need = max(need, foot, peak)
 				held = need - foot
 				if name == "ram" {
-					h.over = max(0, peak-clamp(e))
+					h.over = max(0, peak-clamp(a.Expected[name]))
 				}
 			} else {
 				unlisted[name] += need
@@ -256,12 +257,38 @@ func (p *pass) account(m *machine) {
 				for name, e := range a.Expected {
 					if pl := m.pools[name]; name == "ram" && pl != nil {
 						pl.free -= clamp(e)
+						m.coming += clamp(e)
 					}
 				}
 				m.idle -= a.Cores
 			}
 		}
 	}
+}
+
+// overdrawn says whether the RAM m's work was granted, or has used where that
+// is more, no longer fits there.
+func (m *machine) overdrawn() bool {
+	i := slices.IndexFunc(m.v.Sample.Pools, func(pl contract.Pool) bool { return pl.Name == "ram" })
+	if i < 0 {
+		return false
+	}
+	pl := &m.v.Sample.Pools[i]
+	free, most := clamp(pl.FreeBytes)-clamp(pl.AdmissionReserve())-clamp(m.v.BuildRAM), clamp(pl.Ceiling())-clamp(m.v.BuildRAM)
+	for _, h := range m.holds {
+		e, ok := h.a.Expected["ram"]
+		if !ok {
+			continue
+		}
+		all, rest := e, e
+		for _, rd := range m.v.Sample.Attempts {
+			if rd.Ref == h.a.Ref {
+				all, rest = rd.MemoryCharge("ram", e)
+			}
+		}
+		free, most = free-clamp(rest), most-clamp(all)
+	}
+	return min(free, most) < 0
 }
 
 // describe finds what a live attempt is and when it should end.
