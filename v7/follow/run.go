@@ -77,6 +77,10 @@ func Main(args []string) int {
 	tell()
 	fail := func(code string, err error) int {
 		last.Cause = &contract.Cause{Operation: "follow", Class: "host", Code: code, Reason: err.Error()}
+		var known *contract.CauseError
+		if errors.As(err, &known) {
+			last.Cause = &known.Cause
+		}
 		tell()
 		fmt.Fprintln(os.Stderr, "myce:", err)
 		return 125
@@ -119,7 +123,9 @@ func Main(args []string) int {
 		return fail("guest_failed", err)
 	}
 	srv := rpc.NewServer()
-	if err := srv.RegisterName("Files", &files{newShelf(ctx, d, p.Cache)}); err != nil {
+	shelf := newShelf(ctx, d, p.Cache)
+	shelf.lost = func(err error) { cancel(err); g.Close() }
+	if err := srv.RegisterName("Files", &files{shelf}); err != nil {
 		return fail("guest_failed", err)
 	}
 	go srv.ServeConn(fc)

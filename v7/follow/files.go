@@ -23,9 +23,11 @@ import (
 // shelf is the donor's files on this machine's disk, named by what the donor
 // said each one was. All of the lane's jobs share it.
 type shelf struct {
-	d   *Donor
-	dir string
-	ctx context.Context
+	d    *Donor
+	dir  string
+	ctx  context.Context
+	born time.Time
+	lost func(error) // ends the job, which must not see a missing file instead
 
 	mu     sync.Mutex
 	dirs   map[string]*body.Listing
@@ -38,7 +40,19 @@ type flight struct {
 }
 
 func newShelf(ctx context.Context, d *Donor, dir string) *shelf {
-	return &shelf{d: d, dir: dir, ctx: ctx, dirs: map[string]*body.Listing{}, flight: map[string]*flight{}}
+	return &shelf{d: d, dir: dir, ctx: ctx, born: time.Now(), dirs: map[string]*body.Listing{}, flight: map[string]*flight{}}
+}
+
+// ask waits out a donor that is restarting. Once it has waited as long as the
+// job has run, starting again elsewhere costs no more than going on waiting.
+func (s *shelf) ask(route string, in, out any) error {
+	ctx, cancel := context.WithTimeout(s.ctx, max(time.Since(s.born), time.Minute))
+	defer cancel()
+	err := s.d.patient(ctx, route, in, out)
+	if err != nil && s.lost != nil {
+		s.lost(cause("donor_lost", "the machine its files come from stopped answering: "+err.Error()))
+	}
+	return err
 }
 
 func (s *shelf) name(p, sig string) string {
@@ -54,7 +68,7 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 		return l, nil
 	}
 	l = &body.Listing{}
-	if err := s.d.patient(s.ctx, routeList, p, l); err != nil {
+	if err := s.ask(routeList, p, l); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -102,7 +116,7 @@ func (s *shelf) fetch(at, p, sig string) error {
 	defer w.Close()
 	for off := int64(0); ; {
 		var b body.Blob
-		if err := s.d.patient(s.ctx, routeFetch, fetchAsk{p, off}, &b); err != nil {
+		if err := s.ask(routeFetch, fetchAsk{p, off}, &b); err != nil {
 			return err
 		}
 		if b.Err != "" {
@@ -122,7 +136,11 @@ func (s *shelf) fetch(at, p, sig string) error {
 	if err := errors.Join(w.Chmod(0o444), w.Close()); err != nil {
 		return err
 	}
-	return os.Rename(w.Name(), at)
+	// Never replace one: another job's guest may be opening it.
+	if err := os.Link(w.Name(), at); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func programPath(dir, sha string) string { return filepath.Join(dir, sha+".program") }
@@ -144,7 +162,17 @@ func fetchAll(ctx context.Context, d *Donor, a about, p Plan) error {
 			return errors.New("the guest's program does not match its digest")
 		}
 		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
-		if err := errors.Join(os.WriteFile(at+".new", b, 0o600), os.Rename(at+".new", at)); err != nil {
+		old = slices.DeleteFunc(old, func(o string) bool { return o == at }) // another job's start may have just put it here
+		w, err := os.CreateTemp(p.Dir, ".new-*")
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		if err = errors.Join(err, w.Close()); err == nil {
+			err = os.Rename(w.Name(), at)
+		}
+		if err != nil {
+			_ = os.Remove(w.Name())
 			return err
 		}
 		for _, o := range old { // a running guest has its program in memory

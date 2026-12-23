@@ -4,11 +4,8 @@ package follow
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -219,10 +216,8 @@ type Runner struct {
 	Lane *Lane
 }
 
-func (l *Lane) file(ref contract.AttemptRef, what string) string {
-	sum := sha256.Sum256([]byte(ref.Job))
-	return filepath.Join(l.State, "run", fmt.Sprintf("%s-%d.%s", hex.EncodeToString(sum[:8]), ref.Attempt, what))
-}
+// beside is a file of an attempt that its job can't see and that goes with it.
+func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d.Root, "follow."+what) }
 
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if !here(s.Target) {
@@ -260,17 +255,14 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return nil, err
 	}
-	plan := l.file(s.Ref, "plan")
-	if err := os.MkdirAll(filepath.Dir(plan), 0o700); err != nil {
-		return nil, err
-	}
+	plan := beside(s.Dirs, "plan")
 	if err := os.WriteFile(plan, b, 0o600); err != nil {
 		return nil, err
 	}
-	_ = os.Remove(l.file(s.Ref, "use"))
+	_ = os.Remove(beside(s.Dirs, "use"))
 	// The guest is the confinement; the process around it is this program.
 	s.Target = contract.ExecutionTarget{OS: "darwin", Arch: l.Arch, Platform: "cpu"}
-	s.Command = []string{l.Exe, Command, plan, l.file(s.Ref, "use")}
+	s.Command = []string{l.Exe, Command, plan, beside(s.Dirs, "use")}
 	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
 	s.Workdir, s.ReadOnly, s.EnvOverlay, s.SidecarOverlays, s.ImageCopies = s.Dirs.Root, nil, nil, nil, nil
@@ -279,7 +271,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		_ = os.Remove(plan)
 		return proc, err
 	}
-	return l.follow(proc), nil
+	return follow(proc, beside(s.Dirs, "use")), nil
 }
 
 func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
@@ -287,10 +279,10 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return p, err
 	}
-	if _, serr := os.Stat(r.Lane.file(c.Ref, "use")); serr != nil {
+	if _, serr := os.Stat(beside(c.Dirs, "use")); serr != nil {
 		return p, nil
 	}
-	return r.Lane.follow(p), nil
+	return follow(p, beside(c.Dirs, "use")), nil
 }
 
 // names picks what tells kinds of jobs apart: the program and its script.
@@ -321,6 +313,8 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 	if job["TMPDIR"] != "" {
 		out["TMPDIR"] = job["TMPDIR"]
 	}
+	// The attempt's own folder stays outside; the worker looks here too.
+	out[contract.EnvProgressFile] = filepath.Join(d.Tmp, procenv.ProgressName)
 	return out
 }
 
@@ -338,8 +332,8 @@ type followed struct {
 	done chan contract.Exit
 }
 
-func (l *Lane) follow(p contract.Process) contract.Process {
-	f := &followed{p, l.file(p.Ref(), "use"), make(chan contract.Exit, 1)}
+func follow(p contract.Process, file string) contract.Process {
+	f := &followed{p, file, make(chan contract.Exit, 1)}
 	go func() {
 		e, ok := <-p.Done()
 		if ok {
