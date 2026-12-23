@@ -166,19 +166,19 @@ func (v *View) OpportunityHours(project string, from time.Time) map[string]float
 }
 
 type HealthReport struct {
-	Pipelines        []PipelineStageStatus  `json:"pipelines,omitempty"`
-	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
-	Openings         []OpeningProgress      `json:"openings,omitempty"`
-	Waiting          []WaitState            `json:"waiting,omitempty"`
-	From             time.Time              `json:"from"`
-	Now              time.Time              `json:"now"`
-	Project          string                 `json:"project,omitempty"`
-	Machines         []MachineHealth        `json:"machines"`
-	IdleHoursScope   string                 `json:"idle_slot_hours_scope,omitempty"`
-	Webhooks         *WebhookFailures       `json:"webhooks,omitempty"`
-	RecordRetention  *RecordRetentionHealth `json:"record_retention,omitempty"`
-	QueueBackup      *QueueBackupHealth     `json:"queue_backup,omitempty"`
-	CheckpointMirror []Alert                `json:"checkpoint_mirror,omitempty"`
+	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
+	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
+	Openings        []OpeningProgress      `json:"openings,omitempty"`
+	Waiting         []WaitState            `json:"waiting,omitempty"`
+	From            time.Time              `json:"from"`
+	Now             time.Time              `json:"now"`
+	Project         string                 `json:"project,omitempty"`
+	Machines        []MachineHealth        `json:"machines"`
+	IdleHoursScope  string                 `json:"idle_slot_hours_scope,omitempty"`
+	Webhooks        *WebhookFailures       `json:"webhooks,omitempty"`
+	RecordRetention *RecordRetentionHealth `json:"record_retention,omitempty"`
+	QueueBackup     *QueueBackupHealth     `json:"queue_backup,omitempty"`
+	FileCopies      *FileCopiesHealth      `json:"file_copies,omitempty"`
 }
 
 // RecordRetentionHealth describes the current or most recent retention pass.
@@ -192,6 +192,27 @@ type RecordRetentionHealth struct {
 	FamiliesDetached     int       `json:"families_detached"`
 	FamiliesDeferred     int       `json:"families_deferred"`
 	ConversionUnverified bool      `json:"conversion_unverified,omitempty"`
+}
+
+// FileCopiesHealth says how far the queue's files are from two durable
+// copies, on its own disk and the NAS. Counts is absent until the first
+// comparison of both finishes.
+type FileCopiesHealth struct {
+	State      string          `json:"state"` // starting, copying, indexing, ready, waiting or paused
+	Reason     string          `json:"reason,omitempty"`
+	LastCopied time.Time       `json:"last_copied,omitzero"`
+	Counts     *FileCopyCounts `json:"counts,omitempty"`
+}
+
+type FileCopyCounts struct {
+	Files              int   `json:"files"`
+	OneCopy            int   `json:"one_copy"`
+	QueueDiskOnly      int   `json:"queue_disk_only"`
+	QueueDiskOnlyBytes int64 `json:"queue_disk_only_bytes"`
+	NASOnly            int   `json:"nas_only"`             // the queue's disk needed the room
+	NoCopy             int   `json:"no_copy,omitempty"`    // indexed, and found nowhere
+	Unreadable         int   `json:"unreadable,omitempty"` // the queue's disk could not read its copy
+	Unindexed          int   `json:"unindexed,omitempty"`  // on the NAS without an index row, to be given one
 }
 
 type QueueBackupHealth struct {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -176,10 +177,8 @@ func TestReclaimHistoricalCheckpointPayloads(t *testing.T) {
 		}
 		return v.Verify()
 	}))
-	for _, id := range []string{grant.Job, second.ID} {
-		got, err := m.CheckpointForMirror(t.Context(), id, 4)
-		if err != nil || got == nil || got.Files["current"] != ref(4) {
-			t.Fatalf("shared resume checkpoint of %q = %+v, %v", id, got, err)
-		}
+	live, err := m.LiveCheckpoints()
+	if err != nil || !slices.Contains(live, ref(4)) || slices.Contains(live, ref(5)) {
+		t.Fatalf("live checkpoints = %+v, %v", live, err)
 	}
 }

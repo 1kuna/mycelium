@@ -581,7 +581,7 @@ and [status](status.md).
 
 - **With or without a NAS.** The queue stores SHA-256-identified files and serves
   resumable transfers. Explicit NAS roots stay supported for model snapshots,
-  shared files and checkpoint mirrors. One store is not a backup.
+  shared files and the queue's second copies. One store is not a backup.
 - **Inputs are processed from local disk** (MY-36). Every input is copied to the
   executing machine first, whatever its size; shared read-only inputs are cached
   and verified per machine.

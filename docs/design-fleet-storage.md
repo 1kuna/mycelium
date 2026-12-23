@@ -482,7 +482,7 @@ Keep its authority and worker reconciliation fences.
 
 1. **Capture before enumeration.** Preserve a [recovery generation](operations.md#preserve-one-complete-generation)
    and keys. Measure upload, stage, restore and fetch rates. Keep the
-   [local store and pressure demoter](operations.md#configure-a-v7-queue-cold-tier)
+   [local store and pressure demoter](operations.md#keep-a-second-copy-on-a-nas)
    serving. Upgrade and drain legacy writers before snapshot B. Enable
    the bounded journal before B. Commit metadata effects with their
    mutations. For filesystem-only changes persist a sequenced dirty

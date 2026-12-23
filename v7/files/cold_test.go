@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,9 @@ func (i *coldInventory) IndexedFile(sha string) (contract.FileRef, bool, error) 
 	return contract.FileRef{}, false, nil
 }
 
-func (i *coldInventory) OldestFiles() ([]contract.FileRef, error) { return *i, nil }
+func (i *coldInventory) OldestFiles() ([]contract.FileRef, error)   { return slices.Clone(*i), nil }
+func (*coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return nil, nil }
+func (*coldInventory) ReclaimPending(string) (bool, error)          { return false, nil }
 
 func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()
@@ -249,7 +252,7 @@ func TestColdTierRequiresNewAgeAfterNASLosesCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				original := c.pending[ref.SHA256].info.ModTime()
+				original := c.copies.files[ref.SHA256].cold.info.ModTime()
 				writeFile(t, path, []byte("evil"))
 				if err := os.Chtimes(path, original, original); err != nil {
 					t.Fatal(err)
@@ -321,7 +324,10 @@ func TestColdTierStopsWhenSpaceReturnsDuringCopy(t *testing.T) {
 		return 150, 1000, nil
 	}
 	runCold(t, c, 0)
-	if len(c.pending) != 1 || c.pending[old.SHA256].info == nil {
+	if _, ok := c.copies.cold(old.SHA256); !ok {
+		t.Fatal("did not make the first copy")
+	}
+	if _, ok := c.copies.cold(newer.SHA256); ok {
 		t.Fatal("did not stop after the first copy")
 	}
 	assertHot(t, s, newer, true)

@@ -146,8 +146,27 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		}
 		fmt.Fprintln(&text, ".")
 	}
-	for _, alert := range report.CheckpointMirror {
-		fmt.Fprintln(&text, alert.Text)
+	if f := report.FileCopies; f != nil {
+		fmt.Fprintf(&text, "File copies %s", f.State)
+		if n := f.Counts; n != nil {
+			fmt.Fprintf(&text, ", %d of %d files have only one durable copy (%d on the queue's disk, %s; %d on the NAS)",
+				n.OneCopy, n.Files, n.QueueDiskOnly, contract.CapacityGiB(uint64(n.QueueDiskOnlyBytes)), n.NASOnly)
+			for _, bad := range []struct {
+				count int
+				what  string
+			}{{n.NoCopy, "have no copy"}, {n.Unreadable, "can't be read on the queue's disk"}, {n.Unindexed, "found on the NAS await an index row"}} {
+				if bad.count > 0 {
+					fmt.Fprintf(&text, ", %d %s", bad.count, bad.what)
+				}
+			}
+		}
+		if !f.LastCopied.IsZero() {
+			fmt.Fprintf(&text, ", last copied %s ago", max(0, report.Now.Sub(f.LastCopied)).Round(time.Second))
+		}
+		if f.Reason != "" {
+			fmt.Fprintf(&text, ", %s", f.Reason)
+		}
+		fmt.Fprintln(&text, ".")
 	}
 	if w := report.OldestReady; w != nil {
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))

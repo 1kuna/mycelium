@@ -496,6 +496,9 @@ func (s *Store) removeStored(sha string) error {
 	}
 	s.unsynced.Delete(s.blobPath(sha))
 	s.index.removed(sha, false)
+	if s.cold != nil {
+		s.cold.copies.hotGone(sha)
+	}
 	return nil
 }
 
@@ -542,6 +545,9 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) err
 		return err
 	}
 	s.index.landed(ref)
+	if s.cold != nil {
+		s.cold.copies.landed(ref)
+	}
 	return nil
 }
 

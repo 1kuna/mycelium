@@ -306,35 +306,6 @@ func (m *Member) Job(ctx context.Context, id string) (out contract.Job, err erro
 	return out, err
 }
 
-// CheckpointForMirror reads the file manifest omitted from the compact view.
-// A newer generation or a detached job supersedes the mirror's snapshot.
-func (m *Member) CheckpointForMirror(ctx context.Context, id string, generation int64) (out *contract.FileCheckpoint, err error) {
-	err = m.bulkRead(ctx, func(v *paged.View) error {
-		j, err := loadControl(v, id)
-		if errors.Is(err, paged.ErrMissing) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		c := j.Checkpoint
-		if c == nil || c.Generation != generation ||
-			(j.State.Terminal() && j.FinishedAt != nil && m.clock.Now().After(j.FinishedAt.Add(DefaultFileRetention))) {
-			return nil
-		}
-		files := c.Files
-		if j.CheckpointRef != 0 {
-			files, err = readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
-			if err != nil {
-				return err
-			}
-		}
-		out = &contract.FileCheckpoint{Generation: c.Generation, Files: files}
-		return nil
-	})
-	return out, err
-}
-
 func (m *Member) jobRequest(ctx context.Context, req command.Request, body any) (out contract.Job, err error) {
 	err = m.request(ctx, req, body, 0, false, func(v *paged.View, r decisionReceipt, _ *paged.Root) error {
 		var id string
