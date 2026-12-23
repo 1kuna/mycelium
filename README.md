@@ -76,9 +76,9 @@ with one computer that stays on, in the folder where you built `myce`:
 ```
 
 The first two commands install the queue and a worker as background services
-that start by themselves. `status` lists this machine as available for work
-once its worker has checked in, usually within seconds, and the job prints
-`hello`. If macOS asks to let `myce` find devices on your local network, allow
+that start by themselves. Once the worker has checked in, usually within
+seconds, `status` says `1 of 1 hyphae available` (a hypha is a machine that
+runs jobs), and the job prints `hello`. If macOS asks to let `myce` find devices on your local network, allow
 it. On Linux, run `sudo loginctl enable-linger $USER` once so the services keep
 running after you log out. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
