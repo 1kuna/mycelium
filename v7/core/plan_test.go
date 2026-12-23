@@ -1015,3 +1015,48 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 		}
 	}
 }
+
+// The release before this one can't read a build's receipt, so after going back
+// to it a job has only its saved deadline. That must move on during the build.
+func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, MinDeviceBytes: gib,
+			Environment: &contract.EnvironmentRecipe{Key: "slow", Backend: "uv"}}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 * gib}}
+	building := map[string]contract.EnvironmentPreparation{}
+	round := func() contract.CheckinReply {
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+			ParallelBuilds: true, SetupPermits: 2, Environments: building, LedgerComplete: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
+		must(t, err)
+		return r
+	}
+	round()
+	s := spec("job")
+	s.Class, s.StartWindow = "production", "10m"
+	j := e.submit(s)
+	e.tick()
+	r := round()
+	if r.PrepareKey != "slow" {
+		t.Fatalf("no build offered: %+v", e.job(j.ID).Reason)
+	}
+	for began := e.clock.Now(); e.clock.Now().Sub(began) < 19*time.Minute; {
+		e.clock.Advance(2 * time.Second)
+		elapsed := e.clock.Now().Sub(began)
+		building["slow"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID, BuildElapsed: &elapsed}
+		round()
+		e.tick()
+	}
+	saved := e.stored(j.ID)
+	if left := saved.StartBy.Sub(e.clock.Now()); saved.State != contract.StateQueued || left < 8*time.Minute || left > 10*time.Minute {
+		t.Fatalf("after 19 minutes of building the %s job has %s of its 10m window saved", saved.State, left)
+	}
+}

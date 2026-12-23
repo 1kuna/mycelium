@@ -1165,7 +1165,8 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 // killed for it by the same reading that asked the first build to stop.
 func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 	const gib = 1 << 30
-	for _, stuck := range []bool{false, true} {
+	for _, mode := range []string{"one is enough", "all are needed", "stuck"} {
+		stuck := mode == "stuck"
 		h := newHarness(t)
 		w := h.w
 		entered, release := make(chan struct{}, 2), make(chan struct{})
@@ -1204,16 +1205,21 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			h.clock.Advance(time.Millisecond)
 		}
 		w.mu.Lock()
-		newer := w.preparations["newer"]
+		older, newer := w.preparations["older"], w.preparations["newer"]
 		w.mu.Unlock()
 		read(2)
-		if newer.ctx.Err() == nil || killed() {
-			t.Fatalf("stuck %t: newer build stopped %t, job killed %t", stuck, newer.ctx.Err() != nil, killed())
+		if newer.ctx.Err() == nil || older.ctx.Err() != nil || killed() {
+			t.Fatalf("%s: newer build stopped %t, older %t, job killed %t", mode, newer.ctx.Err() != nil, older.ctx.Err() != nil, killed())
 		}
 		if stuck {
 			read(2)
 			if killed() {
 				t.Fatal("the job was killed while a build had yet to exit")
+			}
+			h.clock.Advance(yieldTime)
+			read(2)
+			if older.ctx.Err() == nil || killed() {
+				t.Fatalf("older build stopped %t beside a stuck one, job killed %t", older.ctx.Err() != nil, killed())
 			}
 			h.clock.Advance(buildWait)
 			read(2)
@@ -1222,6 +1228,20 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			}
 		} else {
 			<-newer.done
+			if mode == "all are needed" { // the others grew meanwhile
+				read(2)
+				if older.ctx.Err() == nil || killed() {
+					t.Fatalf("still short: older build stopped %t, job killed %t", older.ctx.Err() != nil, killed())
+				}
+				<-older.done
+				read(0)
+				if killed() {
+					t.Fatal("the job was killed though the builds gave their RAM back")
+				}
+				w.stopPreparations()
+				h.stop()
+				continue
+			}
 			read(1)
 			if killed() || onlyBuild(w) == nil {
 				t.Fatalf("job killed %t, or the older build stopped with room for both", killed())

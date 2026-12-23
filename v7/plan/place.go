@@ -161,7 +161,7 @@ func (p *pass) place(j *job) {
 	// A nearest reason describes one wait. Every otherwise viable peer
 	// may have the idle cache that can clear it.
 	if preparing == nil || !p.waitsOnBuild(preparing.m, id) {
-		yields := false
+		yields := false // on one machine at most
 		for _, r := range routes {
 			if r.diskBlocked || r.missing != nil && r.m.v.Prewarm && r.allowsPreparation() && p.preparationDiskBlocked(r) {
 				p.reclaim(r)

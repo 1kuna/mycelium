@@ -501,18 +501,12 @@ func (w *worker) buildCPUs(now time.Time) (cores float64) {
 
 // checkPreparations has a build give up its room when resources get tight,
 // the least urgent first and the newest among equals, because it loses least.
-// The next one stops only if a reading after the first has exited still shows
-// too little. The caller holds w.mu.
+// If that wasn't enough the rest stop together: builds can take RAM faster
+// than they exit one by one. The caller holds w.mu.
 func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
-	p := w.firstToYield(func(*preparation) bool { return true })
-	if p == nil || i < 0 || s.At.Before(w.buildStopped) {
+	if i < 0 || s.At.Before(w.buildStopped) {
 		return
-	}
-	for _, other := range w.preparations {
-		if other.ctx.Err() != nil {
-			return
-		}
 	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep
@@ -520,10 +514,30 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	// before using the attempt commitments to stop a build. A running build
 	// already holds its room, so an OS hold on new starts doesn't stop it.
 	mv := w.memoryViewLocked(s)
-	if s.Pools[i].AtAdmissionReserve() || !s.MemoryStale && plan.Room(&mv) == 0 {
+	if !s.Pools[i].AtAdmissionReserve() && (s.MemoryStale || plan.Room(&mv) != 0) {
+		w.ramYield = time.Time{}
+		return
+	}
+	first := w.ramYield.IsZero()
+	if !first && w.clock.Now().Sub(w.ramYield) < yieldTime {
+		for _, p := range w.preparations {
+			if p.ctx.Err() != nil {
+				return // its RAM is on its way
+			}
+		}
+	}
+	for p := w.firstToYield(func(*preparation) bool { return true }); p != nil; p = w.firstToYield(func(*preparation) bool { return true }) {
 		w.interruptPreparation(p, s, "ram", errPreparationPressure)
+		if first {
+			w.ramYield = w.clock.Now()
+			return
+		}
 	}
 }
+
+// yieldTime is long enough for a stopped build's processes to end. Clearing its
+// folder, which holds no RAM, can take longer.
+const yieldTime = time.Second
 
 // buildWait bounds how long builds that are giving their RAM back can spare a
 // job from the memory rule, so one that won't stop doesn't switch the rule off.
@@ -531,7 +545,7 @@ const buildWait = 5 * time.Second
 
 // buildsGiveWay says whether builds may still give back the RAM that s lacks:
 // one is running or stopping, or the last had yet to exit when s was taken.
-// checkPreparations stops them one by one. The caller holds w.mu.
+// checkPreparations stops them. The caller holds w.mu.
 func (w *worker) buildsGiveWay(s contract.Sample) bool {
 	if len(w.preparations) == 0 && w.stoppingLocked() == 0 && !s.At.Before(w.buildStopped) {
 		return false
