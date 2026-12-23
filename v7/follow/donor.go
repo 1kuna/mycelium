@@ -165,6 +165,7 @@ func answer(w http.ResponseWriter, v any) {
 		return
 	}
 	_, _ = w.Write(b.Bytes())
+	_ = http.NewResponseController(w).Flush() // what the handler still has to do is not worth waiting for
 }
 
 func (d *donor) about(w http.ResponseWriter, r *http.Request) {

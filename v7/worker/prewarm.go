@@ -105,6 +105,9 @@ func (w *worker) setupFreeLocked() int {
 func (w *worker) setupUsedLocked() int {
 	used := len(w.buildCleanup)
 	for _, a := range w.attempts {
+		if a.launch.Typed.Home(w.cfg.Node.Host) {
+			continue // it was typed here, so there is nothing to get ready
+		}
 		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
 			used++
 		}
