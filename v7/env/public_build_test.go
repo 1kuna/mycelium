@@ -843,10 +843,6 @@ func TestReadyImageUsesProtectedCopyWhenViewUnavailable(t *testing.T) {
 			if journaled {
 				t.Error("fallback journaled a pre-existing image as a retained launch artifact")
 			}
-			cfg, err := os.ReadFile(filepath.Join(dest, "venv", "pyvenv.cfg"))
-			if err != nil || string(cfg) != "home = "+dest+"\n" {
-				t.Fatalf("attempt-local config = %q, %v", cfg, err)
-			}
 			mustWrite(t, filepath.Join(dest, "venv", "bin", "python"), []byte("changed"), 0700)
 			original, err := os.ReadFile(filepath.Join(image, "venv", "bin", "python"))
 			if err != nil || string(original) != "fixture" {
@@ -1139,9 +1135,6 @@ func TestLaunchCopyFailuresReportEnvironmentNotReady(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{name: "copied Python environment is incomplete", err: os.ErrNotExist, setup: func(t *testing.T, source string, _ *contract.EnvRequest) {
-			mustWrite(t, filepath.Join(source, "package"), []byte("fixture"), 0600)
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1292,5 +1285,34 @@ func TestFailedOrdinaryBuildKeepsWheelImageReason(t *testing.T) {
 	act, err := c.Prepare(t.Context(), req)
 	if !attemptedImage || !errors.Is(err, ordinaryErr) || act.ViewReason != "verified wheel preparation failed. Check the attempt log" {
 		t.Fatalf("tried image = %t, ordinary build error = %v, view reason = %q", attemptedImage, err, act.ViewReason)
+	}
+}
+
+// A finished image runs from any directory, so nothing in it may depend on
+// the one it was built in.
+func TestImageForgetsItsBuildDirectory(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "image")
+	bin := filepath.Join(image, "venv", "bin")
+	config := filepath.Join(image, "python", "cpython-3.12", "lib", "python3.12", "_sysconfigdata__linux_.py")
+	mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = "+image+"/python/cpython-3.12/bin\nrelocatable = true\n"), 0600)
+	mustWrite(t, config, []byte("build_time_vars = {'INCLUDEPY': '"+image+"/python/cpython-3.12/include', 'MAXPATHLEN': 1}\n"), 0600)
+	mustWrite(t, filepath.Join(bin, "activate.csh"), []byte("setenv VIRTUAL_ENV "+image+"/venv\n"), 0600)
+	mustWrite(t, filepath.Join(bin, "tool"), []byte("#!/bin/sh\nexec \"$(dirname \"$0\")/python\"\n"), 0700)
+	if err := forgetBuildPath(image, image); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(image, "venv", "pyvenv.cfg"), config} {
+		if b, err := os.ReadFile(path); err != nil || bytes.Contains(b, []byte(image)) {
+			t.Fatalf("%s still names the build directory: %q, %v", filepath.Base(path), b, err)
+		}
+	}
+	out, err := exec.CommandContext(t.Context(), "python3", "-c", "import runpy, sys; v = runpy.run_path(sys.argv[1])['build_time_vars']; "+
+		"assert v == {'INCLUDEPY': sys.base_prefix + '/include', 'MAXPATHLEN': 1}, v", config).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sysconfig does not follow the interpreter: %v\n%s", err, out)
+	}
+	mustWrite(t, filepath.Join(bin, "handmade"), []byte("#!"+image+"/venv/bin/python3\n"), 0700)
+	if err := forgetBuildPath(image, image); err == nil || !strings.Contains(err.Error(), "handmade") {
+		t.Fatalf("published a script that can only run where it was built: %v", err)
 	}
 }

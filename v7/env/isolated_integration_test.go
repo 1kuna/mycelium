@@ -112,7 +112,8 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			}
 			c.Release(warm.Key)
 			python := filepath.Join(c.project.envDir(r.Key), "venv", "bin", "python")
-			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
+			if out, err := exec.CommandContext(t.Context(), python, "-c",
+				"import docopt, os, sysconfig; assert os.path.isfile(os.path.join(sysconfig.get_config_var('INCLUDEPY'), 'Python.h'))").CombinedOutput(); err != nil {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
 			}
 		})

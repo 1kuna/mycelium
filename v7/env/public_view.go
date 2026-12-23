@@ -3,17 +3,12 @@ package env
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/csv"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -216,9 +211,6 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 		}
 	}()
 	method, overlay, err := c.makeView(ctx, source, req)
-	if err == nil && overlay == nil {
-		err = relocatePython(ctx, dest, source, dest, overwrite)
-	}
 	if stopped := ctx.Err(); stopped != nil {
 		return contract.Activation{}, stopped
 	}
@@ -303,9 +295,6 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		}
 	}()
 	if err := os.CopyFS(dest, os.DirFS(source)); err != nil {
-		return contract.Activation{}, err
-	}
-	if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
 		return contract.Activation{}, err
 	}
 	act := activation(dest, m)
@@ -428,115 +417,69 @@ func normalizeImageLinks(ctx context.Context, image string) error {
 	})
 }
 
-// uv writes absolute paths in Python's configuration and generated entry
-// points. Rebase them on the destination, including long-shebang wrappers.
-func relocatePython(ctx context.Context, image, oldRoot, newRoot string, write func(string, []byte) error) error {
-	venv := filepath.Join(image, "venv")
-	if _, err := rebaseText(filepath.Join(venv, "pyvenv.cfg"), oldRoot, newRoot, write); err != nil {
-		return err
-	}
-	dir := filepath.Join(venv, "bin")
-	entries, err := os.ReadDir(dir)
+// uv makes the launchers of a relocatable environment relative, so a finished
+// image runs from any directory. Point the files that still name the build
+// directory at the fixed imageRoot instead. A launcher a package wrote for the
+// build directory can never run from the published image, so refuse it.
+// The image can already be a copy of the tree at built.
+func forgetBuildPath(image, built string) error {
+	resolved, err := filepath.EvalSymlinks(built)
 	if err != nil {
 		return err
 	}
-	changed := make(map[string][]byte)
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		isScript, err := hasShebang(path)
+	rewrite := func(path, suffix string) error {
+		b, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		if isScript || strings.HasPrefix(entry.Name(), "activate") {
-			b, err := rebaseText(path, oldRoot, newRoot, write)
-			if err != nil {
-				return err
-			}
-			if b != nil {
-				changed[entry.Name()] = b
-			}
+		neutral := bytes.ReplaceAll(bytes.ReplaceAll(b, []byte(resolved), []byte(imageRoot)), []byte(built), []byte(imageRoot))
+		if bytes.Equal(b, neutral) {
+			return nil
 		}
+		return os.WriteFile(path, append(neutral, suffix...), 0)
 	}
-	if len(changed) == 0 {
-		return nil
+	venv := filepath.Join(image, "venv")
+	// Python finds its base through the interpreter link, not through home.
+	if err := rewrite(filepath.Join(venv, "pyvenv.cfg"), ""); err != nil {
+		return err
 	}
-	records, err := filepath.Glob(filepath.Join(venv, "lib", "python*", "site-packages", "*.dist-info", "RECORD"))
+	configs, err := filepath.Glob(filepath.Join(image, "python", "*", "lib", "python*", "_sysconfigdata_*.py"))
 	if err != nil {
 		return err
 	}
-	for _, record := range records {
-		if err := ctx.Err(); err != nil {
+	for _, config := range configs {
+		// Jobs that compile extensions read their include and library
+		// directories here. Resolve them where the interpreter runs.
+		installation := filepath.Join(imageRoot, "python", filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(config)))))
+		if err := rewrite(config, fmt.Sprintf(sysconfigRebase, installation)); err != nil {
 			return err
 		}
-		if err := refreshLauncherRecords(record, changed, write); err != nil {
+	}
+	bin := filepath.Join(venv, "bin")
+	// uv can't make the csh activation script relative.
+	if err := os.Remove(filepath.Join(bin, "activate.csh")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	entries, err := os.ReadDir(bin)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(bin, entry.Name()))
+		if err != nil {
 			return err
+		}
+		if bytes.HasPrefix(b, []byte("#!")) && (bytes.Contains(b, []byte(built)) || bytes.Contains(b, []byte(resolved))) {
+			return fmt.Errorf("script %q names the directory it was built in and can't run from the finished environment; have its package write a relative path or a Python entry point", entry.Name())
 		}
 	}
 	return nil
 }
 
-func refreshLauncherRecords(path string, scripts map[string][]byte, write func(string, []byte) error) error {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if !bytes.Contains(b, []byte("../../../bin/")) {
-		return nil
-	}
-	// uv already verified the source wheel. Update only the entries whose
-	// launcher bytes we changed after install for the new environment path.
-	rows, err := csv.NewReader(bytes.NewReader(b)).ReadAll()
-	if err != nil {
-		return err
-	}
-	dirty := false
-	for _, row := range rows {
-		if name, ok := strings.CutPrefix(row[0], "../../../bin/"); ok {
-			if script, ok := scripts[name]; ok {
-				sum := sha256.Sum256(script)
-				row[1] = "sha256=" + base64.RawURLEncoding.EncodeToString(sum[:])
-				row[2] = strconv.Itoa(len(script))
-				dirty = true
-			}
-		}
-	}
-	if !dirty {
-		return nil
-	}
-	var out bytes.Buffer
-	if err := csv.NewWriter(&out).WriteAll(rows); err != nil {
-		return err
-	}
-	return write(path, out.Bytes())
-}
-
-func hasShebang(path string) (bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	var prefix [2]byte
-	n, err := io.ReadFull(f, prefix[:])
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return false, nil
-	}
-	return n == 2 && prefix == [2]byte{'#', '!'}, err
-}
-
-func rebaseText(path, oldRoot, newRoot string, write func(string, []byte) error) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if err != nil || !bytes.Contains(b, []byte(oldRoot)) {
-		return nil, err
-	}
-	b = bytes.ReplaceAll(b, []byte(oldRoot), []byte(newRoot))
-	return b, write(path, b)
-}
-
-func overwrite(path string, b []byte) error { return os.WriteFile(path, b, 0) }
+const sysconfigRebase = `
+import sys as _sys
+build_time_vars = {k: v.replace(%q, _sys.base_prefix) if isinstance(v, str) else v for k, v in build_time_vars.items()}
+`

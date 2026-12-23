@@ -1,7 +1,6 @@
 package localfs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -13,7 +12,7 @@ import (
 // CopyDiskTree prepares the destination at its final size before copying data.
 // The allocator converts each file's reserved bytes into physical blocks.
 // If allocation is unsupported, the caller holds the remaining budget.
-func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements map[string][]byte, allocate func(*os.File, int64) (bool, error)) error {
+func CopyDiskTree(ctx context.Context, dest string, source fs.FS, allocate func(*os.File, int64) (bool, error)) error {
 	type copyFile struct {
 		name string
 		path string
@@ -52,9 +51,6 @@ func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements m
 			return err
 		}
 		size := info.Size()
-		if replacement, ok := replacements[name]; ok {
-			size = int64(len(replacement))
-		}
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666|info.Mode().Perm())
 		if err != nil {
 			return err
@@ -75,15 +71,9 @@ func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements m
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var reader io.ReadCloser
-		if replacement, ok := replacements[file.name]; ok {
-			reader = io.NopCloser(bytes.NewReader(replacement))
-		} else {
-			src, err := source.Open(file.name)
-			if err != nil {
-				return err
-			}
-			reader = src
+		reader, err := source.Open(file.name)
+		if err != nil {
+			return err
 		}
 		if err := errors.Join(fillDiskFile(file.path, reader, file.size), reader.Close()); err != nil {
 			return err

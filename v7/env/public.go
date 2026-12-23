@@ -170,9 +170,9 @@ func publicWheelFinding(r contract.EnvironmentRecipe) string {
 func publicRecipeKey(r contract.EnvironmentRecipe) string {
 	r.PublicPackages = false
 	if r.WheelProject != "" {
-		return hash(struct{ Project, Recipe string }{r.WheelProject, "wheel-image-v1:" + RecipeKey(r)})
+		return hash(struct{ Project, Recipe string }{r.WheelProject, "wheel-image-v2:" + RecipeKey(r)})
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte("public-wheel-image-v1:"+RecipeKey(r))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("public-wheel-image-v2:"+RecipeKey(r))))
 }
 
 func publicWheel(source, digest string) (directWheel, error) {

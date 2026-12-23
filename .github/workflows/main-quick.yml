@@ -86,6 +86,7 @@ jobs:
           sudo apt-get "${ubuntu[@]}" update -qq
           sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
           go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuild.*)$'
+          MYCE_TEST_REAL_UV=1 go test -v -count=1 ./v7/env -run '^TestIsolatedUVSourceBuild$/^registry$'
       - name: Exercise environment view stops and copy attachment failures
         env:
           MYCE_TEST_REQUIRE_BWRAP: "1"
