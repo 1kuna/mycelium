@@ -80,10 +80,11 @@ type attempt struct {
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
-	settled         bool // the queue has the result
-	discard         bool // the queue explicitly released a refused or abandoned grant
-	cleaning        bool // end has begun: nothing reads the attempt's files any more
-	letGo           bool // stale, slept or released while held: clean, then forget
+	cleanupStuck    error // the container holds a process only a person can end
+	settled         bool  // the queue has the result
+	discard         bool  // the queue explicitly released a refused or abandoned grant
+	cleaning        bool  // end has begun: nothing reads the attempt's files any more
+	letGo           bool  // stale, slept or released while held: clean, then forget
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -532,12 +533,17 @@ func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending)
 	if !w.retryCustody(a, func() error { return w.emptyContainer(a) }) {
 		return
 	}
-	select {
-	case <-w.ctx.Done():
-		return
-	case <-pending.KillReturned:
+	w.mu.Lock()
+	contained := pending.ContainerEmptied()
+	w.mu.Unlock()
+	if !contained {
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-pending.KillReturned:
+		}
+		w.poke()
 	}
-	w.poke()
 	select {
 	case <-w.ctx.Done():
 		return

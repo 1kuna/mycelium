@@ -143,14 +143,14 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	g := &cgroupGroup{path: filepath.Join(h.slice, attemptCgroup(p.Ref)), weight: cpuWeight(p.Cores)}
 	if p.Container.ID != "" {
-		container := filepath.Join(h.slice, attemptCgroup(p.Container.Ref))
+		container := filepath.Join(h.slice, containerCgroup(p.Container))
 		if err := os.Mkdir(container, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 			return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
 		}
 		if err := enableControllers(container); err != nil {
 			return nil, err
 		}
-		step := stepPrefix + "run"
+		step := commandStep
 		if p.Ref != p.Container.Ref {
 			step = stepPrefix + unsafeName.ReplaceAllString(p.Ref.Job, "_")
 		}
@@ -187,7 +187,11 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 const limitLeaf = "limit"
 
 // stepPrefix names the cgroup of one step inside its attempt's cgroup.
-const stepPrefix = "step-"
+// commandStep is the attempt's command; every other step is setup.
+const (
+	stepPrefix  = "step-"
+	commandStep = stepPrefix + "run"
+)
 
 func (g *cgroupGroup) configure(weight int, limit uint64) error {
 	if err := g.setCPUWeight(weight); err != nil {
@@ -290,6 +294,14 @@ func (p *process) SetDiskWeight(weight int) error {
 
 func attemptCgroup(ref contract.AttemptRef) string {
 	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
+}
+
+// containerMark separates a container's ID from its attempt's name, which
+// cannot contain it.
+const containerMark = "+"
+
+func containerCgroup(c contract.Container) string {
+	return attemptCgroup(c.Ref) + containerMark + c.ID
 }
 
 // VerifyLegacyReleases corroborates an operator's evidence of historical
@@ -453,7 +465,7 @@ func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool)
 		if !d.IsDir() {
 			return nil
 		}
-		name := d.Name()
+		name, _, _ := strings.Cut(d.Name(), containerMark)
 		setup := strings.HasPrefix(name, "attempt-env-") || strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope")
 		if !setup && !groups[name] {
 			return nil
@@ -523,7 +535,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 func (g *cgroupGroup) pids(file string) ([]int, error) {
 	data, err := os.ReadFile(filepath.Join(g.path, file))
-	if os.IsNotExist(err) {
+	if cgroupGone(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -753,31 +765,37 @@ func (g *cgroupGroup) setCPUWeight(weight int) error {
 	return os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0)
 }
 
-// EmptyContainer waits until the kernel reports the attempt's cgroup empty,
-// killing what still runs there if asked, and removes it.
+// EmptyContainer waits until the kernel reports the attempt's cgroup empty
+// and removes it. With kill it ends everything there first; without, it asks
+// everything to exit and kills only setup that holds no XPU.
 func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill bool) error {
 	if err := r.init(); err != nil {
 		return err
 	}
 	if slice := r.host.(linuxHost).slice; slice != "" {
-		path := filepath.Join(slice, attemptCgroup(c.Ref))
-		if err := emptyCgroup(ctx, path, kill); err != nil {
+		path := filepath.Join(slice, containerCgroup(c))
+		asked, _ := r.asked.LoadOrStore(c.ID, map[int]string{})
+		if err := emptyCgroup(ctx, path, kill, asked.(map[int]string)); err != nil {
 			return custodyError(err)
 		}
+		r.asked.Delete(c.ID)
 	}
 	return awaitLease(ctx, c.Root, nil)
 }
 
-func emptyCgroup(ctx context.Context, path string, kill bool) error {
+func emptyCgroup(ctx context.Context, path string, kill bool, asked map[int]string) error {
 	g := &cgroupGroup{path: path}
-	if kill {
+	stalled := ctx.Err
+	if !kill {
+		stalled = func() error { return stopAroundXPU(ctx, g, asked) }
+	} else {
 		if err := g.write("cgroup.kill", "1"); cgroupGone(err) {
 			return nil
 		} else if err != nil {
 			return err
 		}
 	}
-	if err := g.waitEvent("populated", 0, ctx.Err); err != nil {
+	if err := g.waitEvent("populated", 0, stalled); err != nil {
 		return err
 	}
 	// Only directories can be removed from a cgroup, deepest first.

@@ -1536,7 +1536,15 @@ attempt or change the queue database directly.
 ## Recover an empty private installer journal after a Linux reboot
 
 An interrupted installation can leave an empty `.myce-build-step.json`
-on older workers. Keep the attempt reserved while investigating. Verify
+on older workers. Before an update, list them on each host, and settle any
+it prints while the current release still runs. This reads only file names
+and sizes:
+
+```sh
+find STATE_ROOT/attempts CACHE_ROOT/environments -name .myce-build-step.json -size 0
+```
+
+Keep the attempt reserved while investigating. Verify
 the previous and current boots in the host journal, the original private
 grant, the worker installation and its managed cgroup containment.
 Require independent evidence that the installer ran before the reboot,

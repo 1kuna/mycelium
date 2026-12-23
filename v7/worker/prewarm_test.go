@@ -1258,3 +1258,41 @@ func TestDelayedPreparationRefreshesMemoryAndKeepsReceipt(t *testing.T) {
 		t.Fatalf("the preparation changed receipt after refreshing memory: %+v", prep)
 	}
 }
+
+// lostExit stops, but its watcher never reports the exit.
+type lostExit struct{ *fakeProc }
+
+func (lostExit) Kill() error { return nil }
+
+// A step's own exit can be lost. The attempt's empty container is enough, and
+// until then a process that can't be ended is shown as needing a person.
+func TestEmptyContainerSettlesCanceledSetup(t *testing.T) {
+	h := newHarness(t)
+	card := &contract.CauseError{Err: context.DeadlineExceeded, Cause: contract.Cause{Class: "host", Code: "custody_unresolved", Reason: "holds the card"}}
+	var held atomic.Bool
+	held.Store(true)
+	h.runner.empty = func(context.Context, contract.Container, bool) error {
+		if held.Load() {
+			return card
+		}
+		return nil
+	}
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{Runner: h.runner, proc: lostExit{newProc(ref1, contract.AttemptDirs{}, h.ev)}})
+	h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhasePreparing), false)
+	h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
+	h.cycle()
+	h.until(func() bool {
+		cause := h.w.checkin().Environments["attempt/job-1/1"].Cause
+		return cause != nil && cause.DetailCode == contract.BuildCleanupStopFailed && cause.Reason == "holds the card"
+	}, false)
+	held.Store(false)
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	if h.w.checkin().BuildCleanup {
+		t.Fatal("cleanup is still reported")
+	}
+}

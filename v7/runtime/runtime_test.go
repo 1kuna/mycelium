@@ -93,6 +93,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	testSlice() // before a test passes its environment to a child
 	os.Exit(testhost.Run(m))
 }
 
@@ -215,6 +216,11 @@ var testSlice = sync.OnceValue(func() string {
 	if slice == "self" {
 		slice, _ = ownCgroup()
 		os.Setenv("RUNTIME_TEST_SLICE", slice) // a child starts in this process's leaf
+		// Move there now: no one can start a job while this process is still
+		// in the slice itself.
+		if err := New(Config{Slice: slice}).(*Runner).init(); err != nil {
+			panic(err)
+		}
 	}
 	return slice
 })

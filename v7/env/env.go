@@ -1345,8 +1345,16 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
+		stop := context.WithoutCancel(ctx)
+		if spec.Container.ID != "" {
+			stop = ctx // the attempt's owner empties the container instead of waiting here
+		}
+		exit, err = stopBuildStep(stop, p, done)
 		if err != nil {
+			var pending *BuildCleanupPending
+			if spec.Container.ID != "" && errors.As(err, &pending) {
+				pending.emptied = make(chan struct{})
+			}
 			// The attempt's container accounts for what is left of its own step.
 			if spec.IsolatedBuild || spec.Container.ID != "" {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
@@ -1386,6 +1394,23 @@ type BuildCleanupPending struct {
 	Exited       <-chan contract.Exit
 	stopErr      error // published by KillReturned
 	cleanup      func(context.Context) error
+	emptied      chan struct{} // set for a step inside its attempt's container
+}
+
+// ContainerEmptied settles a step inside the container by the container
+// alone, whatever became of its stop or its watcher. Exited then waits for
+// the build's own cleanup, if any. It is false for a step outside.
+func (p *BuildCleanupPending) ContainerEmptied() bool {
+	if p.emptied == nil {
+		return false
+	}
+	close(p.emptied)
+	if p.cleanup == nil {
+		exited := make(chan contract.Exit)
+		close(exited)
+		p.Exited = exited
+	}
+	return true
 }
 
 // FinishStage binds cleanup to the worker lifetime, before the pending
@@ -1403,12 +1428,14 @@ func (p *BuildCleanupPending) FinishStage(ctx context.Context, clock contract.Cl
 		case <-ctx.Done():
 			return
 		case <-p.KillReturned:
+		case <-p.emptied:
 		}
 		var result contract.Exit
 		select {
 		case <-ctx.Done():
 			return
 		case result = <-exit:
+		case <-p.emptied:
 		}
 		for ctx.Err() == nil {
 			err := p.cleanup(ctx)

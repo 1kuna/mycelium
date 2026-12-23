@@ -1695,7 +1695,7 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
-			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
+			cleanup.pending, nil, w.clock.Now().Sub(cleanup.since), 0)
 	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
@@ -1756,7 +1756,7 @@ func (w *worker) checkin() contract.Checkin {
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
 			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
-			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
+			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending, a.cleanupStuck,
 				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
 		}
 	}

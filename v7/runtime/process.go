@@ -447,36 +447,42 @@ func (p *process) watch(wait func() error) {
 func waitForDeviceExit(g group) error {
 	sent := map[int]string{}
 	for {
-		pids, err := g.members()
-		if err != nil {
-			return custodyError(err)
-		}
-		empty := true
-		for _, pid := range pids {
-			if pid == os.Getpid() {
-				continue // the Linux subreaper is in the session it is draining
-			}
-			empty = false
-			birth, err := birthOf(pid)
-			if err == syscall.ESRCH {
-				continue
-			}
-			if err != nil {
-				return custodyError(err)
-			}
-			if sent[pid] == birth {
-				continue
-			}
-			if err := signalMember(g, pid, birth, syscall.SIGTERM); err != nil {
-				return custodyError(err)
-			}
-			sent[pid] = birth
-		}
-		if empty {
-			return nil
+		if empty, err := askToExit(g, sent); err != nil || empty {
+			return err
 		}
 		time.Sleep(capPeriod)
 	}
+}
+
+// askToExit sends SIGTERM once to each member not yet in sent. A second one
+// could cut short the save the first began.
+func askToExit(g group, sent map[int]string) (empty bool, err error) {
+	pids, err := g.members()
+	if err != nil {
+		return false, custodyError(err)
+	}
+	empty = true
+	for _, pid := range pids {
+		if pid == os.Getpid() {
+			continue // the Linux subreaper is in the session it is draining
+		}
+		empty = false
+		birth, err := birthOf(pid)
+		if err == syscall.ESRCH {
+			continue
+		}
+		if err != nil {
+			return false, custodyError(err)
+		}
+		if sent[pid] == birth {
+			continue
+		}
+		if err := signalMember(g, pid, birth, syscall.SIGTERM); err != nil {
+			return false, custodyError(err)
+		}
+		sent[pid] = birth
+	}
+	return empty, nil
 }
 
 // A PID read from cgroup.procs can be reused before the first birth

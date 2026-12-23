@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,6 +61,7 @@ type crashWorker struct {
 	Node  contract.NodeConfig
 	Root  string
 	Crash crashPoint
+	XPU   bool // the job uses a card, and its setup leaves a daemon in a session of its own
 }
 
 func crashRunner(n contract.NodeConfig) *runtime.Runner {
@@ -109,8 +111,12 @@ func (c crashWorker) run() error {
 	if err != nil {
 		return err
 	}
+	var devices []probe.FakeDevice
+	if c.XPU {
+		devices = []probe.FakeDevice{{Platform: "xpu", MemoryGB: 8}}
+	}
 	return dev.RunWorker(context.Background(), dev.WorkerConfig{Node: c.Node, API: cl, Transfer: files.NewTransfer(c.Node.Queue, crashToken, nil),
-		Runner: plainBuilds{crashRunner(c.Node)}, Prober: probe.Fake(4, 8, nil), Clock: contract.SystemClock{}, Version: "v7-crash"})
+		Runner: plainBuilds{crashRunner(c.Node)}, Prober: probe.Fake(4, 8, devices), Clock: contract.SystemClock{}, Version: "v7-crash"})
 }
 
 func (c crashWorker) start(t *testing.T) *exec.Cmd {
@@ -190,14 +196,14 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []bool{false, true} {
-		kind := "kept"
-		if private {
-			kind = "private"
+	for _, kind := range []string{"kept", "private", "xpu"} {
+		private, xpu := kind != "kept", kind == "xpu"
+		if xpu && goruntime.GOOS != "linux" {
+			continue
 		}
 		// A run nobody interrupts shows how many writes there are.
 		name := kind + "-whole"
-		whole := crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}}
+		whole := crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, XPU: xpu}
 		if !t.Run(name, func(t *testing.T) { whole.check(t, cl, srv.URL, private) }) {
 			continue
 		}
@@ -208,7 +214,7 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 		if private {
 			points = append(points, crashPoint{Process: "setup"}, crashPoint{Process: "setup", Old: true})
 		}
-		for n := 1; n <= writes; n++ {
+		for n := 1; n <= writes && !xpu; n++ { // the card changes nothing about a write
 			points = append(points, crashPoint{Write: n}, crashPoint{Write: n, Landed: true})
 		}
 		t.Run(kind, func(t *testing.T) {
@@ -216,7 +222,7 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 				t.Run(p.String(), func(t *testing.T) {
 					t.Parallel()
 					name := kind + "-" + strings.ReplaceAll(p.String(), " ", "-")
-					crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, Crash: p}.check(t, cl, srv.URL, private)
+					crashWorker{Root: filepath.Join(base, name), Node: contract.NodeConfig{Host: name}, Crash: p, XPU: xpu}.check(t, cl, srv.URL, private)
 				})
 			}
 		})
@@ -253,7 +259,11 @@ func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, privat
 	if err := os.MkdirAll(filepath.Join(c.Root, "bin"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	uv := "#!/bin/sh\nset -eu\nif [ \"$1 $2\" = 'pip compile' ]; then exit 1; fi\nif [ \"$1\" = pip ]; then\n" + mark(c.Root, "setup") +
+	daemon := ""
+	if c.XPU {
+		daemon = fmt.Sprintf("setsid sleep 300 >/dev/null 2>&1 & echo $! >>'%s'\n", filepath.Join(c.Root, "daemon"))
+	}
+	uv := "#!/bin/sh\nset -eu\nif [ \"$1 $2\" = 'pip compile' ]; then exit 1; fi\nif [ \"$1\" = pip ]; then\n" + daemon + mark(c.Root, "setup") +
 		"else\nmkdir -p venv/bin venv/lib/python3.12/site-packages; touch venv/bin/python\nfi\n"
 	if err := os.WriteFile(filepath.Join(c.Root, "bin", "uv"), []byte(uv), 0o700); err != nil {
 		t.Fatal(err)
@@ -288,6 +298,9 @@ func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, privat
 		s.WorkerData = contract.WorkerDataEphemeral
 		s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
 			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}}
+	}
+	if c.XPU {
+		s.Needs.Platform.Required = []string{"xpu"}
 	}
 	until("the queue takes the job", func() bool { job, err = cl.Submit(t.Context(), s, ""); return err == nil })
 	if c.Crash != (crashPoint{}) {
@@ -351,16 +364,22 @@ func (c crashWorker) check(t *testing.T, cl *client.Client, queue string, privat
 			continue
 		}
 		seen = append(seen, rec.Container.ID)
-		wait, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		if err := crashRunner(c.Node).EmptyContainer(wait, rec.Container, false); err != nil {
+		look, cancel := context.WithCancel(t.Context())
+		cancel() // look without ending anything
+		var err error
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if err = crashRunner(c.Node).EmptyContainer(look, rec.Container, false); err == nil {
+				break
+			}
+		}
+		if err != nil {
 			t.Errorf("container of %v is not empty: %v", rec.Container.Ref, err)
 		}
-		cancel()
 	}
 	if len(seen) == 0 {
 		t.Fatal("no record named a container")
 	}
-	for _, kind := range []string{"setup", "main"} {
+	for _, kind := range []string{"setup", "daemon", "main"} {
 		for _, p := range lines(filepath.Join(c.Root, kind)) {
 			if pid, _ := strconv.Atoi(p); syscall.Kill(pid, 0) == nil {
 				t.Errorf("%s process %d is still running", kind, pid)

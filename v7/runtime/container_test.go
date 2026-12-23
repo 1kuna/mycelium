@@ -101,9 +101,10 @@ func TestContainerFindsATreeWithoutItsSupervisor(t *testing.T) {
 	waitExitOf(t, proc, 10*time.Second)
 }
 
-// Work that must finish by itself is waited for, never killed.
-func TestContainerWaitsWithoutKilling(t *testing.T) {
+// The command of an XPU attempt is asked to exit and waited for, never killed.
+func TestContainerWaitsForTheCommand(t *testing.T) {
 	s := inContainer(t, spec(t, stubbornTree))
+	s.Ref = s.Container.Ref
 	r := New(Config{Slice: testSlice()})
 	start(t, r, s)
 	pids := treeStarted(t, s)
@@ -114,7 +115,7 @@ func TestContainerWaitsWithoutKilling(t *testing.T) {
 	}
 	for _, pid := range pids {
 		if !alive(pid) {
-			t.Fatal("waiting killed the step")
+			t.Fatal("waiting killed the command")
 		}
 	}
 }

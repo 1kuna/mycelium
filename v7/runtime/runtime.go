@@ -83,6 +83,7 @@ type Runner struct {
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
+	asked    sync.Map   // container ID to the processes already sent SIGTERM; one caller empties a container at a time
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)

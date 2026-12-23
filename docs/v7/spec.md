@@ -908,9 +908,21 @@ launch without a separate round trip.
    path. Re-execute upgrades only between `Runner.Start` calls.
    The grant's record names the attempt's container before anything runs in
    it: a cgroup on Linux, a Seatbelt mark on macOS and a Job Object on
-   Windows. It holds every setup step and the command. Setup ends with its
-   worker. A pre-start record is replayed only once its container is empty
-   and its folder is gone.
+   Windows. Every setup step and the command start inside it, except a
+   shared environment build. Setup ends with its worker. A pre-start record
+   is replayed only once its container is empty and its folder is gone.
+   Emptying kills what is left. In an XPU attempt on Linux it sends SIGTERM
+   and kills only a setup step that has no card open or mapped. A process
+   that stays is reported as needing a person, and the attempt waits.
+   The container has limits:
+   - Linux: an unsandboxed process can move itself to a sibling cgroup.
+   - Linux without a cgroup: only the supervisor accounts for its processes.
+     If it is killed, what it started is not found.
+   - macOS: a plain job under its own account carries no mark. The worker
+     tracks it by account, and waits for that account to be empty before it
+     releases the attempt.
+   - Windows: the job ends with its worker or its stop call. Emptying only
+     waits for it.
 6. After launch, local bookkeeping errors do not decide a result. Resume
    logs from the queue's committed stream offset. Collect successful
    outputs and retry delivery until the queue settles them. A final

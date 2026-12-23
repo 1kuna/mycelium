@@ -446,8 +446,10 @@ type Runner interface {
 	// writes the rest, including what the tree printed while no worker ran.
 	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
 	// EmptyContainer returns once nothing runs in an attempt's container and
-	// it is gone. With kill it ends what still runs; without, it waits, for
-	// devices whose work must never be killed. It is safe to repeat.
+	// it is gone. With kill it ends what still runs. An XPU attempt goes
+	// without: SIGKILL during XPU work can wedge the card, so Linux sends
+	// SIGTERM and kills only setup that holds no card. A done ctx only
+	// looks. It is safe to repeat.
 	EmptyContainer(ctx context.Context, c Container, kill bool) error
 }
 

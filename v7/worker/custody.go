@@ -318,7 +318,8 @@ func newContainer(ref contract.AttemptRef, root string) contract.Container {
 
 // emptyContainer ends whatever still runs for the attempt, except on a
 // device whose work must finish by itself. It gives up after one contact
-// period so the caller can log the wait and try again.
+// period so the caller can log the wait and try again. Check-ins report a
+// process that needs a person until it is gone.
 func (w *worker) emptyContainer(a *attempt) error {
 	w.mu.Lock()
 	c := a.rec.Container
@@ -328,7 +329,23 @@ func (w *worker) emptyContainer(a *attempt) error {
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, w.currentPeriod())
 	defer cancel()
-	if err := w.cfg.Runner.EmptyContainer(ctx, c, !a.xpu); err != nil {
+	err := w.cfg.Runner.EmptyContainer(ctx, c, !a.xpu)
+	var stuck *contract.CauseError
+	w.mu.Lock()
+	switch {
+	case errors.As(err, &stuck) && stuck.Cause.Reason != "" && w.ctx.Err() == nil:
+		a.cleanupStuck = err
+		if a.cleanupSince.IsZero() {
+			a.cleanupSince = w.clock.Now()
+		}
+	case err == nil && a.cleanupStuck != nil:
+		a.cleanupStuck = nil
+		if a.cleanupPending == nil {
+			a.cleanupSince = time.Time{}
+		}
+	}
+	w.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("attempt container is not empty: %w", err)
 	}
 	return nil
