@@ -678,3 +678,23 @@ func TestRefusedStagingHoldsTheMachine(t *testing.T) {
 		}
 	})
 }
+
+// A run stopped at the memory reserve while it kept to its size says nothing
+// about that size, but the opening it had was too small.
+func TestMemoryStopNeedsALargerOpening(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	ref := e.start("m1", "s1")
+	foot := uint64(8 << 30)
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Outcome: contract.OutcomePlanned,
+		Cause: &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopMemory)}, StopKind: contract.StopMemory,
+		MemoryAtStop: &contract.MemoryStopReading{At: e.clock.Now(), Pools: map[string]contract.StopPool{"ram": {FootprintBytes: &foot, FreeBytes: 2 << 30, ReserveBytes: 3 << 30}}}}); err != nil {
+		t.Fatal(err)
+	}
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	if got := e.q.jobs[j.ID].RAMRetries["m1"]; got.Needs != 11<<30 || got.Waiting(contract.Sample{}) {
+		t.Fatalf("retry %+v, want it to need 11 GiB there", got)
+	}
+}

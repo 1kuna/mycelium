@@ -40,6 +40,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
 	p.relieve()
+	p.forestall()
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
 		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {
@@ -207,7 +208,7 @@ func (p *pass) count(v *contract.JobView, n int) {
 
 // learnTypical takes the middle of what is measured across the queue.
 func (p *pass) learnTypical() {
-	var beats, runs, readies, aways []time.Duration
+	var beats, runs, ages, readies, aways []time.Duration
 	var rams, stated []int64
 	cards, slower := map[string][]int64{}, map[string][]float64{}
 	for i := range p.s.Machines {
@@ -253,7 +254,7 @@ func (p *pass) learnTypical() {
 			p.jobs[v.ID].usual = best
 			runs = append(runs, best)
 		} else if a := v.Running; a != nil && !a.Launching && !v.Replica && !v.ResidentStage { // those run until told to stop
-			runs = append(runs, p.now.Sub(a.StartedAt))
+			ages = append(ages, p.now.Sub(a.StartedAt))
 		}
 		if ram > 0 {
 			rams = append(rams, ram)
@@ -264,6 +265,9 @@ func (p *pass) learnTypical() {
 	}
 	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), large: nearlyAll(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
 	p.typical.away = cmp.Or(middle(aways), p.typical.beat)
+	// How long a job has run so far says something only once that is longer than most take.
+	usual := middle(runs)
+	runs = append(runs, slices.DeleteFunc(ages, func(d time.Duration) bool { return d <= usual })...)
 	p.typical.run = max(p.typical.beat, middle(runs))
 	if len(rams) == 0 && len(stated) > 0 {
 		p.typical.large = slices.Max(stated)
