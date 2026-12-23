@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "invite", "leave", "release", "personal":
+	case "install", "uninstall", "invite", "leave", "release", "personal", "dedicate":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|invite|join|leave|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|invite|join|leave|dedicate|release")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd,
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return personalCmd(ctx, args, stdin, out, errOut)
@@ -262,8 +262,23 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
+	if token == "" && prev.Queue == "" {
+		// A new hub makes its own token, and a worker on the hub reads it there.
+		if role == "queue" {
+			token = rand.Text()
+		} else {
+			hub := l
+			hub.Role = "queue"
+			installed, err := readPrevious(hub.Config())
+			if err != nil {
+				return err
+			}
+			token, _ = installed.authority()
+			queue = cmpOr(queue, installed.Queue)
+		}
+	}
 	if token == "" {
-		return errors.New("install needs the fleet token in MYCE_TOKEN (or join with an invite line from myce invite)")
+		return errors.New("install needs the hub's token in MYCE_TOKEN (or join with an invite line from myce invite)")
 	}
 	if role == "queue" {
 		queue, pin = "http://"+n.Listen, ""

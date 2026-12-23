@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -48,6 +49,7 @@ type Options struct {
 	NotifyAllow     []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
 	QueueBackup     func() contract.QueueBackupHealth
+	FileCopies      func() contract.FileCopiesHealth
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It
@@ -329,7 +331,9 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 	switch {
 	case errors.As(err, &e) && publicCode(e.Code) && e.Status != 0:
 	case errors.As(err, &e) && publicCode(e.Code):
-		e = &contract.APIError{Status: http.StatusBadRequest, Code: e.Code, Message: e.Message, Field: e.Field, RetryAfter: e.RetryAfter}
+		withStatus := *e
+		withStatus.Status = http.StatusBadRequest
+		e = &withStatus
 	case errors.Is(err, contract.ErrStale):
 		e = refusal(http.StatusConflict, contract.CodeRequestStale)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -341,16 +345,15 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 		}
 		e = refusal(http.StatusInternalServerError, "request_failed")
 	}
-	body := map[string]any{"error": e.Message, "code": e.Code}
+	// Encode the refusal itself, so a field a caller recovers with can't be
+	// left out here.
+	data, _ := json.Marshal(e)
+	body := map[string]any{}
+	_ = json.Unmarshal(data, &body)
 	if e.Message == "" {
 		body["error"] = cmp.Or(messages[e.Code], strings.ReplaceAll(e.Code, "_", " "))
 	}
-	if e.Field != "" {
-		body["field"] = e.Field
-	}
-	for k, v := range extra {
-		body[k] = v
-	}
+	maps.Copy(body, extra)
 	if e.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(e.RetryAfter.Seconds()))), 10))
 	}

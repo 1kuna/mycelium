@@ -159,6 +159,9 @@ func TestSubmit(t *testing.T) {
 		if again.ID != j.ID || again.State != contract.StateSucceeded || m.starts != 1 {
 			t.Fatalf("repeat %s %s, starts %d", again.ID, again.State, m.starts)
 		}
+		if want := (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}); again.ExecutionTarget == nil || *again.ExecutionTarget != want {
+			t.Fatalf("the finished job names target %+v, want %+v", again.ExecutionTarget, want)
+		}
 	})
 	t.Run("a changed command under the key is a conflict", func(t *testing.T) {
 		f := newFleet(t)
@@ -400,23 +403,40 @@ func TestCancel(t *testing.T) {
 	t.Run("an unseen key is reserved as cancelled", func(t *testing.T) {
 		f := newFleet(t)
 		c, err := f.c.CancelKey(f.ctx, "proj", "later")
-		if err != nil || !c.WillNotRun {
+		if err != nil || c.JobID != nil || c.State != "absent" || !c.WillNotRun || c.Release == nil || *c.Release != "not_applicable" {
 			t.Fatalf("%+v %v", c, err)
 		}
-		if j := f.submit(keyed(command("x"), "later")); j.State != contract.StateCancelled {
-			t.Fatalf("submit under a cancelled key: %s", j.State)
+		j := f.submit(keyed(command("x"), "later"))
+		if j.State != contract.StateCancelled || j.Reason != "cancelled before submission" {
+			t.Fatalf("submit under a cancelled key: %s %q", j.State, j.Reason)
+		}
+		if again := f.submit(keyed(command("x"), "later")); again.ID != j.ID {
+			t.Fatalf("a repeat under the cancelled key made %s, want %s", again.ID, j.ID)
+		}
+		if other := f.submit(command("x")); other.State != contract.StateQueued {
+			t.Fatalf("the same command without the key: %s", other.State)
 		}
 	})
 	t.Run("a running attempt stays pending until exact release, and its result is refused", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
-		j := f.submit(command("long"))
+		j := f.submit(keyed(command("long"), "running"))
 		f.until("running", m.runsAny(j.ID))
-		c, _ := f.c.Cancel(f.ctx, j.ID)
-		if !c.WillNotRun || c.Release == nil || *c.Release != "pending" {
-			t.Fatalf("cancel %+v", c)
+		c, err := f.c.Cancel(f.ctx, j.ID)
+		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "pending" || c.State != string(contract.StateStopping) {
+			t.Fatalf("cancel %+v %v", c, err)
 		}
 		f.until("the stop reaches the machine", func() bool { return m.stopped(j.ID) != nil })
+		if stop := m.stopped(j.ID); stop.Cause != contract.StopCancel {
+			t.Fatalf("stopped for %s", stop.Cause)
+		}
+		f.restart()
+		revision := f.job(j.ID).Revision
+		again, err := f.c.CancelKey(f.ctx, "proj", "running")
+		if err != nil || again.JobID == nil || *again.JobID != j.ID || *again.Release != "pending" ||
+			!again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || f.job(j.ID).Revision != revision {
+			t.Fatalf("a repeat by key after a queue restart changed the cancellation: %+v %v", again, err)
+		}
 		f.clock.Advance(time.Hour)
 		f.tick()
 		if c, _ := f.c.Cancel(f.ctx, j.ID); *c.Release != "pending" {
@@ -426,20 +446,51 @@ func TestCancel(t *testing.T) {
 			t.Fatalf("result after cancellation: %v", err)
 		}
 		f.until("release confirmed", func() bool { c, _ := f.c.Cancel(f.ctx, j.ID); return *c.Release == "confirmed" })
-		if f.state(j.ID) != contract.StateCancelled {
-			t.Fatalf("state %s", f.state(j.ID))
+		if got := f.job(j.ID); got.State != contract.StateCancelled || got.Losses != 0 || got.InfrastructureRetries != 0 {
+			t.Fatalf("state %s, losses %d, retries %d", got.State, got.Losses, got.InfrastructureRetries)
 		}
 	})
 	t.Run("a paused job keeps its ID through resume", func(t *testing.T) {
 		f := newFleet(t)
 		j := f.submit(command("p"))
 		p, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "later"})
-		if err != nil || p.State != contract.StatePaused {
+		if err != nil || p.State != contract.StatePaused || p.Hold == nil || p.Hold.Kind != contract.ReasonPaused {
 			t.Fatalf("pause %+v %v", p, err)
 		}
+		if _, err := f.resume(j.ID, p.PauseRevision-1); code(err) != "job_pause_revision_conflict" {
+			t.Fatalf("resume from an older pause: %v", err)
+		}
 		r, err := f.resume(j.ID, p.PauseRevision)
-		if err != nil || r.ID != j.ID || r.State != contract.StateQueued {
+		if err != nil || r.ID != j.ID || r.State != contract.StateQueued || !r.Queued.Equal(j.Queued) {
 			t.Fatalf("resume %+v %v", r, err)
+		}
+		if _, err := f.resume(j.ID, p.PauseRevision); err == nil {
+			t.Fatal("a delayed repeat of the resume was accepted")
+		}
+	})
+	t.Run("paused time never counts against a start window", func(t *testing.T) {
+		f := newFleet(t)
+		s := command("windowed")
+		s.Class, s.StartWindow = "production", "150s"
+		j := f.submit(s)
+		p, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "later"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Advance(10 * time.Minute)
+		f.tick()
+		if _, err := f.resume(j.ID, p.PauseRevision); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Advance(2 * time.Minute)
+		f.tick()
+		if got := f.job(j.ID); got.State != contract.StateQueued {
+			t.Fatalf("two minutes into its window: %s %s", got.State, got.DiagnosticCode)
+		}
+		f.clock.Advance(time.Minute)
+		f.tick()
+		if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+			t.Fatalf("after its window: %s %s", got.State, got.DiagnosticCode)
 		}
 	})
 }

@@ -151,9 +151,9 @@ func (p *pass) idleReason(s *idleSlot, j *job, r *route, physical bool) string {
 		return contract.IdleOtherGPU
 	}
 	m := r.m
-	kind := m.v.Inventory.Kind
+	_, runs := m.v.Inventory.Lane(r.v.Target)
 	switch {
-	case r.v.Target.OS != kind.OS || r.v.Target.Arch != kind.Arch:
+	case !runs:
 		return contract.CapacityVariant
 	case p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "", j.v.PinnedOff(m.v.ID, s.report.Slot):
 		return contract.CapacityPin

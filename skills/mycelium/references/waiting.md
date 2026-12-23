@@ -143,7 +143,8 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** Check `exit_code`. With logging enabled, a
+- **Your command's exit:** Check `exit_code`. A command ended by a signal has
+  no exit code; the reason names the signal. With logging enabled, a
   failed command can include a hint about Python or Node imports, native
   libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
   A command that redirects its output can leave the log empty.
@@ -246,6 +247,9 @@ the loss in its history. A command failure still ends the job.
   `execution_cause.detail_code` and `execution_cause.reason` give the
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
+  `package_platform_unsupported` means a package has no build for that machine's
+  platform. The job goes to another machine, or fails if none can run it. Use a
+  version that supports the platform and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.
