@@ -88,6 +88,31 @@ func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 	}
 }
 
+// A stop reads every process of a tree while they exit. One that exits
+// between the open and the read must count as gone, or the stop gives up with
+// the rest of the tree suspended.
+func TestStatOfProcessThatExitsBeforeTheRead(t *testing.T) {
+	cmd := exec.Command("sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Open(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stat.Close()
+	// This path opens the same file even after the process is gone.
+	path := fmt.Sprintf("/proc/self/fd/%d", stat.Fd())
+	if _, err := readStat(path); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	if _, err := readStat(path); err != syscall.ESRCH {
+		t.Fatalf("a process that exited before the read: %v", err)
+	}
+}
+
 func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 	proc := t.TempDir()
 	for _, dir := range []string{"fd", "fdinfo"} {
