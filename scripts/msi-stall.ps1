@@ -18,24 +18,17 @@ function Msi($action, $name, $i) {
     Say "$i $name exit $($p.ExitCode)"
     if ($p.ExitCode) { throw "msiexec $($p.ExitCode)" }
 }
-Msi '/i' 'new' 0
-foreach ($i in 1..30) {
-    Say "$i begin"
-    switch ($env:MODE) {
-        'app' {
-            $app = Start-Process (Join-Path $env:ProgramFiles 'Mycelium/Mycelium.exe') -PassThru
-            Start-Sleep 5
-            $app.Kill($true); [void]$app.WaitForExit(10000); $app.Dispose()
-        }
-        'discover' { Say "$i $(& $worker _personal-windows discover)" }
-        'discoverkill' {
-            $p = Start-Process $worker '_personal-windows discover' -PassThru -NoNewWindow
-            Start-Sleep 1; $p.Kill()
-        }
-        'status' { Say "$i $(& $worker _personal-windows status)"; Start-Sleep 3 }
-    }
-    Say "$i end"
-    Start-Sleep 3
+foreach ($i in 1..14) {
+    Msi '/i' 'new' $i
+    $app = Start-Process (Join-Path $env:ProgramFiles 'Mycelium/Mycelium.exe') -PassThru
+    Start-Sleep 5
+    $app.Kill($true); [void]$app.WaitForExit(10000); $app.Dispose()
+    Say "$i uninstall start"
+    $args2 = @('/x', "`"$PWD\msis\new.msi`"", '/quiet', '/norestart', '/l*vx!', "`"$dir\x$i.log`"")
+    if ($env:MODE -eq 'norm') { $args2 += 'MSIRESTARTMANAGERCONTROL=Disable' }
+    $p = Start-Process msiexec.exe $args2 -PassThru -NoNewWindow
+    if (!$p.WaitForExit(90000)) { Say "$i wait expired"; throw 'msiexec' }
+    Say "$i uninstall exit $($p.ExitCode)"
 }
 [IO.File]::WriteAllText("$dir/done", "1")
-Start-Sleep 20
+Start-Sleep 25

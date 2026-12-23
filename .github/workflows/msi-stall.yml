@@ -26,11 +26,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: b-app, mode: app}
-          - {id: b-discover-1, mode: discover}
-          - {id: b-discover-2, mode: discover}
-          - {id: b-discoverkill, mode: discoverkill}
-          - {id: b-status, mode: status}
+          - {id: rm-1, mode: rm}
+          - {id: rm-2, mode: rm}
+          - {id: rm-3, mode: rm}
+          - {id: norm-1, mode: norm}
+          - {id: norm-2, mode: norm}
+          - {id: norm-3, mode: norm}
     runs-on: windows-2025
     timeout-minutes: 9
     steps:
