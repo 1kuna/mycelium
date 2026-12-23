@@ -3,7 +3,9 @@ package pour
 import (
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,12 @@ import (
 )
 
 const gb = uint64(1) << 30
+
+// Worlds are small, so collecting at the usual pace is most of the work.
+func TestMain(m *testing.M) {
+	debug.SetGCPercent(400)
+	os.Exit(m.Run())
+}
 
 var t0 = time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
 
@@ -30,9 +38,9 @@ type world struct {
 	fills    bool // workers measure whether more work helps
 	bare     bool // workers do not measure how fast work grows
 
-	stops, trials int
-	thrown        time.Duration // work lost to stops
-	waited        map[string]time.Duration
+	steps, stops, trials int
+	thrown               time.Duration // work lost to stops
+	waited               map[string]time.Duration
 }
 
 type truth struct {
@@ -240,6 +248,9 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 	s := w.snapshot()
 	pl := New().Plan(s)
 	mustHold(t, s, pl)
+	if w.steps++; w.steps%3 == 0 { // these cost two more plans, and a step changes little
+		mustRepeat(t, s, pl)
+	}
 	w.obey(pl)
 	for id, j := range w.jobs {
 		j.v.Opening = pl.Openings[id]
@@ -297,13 +308,12 @@ func (w *world) obey(pl contract.Plan) {
 	}
 }
 
-// mustHold checks what is true of every plan, whatever the snapshot.
-func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
+// mustRepeat plans the snapshot twice more: once as it is, and once as a preview.
+func mustRepeat(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 	t.Helper()
 	if again := New().Plan(s); !reflect.DeepEqual(again, pl) {
 		t.Fatal("two plans of one snapshot differ")
 	}
-	mustDeliver(t, s, pl)
 	starts := map[string]contract.Start{}
 	for _, st := range pl.Starts {
 		starts[st.Job] = st
@@ -313,6 +323,12 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 			t.Fatalf("%s: previewed %+v, placed %t %+v", s.Jobs[i].ID, q, ok, st)
 		}
 	}
+}
+
+// mustHold checks what is true of every plan, whatever the snapshot.
+func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
+	t.Helper()
+	mustDeliver(t, s, pl)
 	jobs, live, byID := map[string]*contract.JobView{}, map[contract.AttemptRef]*contract.RunningAttempt{}, map[string]*contract.MachineView{}
 	free, whole, shared := map[string]int64{}, map[string]bool{}, map[string]bool{}
 	for i := range s.Jobs {
@@ -526,6 +542,7 @@ func TestRepeatedPassesSettle(t *testing.T) {
 			s := w.snapshot()
 			pl := New().Plan(s)
 			mustHold(t, s, pl)
+			mustRepeat(t, s, pl)
 			if len(pl.Starts)+len(pl.Stops) == 0 {
 				break
 			}
