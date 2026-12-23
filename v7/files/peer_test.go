@@ -61,7 +61,7 @@ func TestGetReadsFromAPeerNotTheQueue(t *testing.T) {
 	if served := q.store.index.served.Load() - before; served != 0 {
 		t.Fatalf("queue served %d bytes, want 0", served)
 	}
-	if n := q.t.(*transfer).moved.peer.Load(); n != ref.SizeBytes {
+	if n := q.t.(*transfer).moved.peer.Load(); !carried(n, ref.SizeBytes) {
 		t.Fatalf("peer bytes %d, want %d", n, ref.SizeBytes)
 	}
 }
@@ -138,7 +138,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("wrong bytes")
 	}
-	if served := q.store.index.served.Load() - before; served != int64(len(data)-half) {
+	if served := q.store.index.served.Load() - before; !carried(served, int64(len(data)-half)) {
 		t.Fatalf("queue served %d bytes, want the remaining %d", served, len(data)-half)
 	}
 	if len(q.store.Holders(ref.SHA256)) != 1 {

@@ -683,7 +683,7 @@ func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
 			})
 		}
 		group.Wait()
-		if got := q.store.index.served.Load() - before; got != want {
+		if got := q.store.index.served.Load() - before; !carried(got, want) {
 			t.Fatalf("served %d bytes, want %d", got, want)
 		}
 	}
