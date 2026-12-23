@@ -552,7 +552,7 @@ Keep its authority and worker reconciliation fences.
 ## Build order and acceptance
 
 Use temporary roots, injected time and fake inventory on a laptop.
-Label simulated domains in `myce dev`. Keep new writers inactive until
+Keep new writers inactive until
 migration. Require independent review of the final head under [MY-77](DECISIONS.md).
 
 1. **Storage and control roles.** Run submit through fetch and checkpoint

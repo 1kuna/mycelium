@@ -44,7 +44,6 @@ type Options struct {
 	Token    string
 	Clock    *Clock
 	Workers  int
-	Storage  string  // optional simulated storage topology
 	MemoryGB float64 // per fake worker
 	Unified  bool    // fake unified memory on one worker
 	Dev      http.Handler
@@ -65,22 +64,9 @@ func start(o Options) (Running, error) {
 	options := api.Options{Token: o.Token, Dev: o.Dev, Release: Version, Fingerprint: o.Joining}
 	cfg := QueueConfig{DB: filepath.Join(o.Root, "queue", "queue.db"), Clock: o.Clock, Retention: core.DefaultFileRetention,
 		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: options}
-	closeTrial := func() error { return nil }
-	if o.Storage != "" {
-		var hosts []string
-		for i := range o.Workers {
-			hosts = append(hosts, fmt.Sprintf("fake-%d", i+1))
-		}
-		trial, err := files.NewStorageTrial(filepath.Join(o.Root, "bases"), o.Storage, hosts)
-		if err != nil {
-			return Running{}, err
-		}
-		cfg.StorageTrial, closeTrial = trial, trial.Close
-		cfg.FileStore.Root = filepath.Join(o.Root, "staging")
-	}
 	n, err := NewQueue(cfg)
 	if err != nil {
-		return Running{}, errors.Join(err, closeTrial())
+		return Running{}, err
 	}
 	if o.Joining != "" {
 		options.Join, options.Fleet = install.Handlers(n.Queue, o.Joining, o.Token, nil)
@@ -116,7 +102,7 @@ func start(o Options) (Running, error) {
 	}
 	closeAll := func() error {
 		stop()
-		return errors.Join(<-ran, n.Close(), closeTrial())
+		return errors.Join(<-ran, n.Close())
 	}
 	return Running{Handler: n.Handler, Workers: workers, Close: closeAll}, nil
 }
@@ -135,12 +121,11 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	const usage = "usage: myce dev [--workers N] [--storage single|three|nas|part-time] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
+	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o := Options{Clock: &Clock{}}
 	f.IntVar(&o.Workers, "workers", 2, "fake workers")
-	f.StringVar(&o.Storage, "storage", "", "simulate storage domains: single, three, nas or part-time")
 	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker in GiB")
 	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
 	withJoining := f.Bool("joining", false, "serve pinned TLS invites for testing the personal app")
@@ -202,9 +187,6 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
 	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
-	if o.Storage != "" {
-		fmt.Fprintf(stdout, "Simulated storage domains · %s\n", o.Storage)
-	}
 	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
 }
 

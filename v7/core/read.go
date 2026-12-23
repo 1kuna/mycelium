@@ -518,7 +518,7 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
 	out.WorkerStartedAt = cur.WorkerStartedAt
 	out.ReleaseConfirmed = !cur.Live()
-	out.WorkerSetup = cur.WorkerSetup
+	out.WorkerSetup, out.Disk, out.Beside = cur.WorkerSetup, cur.Disk, cur.Beside
 	out.EnvironmentView = cur.EnvironmentView
 	if out.EnvironmentView == nil && cur.Deletion != nil {
 		out.EnvironmentView = cur.Deletion.EnvironmentView

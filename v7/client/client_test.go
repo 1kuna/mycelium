@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -557,6 +558,10 @@ func testPutThenGet(t *testing.T, missingStatus int) {
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "verified bytes" {
 		t.Fatalf("got %q", b)
+	}
+	// A shared folder under a worker's data root makes a Mac refuse every job.
+	if info, err := os.Stat(filepath.Dir(dest)); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("download folder is not private: %v, %v", info, err)
 	}
 	blobs[ref.SHA256] = []byte("tampered bytes")
 	if err := c.Get(context.Background(), ref, filepath.Join(dir, "bad")); err == nil {

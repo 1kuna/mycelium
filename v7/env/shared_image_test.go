@@ -56,8 +56,11 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 // adoptingShare records the archives a builder keeps for peers.
 type adoptingShare struct {
 	ImageRecords
+	machine string
 	adopted *[]string
 }
+
+func (a adoptingShare) Machine() string { return a.machine }
 
 func (a adoptingShare) Adopt(_ context.Context, f *os.File) {
 	h := sha256.New()
@@ -74,19 +77,21 @@ func queueImageShare(t *testing.T) adoptingShare {
 	}
 	srv := httptest.NewServer(store.Handler())
 	t.Cleanup(srv.Close)
-	return adoptingShare{files.NewTransfer(srv.URL, "", srv.Client()).(ImageRecords), new([]string)}
+	return adoptingShare{files.NewTransfer(srv.URL, "", srv.Client()).(ImageRecords), "", new([]string)}
 }
 
-func sharingCache(t *testing.T, root string, share ImageShare, run contract.Runner) *Cache {
+func sharingCache(t *testing.T, root string, share adoptingShare, run contract.Runner) *Cache {
 	c := newCacheWithClock(root, nil, run, contract.SystemClock{})
+	share.machine = root
 	c.public.images, c.public.shareSlot = share, make(chan struct{}, 1)
 	return c
 }
 
 // #3377: a machine that needs an image asks for it; the machine that built
-// it publishes it on its next use; the asker then starts from it without
-// running an installer, and keeps it only once its relocated copy packs to
-// the published tree digest. Nobody uploads an image nobody asked for.
+// it, after asking for it too, publishes it on its next use; the asker
+// then starts from it without running an installer, and keeps it only once
+// its relocated copy packs to the published tree digest. Nobody uploads an
+// image no other machine asked for.
 func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	share := queueImageShare(t)
 	recipe := contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
@@ -95,11 +100,14 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	id := sharedImageID(recipe)
 
 	builder := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, &stepRunner{})
+	if _, ok := builder.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard); ok {
+		t.Fatal("fetched before anything was built")
+	}
 	if err := builder.public.offer(t.Context(), recipe, writeFixtureImage(t, builder.public, recipe)); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, _ := share.GetEnvironmentImage(t.Context(), id); found {
-		t.Fatal("published an image nobody asked for")
+	if record, _, _ := share.GetEnvironmentImage(t.Context(), id); record.Published() {
+		t.Fatal("published an image only its builder asked for")
 	}
 
 	run := &stepRunner{}
@@ -107,7 +115,7 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	if _, ok := peer.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard); ok {
 		t.Fatal("fetched before anything was published")
 	}
-	if record, found, _ := share.GetEnvironmentImage(t.Context(), id); !found || record.Published() {
+	if record, found, _ := share.GetEnvironmentImage(t.Context(), id); !found || record.Published() || len(record.WantedBy) != 2 {
 		t.Fatalf("miss did not ask for the image: %+v, %v", record, found)
 	}
 	// The builder's next job using the image publishes it in the background.

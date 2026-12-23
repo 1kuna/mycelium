@@ -559,6 +559,7 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 			Ref:       start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
 			Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap,
 			Setup: 1500 * time.Millisecond, Staging: time.Second, StagedBytes: 42,
+			Disk: &contract.DiskUse{ReadBytes: 7, WriteBytes: 9}, Beside: &contract.Load{Cores: 3},
 		}))
 	}
 	closeMember()
@@ -571,6 +572,9 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 	want := contract.WorkerSetup{StagingSeconds: 1, PreparationSeconds: 0.5, StagedBytes: 42}
 	if got := job.WorkerSetup; got == nil || *got != want {
 		t.Fatalf("returned worker setup after restart: %+v, want %+v", got, want)
+	}
+	if job.Disk.Bytes() != 16 || job.Beside == nil || job.Beside.Cores != 3 {
+		t.Fatalf("lost contention evidence after restart: %+v, %+v", job.Disk, job.Beside)
 	}
 	check()
 	must(t, m.memberOwner.(*terminalOwner).restoreProjections())

@@ -462,6 +462,10 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		return err
 	}
 	part := dest + ".myce-part"
+	// A part left by a crashed process may hide a failed writeback.
+	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail("input_staging", "io_error", "", err)
+	}
 	p := &pace{}
 	restarted := false
 	from := sources{excluded: map[string]bool{}, used: map[string]string{}}

@@ -113,76 +113,6 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	}
 }
 
-func TestStorageUploadPeakBytes(t *testing.T) {
-	trial, err := NewStorageTrial(t.TempDir(), "three", []string{"first", "second", "third"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trial.Close()
-	trial.budget = nil
-	store, err := trial.OpenStore(t.TempDir(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := serveQueueSide(t, store)
-	const chunk = 128 << 10
-	data := pattern(4 * chunk)
-	ref := refOf(data)
-	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
-		t.Fatal(res.Status)
-	}
-	baseline := make(map[*trialBase]uint64)
-	peak := make(map[*trialBase]uint64)
-	first := make(map[*trialBase]os.FileInfo)
-	for _, b := range trial.bases {
-		baseline[b] = treeBytes(b.root.Name())
-	}
-	for offset := 0; offset < len(data); offset += chunk {
-		res := rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, data[offset:offset+chunk], map[string]string{
-			"Tus-Resumable": tusVersion, "Upload-Offset": strconv.Itoa(offset), "Content-Type": tusContent,
-		})
-		if res.StatusCode != http.StatusNoContent || res.Header.Get("Upload-Offset") != strconv.Itoa(offset+chunk) {
-			t.Fatalf("PATCH at %d: %s %v", offset, res.Status, res.Header)
-		}
-		for i, b := range trial.bases {
-			used := treeBytes(b.root.Name()) - baseline[b]
-			peak[b] = max(peak[b], used)
-			if i >= trial.required {
-				continue
-			}
-			if used != uint64(offset+chunk) {
-				t.Fatalf("%s kept %d bytes for %d accepted bytes", b.host, used, offset+chunk)
-			}
-			// The same file must grow through the PATCHes and become the
-			// final blob. Sampling after each reply alone misses a temporary copy.
-			name := trialName("prefix/" + ref.SHA256)
-			if offset+chunk == len(data) {
-				name = ref.SHA256
-			}
-			info, err := b.root.Stat(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if offset == 0 {
-				first[b] = info
-			} else if !os.SameFile(first[b], info) {
-				t.Fatalf("%s copied the accumulated prefix at %d", b.host, offset)
-			}
-		}
-	}
-	for i, b := range trial.bases {
-		t.Logf("%s peak %d bytes", b.host, peak[b])
-		want := uint64(0)
-		if i < trial.required {
-			want = uint64(len(data))
-		}
-		if peak[b] != want {
-			t.Errorf("%s peak %d bytes, want %d", b.host, peak[b], want)
-		}
-	}
-	readBlob(t, q.store, ref, string(data))
-}
-
 type rivalTransport func(*http.Request) (*http.Response, error)
 
 func (r rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -412,7 +342,8 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 		t.Fatalf("Range: %s, %d bytes", part.Status, len(got))
 	}
 
-	// A download cut short resumes from the bytes already here.
+	// A download starts over from a crashed process's part, and resumes
+	// its own after a cut.
 	cut := &cutTransport{base: q.srv.Client().Transport}
 	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
 	dest := t.TempDir() + "/out/data.bin"
@@ -423,18 +354,8 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("resumed download differs")
 	}
-	if len(cut.ranges) != 2 || cut.ranges[0] != "bytes=30000-" || cut.ranges[1] != "bytes=65000-" {
+	if len(cut.ranges) != 1 || cut.ranges[0] != "bytes=50000-" {
 		t.Fatalf("ranges %v", cut.ranges)
-	}
-
-	// A wrong prefix is caught by the digest and fetched again from zero.
-	writeFile(t, dest+".myce-part", bytes.Repeat([]byte{9}, 500))
-	os.Remove(dest)
-	if err := tr.Get(context.Background(), ref, dest); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
-		t.Fatal("download after a bad prefix differs")
 	}
 
 	var api *contract.APIError
@@ -447,12 +368,9 @@ func TestFullDownloadReplacesFailedPartialBeforePublishing(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
 	ref := q.storeBytes(t, data)
-	for _, name := range []string{"sync", "full partial", "write"} {
+	for _, name := range []string{"sync", "write"} {
 		t.Run(name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "blob")
-			if name == "full partial" {
-				writeFile(t, dest+".myce-part", data)
-			}
 			// Keep the failed inode alive. Its bytes can still look correct in
 			// the page cache, and another sync on that inode can succeed.
 			failed := dest + ".failed"

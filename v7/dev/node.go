@@ -36,15 +36,14 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB           string // the queue database
-	FileStore    FileStoreConfig
-	StorageTrial *files.StorageTrial // disposable dev sessions only
-	Clock        contract.Clock
-	Retention    time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
-	NASRoot      string        // accepted checkpoints are mirrored here, when set
-	Hook         string        // health hook executable
-	NotifyAllow  []string      // receivers besides public HTTPS
-	API          api.Options
+	DB          string // the queue database
+	FileStore   FileStoreConfig
+	Clock       contract.Clock
+	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	NASRoot     string        // accepted checkpoints are mirrored here, when set
+	Hook        string        // health hook executable
+	NotifyAllow []string      // receivers besides public HTTPS
+	API         api.Options
 }
 
 type Authority interface {
@@ -123,11 +122,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	openStore := files.OpenStore
-	if cfg.StorageTrial != nil {
-		openStore = cfg.StorageTrial.OpenStore
-	}
-	blobs, err := openStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := files.OpenStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if _, err := n.publishFile(ctx, fileCall{Method: "refusal", Machine: host, Stage: stage, Remedy: remedy, Bytes: bytes}); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
@@ -247,15 +242,6 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)
-	}
-	if trial := n.cfg.StorageTrial; trial != nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Myce-Storage", "simulated domains")
-			if warning := trial.Warning(); warning != "" {
-				w.Header().Set("X-Myce-Storage-Warning", warning)
-			}
-			h.ServeHTTP(w, r)
-		})
 	}
 	return h
 }
@@ -524,6 +510,7 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
+	Off            <-chan os.Signal        // the owner's switch
 	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
 
 	BinarySHA256  string
@@ -597,7 +584,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	var images env.ImageShare
 	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
-		images = imageShare{records, stager}
+		images = imageShare{records, stager, n.Host}
 	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
@@ -619,7 +606,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)
@@ -654,7 +641,10 @@ func wrapLoop(name string, err error) error {
 // keeps each uploaded archive in this machine's file cache for peers.
 type imageShare struct {
 	env.ImageRecords
-	cache *files.Stager
+	cache   *files.Stager
+	machine string
 }
+
+func (i imageShare) Machine() string { return i.machine }
 
 func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }

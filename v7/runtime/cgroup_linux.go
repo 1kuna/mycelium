@@ -602,22 +602,73 @@ func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 	})
 }
 
-// memory is the counting rule's anon + shmem + kernel, excluding page cache.
-func (g *cgroupGroup) memory() (uint64, float64, error) {
+// The RAM footprint is the counting rule's anon + shmem + kernel, excluding
+// page cache.
+func (g *cgroupGroup) usage() (usage, error) {
 	st, err := g.keyed("memory.stat")
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
 	cpu, err := g.keyed("cpu.stat")
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
-	used := st["anon"] + st["shmem"] + st["kernel"]
-	seconds := float64(cpu["usage_usec"]) / 1e6
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path)}
 	if _, ok := st["kernel"]; !ok {
-		return used, seconds, fmt.Errorf("runtime: memory.stat has no kernel counter")
+		return u, fmt.Errorf("runtime: memory.stat has no kernel counter")
 	}
-	return used, seconds, nil
+	return u, nil
+}
+
+// HostDiskBytes counts every byte moved on the host's physical disks.
+func HostDiskBytes() uint64 { return groupDisk(cgroupRoot).Bytes() }
+
+// groupDisk reads a cgroup's I/O counters, nil when its slice was not
+// delegated the controller.
+func groupDisk(path string) *contract.DiskUse {
+	data, err := os.ReadFile(filepath.Join(path, "io.stat"))
+	if err != nil {
+		return nil
+	}
+	use := diskUse(string(data), func(dev string) bool {
+		_, err := os.Stat("/sys/dev/block/" + dev + "/device")
+		return err == nil
+	})
+	pressure, _ := os.ReadFile(filepath.Join(path, "io.pressure"))
+	if some, _, ok := strings.Cut(string(pressure), "\n"); ok {
+		if _, total, ok := strings.Cut(some, "total="); ok {
+			usec, _ := strconv.ParseUint(total, 10, 64)
+			use.StallSeconds = float64(usec) / 1e6
+		}
+	}
+	return use
+}
+
+// diskUse adds up physical disks. A write through a loop or mapped device
+// appears again on the disk that backs it.
+func diskUse(stat string, physical func(dev string) bool) *contract.DiskUse {
+	use := &contract.DiskUse{}
+	for line := range strings.Lines(stat) {
+		f := strings.Fields(line)
+		if len(f) < 2 || !physical(f[0]) {
+			continue
+		}
+		for _, field := range f[1:] {
+			k, v, _ := strings.Cut(field, "=")
+			n, _ := strconv.ParseUint(v, 10, 64)
+			switch k {
+			case "rbytes":
+				use.ReadBytes += n
+			case "wbytes":
+				use.WriteBytes += n
+			case "rios":
+				use.Reads += n
+			case "wios":
+				use.Writes += n
+			}
+		}
+	}
+	return use
 }
 
 // peak is memory.peak: every byte charged to the cgroup, page cache too, so

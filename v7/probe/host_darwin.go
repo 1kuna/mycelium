@@ -13,7 +13,10 @@ package probe
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
-// Available memory as vm_stat counts it: free plus inactive pages.
+// Memory no program holds: free pages plus the file cache. The inactive list
+// mixes idle application pages with file cache, and more cache sits on the
+// active list, so free plus inactive can be gigabytes off in either
+// direction. free_count and external_page_count both include speculative pages.
 static int myce_memory(unsigned long long *avail) {
 	mach_port_t host = mach_host_self();
 	vm_size_t page = 0;
@@ -23,7 +26,7 @@ static int myce_memory(unsigned long long *avail) {
 	if (r == KERN_SUCCESS) r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
 	mach_port_deallocate(mach_task_self(), host);
 	if (r != KERN_SUCCESS) return -1;
-	*avail = ((unsigned long long)vm.free_count + vm.inactive_count) * page;
+	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
 	return 0;
 }
 
@@ -49,6 +52,26 @@ static int myce_cpu(unsigned long long *busy, unsigned long long *total) {
 	*busy = b;
 	*total = b + idle;
 	return 0;
+}
+
+// Bytes moved by every block storage driver since boot.
+static unsigned long long myce_disk(void) {
+	io_iterator_t drivers;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &drivers) != KERN_SUCCESS) return 0;
+	unsigned long long moved = 0;
+	for (io_object_t d; (d = IOIteratorNext(drivers)); IOObjectRelease(d)) {
+		CFDictionaryRef stats = IORegistryEntryCreateCFProperty(d, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+		if (!stats) continue;
+		CFStringRef keys[] = {CFSTR("Bytes (Read)"), CFSTR("Bytes (Write)")};
+		for (int i = 0; i < 2; i++) {
+			long long n = 0;
+			CFNumberRef v = CFDictionaryGetValue(stats, keys[i]);
+			if (v && CFNumberGetValue(v, kCFNumberSInt64Type, &n)) moved += n;
+		}
+		CFRelease(stats);
+	}
+	IOObjectRelease(drivers);
+	return moved;
 }
 
 // Seconds since the last keyboard, mouse or trackpad input; -1 if unknown.
@@ -173,6 +196,8 @@ func readCPU() (uint64, uint64, error) {
 	}
 	return uint64(busy), uint64(total), nil
 }
+
+func diskBytes() uint64 { return uint64(C.myce_disk()) }
 
 func osVersion() string {
 	v, _ := unix.Sysctl("kern.osproductversion")

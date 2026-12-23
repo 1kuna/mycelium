@@ -35,6 +35,11 @@ For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
 estimate against measured slack. Driver overhead stays outside that slack.
 
+On macOS, `free` is free pages plus the file cache. Inactive pages are not a
+measure of room: they include idle applications' memory and miss active file
+cache. The macOS pressure level compares compressed memory with the rest of
+RAM, so unlike a Linux stall event it does describe a shortage.
+
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
 When the reading is stale, the queue waits for a fresh sample before
