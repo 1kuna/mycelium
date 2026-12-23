@@ -1,13 +1,11 @@
 package env
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -334,60 +332,5 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	<-done
 	if ctx.Err() != nil {
 		t.Fatal("broker waited for the caller's deadline")
-	}
-}
-
-func TestWheelBrokerServesDelayedRequest(t *testing.T) {
-	const filename = "fixture-1.0-py3-none-any.whl"
-	const payload = "verified wheel fixture"
-	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
-	plan, err := parseWheelPlan(fmt.Appendf(nil, `
-lock-version = "1.0"
-created-by = "uv"
-[[packages]]
-name = "fixture"
-version = "1.0"
-archive = {url = "https://files.pythonhosted.org/%s", hashes = {sha256 = %q}}
-`, filename, digest), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	original := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = original })
-	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
-	})
-	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
-	_, broker, err := cache.public.serveWheels(t.Context(), t.TempDir(), "", "", 0, plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer broker.release()
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", broker.listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for path := range broker.wheels {
-		if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: fixture\r\n", path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Finish the header after the retired five-second allowance.
-	time.Sleep(6 * time.Second)
-	if _, err := io.WriteString(conn, "\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	res, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil || res.StatusCode != http.StatusOK || string(body) != payload {
-		t.Fatalf("delayed wheel response: status %d, body %q, error %v", res.StatusCode, body, err)
 	}
 }

@@ -743,7 +743,7 @@ func (p *pass) elsewhere(h *holder) bool {
 			continue
 		}
 		for vi := range j.v.Variants {
-			r := p.eligibleRoute(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+			r := p.admit(*p.template(j, vi, m))
 			if !r.open() {
 				continue
 			}

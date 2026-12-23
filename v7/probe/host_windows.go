@@ -68,7 +68,7 @@ func ownerSignals() owner { return owner{ac: true, cool: true} }
 type pressureReading struct{}
 
 func openPressure() pressureReading          { return pressureReading{} }
-func (pressureReading) read() bool           { return false }
+func (pressureReading) read(time.Time) bool  { return false }
 func allowSleep()                            {}
 func sleepNotices() <-chan struct{}          { return nil }
 func clocks() (time.Duration, time.Duration) { return 0, 0 }

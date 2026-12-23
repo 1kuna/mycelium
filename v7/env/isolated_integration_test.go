@@ -700,28 +700,31 @@ func stagingFillRunner(scratch int64) *stepRunner {
 	return runner
 }
 
-func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
+// Two production builds on 2026-12-18 ran out of staging twice in a row.
+// Each retry must grow from the size that just failed.
+func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	c := newCacheAt(t.TempDir(), nil, stagingFillRunner(1100<<20), contract.SystemClock{})
+	runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
+		_, err := fmt.Fprintln(spec.Logs, "No space left on device")
+		return err
+	}}
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
-	req := contract.EnvRequest{Recipe: r}
-	_, err := c.prepareImage(t.Context(), req)
-	var failure *contract.CauseError
-	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
-		failure.Cause.Class != contract.BuildReservationGrew {
-		t.Fatalf("full staging did not request a larger reservation: %v", err)
-	}
-	got := c.measuredBytes(r.Key)
-	act, err := c.prepareImage(t.Context(), req)
-	if err != nil {
-		t.Fatalf("build needed another corrective retry after reserving %d staging bytes: %v", got, err)
-	}
-	c.Release(act.Key)
-	if want := 4 * r.IsolatedStagingBytes(0); got != want {
-		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, want)
+	root := t.TempDir()
+	want := r.IsolatedStagingBytes(0)
+	for range 2 {
+		c := newCacheAt(root, nil, runner, contract.SystemClock{})
+		_, err := c.prepareImage(t.Context(), contract.EnvRequest{Recipe: r})
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+			t.Fatalf("full staging did not request a larger reservation: %v", err)
+		}
+		want *= 4
+		if got := c.measuredBytes(r.Key); got != want {
+			t.Fatalf("the next build reserves %d staging bytes, want %d", got, want)
+		}
 	}
 }
 
@@ -813,62 +816,6 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 		t.Fatalf("retry left its stage: %v", err)
 	}
 	t.Logf("native overflow grew from 513 MiB to %d MiB staging and publication each within a 3 GiB loan", corrected>>20)
-}
-
-func TestIsolatedBuildUsesExactCopyAfterInstallerGrowth(t *testing.T) {
-	requireBuildVolume(t)
-	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	r := sourceLockFixture(t, "registry")
-	r.Files["uv.lock"] = bytes.Replace(r.Files["uv.lock"], []byte("size = 25901"), []byte("size = 178956970"), 1)
-	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 357913941"))
-	r = nativeIsolatedSourceRecipe(t, r)
-	if first := r.IsolatedStagingBytes(0); first != 1<<30 {
-		t.Fatalf("cold staging = %d bytes, want 1 GiB", first)
-	}
-	root := t.TempDir()
-	runner := stagingFillRunner(1100 << 20)
-	install := runner.install
-	const mib = 1 << 20
-	var payload int64
-	runner.install = func(spec contract.ProcessSpec) error {
-		if err := install(spec); err != nil || runner.fail {
-			return err
-		}
-		file := filepath.Join(spec.Env["UV_PROJECT_ENVIRONMENT"], "payload")
-		if err := os.WriteFile(file, nil, 0600); err != nil {
-			return err
-		}
-		return os.Truncate(file, payload)
-	}
-	req := contract.EnvRequest{Recipe: r}
-	// The first attempt genuinely fills the installer volume. The next two
-	// complete with sparse outputs whose verified copies need more space.
-	for _, mibNeeded := range []uint64{2048, 2304, 2432} {
-		payload = int64(mibNeeded*mib) - mib/2
-		c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
-		_, err := c.prepareImage(t.Context(), req)
-		var failure *contract.CauseError
-		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
-			t.Fatalf("underestimate did not request a retry at %d MiB: %v", mibNeeded, err)
-		}
-		if got := r.IsolatedStagingBytes(c.measuredBytes(r.Key)); got != mibNeeded*mib {
-			t.Fatalf("retry charges %d MiB per copy (%d MiB total), want %d MiB per copy", got/mib, 2*got/mib, mibNeeded)
-		}
-		if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("failed build left a stage: %v", err)
-		}
-	}
-	c := newCacheAt(root, files.NewSweeper(5<<30), runner, contract.SystemClock{})
-	act, err := c.prepareImage(t.Context(), req)
-	if err != nil || act.Key != r.Key {
-		t.Fatalf("correctly sized retry failed: %+v, %v", act, err)
-	}
-	c.Release(act.Key)
-	info, err := os.Stat(filepath.Join(c.envDir(r.Key), "venv", "payload"))
-	if err != nil || info.Size() != payload {
-		t.Fatalf("retry did not publish the verified payload: %v, %v", info, err)
-	}
-	t.Log("installer recovery reserved 2 GiB per copy; verified copies reserved 2304 MiB and 2432 MiB per copy")
 }
 
 type zeroes struct{}

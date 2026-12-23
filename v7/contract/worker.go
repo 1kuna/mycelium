@@ -329,6 +329,7 @@ const (
 	RetainedPublicEnvironment  = "public_package_environment"
 	RetainedPublicDownloads    = "public_package_downloads"
 	RetainedProjectEnvironment = "project_package_environment"
+	RetainedSharedModels       = "shared_model_snapshots"
 )
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
@@ -747,7 +748,6 @@ type Directive struct {
 	Permit          *LaunchPermit   `json:"permit,omitempty"`
 	Ref             AttemptRef      `json:"ref"`
 	Action          DirectiveAction `json:"action"`
-	FallbackAction  DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
 	Launch          *Launch         `json:"launch,omitempty"`
 	ResultAbandoned bool            `json:"result_abandoned,omitempty"` // queue ended the attempt without accepting a result
 	ResultAccepted  bool            `json:"result_accepted,omitempty"`  // release confirms a committed result transfer

@@ -12,6 +12,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/plan"
 )
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
@@ -41,19 +42,12 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	if p.ctx.Err() != nil {
 		return
 	}
-	var ram contract.Pool
-	for _, pool := range sample.Pools {
-		if pool.Name == "ram" {
-			ram = pool
-			break
-		}
-	}
 	phase := p.phase
 	if p.registryWait {
 		phase = "registry_wait"
 	}
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d",
-		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts))
+	mv := w.memoryViewLocked(sample)
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
 	p.cancel(cause)
 }
 
@@ -376,33 +370,14 @@ func (w *worker) stopPreparation() {
 	}
 }
 
-// preparationRAM is the uncommitted physical RAM. Every live attempt keeps
-// its expected growth allowance. The builder's tree is limited to this room.
-// The caller holds w.mu.
+// preparationRAM is the room a new build could take. The builder's tree is
+// limited to it. The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
-	for _, pool := range s.Pools {
-		if pool.Name != "ram" || pool.BlocksStart() {
-			continue
-		}
-		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
-		for ref, a := range w.attempts {
-			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
-				continue
-			}
-			var reading contract.AttemptReading
-			for _, r := range s.Attempts {
-				if r.Ref == ref {
-					reading = r
-					break
-				}
-			}
-			commit, pending := reading.MemoryCharge("ram", max(a.launch.Expected["ram"], a.reading.HighWater["ram"]))
-			free -= min(free, pending)
-			ceiling -= min(ceiling, commit)
-		}
-		return min(free, ceiling)
+	if slices.ContainsFunc(s.Pools, contract.Pool.BlocksStart) {
+		return 0
 	}
-	return 0
+	mv := w.memoryViewLocked(s)
+	return plan.Room(&mv)
 }
 
 // checkPreparation yields only the builder when resources get tight.
@@ -413,26 +388,13 @@ func (w *worker) checkPreparation(s contract.Sample) {
 	if p == nil || i < 0 {
 		return
 	}
-	room := s
-	if w.buildOutlastsPressure(p) {
-		room.Pools = slices.Clone(s.Pools)
-		room.Pools[i].Pressure = false
-	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to the physical reserve, and wait for paired evidence
-	// before using the attempt commitments to stop a build.
-	if s.MemoryStale && room.Pools[i].BlocksStart() || !s.MemoryStale && w.preparationRAM(room) == 0 {
+	// before using the attempt commitments to stop a build. A running build
+	// already holds its room, so an OS hold on new starts doesn't stop it.
+	mv := w.memoryViewLocked(s)
+	if s.Pools[i].AtAdmissionReserve() || !s.MemoryStale && plan.Room(&mv) == 0 {
 		w.interruptPreparation(p, s, "ram", errPreparationPressure)
 	}
-}
-
-// Linux reports a pressure event for any process that waits on memory,
-// including one at its own cgroup limit or refaulting files from a slow
-// disk. The builder is capped at the RAM left after every other commitment,
-// so stopping it cannot relieve those stalls while that room remains, and
-// restarting it repeats its disk writes. A personal machine still yields to
-// its owner, and other systems report pressure as a sustained level.
-func (w *worker) buildOutlastsPressure(p *preparation) bool {
-	return p.admittedRAM > 0 && w.inventory.Kind.OS == "linux" && w.cfg.Node.Role != "interactive" && w.inventory.RetainsData(0)
 }

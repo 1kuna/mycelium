@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -567,7 +568,6 @@ type admissionRunner struct {
 	h                  *harness
 	dropAt             string
 	pressureAt         string
-	inFlight           chan struct{}
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -587,12 +587,6 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	if r.pressureAt == cmd {
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 		r.h.w.observe(r.h.ctx, false)
-		if r.inFlight != nil {
-			r.h.prober.gate = r.inFlight
-			r.h.prober.entered = make(chan struct{}, 1)
-			go r.h.w.observe(r.h.ctx, false)
-			<-r.h.prober.entered
-		}
 	}
 	if err := s.ReleaseSupervisor(p.Custody(), func() error {
 		r.released = append(r.released, cmd)
@@ -715,66 +709,20 @@ func TestSharedQualificationRAM(t *testing.T) {
 	})
 }
 
+// Qualification runs on the attempt's own grant, so an OS hold on new starts
+// must not repeat its staging and setup.
 func TestQualificationPressure(t *testing.T) {
-	for _, outcome := range []string{"clear", "stalled with room", "less room", "timeout", "cancel", "in flight"} {
-		t.Run(outcome, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
-				runner := &admissionRunner{h: h, pressureAt: "check"}
-				if outcome == "in flight" {
-					runner.inFlight = make(chan struct{})
-				}
-				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
-				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
-				h.cycle()
-				synctest.Wait()
-				if len(runner.released) != 1 || runner.released[0] != "setup" || h.phase(ref1, contract.PhaseRefused)() {
-					t.Fatalf("expected suspended check after setup, released=%v", runner.released)
-				}
-				switch outcome {
-				case "in flight":
-					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-					close(runner.inFlight)
-					synctest.Wait()
-					if len(runner.released) != 1 || h.phase(ref1, contract.PhaseRefused)() {
-						t.Fatal("a probe already in progress decided admission")
-					}
-					h.w.observe(h.ctx, false)
-				case "cancel":
-					h.w.attempts[ref1].stopLaunch()
-					synctest.Wait()
-					if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
-						t.Fatal("cancelled supervisor released or still waiting")
-					}
-					return
-				case "timeout":
-					h.clock.Advance(h.w.currentPeriod())
-				default:
-					h.prober.set(func(s *contract.Sample) {
-						s.Pools[0].Pressure = outcome != "clear"
-						if outcome == "less room" {
-							s.Pools[0].FreeBytes = 1 << 30
-						}
-					})
-					h.w.observe(h.ctx, false)
-				}
-				synctest.Wait()
-				if outcome == "clear" || outcome == "stalled with room" || outcome == "in flight" {
-					if strings.Join(runner.released, ",") != "setup,check" || len(runner.prepared) != 2 {
-						t.Fatalf("expected one setup and check, got %v / %v", runner.prepared, runner.released)
-					}
-				} else if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
-					t.Fatalf("check escaped RAM gate or stalled, released=%v", runner.released)
-				} else {
-					r := h.w.attempts[ref1].report()
-					want := map[string]string{"timeout": "timed out", "less room": "reserve"}[outcome]
-					if !r.Cause.ReservationSuperseded() || !strings.Contains(r.Cause.Reason, want) {
-						t.Fatalf("missing %q in refusal: %+v", want, r.Cause)
-					}
-				}
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		runner := &admissionRunner{h: h, pressureAt: "check"}
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+		h.cycle()
+		synctest.Wait()
+		if strings.Join(runner.released, ",") != "setup,check" || h.phase(ref1, contract.PhaseRefused)() {
+			t.Fatalf("a held grant waited for the OS warning: %v", runner.released)
+		}
+	})
 }
 
 func TestReplicatedQualificationRAM(t *testing.T) {
@@ -837,52 +785,21 @@ func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{directive}})
 	h.cycle()
 	synctest.Wait()
-	if h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
-		t.Fatal("launched without a fresh reading, discarded a staged attempt or blocked other launches")
-	}
-	h.w.startMu.Unlock()
-	h.w.observe(h.ctx, false)
-	synctest.Wait()
 	if h.runner.count() != 1 || !h.phase(ref1, contract.PhaseRunning)() {
-		t.Fatal("a stall with room discarded a staged attempt")
+		t.Fatal("an OS hold on new starts discarded a staged attempt that had room")
 	}
 	if !h.w.checkin().Sample.Pools[0].Pressure {
-		t.Fatal("the stall stopped holding new grants")
+		t.Fatal("the queue was not told to hold new grants")
 	}
-	h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-	h.clock.Advance(contract.LinuxPressureWindow)
-	h.w.observe(h.ctx, false)
-	synctest.Wait()
-	if h.w.checkin().Sample.Pools[0].Pressure {
-		t.Fatal("paired reading after the pressure window did not reopen admission")
-	}
-}
-
-func TestStartDeadlineDuringPressure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
-		startBy := h.clock.Now().Add(time.Second)
-		h.w.cfg.Stager = samplingStager{sample: func() {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
-		}}
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
-		h.cycle()
-		synctest.Wait()
-		// The start context expires before the worker's pressure timer.
-		time.Sleep(time.Second)
-		synctest.Wait()
-		h.cycle()
-		r, ok := h.report(ref1)
-		if !ok || r.Started || r.Cause == nil || r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
-			t.Fatalf("pressure wait outlived the launch deadline: %+v", r)
-		}
-	})
 }
 
 func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
+		var logged bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logged)
+		defer log.SetOutput(previous)
 		writes := 0
 		h.w.syncFile = func(f *os.File) error {
 			if f.Name() == recordPath(h.root, ref1)+".tmp" {
@@ -902,6 +819,9 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
 			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "reserve") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor without room: %+v", r)
+		}
+		if got := logged.String(); !strings.Contains(got, "launch refused: ") || !strings.Contains(got, "free_bytes=1073741824 ") || !strings.Contains(got, " room_bytes=0 pressure=true ") {
+			t.Fatalf("refusal lost the reading it was decided on: %s", got)
 		}
 	})
 }
@@ -1153,15 +1073,13 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		logEntered := make(chan struct{})
 		h.api.logEntered = logEntered
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
+			h.w.observe(h.ctx, false) // no room is left for the grant
 			r.Directives = []contract.Directive{start(ref1)}
 		}
 		h.cycle()
 		api.edit = nil
 		synctest.Wait()
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
-		h.w.observe(h.ctx, false) // the fresh reading has no room for the held grant
 		// The log loop and refusal can contend for the spool mutex.
 		// Wait for the actual flush instead of waiting for both to park.
 		<-logEntered
@@ -1192,16 +1110,14 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		case <-h.w.wake:
 		default:
 		}
-		// The renewed pressure event started another confirmation window.
-		h.clock.Advance(contract.LinuxPressureWindow)
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = false, 6<<30 })
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 6 << 30 })
 		h.w.observe(h.ctx, true)
 		if len(h.w.wake) == 0 {
 			t.Fatal("fresh reading did not wake the heartbeat")
 		}
 		h.w.cycle(h.ctx)
 		r, ok := h.report(ref1)
-		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before || api.sent.Sample.Pools[0].Pressure {
+		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 	})

@@ -417,12 +417,17 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: *storage}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
 		return err
 	}
-	prev.carryStorage(&n, func(name string) bool { return isSet(f, name) })
+	// An invite can change fleets. Keep only the storage the owner lends, not
+	// settings such as the native roots granted to the previous fleet.
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: prev.StorageGB,
+		StorageRole: prev.StorageRole, StorageDisk: prev.StorageDisk, StorageDiskGB: prev.StorageDiskGB}
+	if isSet(f, "storage-gb") {
+		n.StorageGB = *storage
+	}
 	s, err := plan(l, n, prev)
 	if err != nil {
 		return err

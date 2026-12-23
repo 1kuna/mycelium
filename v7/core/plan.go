@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -94,9 +95,27 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		}
 	}
 	return func() {
+		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
 	}, hints, nil
+}
+
+// logRoomHolds records the reading behind each job that starts waiting for
+// room, or moves to another machine's room. A repeated hold stays quiet.
+func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reason) {
+	for _, id := range slices.Sorted(maps.Keys(after)) {
+		r, old := after[id], before[id]
+		if r.Code != contract.ReasonWaitingForRoom || old.Code == r.Code && old.Machine == r.Machine {
+			continue
+		}
+		i := slices.IndexFunc(snap.Machines, func(m contract.MachineView) bool { return m.ID == r.Machine })
+		if i < 0 {
+			continue
+		}
+		mv := &snap.Machines[i]
+		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running)))
+	}
 }
 
 // Views can see a completed trial before the next planning pass. Share
