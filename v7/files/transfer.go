@@ -750,7 +750,8 @@ func (t *transfer) fill(ctx context.Context, p *pace, src source, endpoint strin
 		return err
 	}
 	if len(window) == 0 {
-		return n, nil, take(gaps[0].end - gaps[0].start)
+		err = take(gaps[0].end - gaps[0].start) // before n is read: take advances it
+		return n, nil, err
 	}
 	for i, c := range window {
 		if c.file == "" {
