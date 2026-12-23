@@ -411,6 +411,29 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("a machine returns at once for work its first reading opens", func(t *testing.T) {
+		e := newEnv(t)
+		send := func(cpus float64) time.Duration {
+			t.Helper()
+			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: cpus}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.Period
+		}
+		send(0)
+		if got := send(0); got != idlePeriod {
+			t.Fatalf("still without a reading: %v", got)
+		}
+		if got := send(8); got != busyPeriod {
+			t.Fatalf("first reading: %v", got)
+		}
+		if got := send(8); got != idlePeriod {
+			t.Fatalf("nothing new: %v", got)
+		}
+	})
+
 	t.Run("machines that left earlier are no outage", func(t *testing.T) {
 		e := newEnv(t)
 		e.checkin("gone1", "g1")
