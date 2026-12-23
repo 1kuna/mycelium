@@ -144,7 +144,7 @@ func (t *Tx) SubmissionHeads(now time.Time) ([]contract.SubmissionDelivery, *con
 		if row == 0 {
 			return nil
 		}
-		if err := t.tx.QueryRow("SELECT data FROM "+SubmissionDeliveries+" WHERE rowid = ?", row).Scan(&data); err != nil {
+		if data, err = t.row(SubmissionDeliveries, "rowid = ?", row); err != nil {
 			return err
 		}
 		var delivery contract.SubmissionDelivery
@@ -158,8 +158,7 @@ func (t *Tx) SubmissionHeads(now time.Time) ([]contract.SubmissionDelivery, *con
 		return nil, nil, time.Time{}, err
 	}
 
-	var data []byte
-	err = t.tx.QueryRow("SELECT data FROM " + SubmissionDeliveries + " ORDER BY " + submissionTime + " LIMIT 1").Scan(&data)
+	data, err := t.row(SubmissionDeliveries, "1 ORDER BY "+submissionTime+" LIMIT 1")
 	if err == sql.ErrNoRows {
 		return heads, nil, nextRetry, nil
 	}

@@ -11,12 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
 
 	_ "modernc.org/sqlite"
 )
@@ -73,34 +76,42 @@ var appended = map[string][]string{
 
 func schema() []string {
 	out := []string{
-		`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+		tableSchema("meta"),
 		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS changes(seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB, PRIMARY KEY(seq, n))`,
+		tableSchema("changes"),
 		`CREATE INDEX IF NOT EXISTS changes_at_seq ON changes(at,seq)`,
 		`DROP INDEX IF EXISTS changes_at`,
 	}
 	for table, cols := range keyed {
-		defs := ""
-		for _, c := range cols {
-			defs += ", " + c
-		}
-		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(id TEXT PRIMARY KEY, data BLOB NOT NULL%s)`, table, defs))
+		out = append(out, tableSchema(table))
 		for _, c := range cols {
 			out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, c, table, c))
 		}
 	}
 	for table, cols := range appended {
-		defs := ""
-		for _, c := range cols {
-			defs += ", " + c
-		}
-		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(n INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL%s)`, table, defs))
+		out = append(out, tableSchema(table))
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
+}
+
+func tableSchema(table string) string {
+	var cols, end string
+	switch table {
+	case "meta":
+		cols = "key TEXT PRIMARY KEY, value INTEGER NOT NULL"
+	case "changes":
+		cols, end = "seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB", ", PRIMARY KEY(seq, n)"
+	default:
+		cols = "id TEXT PRIMARY KEY, data BLOB NOT NULL" + prefixed(keyed[table])
+		if names, ok := appended[table]; ok {
+			cols = "n INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL" + prefixed(names)
+		}
+	}
+	return "CREATE TABLE IF NOT EXISTS " + table + "(" + cols + sumColumn(table) + end + ")"
 }
 
 // Change is one row change inside a commit. Op is put, delete or append.
@@ -125,6 +136,10 @@ type DB struct {
 	clock contract.Clock
 	role  databaseRole
 	seed  *seedFile
+	lock  *os.File // held until Close: one process owns a standalone queue
+
+	damage  atomic.Pointer[error]
+	damaged chan struct{}
 
 	wmu      sync.Mutex // serializes writes and publication
 	seq      uint64
@@ -136,13 +151,33 @@ type DB struct {
 	owner     *Journal
 }
 
-// Open opens or creates the database at path.
+// Open opens or creates the database at path. It refuses a database another
+// process has open, and one whose contents are damaged.
 func Open(path string, clock contract.Clock) (*DB, error) {
-	path, err := sqlitePath(path)
+	lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, err
 	}
-	return openDatabase(path, nil, clock, standalone)
+	path, err = sqlitePath(path)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	d, err := openDatabase(path, nil, clock, standalone)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	d.lock = lock
+	if err := d.Verify(context.Background()); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("store completion migration: %w", err)
+	}
+	return d, nil
 }
 
 type databaseRole int
@@ -173,6 +208,9 @@ func createSchema(w *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := addChecksums(tx); err != nil {
+		return err
+	}
 	for _, stmt := range schema() {
 		if _, err := tx.Exec(stmt); err != nil {
 			return err
@@ -191,7 +229,11 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 	if role != standalone {
 		mode = "rw"
 	}
-	w, err := file.pool(path, "mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+	pool := func(query string) (*sql.DB, error) { return quietsql.Open(sqliteDSN(path, query)), nil }
+	if file != nil {
+		pool = func(query string) (*sql.DB, error) { return file.pool(path, query) }
+	}
+	w, err := pool("mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -212,12 +254,12 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 			return nil, fmt.Errorf("store schema: %w", err)
 		}
 	}
-	r, err := file.pool(path, "mode=ro&_pragma=query_only(1)")
+	r, err := pool("mode=ro&_pragma=query_only(1)")
 	if err != nil {
 		w.Close()
 		return nil, err
 	}
-	d := &DB{w: w, r: r, clock: clock, role: role}
+	d := &DB{w: w, r: r, clock: clock, role: role, damaged: make(chan struct{})}
 	var seq sql.NullInt64
 	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		d.Close()
@@ -229,13 +271,6 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 			d.Close()
 			return nil, err
 		}
-	}
-	if role != standalone {
-		return d, nil
-	}
-	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
-		d.Close()
-		return nil, fmt.Errorf("store completion migration: %w", err)
 	}
 	return d, nil
 }
@@ -250,6 +285,9 @@ func (d *DB) Close() error {
 	}
 	if d.owner != nil {
 		err = errors.Join(err, d.owner.unlock())
+	}
+	if d.lock != nil {
+		err = errors.Join(err, d.lock.Close())
 	}
 	return err
 }
@@ -280,20 +318,31 @@ func (d *DB) SubscribeStream(fn func(Commit)) {
 
 // Read runs fn in a read transaction: a consistent snapshot of the database.
 func (d *DB) Read(fn func(*Tx) error) error {
-	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+	if err := d.usable(); err != nil {
 		return err
 	}
+	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return d.check(err)
+	}
 	defer tx.Rollback()
-	return fn(&Tx{tx: tx})
+	return d.check(fn(&Tx{db: d, tx: tx}))
 }
 
 // Write runs fn in one transaction. Its changes become one commit with the
 // next sequence number; a write with no changes commits nothing new and
 // returns the current sequence.
 func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
+	seq, err := d.write(fn)
+	return seq, d.check(err)
+}
+
+func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 	if d.role != standalone {
 		return 0, errSeed
+	}
+	if err := d.usable(); err != nil {
+		return 0, err
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
@@ -302,7 +351,7 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	t := &Tx{tx: tx, write: true}
+	t := &Tx{db: d, tx: tx, write: true}
 	journal, err := d.journaling(tx)
 	if err != nil {
 		return 0, err
@@ -362,8 +411,6 @@ func (d *DB) publish(c Commit, streamed bool) {
 	}
 }
 
-const changesAfter = `SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`
-
 // VisitChanges walks a fixed committed range one row at a time. Release
 // the SQLite snapshot before yielding to a potentially blocked reader.
 // The ordinal distinguishes siblings that share a commit sequence.
@@ -373,14 +420,18 @@ func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func
 		var at int64
 		var ch Change
 		var data []byte
-		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data FROM changes
+		var intact bool
+		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data,`+(&Tx{db: d}).intact("changes", "")+` FROM changes
 			WHERE (seq,n)>(?,?) AND seq<=? ORDER BY seq,n LIMIT 1`, seq, ordinal, through).
-			Scan(&seq, &ordinal, &at, &ch.Table, &ch.ID, &ch.Op, &data)
+			Scan(&seq, &ordinal, &at, &ch.Table, &ch.ID, &ch.Op, &data, &intact)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
+		if err == nil && !intact {
+			err = corruptRow("changes", fmt.Sprint(seq))
+		}
 		if err != nil {
-			return err
+			return d.check(err)
 		}
 		ch.Data = data
 		if !visit(Commit{Seq: seq, At: time.Unix(0, at).UTC(), Changes: []Change{ch}}) {
@@ -390,17 +441,17 @@ func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func
 }
 
 // Changes returns the commits after seq, oldest first, at most limit.
-func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
-	rows, err := d.r.Query(changesAfter, after)
-	if err != nil {
-		return nil, err
-	}
-	return readChanges(rows, limit)
+func (d *DB) Changes(after uint64, limit int) (out []Commit, err error) {
+	err = d.Read(func(t *Tx) error {
+		out, err = t.Changes(after, limit)
+		return err
+	})
+	return out, err
 }
 
 // Changes reads the retained commits within this exact snapshot.
 func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
-	rows, err := t.tx.Query(changesAfter, after)
+	rows, err := t.tx.Query("SELECT seq, at, tbl, id, op, data, "+t.intact("changes", "")+" FROM changes WHERE seq > ? ORDER BY seq, n", after)
 	if err != nil {
 		return nil, err
 	}
@@ -415,8 +466,12 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 		var at int64
 		var ch Change
 		var data []byte
-		if err := rows.Scan(&seq, &at, &ch.Table, &ch.ID, &ch.Op, &data); err != nil {
+		var intact bool
+		if err := rows.Scan(&seq, &at, &ch.Table, &ch.ID, &ch.Op, &data, &intact); err != nil {
 			return nil, err
+		}
+		if !intact {
+			return nil, corruptRow("changes", fmt.Sprint(seq))
 		}
 		ch.Data = data
 		if len(out) == 0 || out[len(out)-1].Seq != seq {
@@ -465,6 +520,7 @@ func (t *Tx) Expire(table, where string, args ...any) (int64, error) {
 
 // Tx is one transaction. Reads see the transaction's own writes.
 type Tx struct {
+	db      *DB
 	tx      *sql.Tx
 	write   bool
 	changes []Change
@@ -577,8 +633,7 @@ var ErrDecode = errors.New("store: cannot decode row")
 
 // Get loads row id of table into v and reports whether it exists.
 func (t *Tx) Get(table, id string, v any) (bool, error) {
-	var data []byte
-	err := t.tx.QueryRow(`SELECT data FROM `+table+` WHERE id=?`, id).Scan(&data)
+	data, err := t.row(table, "id=?", id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -591,6 +646,18 @@ func (t *Tx) Get(table, id string, v any) (bool, error) {
 	return true, nil
 }
 
+// row reads the data of the one row that where selects.
+func (t *Tx) row(table, where string, args ...any) ([]byte, error) {
+	var id string
+	var data []byte
+	var intact bool
+	err := t.tx.QueryRow("SELECT "+columns(table, false)[0]+", data, "+t.intact(table, "")+" FROM "+table+" WHERE "+where, args...).Scan(&id, &data, &intact)
+	if err == nil && !intact {
+		err = corruptRow(table, id)
+	}
+	return data, err
+}
+
 // Scan calls fn with the id and data of every row of table matching where
 // (SQL after WHERE; "" for all rows), in the order the clause gives.
 func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byte) error) error {
@@ -598,7 +665,7 @@ func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byt
 	if _, ok := appended[table]; ok {
 		key = "n"
 	}
-	q := `SELECT ` + key + `, data FROM ` + table
+	q := `SELECT ` + key + `, data, ` + t.intact(table, "") + ` FROM ` + table
 	if where != "" {
 		q += ` WHERE ` + where
 	}
@@ -610,8 +677,12 @@ func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byt
 	for rows.Next() {
 		var id string
 		var data []byte
-		if err := rows.Scan(&id, &data); err != nil {
+		var intact bool
+		if err := rows.Scan(&id, &data, &intact); err != nil {
 			return err
+		}
+		if !intact {
+			return corruptRow(table, id)
 		}
 		if err := fn(id, data); err != nil {
 			return err

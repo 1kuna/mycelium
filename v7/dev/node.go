@@ -364,9 +364,18 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	if n.backup != nil {
 		go n.backup.run(ctx)
 	}
+	// Stop on a corrupt database. The restart checks it all again, and
+	// refuses to open until it is restored.
+	var damaged <-chan struct{}
+	queue, plain := delivery.(*core.Queue)
+	if plain {
+		damaged = queue.Damaged()
+	}
 	clock := n.cfg.Clock
 	for {
 		select {
+		case <-damaged:
+			return queue.DamageErr()
 		case <-ctx.Done():
 			joined.Wait()
 			return errors.Join(deliverErr, sweepErr)
