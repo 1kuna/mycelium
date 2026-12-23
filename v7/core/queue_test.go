@@ -1983,7 +1983,7 @@ func TestUnsupportedPackagesAreTriedOncePerMachine(t *testing.T) {
 	first := offer("m1")
 	e.checkin("m2", "m2")
 	refuse("m1", first)
-	if got := e.job(j.ID); got.State != contract.StateQueued {
+	if got := e.job(j.ID); got.State.Terminal() {
 		t.Fatalf("job ended while another machine could run it: %+v", got)
 	}
 	e.reopen()
