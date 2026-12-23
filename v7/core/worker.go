@@ -577,7 +577,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 			if reply.ProductionDisk == nil {
 				reply.ProductionDisk = map[string]uint64{}
 			}
-			reply.ProductionDisk[vol.ID] = need - min(need, pending)
+			reply.ProductionDisk[vol.ID] = need
 		}
 		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
 			if demand := q.cfg.StoreDemand(); demand > 0 {
@@ -1754,7 +1754,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000,
+		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if pipelineResident(j) {

@@ -1151,6 +1151,13 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	if detailsReady {
+		keep := map[string]uint64{}
+		for _, vol := range c.Sample.Disk {
+			if bytes := reply.ProductionDisk[vol.ID]; bytes > 0 && len(vol.Roots) > 0 {
+				keep[vol.Roots[0]] = bytes
+			}
+		}
+		files.Keep(w.cfg.Sweeper, keep)
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
 		w.answerTools(reply.Tools)
 	}

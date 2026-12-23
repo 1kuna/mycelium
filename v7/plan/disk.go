@@ -99,10 +99,9 @@ func (d *diskDemand) share(key string, size uint64) {
 
 func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) diskDemand {
 	d := j.PrivateDisk
-	growth := max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch)
-	growth = contract.AddBytes(growth, contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	growth := d.Writes(v)
 	if a != nil && !a.Launching {
-		return diskDemand{state: growth}
+		return diskDemand{state: growth - min(private, growth)}
 	}
 	var demand diskDemand
 	privateInputs := j.Ephemeral || !m.Inventory.RetainsData(0)
@@ -134,8 +133,8 @@ func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineVie
 	for i := range v.SidecarEnvironments {
 		addRecipe(&v.SidecarEnvironments[i])
 	}
-	demand.state -= min(private, demand.state)
 	demand.state = contract.AddBytes(demand.state, growth)
+	demand.state -= min(private, demand.state)
 	return demand
 }
 

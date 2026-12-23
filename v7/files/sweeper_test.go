@@ -666,3 +666,36 @@ func TestPrefetchEvictsOnlyEntriesNobodyReads(t *testing.T) {
 		t.Fatalf("prefetch took a running or queued entry: removed %v: %v", cache.removed, err)
 	}
 }
+
+// A restarted worker takes back a running job's whole hold before it knows how
+// much of it is on disk. Counting those bytes twice once emptied the caches.
+func TestResumedHoldEvictsNothingBeforeItsCount(t *testing.T) {
+	const written = 55 * gib // of 60 GiB held
+	vol := t.TempDir()
+	var freed uint64
+	cache := &shelf{freed: &freed}
+	for i := range 10 {
+		cache.entries = append(cache.entries, contract.CacheEntry{Key: strconv.Itoa(i), Volume: vol, Bytes: 5 * gib})
+	}
+	s := NewSweeper(900 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + 10*gib + freed, 1000 * gib, nil }
+	hold, err := Resume(t.Context(), s, vol, 60*gib, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(t.Context(), s, vol, 0); err != nil || len(cache.removed) > 0 {
+		t.Fatalf("the startup pass evicted %v, %v", cache.removed, err)
+	}
+	wrote := make(chan error)
+	go func() { wrote <- CheckHeadroom(t.Context(), s, vol, 5*gib) }()
+	select {
+	case err := <-wrote:
+		t.Fatalf("a write didn't wait for the count: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	Settle(hold, written)
+	if err := <-wrote; err != nil || len(cache.removed) > 0 {
+		t.Fatalf("a write that fits evicted %v, %v", cache.removed, err)
+	}
+}

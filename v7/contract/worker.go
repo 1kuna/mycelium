@@ -876,8 +876,9 @@ type Launch struct {
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	NoGPUServer      bool                     `json:"no_gpu_server,omitempty"` // start it without a GPU server: it lost too many
 	Cores            float64                  `json:"cores"`
-	Threads          int                      `json:"threads,omitempty"` // what its command is told to run; 0: its cores
-	Expected         map[string]uint64        `json:"expected"`          // pool -> E; the worker's own stop rule uses it
+	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
+	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
+	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`

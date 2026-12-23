@@ -1452,6 +1452,12 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 	return r.StagingEstimate
 }
 
+// Writes is what an attempt's own command may put on disk beside its inputs and
+// environment. Its worker holds that much until the command ends.
+func (d DiskNeeds) Writes(v Variant) uint64 {
+	return AddBytes(max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes), AddBytes(d.OutputBytes, d.CheckpointBytes))
+}
+
 // DiskDemand includes the cold build and staging peak on hosts that own
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
@@ -1463,10 +1469,8 @@ func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool)
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
-	need := max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes)
+	need := d.Writes(v)
 	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
-	add(d.OutputBytes)
-	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
 		target := v.isolatedBuildTarget(m.Inventory, legacy)
@@ -1690,8 +1694,8 @@ type Plan struct {
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
 
-	// ProductionNeed is VolumeNeed's part for waiting production, which alone
-	// may take the files that production reads.
+	// ProductionNeed is the same for waiting production, which alone may take
+	// the files that production reads. It leaves out the writes already held there.
 	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
 	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
@@ -1945,9 +1949,14 @@ func itoa(n int) string {
 // that nothing there can meet now never hides one that can be met. When none
 // can, the smallest keeps the worker's count of its idle files current.
 func (p *Plan) WantDisk(machine string, v DiskVolume, need uint64, production bool) {
-	to := &p.VolumeNeed
+	p.DiskNeed[machine] = max(p.DiskNeed[machine], need)
+	to, reach := &p.VolumeNeed, v.Reach(production)
 	if production {
 		to = &p.ProductionNeed
+		for _, write := range v.Writes {
+			need -= min(need, write.Remaining)
+			reach -= min(reach, write.Remaining)
+		}
 	}
 	if *to == nil {
 		*to = map[string]map[string]uint64{}
@@ -1957,14 +1966,13 @@ func (p *Plan) WantDisk(machine string, v DiskVolume, need uint64, production bo
 	}
 	asked := (*to)[machine]
 	if last, ok := asked[v.ID]; ok {
-		if reach := v.Reach(production); need > reach || last > reach {
+		if need > reach || last > reach {
 			need = min(need, last)
 		} else {
 			need = max(need, last)
 		}
 	}
 	asked[v.ID] = need
-	p.DiskNeed[machine] = max(p.DiskNeed[machine], need)
 }
 
 // Short says why work that adds bytes can't start on v even once every

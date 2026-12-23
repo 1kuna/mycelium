@@ -314,6 +314,8 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.requestSample()
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.RetryAt = failure, nil
+		case !buildFailed && files.KeptRoom(err):
+			report.Detail = "the disk's room is kept for waiting production work"
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
 			reading := p.disk
 			reading.Room = files.ReservationRoom(err, reading.Room)
