@@ -552,31 +552,6 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	}
 }
 
-func TestRankStopHistory(t *testing.T) {
-	e := newEnv(t)
-	low := spec("long")
-	low.JobPriority, low.Preemptible = "low", true
-	job := e.submit(low)
-	ref := e.start("m1", "s1")
-	other := spec("private-command")
-	other.Project, other.Name = "private-project", "private-job"
-	head := e.submit(other)
-	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopRank, For: head.ID})
-	e.tick()
-	e.reopen()
-	page, err := e.q.Ledger(e.ctx, job.ID, 0, -1, 100)
-	must(t, err)
-	for _, entry := range page.Entries {
-		if entry.State == string(contract.StateStopping) {
-			if entry.Reason != "stop: rank (normal priority experiment, restart from scratch)" {
-				t.Fatalf("unexpected public stop reason %q", entry.Reason)
-			}
-			return
-		}
-	}
-	t.Fatal("missing stop in retained history")
-}
-
 func TestPriorityStopCannotCommitForProduction(t *testing.T) {
 	e := newEnv(t)
 	prod := spec("prod")

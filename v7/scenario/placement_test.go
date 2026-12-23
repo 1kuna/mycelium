@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/store"
@@ -751,8 +752,23 @@ func TestRankPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.until("heavy starts", m.runsAny(hj.ID))
-		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
-			t.Fatalf("moved job %s retries %d", got.State, got.InfrastructureRetries)
+		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 {
+			t.Fatalf("moved job %s retries %d losses %d", got.State, got.InfrastructureRetries, got.Losses)
+		}
+		// The history names the stop's rank, never the other project's job.
+		var history contract.LedgerPage
+		if err := f.c.Call(f.ctx, http.MethodGet, client.JobPath(lj.ID, "/ledger"), nil, &history); err != nil {
+			t.Fatal(err)
+		}
+		reasons := map[string]string{}
+		for _, e := range history.Entries {
+			reasons[e.State] = e.Reason
+		}
+		if got, want := reasons[string(contract.StateStopping)], "stop: rank (urgent priority experiment, checkpoint requested)"; got != want {
+			t.Fatalf("stop recorded as %q, want %q", got, want)
+		}
+		if got := reasons[string(contract.StateQueued)]; got != "planned: stop planned rank" {
+			t.Fatalf("requeue recorded as %q", got)
 		}
 		if err := m.exit(hj.ID, 0, nil); err != nil {
 			t.Fatal(err)
