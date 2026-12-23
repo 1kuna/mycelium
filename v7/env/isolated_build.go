@@ -161,13 +161,11 @@ func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint6
 			add(wheel, wheelPlatforms(wheel.URL))
 		}
 	}
-	// Three times the archives covers download, unpack and build files.
-	// The base covers managed Python, uv and filesystem overhead.
 	estimate := func(bytes uint64) uint64 {
 		if all == 0 {
 			return 0
 		}
-		return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
+		return stagingForArchives(bytes)
 	}
 	var targets map[contract.ExecutionTarget]uint64
 	for i, target := range uvStagingTargets {
@@ -180,6 +178,12 @@ func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint6
 		targets[target] = estimate(archives[i])
 	}
 	return estimate(all), targets
+}
+
+// Three times the archives covers download, unpack and build files.
+// The base covers managed Python, uv and filesystem overhead.
+func stagingForArchives(bytes uint64) uint64 {
+	return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
 }
 
 var macWheelTag = regexp.MustCompile(`^macosx_[0-9]+_[0-9]+_(arm64|x86_64|universal2)$`)
@@ -490,13 +494,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	volume, err := c.mountBuildVolume(ctx, stage, staging, hold, req.DiskWeight)
+	mounted, err := c.mountBuildVolume(ctx, stage, staging, hold, req.DiskWeight)
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return marker{}, err
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
+	volume := mounted.work
 	// Grant only a child of the mounted filesystem. Its writable path
 	// ceases to exist if the mount goes away.
 	work := filepath.Join(volume, "build")
@@ -546,12 +551,64 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
+	// The first size is often a guess. A volume that turns out too small
+	// grows where it is and keeps everything installed so far.
+	grow := func(bytes uint64) error {
+		bytes = r.IsolatedStagingBytes(bytes)
+		if c.fixedStaging != 0 || bytes <= staging {
+			return nil
+		}
+		if err := files.Grow(c.buildWrite(ctx, r.Key, req.AttemptOnly), hold, map[string]uint64{backing: bytes - staging, publish: bytes - staging}); err != nil {
+			return err
+		}
+		if err := mounted.grow(ctx, bytes); err != nil {
+			// The machine made this volume, so it can make a larger one. Start
+			// over at that size once there is room for it.
+			log.Printf("worker: isolated environment %s: could not grow its build volume: %.1024q", short(r.Key), err.Error())
+			return c.recordDiskOverage(r, staging, bytes, err)
+		}
+		fmt.Fprintf(logs, "environment %s: grew its build volume from %d to %d MiB\n", short(r.Key), staging>>20, bytes>>20)
+		staging = bytes
+		c.recordBytes(sizeKey(r), bytes) // a build stopped from here on starts at this size
+		return nil
+	}
+	// A full volume gives only a lower bound, so the next size is geometric.
+	// It never skips the all-platform budget that this build might fit.
+	larger := func(times uint64) uint64 {
+		next := staging * times
+		if r.AllPlatformStagingEstimate != 0 {
+			if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
+				next = min(next, all)
+			}
+			// Fit both copies in the room observed before allocating the
+			// backing file. When already at capacity, wait for at least
+			// one more allocation unit instead of repeating a known failure.
+			const mib = 1 << 20
+			room := files.AdmissionRoom(hold, contract.AddBytes(next, next))
+			next = min(next, max(contract.AddBytes(staging, mib), room/(2*mib)*mib))
+		}
+		return next
+	}
 	runWith := func(environ map[string]string, args ...string) error {
-		phase("install")
-		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-		m.CPUSeconds += reading.CPUSeconds
-		return err
+		for {
+			phase("install")
+			reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
+			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+			m.CPUSeconds += reading.CPUSeconds
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || ctx.Err() != nil {
+				return err
+			}
+			before := staging
+			if next := larger(2); next-staging >= staging/4 {
+				if full := grow(next); full != nil && !errors.Is(full, files.ErrNoRoom) {
+					return full
+				}
+			}
+			if staging == before {
+				return err
+			}
+		}
 	}
 	run := func(args ...string) error { return runWith(environ, args...) }
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
@@ -565,7 +622,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			var installed bool
 			if public {
 				installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-					unsized: staging, logs: logs, run: runWith})
+					unsized: staging, logs: logs, run: runWith, expect: grow})
 			}
 			if err == nil && !installed {
 				args := []string{"pip", "sync", "--python", python}
@@ -578,25 +635,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	if err != nil {
 		var failure *contract.CauseError
-		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
-			// The installer writes only to its bounded volume, so running out
-			// of space means the volume was too small, even when the installer
-			// removed its partial files before exiting. A full volume gives only
-			// a lower bound: grow geometrically without skipping the
-			// all-platform budget that this build might already fit.
-			twice := contract.AddBytes(staging, staging)
-			next := contract.AddBytes(twice, twice)
-			if r.AllPlatformStagingEstimate != 0 {
-				if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
-					next = min(next, all)
-				}
-				// Fit both copies in the room observed before allocating the
-				// backing file. When already at capacity, wait for at least
-				// one more allocation unit instead of repeating a known failure.
-				const mib = 1 << 20
-				room := files.AdmissionRoom(hold, contract.AddBytes(next, next))
-				next = min(next, max(contract.AddBytes(staging, mib), room/(2*mib)*mib))
-			}
+		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit && !failure.Cause.BuildDiskReservationGrew() {
+			// There was no room to grow the volume. Wait for that room.
+			next := larger(4)
 			return marker{}, c.recordDiskOverage(r, staging, next, err)
 		}
 		return marker{}, err
@@ -650,7 +691,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	m.Bytes = imageBytes
-	if copyBytes > staging {
+	if copyBytes > staging && files.Grow(c.buildWrite(ctx, r.Key, req.AttemptOnly), hold, map[string]uint64{publish: copyBytes - staging}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
@@ -711,13 +752,18 @@ func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, sour
 	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
 }
 
-func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
-	key := r.Key
+// sizeKey keeps a corrected size apart from the last published one while
+// workers that only know the all-platform estimate can still read it.
+func sizeKey(r contract.EnvironmentRecipe) string {
 	if r.AllPlatformStagingEstimate != 0 {
-		key = stagingRetryPrefix + key
+		return stagingRetryPrefix + r.Key
 	}
+	return r.Key
+}
+
+func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
 	failure := buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
-	if need > staging && c.recordBytes(key, need) == nil {
+	if need > staging && c.recordBytes(sizeKey(r), need) == nil {
 		failure.Cause.Class = contract.BuildReservationGrew
 	}
 	return failure

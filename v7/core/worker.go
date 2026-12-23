@@ -439,14 +439,15 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.allowance())
 		}
-		var recipe string
-		var demand *contract.PrewarmDemand
-		if !q.settlePreparation(w, rec, c) {
-			recipe, demand = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
-		}
+		q.settlePreparations(w, rec, c)
+		rec = cmp.Or(w.machines[c.Machine], rec)
+		builds := q.selectedBuilds(w, rec, c, custodyIncomplete)
 		if m != nil {
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, demand, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, builds, reply); err != nil {
 				return err
+			}
+			if key := q.plan.Yields[c.Machine]; key != "" && reply.PrepareKey == "" && q.yields(key, c) {
+				reply.PrepareInstead = key
 			}
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
@@ -465,7 +466,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
 	if m := q.machines[c.Machine]; m != nil {
-		q.keepRebuild(m, c, reply)
+		q.keepRebuilds(m, c, reply)
 	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
@@ -510,8 +511,13 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
-	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
-	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	var offered string
+	if reply.Recipe != nil {
+		offered = reply.PrepareKey
+	}
+	building := len(contract.ActiveBuilds(c.Environments)) > 0
+	preparing := offered != "" || c.BuildCleanup || c.BuildRAM > 0 || building
+	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -537,7 +543,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
-	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
+	m.preparing, m.offered, m.buildRAM, m.supportsSharedHost = preparing, offered, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
@@ -556,7 +562,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	m.period = reply.Period
 	reply.NoRetainedData = !m.rec.Inventory.RetainsData(m.rec.InteractiveReserveGB)
 	reply.Off, reply.Leaving, reply.Tools = m.rec.Off, m.rec.Leaving, q.tools()
-	if reply.PrepareKey != "" {
+	if reply.PrepareKey != "" || building {
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
@@ -684,14 +690,18 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			// A replacement worker must advertise its own staging recovery.
 			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
-			// The installer is gone. Stop start-window credit immediately,
+			// The installers are gone. Stop start-window credit immediately,
 			// but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
-			if p := rec.Preparation; p != nil && p.Fault == nil {
-				rec.Preparation = p.End(w.now)
-				if !q.legacyPlacement && !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
-					rec.Preparation.Ended, rec.Preparation.Recovering = false, true
+			for _, p := range rec.Preparations {
+				if p.Fault != nil {
+					continue
 				}
+				ended := p.End(w.now)
+				if !q.legacyPlacement && !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
+					ended.Ended, ended.Recovering = false, true
+				}
+				rec.SetBuild(ended)
 			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
@@ -996,10 +1006,7 @@ func compareGrants(a, b *store.Attempt) int {
 func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv contract.Inventory, pending map[contract.AttemptRef]bool, heads []string) (contract.Delivery, []*store.Attempt, map[string][]*store.Attempt, *contract.MachineView) {
 	sample := c.Sample
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
-	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
-	if p := rec.Preparation; p != nil && (c.BuildCleanup || c.BuildRAM > 0 || c.Environments[p.Key].State == contract.EnvironmentBuilding) {
-		mv.PreparationKey, mv.PreparationBytes = p.Key, p.DiskBytes
-	}
+	mv.SetupPermits, mv.Environments, mv.Preparing = c.SetupPermits, c.Environments, rec.Receipts(c.Environments, "")
 	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
@@ -1120,7 +1127,7 @@ func deliveryStart(a *store.Attempt) contract.Start {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, demand *contract.PrewarmDemand, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, builds []*contract.Build, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -1135,15 +1142,13 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// An incomplete round can still provide current capacity for planning.
 	// Delivery needs its own complete evidence. Keep the grant for that
 	// round so republishing evidence does not withdraw and replan it.
-	if c.Incomplete || len(starts) == 0 && demand == nil {
+	if c.Incomplete || len(starts) == 0 && len(builds) == 0 {
 		return nil
 	}
-	var builderHeads []string
-	var builderDisk uint64
-	if recipe != "" {
-		builderHeads, builderDisk = q.builderOpeningInputs(w, rec, c)
+	var heads []string
+	for _, b := range builds {
+		heads = append(heads, q.builderOpenings(w, b)...)
 	}
-	heads := slices.Clone(builderHeads)
 	for _, d := range starts {
 		a := w.attemptOr(store.AttemptID(d.Ref))
 		if a.Unsent {
@@ -1156,14 +1161,30 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return compareGrants(a, b)
 	})
 	slices.SortFunc(peers, compareGrants)
-	// Deliver the builder at its original rank, using the same ledger as
-	// starts on both sides of it. A failed probe leaves no reservation.
-	offerBuilder := func() {
-		if demand != nil && (!sample.HasVolumeLedger() || demand.Stage != nil && delivery.CanStage(*demand.Stage, recipe)) &&
-			delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
-			q.offerPreparation(w, rec, c, demand, reply)
+	// Offer builds at their original rank, using the same ledger as starts
+	// on both sides of them. A failed probe leaves no reservation. Each
+	// check-in begins one build, so the next is judged by a reading that
+	// already shows it.
+	offerBuilds := func(n int) {
+		for _, b := range builds[:n] {
+			if reply.PrepareKey != "" {
+				break
+			}
+			if sample.HasVolumeLedger() && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
+				continue
+			}
+			disk := b.Recipe.PreparationDisk(b.Scratch, c.BuildStaging)
+			if sample.HasVolumeLedger() {
+				disk = b.Recipe.BuildDisk(c.BuildStaging)
+			}
+			if sample.FreeCPUs >= 1 && (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
+				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
+				q.offerPreparation(w, rec, c, b, reply)
+			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {
+				reply.PrepareKey, reply.PrepareInstead = b.Recipe.Key, b.Replaces
+			}
 		}
-		recipe = ""
+		builds = builds[n:]
 	}
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
@@ -1214,8 +1235,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				delivery.ReservePeer(deliveryStart(peers[0]))
 				peers = peers[1:]
 			}
-			if recipe != "" && a.AfterPrewarm == recipe {
-				offerBuilder()
+			if i := slices.IndexFunc(builds, func(b *contract.Build) bool { return b.Recipe.Key == a.AfterPrewarm }); i >= 0 {
+				offerBuilds(i + 1)
 			}
 			deficit, diskShort := delivery.Check(deliveryStart(a))
 			if deficit != "" {
@@ -1251,9 +1272,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
-	if recipe != "" && demand != nil {
-		offerBuilder()
-	}
+	offerBuilds(len(builds))
 	return nil
 }
 
@@ -1390,6 +1409,9 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			r.Success, r.ExitCode = false, nil
 			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
 				Reason: "result differs from the project reference, check the command, inputs and expected output"}
+		case r.Success && q.formWithdrawn(j, a):
+			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
+			r.Success, r.Outputs = false, nil
 		case r.Success:
 			outcome = contract.OutcomeAccepted
 		case a.Stop != nil && outcome != contract.OutcomeJobFault:

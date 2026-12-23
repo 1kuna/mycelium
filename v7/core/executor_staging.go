@@ -233,8 +233,10 @@ func (s *custodyStep) readStaging() error {
 		// A persisted prewarm can be the only demand on this worker.
 		// Its lead need not appear among the active grants or openings.
 		if s.req.returned {
-			if stage := s.req.custodyBase.plan.PrewarmDemand[s.machine].Stage; stage != nil {
-				q.variants[stage.ID] = slices.Concat(q.variants[stage.ID], stage.Variants)
+			for _, b := range s.req.custodyBase.plan.Builds[s.machine] {
+				if b.Stage != nil {
+					q.variants[b.Stage.ID] = slices.Concat(q.variants[b.Stage.ID], b.Stage.Variants)
+				}
 			}
 		}
 		keys := stagingKeys(q.variants)

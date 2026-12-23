@@ -75,6 +75,22 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 }
 
 func (p *pass) price(j *job, vi int, m *machine) *route {
+	if v := &j.v.Variants[vi]; rebuilt(v) {
+		e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
+		switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
+		case !ok:
+			r.never = "nothing is rebuilt for it here"
+			return r
+		case e.Refused == "" && e.FormLeft <= 0:
+			r.trial = true // only try has a use for it, and works out the rest
+			r.never, _ = p.never(r)
+			return r
+		}
+	}
+	return p.priced(j, vi, m)
+}
+
+func (p *pass) priced(j *job, vi int, m *machine) *route {
 	est, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	if !ok {
 		est = noHistory(&j.v.Variants[vi], m)
@@ -183,7 +199,7 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
-	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
+	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
 		r.run = min(r.run, v.WallTime)
 	}
@@ -242,9 +258,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:
-	case rebuiltKind(v) != "" && most > clamp(r.est.KindPast) && r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)):
+	case rebuilt(v) && most > clamp(r.est.KindPast) && r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess
-	case rebuiltKind(v) != "":
+	case rebuilt(v):
 		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
@@ -298,7 +314,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
-		if rebuiltKind(v) != "" {
+		if rebuilt(v) {
 			return fmt.Sprintf("rebuilt it needs about %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false

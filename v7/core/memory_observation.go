@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -29,10 +28,13 @@ func (q *Queue) program(j *store.Job) contract.WorkKey {
 	if j.Trial != nil {
 		return j.Trial.Program
 	}
-	if parent := q.jobs[j.Parent]; j.Program == "" && parent != nil {
+	if j.Program != "" {
+		return j.Program
+	}
+	if parent := q.jobs[j.Parent]; parent != nil {
 		return q.program(parent)
 	}
-	return cmp.Or(j.Program, j.Spec.ProgramRecipe())
+	return j.Spec.ProgramRecipe()
 }
 
 func isWorkRecipe(k contract.WorkKey) bool {

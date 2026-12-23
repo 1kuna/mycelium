@@ -56,9 +56,12 @@ share. A job that fails in a rebuilt form for any reason runs again as written,
 never in another form, and the form is refused if that succeeds. Running out of
 time or memory says nothing about its answers, so then the form only rests for
 a while. Work whose result a production job is waiting for runs as written, and
-is sent back if it had started rebuilt. Services and other work without an end
-get no trials. The queue setting `rebuild_for`
-says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
+is sent back if it had started rebuilt, even if it finishes before it hears.
+Production never gets a result that was made in a rebuilt form or a trial, or
+from one: submitting it `after` such a job fails with `result_rebuilt`, and the
+message says to run that job again with `--platform` and a new `--key`. Services and other work without an end
+get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
+The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
 when added. `torch.compile` is ignored in a rebuilt form, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or

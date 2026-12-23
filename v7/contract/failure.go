@@ -44,7 +44,7 @@ func (j Job) FailureAction() string {
 			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"
 		}
 		return "check fleet health, then resubmit once the infrastructure is repaired"
-	case "upstream_failed", CodeResultExpired:
+	case "upstream_failed", CodeResultExpired, CodeResultRebuilt:
 		return "repair or rerun the upstream job and resubmit using its accepted outputs"
 	case "upstream_cancelled":
 		return "if this work is still needed, rerun the cancelled upstream job and resubmit using its accepted outputs"

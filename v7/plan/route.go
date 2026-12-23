@@ -1077,6 +1077,9 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 // against registered capacity. It excludes mutable health, workloads and
 // qualification, and returns the RAM ceiling for memory-stop diagnosis.
 func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineView) (uint64, string) {
+	if v.Form != nil && v.Form.Check {
+		return 0, "it was not written for this GPU" // rebuilt for it, it may run there, but nobody can count on that
+	}
 	if why := hardwareRule(j, v, mv); why != "" {
 		return 0, why
 	}

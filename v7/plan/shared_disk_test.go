@@ -30,23 +30,23 @@ func TestSharedRecipeScratch(t *testing.T) {
 		second.Variants[0].MinScratch = uint64(scratch) * gb
 		s := snapshot(workers, first, second)
 		p := New().Plan(s)
-		if !slices.Contains(p.PrewarmJobs[first.PinHost], first.ID) {
+		if !slices.Contains(jobsOn(p, first.PinHost), first.ID) {
 			t.Fatal("first job did not select the active recipe")
 		}
 		chosen := p.Environments[second.ID].Machine
 		fits := slices.Max(free) >= scratch
 		if !fits {
-			if p.DiskNeed[chosen] != second.Variants[0].MinScratch || slices.Contains(p.PrewarmJobs[chosen], second.ID) {
-				t.Fatalf("room %v scratch %d: missing reclamation on %s, needs %v, selections %v", free, scratch, chosen, p.DiskNeed, p.PrewarmJobs)
+			if p.DiskNeed[chosen] != second.Variants[0].MinScratch || slices.Contains(jobsOn(p, chosen), second.ID) {
+				t.Fatalf("room %v scratch %d: missing reclamation on %s, needs %v, selections %v", free, scratch, chosen, p.DiskNeed, p.Builds)
 			}
 			return
 		}
 		for i, m := range workers {
-			if m.ID == chosen && free[i] >= scratch && slices.Contains(p.PrewarmJobs[chosen], second.ID) {
+			if m.ID == chosen && free[i] >= scratch && slices.Contains(jobsOn(p, chosen), second.ID) {
 				return
 			}
 		}
-		t.Fatalf("room %v scratch %d: infeasible selection on %s, jobs %v", free, scratch, chosen, p.PrewarmJobs)
+		t.Fatalf("room %v scratch %d: infeasible selection on %s, jobs %v", free, scratch, chosen, p.Builds)
 	}
 	t.Run("prepare on peer", func(t *testing.T) {
 		check(t, []int{2, 20}, 8)
@@ -88,7 +88,7 @@ func TestVolumeAdmission(t *testing.T) {
 			p := planChecked(t, s)
 			d := NewDelivery(t0, s.Policy, m, s.Jobs)
 			want := scratch == 0
-			if (p.Prewarm[m.ID] != nil) != want || d.CanStage(j, "build") != want {
+			if (buildOn(p, m.ID) != nil) != want || d.CanStage(j, "build") != want {
 				t.Fatalf("scratch %d: preparation selection or delivery disagrees with volume demand", scratch)
 			}
 		}
@@ -130,8 +130,8 @@ func TestVolumeAdmission(t *testing.T) {
 				cold.Sample.FreeCPUs = 8
 			}
 			p := planChecked(t, snapshot([]contract.MachineView{cold, warm}, j))
-			if (p.Prewarm["cold"] == nil) != busy || (p.VolumeNeed["warm"]["state"] == 4*gb) != busy {
-				t.Fatalf("busy=%t preparation=%v needs=%v", busy, p.Prewarm, p.VolumeNeed)
+			if (buildOn(p, "cold") == nil) != busy || (p.VolumeNeed["warm"]["state"] == 4*gb) != busy {
+				t.Fatalf("busy=%t preparation=%v needs=%v", busy, p.Builds, p.VolumeNeed)
 			}
 		}
 	})
@@ -210,7 +210,7 @@ func TestVolumeAdmissionTransitions(t *testing.T) {
 		}
 		s := snapshot([]contract.MachineView{m}, j)
 		first := planChecked(t, s)
-		if builder && first.Prewarm[m.ID] == nil || !builder && len(first.Starts) != 1 {
+		if builder && buildOn(first, m.ID) == nil || !builder && len(first.Starts) != 1 {
 			t.Fatalf("%d: missing initial selection", i)
 		}
 		for k := range m.Sample.Disk {
@@ -227,8 +227,8 @@ func TestVolumeAdmissionTransitions(t *testing.T) {
 		d := NewDelivery(t0, s.Policy, m, s.Jobs)
 		var planned, offered bool
 		if builder {
-			planned = next.Prewarm[m.ID] != nil
-			offered = d.CanStage(j, "build") && d.AdmitPreparation(nil, "build", 3*gb)
+			planned = buildOn(next, m.ID) != nil
+			offered = d.CanStage(j, "build") && d.AdmitPreparation(nil, "build", 3*gb, "")
 		} else {
 			planned = len(next.Starts) == 1
 			why, _ := d.Check(first.Starts[0])

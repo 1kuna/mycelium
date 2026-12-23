@@ -194,11 +194,11 @@ func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcom
 		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) && !onlyRoom(a, cause) {
 			return t, true
 		}
-		// Nothing was learned, and it may run again: at once if it was only
-		// stopped, later each time if it failed.
+		// Nothing was learned, and it may run again: at once if it only made
+		// way, later each time if it failed or its machine ran short.
 		if rebuildFault(cause) {
 			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause)
-		} else if fault != "" || a.StartedAt != nil && (outcome == contract.OutcomeJobFault || outcome == contract.OutcomeHostFault) {
+		} else if fault != "" || a.Stop == nil || a.Stop.Cause == contract.StopMemory || a.Stop.Cause == contract.StopCancel {
 			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
 				Unsettled: "its trial ended early: " + causeText(cause)})
 		}
@@ -235,10 +235,24 @@ func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 // waits until they have been seen to work there: its PyTorch lacks parts that
 // programs written for NVIDIA ask for.
 func (q *Queue) rebuildFor() []string {
+	if _, ok := q.cfg.Planner.(contract.Rebuilder); !ok {
+		return nil
+	}
 	if q.cfg.RebuildFor != nil {
 		return q.cfg.RebuildFor
 	}
 	return []string{"cuda", "metal"}
+}
+
+// runsRebuilt reports a job started in a rebuilt form before they were turned
+// off. It keeps that form until it ends, since its attempt names it by index.
+func (q *Queue) runsRebuilt(id string) bool {
+	j := q.jobs[id]
+	if j == nil {
+		return false
+	}
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})]
+	return a != nil && a.EndedAt == nil && !contract.WrittenKey(a.VariantKey)
 }
 
 // asWritten says why a job may run in no rebuilt form; "" means it may.
@@ -272,6 +286,13 @@ func (q *Queue) forProduction() map[string]bool {
 		}
 	}
 	return fed
+}
+
+// formWithdrawn reports a rebuilt run whose result may not be used: its form
+// was refused, or production came to wait for it.
+func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
+	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
+		(a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
 }
 
 // stopForProduction sends back work that was already running rebuilt when a

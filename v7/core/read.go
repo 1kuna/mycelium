@@ -805,7 +805,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
 		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
-		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired || j.Diagnostic == contract.CodeResultRebuilt {
 		out.Next = out.FailureAction()
 	}
 	return out

@@ -82,10 +82,10 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 
 // AdmitPreparation tests the same eligible openings on the worker report
 // used for the builder offer, including starts admitted in this round.
-func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
+func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, replaces string) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admitPreparation(d.m, key, disk, true) == ""
+	return d.p.admitPreparation(d.m, key, disk, replaces, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused

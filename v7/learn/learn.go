@@ -664,6 +664,13 @@ func windowKey(work contract.WorkKey, fam, pool string) string {
 	return string(work) + "\x00" + fam + "\x00" + pool
 }
 
+// lookup finds a window without building its key: every estimate asks for several.
+func lookup(windows map[string]*window, work contract.WorkKey, fam, pool string) *window {
+	var room [256]byte
+	k := append(append(append(append(append(room[:0], work...), 0), fam...), 0), pool...)
+	return windows[string(k)]
+}
+
 func windowOf(windows map[string]*window, work contract.WorkKey, fam, pool string) *window {
 	k := windowKey(work, fam, pool)
 	if windows[k] == nil {
@@ -759,30 +766,30 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
-	if input.Program != "" {
+	if input.Program != "" && len(e.Kinds) > 0 {
 		var ended uint64
-		if kind := e.Kinds[windowKey(input.Program, "", "")]; kind != nil {
+		if kind := lookup(e.Kinds, input.Program, "", ""); kind != nil {
 			out.KindRuns = kind.Runs
 		}
-		if kind := e.Kinds[windowKey(input.Program, runsOf(vk), "")]; kind != nil {
+		if kind := lookup(e.Kinds, input.Program, runsOf(vk), ""); kind != nil {
 			ended = kind.Runs
 		}
-		if w := e.Kinds[windowKey(input.Program, fam, "ram")]; w != nil {
+		if w := lookup(e.Kinds, input.Program, fam, "ram"); w != nil {
 			out.KindHost = w.kindNeeds(ended)
 			if w.Raised > 0 {
 				out.KindPast = w.From
 			}
 		}
-		if w := e.Kinds[windowKey(input.Program, fam, "card")]; w != nil {
+		if w := lookup(e.Kinds, input.Program, fam, "card"); w != nil {
 			out.KindCard = w.kindNeeds(ended)
 		}
 	}
-	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {
+	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil && out.HostSource == contract.MemoryDoubled {
 		out.HostPast = w.From
 	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
-		if w := e.Windows[windowKey(memoryWork, fam, "card")]; w != nil && out.CardSource == contract.MemoryDoubled {
+		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil && out.CardSource == contract.MemoryDoubled {
 			out.CardPast = w.From
 		}
 	}

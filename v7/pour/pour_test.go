@@ -1044,15 +1044,15 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 	w.seen[w.key(j, 0, "gpu")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 3, Cores: 2, SaveTime: contract.Unknown}
 	s := w.snapshot()
 	pl := New().Plan(s)
-	form := pl.PrewarmDemand["mac1"].Form
-	if len(pl.Starts) != 1 || len(pl.Trials) != 0 || pl.Prewarm["mac1"] == nil || pl.Prewarm["mac1"].Key != "rebuilt" || pl.Prewarm["mac2"] != nil ||
-		form == nil || form.Variant != contract.VariantKey(rebuilt) || len(pl.PrewarmJobs["mac1"]) != 0 {
-		t.Fatalf("starts %+v, trials %+v, builds %+v for %+v, charged %v", pl.Starts, pl.Trials, pl.Prewarm, form, pl.PrewarmJobs)
+	b := pl.Build("mac1", "rebuilt")
+	if len(pl.Starts) != 1 || len(pl.Trials) != 0 || b == nil || len(pl.Builds["mac2"]) != 0 ||
+		b.Form == nil || b.Form.Variant != contract.VariantKey(rebuilt) || len(b.Jobs) != 0 || b.Lead == "" {
+		t.Fatalf("starts %+v, trials %+v, build %+v of %v", pl.Starts, pl.Trials, b, pl.Builds)
 	}
 	// While it is being built, no other machine starts on it and it may finish.
 	s.Machines[1].Environments = map[string]contract.EnvironmentPreparation{"rebuilt": {State: contract.EnvironmentBuilding}}
-	if pl = New().Plan(s); pl.Prewarm["mac1"] == nil || pl.Prewarm["mac2"] != nil || !slices.Contains(pl.Quiet, "mac1") {
-		t.Fatalf("builds %+v, quiet %v", pl.Prewarm, pl.Quiet)
+	if pl = New().Plan(s); pl.Build("mac1", "rebuilt") == nil || len(pl.Builds["mac2"]) != 0 || !slices.Contains(pl.Quiet, "mac1") {
+		t.Fatalf("builds %+v, quiet %v", pl.Builds, pl.Quiet)
 	}
 	// A job that could use that machine, and waits, ends it.
 	real := work("real", time.Hour, 8, 40, "darwin")
@@ -1063,14 +1063,14 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 		busy.Machines[i].Sample.Pools = slices.Clone(busy.Machines[i].Sample.Pools)
 		busy.Machines[i].Sample.Pools[0].FreeBytes = gb / 4
 	}
-	if pl = New().Plan(busy); slices.Contains(pl.Quiet, "mac1") || pl.Prewarm["mac1"] != nil && pl.Prewarm["mac1"].Key == "rebuilt" {
-		t.Fatalf("the rebuild goes on while %q waits: starts %+v, builds %+v, quiet %v", "real", pl.Starts, pl.Prewarm, pl.Quiet)
+	if pl = New().Plan(busy); slices.Contains(pl.Quiet, "mac1") || pl.Build("mac1", "rebuilt") != nil {
+		t.Fatalf("the rebuild goes on while %q waits: starts %+v, builds %+v, quiet %v", "real", pl.Starts, pl.Builds, pl.Quiet)
 	}
 	// Once built, it is tried. A rebuild that just failed is not repeated yet.
 	s = w.snapshot()
 	s.Machines[2].Ready = []string{"rebuilt"}
 	if pl = New().Plan(s); len(pl.Trials) != 1 || pl.Trials[0].Machine != "mac2" {
-		t.Fatalf("trials %+v, builds %+v", pl.Trials, pl.Prewarm)
+		t.Fatalf("trials %+v, builds %+v", pl.Trials, pl.Builds)
 	}
 	for name, serve := range map[string]func(*contract.JobView){
 		"replica": func(j *contract.JobView) { j.Replica = true }, "resident": func(j *contract.JobView) { j.ResidentStage = true },
@@ -1081,8 +1081,8 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 		for i := range s.Jobs {
 			serve(&s.Jobs[i])
 		}
-		if pl = New().Plan(s); len(pl.Trials) != 0 || len(pl.Prewarm) != 0 {
-			t.Fatalf("%s: a check that never ends: %+v, builds %+v", name, pl.Trials, pl.Prewarm)
+		if pl = New().Plan(s); len(pl.Trials) != 0 || len(pl.Builds) != 0 {
+			t.Fatalf("%s: a check that never ends: %+v, builds %+v", name, pl.Trials, pl.Builds)
 		}
 	}
 	s = w.snapshot()
@@ -1090,8 +1090,8 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 		e.TryAfter = s.Now.Add(time.Minute)
 		s.Jobs[0].Estimates[k] = e
 	}
-	if pl = New().Plan(s); len(pl.Prewarm) != 0 || len(pl.Trials) != 0 {
-		t.Fatalf("tried again at once: builds %+v, trials %+v", pl.Prewarm, pl.Trials)
+	if pl = New().Plan(s); len(pl.Builds) != 0 || len(pl.Trials) != 0 {
+		t.Fatalf("tried again at once: builds %+v, trials %+v", pl.Builds, pl.Trials)
 	}
 }
 
@@ -2235,16 +2235,22 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 	for name, c := range map[string]struct {
 		free          uint64
 		cards         int
-		building      bool // which holds the only launch a busy worker has
+		setup         string // beside the only launch a busy worker has
 		starts, stops int
 	}{
 		"a short step shares cores":        {free: 12, starts: 1},
 		"two cards share cores":            {free: 30, cards: 2, starts: 2},
 		"memory for the second is cleared": {free: 12, cards: 2, starts: 2, stops: 1},
-		"cores for a launch are cleared":   {free: 30, cards: 1, building: true, starts: 1, stops: 4},
+		"a setup keeps no launch":          {free: 30, cards: 1, setup: "building", starts: 1},
+		"cores for a launch are cleared":   {free: 30, cards: 1, setup: "stopping", starts: 1, stops: 4},
 	} {
 		w := crowded(c.free)
-		w.machines[0].PreparationHeld = c.building
+		switch c.setup {
+		case "building":
+			w.machines[0].Environments = map[string]contract.EnvironmentPreparation{"e": {State: contract.EnvironmentBuilding}}
+		case "stopping": // it holds that launch until its installer exits
+			w.machines[0].BuildRAM = gb
+		}
 		if c.cards == 0 {
 			w.production("step", 0.4, 15*time.Second, false)
 		}
@@ -2259,7 +2265,7 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 					busy += j.cores
 				}
 			}
-			if w.machines[0].SetupPermits = 4; c.building { // as its worker counts them
+			if w.machines[0].SetupPermits = 4; c.setup != "" { // as its worker counts them
 				w.machines[0].SetupPermits = max(1, int(16-busy))
 			}
 			pl := New().Plan(w.snapshot())

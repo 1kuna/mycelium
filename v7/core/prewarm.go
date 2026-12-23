@@ -16,29 +16,31 @@ import (
 func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.BuildWait {
 	state := p.Environments[j.ID]
 	m := q.machines[state.Machine]
-	r := p.Prewarm[state.Machine]
-	if m == nil || r == nil || !slices.Contains(p.PrewarmJobs[state.Machine], j.ID) {
+	if m == nil || state.State != contract.EnvironmentBuilding {
 		return nil
 	}
-	receipt := m.rec.Preparation
-	if receipt == nil || receipt.Key != r.Key || receipt.Fault != nil || receipt.Ended {
-		return nil
+	for _, receipt := range m.rec.Preparations {
+		b := p.Build(state.Machine, receipt.Key)
+		if receipt.ID == state.PrepareID && receipt.Fault == nil && !receipt.Ended && w.now.Before(receipt.ProgressUntil) &&
+			b != nil && slices.Contains(b.Jobs, j.ID) {
+			return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
+		}
 	}
-	if state.State != contract.EnvironmentBuilding ||
-		receipt.ID != state.PrepareID || !w.now.Before(receipt.ProgressUntil) {
-		return nil
-	}
-	return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
+	return nil
 }
 
 // recordBuildProgress extends the durable freshness bound. A report
 // without progress ends it now, so a paused
 // start window ends at the plan pass with credit up to this instant.
 func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
-	p := m.Preparation
-	if p == nil || p.Fault != nil || p.Ended || p.Recovering {
-		return
+	for _, p := range m.Preparations {
+		if p.Fault == nil && !p.Ended && !p.Recovering {
+			q.extendBuild(w, m, p, c, allowance)
+		}
 	}
+}
+
+func (q *Queue) extendBuild(w *txn, m *store.Machine, p *store.Preparation, c contract.Checkin, allowance time.Duration) {
 	report := c.Environments[p.Key]
 	until := p.ProgressUntil
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
@@ -53,7 +55,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 	}
 	updated := *p
 	updated.ProgressUntil = until
-	w.machine(m.ID).Preparation = &updated
+	w.machine(m.ID).SetBuild(&updated)
 }
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
@@ -67,21 +69,22 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
-// settlePreparation records a failure report on its own receipt once, or
+// settlePreparations records each failure report on its own receipt once, or
 // ends a receipt whose build is over. The next plan pass applies either to
 // the jobs waiting on that build. Until then the receipt blocks another
 // offer, so a replay cannot record it twice.
-func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) bool {
-	p := m.Preparation
-	if p == nil {
-		return false
+func (q *Queue) settlePreparations(w *txn, m *store.Machine, c contract.Checkin) {
+	for _, p := range m.Preparations {
+		if p.Fault == nil && !p.Ended {
+			q.settlePreparation(w, m, p, c)
+		}
 	}
-	if p.Fault != nil || p.Ended {
-		return true
-	}
+}
+
+func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation, c contract.Checkin) {
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) {
-		w.machine(m.ID).Preparation = p.End(w.now)
-		return true
+		w.machine(m.ID).SetBuild(p.End(w.now))
+		return
 	}
 	report := c.Environments[p.Key]
 	if p.Recovering || report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
@@ -94,15 +97,14 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
 				ended.BuildElapsed = *report.BuildElapsed
 			}
-			w.machine(m.ID).Preparation = ended
-			return true
+			w.machine(m.ID).SetBuild(ended)
 		}
-		return false
+		return
 	}
 	failure := report.Cause
 	if failure == nil {
-		w.machine(m.ID).Preparation = p.End(w.now)
-		return true // resource and cache waits carry a receipt but spend no retry
+		w.machine(m.ID).SetBuild(p.End(w.now))
+		return // resource and cache waits carry a receipt but spend no retry
 	}
 	if !q.legacyPlacement && report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
 		timed := *failure
@@ -120,11 +122,10 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	}
 	updated := *p
 	updated.Fault = fault
-	w.machine(m.ID).Preparation = &updated
+	w.machine(m.ID).SetBuild(&updated)
 	if p.Form != nil {
 		w.rebuildFailed(m.ID, p.Form, failure) // before the next plan, or it asks again
 	}
-	return true
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded
@@ -133,65 +134,76 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 // Start windows paused on a cleared receipt end in this same pass, reading
 // the committed receipt for their credit.
 func (q *Queue) settleBuilds(w *txn) {
+	settled := func(p *store.Preparation) bool { return p.Fault != nil || p.Ended }
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
-		p := q.machines[id].rec.Preparation
-		if p == nil || p.Fault == nil && !p.Ended {
+		done := q.machines[id].rec.Preparations
+		if !slices.ContainsFunc(done, settled) {
 			continue
 		}
-		w.machine(id).Preparation = nil
-		if p.BuildElapsed > 0 {
-			// The plan retires this receipt once, even when several jobs
-			// share it or the successful check-in was delivered twice.
-			w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
-				BuildRecipe: p.Key, Setup: p.BuildElapsed})
+		m := w.machine(id)
+		m.Preparations = slices.DeleteFunc(slices.Clone(m.Preparations), settled)
+		for _, p := range done {
+			if settled(p) {
+				q.settleBuild(w, id, p)
+			}
 		}
-		if r := q.plan.Prewarm[id]; p.Fault == nil || p.Form != nil || r == nil || r.Key != p.Key {
+	}
+}
+
+func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
+	if p.BuildElapsed > 0 {
+		// The plan retires this receipt once, even when several jobs
+		// share it or the successful check-in was delivered twice.
+		w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
+			BuildRecipe: p.Key, Setup: p.BuildElapsed})
+	}
+	build := q.plan.Build(id, p.Key)
+	if p.Fault == nil || p.Form != nil || build == nil {
+		return
+	}
+	failure := p.Fault.Cause
+	fault := failure.LaunchFaultCode()
+	for _, jid := range build.Jobs {
+		j := w.jobOr(jid)
+		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 			continue
 		}
-		failure := p.Fault.Cause
-		fault := failure.LaunchFaultCode()
-		for _, jid := range q.plan.PrewarmJobs[id] {
-			j := w.jobOr(jid)
-			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
+		if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+			continue
+		}
+		// Several jobs can share this build. Check the lane each selected
+		// before charging a retry, retaining logs or failing the job.
+		if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
+			kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
+			if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
 				continue
 			}
-			if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+		}
+		logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
+		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
+			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+		}
+		switch {
+		case fault != "":
+			j = w.job(jid)
+			j.Cause = failure
+			q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+failure.BuildTiming()+". Fix and resubmit.")
+		case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
+			// A corrected reservation or withdrawn capability changes the
+			// next placement without consuming an infrastructure retry.
+			if q.legacyPlacement && failure.BuildDiskReservationGrew() {
 				continue
 			}
-			// Several jobs can share this build. Check the lane each selected
-			// before charging a retry, retaining logs or failing the job.
-			if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
-				kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
-				if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
-					continue
-				}
-			}
-			logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
-			if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
-				w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
-			}
-			switch {
-			case fault != "":
-				j = w.job(jid)
-				j.Cause = failure
-				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+failure.BuildTiming()+". Fix and resubmit.")
-			case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
-				// A corrected reservation or withdrawn capability changes the
-				// next placement without consuming an infrastructure retry.
-				if q.legacyPlacement && failure.BuildDiskReservationGrew() {
-					continue
-				}
+			w.job(jid).Cause = failure
+			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
+		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+			q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
+		case failure.Code == contract.CauseEnvironmentBuildFailed:
+			if detail := failure.BuildRepairDetail(); detail != "" {
 				w.job(jid).Cause = failure
-				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
-			case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
-				q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
-			case failure.Code == contract.CauseEnvironmentBuildFailed:
-				if detail := failure.BuildRepairDetail(); detail != "" {
-					w.job(jid).Cause = failure
-					w.note(jid, detail+failure.BuildTiming())
-				} else {
-					q.retryEnvironmentBuild(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
-				}
+				w.note(jid, detail+failure.BuildTiming())
+			} else {
+				q.retryEnvironmentBuild(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 			}
 		}
 	}
@@ -228,74 +240,69 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 	}
 }
 
-// keepRebuild lets an environment being rebuilt for another GPU finish while
+// keepRebuilds lets an environment being rebuilt for another GPU finish while
 // the plan asks for it or no waiting job could use the machine, though the
 // job it began for may have ended. Any other claim on the machine ends it.
-func (q *Queue) keepRebuild(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
-	p := m.rec.Preparation
-	if p == nil || p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
-		return
+func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
+	for _, p := range m.rec.Preparations {
+		if p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
+			continue
+		}
+		if q.plan.Build(m.rec.ID, p.Key) != nil || slices.Contains(q.plan.Quiet, m.rec.ID) {
+			delete(reply.ReleasePreparations, p.Key)
+			continue
+		}
+		if reply.ReleasePreparations == nil {
+			reply.ReleasePreparations = map[string]string{}
+		}
+		reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
 	}
-	if r := q.plan.Prewarm[m.rec.ID]; r != nil && r.Key == p.Key || slices.Contains(q.plan.Quiet, m.rec.ID) {
-		delete(reply.ReleasePreparations, p.Key)
-		return
-	}
-	if reply.ReleasePreparations == nil {
-		reply.ReleasePreparations = map[string]string{}
-	}
-	reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
 }
 
-// selectedPreparation checks the plan's demand and worker eligibility
-// before replaying first offers. Resource admission follows in grant order.
-func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) (string, *contract.PrewarmDemand) {
-	if !q.currentTransferPlan() {
-		return "", nil
+// selectedBuilds lists the plan's builds this worker could begin now, in
+// rank order. Resource admission follows in grant order.
+func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
+	if !q.currentTransferPlan() || !m.Inventory.RetainsData(m.InteractiveReserveGB) || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
+		c.Sample.DiskStale || c.BuildRAM > 0 {
+		return nil
 	}
-	r := q.plan.Prewarm[m.ID]
-	demand, ok := q.plan.PrewarmDemand[m.ID]
-	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !ok || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
-		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
-		return "", nil
-	}
-	if r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging() {
-		return "", nil // The selected build budget belonged to a capable worker.
-	}
-	state := c.Environments[r.Key]
-	if state.WaitingToRetry(w.now, c.Sample) {
-		return "", nil
-	}
-	if state.State == contract.EnvironmentBuilding {
-		reply.PrepareKey = r.Key
-		return r.Key, nil
-	}
-	if c.Sample.DiskStale {
-		return "", nil
-	}
-	if active := contract.OtherPreparation(c.Environments, r.Key); active != "" {
-		tiers := q.recipeTiers()
-		if tier, ok := tiers[r.Key]; ok && demand.Replaces == active && contract.CanReplaceBuild(tier, tiers, active) {
-			return r.Key, &demand
+	var builds []*contract.Build
+	for _, b := range q.plan.Builds[m.ID] {
+		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
+		switch {
+		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
+		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
+		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
+		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
+		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first
+		default:
+			builds = append(builds, b)
 		}
-		return "", nil
 	}
-	if c.Sample.FreeCPUs < 1 || c.BuildCleanup || c.BuildRAM > 0 {
-		return "", nil
-	}
-	return r.Key, &demand
+	return builds
+}
+
+// canReplace says whether the build b was planned to take over from is still
+// under way and still less urgent.
+func (q *Queue) canReplace(b *contract.Build, c contract.Checkin) bool {
+	tiers := q.recipeTiers()
+	tier, ok := tiers[b.Recipe.Key]
+	return ok && b.Replaces != "" && slices.Contains(contract.ActiveBuilds(c.Environments), b.Replaces) &&
+		contract.ReplaceableBuild(tier, tiers, []string{b.Replaces}) != ""
+}
+
+// yields says whether the build a job needs the disk of is still under way,
+// and no production job has come to wait for it since.
+func (q *Queue) yields(key string, c contract.Checkin) bool {
+	return !c.Incomplete && slices.Contains(contract.ActiveBuilds(c.Environments), key) &&
+		contract.ReplaceableBuild(contract.JobTier("production", "low"), q.recipeTiers(), []string{key}) != ""
 }
 
 // offerPreparation binds a receipt to the plan's recipe before the worker
 // sees it. A lost reply is sent again with the same ID.
-func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, demand *contract.PrewarmDemand, reply *contract.CheckinReply) {
-	r := q.plan.Prewarm[m.ID]
-	if contract.OtherPreparation(c.Environments, r.Key) != "" {
-		// Yield only. Keep the previous receipt until its builder exits.
-		reply.PrepareKey = r.Key
-		return
-	}
-	reply.PrepareDiskWeight = demand.DiskWeight
-	p := m.Preparation
+func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b *contract.Build, reply *contract.CheckinReply) {
+	r := b.Recipe
+	reply.PrepareDiskWeight = b.DiskWeight
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource
 	// waits, so only receipt-capable workers can debit the retry budget.
@@ -303,44 +310,43 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 		reply.PrepareKey, reply.Recipe = r.Key, r
 		return
 	}
-	if p == nil || p.Key != r.Key {
+	p := m.Build(r.Key)
+	if p == nil {
 		var id string
 		if w.custody != nil {
 			id = derivedID(w.custody.seed, "preparation", 0)
 		} else {
 			id = newID()
 		}
-		p = &store.Preparation{ID: id, Key: r.Key, Form: demand.Form}
+		p = &store.Preparation{ID: id, Key: r.Key, Form: b.Form}
 		if !q.legacyPlacement {
 			p.Fingerprint = m.Inventory.Fingerprint
 		}
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
 		}
-		w.machine(m.ID).Preparation = p
+		rec := w.machine(m.ID)
+		// An offer the worker never took up is forgotten once unplanned.
+		rec.Preparations = slices.DeleteFunc(slices.Clone(rec.Preparations), func(old *store.Preparation) bool {
+			_, reported := c.Environments[old.Key]
+			return !reported && old.Fault == nil && !old.Ended && !old.Recovering && q.plan.Build(m.ID, old.Key) == nil
+		})
+		rec.SetBuild(p)
 	}
-	reply.PrepareKey, reply.PrepareID, reply.Recipe, reply.PrepareLogs = r.Key, p.ID, r, demand.Logs
+	reply.PrepareKey, reply.PrepareID, reply.Recipe, reply.PrepareLogs = r.Key, p.ID, r, b.Logs
 }
 
-// Only openings ahead of this recipe's lead constrain its admission.
-// Staging uses the current worker evidence, including isolated copies.
-func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checkin) ([]string, uint64) {
-	recipe := q.plan.Prewarm[m.ID]
-	if recipe == nil {
-		return nil, 0
-	}
-	demand := q.plan.PrewarmDemand[m.ID]
+// builderOpenings names the openings ahead of b's lead. Only those
+// constrain its admission.
+func (q *Queue) builderOpenings(w *txn, b *contract.Build) []string {
 	var heads []string
 	for _, id := range q.plan.Ranked {
-		if id == demand.Lead {
+		if id == b.Lead {
 			break
 		}
 		if j := w.jobOr(id); j != nil && j.Opening != nil && j.State == contract.StateQueued {
 			heads = append(heads, id)
 		}
 	}
-	if c.Sample.HasVolumeLedger() {
-		return heads, recipe.BuildDisk(c.BuildStaging)
-	}
-	return heads, recipe.PreparationDisk(demand.Scratch, c.BuildStaging)
+	return heads
 }

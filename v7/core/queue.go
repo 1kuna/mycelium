@@ -216,7 +216,8 @@ type machine struct {
 	setupPermits       int
 	prewarm            bool
 	supportsSharedHost bool
-	preparing          bool // offered or still held, including cancellation
+	preparing          bool   // offered or still held, including cancellation
+	offered            string // recipe in the last reply, until the next report says what became of it
 	buildRAM           uint64
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
@@ -533,6 +534,9 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.compileVariants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
+	}
+	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
+		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)

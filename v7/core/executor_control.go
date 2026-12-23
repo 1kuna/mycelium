@@ -387,7 +387,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 				}
 			}
 			reloadStaging = reloadStaging || stagingVersion(m) != stagingVersion(p.hosts[row])
-			if prior := p.hosts[row]; prior != nil && (prior.preparing && !m.preparing || prior.setupPermits < m.setupPermits) {
+			if prior := p.hosts[row]; prior != nil && ((prior.preparing && !m.preparing || len(contract.ActiveBuilds(prior.environments)) > len(contract.ActiveBuilds(m.environments))) || prior.setupPermits < m.setupPermits) {
 				next.replan = true
 			}
 			next.hosts[row] = m

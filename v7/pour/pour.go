@@ -25,6 +25,8 @@ type planner struct{}
 // New returns the planner.
 func New() contract.Planner { return planner{} }
 
+func (planner) Rebuilds() {}
+
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.pour()
@@ -76,6 +78,7 @@ type pass struct {
 type job struct {
 	v      *contract.JobView
 	tier   int
+	look   string // its shape, once asked for
 	usage  float64
 	owed   bool // the room it is gathering is due, or was cleared for it
 	pos    int
@@ -103,8 +106,7 @@ type typical struct {
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
 		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
-			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, PrewarmDemand: map[string]contract.PrewarmDemand{},
-			Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
 		m := &s.Machines[i]
 		for k := range m.Running {
@@ -221,7 +223,7 @@ func (p *pass) learnTypical() {
 		best, ram := contract.Unknown, int64(0)
 		card := map[string]int64{}
 		for k, e := range v.Estimates {
-			if k.Variant < len(v.Variants) && rebuiltKind(&v.Variants[k.Variant]) != "" {
+			if k.Variant < len(v.Variants) && rebuilt(&v.Variants[k.Variant]) {
 				continue // what a rebuilt program takes says nothing about one that runs as written
 			}
 			best = min(best, e.Duration)
@@ -281,17 +283,19 @@ func (p *pass) learnTypical() {
 func (p *pass) ownTime(v *contract.JobView) time.Duration {
 	own := contract.Unknown
 	for k, e := range v.Estimates {
-		if k.Variant < len(v.Variants) && rebuiltKind(&v.Variants[k.Variant]) == "" {
+		if k.Variant < len(v.Variants) && !rebuilt(&v.Variants[k.Variant]) {
 			own = min(own, e.Duration)
 		}
 	}
 	return own
 }
 
+func rebuilt(v *contract.Variant) bool { return v.Form != nil && v.Form.Check }
+
 // rebuiltKind names the change a derived form makes to the program, and is
 // empty for one that runs it as written.
 func rebuiltKind(v *contract.Variant) string {
-	if v.Form == nil || !v.Form.Check {
+	if !rebuilt(v) {
 		return ""
 	}
 	return v.Form.Kind + "/" + v.Form.From + "/" + v.Target.Platform + "/" + v.Target.OS

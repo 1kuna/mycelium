@@ -133,25 +133,25 @@ func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
 	return false
 }
 
-// AdmitPreparation charges a build of recipe if there is room for it now.
-func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64) bool {
+// AdmitPreparation charges a build of recipe if there is room for it now. One
+// that replaces another takes over its permit and core.
+func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
 	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
 	switch room := m.forBuilds(); {
-	case m.block != nil || !m.build.held && m.setups <= 0:
+	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
 		return false
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
 		return false
-	case building || m.v.BuildRAM > 0:
-	case m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
+	case building || replaces != "":
+	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
 		return false
 	default:
 		m.idle--
 	}
-	if !m.build.held {
-		m.build.held = true
-		m.setups--
+	if replaces == "" && !slices.Contains(m.build.active, recipe) {
+		m.build.active = append(m.build.active, recipe)
 	}
 	m.disk = m.disk.spend(need)
 	return true

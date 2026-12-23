@@ -329,6 +329,7 @@ type DependencyState struct {
 	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
+	Rebuilt   string       `json:"rebuilt,omitempty"` // the form (variant key) some of these files were made in, directly or further up
 }
 
 // FanOutState is a fan-out parent's pieces. Next counts the pieces
@@ -747,6 +748,7 @@ const (
 	CodeNoQualifiedTarget  = "no_qualified_target"
 	CodePolicyRevision     = "policy_revision_conflict"
 	CodeResultExpired      = "result_expired" // HTTP 410
+	CodeResultRebuilt      = "result_rebuilt" // HTTP 409: production asked for a result made in a rebuilt form
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: retention removed or is removing a named file; upload it again

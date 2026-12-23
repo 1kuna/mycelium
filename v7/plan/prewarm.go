@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 
@@ -49,21 +50,23 @@ func (p *pass) fasterPreparation(cold, other *route) bool {
 		p.worthWaiting(cold.j, cold, other)
 }
 
-// prewarm requests the best cold route. One outstanding recipe per worker
-// keeps builders serial.
+// prewarm has j's environment built on its best cold route, beside whatever
+// else that machine is doing.
 func (p *pass) prewarm(j *job, cold []*route) *route {
-	var shared, available, openings []*route
+	var shared, available, openings, delayed []*route
 	for _, r := range cold {
-		if !p.canChoosePreparation(r) {
+		state := r.m.v.Environments[r.missing.Key]
+		if !p.canPrepare(r) {
+			if r.fits && r.fence == nil && r.allowsPreparation() && r.m.v.Prewarm && state.Cause == nil && !p.preparationDiskBlocked(r) {
+				delayed = append(delayed, r)
+			}
 			continue
 		}
-		selected := p.out.Prewarm[r.m.v.ID]
-		state := r.m.v.Environments[r.missing.Key]
 		available = append(available, r)
 		if j.v.Replica && r.fits && r.fence == nil {
 			openings = append(openings, r)
 		}
-		if !state.RegistryWait && (state.State == contract.EnvironmentBuilding || selected != nil) {
+		if !state.RegistryWait && (state.State == contract.EnvironmentBuilding || p.out.Build(r.m.v.ID, r.missing.Key) != nil) {
 			shared = append(shared, r)
 		}
 	}
@@ -78,6 +81,11 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	// build. Prefer another worker that can prepare and hold this copy.
 	if len(openings) > 0 && (!r.fits || r.fence != nil) {
 		r, _ = p.best(openings)
+	}
+	// A machine that is briefly short of a core or a fresh reading can soon
+	// build. Wait for it if j has room there: the others could not start j.
+	if j.v.Replica && len(delayed) > 0 && !r.fits {
+		r, _ = p.best(delayed)
 	}
 	m := r.m.v
 	state, ok := m.Environments[r.missing.Key]
@@ -95,77 +103,40 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 			r.preparationDisk(), max(0, r.m.disk))
 	}
 	p.out.Environments[j.v.ID] = state
-	if p.canChoosePreparation(r) {
-		if p.out.Prewarm[m.ID] == nil {
-			p.out.Prewarm[m.ID] = r.missing
-		}
-		p.admitPreparation(r.m, r.missing.Key, r.preparationDisk(), true)
-		if p.out.Prewarm[m.ID].Key == r.missing.Key {
-			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
-			if j.v.ParityKinds != nil {
-				if p.out.PrewarmTargets == nil {
-					p.out.PrewarmTargets = make(map[string]contract.ExecutionTarget)
-				}
-				lane, _ := m.Inventory.Lane(r.v.Target)
-				p.out.PrewarmTargets[j.v.ID] = r.v.Target.On(lane.Kind)
-			}
-			demand := addDemand(p.out.PrewarmDemand[m.ID], j.v, m.Inventory, r.v.MinScratch)
-			demand.Replaces = contract.OtherPreparation(m.Environments, r.missing.Key)
-			p.out.PrewarmDemand[m.ID] = demand
+	if p.canPrepare(r) {
+		replaces := p.replacedBuild(r)
+		if p.admitPreparation(r.m, r.missing.Key, r.preparationDisk(), replaces, true) == "" {
+			build := p.out.AddBuild(m, r.missing, j.v, r.v)
+			build.Replaces = cmp.Or(build.Replaces, replaces)
 		}
 	}
 	return r
 }
 
-// Jobs join in rank order, so the first is the lead. The lead keeps only
-// the fields a check-in needs to recheck its setup on the worker's volumes.
-func addDemand(d contract.PrewarmDemand, j *contract.JobView, inv contract.Inventory, scratch uint64) contract.PrewarmDemand {
-	if d.Lead == "" {
-		d.Lead = j.ID
-		d.DiskWeight = contract.DiskWeight(j.Class, j.Priority)
-		if j.Spare {
-			d.DiskWeight = 1
-		}
-		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk,
-			Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
-		if !j.LegacyPlan && inv.SupportsTargetedStaging() {
-			d.Stage.Variants = slices.Clone(j.Variants)
-			for i, v := range d.Stage.Variants {
-				d.Stage.Variants[i] = v.ForPrewarmStage(inv)
-			}
-		}
-	}
-
-	d.Logs = d.Logs || j.Logs
-	d.Scratch = max(d.Scratch, scratch)
-	return d
+func (p *pass) waitsOnBuild(m *machine, id string) bool {
+	return slices.ContainsFunc(p.out.Builds[m.v.ID], func(b *contract.Build) bool { return slices.Contains(b.Jobs, id) })
 }
 
-func (p *pass) canChoosePreparation(r *route) bool {
-	selected := p.out.Prewarm[r.m.v.ID]
-	return p.canPrepare(r) && (selected == nil || selected.Key == r.missing.Key)
+// replacedBuild is the build that must yield before r's can begin, or "" when
+// there is room beside them all. Each machine replaces one build at a time.
+func (p *pass) replacedBuild(r *route) string {
+	m := r.m
+	if slices.Contains(m.builds, r.missing.Key) || p.admitPreparation(m, r.missing.Key, r.preparationDisk(), "", false) == "" ||
+		slices.ContainsFunc(p.out.Builds[m.v.ID], func(b *contract.Build) bool { return b.Replaces != "" }) {
+		return ""
+	}
+	return contract.ReplaceableBuild(r.j.rank.tier, p.s.BuildTiers, contract.ActiveBuilds(m.v.Environments))
 }
 
 func (p *pass) canPrepare(r *route) bool {
 	m := r.m
 	state := m.v.Environments[r.missing.Key]
-	if state.WaitingToRetry(p.now, m.v.Sample) {
+	if state.WaitingToRetry(p.now, m.v.Sample) || !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {
 		return false
 	}
-	if !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {
-		return false
-	}
-	if state.State == contract.EnvironmentBuilding {
-		return true
-	}
-	if p.admitPreparation(m, r.missing.Key, r.preparationDisk(), false) != "" {
-		return false
-	}
-	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
-		// Yield can free the CPU needed to admit the replacement.
-		return contract.CanReplaceBuild(r.j.rank.tier, p.s.BuildTiers, active)
-	}
-	return m.v.BuildRAM == 0 && m.v.Sample.FreeCPUs >= 1
+	_, yields := p.out.Yields[m.v.ID]
+	return state.State == contract.EnvironmentBuilding || !yields &&
+		p.admitPreparation(m, r.missing.Key, r.preparationDisk(), p.replacedBuild(r), false) == ""
 }
 
 func (p *pass) preparationDiskBlocked(r *route) bool {
@@ -176,8 +147,8 @@ func (p *pass) preparationDiskBlocked(r *route) bool {
 	room, blocked := m.disk, r.diskBlocked
 	// The ledger has already debited a selected recipe. Share
 	// that staging charge once, then check this job's own scratch too.
-	if m.preparationKey == r.missing.Key {
-		room += m.preparationDisk
+	if charged, ok := m.preparationDisk[r.missing.Key]; ok {
+		room += charged
 		blocked = room < r.scratch
 	}
 	return blocked || m.v.Sample.DiskFull() ||
@@ -223,7 +194,7 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	// Keep a replacement's opening while it builds. An admitted exclusive
 	// production build also needs its opening clear of new resident engines.
 	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev
-	if (j.v.Replica || protect) && r.fence == nil && p.canChoosePreparation(r) {
+	if (j.v.Replica || protect) && r.fence == nil && p.canPrepare(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}
 	detail := "waiting for a cached environment before granting the attempt"

@@ -217,6 +217,13 @@ func (r *route) queue() {
 
 // shape is the same for jobs that would meet the same obstacles.
 func (j *job) shape() string {
+	if j.look == "" {
+		j.look = j.shaped()
+	}
+	return j.look
+}
+
+func (j *job) shaped() string {
 	v := j.v
 	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil {
 		return v.ID
@@ -1124,12 +1131,12 @@ func (p *pass) try() {
 		}
 		again[kind(j)]++
 		for k, e := range j.v.Estimates {
-			if rebuiltKind(&j.v.Variants[k.Variant]) == "" {
+			if !rebuilt(&j.v.Variants[k.Variant]) {
 				seen[kind(j)] = max(seen[kind(j)], e.Samples, float64(e.KindRuns))
 			}
 		}
 		// A result made in a rebuilt form is not known to be good.
-		if a := j.v.Running; a != nil && a.Variant < len(j.v.Variants) && rebuiltKind(&j.v.Variants[a.Variant]) != "" {
+		if a := j.v.Running; a != nil && a.Variant < len(j.v.Variants) && rebuilt(&j.v.Variants[a.Variant]) {
 			continue
 		}
 		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check }) {
@@ -1150,7 +1157,7 @@ func (p *pass) try() {
 			}
 			return false
 		})
-		if !wanted[m] && contract.OtherPreparation(m.v.Environments, "") != "" {
+		if !wanted[m] && len(contract.ActiveBuilds(m.v.Environments)) > 0 {
 			p.out.Quiet = append(p.out.Quiet, m.v.ID)
 		}
 	}
@@ -1162,7 +1169,13 @@ func (p *pass) try() {
 		builds := map[string]*route{}
 		building := map[string]bool{}
 		for _, r := range p.routes(j) {
-			if r.never != "" || !r.trial || r.est.Checking || trying[key(j, r.v, r.m)] {
+			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+				continue
+			}
+			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
+				continue
+			}
+			if r = p.priced(j, r.vi, r.m); r.never != "" {
 				continue
 			}
 			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
@@ -1173,7 +1186,7 @@ func (p *pass) try() {
 			}
 			on := *r
 			lowest := *j
-			lowest.tier = contract.TrialTier
+			lowest.tier, lowest.look = contract.TrialTier, ""
 			on.j = &lowest
 			if r.missing != nil {
 				k := key(j, r.v, r.m)
@@ -1202,7 +1215,7 @@ func (p *pass) try() {
 			}
 			trying[k] = true
 			lowest := *j
-			lowest.tier = contract.TrialTier
+			lowest.tier, lowest.look = contract.TrialTier, ""
 			p.build(&lowest, r, state)
 		}
 	}
