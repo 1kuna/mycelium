@@ -294,7 +294,7 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u) RUNTIME_TEST_SLICE=self
           scope=(systemd-run --user --scope -q -p Delegate=yes)
           (cd v7/runtime && "${scope[@]}" "$RUNNER_TEMP/runtime.test" -test.v -test.run 'Container|XPU|Cgroup')
-          (cd v7/worker && "${scope[@]}" "$RUNNER_TEMP/worker.test" -test.v -test.run '^TestWorkerKilledAtEveryStoredStep$')
+          (cd v7/worker && "${scope[@]}" "$RUNNER_TEMP/worker.test" -test.v -test.run '^(TestWorkerKilledAtEveryStoredStep|TestStuckCardHolderIsReported)$')
 
   windows:
     name: windows-${{ matrix.check }}

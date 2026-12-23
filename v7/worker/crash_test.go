@@ -505,7 +505,9 @@ func TestStuckCardHolderIsReported(t *testing.T) {
 				h, m := read()
 				return job.Hold != nil && job.Hold.Code == contract.ReasonCardHeld && job.Hold.Owner == contract.OwnerOperator && job.Hold.Next != "" &&
 					m.Cleanup != nil && m.Cleanup.Cause.DetailCode == contract.CleanupHoldsCard &&
-					slices.ContainsFunc(h.Waiting, func(w contract.WaitState) bool { return w.ID == job.ID && w.Hold != nil && w.Hold.Code == contract.ReasonCardHeld })
+					slices.ContainsFunc(h.Waiting, func(w contract.WaitState) bool {
+						return w.ID == job.ID && w.Hold != nil && w.Hold.Code == contract.ReasonCardHeld
+					})
 			})
 			t.Logf("%s: %s; next: %s", job.State, job.Hold.Detail, job.Hold.Next)
 			if pid, _ := strconv.Atoi(lines(filepath.Join(c.Root, "holder"))[0]); syscall.Kill(pid, 0) != nil {

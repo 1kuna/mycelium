@@ -8,6 +8,7 @@ linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
 linux TestContainerFindsATreeWithoutItsSupervisor a delegated cgroup
 linux TestContainerIgnoresAnotherID a delegated cgroup
 linux TestXPUSetupIsNeverKilledWithACard a delegated cgroup
+darwin TestStuckCardHolderIsReported a Linux worker
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
 linux TestNativePublicClone a volume that can clone files

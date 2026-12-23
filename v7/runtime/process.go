@@ -417,8 +417,7 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
-	p.card.track()
-	defer p.card.end()
+	p.card.track() // until the tree is gone, even if this watcher gives up
 	var exited *exec.ExitError
 	if err := wait(); err != nil && !errors.As(err, &exited) {
 		p.retain(err)
@@ -439,6 +438,7 @@ func (p *process) watch(wait func() error) {
 			return
 		}
 	}
+	p.card.end()
 	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
 	p.cleanupErr = nil

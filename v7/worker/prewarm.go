@@ -98,7 +98,8 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 
 // putCardWait is the one place a wait for an XPU attempt's processes is
 // reported, whoever is waiting (see CardWait). A process gets as long to exit
-// as a sidecar does before it is called stuck; a stop that allowed longer, such as a save, gets what it was given.
+// as a sidecar does before it is called stuck. A stop that allowed longer,
+// such as a save, gets what it was given.
 func (w *worker) putCardWait(reports map[string]contract.EnvironmentPreparation, wait contract.CardWait) map[string]contract.EnvironmentPreparation {
 	allowed := 5 * time.Second
 	if a := w.attempts[wait.Ref]; a != nil && a.stop != nil && !wait.Left {
