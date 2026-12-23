@@ -37,6 +37,7 @@ type hello struct {
 }
 
 type begin struct {
+	Typed  bool // a typed command: all it changed goes back
 	Child  body.Child
 	Binds  [][2]string // share number, path
 	Own    []string    // the folders it writes in: shown through the view, written on the disk
@@ -66,6 +67,7 @@ type said struct {
 type files struct {
 	s    *shelf
 	back *back
+	left func(Part) error
 }
 
 func (f *files) List(p string, l *body.Listing) error {
@@ -108,6 +110,9 @@ func (f *files) Fetch(q FetchAsk, b *body.Blob) error {
 // Put takes what the job made, a piece at a time; the empty piece is the last.
 func (f *files) Put(b []byte, ok *bool) error { *ok = true; return f.back.put(b) }
 
+// Left takes what a typed command changed, a part at a time.
+func (f *files) Left(p Part, ok *bool) error { *ok = true; return f.left(p) }
+
 // back receives a job's results from a guest that shares no folder.
 type back struct {
 	p    Plan
@@ -148,12 +153,15 @@ const Moved = 75
 
 // keeper is the process around one job's guest.
 type keeper struct {
-	p    Plan
-	use  string
-	mu   sync.Mutex
-	last use
-	out  *gob.Encoder // orders to the job, nil until it runs
-	g    *body.Own
+	p     Plan
+	use   string
+	mu    sync.Mutex
+	last  use
+	send  func(order) // to the job, nil until it runs
+	call  *call       // a typed command's side of it
+	early []order
+	g     *body.Own
+	said  string // why the waiting command did not take the result
 }
 
 func (k *keeper) tell(change func(*use)) {
@@ -166,11 +174,15 @@ func (k *keeper) tell(change func(*use)) {
 	}
 }
 
-func (k *keeper) order(n int) {
+func (k *keeper) order(n int) { k.give(order{N: n}) }
+
+func (k *keeper) give(o order) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.out != nil {
-		_ = k.out.Encode(n)
+	if k.send != nil {
+		k.send(o)
+	} else {
+		k.early = append(k.early, o)
 	}
 }
 
@@ -193,6 +205,13 @@ func Main(args []string) int {
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
 	go k.hear(sig)
 	go k.pauses()
+	if k.p.Typed != "" && k.p.Typed == k.p.Machine {
+		code, err := k.here()
+		if err != nil {
+			return k.fail(err)
+		}
+		return code
+	}
 	thaw := ""
 	if k.p.Save != "" {
 		if thaw, _, err = savedProgram(k.p.Save); err != nil {
@@ -232,7 +251,7 @@ func (k *keeper) hear(sig chan os.Signal) {
 			}
 		}
 		k.mu.Lock()
-		running := k.out != nil
+		running := k.send != nil
 		k.mu.Unlock()
 		if running {
 			k.order(n)
@@ -273,6 +292,14 @@ func (k *keeper) pauses() {
 // run is one life of the guest. up says whether the job got to run in it.
 func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	p := k.p
+	var child *body.Child
+	if p.Typed != "" {
+		c, b, err := answerTo(context.Background(), p, false)
+		if err != nil {
+			return 0, false, err
+		}
+		k.call, child = c, &b.Child
+	}
 	for i := range p.Folders {
 		p.Folders[i].Seen = p.Folders[i].Path
 	}
@@ -318,9 +345,14 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if p.Limit != 0 {
 		memory = min(max(p.Limit, 512<<20), total*3/4)
 	}
-	q := begin{Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Freeze: p.Save != "", Thaw: thaw != "", Intel: p.Intel,
-		Child: body.Child{Whole: true, Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
-			UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}}
+	q := begin{Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Freeze: p.Save != "", Thaw: thaw != "", Intel: p.Intel}
+	if child != nil {
+		child.Whole, child.Net = true, true
+		q.Typed, q.Child = true, *child
+	} else {
+		q.Child = body.Child{Whole: true, Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
+			UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}
+	}
 	var shares []body.Share
 	for i, f := range p.Folders {
 		if shares = append(shares, body.Share{Path: f.Path, ReadOnly: i > 0}); f.Own {
@@ -365,7 +397,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		}
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
-	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}}); err != nil {
+	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, k.left()}); err != nil {
 		return 0, false, err
 	}
 	go srv.ServeConn(fc)
@@ -373,18 +405,27 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if err != nil {
 		return 0, false, err
 	}
-	for name, v := range p.Env {
-		q.Child.Env = append(q.Child.Env, name+"="+v)
+	if !q.Typed {
+		for name, v := range p.Env {
+			q.Child.Env = append(q.Child.Env, name+"="+v)
+		}
+		slices.Sort(q.Child.Env)
 	}
-	slices.Sort(q.Child.Env)
 	out := gob.NewEncoder(c)
 	if err := out.Encode(q); err != nil {
 		return 0, false, err
 	}
 	k.mu.Lock()
-	k.out = out
+	k.send = func(o order) { _ = out.Encode(o) }
+	for _, o := range k.early {
+		k.send(o)
+	}
+	k.early = nil
 	k.mu.Unlock()
-	defer func() { k.mu.Lock(); k.out, k.g = nil, nil; k.mu.Unlock() }()
+	defer func() { k.mu.Lock(); k.send, k.g = nil, nil; k.mu.Unlock() }()
+	if k.call != nil {
+		k.call.open(ctx, k.give, func(err error) { cancel(err); g.Close() })
+	}
 	in := gob.NewDecoder(c)
 	for {
 		var m said
@@ -397,12 +438,25 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		switch {
 		case m.Up:
 			up = true
+		case m.Out != nil && k.call != nil:
+			if err := k.call.print(*m.Out); err != nil {
+				return 0, up, fmt.Errorf("the waiting command no longer takes its output: %w", err)
+			}
 		case m.Out != nil:
 			w := os.Stdout
 			if m.Out.FD == 2 {
 				w = os.Stderr
 			}
 			_, _ = w.Write(m.Out.Data)
+		case m.End != nil && k.call != nil:
+			if k.said != "" {
+				return 0, up, gone("its result was not used: " + k.said)
+			}
+			if m.End.Why != "" {
+				return 0, up, errors.New(m.End.Why)
+			}
+			k.ended(shelf, d, m)
+			return m.End.Code, up, nil
 		case m.Use != nil:
 			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, m.Use.RAM), m.Use.CPU })
 		case m.Notes != nil:
@@ -425,17 +479,45 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 			}
 			return Moved, up, keep(p.Save, disk, about, m.Free, asked)
 		case m.End != nil:
-			shelf.mu.Lock()
-			late := shelf.late
-			shelf.mu.Unlock()
-			k.tell(func(u *use) { u.OOM, u.Late = m.OOM && m.End.Signal == int(syscall.SIGKILL), late })
-			if m.End.Code == 0 {
-				short, stop := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = d.call(short, routeUsed, shelf.missed(m.Opened), nil)
-				stop()
-			}
+			k.ended(shelf, d, m)
 			return m.End.Code, up, nil
 		}
+	}
+}
+
+// ended keeps what this run teaches the next of its kind.
+func (k *keeper) ended(s *shelf, d *Donor, m said) {
+	s.mu.Lock()
+	late := s.late
+	s.mu.Unlock()
+	k.tell(func(u *use) { u.OOM, u.Late = m.OOM && m.End.Signal == int(syscall.SIGKILL), late })
+	if m.End.Code == 0 {
+		short, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = d.call(short, routeUsed, s.missed(m.Opened), nil)
+		stop()
+	}
+}
+
+// left hands what a typed command leaves behind to where it was typed.
+func (k *keeper) left() func(Part) error {
+	var w *io.PipeWriter
+	var enc *gob.Encoder
+	var done chan error
+	var said *string
+	return func(p Part) error {
+		if p.End != nil {
+			if err := k.call.flush(); err != nil {
+				return err
+			}
+			w, enc, done, said = k.call.stream(routeEnd)
+		}
+		if err := enc.Encode(p); err != nil || !p.Last {
+			return err
+		}
+		w.Close()
+		err := <-done
+		k.said = *said
+		return err
 	}
 }
 

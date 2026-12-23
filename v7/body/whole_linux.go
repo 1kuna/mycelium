@@ -47,7 +47,7 @@ type world struct {
 func whole(s *Child, spec []byte) {
 	w := &world{s: s, out: json.NewEncoder(os.NewFile(4, "v")), began: time.Now().UnixNano(), waits: map[int]chan syscall.WaitStatus{}, early: map[int]syscall.WaitStatus{}}
 	sig := make(chan os.Signal, 8)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, Freeze)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE, Freeze)
 	if s.Freezer != "" {
 		for from, at := range map[string]string{s.Freezer: "/criu", s.Images: "/img"} {
 			must("freezer", os.MkdirAll(s.Root+kitDir+at, 0o700))
@@ -110,6 +110,9 @@ func (w *world) start(spec []byte) error {
 	c := exec.Command("/proc/self/exe")
 	c.Args, c.Env, c.Dir = []string{becomeName}, []string{}, "/"
 	c.Stdin, c.Stdout, c.Stderr, c.ExtraFiles = null, os.Stdout, os.Stderr, []*os.File{pr}
+	if w.s.Fed || w.s.Term != nil {
+		c.Stdin = os.Stdin
+	}
 	gs := make([]uint32, len(w.s.Groups))
 	for i, g := range w.s.Groups {
 		gs[i] = uint32(g)

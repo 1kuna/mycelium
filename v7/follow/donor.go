@@ -4,6 +4,7 @@ package follow
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -34,13 +35,15 @@ import (
 
 // Lend is what this machine gives to jobs that run elsewhere.
 type Lend struct {
-	Machine string
-	State   string   // where its identity and what it learned stay
-	Open    []string // besides the system: environments, and folders its owner opened to jobs
-	Hidden  []string
-	Envs    contract.Environments
-	Version string
-	Report  func(context.Context, contract.Body) error
+	Machine  string
+	Identity string   // the file it is in, if not the usual
+	State    string   // where its identity and what it learned stay
+	Open     []string // besides the system: environments, and folders its owner opened to jobs
+	Hidden   []string
+	Envs     contract.Environments
+	Version  string
+	Report   func(context.Context, contract.Body) error
+	Caller   *Caller // a typed command: it alone is served, with all its user may read
 }
 
 type donor struct {
@@ -78,7 +81,7 @@ var empty = []string{"/proc", "/sys", "/dev", "/tmp", "/run", "/var/tmp", "/home
 
 // Serve answers for this machine's tools and environments until ctx ends.
 func Serve(ctx context.Context, l Lend) error {
-	id, err := body.LoadIdentity(filepath.Join(l.State, "donor.json"))
+	id, err := body.LoadIdentity(filepath.Join(l.State, cmp.Or(l.Identity, "donor.json")))
 	if err != nil {
 		return err
 	}
@@ -100,6 +103,10 @@ func Serve(ctx context.Context, l Lend) error {
 	m.Handle(routeKernel, &d.kernel)
 	m.Handle(routeFreezer, &d.freezer)
 	m.HandleFunc(routeDisk, d.disk)
+	if l.Caller != nil {
+		l.Caller.init(l.State)
+		l.Caller.routes(m)
+	}
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		given, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if subtle.ConstantTimeCompare([]byte(given), []byte(d.key)) != 1 {
@@ -110,7 +117,11 @@ func Serve(ctx context.Context, l Lend) error {
 	})}
 	context.AfterFunc(ctx, func() { srv.Close() })
 	go func() {
-		b := contract.Body{Machine: l.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH, Donor: true, Port: ln.Addr().(*net.TCPAddr).Port, Pin: id.Pin, Key: id.Key}
+		b := contract.Body{Machine: l.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH, Donor: l.Caller == nil, Call: l.Caller != nil, Port: ln.Addr().(*net.TCPAddr).Port, Pin: id.Pin, Key: id.Key}
+		if c, err := net.Dial("udp", "192.0.2.1:9"); err == nil { // sends nothing, and says which address leads out
+			b.URL = net.JoinHostPort(c.LocalAddr().(*net.UDPAddr).IP.String(), strconv.Itoa(b.Port))
+			c.Close()
+		}
 		for failing := false; ; {
 			err := l.Report(ctx, b)
 			if err != nil && !failing && ctx.Err() == nil {
@@ -251,6 +262,14 @@ func (d *donor) open(p string) bool {
 	return slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }) || d.lent(p)
 }
 
+// bare reports whether a folder is shown with nothing in it.
+func (d *donor) bare(p string) bool {
+	if d.Caller != nil { // all but what the kernel makes up
+		return slices.Contains([]string{"/proc", "/sys", "/dev", "/run"}, p)
+	}
+	return slices.Contains(empty, p) && !d.above(p)
+}
+
 func (d *donor) lent(p string) bool {
 	return slices.ContainsFunc(d.Open, func(s string) bool { return body.Under(p, s) })
 }
@@ -269,10 +288,10 @@ func (d *donor) list(w http.ResponseWriter, r *http.Request) {
 func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
 	l := &body.Listing{Seq: 1, Ents: map[string]*body.Meta{}}
-	if slices.Contains(empty, p) && !d.above(p) {
+	if d.bare(p) {
 		return l
 	}
-	if !d.open(p) && !d.above(p) {
+	if d.Caller == nil && !d.open(p) && !d.above(p) {
 		l.Err = 2
 		return l
 	}
@@ -284,7 +303,7 @@ func (d *donor) listing(p string) *body.Listing {
 	for _, e := range es {
 		q := filepath.Join(p, e.Name())
 		m := body.Lstat(q)
-		if m == nil || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+		if m == nil || d.Caller == nil && !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
 			continue
 		}
 		l.Ents[e.Name()] = m
@@ -295,7 +314,7 @@ func (d *donor) listing(p string) *body.Listing {
 // readable also asks what the owner allows everyone, outside what this
 // worker made itself.
 func (d *donor) readable(p string, m *body.Meta) bool {
-	return m != nil && m.Regular() && d.open(p) && (d.lent(p) || m.Mode&0o004 != 0)
+	return m != nil && m.Regular() && (d.Caller != nil || d.open(p) && (d.lent(p) || m.Mode&0o004 != 0))
 }
 
 func (d *donor) fetch(w http.ResponseWriter, r *http.Request) {

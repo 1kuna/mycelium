@@ -1264,6 +1264,7 @@ type JobView struct {
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
+	Typed         *Typed            `json:",omitempty"` // where it was typed, and its files are
 	Frozen        bool              `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt

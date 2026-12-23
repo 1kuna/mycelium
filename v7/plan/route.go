@@ -1070,6 +1070,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "too few cores"
 	case jv.Frozen && !slices.Contains(lane.Sandbox, contract.SandboxGuest):
 		return "it was frozen in a guest, and this machine has none"
+	case jv.Typed.Blocker(m.ID, lane) != "":
+		return jv.Typed.Blocker(m.ID, lane)
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox"
 	}

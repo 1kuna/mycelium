@@ -874,6 +874,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
+	spec.Typed = l.Typed
 	if l.SavesWhole {
 		spec.Save = a.dirs.Checkpoint
 	}

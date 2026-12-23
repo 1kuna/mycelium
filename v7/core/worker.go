@@ -1717,7 +1717,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Ref:                   a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
-		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
+		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData, Typed: s.Typed,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}

@@ -576,7 +576,7 @@ func (a *api) Done(r Result, ap *Applied) error {
 	}
 	balk := why != ""
 	if why == "" {
-		why = stale(r.Reads)
+		why = body.Stale(r.Reads)
 	}
 	var dates map[string]int64
 	if why == "" {
@@ -584,7 +584,7 @@ func (a *api) Done(r Result, ap *Applied) error {
 			return errNotYours
 		}
 		var err error
-		if dates, err = apply(r.Writes); err != nil {
+		if dates, err = body.Apply(r.Writes); err != nil {
 			why = "saving: " + err.Error()
 		}
 	}
@@ -631,91 +631,6 @@ func (a *api) Done(r Result, ap *Applied) error {
 		h.tr.do(func() { h.tr.exit(c, r.Ending.Code) })
 	}()
 	return nil
-}
-
-// stale names something a child read that is not what it was.
-func stale(rs []body.Read) string {
-	for _, r := range rs {
-		if strings.HasPrefix(r.Sig, "n") {
-			es, _ := os.ReadDir(r.Path)
-			var ns []string
-			for _, e := range es {
-				ns = append(ns, e.Name())
-			}
-			if body.NamesSig(ns) != r.Sig {
-				return "folder changed: " + r.Path
-			}
-		} else if body.Lstat(r.Path).Sig() != r.Sig {
-			return "changed: " + r.Path
-		}
-	}
-	return ""
-}
-
-// apply makes a child's changes here and returns the date each file got.
-func apply(ws []body.Write) (map[string]int64, error) {
-	dates := map[string]int64{}
-	slices.SortStableFunc(ws, func(a, b body.Write) int { return strings.Compare(a.Path, b.Path) })
-	now := time.Now().UnixNano()
-	for _, w := range ws {
-		var err error
-		switch w.Kind {
-		case 'x':
-			err = os.RemoveAll(w.Path)
-		case 'o', 'd':
-			if w.Kind == 'o' {
-				err = os.RemoveAll(w.Path)
-			}
-			if m := body.Lstat(w.Path); err == nil && (m == nil || !m.Dir()) {
-				if m != nil {
-					os.Remove(w.Path)
-				}
-				err = os.Mkdir(w.Path, 0o700)
-			}
-			if m := body.Lstat(w.Path); err == nil && m != nil && m.Mode&0o7777 != w.Mode&0o7777 {
-				err = syscall.Chmod(w.Path, w.Mode&0o7777)
-			}
-		case 'l':
-			os.Remove(w.Path)
-			err = os.Symlink(w.Link, w.Path)
-		case 'f':
-			dates[w.Path] = w.Mtime
-			if w.Age >= 0 {
-				dates[w.Path] = now - w.Age
-			}
-			err = put(w, dates[w.Path])
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return dates, nil
-}
-
-func put(w body.Write, date int64) error {
-	at := time.Unix(0, date)
-	if m := body.Lstat(w.Path); m != nil && m.Regular() && m.Nlink > 1 {
-		// The file has another name, which must keep showing the same file.
-		if err := os.WriteFile(w.Path, w.Data, 0o600); err != nil {
-			return err
-		}
-		return errors.Join(syscall.Chmod(w.Path, w.Mode&0o7777), os.Chtimes(w.Path, at, at))
-	}
-	tmp := filepath.Join(filepath.Dir(w.Path), ".myce-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(date, 36))
-	err := os.WriteFile(tmp, w.Data, 0o600)
-	if err == nil {
-		err = syscall.Chmod(tmp, w.Mode&0o7777)
-	}
-	if err == nil {
-		err = os.Chtimes(tmp, at, at)
-	}
-	if err == nil {
-		err = os.Rename(tmp, w.Path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
 }
 
 // ridesAlong says small files in d may be sent before anything opens them:
@@ -859,9 +774,9 @@ func names(s string) []string {
 	return strings.Split(s, ",")
 }
 
-// Run runs a command over all attached computers and returns its exit code.
+// Spread runs a command over all attached computers and returns its exit code.
 // Without any, or with none reachable, it simply runs here.
-func Run(args []string) (int, error) {
+func Spread(args []string) (int, error) {
 	path, err := exec.LookPath(args[0])
 	if err != nil {
 		return 127, err
@@ -1018,3 +933,5 @@ func cpuTicks(cpus []int) (busy, total int64) {
 	}
 	return
 }
+
+func dup(from, to int) error { return unix.Dup3(from, to, 0) }

@@ -67,6 +67,9 @@ func (s *server) body(w http.ResponseWriter, r *http.Request) {
 		fail(w, &contract.APIError{Status: http.StatusBadRequest, Code: contract.CodeRequestInvalid, Message: "invalid body report"})
 		return
 	}
+	if own, _, err := net.SplitHostPort(b.URL); err == nil && net.ParseIP(own) != nil && net.ParseIP(host).IsLoopback() {
+		host = own // it is on this machine, and says how others reach it
+	}
 	b.URL = net.JoinHostPort(host, strconv.Itoa(b.Port))
 	s.bodies.mu.Lock()
 	old, known := s.bodies.seen[b.Machine]
@@ -127,8 +130,11 @@ func (s *server) donor(w http.ResponseWriter, r *http.Request) {
 	}
 	s.bodies.mu.Lock()
 	var best *contract.Body
+	if c, ok := s.bodies.seen[q.Call]; ok && c.Call && time.Since(c.at) <= contract.SilentPeriods*contract.BodyPeriod {
+		best = &c.Body
+	}
 	for _, b := range s.bodies.seen {
-		if b.Donor && b.OS == q.OS && b.Arch == q.Arch && b.Machine != q.Machine && time.Since(b.at) <= contract.SilentPeriods*contract.BodyPeriod &&
+		if q.Call == "" && b.Donor && b.OS == q.OS && b.Arch == q.Arch && b.Machine != q.Machine && time.Since(b.at) <= contract.SilentPeriods*contract.BodyPeriod &&
 			(best == nil || b.Machine < best.Machine) {
 			best = &b.Body
 		}

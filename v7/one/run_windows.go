@@ -1,5 +1,3 @@
-//go:build !linux
-
 package one
 
 import (
@@ -11,7 +9,7 @@ import (
 func Guest()  {}
 func Reexec() {}
 
-// Run runs the command here: this system can't spread one yet.
+// Run runs the command here: a Windows command does not join the queue yet.
 func Run(args []string) (int, error) {
 	path, err := exec.LookPath(args[0])
 	if err != nil {

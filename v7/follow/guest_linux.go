@@ -25,6 +25,9 @@ import (
 	"mycelium/v7/body"
 )
 
+// Uname is what this system calls itself.
+func Uname() [3]string { return uname() }
+
 func uname() [3]string {
 	var u unix.Utsname
 	_ = unix.Uname(&u)
@@ -169,6 +172,9 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		c.Thaw = &k.Frozen
 	}
 	for i, d := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
+		if q.Typed && i < 2 { // home's own, like all else
+			continue
+		}
 		at := fmt.Sprintf("%s/tmp%d", disk, i)
 		if err := errors.Join(os.MkdirAll(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
 			return end, nil, err
@@ -180,20 +186,30 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 	}
 	c.Emit = func(o body.Out) { o.Data = append([]byte(nil), o.Data...); say(said{Out: &o}) }
 	c.Stays = func(why string) { say(said{Stays: why}) }
+	typed, sizes := newFeed(), make(chan *unix.Winsize, 1)
+	c.Feed, c.Sizes = typed, sizes
 	c.Started = func(send func(syscall.Signal)) {
 		say(said{Up: true})
 		go func() {
 			for {
-				var s int
-				if in.Decode(&s) != nil {
+				var o order
+				if in.Decode(&o) != nil {
 					return
 				}
-				if s < 0 { // the time, after a pause
-					ts := unix.NsecToTimeval(int64(-s))
+				switch {
+				case o.N < 0: // the time, after a pause
+					ts := unix.NsecToTimeval(int64(-o.N))
 					_ = unix.Settimeofday(&ts)
-					continue
+				case o.N > 0:
+					send(syscall.Signal(o.N))
+				case o.Size != nil:
+					select {
+					case sizes <- o.Size:
+					default:
+					}
+				default:
+					typed.add(o)
 				}
-				send(syscall.Signal(s))
 			}
 		}()
 	}
@@ -204,7 +220,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 	}
 	if k.Own == nil {
 		k.Own = map[string]string{}
-		for i, o := range q.Own[1:] { // nothing in it: no need for a view
+		for i, o := range q.Own[min(1, len(q.Own)):] { // nothing in it: no need for a view
 			if l, err := home.List(o); err != nil || l.Err != 0 || len(l.Ents) != 0 {
 				continue
 			}
@@ -247,6 +263,17 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 	case end.Frozen != nil:
 		k.Frozen, k.Dirs, k.Features = *end.Frozen, v.Dirs(), features()
 		last.Free, err = putAway(v, dir, k)
+	case q.Typed:
+		var reads []body.Read
+		reads, _, _, _ = v.Seen()
+		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, sigsOf(reads), func(each func(body.Write, string) error) error {
+			return body.HarvestWhole(dir+"/u", end.Began, end.Ended, func(w body.Write, at string) error {
+				if w.Path == "/etc/resolv.conf" || body.Under(w.Path, "/dev") || body.Under(w.Path, "/run") || body.Under(w.Path, "/proc") || body.Under(w.Path, "/sys") {
+					return nil
+				}
+				return each(w, at)
+			})
+		})
 	case end.Why != "":
 	case q.Bare:
 		back := disk + "/back"
@@ -338,6 +365,37 @@ func features() (fs []string) {
 		}
 	}
 	return nil
+}
+
+// feed is what is typed for the job, kept until it is read.
+type feed struct {
+	mu   sync.Mutex
+	more *sync.Cond
+	data []byte
+	eof  bool
+}
+
+func newFeed() *feed { f := &feed{}; f.more = sync.NewCond(&f.mu); return f }
+
+func (f *feed) add(o order) {
+	f.mu.Lock()
+	f.data, f.eof = append(f.data, o.Data...), f.eof || o.EOF
+	f.mu.Unlock()
+	f.more.Broadcast()
+}
+
+func (f *feed) Read(b []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for len(f.data) == 0 && !f.eof {
+		f.more.Wait()
+	}
+	if len(f.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, f.data)
+	f.data = f.data[n:]
+	return n, nil
 }
 
 // sender hands on what a job made, piece by piece.

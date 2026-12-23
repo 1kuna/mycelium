@@ -3,6 +3,7 @@
 package body
 
 import (
+	"io"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +29,12 @@ type Child struct {
 	Whole bool
 	Net   bool      // uses the guest's own network
 	Emit  func(Out) `json:"-"` // output as it comes, instead of in Ending
+	// Feed is what is typed while it runs, and Fed that there is such.
+	Feed io.Reader `json:"-"`
+	Fed  bool
+	// Term makes all its channels one terminal of this size, which Sizes changes.
+	Term  *unix.Winsize
+	Sizes <-chan *unix.Winsize `json:"-"`
 	// Started gets a way to signal the job.
 	Started func(func(syscall.Signal)) `json:"-"`
 	Hold    []string                   // empty folders of its own over the ones at home

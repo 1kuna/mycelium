@@ -143,7 +143,7 @@ func (p Plan) lead(dir string, l *body.Listing) {
 }
 
 func (s *shelf) name(p, sig string) string {
-	sum := sha256.Sum256([]byte(s.d.Body.Machine + "\x00" + p + "\x00" + sig))
+	sum := sha256.Sum256([]byte(cmp.Or(s.job.Typed, s.d.Body.Machine) + "\x00" + p + "\x00" + sig))
 	return hex.EncodeToString(sum[:])
 }
 

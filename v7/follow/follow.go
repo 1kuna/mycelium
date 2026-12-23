@@ -203,6 +203,8 @@ func cause(code, reason string) error {
 // Plan is what the process that runs one job needs to know.
 type Plan struct {
 	Donor   contract.Body
+	Typed   string // for a typed command, whose files the donor's are: its machine
+	Machine string // this one
 	About   about
 	Kind    string   // jobs that open the same files
 	Roots   []string // environments, which are here whole

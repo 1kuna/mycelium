@@ -24,7 +24,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 	api, ok := cfg.API.(interface {
 		Call(ctx context.Context, method, path string, in, out any) error
 	})
-	if !ok || n.Personal {
+	if !ok {
 		return r, cache, p
 	}
 	exe, err := os.Executable()
@@ -37,7 +37,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		home, _ := os.UserHomeDir()
 		hidden, credentials := hiddenPaths(home, n)
 		environments := filepath.Join(n.CacheRoot, "environments")
-		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow")}
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
 		open := append(append([]string{environments}, n.ReadRoots...), n.ExecRoots...)
 		go func() {
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: cache, Version: cfg.Version,
@@ -52,9 +52,11 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()
-		if native, ok := r.(*runtime.Runner); ok && body.CanGuest(state) == "" {
-			l.Exe = exe
-			return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, &follow.Waker{Prober: p, Lane: l}
+		if native, ok := r.(*runtime.Runner); ok {
+			if body.CanGuest(state) == "" {
+				p = &follow.Waker{Prober: p, Lane: l}
+			}
+			return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, p
 		}
 	case "darwin":
 		native, ok := r.(*runtime.Runner)

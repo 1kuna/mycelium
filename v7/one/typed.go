@@ -1,0 +1,439 @@
+//go:build unix
+
+package one
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"golang.org/x/term"
+
+	"mycelium/v7/body"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+	"mycelium/v7/follow"
+)
+
+// inside marks the processes of a typed command, whose own use of myce must
+// not wait for the room that it holds itself.
+const inside = "MYCE_TYPED"
+
+// onlyOn names the one machine that may take the command, for measuring.
+const onlyOn = "MYCE_ON"
+
+// typed is one command as its person sees it.
+type typed struct {
+	c      *client.Client
+	path   string
+	args   []string
+	host   string
+	caller *follow.Caller
+	loud   bool
+	raw    func() // gives the terminal back
+	start  int64  // where its input stood, -1 when it can't go back
+	on     string // the only machine that may take it, "" for any
+}
+
+// Run makes the command one job in the queue and waits for it. It runs on the
+// machine that has the result soonest, with this one's files; often that is
+// this one, and then it runs right here.
+func Run(args []string) (int, error) {
+	path, err := exec.LookPath(args[0])
+	if err != nil {
+		return 127, err
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return 127, err
+	}
+	c, err := client.New(client.Config{Queue: os.Getenv(contract.EnvQueue), Token: os.Getenv(contract.EnvToken), RetryOutput: io.Discard})
+	if err != nil {
+		c, err = client.Resolve("", client.Config{RetryOutput: io.Discard})
+	}
+	if err != nil || os.Getenv(inside) != "" { // nothing is attached, or it is part of a job already
+		return 126, syscall.Exec(path, args, os.Environ())
+	}
+	t := &typed{c: c, path: path, args: args, host: machine(), raw: func() {}, loud: terminal(2), on: os.Getenv(onlyOn)}
+	os.Unsetenv(contract.EnvToken) // no program needs it, and other machines must not see it
+	os.Setenv(inside, "1")
+	return t.run()
+}
+
+func (t *typed) say(f string, a ...any) {
+	end := "\n"
+	if t.loud { // it may be passing keys on as they are
+		end = "\r\n"
+	}
+	fmt.Fprintf(os.Stderr, "myce: "+f+end, a...)
+}
+
+// machine is this one's name in the queue.
+func machine() string {
+	if h := os.Getenv("MYCE_HOST"); h != "" {
+		return h
+	}
+	if n, err := client.ReadInstalled(""); err == nil && n.Host != "" {
+		return n.Host
+	}
+	h, _ := os.Hostname()
+	h, _, _ = strings.Cut(h, ".")
+	return h
+}
+
+func terminal(fd int) bool {
+	_, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+	return err == nil
+}
+
+func (t *typed) run() (int, error) {
+	id := "typed-" + strings.ToLower(rand.Text()[:16])
+	child, err := t.child()
+	if err != nil {
+		return 126, err
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return 126, err
+	}
+	state := filepath.Join(cache, "mycelium", "typed")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return 126, err
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	t.start = -1
+	if at, err := os.Stdin.Seek(0, io.SeekCurrent); err == nil {
+		t.start = at
+	}
+	t.caller = &follow.Caller{Child: child, Before: t.caller, Input: t.fed(), Run: t.here, Away: t.away,
+		Say: func(why string) { t.say("%s", why) },
+		Print: func(o body.Out) {
+			f := os.Stdout
+			if o.FD == 2 {
+				f = os.Stderr
+			}
+			if _, err := f.Write(o.Data); errors.Is(err, unix.EPIPE) {
+				go t.caller.Signal(syscall.SIGPIPE) // as it would have met writing here
+			}
+		}}
+	known := make(chan error, 1)
+	go func() {
+		defer os.Remove(filepath.Join(state, id+".json"))
+		err := follow.Serve(ctx, follow.Lend{Machine: id, Identity: id + ".json", State: state, Caller: t.caller, Report: func(ctx context.Context, b contract.Body) error {
+			err := t.c.Call(ctx, "POST", "/api/bodies", b, nil)
+			select {
+			case known <- err:
+			default:
+			}
+			return err
+		}})
+		select {
+		case known <- err:
+		default:
+		}
+	}()
+	defer os.Remove(filepath.Join(state, id+".json"))
+	if err := <-known; err != nil {
+		return t.alone("the queue does not answer", err)
+	}
+	job, err := t.submit(ctx, id)
+	if err != nil {
+		return t.alone("no attached computer takes it", err)
+	}
+	sig := make(chan os.Signal, 8)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) // a write says so too
+	defer func() { t.raw() }()
+	ended := t.watch(ctx, job)
+	for {
+		select {
+		case s := <-sig:
+			if s == syscall.SIGWINCH {
+				if w, err := unix.IoctlGetWinsize(1, unix.TIOCGWINSZ); err == nil {
+					t.caller.Resize(w)
+				}
+				continue
+			}
+			if !t.caller.Begun() && t.caller.Over() {
+				t.cancel(job)
+				return 128 + int(s.(syscall.Signal)), nil
+			}
+			if !t.shared(s) {
+				t.caller.Signal(s.(syscall.Signal))
+			}
+		case e := <-t.caller.Done():
+			t.raw()
+			if e.Again == "" {
+				if t.loud && e.Machine != "" {
+					t.say("ran on %s", e.Machine)
+				}
+				return e.Code, nil
+			}
+			t.say("running it again here: %s", e.Again)
+			t.cancel(job)
+			return t.again()
+		case why := <-ended:
+			if !t.caller.Over() {
+				continue // it runs here, whatever became of its job
+			}
+			return t.alone("its job ended without it", errors.New(why))
+		}
+	}
+}
+
+// alone runs the command here, outside the queue.
+func (t *typed) alone(what string, err error) (int, error) {
+	t.raw()
+	t.say("%s (%s), so it runs here, outside the queue", what, t.c.Redact(err.Error()))
+	return 126, syscall.Exec(t.path, t.args, os.Environ())
+}
+
+// again starts over with a job that only this machine may take.
+func (t *typed) again() (int, error) {
+	if typed, eof := t.caller.Typed(); t.start >= 0 {
+		_, _ = os.Stdin.Seek(t.start, io.SeekStart)
+	} else if len(typed) > 0 {
+		if !eof {
+			return 125, errors.New("some of what was typed for it is used up, so it can't run again")
+		}
+		f, err := os.CreateTemp("", "")
+		if err != nil {
+			return 126, err
+		}
+		_ = os.Remove(f.Name())
+		_, err = f.Write(typed)
+		_, err2 := f.Seek(0, io.SeekStart)
+		if err := errors.Join(err, err2, dup(int(f.Fd()), 0)); err != nil {
+			return 126, err
+		}
+	}
+	t.on = t.host
+	return t.run()
+}
+
+func (t *typed) submit(ctx context.Context, id string) (string, error) {
+	spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id,
+		Run:     contract.RunSpec{Command: t.args},
+		Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}},
+		Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
+		Typed:   &contract.Typed{Call: id, Machine: t.host}}
+	if t.on != "" {
+		spec.AllowedMachines = []string{t.on}
+	}
+	j, err := t.c.Submit(ctx, spec, "")
+	return j.ID, err
+}
+
+func (t *typed) cancel(job string) {
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	_, _ = t.c.Cancel(ctx, job)
+}
+
+// watch tells why the command still waits, and when its job has ended.
+func (t *typed) watch(ctx context.Context, job string) <-chan string {
+	ended := make(chan string, 1)
+	go func() {
+		said := false
+		for wait := 3 * time.Second; ; wait = 5 * time.Second {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			j, err := t.c.Job(ctx, job, "")
+			if err != nil {
+				continue
+			}
+			if j.State.Terminal() {
+				why := string(j.State)
+				if j.Reason != "" {
+					why += ": " + j.Reason
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(3 * time.Second): // its result may still be on its way
+					ended <- why
+				}
+				return
+			}
+			if t.loud && !said && !t.caller.Begun() && j.Hold != nil && j.Hold.Reason != "" {
+				said = true
+				t.say("job %s waits: %s", job, j.Hold.Reason)
+			}
+		}
+	}()
+	return ended
+}
+
+// child is the command with everything it has here.
+func (t *typed) child() (body.Child, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return body.Child{}, err
+	}
+	umask := syscall.Umask(0)
+	syscall.Umask(umask)
+	c := body.Child{Path: t.path, Argv: t.args, Env: os.Environ(), Cwd: cwd, Umask: umask, UID: os.Getuid(), GID: os.Getgid(), Uname: follow.Uname()}
+	c.Groups, _ = os.Getgroups()
+	out, err1 := unix.IoctlGetWinsize(1, unix.TIOCGWINSZ)
+	er, err2 := unix.IoctlGetWinsize(2, unix.TIOCGWINSZ)
+	switch {
+	case err1 == nil && err2 == nil && terminal(0):
+		c.Term = out
+	default:
+		c.TTY = map[int]*unix.Winsize{}
+		if err1 == nil {
+			c.TTY[1] = out
+		}
+		if err2 == nil {
+			c.TTY[2] = er
+		}
+		var a, b syscall.Stat_t
+		c.Same = syscall.Fstat(1, &a) == nil && syscall.Fstat(2, &b) == nil && a.Dev == b.Dev && a.Ino == b.Ino
+	}
+	return c, nil
+}
+
+// shared says that the terminal sent s to the command as well.
+func (t *typed) shared(s os.Signal) bool {
+	if s != syscall.SIGINT && s != syscall.SIGQUIT || !t.caller.Here() {
+		return false
+	}
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return false
+	}
+	defer tty.Close()
+	pg, err := unix.IoctlGetInt(int(tty.Fd()), unix.TIOCGPGRP)
+	return err == nil && pg == syscall.Getpgrp()
+}
+
+// fed says whether anyone could give it input.
+func (t *typed) fed() bool {
+	var in, null syscall.Stat_t
+	return syscall.Fstat(0, &in) == nil && (syscall.Stat("/dev/null", &null) != nil || in.Rdev != null.Rdev || in.Mode&syscall.S_IFMT != syscall.S_IFCHR)
+}
+
+// away gives what is typed here to the machine it runs on.
+func (t *typed) away() {
+	if !t.fed() {
+		return
+	}
+	if t.caller.Child.Term != nil {
+		if was, err := term.MakeRaw(0); err == nil {
+			t.raw = func() { _ = term.Restore(0, was) }
+		}
+	}
+	go func() {
+		b := make([]byte, 32<<10)
+		for {
+			n, err := os.Stdin.Read(b)
+			if n > 0 {
+				t.caller.Type(b[:n])
+			}
+			if err != nil {
+				t.caller.NoMore()
+				return
+			}
+		}
+	}()
+}
+
+// here runs the command on this machine, as if typed without myce.
+func (t *typed) here(at func(ram uint64, cpu float64)) (func(syscall.Signal), <-chan follow.Ended, error) {
+	cmd := &exec.Cmd{Path: t.path, Args: t.args, Env: os.Environ(), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
+	if t.caller.Printed() {
+		cmd.Stdout, cmd.Stderr = shown{t.caller, 1}, shown{t.caller, 2}
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	done, over := make(chan follow.Ended, 1), make(chan bool)
+	go func() {
+		_ = cmd.Wait()
+		close(over)
+		ws := cmd.ProcessState.Sys().(syscall.WaitStatus)
+		e := follow.Ended{Code: ws.ExitStatus()}
+		if ws.Signaled() {
+			e.Code, e.Signal = 128+int(ws.Signal()), int(ws.Signal())
+		}
+		done <- e
+	}()
+	go func() {
+		for wait := 200 * time.Millisecond; ; wait = min(2*wait, 2*time.Second) {
+			select {
+			case <-over:
+				return
+			case <-time.After(wait):
+				at(uses(cmd.Process.Pid))
+			}
+		}
+	}()
+	return func(s syscall.Signal) { _ = cmd.Process.Signal(s) }, done, nil
+}
+
+// shown is where a command prints that has printed some of it before.
+type shown struct {
+	c  *follow.Caller
+	fd uint32
+}
+
+func (s shown) Write(b []byte) (int, error) {
+	s.c.Show(body.Out{FD: s.fd, Data: b})
+	return len(b), nil
+}
+
+// uses is the memory and processor time of a process and all it started.
+func uses(root int) (ram uint64, cpu float64) {
+	b, err := exec.Command("ps", "-A", "-o", "pid=,ppid=,rss=,time=").Output()
+	if err != nil {
+		return
+	}
+	kids := map[int][]int{}
+	rows := map[int][]string{}
+	for l := range strings.Lines(string(b)) {
+		f := strings.Fields(l)
+		if len(f) != 4 {
+			continue
+		}
+		pid, _ := strconv.Atoi(f[0])
+		up, _ := strconv.Atoi(f[1])
+		kids[up], rows[pid] = append(kids[up], pid), f
+	}
+	var add func(int)
+	add = func(p int) {
+		if f := rows[p]; f != nil {
+			kb, _ := strconv.ParseUint(f[2], 10, 64)
+			ram += kb << 10
+			s := 0.0
+			days, rest, ok := strings.Cut(f[3], "-")
+			if !ok {
+				days, rest = "0", f[3]
+			}
+			for x := range strings.SplitSeq(rest, ":") {
+				v, _ := strconv.ParseFloat(x, 64)
+				s = s*60 + v
+			}
+			d, _ := strconv.ParseFloat(days, 64)
+			cpu += s + d*86400
+		}
+		for _, k := range kids[p] {
+			add(k)
+		}
+	}
+	add(root)
+	return
+}

@@ -389,6 +389,9 @@ type Runner struct {
 func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d.Root, "follow."+what) }
 
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.Typed != nil {
+		return r.typed(ctx, s)
+	}
 	thaw := ""
 	if s.Save != "" {
 		var err error
@@ -462,6 +465,49 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		return nil, cause("donor_lost", "fetching what the job needs: "+err.Error())
 	}
+	return r.keep(ctx, s, p, l.Exe)
+}
+
+// typed runs a command that waits for its result where it was typed. On that
+// machine it is the waiting command itself that runs it, with everything it
+// has there; here is only who tells the worker about it.
+func (r *Runner) typed(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	l := r.Lanes.of(s.Target)
+	if l == nil {
+		l = r.Lanes[0]
+	}
+	b, err := l.typedPlan(ctx, s.Typed)
+	if err != nil {
+		return nil, err
+	}
+	p := Plan{Donor: b, Typed: s.Typed.Machine, Machine: l.Machine}
+	if p.Typed == p.Machine {
+		return r.keep(ctx, s, p, l.Exe)
+	}
+	d := Open(b)
+	c, err := d.wants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	boot, a := l.starts()
+	if boot == nil {
+		return nil, cause("donor_lost", "no attached machine has what a guest starts from now")
+	}
+	a.UID, a.GID, a.Groups, a.Uname = c.UID, c.GID, c.Groups, c.Uname
+	p.About, p.Dir, p.Cache, p.CPUs, p.Limit, p.Network, p.Intel = a, l.State, l.Cache, goruntime.NumCPU(), s.MemoryLimit, true, l.Base != nil
+	p.Kind, p.Disk = kindOf(c), beside(s.Dirs, "disk")
+	if goruntime.GOOS != "linux" {
+		p.Known = beside(s.Dirs, "known")
+	}
+	if err := fetchAll(ctx, d, boot, a, p); err != nil {
+		return nil, cause("donor_lost", "fetching what the command needs: "+err.Error())
+	}
+	return r.keep(ctx, s, p, l.Exe)
+}
+
+// keep starts the process that stands for the job.
+func (r *Runner) keep(ctx context.Context, s contract.ProcessSpec, p Plan, exe string) (contract.Process, error) {
+	native := goruntime.GOOS == "linux"
 	b, err := p.encode()
 	if err != nil {
 		return nil, err
@@ -473,7 +519,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	_ = os.Remove(beside(s.Dirs, "use"))
 	// The guest is the confinement; the process around it is this program.
 	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
-	s.Command = []string{l.Exe, Command, plan, beside(s.Dirs, "use")}
+	s.Command = []string{exe, Command, plan, beside(s.Dirs, "use")}
 	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
 	if native {

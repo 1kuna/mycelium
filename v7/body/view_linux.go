@@ -268,7 +268,35 @@ func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Err
 // machine's clock.
 func Harvest(upper string, began, ended int64) (ws []Write, err error) {
 	var total int64
-	err = filepath.WalkDir(upper, func(p string, _ os.DirEntry, e error) error {
+	err = harvest(upper, began, ended, false, func(w Write, p string) error {
+		if w.Kind == 'f' {
+			st, err := os.Stat(p)
+			if err != nil {
+				return err
+			}
+			if total += st.Size(); total > 1<<30 {
+				return fmt.Errorf("wrote more than is worth sending")
+			}
+			if w.Data, err = os.ReadFile(p); err != nil {
+				return err
+			}
+		}
+		ws = append(ws, w)
+		return nil
+	})
+	return
+}
+
+// HarvestWhole hands on everything a whole command changed, one at a time,
+// with where a file's contents are. Nobody can run it again, so what can't
+// travel is left out instead of refused.
+func HarvestWhole(upper string, began, ended int64, each func(w Write, at string) error) error {
+	return harvest(upper, began, ended, true, each)
+}
+
+func harvest(upper string, began, ended int64, whole bool, each func(Write, string) error) error {
+	names := map[uint64]string{}
+	return filepath.WalkDir(upper, func(p string, _ os.DirEntry, e error) error {
 		if e != nil || p == upper {
 			return e
 		}
@@ -280,7 +308,7 @@ func Harvest(upper string, began, ended int64) (ws []Write, err error) {
 		if w.Mtime < began || w.Mtime > ended {
 			w.Age = -1
 		}
-		if s.Mode&syscall.S_IFMT != syscall.S_IFCHR {
+		if s.Mode&syscall.S_IFMT != syscall.S_IFCHR && !whole {
 			if err := plain(p, w.Path); err != nil {
 				return err
 			}
@@ -299,27 +327,28 @@ func Harvest(upper string, began, ended int64) (ws []Write, err error) {
 			}
 		case syscall.S_IFLNK:
 			w.Kind = 'l'
-			w.Link, _ = os.Readlink(p)
+			w.Link, _ = os.Readlink(p) // a link may lead nowhere
 		case syscall.S_IFREG:
-			if s.Nlink > 1 {
-				return fmt.Errorf("made two names for one file: %s", w.Path)
-			}
-			if total += s.Size; total > 1<<30 {
-				return fmt.Errorf("wrote more than is worth sending")
-			}
 			w.Kind = 'f'
-			if w.Data, err = os.ReadFile(p); err != nil {
-				return err
+			switch first := names[s.Ino]; {
+			case s.Nlink == 1:
+			case !whole:
+				return fmt.Errorf("made two names for one file: %s", w.Path)
+			case first != "":
+				w.Kind, w.Link = 'h', first
+			default:
+				names[s.Ino] = w.Path
 			}
 		case syscall.S_IFSOCK:
 			return nil
 		default:
+			if whole {
+				return nil
+			}
 			return fmt.Errorf("made something that can't be sent: %s", w.Path)
 		}
-		ws = append(ws, w)
-		return nil
+		return each(w, p)
 	})
-	return
 }
 
 // plain refuses extended attributes the process set: home would not get them.

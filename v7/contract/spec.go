@@ -16,7 +16,7 @@ const WorkerDataEphemeral = "ephemeral"
 // the machine it runs on. Such a save holds its memory, its settings and the
 // files it opened, so production and private work is never saved that way.
 func (s *Spec) SavesWhole() bool {
-	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == ""
+	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == "" && s.Typed == nil
 }
 
 // TrialIdentity lets a retry find a pending or failed qualification.
@@ -107,6 +107,7 @@ type Spec struct {
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
 	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
+	Typed               *Typed         `json:"typed,omitempty" yaml:"-"`
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
@@ -181,7 +182,7 @@ func (s Spec) public() Spec {
 	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey,
 		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines,
-		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData}
+		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData, Typed: s.Typed}
 	var check map[string]json.RawMessage
 	if json.Unmarshal(s.ExtensionCheck, &check) == nil && check != nil {
 		kept := map[string]json.RawMessage{"work": json.RawMessage(`""`), "directory": json.RawMessage(`""`)}

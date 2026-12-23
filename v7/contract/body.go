@@ -14,8 +14,9 @@ type Body struct {
 	Port    int    `json:"port"`
 	Pin     string `json:"pin"`             // Fingerprint of its certificate, new on every start
 	Key     string `json:"key"`             // what a home shows it; made with the certificate, known only to homes
+	Call    bool   `json:"call,omitempty"`  // a typed command that waits for its result (Typed)
 	Donor   bool   `json:"donor,omitempty"` // it serves its tools and environments instead (package follow)
-	URL     string `json:"url,omitempty"`   // host:port, set by the queue from where the report came
+	URL     string `json:"url,omitempty"`   // host:port, set by the queue from where the report came; its own claim counts only on the queue's machine
 }
 
 // Bodies is the reply of GET /api/bodies.
@@ -48,4 +49,5 @@ type DonorAsk struct {
 	Machine string `json:"machine"`
 	OS      string `json:"os"`
 	Arch    string `json:"arch"`
+	Call    string `json:"call,omitempty"` // only this typed command, wherever it waits
 }

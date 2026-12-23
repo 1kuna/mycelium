@@ -364,6 +364,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "this guest runs plain commands only", ""
 	case j.Frozen && !slices.Contains(lane.Sandbox, contract.SandboxGuest):
 		return "it was frozen in a guest, and this machine has none", ""
+	case j.Typed.Blocker(m.ID, lane) != "":
+		return j.Typed.Blocker(m.ID, lane), ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
 	case slices.Contains(j.Excluded, m.ID):

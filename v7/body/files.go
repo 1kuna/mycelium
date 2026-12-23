@@ -74,7 +74,7 @@ type Read struct{ Path, Sig string }
 // Write is one change a process made, to be made at home when it has ended.
 type Write struct {
 	Path string
-	Kind byte // f file, d folder, o folder replaced, l link, x removed
+	Kind byte // f file, d folder, o folder replaced, l link, h another name for Link, x removed
 	Mode uint32
 	// A file written while the process ran is dated by its age when the
 	// process ended, so clocks that differ can't make it look stale to make.
@@ -82,6 +82,7 @@ type Write struct {
 	Age   int64
 	Mtime int64 // used when Age < 0
 	Data  []byte
+	Kept  string `json:"-"` // the file its contents are in, instead of Data
 	Link  string
 }
 
