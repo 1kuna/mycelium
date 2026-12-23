@@ -1588,7 +1588,7 @@ func ReplaceableBuild(tier int, builds map[string]int, active []string) string {
 }
 
 // YieldForDisk says whether a job of tier that lacks only disk on m would fit
-// once less urgent builds gave up what they have reserved and not yet written,
+// once less urgent builds gave up what they have reserved, written or not,
 // and which of them stops next. That is "" while the disk of those already
 // stopped is on its way. fits is asked with the bytes freed on each volume.
 func (m *MachineView) YieldForDisk(tier int, tiers map[string]int, fits func(freed map[string]uint64) bool) (key string, ok bool) {
@@ -1600,12 +1600,12 @@ func (m *MachineView) YieldForDisk(tier int, tiers map[string]int, fits func(fre
 			switch {
 			case !isBuild || w.Remaining == 0:
 			case !slices.Contains(active, build):
-				freed[v.ID] = AddBytes(freed[v.ID], w.Remaining)
+				freed[v.ID] = AddBytes(freed[v.ID], w.Peak)
 			default:
 				if held[build] == nil {
 					held[build] = map[string]uint64{}
 				}
-				held[build][v.ID] = AddBytes(held[build][v.ID], w.Remaining)
+				held[build][v.ID] = AddBytes(held[build][v.ID], w.Peak)
 			}
 		}
 	}
