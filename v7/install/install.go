@@ -669,7 +669,7 @@ func (l Layout) stop(ctx context.Context) error {
 func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	f.SetOutput(stderr)
-	now := f.Bool("now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
+	now := f.Bool("now", false, "don't wait: restart non-resumable jobs elsewhere, and go without copying the files only this computer keeps")
 	root := f.String("root", "", "the root an install used")
 	role := f.String("role", "worker", "worker or queue")
 	if err := f.Parse(args); err != nil {
@@ -750,6 +750,10 @@ func Ending(config string) bool {
 	return err == nil
 }
 
+// Started clears what a removal that was cut short left behind: this worker is
+// staying, so its jobs outlive it again.
+func Started(config string) { os.Remove(ending(config)) }
+
 // remove deletes what install wrote, never r6.77's state beside it (its
 // database stays for rollback, MY-28). binary: the shared myce goes too,
 // unless the other role uses it.
@@ -781,12 +785,15 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 
 const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
 
-// drain waits until no file this machine keeps is the only copy, then leaves
-// and waits until the queue holds no attempt from it: removing its state then
+// drain waits until no file this machine keeps is the only copy (unless now),
+// then leaves and waits until the queue holds no attempt from it: removing its state then
 // loses nothing. The files go first, since a worker that has left stops.
 func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now bool, stdout io.Writer) error {
-	// A computer whose owner already detached it has nothing to wait for.
-	ended := func(err error) bool { return cfg.Attached && removed(err) }
+	// A computer its owner detached, or the queue has forgotten, has already left.
+	ended := func(err error) bool {
+		var api *contract.APIError
+		return cfg.Attached && removed(err) || errors.As(err, &api) && api.Code == contract.CodeMachineUnknown
+	}
 	// quick is for someone who won't wait for a queue that doesn't answer.
 	quick := func() (context.Context, context.CancelFunc) {
 		if now {
@@ -804,22 +811,22 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		return left, err
 	}
 	started, said := time.Now(), false
-	for kept != "" {
+	for kept != "" && !now {
 		left, err := leaving()
 		if ended(err) {
 			return nil
 		} else if err != nil {
-			return fmt.Errorf("can't tell whether the only copy of a file is here: %w. To go without those files, delete %s first", err, kept)
+			return fmt.Errorf("can't tell whether the only copy of a file is here: %w. To go without those files: myce uninstall --now", err)
 		}
 		if left.Known && left.Only == 0 {
 			break
 		}
 		if left.Known && !left.Present || !left.Known && time.Since(started) > 4*contract.IdlePeriod {
-			return fmt.Errorf("files here may be the only copy, and this computer's worker isn't running to hand them over. Start it and run this again, or delete %s first to go without them", kept)
+			return fmt.Errorf("files here may be the only copy, and this computer's worker isn't running to hand them over. Start it and run this again. To go without them: myce uninstall --now")
 		}
 		if left.Known && !said {
 			said = true
-			fmt.Fprintln(stdout, onlyCopies(left.Only))
+			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (myce uninstall --now doesn't wait)")
 		}
 		if err := pause(ctx); err != nil {
 			return err
@@ -832,7 +839,6 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 	switch {
 	case ended(err):
 		return nil
-	case errors.As(err, &api) && api.Status == http.StatusNotFound: // it never checked in
 	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
 		return nil // the queue is out of reach: it moves the work itself once this computer is silent
 	case err != nil:

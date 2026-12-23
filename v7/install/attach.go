@@ -857,14 +857,12 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		if idle++; me.Running > 0 || !me.Seen {
 			idle = 0
 		}
-		if idle > 50 {
+		if idle > 5 {
 			fmt.Fprintln(stdout, "Nothing is waiting right now. It takes the next work that fits. You can walk away.")
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		if err := pause(ctx); err != nil {
+			return err
 		}
 	}
 }
