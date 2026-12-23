@@ -875,40 +875,14 @@ func TestScenarioPythonInstallsInsideTheAttempt(t *testing.T) {
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
-	m := l.workers["fake-1"]
-	for _, name := range []string{"first", "repeat"} {
-		s.Name = name
-		j := l.submit(s)
-		l.eventually("first attempt finishes", func() bool { return l.job(j.ID).State.Terminal() })
-		j = l.job(j.ID)
-		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
-			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
+	// fake-1 keeps data for other jobs and fake-2 shares its host with
+	// someone else. Neither may keep what an attempt installed.
+	for i, host := range []string{"fake-1", "fake-1", "fake-2", "fake-2"} {
+		if i == 2 {
+			l.shareWorker(host)
 		}
-		l.eventually("deletion receipt accepted", func() bool {
-			return l.job(j.ID).WorkerDataDeletions[1].Verified
-		})
-		receipt := l.job(j.ID).WorkerDataDeletions[1]
-		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
-			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
-		}
-		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
-			t.Fatalf("%s: attempt tree remains: %v", name, err)
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv-wheels", "package"))
-	if err != nil || string(data) != "download\n" {
-		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
-	}
-	// The same verified public recipe builds within each shared-host
-	// attempt. A warm reader on the other worker keeps its own cache.
-	l.shareWorker("fake-2")
-	s.AllowedMachines = []string{"fake-2"}
-	s.Run.Command = []string{"sh", "-ec", `
-		test "${MYCE_ENVIRONMENT_DIR#"$MYCE_SCRATCH_DIR"/}" != "$MYCE_ENVIRONMENT_DIR"
-		cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$MYCE_SCRATCH_DIR/environment/downloads/public-uv-wheels/package" > result.txt
-	`, l.marker}
-	m = l.workers["fake-2"]
-	for _, name := range []string{"private-first", "private-repeat"} {
+		m, name := l.workers[host], host
+		s.AllowedMachines = []string{host}
 		s.Name = name
 		j := l.submit(s)
 		l.eventually("private release", func() bool {
