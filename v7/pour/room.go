@@ -484,7 +484,8 @@ func (m *machine) bears(r *route, g gone) bool {
 // yet says how large such jobs get. The first shows it: once it has levelled
 // off, as many start as fit at that size. While it still climbs another joins
 // only after as long again as it took to add the last, and only if all of
-// them could get as large as the largest is on its way to.
+// them could get as large as the largest is on its way to. Work is never
+// stopped to hurry this along: what g marks still counts.
 func (m *machine) widens(r *route, g gone) bool {
 	if !r.blind {
 		return true
@@ -493,8 +494,8 @@ func (m *machine) widens(r *route, g gone) bool {
 	var first, last time.Time
 	for _, h := range m.holds {
 		switch {
-		case g != nil && g(h) || !h.guesses() || urgent(r.j) && !h.serves(): // that one gives way
-		case h.a == nil || !h.read:
+		case !h.guesses() || urgent(r.j) && !h.serves(): // that one gives way
+		case h.a == nil || !h.read && m.v.Sample.At.Sub(h.start) <= m.v.Allowance: // no news yet
 			unread++
 		case h.climbs():
 			climbing++
