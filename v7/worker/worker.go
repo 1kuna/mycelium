@@ -243,6 +243,7 @@ type worker struct {
 
 	preparations map[string]*preparation // environments being built, by recipe key
 	buildStopped time.Time               // when one last gave its room back
+	jobsSpared   time.Time               // since when a job over its estimate has waited for builds to give RAM back
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation

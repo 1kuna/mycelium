@@ -73,6 +73,7 @@ func (w *worker) cleanupRAMLocked() uint64 {
 	var ram uint64
 	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, func(c preparationCleanup) bool {
 		if c.pending.Settled() {
+			w.buildStopped = w.clock.Now()
 			return true
 		}
 		if c.pending.Stuck() {
@@ -158,7 +159,9 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	for _, p := range w.preparations {
 		id, release := reply.ReleasePreparations[p.key]
-		if w.noRetainedData || release && id == p.id || reply.Off != "" || reply.Leaving || reply.PrepareInstead == p.key {
+		if w.noRetainedData || release && id == p.id || reply.Off != "" || reply.Leaving || reply.PrepareInstead == p.key ||
+			// A queue one release behind names only the build that takes over.
+			reply.PrepareInstead == "" && reply.Recipe == nil && reply.PrepareKey != "" && reply.PrepareKey != p.key {
 			w.interruptPreparation(p, w.sample, "offer_withdrawn", context.Canceled)
 		}
 	}
@@ -261,6 +264,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	delete(w.preparations, p.key)
 	if ctx.Err() != nil {
 		w.buildStopped = finished
+		w.requestSample() // what it held is free for whoever it made way for
 	}
 	if len(w.preparations) == 0 {
 		// Whatever a stopped build was short of may have gone to the others.
@@ -519,6 +523,24 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	if s.Pools[i].AtAdmissionReserve() || !s.MemoryStale && plan.Room(&mv) == 0 {
 		w.interruptPreparation(p, s, "ram", errPreparationPressure)
 	}
+}
+
+// buildWait bounds how long builds that are giving their RAM back can spare a
+// job from the memory rule, so one that won't stop doesn't switch the rule off.
+const buildWait = 5 * time.Second
+
+// buildsGiveWay says whether builds may still give back the RAM that s lacks:
+// one is running or stopping, or the last had yet to exit when s was taken.
+// checkPreparations stops them one by one. The caller holds w.mu.
+func (w *worker) buildsGiveWay(s contract.Sample) bool {
+	if len(w.preparations) == 0 && w.stoppingLocked() == 0 && !s.At.Before(w.buildStopped) {
+		return false
+	}
+	now := w.clock.Now()
+	if w.jobsSpared.IsZero() {
+		w.jobsSpared = now
+	}
+	return now.Sub(w.jobsSpared) < buildWait
 }
 
 // firstToYield is the least urgent build, and the newest among equals, of

@@ -2366,6 +2366,9 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 				wanted[build.Recipe.Key], wanted[build.Replaces] = true, true
 			}
 		}
+		if key := b.plan.Yields[b.machine]; key != "" {
+			wanted[key] = true
+		}
 		if len(wanted) == 0 {
 			return nil
 		}
