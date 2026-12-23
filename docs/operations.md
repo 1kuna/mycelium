@@ -1353,9 +1353,16 @@ plain queue at the same address, and only then let workers check in: a plain
 queue from an older release stores log chunks from a new worker as empty text.
 
 The new database has its own ID, fixed when it is created. Sign the move for
-that ID. The queue refuses to start if the move is unsigned, was signed for
-another database, or came without the session or log offset of a running
-attempt. Log offsets count each attempt's own bytes.
+that ID. The queue refuses to start if the move is unsigned or was signed for
+another database. The first start with the move also refuses if the import
+lacks the machine session of a running attempt, or the log offset of any
+attempt that hasn't ended. That includes attempts that expired because their
+worker is offline: the worker can return and recover them. Log offsets count
+each attempt's own bytes. Later starts don't repeat this check of the import.
+
+Seal or stop the old queue before the export. Before workers check in, confirm
+that the new queue holds the `queue.move` setting: without it the queue starts
+as an ordinary one, and moved workers stay offline until it is added.
 
 A moved worker accepts answers only from that queue. If the ended queue comes
 back at the address, workers treat it as an outage and keep their jobs,
