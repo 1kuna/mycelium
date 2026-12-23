@@ -787,16 +787,22 @@ func TestCheckJobOutOfContact(t *testing.T) {
 }
 
 func TestCheckJobLosesContactInHandoff(t *testing.T) {
+	t.Run("setup", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{silentIn: "setup"}, "") })
+	t.Run("check", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{silentIn: "check"}, "setup") })
+}
+
+func testCheckJobLosesContact(t *testing.T, runner admissionRunner, released string) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
-		runner := &admissionRunner{h: h, silentIn: "check"}
-		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		runner := runner
+		runner.h = h
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, &runner)
 		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
 		if _, verdict := h.api.result(); verdict || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
-			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != "setup" {
+			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != released {
 			t.Fatalf("verdict=%t, began %v, %+v", verdict, runner.released, r)
 		}
 	})
