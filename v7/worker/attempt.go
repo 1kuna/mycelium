@@ -421,6 +421,21 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		spec.Background = spec.Background || ownerHere
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+		if a.launch.CheckOnly { // the check is this job's command
+			spec.Record = func(contract.Custody) error {
+				if err := w.admitStart(a); err != nil {
+					return err
+				}
+				return w.stillInContact()
+			}
+			spec.StartBefore = w.contactEnds
+			spec.AuthorizeStart = func(handoff func() error) error {
+				if err := w.awaitContact(a.launchCtx, a.ref); err != nil {
+					return err
+				}
+				return handoff()
+			}
+		}
 		return w.trackSupervisor(a, spec)
 	}
 	if a.launch.NoRetainedData {
@@ -735,6 +750,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
+			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost {
+				return w.refuse(a, lost, err), nil // the check never began, so it has no verdict
+			}
 			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				if l.CheckOnly {
 					return w.checked(a, began, err), nil
@@ -847,7 +865,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if l.StartBy != nil && !w.clock.Now().Before(*l.StartBy) {
 			return startDeadlineExceeded
 		}
-		return nil
+		// The write can outlast contact. Waiting here would hold startMu, which
+		// the check-in loop takes to upgrade, so hand the start back instead.
+		return w.stillInContact()
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
@@ -865,6 +885,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// An upgrade can proceed while a supervisor prepares. Hold the launch
 	// lock only while recording custody and giving the supervisor authority.
 	spec.AuthorizeStart = func(handoff func() error) error {
+		if err := w.awaitContact(startCtx, a.ref); err != nil {
+			return err
+		}
 		w.startMu.Lock()
 		defer w.startMu.Unlock()
 		if w.leavingLocked() {
@@ -878,6 +901,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		return handoff()
 	}
+	spec.StartBefore = w.contactEnds
 	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
@@ -1365,6 +1389,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	}
 	w.mu.Unlock()
+	w.recordStop(a)
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -1374,11 +1399,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	a.phase = contract.PhaseExited
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
-	var stop *stopReq
-	if a.stop != nil {
-		copy := *a.stop
-		stop = &copy
-	}
+	stop := a.rec.Stopped
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.RAMRetry
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
@@ -1422,15 +1443,10 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
-	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault != nil:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, pipelineFault
-		if pipelineFault.Headroom(nil) != nil {
-			res.Outcome = contract.OutcomeHostFault
-		}
 	case stop != nil:
-		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
-		if stop.cause == contract.StopMemory {
+		res.Outcome, res.Cause = stop.Outcome, stop.Cause
+		res.StopKind, res.MemoryAtStop = stop.Kind, stop.Memory
+		if stop.Kind == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
 	case exit.MemoryLimitHit:
@@ -1497,6 +1513,32 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	return &res
+}
+
+// recordStop writes down what the stop makes of this exit before anything
+// waits on the queue or lets the worker go, so the next worker settles the
+// same exit the same way. Without it a job that saved and exited 0 would
+// count as finished, and one that was killed as failed.
+func (w *worker) recordStop(a *attempt) {
+	w.lockRecord(a)
+	defer w.mu.Unlock()
+	if a.stop == nil || a.rec.Stopped != nil {
+		return
+	}
+	s := &stopped{Kind: a.stop.cause, Memory: a.stop.reading}
+	s.Outcome, s.Cause = a.stop.outcome(peaks(a.reading, a.launch.Expected))
+	if fault := a.pipelineFault; fault != nil && s.Kind == contract.StopPipeline {
+		s.Outcome, s.Cause = contract.OutcomeJobFault, fault
+		if fault.Headroom(nil) != nil {
+			s.Outcome = contract.OutcomeHostFault
+		}
+	}
+	rec := a.rec
+	rec.Stopped = s
+	if err := w.writeRecordLocked(a, rec); err != nil {
+		log.Printf("worker: %v: record stop: %v", a.ref, err)
+	}
+	a.rec.Stopped = s
 }
 
 // publishFinal publishes the save the job made on its way out, after exit

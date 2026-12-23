@@ -11,6 +11,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -121,7 +122,12 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	return nil
 }
 
+// Bubblewrap's child waits for its parent before it asks to die with it.
+// Killing only the parent in between leaves the child waiting for good, with
+// our output pipe and the view's lease open. So a cancel kills both.
 func runOverlayCommand(ctx context.Context, cmd *exec.Cmd) error {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		return ctx.Err()
