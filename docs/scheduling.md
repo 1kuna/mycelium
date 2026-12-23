@@ -147,9 +147,17 @@ comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
 
 When two jobs share a unified CUDA device, the worker needs enough RAM
-immediately free at launch. The planner keeps that room available while a
+immediately free at launch. File cache the worker filled itself counts,
+because on Linux the worker gives it back and reads memory again before it
+starts the command. Other programs' cache doesn't count. If the room still isn't
+there, the job waits a minute or more before that computer tries again, and
+loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
+
+While programs on such a machine stall on memory, a CPU job starts only if it
+fits in RAM nothing uses, not even file cache. GPU jobs wait until the
+stall has passed. At the RAM reserve nothing new starts.
 
 ## Usage and idle time
 

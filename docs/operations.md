@@ -741,6 +741,7 @@ If a grant returns with `reservation_superseded`, check the refusal reason
 in the attempt or worker log. It distinguishes a missing memory reading,
 the RAM reserve, and reservations that no longer fit, and the worker log
 records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
+`cache_not_freed` means the worker gave back its own file cache for one and still lacked room.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
@@ -1968,10 +1969,10 @@ CPU weight or nice 19. CPU lending follows the
 OS scheduler and any installed slice.
 
 Admission keeps the larger of the installed and interactive reserves free.
-The queue subtracts it once from physical RAM, accounts for owner usage and
+The queue subtracts it once from physical RAM, accounts for memory in use and
 job commitments, and caps lending at any installed slice. For example, a
 4 GiB slice can still lend 4 GiB with a 12 GiB reserve when physical room
-permits. A profile that leaves zero capacity above the recorded owner peak
+permits. A profile that leaves zero capacity
 is refused. An owner burst can delay a start.
 Shared hosts build environments inside each grant and follow the
 [no-retained-data policy](files.md#ephemeral-worker-data).

@@ -1454,7 +1454,7 @@ func TestAnOwnersMemoryIsNotWaitedForForEver(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("laptop", 8, 16, "linux"))
 	pl := &w.machines[0].Sample.Pools[0]
-	pl.OwnersPeakBytes, pl.FreeBytes = 6*gb, 10*gb
+	pl.FreeBytes = 10 * gb
 	busy := work("busy", 9*time.Hour, 1, 8, "linux")
 	busy.v.Resumable, busy.v.Variants[0].FirstRunHost = true, busy.ram
 	w.submit(busy)
@@ -1607,5 +1607,327 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	pl := New().Plan(w.snapshot())
 	if len(pl.Stops) != 0 || len(pl.Starts) != 1 || pl.Starts[0].Job != "prod" {
 		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
+	}
+}
+
+// chain is one recording of a production batch: its steps run one after the
+// other, three on a card and the last on processors.
+type chain struct {
+	at, due time.Duration // submitted, and its deadline after everyone's
+	steps   [4]time.Duration
+}
+
+// A real batch on two cards, with the times its steps held them, in the
+// order its deadlines give.
+var batch = []chain{
+	{5400 * time.Millisecond, 0, [4]time.Duration{275 * time.Second, 490 * time.Second, 306 * time.Second, 12 * time.Second}},
+	{4 * time.Second, 1 * time.Millisecond, [4]time.Duration{199 * time.Second, 269 * time.Second, 178 * time.Second, 4 * time.Second}},
+	{100 * time.Millisecond, 163 * time.Millisecond, [4]time.Duration{157 * time.Second, 278 * time.Second, 121 * time.Second, 8 * time.Second}},
+	{0, 449 * time.Millisecond, [4]time.Duration{151 * time.Second, 209 * time.Second, 223 * time.Second, 15 * time.Second}},
+	{time.Second, 506 * time.Millisecond, [4]time.Duration{141 * time.Second, 218 * time.Second, 297 * time.Second, 29 * time.Second}},
+}
+
+// replay runs chains on two cards. The queue hears that a step's processes
+// are gone, and accepts its result settle later. It returns when each chain
+// was done, how long steps waited after the one before them, and how long
+// cards stood empty although there was a step to run.
+func replay(t *testing.T, planner contract.Planner, chains []chain, settle time.Duration, fails int) (done []time.Duration, worst, idle time.Duration) {
+	w := newWorld(box("a", 24, 96, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32)))
+	id := func(c, k int) string { return fmt.Sprintf("c%d-%d", c, k) }
+	events := []time.Time{}
+	soon := func(d ...time.Duration) {
+		for _, d := range d {
+			events = append(events, w.now.Add(d))
+		}
+	}
+	for c := range chains {
+		soon(chains[c].at)
+	}
+	ends, gone, ready := map[string]time.Time{}, map[string]time.Time{"": t0}, map[string]time.Time{}
+	done = make([]time.Duration, len(chains))
+	free := map[string]time.Time{"xpu:0": t0, "xpu:1": t0}
+	in := 0
+	for steps := 0; len(events) > 0; steps++ {
+		slices.SortFunc(events, time.Time.Compare)
+		w.now, events = events[0], events[1:]
+		for c, x := range chains {
+			if w.now.Sub(t0) < x.at || w.jobs[id(c, 0)] != nil {
+				continue
+			}
+			in++
+			for k, run := range x.steps {
+				j := work(id(c, k), run, 0.8, 7, "linux")
+				if k < 3 {
+					onGPU(j, "xpu", 31)
+					j.v.Variants[0].Exclusive = true
+				}
+				by := t0.Add(24*time.Hour + x.due)
+				j.v.Class, j.v.Stage, j.v.Deadline, j.v.Ready = "production", k, &by, k == 0
+				if k > 0 {
+					j.v.Upstream = id(c, k-1)
+				}
+				w.submit(j)
+				w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: j.cores, SaveTime: contract.Unknown}
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, j.card}
+			}
+		}
+		for c := range chains {
+			for k := range 4 {
+				j := w.jobs[id(c, k)]
+				if j == nil || j.on == nil {
+					continue
+				}
+				switch at := gone[id(c, k)]; {
+				case at.IsZero() && !w.now.Before(ends[id(c, k)]):
+					gone[id(c, k)] = w.now
+					j.on.Exited, j.on.ExitedAt = true, w.now
+					j.ram, j.card, j.cores = 0, 0, 0
+					for _, d := range j.on.Devices {
+						free[d] = w.now
+					}
+					soon(settle, settle+time.Second, 5*time.Second+time.Millisecond) // the last once nobody waits for it any more
+				case !at.IsZero() && !w.now.Before(at.Add(settle)):
+					j.ended, j.on = true, nil
+					done[c] = w.now.Sub(t0)
+					if k < 3 && c != fails {
+						w.jobs[id(c, k+1)].v.Ready, ready[id(c, k+1)] = true, w.now
+					} else if k < 3 { // nothing follows a step that failed
+						for _, id := range []string{id(c, 1), id(c, 2), id(c, 3)} {
+							w.jobs[id].ended = true
+						}
+					}
+				}
+			}
+		}
+		s := w.snapshot()
+		for i := range s.Machines[0].Sample.Attempts {
+			if r := &s.Machines[0].Sample.Attempts[i]; !gone[r.Ref.Job].IsZero() {
+				r.Incomplete = true
+			}
+		}
+		s.Machines[0].Sample.Attempts = slices.DeleteFunc(s.Machines[0].Sample.Attempts, func(r contract.AttemptReading) bool { return r.Incomplete })
+		pl := planner.Plan(s)
+		s.Machines[0].Running = slices.DeleteFunc(s.Machines[0].Running, func(a contract.RunningAttempt) bool { return a.Exited }) // they take nothing any more
+		mustHold(t, s, pl)
+		w.obey(pl)
+		for id, j := range w.jobs {
+			j.v.Opening = pl.Openings[id]
+		}
+		for _, st := range pl.Starts {
+			ends[st.Job] = w.now.Add(w.jobs[st.Job].run[0])
+			soon(w.jobs[st.Job].run[0])
+			if at, ok := ready[st.Job]; ok {
+				worst = max(worst, w.now.Sub(at))
+			}
+			for _, d := range st.Devices {
+				if in == len(chains) { // empty since it was free and this step's turn had come
+					idle += w.now.Sub(later(free[d], gone[w.jobs[st.Job].v.Upstream]))
+				}
+			}
+		}
+		if steps > 5000 {
+			t.Fatal("the batch never ends")
+		}
+	}
+	for id, j := range w.jobs {
+		if !j.ended {
+			t.Fatalf("%s never ran", id)
+		}
+	}
+	return done, worst, idle
+}
+
+// A project's work that has begun is finished before more of it starts, and
+// the card is kept for the next step only while the last result is accepted.
+func TestBegunWorkIsFinishedFirst(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name        string
+		settle      time.Duration
+		fails       int
+		waits, idle time.Duration // most a step may wait, and a card may stand empty in all
+	}{
+		{"as it was", 600 * time.Millisecond, -1, time.Second, 9 * time.Second},
+		{"a step fails, so nothing follows it", 600 * time.Millisecond, 3, time.Second, 9 * time.Second},
+		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 0},
+	} {
+		done, worst, idle := replay(t, New(), batch, c.settle, c.fails)
+		before, waited, unused := replay(t, plan.New(), batch, c.settle, c.fails)
+		t.Logf("%s: chains done at %v, longest wait for a next step %v, cards empty %v; today's planner: %v, %v, %v", c.name, done, worst, idle, before, waited, unused)
+		if c.idle == 0 { // nothing can follow at once, so new work goes ahead: no more than a check-in is lost each time
+			c.idle = unused + 15*6*time.Second
+		}
+		if worst > c.waits || idle > c.idle {
+			t.Errorf("%s: a next step waited %v (at most %v) and cards stood empty for %v (at most %v)", c.name, worst, c.waits, idle, c.idle)
+		}
+	}
+}
+
+// What is kept for a next step is kept from work behind it only, and not for long.
+func TestANextStepKeepsItsPlace(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		change func(ended *contract.RunningAttempt, other *contract.JobView)
+		starts bool
+	}{
+		{"new work of the same rank", func(*contract.RunningAttempt, *contract.JobView) {}, false},
+		{"its room was due", func(_ *contract.RunningAttempt, o *contract.JobView) {
+			o.Opening = &contract.Opening{Since: t0, By: t0, Machine: "a", Devices: []string{"xpu:0"}}
+		}, false},
+		{"higher rank", func(_ *contract.RunningAttempt, o *contract.JobView) { o.Priority = "urgent" }, true},
+		{"a project that has had less", func(_ *contract.RunningAttempt, o *contract.JobView) { o.Project = "other" }, true},
+		{"the result is late", func(a *contract.RunningAttempt, _ *contract.JobView) { a.ExitedAt = a.ExitedAt.Add(-time.Minute) }, true},
+		{"the step was stopped", func(a *contract.RunningAttempt, _ *contract.JobView) { a.Stopping = true }, true},
+	} {
+		w := newWorld(box("a", 8, 32, "linux", gpu("xpu:0", "xpu", 32)))
+		first, next, other := onGPU(work("first", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("next", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("other", time.Hour, 1, 4, "linux"), "xpu", 31)
+		for _, j := range []*truth{first, next, other} {
+			j.v.Class, j.v.Variants[0].Exclusive, j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = "production", true, j.ram, j.card
+		}
+		next.v.Ready, next.v.Upstream, next.v.Stage = false, "first", 1
+		w.usage["p"] = 100
+		w.submit(first)
+		w.step(t, time.Minute)
+		w.submit(next, other)
+		first.ram, first.card, first.cores = 0, 0, 0
+		first.on.Exited, first.on.ExitedAt = true, w.now
+		c.change(first.on, &other.v)
+		s := w.snapshot()
+		s.Machines[0].Sample.Attempts = nil
+		pl := New().Plan(s)
+		if started := len(pl.Starts) > 0; started != c.starts || started && pl.Starts[0].Job != "other" {
+			t.Errorf("%s: starts %+v, want other to start: %t", c.name, pl.Starts, c.starts)
+		}
+	}
+}
+
+// The next step goes ahead of its own project's due work only while no other
+// project has had less: else each step would put off that project's turn.
+func TestBegunWorkLeavesOthersTheirTurn(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		used float64 // by the other project; this one has used 100
+		want string
+	}{{200, "next"}, {0, "due"}} {
+		w := newWorld(box("a", 8, 32, "linux", gpu("xpu:0", "xpu", 32)))
+		next, due, other := onGPU(work("next", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("due", time.Hour, 1, 4, "linux"), "xpu", 31), onGPU(work("other", time.Hour, 1, 4, "linux"), "xpu", 31)
+		for _, j := range []*truth{next, due, other} {
+			j.v.Class, j.v.Variants[0].Exclusive, j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = "production", true, j.ram, j.card
+		}
+		next.v.Stage, other.v.Project = 1, "other"
+		due.v.Opening = &contract.Opening{Since: t0, By: t0, Machine: "a", Devices: []string{"xpu:0"}}
+		w.usage["p"], w.usage["other"] = 100, c.used
+		w.submit(next, due, other)
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 || pl.Starts[0].Job != c.want {
+			t.Errorf("the other project has used %v: starts %+v, want %s", c.used, pl.Starts, c.want)
+		}
+	}
+}
+
+// CUDA has failed to allocate over file cache the kernel counted as free, so
+// jobs share a unified card only within RAM that is free, or that the worker
+// can free before the launch.
+func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes = 4 * gb
+	w := newWorld(m)
+	job := func(id, class string, need uint64) *truth {
+		j := onGPU(work(id, time.Hour, 1, need, "linux"), "cuda", 0)
+		j.v.Class = class
+		j.v.Variants[0].FirstRunHost = need * gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+		return j
+	}
+	service, next := job("service", "interactive", 47), job("next", "experiment", 50)
+	w.submit(service)
+	if pl := w.step(t, time.Minute); len(pl.Starts) != 1 {
+		t.Fatalf("the service did not start: %+v", pl.Reasons)
+	}
+	w.submit(next)
+	// 74 GiB is available beside the service: 13 free, 61 file cache.
+	ram.ReclaimableBytes = 61 * gb
+	pl := New().Plan(w.snapshot())
+	mustHold(t, w.snapshot(), pl)
+	why := pl.Reasons["next"]
+	if len(pl.Starts) != 0 || why.Code != contract.ReasonWaitingForRoom || why.By != nil {
+		t.Fatalf("a service that never ends leaves 9 GiB free at once: starts %+v, reason %+v", pl.Starts, why)
+	}
+	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache", "held by service"} {
+		if !strings.Contains(why.Detail, text) {
+			t.Errorf("%q does not say %q", why.Detail, text)
+		}
+	}
+	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
+		ram.ReleasableBytes = own * gb
+		s := w.snapshot()
+		pl := New().Plan(s)
+		mustHold(t, s, pl)
+		if len(pl.Starts) != starts {
+			t.Errorf("%d GiB of the cache is the worker's own: %d starts, want %d: %+v", own, len(pl.Starts), starts, pl.Reasons)
+		}
+	}
+}
+
+// A memory stall says nothing about how much RAM is free, so work that fits in
+// what nothing uses starts through it. The rest, and all work for a unified
+// CUDA card, waits it out, and a real shortage holds everything.
+func TestStallHoldsOnlyWhatWouldAddToIt(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	for _, tc := range []struct {
+		name        string
+		free, cache uint64 // available, and how much of that is file cache
+		ram         uint64
+		card, sized bool
+		starts      bool
+	}{
+		{"small", 60, 40, 2, false, true, true},
+		{"all of what is wholly free", 60, 40, 16, false, true, true},
+		{"needs cache freed", 60, 40, 17, false, true, false},
+		{"unified CUDA", 60, 40, 2, true, true, false},
+		{"small at the reserve", 4, 3, 1, false, true, false},
+		{"unknown size", 60, 40, 0, false, false, true},
+		{"unknown size, little wholly free", 60, 54, 0, false, false, false},
+		{"nothing says what is wholly free", 60, 0, 2, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 20, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			ram := &m.Sample.Pools[0]
+			ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.ReserveBytes, ram.Pressure = tc.free*gb, tc.cache*gb, tc.cache*gb, 4*gb, true
+			w := newWorld(m)
+			j := work("next", time.Second, 1, tc.ram, "linux")
+			if tc.card {
+				onGPU(j, "cuda", 0)
+			}
+			if tc.sized {
+				j.v.Variants[0].FirstRunHost = tc.ram * gb
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{tc.ram * gb, 0}
+			}
+			w.submit(j)
+			for i := range 9 { // jobs that ran before used 10 GiB
+				past := work(fmt.Sprint("past", i), time.Minute, 1, 10, "linux")
+				past.ended = true
+				w.peaks[fmt.Sprint(past.v.Work, "/", contract.VariantKey(past.v.Variants[0]))] = [2]uint64{10 * gb, 0}
+				w.submit(past)
+			}
+			s := w.snapshot()
+			pl := New().Plan(s)
+			mustHold(t, s, pl)
+			if (len(pl.Starts) == 1) != tc.starts {
+				t.Fatalf("%d starts, want it to start: %t; reason %+v", len(pl.Starts), tc.starts, pl.Reasons["next"])
+			}
+			s.Machines[0].Sample.Pools[0].Pressure = false
+			if pl := New().Plan(s); tc.free > 4 && len(pl.Starts) != 1 {
+				t.Fatalf("still held once the stall has passed: %+v", pl.Reasons["next"])
+			}
+		})
 	}
 }

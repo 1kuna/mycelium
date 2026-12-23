@@ -69,6 +69,7 @@ type attempt struct {
 	refusedSequence uint64
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
+	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
 	lends           bool          // this machine takes part in what NodeConfig.Commands turns on
 	stays           string        // why its last save failed for good: it can't leave this machine
@@ -354,8 +355,6 @@ func (w *worker) startLocked(l contract.Launch) {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
 	}
 	a := w.newAttempt(l, rec)
-	w.owners.generation++
-	w.owners.paired = false
 	w.attempts[l.Ref] = a
 	w.wg.Add(1)
 	if !ok {
@@ -491,6 +490,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			spec.Background = true
 			spec.MemoryLimit = a.launch.MemoryLimit
 		}
+		w.freeRoom(a.launchCtx, a)
 		spec.Background = spec.Background || ownerHere
 		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 		if a.launch.CheckOnly { // the check is this job's command
@@ -984,6 +984,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return handoff()
 	}
 	spec.StartBefore = w.contactEnds
+	w.freeRoom(startCtx, a)
 	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
@@ -1330,12 +1331,83 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 	a.refusedSequence = w.sample.Sequence
 	cause := contract.ErrLaunchRAM.Cause
 	cause.Reason = reason
+	if a.freedCache {
+		cause.DetailCode = contract.DetailCacheNotFreed
+		cause.Reason += " after the worker freed its own file cache"
+	}
 	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
 }
 
+// freeRoom gives back the worker's own file cache when a shared CUDA launch
+// needs that RAM. CUDA has failed to allocate over cache the kernel counted
+// as available (#3788), so admitStart then judges only what a new reading
+// shows free.
+func (w *worker) freeRoom(ctx context.Context, a *attempt) {
+	runner, ok := w.cfg.Runner.(interface {
+		FreeCache(context.Context, uint64) error
+	})
+	if !ok || !w.sharedCUDA(a) {
+		return
+	}
+	need := func() (short, cache uint64) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for _, pl := range w.sample.Pools {
+			if pl.Name == "ram" {
+				cache = pl.ReleasableBytes
+			}
+		}
+		mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
+		return plan.LaunchShortfall(&mv, a.launch.Devices), cache
+	}
+	short, cache := need()
+	// Cache that refills while it is freed can't keep the launch here: it
+	// stops once it has freed as much as there was.
+	for left := cache; short > 0 && short <= min(cache, left) && ctx.Err() == nil; {
+		w.mu.Lock()
+		a.freedCache = true
+		w.mu.Unlock()
+		began, asked := w.clock.Now(), short
+		err := runner.FreeCache(ctx, asked)
+		left -= asked
+		w.readMemory(ctx)
+		short, cache = need()
+		log.Printf("worker: %v: asked for %d bytes of its own file cache back for a shared CUDA launch in %s: still_short_bytes=%d error=%v",
+			a.ref, asked, w.clock.Now().Sub(began).Round(time.Millisecond), short, err)
+		if err != nil { // the kernel keeps the rest: admitStart hands the grant back
+			return
+		}
+	}
+}
+
+// readMemory waits for a reading that began after the call.
+func (w *worker) readMemory(ctx context.Context) {
+	w.mu.Lock()
+	last := w.sample.Sequence
+	w.mu.Unlock()
+	for ctx.Err() == nil {
+		w.observe(ctx, false)
+		w.mu.Lock()
+		read := w.sample.Sequence != last
+		w.mu.Unlock()
+		if read {
+			return
+		}
+		select { // another launch is between its reading and its process
+		case <-w.clock.After(firstPeriod):
+		case <-ctx.Done():
+		}
+	}
+}
+
 // memoryViewLocked charges a reading with every grant this worker holds, for
-// the planner's accounting. The caller holds w.mu.
+// the planner's accounting. Cache the worker could still free counts as in
+// use: a launch needs what is free now. The caller holds w.mu.
 func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
+	s.Pools = slices.Clone(s.Pools)
+	for i := range s.Pools {
+		s.Pools[i].ReleasableBytes = 0
+	}
 	mv := contract.MachineView{Sample: s, Inventory: w.inventory, BuildRAM: w.cleanupRAMLocked()}
 	for ref, held := range w.attempts {
 		if !held.holdsResources() {

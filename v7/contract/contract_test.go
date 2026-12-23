@@ -83,7 +83,8 @@ func TestReasonInvariant(t *testing.T) {
 		ok bool
 	}{
 		{Reason{Code: ReasonWaitingForRoom, Owner: OwnerMycelium, Clears: "room frees", By: &by}, true},
-		{Reason{Code: ReasonWaitingForRoom, Owner: OwnerMycelium, Clears: "room frees"}, false},
+		{Reason{Code: ReasonWaitingForRoom, Owner: OwnerMycelium, Clears: "room frees"}, true}, // nobody can say when
+		{Reason{Code: ReasonReleasing, Owner: OwnerMycelium, Clears: "it has left"}, false},
 		{Reason{Code: ReasonPaused, Owner: OwnerYou, Clears: "resumed", Next: "myce resume ID"}, true},
 		{Reason{Code: ReasonPaused, Owner: OwnerMycelium, Clears: "resumed", By: &by}, false},
 		{Reason{Code: ReasonCantRunAnywhere, Owner: OwnerYou, Clears: "a variant fits", Next: "add a variant", Machine: "m1"}, false},

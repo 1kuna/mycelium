@@ -195,6 +195,7 @@ type Attempt struct {
 	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
 	Phase             contract.AttemptPhase        `json:"phase,omitempty"`
+	ExitedAt          time.Time                    `json:"exited_at,omitzero"` // the queue heard that its processes are gone
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
 	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
 	Stop              *StopOrder                   `json:"stop,omitempty"`

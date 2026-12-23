@@ -270,18 +270,20 @@ type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
 	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+	// The part of ReclaimableBytes that is the worker's own file cache. The
+	// worker frees what a shared CUDA launch needs of it before the launch.
+	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
-	Name            string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes   uint64 `json:"capacity_bytes"`
-	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
-	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
-	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
-	Pressure        bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
-	OSWarning       bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
-	LegacyDiscount  bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
+	Name           string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes  uint64 `json:"capacity_bytes"`
+	FreeBytes      uint64 `json:"free_bytes"`           // raw available memory
+	ReserveBytes   uint64 `json:"reserve_bytes"`        // ruled RAM reserve
+	Pressure       bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning      bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	LegacyDiscount bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -299,6 +301,13 @@ func (p *Pool) UnmarshalJSON(data []byte) error {
 	*p = Pool(decoded.pool)
 	p.LegacyDiscount = decoded.Discount != nil
 	return nil
+}
+
+// OthersCache is the part of FreeBytes that is file cache the worker cannot
+// give back. Only RAM outside it can be made free at once.
+func (p Pool) OthersCache() uint64 {
+	cache := min(p.ReclaimableBytes, p.FreeBytes)
+	return cache - min(cache, p.ReleasableBytes)
 }
 
 // AtReserve reports that the measured RAM is at or below the reserve.
@@ -327,8 +336,8 @@ func (s Sample) RAMEvidence(room uint64, attempts int) string {
 	if i := slices.IndexFunc(s.Pools, func(p Pool) bool { return p.Name == "ram" }); i >= 0 {
 		ram = s.Pools[i]
 	}
-	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
-		ram.FreeBytes, ram.ReclaimableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
+	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d releasable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
+		ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
 }
 
 // AdmissionReserve protects a burst of interactive use without moving the
@@ -348,22 +357,20 @@ func (p Pool) BlocksStart() bool {
 	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
-// AdmissionCapacity is the hardware and owner limit before live usage.
-func (p Pool) AdmissionCapacity() uint64 {
-	return p.limit(p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve()))
+// Stalled reports a memory stall on a machine that also measured how much RAM
+// is wholly free. The kernel stalls to free cache or join pages too, so the
+// stall alone is no shortage. Where nothing measured that, BlocksStart decides.
+func (p Pool) Stalled() bool {
+	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
 }
 
-func (p Pool) limit(bytes uint64) uint64 {
-	if p.SliceBytes > 0 {
-		return min(bytes, p.SliceBytes)
-	}
-	return bytes
-}
-
-// Ceiling is the absolute admission ceiling before this fleet's commitments.
+// Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
 func (p Pool) Ceiling() uint64 {
-	afterReserve := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
-	return p.limit(afterReserve - min(afterReserve, p.OwnersPeakBytes))
+	most := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
+	if p.SliceBytes > 0 {
+		return min(most, p.SliceBytes)
+	}
+	return most
 }
 
 // MemoryCharge is R1's commitment and its portion not already reflected in
@@ -1157,6 +1164,7 @@ type RunningAttempt struct {
 	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
+	ExitedAt           time.Time         `json:",omitzero"`  // when it reported that; its result is accepted a moment later
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
@@ -1237,7 +1245,7 @@ type JobView struct {
 	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
 	State         JobState
 	Ready         bool   // dependencies accepted; false => ReasonUpstream
-	Upstream      string // the producer job while not Ready
+	Upstream      string // the producer job while not Ready: of one split into pieces, the last piece still to come
 	Queued        time.Time
 	Deadline      *time.Time
 	StartBy       *time.Time

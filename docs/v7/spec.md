@@ -322,7 +322,7 @@ built whole. What package `plan` must do:
     deterministically, the job fails with one finding and one action.
 11. **Memory** follows the [v7 memory model](memory-model.md) and
     [v7 scheduling model](scheduling-model.md), applying memory v2 (MY-60) with
-    one ruled RAM reserve, measured owners' peak, sibling memory learning, and
+    one ruled RAM reserve, sibling memory learning, and
     memory-based card placement
     ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each
     attempt has an expected peak E in each pool it uses. The planner applies
@@ -1292,7 +1292,7 @@ runner hides each of them behind a kernel boundary and keeps only the
 worker's own state root and the attempt's grants open (MY-23). `probe`: inventory (OS, arch, CPUs,
 RAM, chassis, devices per platform: NVML or `nvidia-smi` for CUDA, Level Zero
 or sysfs for XPU, Metal through the system profiler; fingerprints), live
-samples (pools with the RAM reserve and owners' peak, free CPUs, disk volumes and
+samples (pools with the RAM reserve, free CPUs, disk volumes and
 floors), owner presence and signals (macOS idle time, sleep and wake, power
 and thermal; Linux equivalents where they exist), shared-host pressure, and
 `Fake` inventory for `myce dev`.

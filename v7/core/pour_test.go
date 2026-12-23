@@ -276,6 +276,45 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	})
 }
 
+// The queue hears that a step has ended before it accepts the result. The
+// step after it still gets the room, ahead of work nobody has begun, also when
+// it waits for a job split into pieces.
+func TestPourStartsTheNextStepFirst(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		r.blobs.add(ref(1))
+		w := r.station("worker")
+		w.report(t)
+		first := spec("first")
+		first.Needs.CPUCores = 8
+		first.Outputs = map[string]string{"out": "out"}
+		first.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "only"}}}
+		begun := r.queue(t, first)
+		r.plan(t)
+		run := w.start(t)
+		w.report(t, running(run))
+		other, next := spec("other"), spec("next")
+		other.Needs.CPUCores, next.Needs.CPUCores = 8, 8
+		next.After = &contract.PieceDependency{Job: begun.ID, Outputs: map[string]string{"in": "only/out"}}
+		r.queue(t, other)
+		id := r.queue(t, next).ID
+		ended := running(run)
+		ended.Phase = contract.PhaseExited
+		w.report(t, ended)
+		r.plan(t)
+		if d := find(w.exchange(t, ended), contract.ActStart); d != nil {
+			t.Fatalf("%s started while the next step's turn was coming", d.Ref.Job)
+		}
+		exit := 0
+		w.finish(t, contract.AttemptResult{Ref: run, Released: true, Success: true, ExitCode: &exit, Run: 60e9, Outputs: contract.FileManifest{"out": ref(1)}})
+		w.report(t)
+		r.plan(t)
+		if d := w.start(t); d.Job != id {
+			t.Fatalf("%s started, want the next step", d.Job)
+		}
+	})
+}
+
 // A chat model's preview comes from the planner that would place it. Today's
 // planner keeps a machine to itself for work nobody has sized, and would say
 // that this one has no room.

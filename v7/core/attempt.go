@@ -284,7 +284,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, cause.Reason)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
+			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason)
+		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
 			// scheduler handle that case until the next busy heartbeat.
