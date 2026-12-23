@@ -262,8 +262,23 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
+	if token == "" && prev.Queue == "" {
+		// A new hub makes its own token, and a worker on the hub reads it there.
+		if role == "queue" {
+			token = rand.Text()
+		} else {
+			hub := l
+			hub.Role = "queue"
+			installed, err := readPrevious(hub.Config())
+			if err != nil {
+				return err
+			}
+			token, _ = installed.authority()
+			queue = cmpOr(queue, installed.Queue)
+		}
+	}
 	if token == "" {
-		return errors.New("install needs the fleet token in MYCE_TOKEN (or join with an invite line from myce invite)")
+		return errors.New("install needs the hub's token in MYCE_TOKEN (or join with an invite line from myce invite)")
 	}
 	if role == "queue" {
 		queue, pin = "http://"+n.Listen, ""

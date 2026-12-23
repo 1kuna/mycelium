@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Native checks. Fleet quick and the release script supply their selections;
-# CI runs release-linux for every package's Linux-only tests.
+# Native checks. Fleet quick supplies its selection. CI runs the release
+# modes, and a deploy reads their result for the commit it ships. The
+# deploy itself runs release-real-mac, which hosted runners can't.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full|release [PACKAGE...]|release-linux]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
+  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-envelope NAME | release-real-mac | release-linux' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -18,7 +20,9 @@ case "$mode" in
     fi
     ;;
   full) [[ $# == 1 ]] || usage ;;
-  release) shift ;;
+  release) shift; [[ $# -gt 0 ]] || usage ;;
+  release-envelope) [[ $# == 2 ]] || usage ;;
+  release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
   release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
 esac
@@ -52,40 +56,42 @@ fi
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  # Core alone takes minutes. Leave room for a busy signing Mac.
   # A caller's later -timeout wins.
   go test -json -count=1 -vet=off -timeout=30m ${test_io[@]+"${test_io[@]}"} "$@"
 }
+test_output() {
+  # CI installs what the tests need, so a skip there must be a known one.
+  python3 scripts/gate-test-output.py ${CI:+--expected-skips scripts/gate-expected-skips.txt} "$@"
+}
 release_linux_tests() {
-  # The signer already ran the common tests, including bulk load checks.
+  # The macOS jobs run the common tests.
   # Run only the tests from the additional files selected for Linux.
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -p=1 -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-files "$2"
 }
 if [[ $mode == release ]]; then
-  go vet ./...
-  # Keep the core envelopes away from other packages.
-  # Give each command acceptance suite its own Go package timeout.
-  # Require a passing test in each invocation, including the remaining core tests.
-  packages=()
-  for package in "$@"; do
-    if [[ $package == ./v7/core ]]; then
-      release_tests -p=1 -tags=demand_release -parallel=2 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
-      suites=(TestCommandJobFanout TestCommandJobHistory TestCommandDifferential)
-      for suite in "${suites[@]}"; do
-        release_tests -run "^$suite$" "$package" | python3 scripts/gate-test-output.py "$package"
-      done
-      names=$(IFS='|'; echo "${suites[*]}")
-      release_tests -skip "^($names)$" "$package" | python3 scripts/gate-test-output.py "$package"
-    else
-      packages+=("$package")
-    fi
-  done
-  if (( ${#packages[@]} )); then
-    release_tests -p=4 "${packages[@]}" | python3 scripts/gate-test-output.py "${packages[@]}"
+  if [[ ${1:-} == --shard ]]; then
+    # Deal one package's tests across N machines. Listing them means a new,
+    # renamed or deleted test needs no change here.
+    [[ $# == 3 && $2 =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || usage
+    go test -vet=off -list '^Test' "$3" > "$scratch/tests"
+    names=$(awk -v i="${2%/*}" -v n="${2#*/}" '/^Test/ && ++seen % n == i % n' "$scratch/tests" | paste -sd '|' -)
+    release_tests -run "^($names)$" "$3" | test_output "$3"
+  else
+    go vet ./...
+    release_tests "$@" | test_output "$@"
   fi
+  exit 0
+fi
+if [[ $mode == release-real-mac ]]; then
+  packages=$(python3 scripts/gate-related.py --release | python3 -c 'import json, sys; print(*json.load(sys.stdin)["real_mac"])')
+  release_tests $packages | test_output $packages
+  exit 0
+fi
+if [[ $mode == release-envelope ]]; then
+  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | test_output ./v7/core
   exit 0
 fi
 if [[ $mode == release-linux ]]; then

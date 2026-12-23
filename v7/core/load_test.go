@@ -51,6 +51,7 @@ func seed(t *testing.T, path string, finished, live int) {
 }
 
 func TestLoadMemberReads(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	// An unscoped scan still visits more jobs than any read budget below.
 	const jobsPerState = 128
@@ -140,6 +141,7 @@ func TestLoadMemberReads(t *testing.T) {
 
 // Check-in updates the control image before retention enters the writer.
 func TestLoadExpiryTurn(t *testing.T) {
+	t.Parallel()
 	e, event := checkDetachedSharedInput(t, false)
 	must(t, e.primePlanner(t.Context(), 2))
 	must(t, e.ensureRetention(t.Context()))
@@ -284,6 +286,7 @@ func checkinsDuring(e *env, what string, work func() error) {
 // rows for them under the queue lock, so many partly finished fan-outs never
 // hold check-ins up (#2853 blocker 7).
 func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.Close()
 	db, err := store.Open(e.cfg.DB, e.clock)

@@ -26,7 +26,7 @@ type host interface {
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)
-	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
+	devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, error)
 }
 
 // usage is what a tree holds and has used so far.
@@ -240,11 +240,20 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 	return readings
 }
 
+// deviceUsage is a tree's memory per Device.ID and a counter that moves
+// whenever its devices compute. metered is false without such a counter for
+// each one.
+type deviceUsage struct {
+	memory  map[string]uint64
+	work    uint64
+	metered bool
+}
+
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
-	var dev map[string]uint64
+	var dev deviceUsage
 	var derr error
 	if perr == nil {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
@@ -254,9 +263,9 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			continue
 		}
 		if d.Unified {
-			foot["ram"] += dev[d.ID]
+			foot["ram"] += dev.memory[d.ID]
 		} else {
-			foot[d.ID] = dev[d.ID]
+			foot[d.ID] = dev.memory[d.ID]
 		}
 	}
 	p.mu.Lock()
@@ -273,7 +282,8 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean}
+	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean,
+		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr
 	}

@@ -56,6 +56,7 @@ func returnedMemberFixture(t *testing.T, cfg Config) (func() (*Member, func()), 
 }
 
 func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
+	t.Parallel()
 	for _, retained := range []int{1, latencyRetainedJobs} {
 		t.Run(fmt.Sprint(retained), func(t *testing.T) {
 			ctx := t.Context()

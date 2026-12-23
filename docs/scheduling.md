@@ -33,8 +33,7 @@ When a host runs short, the lowest-tier job lending memory yields through the
 normal save path (`memory_overcommit_yield`) before the host runs out. CPU is
 admitted the same way: comparable runs are charged their measured average
 cores. Status shows each job's charge, limit and basis
-([status](status.md)); [memory v2](design-memory-v2.md) is the design being
-built.
+([status](status.md)). The [memory model](v7/memory-model.md) has the full rules.
 
 ## Job priority and owner policy
 

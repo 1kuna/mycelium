@@ -261,6 +261,11 @@ func Open(cfg Config) (*Queue, error) {
 	return q, nil
 }
 
+// Damaged closes when the queue database is found corrupt, and DamageErr
+// says where. The queue refuses every decision from then on.
+func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
+func (q *Queue) DamageErr() error         { return q.db.Err() }
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {
@@ -543,7 +548,6 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
-	granted         []contract.WorkerSession // notify only after publication
 	frontier        *[]jobTask
 	family          *familyFold
 	q               *Queue
@@ -612,7 +616,6 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.install()
-	q.wake(w.granted)
 	return nil
 }
 
@@ -881,6 +884,9 @@ func (w *txn) install() {
 		}
 	}
 	for id, a := range w.attempts {
+		if newOrder(q.attempts[id], a) {
+			q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
+		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {

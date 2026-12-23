@@ -182,6 +182,12 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   memory or device capacity, rank, an upstream result, or an explicit
   pause. Extension qualification runs on the assigned worker if it is
   needed. A job sends no completion while it is waiting, moving or retrying.
+- **Stalls.** The worker reports how long each running command has shown no
+  CPU, disk, GPU, output or save activity. The queue calls that a stall when
+  it exceeds the longest accepted run of the same project and name times
+  `max(2, 20/n)`, where `n` is the number of those runs it retains. A stall
+  is derived on read, sends nothing and never stops a job. No accepted run,
+  the `interactive` class or an unmeasured GPU means no judgment.
 
 ### 2.3 Files, results and checkpoints
 
@@ -210,7 +216,7 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   accepted attempt's outputs become the result. `myce result` verifies size
   and SHA-256 as it downloads. A failed attempt can publish `keep_on_failure`
   files, fetched with `--attempt N`.
-- Finished jobs' files are kept 72 hours (queue `--file-retention`), then
+- Finished jobs' files are kept 72 hours, then
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
@@ -519,8 +525,8 @@ less on stderr, never different stdout.
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
 | `myce portability [--adapter PATH] [--entry NAME] [--extension NAME@VER] [--project P] [--json]` | read-only advice | 0/1 |
-| `myce status [JOB] [--json] [--history] [--sections LIST]` | default: state, one sentence, next action | 0/1 |
-| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 otherwise |
+| `myce status [JOB] [--json] [--history] [--sections LIST]`, `myce status --project P [--since D]` | default: state, one sentence, next action; `--project`: counts, then what failed or stalled | 0/1 |
+| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
@@ -909,8 +915,9 @@ launch without a separate round trip.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
 longer when nothing does, measured from queue load. A v8 worker can also
-wait for an authenticated, session-specific hint that a grant, new build,
-prefetch or tool check needs its attention. The hint only requests an early
+wait for an authenticated, session-specific hint that a new order for one of
+its attempts (start, stop, cancel or kill), new build, prefetch or tool check
+needs its attention. The hint only requests an early
 check-in. It carries no job data, renews no lease and authorizes no action.
 An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the

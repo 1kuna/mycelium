@@ -137,9 +137,6 @@ func (c *seedConn) Close() error {
 }
 
 func (f *seedFile) pool(path, query string) (*sql.DB, error) {
-	if f == nil {
-		return quietsql.Open(sqliteDSN(path, query)), nil
-	}
 	dsn := sqliteDSN(path, f.options+query)
 	// Use the registered driver, including its functions and hooks.
 	db, err := sql.Open("sqlite", dsn)

@@ -3,7 +3,7 @@
 Mycelium charges a job's expected peak to the memory pools it uses. The
 worker measures the same pools throughout the attempt. The planner uses
 those readings to place and pack work, and the worker keeps the host safe at
-the RAM reserve. [Scheduling model](scheduling-model.md) · [Memory v2](../design-memory-v2.md)
+the RAM reserve. [Scheduling model](scheduling-model.md)
 
 ## Pools and charging
 
@@ -49,7 +49,7 @@ release and a fresh reading establish the available room. While the result
 is pending, the bound worker can report that the process tree has exited.
 A current sample without that attempt's footprint makes its compute room
 available. The attempt still owns its result and concurrency slots until
-settlement. [Memory v2 R1–R3](../design-memory-v2.md)
+settlement.
 
 Standalone and returned queues use this exit evidence. Replicated queues
 retain the earlier compute charge through settlement so replay of their

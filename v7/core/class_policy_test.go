@@ -27,6 +27,7 @@ projects:
 `
 
 func TestProjectClassPolicyValidation(t *testing.T) {
+	t.Parallel()
 	for _, rule := range []string{
 		"prodcution: {allowed_machines: [peer]}",
 		"production: {allowed_machines: []}",
@@ -307,6 +308,7 @@ func checkParityPreview(t *testing.T, view contract.View, class string, approved
 }
 
 func TestStandaloneProductionParitySnapshot(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.q.cfg.Register = environment.Register
 	e.checkin("worker", "session")
@@ -350,6 +352,7 @@ func TestStandaloneProductionParitySnapshot(t *testing.T) {
 }
 
 func TestReturnedProductionParity(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
@@ -427,6 +430,7 @@ func TestReturnedProductionParity(t *testing.T) {
 }
 
 func TestStandalonePrefetchInputs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.blobs.add(ref(1), ref(2), ref(3))
 	producer := spec("produce")

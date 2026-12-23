@@ -88,6 +88,7 @@ func replayPlanAt(t *testing.T, r *executor, f command.Facts) contract.Plan {
 // Replay must still produce that grant. A fresh plan or first delivery
 // after upgrade must leave this save on the Mac that wrote it.
 func TestMemberCheckpointCutover(t *testing.T) {
+	t.Parallel()
 	source := newEnv(t)
 	s := spec("orders")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -131,6 +132,7 @@ func TestMemberCheckpointCutover(t *testing.T) {
 }
 
 func TestReplicatedExitedAttemptReplay(t *testing.T) {
+	t.Parallel()
 	// Result facts recorded with the pre-refill executor at 25f0564a3.
 	for _, event := range []struct {
 		name                    string
@@ -269,6 +271,7 @@ func TestReplicatedExitedAttemptReplay(t *testing.T) {
 }
 
 func TestPlanReplacement(t *testing.T) {
+	t.Parallel()
 	r, _, _ := migrateCommands(t, newEnv(t))
 	submit := func(key string) string {
 		spec := spec(key)
@@ -318,6 +321,7 @@ func diskHeartbeat(round uint64) contract.Checkin {
 // The order uses the admitted root even if only a heartbeat changed.
 // Replay on a cold follower must agree with the refreshed decision.
 func TestPlanHeartbeat(t *testing.T) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		return tx.PutJob(&store.Job{ID: "queued", State: contract.StateQueued, Spec: spec("work"), Revision: 1, Queued: t0, WaitingSince: t0})
@@ -357,6 +361,7 @@ func TestPlanHeartbeat(t *testing.T) {
 }
 
 func TestPlanObservationsPinnedPrefix(t *testing.T) {
+	t.Parallel()
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
 	ctx := t.Context()
@@ -404,6 +409,7 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 }
 
 func TestCommandReferencePlacement(t *testing.T) {
+	t.Parallel()
 	r := testExecutor(t, t.TempDir())
 	commandBase(t, r)
 	c := workerRound(0)
@@ -496,7 +502,7 @@ func TestCommandReferencePlacement(t *testing.T) {
 
 // Arm both queue implementations before the same decision. A disconnected
 // wait might finish after the replacement is already listening.
-func watchPlanHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
+func watchHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
 	t.Helper()
 	id := contract.WorkerSession{Machine: c.Machine, Session: c.Session}
 	_, disconnected := hints.WatchCheckin(id)
@@ -518,6 +524,7 @@ func watchPlanHints(t *testing.T, hints contract.CheckinHints, c contract.Checki
 }
 
 func TestCommandPlanning(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			e := demandOracle(t)
@@ -541,10 +548,11 @@ func TestCommandPlanning(t *testing.T) {
 			_, err := e.q.Checkin(e.ctx, c)
 			must(t, err)
 			checkinCommand(t, r, c, 2)
+			must(t, r.primePlanner(t.Context(), 2))
 			f = workerChoices(r, 2)
 			e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
-			standalone := watchPlanHints(t, e.q, c)
-			member := watchPlanHints(t, &Member{exec: r}, c)
+			standalone := watchHints(t, e.q, c)
+			member := watchHints(t, &Member{exec: r}, c)
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
 			standalone(1)
@@ -605,6 +613,7 @@ func TestCommandPlanning(t *testing.T) {
 }
 
 func TestCommandImmediateReplicas(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	e.q.cfg.Planner = plan.New()
 	e.q.cfg.Learn = learn.Build
@@ -634,8 +643,9 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	must(t, e.q.prepareSubmission(e.ctx, a))
 	// The planner breaks ties by ID. Freeze the same IDs in both inputs.
 	a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return derivedID(choices.Seed, "job", uint64(i)) })
-	standalone := watchPlanHints(t, e.q, workerRound(1))
-	member := watchPlanHints(t, &Member{exec: r}, workerRound(1))
+	must(t, r.primePlanner(t.Context(), 2))
+	standalone := watchHints(t, e.q, workerRound(1))
+	member := watchHints(t, &Member{exec: r}, workerRound(1))
 	e.q.lockForPlan()
 	_, err := e.q.local().admit(a, nil)
 	e.q.mu.Unlock()
@@ -706,6 +716,7 @@ func TestCommandImmediateReplicas(t *testing.T) {
 }
 
 func TestCommandPreparationDemand(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	_, err := e.q.AddExtension(t.Context(), demandBundle(1))
 	must(t, err)
@@ -750,6 +761,7 @@ func isolatedStagingSpec(t *testing.T) contract.Spec {
 }
 
 func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
@@ -884,6 +896,7 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 }
 
 func TestCommandPlanActiveHistory(t *testing.T) {
+	t.Parallel()
 	for _, history := range []int{0, 1, 2} {
 		t.Run(fmt.Sprint(history), func(t *testing.T) {
 			e := demandOracle(t)
@@ -1079,6 +1092,7 @@ func comparePlans(t *testing.T, got, want contract.Plan) {
 }
 
 func TestCommandPlanningDevices(t *testing.T) {
+	t.Parallel()
 	for _, cards := range []int{1, 2} {
 		t.Run(fmt.Sprint(cards), func(t *testing.T) {
 			e := demandOracle(t)
@@ -1135,6 +1149,7 @@ func TestCommandPlanningDevices(t *testing.T) {
 // A production prewarm can displace a lower-priority builder even when
 // cache protection advertises its registered recipe as production.
 func TestCommandPrewarmPriority(t *testing.T) {
+	t.Parallel()
 	for _, class := range []string{"", "experiment", "production"} {
 		t.Run("active="+class, func(t *testing.T) {
 			e := demandOracle(t)
@@ -1229,7 +1244,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				}
 				return nil
 			}))
-			standalone, member := watchPlanHints(t, e.q, c), watchPlanHints(t, r, c)
+			standalone, member := watchHints(t, e.q, c), watchHints(t, r, c)
 			if class == "experiment" {
 				// Offer the higher priority build without a grant. Repeating
 				// its selection on the next pass must not wake the worker again.
@@ -1284,6 +1299,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 // Ranked openings are read in separate steps. Their combined specs can
 // exceed a step even for a worker reporting no attempts.
 func TestCommandCheckinLargeRankedInput(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	c := workerRound(1)
 	var plan contract.Plan
@@ -1319,6 +1335,7 @@ func TestCommandCheckinLargeRankedInput(t *testing.T) {
 // those jobs through the next plan pass, and production windows pause on
 // the receipt the plan joins them to.
 func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
+	t.Parallel()
 	packed := map[int]int{}
 	for _, n := range []int{2, 8} {
 		e := demandOracle(t)
@@ -1502,6 +1519,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 }
 
 func TestCommandPlanningResume(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	s := demandSpec(3, 17, 0)
 	s.Files[piecePrefix+"p000/input/0000"] = ref(18)
@@ -1547,6 +1565,7 @@ func TestCommandPlanningResume(t *testing.T) {
 // The paged custody image normally includes only attempts related to the
 // reporting worker. A project limit must still include competing grants.
 func TestCommandPeerGrantLimit(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	e.q.cfg.Planner = plan.New()
 	for _, name := range []string{"a", "b"} {
@@ -1587,6 +1606,7 @@ func TestCommandPeerGrantLimit(t *testing.T) {
 }
 
 func TestCommandCapacityHistory(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	before := contract.Plan{At: t0}
 	after := contract.Plan{At: t0.Add(time.Second)}
@@ -1627,6 +1647,7 @@ func TestCommandCapacityHistory(t *testing.T) {
 }
 
 func TestClosedIdleSpellKeepsLastObservationTime(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	apply := func(p contract.Plan) {
 		t.Helper()
@@ -1671,6 +1692,7 @@ func TestClosedIdleSpellKeepsLastObservationTime(t *testing.T) {
 // about tools a queued job elsewhere needs, or a restarted worker never
 // reports them and the job waits forever on "missing tool".
 func TestCommandCheckinAsksQueuedTools(t *testing.T) {
+	t.Parallel()
 	e := demandOracle(t)
 	e.q.cfg.Planner = plan.New()
 	e.q.cfg.Learn = learn.Build
@@ -1755,6 +1777,7 @@ func (e *executor) planDemand(v *paged.View) (map[string]string, error) {
 }
 
 func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	r := testExecutor(t, t.TempDir())
 	commandBase(t, r)
