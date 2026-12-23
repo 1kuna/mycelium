@@ -32,6 +32,9 @@ import (
 // confiner or launcher.
 const childArg = "__myce_runtime"
 
+// ChildArg tells an attempt's processes from other uses of the same binary.
+const ChildArg = childArg
+
 // goAhead is what Start writes to the supervisor once custody is recorded.
 // A worker from before start deadlines sends it bare.
 const goAhead = "go\n"

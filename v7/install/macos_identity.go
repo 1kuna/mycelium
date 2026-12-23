@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// releaseIdentifier signs every published Mac build (scripts/v7-deploy.py).
+const releaseIdentifier = "io.github.1kuna.mycelium"
+
 // keepSigningIdentifier refuses to put next in place of the Mac binary at
 // dest when their code-signing identifiers differ.
 //
@@ -26,20 +29,26 @@ import (
 // under launchd raises such an alert, and on a headless Mac it then blocks
 // every later refresh until someone answers it or ends the process showing
 // it, UserNotificationCenter (#2904).
+//
+// A damaged dest has no identifier left to read, so next must carry the
+// published one.
 func keepSigningIdentifier(dest, next string) error {
 	if runtime.GOOS != "darwin" || !machO(dest) {
 		return nil // nothing installed yet, or not a Mac executable
 	}
 	old, err := signingIdentifier(dest)
 	if err != nil {
-		return err
+		old = releaseIdentifier
+	}
+	if out, err := exec.Command("codesign", "--verify", "--strict", next).CombinedOutput(); err != nil {
+		return fmt.Errorf("codesign %s: %w: %s", next, err, bytes.TrimSpace(out))
 	}
 	got, err := signingIdentifier(next)
 	if err != nil {
 		return err
 	}
 	if got != old {
-		return fmt.Errorf("refusing to replace %s: it is signed as %q and the new binary as %q, so macOS would block its local network access", dest, old, got)
+		return fmt.Errorf("refusing to replace %s: it must be signed as %q and the new binary is %q, so macOS would block its local network access", dest, old, got)
 	}
 	return nil
 }
