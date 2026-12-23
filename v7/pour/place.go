@@ -588,6 +588,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
 		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
+		again := j.v.DiskRetries[r.m.v.ID].After > 0                      // refused there more than once: room was not all it lacked
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
@@ -596,7 +597,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if r.m.launches(removed) <= 0 {
 				return false
 			}
-			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && !r.m.diskAfter(removed).later(r, true) {
+			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (again || !r.m.diskAfter(removed).later(r, true)) {
 				return false
 			}
 			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
