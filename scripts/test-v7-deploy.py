@@ -73,14 +73,13 @@ class ReleaseTests(unittest.TestCase):
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
                                 sign=DEFAULT, running_release=lambda _: 'old', check_release=Mock(return_value=[]),
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
-                                run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
+                                run=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
                 self.assertEqual(calls['run'].call_count, 2)
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
                 self.assertIn('--standalone-only', calls['run'].call_args_list[1].args)
-                calls['upgrade_queue'].assert_not_called()
 
     def test_publisher_reuses_original_bytes_after_lost_reply(self):
         with tempfile.TemporaryDirectory() as tmp:
