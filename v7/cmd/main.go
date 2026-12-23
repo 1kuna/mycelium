@@ -32,6 +32,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/follow"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/startup"
 	"mycelium/v7/one"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -163,7 +164,7 @@ func roleExit(stderr io.Writer, err error) int {
 // node reads the installed configuration, its fleet token and its pin (set
 // when the machine reaches the queue through the pinned endpoint). extra
 // adds a role's own flags.
-func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeConfig, string, string, error) {
+func node(args []string, name string, extra func(*flag.FlagSet)) (n contract.NodeConfig, token, pin string, err error) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	config := f.String("config", "", "installed config (default: the installed "+name+")")
 	if extra != nil {
@@ -172,15 +173,22 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 	if err := f.Parse(args); err != nil {
 		return contract.NodeConfig{}, "", "", err
 	}
-	n, err := client.ReadInstalled(*config)
-	if err != nil {
-		return n, "", "", err
+	if exe, err := executable(); err == nil {
+		// First, so the rule holds however this start ends.
+		if err := install.KeepRunning(context.Background(), name, *config, exe); err != nil {
+			fmt.Fprintf(os.Stderr, "myce %s: the service's restart rule is not updated: %v\n", name, err)
+		}
 	}
-	token, pin, err := client.Authority(n)
-	if err != nil {
-		return n, "", "", fmt.Errorf("installed authority unreadable: %w", err)
-	}
-	return n, token, pin, nil
+	err = startup.Wait(context.Background(), "the installed configuration", func() (err error) {
+		if n, err = client.ReadInstalled(*config); err != nil {
+			return err
+		}
+		if token, pin, err = client.Authority(n); err != nil {
+			return fmt.Errorf("installed authority unreadable: %w", err)
+		}
+		return nil
+	})
+	return n, token, pin, err
 }
 
 // errUpgraded: the queue's binary was replaced by the approved release;
@@ -251,21 +259,25 @@ func queueRole(args []string) error {
 	defer stop()
 	if debug != "" {
 		srv, l, err := queueDebug(debug)
-		if err != nil {
+		if startup.Passing(err) {
+			fmt.Fprintln(os.Stderr, "myce queue: running without the debug listener:", err)
+		} else if err != nil {
 			return err
+		} else {
+			defer srv.Close()
+			go srv.Serve(l)
 		}
-		defer srv.Close()
-		go srv.Serve(l)
 	}
 	root := filepath.Dir(n.DB)
-	fileStore, err := dev.ReadFileStoreConfig(n.DB)
-	if err != nil {
-		return err
-	}
-	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, Shadow: n.Shadow,
+	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, Shadow: n.Shadow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
-	q, err := dev.NewQueue(cfg)
-	if err != nil {
+	var q *dev.QueueNode
+	if err := startup.Wait(ctx, "the queue's database and file store", func() (err error) {
+		if cfg.FileStore, err = dev.ReadFileStoreConfig(n.DB); err == nil {
+			q, err = dev.NewQueue(cfg)
+		}
+		return err
+	}); err != nil {
 		return err
 	}
 	defer q.Close()
@@ -274,7 +286,10 @@ func queueRole(args []string) error {
 	}
 	var cert tls.Certificate
 	if memberDir == "" {
-		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
+		err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
+			cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
+			return err
+		})
 		if err != nil {
 			return err
 		}
@@ -375,22 +390,26 @@ func queueRole(args []string) error {
 	}
 }
 
-// The service manager can start the queue before DHCP assigns its address.
-// Keep the same process through that gap so it cannot exhaust the restart burst.
-func listenQueue(ctx context.Context, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
-	for first := true; ; first = false {
-		listener, err := listen("tcp", address)
-		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
-			return listener, err
-		}
-		if first {
-			fmt.Fprintln(os.Stderr, "myce queue: waiting for the configured network address:", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Second):
-		}
+// The service manager can start the queue before DHCP assigns its address, or
+// while the process it replaces still holds the port.
+func listenQueue(ctx context.Context, address string, listen func(string, string) (net.Listener, error)) (listener net.Listener, err error) {
+	err = startup.Wait(ctx, "the queue's address "+address, func() (err error) {
+		listener, err = listen("tcp", address)
+		return err
+	})
+	return listener, err
+}
+
+// restartAfter starts the worker again a little after it failed, unless its
+// owner switches it Off first.
+func restartAfter(off <-chan os.Signal, err error) error {
+	const pause = 15 * time.Second
+	fmt.Fprintf(os.Stderr, "myce: %v. Starting again in %s.\n", err, pause)
+	select {
+	case <-off:
+		return nil
+	case <-time.After(pause):
+		return reexec()
 	}
 }
 
@@ -399,7 +418,7 @@ func listenQueue(ctx context.Context, address string, listen func(string, string
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
 // running attempts (MY-55). It returns nil once the machine has left.
-func workerRole(args []string) error {
+func workerRole(args []string) (err error) {
 	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
 		return fmt.Errorf("restore inherited child waits: %w", err)
@@ -410,6 +429,15 @@ func workerRole(args []string) error {
 		return err
 	}
 	configPath := flags.Lookup("config").Value.String()
+	if n.Personal && goruntime.GOOS == "darwin" {
+		// launchd starts a personal Mac's worker again only after a crash, and
+		// an error is a plain exit to it.
+		defer func() {
+			if err != nil {
+				err = restartAfter(off, err)
+			}
+		}()
+	}
 	install.Started(configPath)
 	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -425,8 +453,11 @@ func workerRole(args []string) error {
 	if pin != "" {
 		hc.Transport = install.FollowQueue(configPath, n.Queue, pin)
 	}
-	moved, err := worker.MovedTo(n.StateRoot)
-	if err != nil {
+	var moved string
+	if err := startup.Wait(ctx, "the record of this worker's queue", func() (err error) {
+		moved, err = worker.MovedTo(n.StateRoot)
+		return err
+	}); err != nil {
 		return err
 	}
 	if moved != "" {

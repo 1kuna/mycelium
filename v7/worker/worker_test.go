@@ -3811,6 +3811,25 @@ func TestShortCommandRecordsTheKernelPeak(t *testing.T) {
 	}
 }
 
+// A run adopted across a worker restart may have read any amount of files
+// before, so what the kernel counted says nothing about its size.
+func TestAdoptedRunRecordsNoKernelPeak(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	live := h.runner.proc(0)
+	h.stop()
+	done := newProc(live.ref, live.dirs, h.ev)
+	done.exit(contract.Exit{RAMPeak: 100 << 30})
+	h.runner.adopt[ref1] = done
+	h.boot()
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); !res.Success || len(res.Peaks) != 0 {
+		t.Fatalf("result %+v, want no peaks", res)
+	}
+}
+
 // A job can plant symlinks anywhere in its folders, including a parent
 // folder that points outside them, at a protected file such as the fleet
 // token. No collector the worker runs for it (keep_on_failure files,

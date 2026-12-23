@@ -1364,6 +1364,21 @@ successful check-in address stays available alongside discovery at startup and
 during reconnects. The original joining address still identifies local attempt
 state.
 
+A worker or queue starts by itself after a restart, an update or a crash. While
+something it needs is only late or busy, such as a mount, a full disk, a locked
+database or a port still in use, it keeps trying and logs
+`start: waiting for ...`. A missing or damaged configuration still ends the
+start with an error. systemd then starts the service again after a pause that
+grows to 15 seconds, and never gives up. That rule is the drop-in
+`10-keep-running.conf` beside the unit; each start writes it, so an update
+brings it to an existing installation.
+
+An environment setup that can't stop yet, for example one waiting on a stalled
+disk, holds only its own folder and memory. The worker takes other work and
+clears the folder once the setup has gone. `myce health` shows it as
+`Clearing a stopped environment setup`, and marks a worker that stopped
+checking in as `DOWN`.
+
 ## Remove a worker for good
 
 Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`

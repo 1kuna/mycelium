@@ -475,6 +475,35 @@ func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 	next(1)
 }
 
+// A plan that says what the last one said changes nothing, so it asks for no
+// other. Room kept for a waiting job used to look new each time, and the queue
+// planned and saved without end.
+func TestKeptRoomDoesNotPlanForever(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+	r := newRig(t, e, false)
+	w := r.station("worker")
+	w.Sample.Pools[0].Pressure, w.Sample.Pools[0].FreeBytes = true, 3<<30 // nothing may start now
+	w.report(t)
+	id := r.queue(t, spec("waits")).ID
+	q := r.env.q
+	must(t, q.planPass())
+	q.mu.Lock()
+	kept := q.jobs[id].Opening != nil
+	q.dirty = false
+	q.mu.Unlock()
+	if !kept {
+		t.Fatal("no room is kept for the waiting job, so this shows nothing")
+	}
+	must(t, q.planPass())
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.dirty {
+		t.Fatal("the same plan again asks for another")
+	}
+}
+
 func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
 	for _, returned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
