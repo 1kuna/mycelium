@@ -83,7 +83,7 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	damaged := 0 // the row, and the change log's copy of it
+	damaged := 0 // the row
 	for at := range raw {
 		if bytes.HasPrefix(raw[at:], []byte("INTACT-A")) {
 			if _, err := file.WriteAt([]byte("B"), int64(at+len("INTACT-"))); err != nil {
@@ -96,6 +96,9 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 		t.Fatal("the row is not in the database file")
 	}
 	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cfg.DB + ".checked"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	// Nothing reads the row: the check beside the queue finds it, at the

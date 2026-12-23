@@ -39,6 +39,11 @@ func TestChangeLog(t *testing.T) {
 	if err != nil || len(commits) != 2 || commits[0].Seq != 1 || len(commits[0].Changes) != 2 || commits[0].Changes[0].Table != Jobs {
 		t.Fatalf("%+v %v", commits, err)
 	}
+	// The log says what changed without copying it: a parent job's row is
+	// hundreds of kilobytes and changes with each of its pieces.
+	if job := string(commits[0].Changes[0].Data); job != `{"id":"j1","revision":0,"state":"queued"}` || commits[0].Changes[1].Data != nil {
+		t.Fatalf("logged %s and %s", job, commits[0].Changes[1].Data)
+	}
 	if err := d.Read(func(tx *Tx) error { return tx.Put(Settings, "x", 1) }); err == nil {
 		t.Fatal("write in a read transaction")
 	}
