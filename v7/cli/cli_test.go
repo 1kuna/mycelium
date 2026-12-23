@@ -850,6 +850,25 @@ func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	}
 }
 
+func TestHealthPrintsReliability(t *testing.T) {
+	var out bytes.Buffer
+	report := contract.HealthReport{Reliability: &contract.Reliability{Ran: 200, Affected: 3, Interrupted: 1,
+		Faults: []contract.AttemptTally{{Cause: "contact_expired", Jobs: 1, Attempts: 2, Hours: 1.5}},
+		Yields: &contract.AttemptTally{Cause: "scarce_yield", Jobs: 4, Attempts: 9, Hours: 6}}}
+	if err := printHealth(&out, report, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Mycelium delayed or broke 3 of 200 jobs that ran (1.5%), 1 of them after the command had started.",
+		"contact expired: 1 job, 2 attempts, 1.5 h.",
+		"Policy stops, not faults: 4 jobs gave up a scarce machine in 9 stops, 6.0 h.",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %q", want, out.String())
+		}
+	}
+}
+
 func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	f, url := newFake(t)
 	f.keys["portability"] = jobID

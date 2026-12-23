@@ -31,8 +31,14 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		v.CapacityHistory, err = s.q.CapacityHistory(from, v.At)
 	}
 	var webhooks *contract.WebhookFailures
+	var reliability *contract.Reliability
 	if err == nil && project == "" {
 		webhooks, err = webhookFailures(r.Context(), s.q, v)
+	}
+	if err == nil && project == "" {
+		var counts contract.Reliability
+		counts, err = s.q.Reliability(from, through)
+		reliability = &counts
 	}
 	if err != nil {
 		fail(w, err)
@@ -41,6 +47,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	report := healthOf(v, project, from, through)
+	report.Reliability = reliability
 	report.Webhooks = webhooks
 	if s.o.RecordRetention != nil {
 		state := s.o.RecordRetention()

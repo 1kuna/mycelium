@@ -296,7 +296,8 @@ The accepted job keeps its submitted requirements.
 
 `myce health` reports how long each CPU pool or GPU sat idle beside ready
 work, by reason. Add `--since 72h` for a longer period, or `--until TIME` for
-an earlier one. Records go back 7 days.
+an earlier one. Records go back 7 days. For the same period it counts the jobs
+Mycelium itself delayed or broke, by cause.
 
 `myce health --project PROJECT --json` reports each machine's
 `blocked_jobs` by cause and `project_opportunity_hours`: the hours a compatible
