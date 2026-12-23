@@ -188,6 +188,8 @@ func TestIdleSlotReasonIsTheNearestToSolved(t *testing.T) {
 	pinned.Allowed = []string{"other"}
 	mac := cpuJob("mac", 1, 1)
 	mac.Variants[0].Target.OS, mac.Variants[0].Target.Arch = "darwin", "arm64"
+	anySystem := cpuJob("any-system", 20, 1)
+	anySystem.Variants[0].Target.OS, anySystem.Variants[0].Target.Arch = "", ""
 	other := cardJob("other-gpu", "cuda", 1, 1, 1, 4)
 	blocked := cpuJob("blocked", 1, 1)
 	blocked.Ready = false
@@ -199,6 +201,7 @@ func TestIdleSlotReasonIsTheNearestToSolved(t *testing.T) {
 		{"nothing ready", []contract.JobView{blocked}, "", ""},
 		{"another GPU type", []contract.JobView{other}, "", contract.IdleOtherGPU},
 		{"another system", []contract.JobView{mac}, contract.CapacityVariant, ""},
+		{"any system, too few cores", []contract.JobView{anySystem}, contract.IdleRequirement, ""},
 		{"pin before variant", []contract.JobView{mac, pinned}, contract.CapacityPin, ""},
 		{"memory before pin", []contract.JobView{mac, pinned, big, other}, contract.CapacityMemory, contract.IdleOtherGPU},
 	} {
