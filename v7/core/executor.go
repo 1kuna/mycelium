@@ -32,6 +32,7 @@ type executor struct {
 	waitPlan        waitPlanCache
 	deliveries      deliveryIndex
 	statusPeaks     statusPeakIndex
+	runs            indexedRows[contract.Observation] // finished runs, for stalls
 	extensions      extensionRows
 	live            liveJobs
 	retention       retentionImage

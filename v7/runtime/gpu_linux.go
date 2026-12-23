@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -55,39 +56,50 @@ func deviceNodes(devices []contract.Device) []string {
 	return out
 }
 
-// deviceMemory sums device memory belonging to the members of one attempt.
-func deviceMemory(devices []contract.Device, pids []int, cuda computeMemory) (map[string]uint64, error) {
-	out := map[string]uint64{}
+// deviceUse sums device memory belonging to the members of one attempt and
+// reads whether its devices are computing. A CUDA card reports only its own
+// use, so a neighbor's work there also counts as this attempt's.
+func deviceUse(devices []contract.Device, pids []int, cuda computeMemory) (deviceUsage, error) {
+	use := deviceUsage{memory: map[string]uint64{}, metered: true}
+	out := use.memory
 	byPCI := map[string]string{}
 	for _, d := range devices {
 		pci := strings.ToLower(d.Identity)
 		switch d.Platform {
 		case "cuda":
 			if d.Guest {
+				use.metered = false
 				continue
 			}
 			if cuda.err != nil {
-				return nil, cuda.err
+				return use, cuda.err
 			}
+			work, ok := cuda.work[pci]
+			use.work += work
+			use.metered = use.metered && ok
 			for _, pid := range pids {
 				v := cuda.byPID[pid][pci]
 				if v.err != nil {
-					return nil, v.err
+					return use, v.err
 				}
 				out[d.ID] += v.bytes
 			}
 		case "xpu":
 			byPCI[pci] = d.ID
+		default:
+			use.metered = false
 		}
 	}
 	if len(byPCI) != 0 {
 		for _, pid := range pids {
-			if err := drmMemory(fmt.Sprintf("/proc/%d", pid), byPCI, out); err != nil {
-				return nil, err
+			cycles, err := drmUse(fmt.Sprintf("/proc/%d", pid), byPCI, out)
+			if err != nil {
+				return use, err
 			}
+			use.work += cycles
 		}
 	}
-	return out, nil
+	return use, nil
 }
 
 type gpuReading struct {
@@ -97,6 +109,7 @@ type gpuReading struct {
 
 type computeMemory struct {
 	byPID map[int]map[string]gpuReading
+	work  map[string]uint64 // PCI address -> cudaWork
 	err   error
 }
 
@@ -130,7 +143,40 @@ func readComputeMemory(ctx context.Context) computeMemory {
 		}
 		out.byPID[pid][pci] = r
 	}
+	out.work = cudaWork.read(ctx)
 	return out
+}
+
+// cudaWork turns each card's utilization into a counter that moves while
+// the card computes. Memory samples run several times a second, so it asks
+// the driver again only once its last answer is seconds old.
+var cudaWork cudaMeter
+
+type cudaMeter struct {
+	mu   sync.Mutex
+	at   time.Time
+	work map[string]uint64
+}
+
+func (m *cudaMeter) read(ctx context.Context) map[string]uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if time.Since(m.at) < 5*time.Second {
+		return m.work
+	}
+	next := map[string]uint64{} // a card the driver does not answer for is unmetered
+	raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,utilization.gpu", "--format=csv,noheader,nounits").Output()
+	if err == nil {
+		for line := range strings.Lines(string(raw)) {
+			pci, busy, _ := strings.Cut(line, ",")
+			if n, err := strconv.ParseUint(strings.TrimSpace(busy), 10, 64); err == nil {
+				pci = normalizePCI(pci)
+				next[pci] = m.work[pci] + n
+			}
+		}
+	}
+	m.at, m.work = time.Now(), next
+	return next
 }
 
 // normalizePCI turns nvidia-smi's 00000000:01:00.0 into sysfs 0000:01:00.0.
@@ -142,16 +188,17 @@ func normalizePCI(s string) string {
 	return s
 }
 
-// drmMemory adds one process's resident VRAM per DRM client, counting each
-// client once however many descriptors share it.
-func drmMemory(proc string, byPCI map[string]string, out map[string]uint64) error {
+// drmUse adds one process's resident VRAM per DRM client, counting each
+// client once however many descriptors share it, and returns the engine time
+// its clients have used.
+func drmUse(proc string, byPCI map[string]string, out map[string]uint64) (work uint64, err error) {
 	dir := filepath.Join(proc, "fdinfo")
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return nil // the process exited between the membership and fdinfo reads
+		return 0, nil // the process exited between the membership and fdinfo reads
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -167,10 +214,10 @@ func drmMemory(proc string, byPCI map[string]string, out map[string]uint64) erro
 			continue // the descriptor was closed
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 		var pdev, client string
-		var vram uint64
+		var vram, cycles uint64
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			k, v, ok := strings.Cut(sc.Text(), ":")
@@ -185,19 +232,23 @@ func drmMemory(proc string, byPCI map[string]string, out map[string]uint64) erro
 				client = v
 			case strings.HasPrefix(k, "drm-resident-vram"):
 				vram += drmBytes(v)
+			case strings.HasPrefix(k, "drm-cycles-"), strings.HasPrefix(k, "drm-engine-") && !strings.HasPrefix(k, "drm-engine-capacity-"):
+				n, _ := strconv.ParseUint(strings.TrimSuffix(v, " ns"), 10, 64)
+				cycles += n
 			}
 		}
 		f.Close()
 		if err := sc.Err(); err != nil && !os.IsNotExist(err) {
-			return err
+			return 0, err
 		}
 		key := pdev + "/" + client
 		if id, ok := byPCI[pdev]; ok && client != "" && !seen[key] {
 			seen[key] = true
 			out[id] += vram
+			work += cycles
 		}
 	}
-	return nil
+	return work, nil
 }
 
 func drmBytes(v string) uint64 {

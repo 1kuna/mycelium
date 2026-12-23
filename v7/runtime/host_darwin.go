@@ -230,8 +230,8 @@ func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }
 
-func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error) {
-	return nil, nil // unified: phys_footprint already counts Metal memory
+func (darwinHost) devices(*plan, []int, computeMemory) (deviceUsage, error) {
+	return deviceUsage{}, nil // unified: phys_footprint already counts Metal memory
 }
 
 func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {

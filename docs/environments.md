@@ -197,35 +197,9 @@ work into CPU work. A job whose platforms don't overlap its environment's
 recipes is refused with `job_environment_platform_mismatch`. Pixi locks can
 supply tools such as ffmpeg.
 
-## Queue-visible environment library
-
-An operator can publish named environments in a catalog that the queue reads at
-startup (`myce queue --environment-config library/catalog.yaml`); relative
-inputs resolve beside it, and a restart reloads it:
-
-```yaml
-environments:
-  torch-cuda:
-    cuda: {python: '3.12', lock_file: torch-cuda/requirements.txt}
-  torch-xpu:
-    xpu: {python: '3.12', lock_file: torch-xpu/uv.lock}
-  cpu-tools:
-    cpu: {backend: pixi, lock_file: cpu-tools/pixi.lock}
-  llama-cpp:
-    cuda: {binary: binaries/cuda/llama-cli}
-    metal: {binary: binaries/metal/llama-cli}
-  custom-gpu-tool:
-    cuda: {build: ["/shared/build-gpu-tool", "--output", "{root}/bin"]}
-```
-
-Jobs select one by name (`environment: torch-cuda`). Each name maps platforms
-to a recipe: Python (`python` and `lock_file`), Pixi, a `binary`, or a `build`
-command that writes executables under `{root}/bin`. Submitted jobs keep the recipe they were frozen with.
-
 ## Cache, placement and failures
 
-Workers keep environments in `--environment-cache` (default
-`STATE_DIR/environment-cache`). The cache has no size of its own: it uses the
+Workers keep environments in their own cache folder. The cache has no size of its own: it uses the
 disk down to the floor, and a build that needs room evicts environments no
 attempt is using right now, those nobody needs first and those production
 needs last. A production-qualified extension (a registered version whose work

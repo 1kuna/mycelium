@@ -189,8 +189,8 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	return g, nil
 }
 
-func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
-	return deviceMemory(p.Devices, pids, cuda)
+func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, error) {
+	return deviceUse(p.Devices, pids, cuda)
 }
 
 func setOOMScore(score int) error {

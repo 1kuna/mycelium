@@ -51,7 +51,7 @@ everything down. The last line is the downloaded result.
   <img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
 </picture>
 
-One machine that stays on runs the queue: one Go binary and one SQLite file.
+One machine that stays on is the hub. It runs the queue: one Go binary and one SQLite file.
 Each participating machine runs a worker that reports its CPU, memory and GPUs
 and pulls the most important job it can run. The queue host can run a worker too. Jobs say what they need, not where to
 run. If the queue restarts, queued and running batch jobs survive and workers
@@ -61,25 +61,45 @@ Every feature has to work on a laptop with no GPU. `myce dev`, used in the
 quick start, runs the real queue and command runner with pretend GPUs, and the
 test suite uses it the same way.
 
-## Set it up on your computers
+<a id="set-it-up-on-your-computers"></a>
 
-Mycelium is built to be installed by your coding agent. Open Claude Code, Codex
-or another coding agent on the computer that should be the hub (one that stays
-on), and paste this:
+## Install it
+
+You need Linux or an Apple Silicon Mac, with working drivers for any GPU. Start
+with one computer that stays on, in the folder where you built `myce`:
+
+```sh
+./myce install queue
+./myce install worker
+./myce status
+./myce run -- echo hello
+```
+
+The first two commands install the queue and a worker as background services
+that start by themselves. Once the worker has checked in, usually within
+seconds, `status` says `1 of 1 hyphae available` (a hypha is a machine that
+runs jobs), and the job prints `hello`. If macOS asks to let `myce` find devices on your local network, allow
+it. On Linux, run `sudo loginctl enable-linger $USER` once so the services keep
+running after you log out. To remove everything, run `./myce uninstall`, then
+`./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+To add more computers, follow [run it on two machines](docs/START-HERE.md#2-run-it-on-two-machines).
+
+### Or let your coding agent do it
+
+Open Claude Code, Codex or another coding agent on the computer that should be
+the hub, and paste this:
 
 ```text
 Set up Mycelium on my computers. Clone https://github.com/1kuna/mycelium,
 then read docs/operations.md and follow its setup steps. Ask me which
-computer is the hub, which others to add, and where my shared network drive
-is mounted on each. Show me every install plan before running it, and never
-print or commit the secret token.
+computer is the hub and which others to add. Show me every install plan
+before running it, and never print or commit the secret token.
 ```
 
-The agent installs the hub, adds each machine with one command, checks that
-each one shows up, and runs a test job. You need Linux or Apple Silicon Mac
-computers on one local network and working GPU drivers where there's a GPU.
-The installed hub uses a shared network drive. A worker can join without
-mounting it.
+The agent installs the hub, adds each machine, checks that each one shows up,
+and runs a test job. The computers need to share a local network. A shared
+network drive is optional.
 
 <a id="how-ready-it-is"></a>
 

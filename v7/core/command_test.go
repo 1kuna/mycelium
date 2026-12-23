@@ -788,18 +788,27 @@ func migrateInto(t *testing.T, source *env, replica *executor) (*executor, *stor
 	t.Helper()
 	ctx := t.Context()
 	// The paged engine predates shared manifests: give each job its own copy.
-	_, err := source.q.db.Write(func(tx *store.Tx) error {
-		var jobs []*store.Job
-		err := tx.Jobs("", nil, func(j *store.Job) error { jobs = append(jobs, j); return nil })
-		for _, j := range jobs {
-			if j.Inputs != "" && err == nil {
+	var shared []*store.Job
+	must(t, source.q.db.Read(func(tx *store.Tx) error {
+		return tx.Jobs("", nil, func(j *store.Job) error {
+			if j.Inputs != "" {
 				j.Inputs = ""
-				err = tx.PutJob(j)
+				shared = append(shared, j)
 			}
-		}
-		return err
-	})
-	must(t, err)
+			return nil
+		})
+	}))
+	if len(shared) > 0 {
+		_, err := source.q.db.Write(func(tx *store.Tx) error {
+			for _, j := range shared {
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		must(t, err)
+	}
 	j, err := source.q.db.StartJournal()
 	if err != nil {
 		t.Fatal(err)

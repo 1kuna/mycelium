@@ -12,7 +12,7 @@ import (
 
 // SharedInputs is the input manifest that a fan-out and its pieces have in
 // common: one row and one map, however many jobs name it. The ID is the
-// digest of the stored bytes, so a row always proves itself.
+// digest of the stored bytes.
 type SharedInputs struct {
 	ID    string
 	Files contract.FileManifest
@@ -24,19 +24,19 @@ func ShareInputs(files contract.FileManifest) (SharedInputs, error) {
 	if err != nil {
 		return SharedInputs{}, err
 	}
-	return SharedInputs{ID: manifestID(data), Files: files, data: data}, nil
+	sum := sha256.Sum256(data)
+	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: files, data: data}, nil
 }
 
-func manifestID(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
+// manifests is not one of the keyed tables, because their positions are part
+// of the paged projection's keys. Its rows carry the same checksum.
+const manifests = "manifests"
 
 func (t *Tx) PutInputs(s SharedInputs) error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`INSERT INTO manifests(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, s.ID, s.data)
+	_, err := t.tx.Exec(`INSERT INTO `+manifests+`(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, s.ID, s.data)
 	return err
 }
 
@@ -46,12 +46,9 @@ func (t *Tx) inputs(id string) (contract.FileManifest, error) {
 	if m, ok := t.manifests[id]; ok {
 		return m, nil
 	}
-	var data []byte
-	if err := t.tx.QueryRow(`SELECT data FROM manifests WHERE id=?`, id).Scan(&data); err != nil {
+	data, err := t.row(manifests, "id=?", id)
+	if err != nil {
 		return nil, fmt.Errorf("store: input manifest %s: %w", id, err)
-	}
-	if manifestID(data) != id {
-		return nil, fmt.Errorf("store: input manifest %s does not match its digest", id)
 	}
 	var m contract.FileManifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -69,7 +66,7 @@ func (t *Tx) ExpireInputs(id string) error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`DELETE FROM manifests WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE `+jobInputs+`=?)`, id, id)
+	_, err := t.tx.Exec(`DELETE FROM `+manifests+` WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE `+jobInputs+`=?)`, id, id)
 	return err
 }
 
