@@ -6,6 +6,10 @@ darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
+linux TestEachGPUJobHasItsOwnServer a delegated cgroup
+linux TestBrokenGPUServerHoldsNoJob a delegated cgroup
+linux TestGPUServerGoneWithItsMachine a delegated cgroup
+linux TestLeftGPUServersEnd a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
 linux TestNativePublicClone a volume that can clone files

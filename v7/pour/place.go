@@ -10,6 +10,11 @@ import (
 	"mycelium/v7/contract"
 )
 
+// serverTries is how long a machine may find no GPU server before work is
+// stopped for that. Its worker tries at least every ten seconds, and on a real
+// machine without one free block of RAM the longest wait was twenty.
+const serverTries = time.Minute
+
 // claim is room a waiting job will take on one machine once enough of the
 // work there has gone. Others may use it only if they are out by the time it
 // was first due, so work that runs over cannot let more work in behind it.
@@ -350,7 +355,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.stalls(r, nil) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -410,7 +415,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 		if c.soon || leaves > p.bearable(c) {
 			return false
 		}
-		if c.at.After(p.now) || !r.m.stalls(c.r, nil) {
+		if c.at.After(p.now) || !r.m.noServer(c.r) {
 			left = min(left, c.at.Sub(p.now))
 		}
 	}
@@ -516,6 +521,12 @@ type leave struct {
 // clear makes room for j by moving, or putting back, the work that costs
 // least. It only does so when j gains more than that work loses, so every
 // stop pays for itself and none can go back and forth.
+//
+// While a machine finds no GPU server, room there is of no use yet, and what
+// moves into it would be stopped again. That passes in seconds, so nothing
+// stops for it at first. But the work that lacks its memory may be stopped once
+// if it goes on: what ran before may be why no server starts. Whatever started
+// since is not, so it keeps the room until there is a server.
 func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if p.now.Before(j.v.ReplacementUntil) {
 		return false
@@ -539,9 +550,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
-		if r.m.stalls(r, nil) { // the most memory first, and what borrows room keeps it until that is of use
-			outs = slices.DeleteFunc(outs, func(l leave) bool { return j.lent(l.h) })
-			slices.SortStableFunc(outs, func(a, b leave) int { return cmp.Compare(b.h.need["ram"], a.h.need["ram"]) })
+		if r.m.noServer(r) {
+			if !urgent(j) || p.now.Sub(r.m.noSpareSince) < serverTries {
+				continue
+			}
+			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.noSpareSince) })
 		}
 		o := option{r: r, tier: trialTier + 1}
 		removed := func(h *hold) bool {
@@ -554,16 +567,13 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
-			if r.m.stalls(r, removed) && !(len(o.out) > 0 && r.m.stallsForWork(r)) {
-				return false
-			}
 			c, ok := p.fits(r, removed)
 			return ok && !c.back
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
 		}
-		if !fits() {
+		if !fits() || len(o.out) == 0 && r.m.noServer(r) {
 			continue
 		}
 		// Keep only the ones it really needs.
@@ -860,8 +870,8 @@ func (p *pass) overdue(j *job) bool {
 }
 
 // opening is the first time r would have room if nothing new started there,
-// with back once r's job has put back the work that only borrows it. Room a
-// memory stall keeps r out of is none: nothing says when that ends. Urgent
+// with back once r's job has put back the work that only borrows it. Where r
+// lacks a GPU server it gets none: nothing says when one will start. Urgent
 // work keeps its place there all the same, and worthBack lends it out.
 func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 	m := r.m
@@ -881,7 +891,7 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		g := by(t)
 		m.asOf = t
 		out := func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }
-		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.stalls(r, out)) {
+		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.noServer(r)) {
 			return t, devs, true
 		}
 	}

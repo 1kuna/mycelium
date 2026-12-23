@@ -99,7 +99,7 @@ func TestNPMExternalLockUsesStagedWorkdir(t *testing.T) {
 	if err := os.Mkdir(modules, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache); err != nil {
+	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.Readlink(filepath.Join(work, "project", "node_modules")); err != nil || got != modules {
@@ -3747,12 +3747,13 @@ func (p laneToolResults) LaneTools(context.Context, env.ToolCheck) map[string]ma
 func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	h := newHarness(t)
 	h.w.inventory.Lanes = []contract.ExecutionLane{
-		{Kind: contract.MachineKind{OS: "windows"}},
-		{Kind: contract.MachineKind{OS: "linux"}},
+		{Kind: contract.MachineKind{OS: "windows", Arch: "amd64"}},
+		{Kind: contract.MachineKind{OS: "linux", Arch: "amd64"}},
+		{Kind: contract.MachineKind{OS: "linux", Arch: "arm64"}},
 	}
 	h.w.sentInv = true
 	asked := []string{"tar"}
-	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil}, env.ToolCheck{Names: asked})
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows/amd64": nil}, env.ToolCheck{Names: asked})
 	lanes := h.w.inventory.Lanes
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
@@ -3761,10 +3762,10 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
 	}
 	h.w.sentInv = true
-	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil, "linux": {"tar": "guest"}}, env.ToolCheck{Names: asked})
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows/amd64": nil, "linux/amd64": {"tar": "guest"}}, env.ToolCheck{Names: asked})
 	lanes = h.w.inventory.Lanes
-	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
-		t.Fatalf("both lanes answered: %+v", lanes)
+	if h.w.sentInv || lanes[1].ToolProbeFailed || !lanes[2].ToolProbeFailed || len(lanes[2].Tools) != 0 || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
+		t.Fatalf("two lanes of three answered: %+v", lanes)
 	}
 }
 

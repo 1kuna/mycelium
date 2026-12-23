@@ -14,34 +14,35 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v       *contract.MachineView
-	i       int
-	pools   map[string]*pool
-	cards   []*card
-	cores   float64 // most it lends
-	idle    float64 // cores nothing uses; negative once more is asked than it has
-	slots   int     // plain macOS job accounts left
-	setups  int     // launches its worker will still prepare at once
-	disk    disk
-	base    disk // before this pass's starts
-	holds   []*hold
-	claims  []*claim
-	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
-	block   *contract.Reason       // nothing new may start here now
-	build   build
-	empty   int64                 // RAM there would be with none of this work there
-	short   bool                  // memory is at the reserve
-	under   bool                  // and below it
-	stalled bool                  // its memory stalls, though it is not at the reserve
-	asOf    time.Time             // when a forecast looks at it, if later than now
-	tight   bool                  // too short of something for any start until work leaves
-	coming  int64                 // RAM kept for work on its way here
-	lagged  bool                  // the reading still includes an attempt that has gone
-	large   int64                 // what a job of unknown size may turn out to take; zero when nothing says
-	agreed  bool                  // its starts were weighed when they were planned
-	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
-	likes   map[*job]sizes
+	v            *contract.MachineView
+	i            int
+	pools        map[string]*pool
+	cards        []*card
+	cores        float64 // most it lends
+	idle         float64 // cores nothing uses; negative once more is asked than it has
+	slots        int     // plain macOS job accounts left
+	setups       int     // launches its worker will still prepare at once
+	disk         disk
+	base         disk // before this pass's starts
+	holds        []*hold
+	claims       []*claim
+	queued       map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted       map[bool]bool          // work waits for it that nobody can say when it fits
+	block        *contract.Reason       // nothing new may start here now
+	build        build
+	empty        int64 // RAM there would be with none of this work there
+	short        bool  // memory is at the reserve
+	under        bool  // and below it
+	noSpare      bool  // it has no GPU server ready for the next job
+	noSpareSince time.Time
+	asOf         time.Time             // when a forecast looks at it, if later than now
+	tight        bool                  // too short of something for any start until work leaves
+	coming       int64                 // RAM kept for work on its way here
+	lagged       bool                  // the reading still includes an attempt that has gone
+	large        int64                 // what a job of unknown size may turn out to take; zero when nothing says
+	agreed       bool                  // its starts were weighed when they were planned
+	took         []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
+	likes        map[*job]sizes
 }
 
 type pool struct {
@@ -127,8 +128,10 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.stalled = m.stalled || pl.Stalled()
-		m.tight = m.tight || pl.BlocksStart() && !pl.Stalled()
+		if pl.NoGPUServer {
+			m.noSpare, m.noSpareSince = true, pl.NoGPUServerSince
+		}
+		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
 		d := &v.Inventory.Devices[i]
@@ -734,36 +737,18 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	return false
 }
 
-// stalls says whether a memory stall there holds r now. It holds what would
-// add to it: work that doesn't fit in RAM that is wholly free, and all work
-// for a unified CUDA card, whose driver has failed to allocate during stalls
-// whatever was free (#3812). A job of unknown size counts at its guess here;
-// bears still keeps what serves someone safe from it turning out large.
-// What the work g marks holds is wholly free once that work is gone.
-func (m *machine) stalls(r *route, g gone) bool {
-	return m.stalled && (r.ram > m.bare(g) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
-}
-
-// stallsForWork says whether r may stop work it outranks to end the stall that
-// holds it: only urgent work, and only while it lacks memory that is wholly
-// free. Once it has that, something else is why, and more stops add nothing.
-func (m *machine) stallsForWork(r *route) bool { return urgent(r.j) && m.bare(nil) < r.ram }
-
-// forBuilds is the RAM a new build may use.
-func (m *machine) forBuilds() int64 {
-	if m.stalled {
-		return m.bare(nil)
-	}
-	return m.free("ram", nil)
+// noServer says whether r would find no GPU server to start on.
+func (m *machine) noServer(r *route) bool {
+	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
 // bare is the RAM that is free without freeing any cache.
-func (m *machine) bare(g gone) int64 {
+func (m *machine) bare() int64 {
 	ram := m.pools["ram"]
 	if ram == nil {
 		return 0
 	}
-	return m.free("ram", g) - ram.cache
+	return ram.free - ram.cache
 }
 
 // ungrown is the RAM running work was granted beyond what it is counted for
@@ -780,7 +765,7 @@ func (m *machine) ungrown() (n int64) {
 // uncached says whether the worker would let r launch as things stand, with no
 // cache freed. Only on a card that others use too must its RAM be wholly free.
 func (m *machine) uncached(r *route) bool {
-	room := m.bare(nil)
+	room := m.bare()
 	if len(r.cards) > 0 && !slices.ContainsFunc(r.cards, func(c *card) bool { return m.peers(c, nil) > 0 }) {
 		room = m.free("ram", nil)
 	}

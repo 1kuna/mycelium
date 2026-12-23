@@ -531,7 +531,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
 			if ctx.Err() == nil {
@@ -727,6 +727,17 @@ func (w *worker) start(ctx context.Context) error {
 	go w.sendLogs(logs)
 	if w.wheelViewProbe != nil {
 		w.wg.Go(func() { w.wheelViewLoop(logs) })
+	}
+	if runner, ok := w.cfg.Runner.(gpuServerRunner); ok && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
+		w.wg.Go(func() {
+			runner.KeepGPUServer(logs, func() { // the queue hears at once, not with the next sample
+				w.mu.Lock()
+				w.sample.Pools = slices.Clone(w.sample.Pools)
+				w.markGPUServer(w.sample.Pools)
+				w.mu.Unlock()
+				w.poke()
+			})
+		})
 	}
 	if probesBuilds {
 		probeCtx, cancel := context.WithCancel(logs)
@@ -1606,12 +1617,28 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	w.applyHostLocked(s, matched)
 }
 
+type gpuServerRunner interface {
+	KeepGPUServer(ctx context.Context, changed func())
+	GPUServerMissing() time.Time // since when, zero while there is one
+}
+
+func (w *worker) markGPUServer(pools []contract.Pool) {
+	runner, ok := w.cfg.Runner.(gpuServerRunner)
+	for i := range pools {
+		if ok && pools[i].Name == "ram" {
+			pools[i].NoGPUServerSince = runner.GPUServerMissing()
+		}
+		pools[i].NoGPUServer = !pools[i].NoGPUServerSince.IsZero()
+	}
+}
+
 // applyLocked takes a memory reading's pools and attempts and applies the
 // memory rule. It leaves the last host reading in place.
 func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
+	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
 	if w.memoryRule(s) {
 		w.poke()
@@ -2018,7 +2045,7 @@ func (w *worker) answerTools(names []string) {
 }
 
 type laneToolProbe interface {
-	// A lane may be absent if the guest did not answer.
+	// Keys are "os/arch". A lane may be absent if the guest did not answer.
 	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
 }
 
@@ -2053,7 +2080,7 @@ func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req e
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		tools, checked := found[l.Kind.OS]
+		tools, checked := found[l.Kind.OS+"/"+l.Kind.Arch]
 		if l.ToolProbeFailed == checked {
 			l.ToolProbeFailed = !checked
 			changed = true

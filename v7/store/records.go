@@ -40,14 +40,17 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	CarryTo         string    `json:"-"` // where its last attempt meant it to carry on, until the next grant
-	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
+	CarryTo         string    `json:"-"`                  // where its last attempt meant it to carry on, until the next grant
+	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
+	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
 	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
-	SidecarFailures int                           `json:"sidecar_failures,omitempty"`
+	SidecarFailures int `json:"sidecar_failures,omitempty"`
+	// GPUServerLosses counts attempts that lost their GPU server.
+	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
 	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
 	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
 
