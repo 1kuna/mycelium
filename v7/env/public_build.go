@@ -235,6 +235,7 @@ func (c *Cache) acquireImage(ctx context.Context, req contract.EnvRequest, logs 
 		return marker{}, false, err
 	}
 	c.hold(key)
+	c.offerImage(req.Recipe, m)
 	return m, false, nil
 }
 

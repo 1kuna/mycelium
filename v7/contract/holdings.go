@@ -20,6 +20,7 @@ type Holdings struct {
 	Session string        `json:"session"`         // new on every process start
 	Seq     uint64        `json:"seq"`             // counts the session's reports: one that arrives after a later one is ignored
 	Version string        `json:"version"`         // HoldingsVersion(Files)
+	Kind    string        `json:"kind,omitempty"`  // machines of one kind can run each other's environment images
 	Peer    *PeerEndpoint `json:"peer,omitempty"`  // absent when this machine serves no peers
 	Files   []FileRef     `json:"files,omitempty"` // the complete set, only when the queue asked
 	Kept    []string      `json:"kept,omitempty"`  // the digests among Files this machine never evicts; sent with Files

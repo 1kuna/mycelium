@@ -584,11 +584,12 @@ type ExtensionRegistration struct {
 }
 
 // EnvironmentImage is a verified environment image one machine built and
-// published for others of the same OS, architecture and platform. Tree is
+// published for others of its kind. Tree is
 // the SHA-256 of the image's canonical tar, which identifies the built
 // result; Archive holds that tar compressed. Marker is the builder's
 // completion record, opaque to the queue. A record without an archive is a
-// want: the machines in WantedBy needed the image and found none.
+// want: the machines in WantedBy needed the image and found none. Read back,
+// WantedBy also lists the machines now reporting that are of their kind.
 type EnvironmentImage struct {
 	Archive FileRef         `json:"archive,omitzero"`
 	Tree    string          `json:"tree,omitempty"`

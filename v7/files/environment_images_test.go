@@ -2,10 +2,14 @@ package files
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -56,5 +60,32 @@ func TestEnvironmentImageRecordFollowsItsArchive(t *testing.T) {
 	}
 	if exists, _ := exists(q.store.environmentImagePath(id)); exists {
 		t.Fatal("stale pointer kept")
+	}
+}
+
+// A queue too busy to answer at once has not said the image is missing: a
+// lookup abandoned here cost a 539-second rebuild of a stored image.
+func TestSlowEnvironmentImageLookupIsNotAMiss(t *testing.T) {
+	q := newQueueSide(t)
+	id := strings.Repeat("a", 64)
+	want := contract.EnvironmentImage{WantedBy: []string{"a"}}
+	if err := q.t.(*transfer).PutEnvironmentImage(t.Context(), id, want); err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asked.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		q.store.Handler().ServeHTTP(w, r)
+	}))
+	defer slow.Close()
+	got, found, err := NewTransfer(slow.URL, "", slow.Client()).(*transfer).GetEnvironmentImage(t.Context(), id)
+	if err != nil || !found || !slices.Equal(got.WantedBy, want.WantedBy) || asked.Load() != 2 {
+		t.Fatalf("lookup = %+v, %v, %v after %d requests", got, found, err, asked.Load())
 	}
 }

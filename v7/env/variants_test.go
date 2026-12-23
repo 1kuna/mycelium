@@ -153,6 +153,35 @@ func TestExtensionVariants(t *testing.T) {
 	}
 }
 
+// An extension's private packages build once: production reuses the image
+// its qualification built. A project's own private lock stays with it.
+func TestExtensionImagesDoNotDependOnTheSubmittingProject(t *testing.T) {
+	const lock = "example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"
+	x := fixtureExtension(t, "true")
+	for name, r := range x.Variants[0].Environments {
+		r.Backend, r.LockFile, r.Python = "uv", "requirements.txt", "3.12"
+		r.Build, r.Files = nil, map[string][]byte{"requirements.txt": []byte(lock)}
+		x.Variants[0].Environments[name] = r
+	}
+	key := func(s contract.Spec, x *contract.Extension) string {
+		t.Helper()
+		vs, err := Variants(s, x)
+		if err != nil || len(vs) == 0 || vs[0].Environment.ImageKey == "" {
+			t.Fatalf("%+v, %v", vs, err)
+		}
+		return vs[0].Environment.ImageKey
+	}
+	check := key(contract.Spec{Project: contract.ExtensionCheckProject, Extension: "fixture@1"}, x)
+	if production := key(contract.Spec{Project: "a", Extension: "fixture@1"}, x); production != check {
+		t.Fatalf("production needs image %s; its check built %s", production, check)
+	}
+	own := contract.Environment{LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{"requirements.txt": []byte(lock)}}
+	a, b := key(contract.Spec{Project: "a", Environment: own}, nil), key(contract.Spec{Project: "b", Environment: own}, nil)
+	if a == b || a == check {
+		t.Fatal("a project's private packages reached another project")
+	}
+}
+
 func TestSourceDistributionImageBelongsToItsProject(t *testing.T) {
 	s := contract.Spec{Project: "project-a", Environment: contract.Environment{
 		Backend: "uv", Python: "3.12", LockFile: "uv.lock", Files: map[string][]byte{

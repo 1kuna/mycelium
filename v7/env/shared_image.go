@@ -14,7 +14,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -24,14 +23,14 @@ import (
 
 // Shared images. A verified image (a public wheel image or an isolated
 // build) runs from any directory, so one machine builds it and others of the
-// same OS, architecture and platform fetch it instead of running the
-// installer. It moves only after a machine of that kind asked for it. The
+// same HostKind and platform fetch it instead of running the installer. It
+// moves only when another machine of that kind is there to use it. The
 // canonical form is a tar of the image; its SHA-256, the tree digest,
 // identifies the built result. A fetcher keeps the extracted tree only if it
 // packs back to the same digest, bit for bit.
 
 const (
-	imageFormat = "environment-image-v1"
+	imageFormat = "environment-image-v2"
 	imageRoot   = "/myce-shared-environment-image"
 	sharesDir   = "image-shares"
 )
@@ -58,7 +57,7 @@ type ImageRecords interface {
 var errNotRelocatable = errors.New("image is not relocatable")
 
 func sharedImageID(r contract.EnvironmentRecipe) string {
-	return hash(struct{ Format, OS, Arch, Platform, Key string }{imageFormat, runtime.GOOS, runtime.GOARCH, r.Platform, r.Key})
+	return hash(struct{ Format, Host, Platform, Key string }{imageFormat, HostKind(), r.Platform, r.Key})
 }
 
 // packImage writes the canonical tar of the image at dir to w and returns
@@ -203,11 +202,11 @@ func unpackArchive(ctx context.Context, archive, dir string) error {
 
 // fetchImage installs a published image of this recipe, if one exists,
 // at its final path. Otherwise it records that this machine wants it, so
-// another machine that has it publishes it on its next use. A missing,
+// a machine that has it publishes it on its next use. A missing,
 // unreachable or unverifiable publication is a cache miss: the caller
 // builds.
 func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io.Writer) (marker, bool) {
-	if c.images == nil {
+	if c.images == nil || HostKind() == "" {
 		return marker{}, false
 	}
 	r := req.Recipe
@@ -291,21 +290,29 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 }
 
 // offerImage publishes a ready image when another machine of this kind
-// has asked for it, in the background and one image at a time, so the
-// job using it starts at once. An image nobody asked for never moves.
+// needs it or is there to need it later, in the background and one image at
+// a time, so the job using it starts at once.
 func (c *Cache) offerImage(r contract.EnvironmentRecipe, m marker) {
-	if c.images == nil {
+	if c.images == nil || HostKind() == "" {
 		return
 	}
-	select {
-	case c.shareSlot <- struct{}{}:
-	default:
-		return // another offer is running; a later use asks again
+	c.mu.Lock()
+	if c.offering[m.Key] {
+		c.mu.Unlock()
+		return
 	}
-	c.hold(m.Key)
+	c.offering[m.Key] = true
+	c.inUse[m.Key]++
+	c.mu.Unlock()
 	go func() {
-		defer func() { <-c.shareSlot }()
-		defer c.Release(m.Key)
+		c.shareSlot <- struct{}{}
+		defer func() {
+			<-c.shareSlot
+			c.mu.Lock()
+			delete(c.offering, m.Key)
+			c.mu.Unlock()
+			c.Release(m.Key)
+		}()
 		if err := c.offer(context.Background(), r, m); err != nil {
 			log.Printf("worker: environment %s: image not shared: %v", short(m.Key), err)
 		}

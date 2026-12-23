@@ -235,12 +235,17 @@ ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
 A verified image (a wheel image or an isolated build, with its own Python)
-is built once per OS, architecture and platform. A worker that needs one
-it doesn't have asks the queue's file store for it. If no machine of its
-kind has published it, the worker adds its machine to the image's list of
-wants and builds it itself. A worker that holds the image, including one
-that asked for it before building it, publishes it the next time it uses
-it if another machine is on that list. The
+is built once per kind of machine: the OS and its macOS major or glibc
+version, the architecture and the platform. A worker that needs one it
+doesn't have asks the queue's file store for it, and keeps asking until the
+store answers. If no machine of its kind has published it, the worker adds
+its machine to the image's list of wants and builds it itself. It then
+publishes the image in the background if another machine of its kind is
+reporting to the queue. Otherwise it publishes when it next uses the image
+after such a machine appears or asks. An image only one machine can run is
+never uploaded. An extension's image is the same for every project that
+runs the extension, so its qualification check builds the image production
+uses. The
 published archive is a tar of the image with its own path replaced by a
 placeholder, and the SHA-256 of that tar identifies the build. The
 publisher keeps the archive in its file cache, like any other upload, so

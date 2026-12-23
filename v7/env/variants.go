@@ -290,14 +290,16 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = extensionRecipe(r, e, t.Platform)
-			selectIsolatedRecipe(&r, s.Project)
+			// The environment belongs to the extension, whichever project
+			// runs it: production reuses the image its check built.
+			selectIsolatedRecipe(&r, contract.ExtensionCheckProject)
 			v.Environment = &r
 		}
 		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}
 		for _, sc := range ev.Execution.Sidecars {
 			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
 				r = extensionRecipe(r, e, t.Platform)
-				selectIsolatedRecipe(&r, s.Project)
+				selectIsolatedRecipe(&r, contract.ExtensionCheckProject)
 				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
 				seen[sc.Environment] = true
 			}
