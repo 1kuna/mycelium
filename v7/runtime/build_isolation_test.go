@@ -79,7 +79,7 @@ func TestIsolatedBuildCannotReadAnotherAttempt(t *testing.T) {
 	var logs logBuf
 	s.Logs = &logs
 	p := start(t, r, s)
-	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 0 || exit.Signaled {
+	if exit := waitExitOf(t, p); exit.Code != 0 || exit.Signaled {
 		t.Fatalf("isolated command exit %+v, cause %+v\n%s", exit, exit.Cause, logs.String())
 	}
 	if b, err := os.ReadFile(filepath.Join(s.Dirs.Work, "result")); err != nil || string(b) != "built" {

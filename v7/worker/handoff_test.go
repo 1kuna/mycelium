@@ -31,6 +31,8 @@ func writeRecord(root string, rec record) error {
 	return w.writeRecord(rec)
 }
 
+const testCluster = "02000000000000000000000000000000"
+
 type roundAPI struct {
 	*fakeAPI
 	key  ed25519.PublicKey
@@ -49,7 +51,7 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	}
 	if !api.plain {
 		reply.Binding = &contract.CheckinBinding{
-			Cluster: "test", Machine: c.Machine, Ledger: c.Ledger,
+			Cluster: testCluster, Machine: c.Machine, Ledger: c.Ledger,
 			Session: c.Session, Round: c.Round, Term: api.term,
 		}
 	}
@@ -104,7 +106,7 @@ func (h *harness) bootQueue(api *roundAPI) {
 	cfg := h.config()
 	cfg.API = api
 	if !api.plain {
-		cfg.Cluster, cfg.SealKey = "test", api.key
+		cfg.Cluster, cfg.SealKey = testCluster, api.key
 	}
 	w, err := newWorker(cfg)
 	if err != nil {
@@ -253,7 +255,7 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 		}
 		h.crash()
 		h.bootQueue(api)
-		generation := contract.TerminalGeneration{Cluster: "test", Term: api.term, Index: 19, Sequence: 18, Root: [32]byte{9}, Generation: "export-18"}
+		generation := contract.TerminalGeneration{Cluster: testCluster, Term: api.term, Index: 19, Sequence: 18, Root: [32]byte{9}, Generation: "export-18"}
 		sign := func(g contract.TerminalGeneration) *contract.TerminalSeal {
 			return &contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(signer, g.SigningBytes())}
 		}
@@ -303,6 +305,103 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 			t.Fatalf("lost or duplicated the running tree on return: %+v", api.sent.Attempts)
 		}
 	})
+}
+
+type announcedCluster struct {
+	*fakeAPI
+	profile contract.QueueCluster
+}
+
+func (a announcedCluster) QueueCluster(context.Context) (contract.QueueCluster, error) {
+	return a.profile, nil
+}
+
+// The queue that continues an ended cluster holds this machine under the
+// last session that committed. Whether the unconfirmed round was that one or
+// not, the running attempt must be adopted under it, once.
+func TestQueueMove(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("last round committed=%t", committed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := replicatedWorker(t)
+				key, signer, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				api.key = key
+				h.crash()
+				h.bootQueue(api)
+				if err := pinQueue(h.root, pinnedQueue{QueueCluster: contract.QueueCluster{Cluster: testCluster, SealKey: key}}); err != nil {
+					t.Fatal(err)
+				}
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				synctest.Wait()
+				live := h.runner.proc(0)
+				live.mu.Lock()
+				live.verified = true
+				live.mu.Unlock()
+				h.runner.adopt[ref1] = live
+				h.crash()
+				h.bootQueue(api)
+				api.drop, api.offline = 1, !committed
+				h.cycle()
+				api.offline = false
+				held := api.session
+				if (held == h.w.session) != committed {
+					t.Fatal("the lost round committed under the wrong session")
+				}
+				sign := func(m contract.QueueMove) contract.QueueMove {
+					m.Signature = ed25519.Sign(signer, m.SigningBytes())
+					return m
+				}
+				move := sign(contract.QueueMove{Cluster: testCluster, Term: api.term, Queue: "next"})
+				old := sign(contract.QueueMove{Cluster: testCluster, Term: api.term - 1, Queue: "next"})
+				other := sign(contract.QueueMove{Cluster: "other", Term: api.term, Queue: "next"})
+				forged := move
+				forged.Queue = "elsewhere"
+				for _, bad := range []contract.QueueMoved{{QueueMove: old}, {QueueMove: other}, {QueueMove: forged}, {QueueMove: move, Session: "stranger"}} {
+					api.edit = func(r *contract.CheckinReply) { *r = contract.CheckinReply{Moved: &bad} }
+					h.cycle()
+					if h.w.upgraded || !api.sent.Retry {
+						t.Fatalf("moved on %+v", bad)
+					}
+				}
+				api.edit = func(r *contract.CheckinReply) {
+					*r = contract.CheckinReply{Moved: &contract.QueueMoved{QueueMove: move, Session: held}}
+				}
+				h.w.mu.Lock()
+				h.w.off = true
+				h.w.mu.Unlock()
+				h.cycle() // a restart would turn it On; the move is saved for the next start
+				if to, err := MovedTo(h.root); h.w.restarting() || to != "next" || err != nil {
+					t.Fatalf("switched Off: restarting=%t, moved to %q, %v", h.w.restarting(), to, err)
+				}
+				h.w.mu.Lock()
+				h.w.off = false
+				h.w.mu.Unlock()
+				if !h.w.restarting() || !h.w.reexec {
+					t.Fatal("a launch can still start after the move")
+				}
+				if pinned, err := PinnedCluster(h.root); !h.w.upgraded || pinned != nil || err != nil {
+					t.Fatalf("did not move: %+v %v", pinned, err)
+				}
+				h.crash()
+				api.session = held // the refused rounds never reached a real queue
+				h.boot()
+				h.cycle()
+				synctest.Wait()
+				c := h.api.last()
+				if c.Round != 0 || c.PreviousSession != held || h.api.session != h.w.session || len(c.Attempts) != 1 || !c.Attempts[0].LiveTree || h.runner.count() != 1 {
+					t.Fatalf("lost or duplicated the running tree: %+v", c)
+				}
+				h.w.cfg.API = announcedCluster{h.api, contract.QueueCluster{Cluster: testCluster, SealKey: key}}
+				if err := h.w.pinCluster(h.ctx); err == nil || !strings.Contains(err.Error(), "moved") {
+					t.Fatalf("returned to the ended cluster: %v", err)
+				}
+			})
+		})
+	}
 }
 
 func TestReplicatedReplyBinding(t *testing.T) {

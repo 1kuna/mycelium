@@ -310,7 +310,7 @@ func (w *worker) run(ctx context.Context) error {
 		idle := w.offIdle()
 		w.heard = false
 		w.cycle(ctx)
-		if w.upgraded {
+		if w.restarting() {
 			w.stopPreparation()
 			// Re-exec skips defers. Let the probe finish its mount and
 			// release the staging volume before replacing the worker.
@@ -891,7 +891,7 @@ func (w *worker) cycle(ctx context.Context) {
 				log.Printf("worker: queue discovery: %v", err)
 				return
 			}
-			w.upgraded = true
+			w.restartInto()
 			return
 		}
 		if errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
@@ -918,6 +918,14 @@ func (w *worker) cycle(ctx context.Context) {
 	if w.cfg.Cluster != "" {
 		if !reply.FitsControl() {
 			log.Print("worker: oversized control reply")
+			return
+		}
+		if reply.Moved != nil {
+			if err := w.acceptMove(*reply.Moved); err != nil {
+				log.Printf("worker: queue move: %v", err)
+				return
+			}
+			w.restartInto()
 			return
 		}
 		if reply.Seal != nil {
@@ -1272,11 +1280,7 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		w.refusedRelease = contract.ReleaseTarget{}
 		return
 	}
-	w.mu.Lock()
-	off := w.off
-	w.mu.Unlock()
-	// The new binary would start On again.
-	if off || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+	if w.isOff() || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
 		return
 	}
 	w.refusedRelease = contract.ReleaseTarget{}
@@ -1287,10 +1291,26 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		}
 		return
 	}
+	w.restartInto()
+}
+
+// restartInto ends launches, and the loop once restarting allows it, so that a
+// fresh process takes over. Every reason to restart goes through it.
+func (w *worker) restartInto() {
 	w.startMu.Lock()
 	w.reexec = true
 	w.startMu.Unlock()
 	w.upgraded = true
+}
+
+// restarting reports that this process should hand over now. The next one would
+// start On again, so while the owner has it Off this one stays until Off ends it.
+func (w *worker) restarting() bool { return w.upgraded && !w.isOff() }
+
+func (w *worker) isOff() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.off
 }
 
 // observe takes one sample, or with full false only the memory reading, and

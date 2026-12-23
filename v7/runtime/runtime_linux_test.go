@@ -88,6 +88,31 @@ func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 	}
 }
 
+// A stop reads every process of a tree while they exit. One that exits
+// between the open and the read must count as gone, or the stop gives up with
+// the rest of the tree suspended.
+func TestStatOfProcessThatExitsBeforeTheRead(t *testing.T) {
+	cmd := exec.Command("sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Open(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stat.Close()
+	// This path opens the same file even after the process is gone.
+	path := fmt.Sprintf("/proc/self/fd/%d", stat.Fd())
+	if _, err := readStat(path); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	if _, err := readStat(path); err != syscall.ESRCH {
+		t.Fatalf("a process that exited before the read: %v", err)
+	}
+}
+
 func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 	proc := t.TempDir()
 	for _, dir := range []string{"fd", "fdinfo"} {
@@ -172,7 +197,7 @@ func TestBusyExecutableIsAHostFailure(t *testing.T) {
 			p := start(t, r, s)
 			check := func(p contract.Process, output *logBuf) {
 				t.Helper()
-				exit := waitExitOf(t, p, 10*time.Second)
+				exit := waitExitOf(t, p)
 				c := exit.Cause
 				if c == nil || c.Class != "host" || c.Code != "launch_busy" ||
 					!strings.Contains(c.Reason, syscall.ETXTBSY.Error()) || strings.Contains(c.Reason, path) {
@@ -419,7 +444,7 @@ func TestAttemptInheritsOOMScore(t *testing.T) {
 			s := spec(t, "cat /proc/self/oom_score_adj")
 			s.OOMScoreAdj, s.Logs = score, &logs
 			p := start(t, New(Config{}), s)
-			if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 || exit.Signaled {
+			if exit := waitExitOf(t, p); exit.Code != 0 || exit.Signaled {
 				t.Fatalf("attempt exited %+v", exit)
 			}
 			if got := strings.TrimSpace(logs.String()); got != strconv.Itoa(score) {
@@ -608,7 +633,7 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
 	// The kill lands between samples; memory.peak still shows the charge.
-	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM || !e.MemoryLimitHit || e.RAMPeak < hog.MemoryLimit/2 {
+	if e := waitExitOf(t, start(t, r, hog)); !e.OOM || !e.MemoryLimitHit || e.RAMPeak < hog.MemoryLimit/2 {
 		t.Fatalf("exit %+v", e)
 	}
 	select {
@@ -652,7 +677,7 @@ func TestLandlockConfinement(t *testing.T) {
 			var logs logBuf
 			s := spec(t, script)
 			s.Isolation, s.Logs, s.ReadRoots = c.isolation, &logs, []string{secretDir}
-			waitExitOf(t, start(t, r, s), 20*time.Second)
+			waitExitOf(t, start(t, r, s))
 			out := logs.String()
 			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, "data-ok") || !strings.Contains(out, c.want) || !strings.Contains(out, "moved-between-folders") || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
 				t.Fatalf("output %q", out)
@@ -698,7 +723,7 @@ func TestBwrapConfinement(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `cat `+token+`; python3 -c 'print("python-ok")'; echo done`)
 	s.Isolation, s.Logs, s.ReadRoots = "sandboxed", &logs, []string{secretDir}
-	waitExitOf(t, start(t, r, s), 20*time.Second)
+	waitExitOf(t, start(t, r, s))
 	if out := logs.String(); strings.Contains(out, "fleet-secret") || !strings.Contains(out, "python-ok") || !strings.Contains(out, "done") {
 		t.Fatalf("output %q", out)
 	}
@@ -790,7 +815,7 @@ ctypes.CDLL(None).pthread_exit(None)
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	exit := waitExitOf(t, p, 10*time.Second)
+	exit := waitExitOf(t, p)
 	pids := readPids(t, path)
 	if len(pids) != 2 || !exit.MemoryLimitHit || !exit.OOM || exit.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("surviving thread exceeded the memory cap: pids %v, exit %+v", pids, exit)
@@ -880,7 +905,7 @@ func TestKillWaitsForForkingSessionToDrain(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Kill did not return after the session stopped forking")
 	}
-	waitExitOf(t, p, 10*time.Second)
+	waitExitOf(t, p)
 	if generations < 2 {
 		t.Errorf("only %d generations forked", generations)
 	}

@@ -80,9 +80,36 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 			flip(t, path, c.old, c.new)
-			_, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
+			// Nothing reads the row: the check beside the queue finds it, at
+			// the earliest while the queue is still opening.
+			d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
+			if err == nil {
+				select {
+				case <-d.Damaged():
+				case <-time.After(20 * time.Second):
+					t.Error("the damage was not found")
+				}
+				err = errors.Join(d.Err(), d.Close())
+			}
 			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "row") {
+				t.Fatalf("damage: %v", err)
+			}
+			// It does not serve again until the database is sound.
+			if _, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("opened a damaged database: %v", err)
+			}
+			flip(t, path, c.new, c.old)
+			for range 2 {
+				d = openTest(t, path)
+				if err := d.Verify(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(path + damagedSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the damage record is still there: %v", err)
 			}
 		})
 	}
@@ -104,6 +131,11 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 			d := openTest(t, path)
 			write(t, d, fill)
 			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// This record moves the full check before serving, so only the
+			// read is left to find the damage.
+			if err := os.WriteFile(path+damagedSuffix, []byte("test"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			d = openTest(t, path)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"mycelium/v7/localfs"
 )
@@ -148,28 +150,47 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 		return cmd
 	}
 
-	interrupted := install(t.TempDir())
-	interrupted.Stderr = os.Stderr
-	if err := interrupted.Start(); err != nil {
-		t.Fatal(err)
+	// Start uv and return once n installs are unpacking. How long uv takes to
+	// launch and find Python is up to the machine; only its exit is a failure.
+	start := func(cmd *exec.Cmd, n int) <-chan error {
+		t.Helper()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			err := cmd.Wait()
+			if err != nil {
+				err = fmt.Errorf("%w\n%s", err, stderr.String())
+			}
+			done <- err
+		}()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for !unpacking(n) {
+			select {
+			case err := <-done:
+				t.Fatalf("uv exited before download %d: %v", n, err)
+			case <-tick.C:
+			}
+		}
+		return done
 	}
-	eventually(t, "the first partial download", func() bool { return unpacking(1) })
+
+	interrupted := install(t.TempDir())
+	killed := start(interrupted, 1)
 	if err := interrupted.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	_ = interrupted.Wait()
+	<-killed
 	orphan := partialDownloads(t, cache)
 	if len(orphan) != 1 {
 		t.Fatalf("killed uv left %v, want one partial download", orphan)
 	}
 
-	live := install(t.TempDir())
-	var stderr bytes.Buffer
-	live.Stderr = &stderr
-	if err := live.Start(); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the second partial download", func() bool { return unpacking(2) })
+	live := start(install(t.TempDir()), 2)
 	if err := c.PruneRetired(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -177,8 +198,8 @@ func TestPruneAfterInterruptedUVKeepsConcurrentInstall(t *testing.T) {
 		t.Fatalf("pruned under a live uv: %v remain", got)
 	}
 	close(finish)
-	if err := live.Wait(); err != nil {
-		t.Fatalf("concurrent install: %v\n%s", err, stderr.String())
+	if err := <-live; err != nil {
+		t.Fatalf("concurrent install: %v", err)
 	}
 	if got := partialDownloads(t, cache); !slices.Equal(got, orphan) {
 		t.Fatalf("after the install: %v, want only %v", got, orphan)

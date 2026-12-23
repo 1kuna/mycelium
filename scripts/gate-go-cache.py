@@ -55,10 +55,8 @@ def trim(root, cap, min_age=0):
             break
         path.unlink(missing_ok=True)
         remaining -= size
-    after = sum(size for _, size, _ in inventory(root)) if remaining != before else before
-    print(f"go cache: {before} bytes before, {after} bytes after (cap {cap} bytes)", flush=True)
-    if after > cap and not min_age:
-        raise ValueError("Go cache object allocation exceeds cap")
+    # Builds outside the gate lock may be adding entries now; the next gate trims those.
+    print(f"go cache: {before} bytes before, {remaining} bytes after (cap {cap} bytes)", flush=True)
 
 
 def trim_alone(root, lock, cap):
@@ -109,7 +107,7 @@ def run(command, root, lock, cap):
         return 128 - status
     try:
         trim_alone(root, lock, cap)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         print(f"go cache: {exc}", file=sys.stderr)
         if report := os.environ.get("GATE_FAILURE_REPORT"):
             with open(report, "a") as out:

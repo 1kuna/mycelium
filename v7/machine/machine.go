@@ -79,7 +79,7 @@ func Summary(findings []Finding) string {
 		case Person:
 			parts = append(parts, "needs a person: "+f.Name+" ("+f.Person+")")
 		case Failed:
-			parts = append(parts, "could not repair "+f.Name)
+			parts = append(parts, f.Name+": "+f.Detail)
 		case Restart:
 			parts = append(parts, f.Name+" waits for a restart")
 		}

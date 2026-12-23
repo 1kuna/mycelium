@@ -51,6 +51,7 @@ type Queue interface {
 	PreviewReplicas(context.Context, ReplicaPreviewRequest) (ReplicaPreview, error)
 	IdleRelease(context.Context, []IdleEngine) IdleRelease
 	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
+	Reliability(from, through time.Time) (Reliability, error)
 
 	// Extensions and receivers.
 	AddExtension(ctx context.Context, e Extension) (ExtensionRegistration, error)

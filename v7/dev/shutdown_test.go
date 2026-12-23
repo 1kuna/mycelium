@@ -75,10 +75,6 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err := n.Close(); err != nil { // moves the row from the WAL into the database
 		t.Fatal(err)
 	}
-	n = open()
-	done := make(chan error, 1)
-	go func() { done <- n.Run(t.Context()) }()
-
 	raw, err := os.ReadFile(cfg.DB)
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +83,6 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
 	damaged := 0 // the row, and the change log's copy of it
 	for at := range raw {
 		if bytes.HasPrefix(raw[at:], []byte("INTACT-A")) {
@@ -100,12 +95,17 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if damaged == 0 {
 		t.Fatal("the row is not in the database file")
 	}
-	// A commit makes readers drop their cached pages.
-	if err := n.Queue.SetSetting(t.Context(), "other", []byte("1")); err != nil {
+	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.Queue.Setting(t.Context(), "subject"); !errors.Is(err, store.ErrCorrupt) {
-		t.Fatalf("read of the damaged row: %v", err)
+	// Nothing reads the row: the check beside the queue finds it, at the
+	// earliest while the queue is still opening.
+	done := make(chan error, 1)
+	n, err = NewQueue(cfg)
+	if err != nil {
+		done <- err
+	} else {
+		go func() { done <- n.Run(t.Context()) }()
 	}
 	select {
 	case err := <-done:
@@ -115,8 +115,10 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the damaged queue kept running")
 	}
-	if err := n.Close(); err != nil {
-		t.Fatal(err)
+	if n != nil {
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n, err := NewQueue(cfg); !errors.Is(err, store.ErrCorrupt) {
 		if err == nil {
