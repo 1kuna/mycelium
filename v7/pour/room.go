@@ -38,6 +38,7 @@ type machine struct {
 	coming  int64 // RAM kept for work on its way here
 	lagged  bool  // the reading still includes an attempt that has gone
 	large   int64 // what a job of unknown size may turn out to take; zero when nothing says
+	seen    int64 // the most RAM a running job of unknown size is on its way to there
 	agreed  bool  // its starts were weighed when they were planned
 }
 
@@ -72,6 +73,9 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	read   bool              // it is measured, and how fast it grows
+	rate   float64           // bytes of RAM it takes each second
+	grows  int64             // RAM it is still expected to take
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
@@ -180,14 +184,25 @@ func (p *pass) account(m *machine) {
 			}
 		}
 		for name, e := range a.Expected {
-			if n, ok := h.known[name]; ok {
-				e = min(e, n)
+			n, answered := h.known[name]
+			if answered {
+				e = n
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
 				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-					need = foot + int64(max(0, g)*ran.Seconds())
+					if !answered {
+						// As much again as it has is the most its past can promise.
+						need = foot + min(foot, int64(max(0, g)*ran.Seconds()))
+						if need-foot > foot/2 { // still climbing: it may well take what it was given
+							need = max(need, clamp(e))
+						}
+					}
+					need = max(need, foot)
+					if name == "ram" {
+						h.read, h.rate, h.grows = true, max(0, g), need-foot
+					}
 				}
 				need = max(need, foot, peak)
 				held = need - foot
@@ -202,6 +217,9 @@ func (p *pass) account(m *machine) {
 			if pl := m.pools[name]; pl != nil {
 				pl.free -= held
 			}
+		}
+		if h.read && h.guesses() {
+			m.seen = max(m.seen, h.need["ram"])
 		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
@@ -424,7 +442,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !m.bears(r, g) {
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -460,6 +478,48 @@ func (m *machine) bears(r *route, g gone) bool {
 	}
 	return left >= 0
 }
+
+// widens says whether one more job of unknown size may start where nothing
+// yet says how large such jobs get. The first starts alone. It climbs before
+// those that start after it, so it is the warning: each time it has stayed
+// level for as long as news of it may take, one more joins. While they climb,
+// another joins only after as long again as it took to add the last, and only
+// if all of them fit once they get as large as the largest is on its way to.
+// Work is never stopped to hurry this along: what g marks still counts.
+func (m *machine) widens(r *route, g gone) bool {
+	if !r.blind || urgent(r.j) {
+		return true
+	}
+	left, there, now := m.free("ram", g)-r.ram, 0, m.v.Sample.At
+	var oldest, first, last time.Time // first of those that climb
+	for _, h := range m.holds {
+		if !h.guesses() {
+			continue
+		}
+		there++
+		last = later(last, h.start)
+		if oldest.IsZero() || h.start.Before(oldest) {
+			oldest = h.start
+		}
+		if h.climbs() {
+			left -= max(0, m.seen-h.need["ram"])
+			if first.IsZero() || h.start.Before(first) {
+				first = h.start
+			}
+		}
+	}
+	switch {
+	case there == 0:
+		return true
+	case !first.IsZero():
+		return left >= 0 && now.Sub(last) >= last.Sub(first)
+	}
+	return now.Sub(oldest) >= time.Duration(there)*max(m.v.Allowance, time.Second)
+}
+
+// climbs says whether h, whose size nobody knew, still grows: at its present
+// pace it gains at least half its size again in the time it has run.
+func (h *hold) climbs() bool { return h.read && h.grows > (h.need["ram"]-h.grows)/2 }
 
 // reach is how large a job of unknown size may get there: as large as nearly
 // any, or all that what serves someone leaves.

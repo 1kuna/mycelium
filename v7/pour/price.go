@@ -29,6 +29,7 @@ type route struct {
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
 	guessed   bool     // its size is a try, not evidence
+	blind     bool     // and no other job says how large they get
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	stated    [2]int64 // that size: RAM, and memory on each card
@@ -210,8 +211,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.ram = clamp(r.est.PeakHost)
 	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
-		r.guessed, r.ram = true, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
-		if t := p.typical.ram; t > 0 {
+		t := p.typical.ram
+		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
+		if r.blind {
+			r.ram = max(r.ram, min(most, m.seen)) // or what those running there are on their way to
+		} else {
 			r.ram = min(r.ram, t)
 		}
 	}
