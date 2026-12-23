@@ -32,7 +32,7 @@ If a job waits on a `qualified host sharing limit`, the model has reached the nu
 | Work | Command |
 | --- | --- |
 | Anything you would run in a project, such as its full test suite | `myce run -- COMMAND ARGS` from the root of the Git checkout or worktree |
-| One-off that needs no project files | The same command outside a checkout. It runs in an empty directory with the worker’s own tools |
+| One-off that needs no project files, such as `uname -a` | `cd ~ && myce run -- COMMAND ARGS`. Outside a checkout it runs in an empty directory with the worker’s own tools. Inside one it sends the whole project first |
 | See where a command could run without submitting it | `myce run --resolve -- COMMAND ARGS` |
 | Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
 | Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |

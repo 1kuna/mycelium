@@ -9,10 +9,13 @@ fields, pieces, stages and control.
 ## One-line commands
 
 ```sh
-myce run -- echo hello
+cd ~ && myce run -- uname -sm
+myce run --cpu 2 --detach -- ./scripts/task.sh
 myce run --gpu cuda --project demo -- python task.py
-myce run --cpu 2 --detach -- python task.py
 ```
+
+A quick check of a machine belongs outside a checkout, as in the first line.
+Inside one, the same command sends the whole project and its tools first.
 
 Arguments pass literally; use `sh -c '...'` for shell syntax. Defaults: CPU,
 one core, project `default`, class `experiment`, not resumable. Mycelium

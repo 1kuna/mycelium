@@ -179,12 +179,12 @@ func TestLeadingVariables(t *testing.T) {
 	}
 }
 
-// The staged files become a repository even without the caller's Git
+// The staged source, but not an --input file, becomes a repository even without the caller's Git
 // identity, and the command keeps its arguments and exit code.
 func TestGitCheckout(t *testing.T) {
 	dir := t.TempDir()
-	writeFiles(t, dir, map[string]string{"a b.py": "1", ".gitignore": "a*\n", ".myce-inputs/x": "1"})
-	argv := gitCheckout([]string{"sh", "-c", `git ls-files; git log --format=%s; echo "$1"; exit 7`, "x", "two words"})
+	writeFiles(t, dir, map[string]string{"a b.py": "1", ".gitignore": "a*\n", ".myce-inputs/x": "1", "data/it's [1]": "1"})
+	argv := gitCheckout([]string{"sh", "-c", `git ls-files; git log --format=%s; echo "$1"; exit 7`, "x", "two words"}, []string{"data/it's [1]"})
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir()}

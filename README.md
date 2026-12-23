@@ -72,7 +72,7 @@ with one computer that stays on, in the folder where you built `myce`:
 ./myce install queue
 ./myce install worker
 ./myce status
-./myce run -- echo hello
+./myce run --name hello -- echo hello
 ```
 
 The first two commands install the queue and a worker as background services

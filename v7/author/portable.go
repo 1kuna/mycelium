@@ -1001,7 +1001,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 	}
 	if d.suite.git {
-		s.Run.Command = gitCheckout(s.Run.Command)
+		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))
 	}
 	return nil
 }

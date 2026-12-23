@@ -391,14 +391,19 @@ func args0(args []string) string {
 
 // gitCheckout turns the staged files back into a repository, for suites that
 // ask Git for their root or their files. Its own global settings cover a job
-// account that doesn't own the staged folder, and tests that commit.
-func gitCheckout(command []string) []string {
-	return append([]string{"sh", "-c", gitCheckoutScript, "myce-git"}, command...)
+// account that doesn't own the staged folder, and tests that commit. Inputs stay
+// untracked, as they are in the caller's checkout.
+func gitCheckout(command, inputs []string) []string {
+	var untracked strings.Builder
+	for _, name := range inputs {
+		untracked.WriteString(" ':(exclude,literal)" + strings.ReplaceAll(name, "'", `'\''`) + "'")
+	}
+	return append([]string{"sh", "-c", fmt.Sprintf(gitCheckoutScript, untracked.String()), "myce-git"}, command...)
 }
 
 const gitCheckoutScript = `export GIT_CONFIG_GLOBAL="${TMPDIR:-/tmp}/myce-gitconfig"
 printf '[safe]\n\tdirectory = *\n[user]\n\tname = mycelium\n\temail = mycelium@localhost\n[init]\n\tdefaultBranch = main\n' > "$GIT_CONFIG_GLOBAL" &&
-git init -q . && git add -A -f -- . ':(exclude).myce*' && git commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
+git init -q . && git add -A -f -- . ':(exclude).myce*'%s && git commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
 
 var variable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 var credentialVariable = regexp.MustCompile(`(?i)(token|secret|passw|api_?key|credential)[^=]*=.`)
