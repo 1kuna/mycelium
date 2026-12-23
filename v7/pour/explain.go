@@ -82,8 +82,8 @@ func (p *pass) lacks(r *route) string {
 	switch {
 	case m.tight:
 		return "RAM is short"
-	case m.stalls(r):
-		return fmt.Sprintf("programs there are stalling on memory, and none is free in a piece large enough for new GPU work: until that changes, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
+	case m.stalls(r, nil):
+		return fmt.Sprintf("programs there are stalling on memory, and none is free in a piece large enough for new GPU work: until that changes, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare(nil))))
 	case m.free("ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.free("ram", nil) < min(r.opening, m.empty):

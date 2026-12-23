@@ -737,25 +737,26 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 // for a unified CUDA card, whose driver has failed to allocate during stalls
 // whatever was free (#3812). A job of unknown size counts at its guess here;
 // bears still keeps what serves someone safe from it turning out large.
-func (m *machine) stalls(r *route) bool {
-	return m.stalled && (r.ram > m.bare() || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
+// What the work g marks holds is wholly free once that work is gone.
+func (m *machine) stalls(r *route, g gone) bool {
+	return m.stalled && (r.ram > m.bare(g) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
 }
 
 // forBuilds is the RAM a new build may use.
 func (m *machine) forBuilds() int64 {
 	if m.stalled {
-		return m.bare()
+		return m.bare(nil)
 	}
 	return m.free("ram", nil)
 }
 
 // bare is the RAM that is free without freeing any cache.
-func (m *machine) bare() int64 {
+func (m *machine) bare(g gone) int64 {
 	ram := m.pools["ram"]
 	if ram == nil {
 		return 0
 	}
-	return ram.free - ram.cache
+	return m.free("ram", g) - ram.cache
 }
 
 // ungrown is the RAM running work was granted beyond what it is counted for
@@ -772,7 +773,7 @@ func (m *machine) ungrown() (n int64) {
 // uncached says whether the worker would let r launch as things stand, with no
 // cache freed. Only on a card that others use too must its RAM be wholly free.
 func (m *machine) uncached(r *route) bool {
-	room := m.bare()
+	room := m.bare(nil)
 	if len(r.cards) > 0 && !slices.ContainsFunc(r.cards, func(c *card) bool { return m.peers(c, nil) > 0 }) {
 		room = m.free("ram", nil)
 	}
