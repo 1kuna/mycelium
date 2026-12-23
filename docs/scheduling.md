@@ -36,6 +36,12 @@ derived variant is never first choice by default: it has to be shown.
    can't be judged: noise alone moves it by 1% or more, or it differs and the
    job draws random numbers.
 
+A kind of work is one program with its options, environment and models,
+whatever values and input files it is given. A match lets two results through
+before the form is tried again, the next match four, then eight. The first
+mismatch refuses the form for the whole kind, and jobs still running in it go
+back to run as written.
+
 A trial's output is never delivered. A shown form that later fails is run again
 as written, and is refused if that succeeds. Production jobs, jobs with a
 pinned card or `verified_only`, compiled extensions of one maker (Triton
@@ -52,6 +58,9 @@ check fails where they are missing. Production still runs only the authored vari
 the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
+The `pour` planner sizes a job nobody has measured by what others of its kind
+have needed, and after one is killed for memory, by twice what that one had. A
+rebuilt program is not tried on a machine that lends less than that.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the
 lower estimated time to a result, including setup. Equal estimates favor
