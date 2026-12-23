@@ -45,10 +45,11 @@ type route struct {
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
 	spread time.Duration
-	works  float64 // chance that one try succeeds
-	known  bool    // run was measured, not assumed
-	away   bool    // not where its author pinned it
-	worse  bool    // a rebuilt form that takes longer than the job's own
+	works  float64       // chance that one try succeeds
+	known  bool          // run was measured, not assumed
+	stays  time.Duration // nearly any job there would be done by then
+	away   bool          // not where its author pinned it
+	worse  bool          // a rebuilt form that takes longer than the job's own
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.
@@ -175,8 +176,12 @@ func (p *pass) takes(r *route) {
 		}
 	}
 	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
+	r.stays = r.run
+	if !r.known && r.j.usual == 0 {
+		r.stays = p.typical.stays
+	}
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
-		r.run = min(r.run, v.WallTime)
+		r.run, r.stays = min(r.run, v.WallTime), min(r.stays, v.WallTime)
 	}
 	if r.ready = e.Setup; r.ready == contract.Unknown {
 		if r.ready = 0; !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v) || e.MissingBytes > 0 {
@@ -219,7 +224,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
-		r.ram = max(r.ram, min(most, m.seenLike(r.j, r.blind))) // or what those like it there are on their way to
+		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	if least > could {

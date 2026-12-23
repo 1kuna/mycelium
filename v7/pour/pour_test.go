@@ -2504,3 +2504,35 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 		}
 	}
 }
+
+// A job that keeps growing holds others back only by what it may take while
+// they run, however long it has grown. There is room for all of them here.
+func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {
+	t.Parallel()
+	for _, ram := range []uint64{3, 8} {
+		w := newWorld(box("a", 16, 62, "linux"))
+		w.every = 5 * time.Second
+		w.production("prod", 1, 5*time.Hour, false)
+		grower := work("grower", 4*time.Hour, 1, ram, "linux")
+		grower.climbs = 4 * time.Hour
+		w.submit(grower)
+		for range 2 {
+			w.step(t, time.Hour)
+		}
+		for i := range 60 {
+			w.submit(work(fmt.Sprint("small", i), 5*time.Minute, 1, 1, "linux"))
+		}
+		for range 28 * time.Minute / w.every { // 14 cores need 22, and the first few start one by one
+			w.step(t, w.every)
+		}
+		left := 0
+		for id, j := range w.jobs {
+			if strings.HasPrefix(id, "small") && !j.ended {
+				left++
+			}
+		}
+		if left > 0 || w.jobs["prod"].on == nil || w.jobs["grower"].on == nil {
+			t.Errorf("beside a job that grows to %d GiB, %d of 60 small jobs are left", ram, left)
+		}
+	}
+}

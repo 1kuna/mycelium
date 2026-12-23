@@ -373,7 +373,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
-		grown.ram, grown.rest = max(r.ram, m.reach(g)), r.width > 0
+		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.width > 0
 	}
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
