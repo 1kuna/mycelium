@@ -1,0 +1,246 @@
+package install
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+var printedLine = regexp.MustCompile(`curl .* \| sh -s ([0-9]{8})`)
+
+// lineServer is a queue whose program is a script that says how it was run.
+func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, string) {
+	q, srv, c, pin, _ := hubServer(t, "")
+	return q, srv, c, pin
+}
+
+// hubServer serves the identity file named, or a new hub's.
+func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *client.Client, string, string) {
+	if identity == "" {
+		s := Setup{}
+		s.Role, s.Node.DB = "queue", filepath.Join(t.TempDir(), "queue.db")
+		identity = IdentityPath(filepath.Dir(s.Node.DB))
+		if err := s.placeIdentity(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, pin, err := LoadIdentity(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served, key, err := ServeIdentity(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := &attachQueue{kv: map[string][]byte{}}
+	exe := hubProgram(identity)
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n[ \"$1\" = version ] && exit ${BROKEN:-0}\necho \"ran: $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	mux.Handle("/", AttachHandler(q, pin, nil, nil))
+	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
+	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
+		mux.Handle(route, line)
+	}
+	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })
+	srv.TLS = served
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "t", HTTP: &http.Client{Transport: contract.PinnedTransport(pin)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q, srv, c, pin, identity
+}
+
+func hubProgram(identity string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(identity)), "myce")
+}
+
+// The owner runs one command, the new computer one line, and the owner says
+// yes once, having seen which computer it is. A no reaches the new computer.
+func TestAttachFromOneLine(t *testing.T) {
+	for _, c := range []struct {
+		answer, owner, newcomer string
+	}{
+		{"\n", "", ""},
+		{"y\n", "", ""},
+		{"n\n", "not attached", "was no"},
+	} {
+		t.Run(strings.TrimSpace(c.answer), func(t *testing.T) {
+			q, srv, client, _ := lineServer(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var owner, shown screen
+			answer, press := io.Pipe()
+			done, joined := make(chan error, 1), make(chan error, 1)
+			go func() { done <- attachAnother(ctx, client, false, answer, &owner) }()
+			code := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))[1]
+			go func() {
+				_, _, err := pairAnywhere(ctx, srv.URL, code, testKnock, &shown, &shown)
+				joined <- err
+			}()
+			owner.wait(t, "m2 (linux/arm64, 4 CPUs, 8 GB)\nAttach it?")
+			if q.stored() != 0 {
+				t.Fatal("attached before the owner answered")
+			}
+			io.WriteString(press, c.answer)
+			for _, side := range []struct {
+				err  error
+				want string
+			}{{<-done, c.owner}, {<-joined, c.newcomer}} {
+				if (side.err == nil) != (side.want == "") || side.err != nil && !strings.Contains(side.err.Error(), side.want) {
+					t.Fatalf("got %v, want %q", side.err, side.want)
+				}
+			}
+			if want := map[bool]int{true: 1}[c.owner == ""]; q.stored() != want {
+				t.Fatalf("%d credentials stored, want %d", q.stored(), want)
+			}
+		})
+	}
+}
+
+// The line itself, run by a real shell and curl.
+func TestLineRunsMyceFromTheQueue(t *testing.T) {
+	_, srv, c, _, identity := hubServer(t, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var owner screen
+	go attachAnother(ctx, c, false, strings.NewReader(""), &owner)
+	found := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))
+	line, code := found[0], found[1]
+	host := regexp.MustCompile(`https://[^/]+`).FindString(line)
+	line = strings.Replace(line, host, srv.URL, 1) // the test server listens only here
+	run := func(line string) (string, error) {
+		cmd := exec.Command("sh", "-c", line)
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		left, _ := filepath.Glob(filepath.Join(strings.TrimPrefix(cmd.Env[len(cmd.Env)-1], "HOME="), ".myce*"))
+		if len(left) != 0 {
+			t.Errorf("left behind: %v", left)
+		}
+		return string(out), err
+	}
+	if out, err := run(line); err != nil || !strings.Contains(out, "ran: attach --queue "+srv.URL+" --code "+code) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// The hub installs a new build of itself, or restarts: the same line works.
+	if err := os.WriteFile(hubProgram(identity), []byte("#!/bin/sh\necho \"ran: new $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(line); err != nil || !strings.Contains(out, "ran: new attach") {
+		t.Fatalf("after its program was replaced: %v\n%s", err, out)
+	}
+	_, again, _, _, _ := hubServer(t, identity)
+	if out, err := run(strings.Replace(line, srv.URL, again.URL, 1)); err != nil || !strings.Contains(out, "ran: attach") {
+		t.Fatalf("after a restart: %v\n%s", err, out)
+	}
+	t.Setenv("BROKEN", "1")
+	if out, err := run(line); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "./myce attach --queue "+srv.URL+" --code "+code) {
+		t.Fatalf("a program that can't run here: %v\n%s", err, out)
+	}
+	t.Setenv("BROKEN", "0")
+	// Another queue at that address, which can't have the key, runs nothing.
+	key := regexp.MustCompile(`sha256//[^']+`).FindString(line)
+	if out, _ := run(strings.Replace(line, key, "sha256//"+strings.Repeat("A", 43)+"=", 1)); strings.Contains(out, "ran:") {
+		t.Fatalf("ran a program from a queue with another key:\n%s", out)
+	}
+}
+
+// A computer the queue has no program for is told what to do.
+func TestLineForAnotherKindOfComputer(t *testing.T) {
+	for kind, want := range map[string]string{
+		"Linux aarch64": "go build", "Linux x86_64": "go build", "Darwin arm64": "go build",
+		"Darwin x86_64": "Intel Macs can't attach", "FreeBSD amd64": "needs Linux or a Mac",
+	} {
+		system, machine, _ := strings.Cut(kind, " ")
+		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil)
+		cmd := exec.Command("sh", "-s", "12345678")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) {
+			t.Errorf("%s: %v\n%s", kind, err, out)
+		}
+	}
+}
+
+// A hub that runs a signed release also hands out the kinds it isn't itself.
+func TestLineServesEveryKindInTheRelease(t *testing.T) {
+	q, srv, _, pin := lineServer(t)
+	program := []byte("the program for the other kind")
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(program) }))
+	t.Cleanup(publisher.Close)
+	other := map[bool]string{true: "arm64", false: "amd64"}[runtime.GOARCH == "amd64"]
+	sum := sha256.Sum256(program)
+	r := Release{Origin: publisher.URL,
+		CACert:   string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw})),
+		Manifest: Manifest{Artifacts: []Artifact{{OS: "linux", Arch: other, File: "f", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(program))}}}}
+	r.EnableTargets()
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.SetSetting(t.Context(), contract.SettingRelease, raw)
+	hc := &http.Client{Transport: contract.PinnedTransport(pin)}
+	get := func(path string) string {
+		resp, err := hc.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if script := get(RouteLine); !strings.Contains(script, "linux/"+other+") sum="+hex.EncodeToString(sum[:])) {
+		t.Fatalf("the script doesn't offer it:\n%s", script)
+	}
+	if got := get(RouteProgram + "?os=linux&arch=" + other); got != string(program) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// An older hub has no line to give, and says what to do about it.
+func TestAttachOnAnOlderHub(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attachAnother(t.Context(), c, false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Another computer is sent where this one reaches the hub, or on the hub
+// itself, to its joining port.
+func TestLineNamesAnAddressThatWorks(t *testing.T) {
+	for queue, want := range map[string]string{
+		"https://192.0.2.7:36547": "192.0.2.7:36547", "http://192.0.2.7:7331": "192.0.2.7:7332",
+	} {
+		if got, err := hubAddress(queue, 7332); err != nil || got != want {
+			t.Errorf("%s: %q, %v, want %q", queue, got, err, want)
+		}
+	}
+	if got, err := hubAddress("http://127.0.0.1:7331", 7332); err == nil && (!strings.HasSuffix(got, ":7332") || strings.HasPrefix(got, "127.")) {
+		t.Errorf("on the hub: %q", got)
+	}
+}

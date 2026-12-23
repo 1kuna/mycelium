@@ -63,6 +63,10 @@ func TestCommandProducers(t *testing.T) {
 		// machine, both through the queue's own commands.
 		"/api/attach/", "POST /api/attach/knock", "POST /api/attach/pair", "GET /api/attach/self", "DELETE /api/attach/self",
 		"GET /api/attach/pending", "POST /api/attach/approve", "POST /api/attach/remove",
+		// The pasted line only reads: the script, the program and the hub's
+		// key. Each is mounted by the API and served by install.
+		"GET /attach", "GET /attach/myce", "GET /api/attach/door",
+		"GET /attach", "GET /attach/myce", "GET /api/attach/door",
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {

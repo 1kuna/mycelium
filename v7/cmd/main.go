@@ -93,6 +93,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return roleExit(stderr, dev.MoveQueue(ctx, args[3], version, args[2] == "--apply", stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "claim":
+			if len(args) > 3 || len(args) == 3 && !filepath.IsAbs(args[2]) {
+				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
+			}
+			return roleExit(stderr, install.Claim(append(args, "")[2], stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {
@@ -288,6 +293,17 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
+	var joiningTLS *tls.Config
+	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
+		door := install.Door{}
+		if door.Port, err = net.LookupPort("tcp", port); err != nil {
+			return err
+		}
+		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
+			return err
+		}
+		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root))
+	}
 	handler := q.HandlerWith(o)
 
 	errs := make(chan error, 3)
@@ -318,12 +334,12 @@ func queueRole(args []string) error {
 		go serve(plain)
 	}
 	if joining != nil {
-		go serve(tls.NewListener(joining, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
-		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
-			defer unadvertise()
-		} else {
-			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
+		go serve(tls.NewListener(joining, joiningTLS))
+		identity := install.IdentityPath(root)
+		if notice := install.HomeNotice(identity); notice != "" {
+			fmt.Fprintln(os.Stderr, "myce queue:", notice)
 		}
+		defer install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin, func() bool { return install.IsCopy(identity) })()
 	}
 	stopped := make(chan struct{})
 	go func() {
@@ -396,7 +412,7 @@ func workerRole(args []string) error {
 	}
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
-		hc.Transport = contract.PinnedTransport(pin)
+		hc.Transport = install.FollowQueue(configPath, n.Queue, pin)
 	}
 	moved, err := worker.MovedTo(n.StateRoot)
 	if err != nil {
