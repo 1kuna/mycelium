@@ -101,6 +101,7 @@ type run struct {
 	cardOver bool
 	paused   bool
 	trial    bool
+	short    float64 // GiB it still wanted when memory ran out
 	to       string
 }
 
@@ -542,7 +543,13 @@ func (s *sim) squeezeOut() {
 				past = max(0, past)
 				if over && (bad == nil || past > worst || past == worst && r.start > bad.start) {
 					bad, worst = r, past
-					bad.cardOver = u.ram <= m.Ram
+					bad.cardOver, bad.short = u.ram <= m.Ram, u.ram-m.Ram
+					if bad.cardOver {
+						bad.short = 0
+						for _, d := range r.att.Devices {
+							bad.short = max(bad.short, u.card[d]-m.CardRam)
+						}
+					}
 				}
 			}
 			if bad == nil {
@@ -632,7 +639,14 @@ func (s *sim) learn(r *run, o contract.Outcome, killed bool) {
 		Machine: m.ID, Platform: s.kind(r.m), Fingerprint: "fp", At: at(s.now), Outcome: o, Run: dur(ran), Setup: dur(r.start - r.granted), Prepared: f.Muscle == "",
 		CPUCores: j.Cpu, Peaks: map[string]contract.PoolPeak{}}
 	ram, card := s.trueRam(j, f, r.m)
-	if ran > 0 {
+	if killed { // it is seen only as far as it got, even when it died at once
+		if r.cardOver {
+			card = max(0, card-r.short)
+		} else {
+			ram = max(0, ram-r.short)
+		}
+	}
+	if ran > 0 || killed {
 		ob.Peaks["ram"] = contract.PoolPeak{Bytes: uint64(ram * gib), Expected: r.att.Expected["ram"], Clean: true, Killed: killed && !r.cardOver}
 		if m.CardRam > 0 && len(r.att.Devices) > 0 {
 			ob.Peaks["card"] = contract.PoolPeak{Bytes: uint64(card * gib), Expected: r.att.Expected[r.att.Devices[0]], Clean: true, Killed: killed && r.cardOver}
