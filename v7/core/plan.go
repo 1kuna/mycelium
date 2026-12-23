@@ -98,6 +98,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.portAdvice = plan.ComparePorts(snap, p)
+		if q.cfg.Watch != nil {
+			q.cfg.Watch(snap, p)
+		}
 	}, hints, nil
 }
 

@@ -47,6 +47,7 @@ type QueueConfig struct {
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
 	Planner     string        // "pour" for the new planner
+	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
 }
@@ -87,6 +88,14 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
+	var watch func(contract.Snapshot, contract.Plan)
+	if cfg.Shadow != "" {
+		beside := planners[cfg.Shadow]
+		if beside == nil {
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+		}
+		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+	}
 	if err := cfg.FileStore.validate(local); err != nil {
 		return nil, err
 	}
@@ -162,7 +171,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 			return findings
 		},
-		Planner: newPlanner(), Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), Watch: watch, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
