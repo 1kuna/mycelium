@@ -61,6 +61,9 @@ func Guest(serve func(io.ReadWriteCloser, *Gate)) {
 			fmt.Println("mount", m[1], err)
 		}
 	}
+	// A program may ask for far more memory than it uses. Where it came from,
+	// with more of it, that was given; what it does use is still limited.
+	_ = os.WriteFile("/proc/sys/vm/overcommit_memory", []byte("1"), 0)
 	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 1 << 16, Max: 1 << 16})
 	_ = unix.Sethostname([]byte("body"))
 	gate := NewGate(0)
