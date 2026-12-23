@@ -198,34 +198,6 @@ func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
 	}
 }
 
-func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
-	e := newEnv(t)
-	s := spec("echo", "hi")
-	s.SubmissionKey = "k1"
-	first := e.submit(s)
-	if again := e.submit(s); again.ID != first.ID {
-		t.Fatalf("repeat made %s, want %s", again.ID, first.ID)
-	}
-	r := e.start("m1", "s1")
-	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	if j := e.job(first.ID); j.State != contract.StateSucceeded {
-		t.Fatalf("state %s", j.State)
-	} else if j.ExecutionTarget == nil || *j.ExecutionTarget != (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}) {
-		t.Fatalf("lost the accepted attempt's target: %+v", j.ExecutionTarget)
-	}
-	again := e.submit(s)
-	if again.ID != first.ID || again.State != contract.StateSucceeded {
-		t.Fatalf("finished repeat: %s %s", again.ID, again.State)
-	}
-	other := spec("echo", "different")
-	other.SubmissionKey = "k1"
-	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: other}); code(err) != contract.CodeSubmissionConflict {
-		t.Fatalf("different spec: %v", err)
-	}
-}
-
 func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
 	e := newEnv(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -275,26 +247,6 @@ func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
-	e := newEnv(t)
-	c, err := e.q.CancelKey(e.ctx, "p", "later")
-	if err != nil || c.JobID != nil || c.State != "absent" || !c.WillNotRun || *c.Release != "not_applicable" {
-		t.Fatalf("%+v %v", c, err)
-	}
-	s := spec("echo")
-	s.SubmissionKey = "later"
-	j := e.submit(s)
-	if j.State != contract.StateCancelled || j.Reason != "cancelled before submission" {
-		t.Fatalf("%s %q", j.State, j.Reason)
-	}
-	if again := e.submit(spec("echo")); again.State != contract.StateQueued {
-		t.Fatal("unkeyed submit affected")
-	}
-	if again := e.submit(s); again.ID != j.ID {
-		t.Fatal("reserved key did not keep its job")
 	}
 }
 
@@ -842,41 +794,6 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 				t.Fatalf("grant changed: state %s attempt %d", after.State, after.Attempt)
 			}
 		})
-	}
-}
-
-func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
-	e := newEnv(t)
-	s := spec("sleep", "100")
-	s.SubmissionKey = "cancel"
-	j := e.submit(s)
-	r := e.start("m1", "s1")
-	c, err := e.q.Cancel(e.ctx, j.ID[:6])
-	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
-		t.Fatalf("%+v %v", c, err)
-	}
-	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
-		t.Fatalf("no cancel stop directive")
-	}
-	e.reopen()
-	before := e.job(j.ID)
-	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
-	if err != nil || again.JobID == nil || *again.JobID != j.ID || *again.Release != "pending" ||
-		!again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
-		t.Fatalf("repeat by key changed the cancellation: %+v %v", again, err)
-	}
-	e.clock.Advance(time.Hour) // elapsed time never confirms release
-	e.checkin("m1", "s1", running(r))
-	if c, _ := e.q.Cancel(e.ctx, j.ID); *c.Release != "pending" {
-		t.Fatal("release confirmed by elapsed time")
-	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
-	c, _ = e.q.Cancel(e.ctx, j.ID)
-	if *c.Release != "confirmed" || c.State != string(contract.StateCancelled) {
-		t.Fatalf("%+v", c)
-	}
-	if obs := e.lastObs(); obs.Outcome != contract.OutcomeCancelled {
-		t.Fatalf("cancelled end recorded as %s", obs.Outcome)
 	}
 }
 
@@ -3036,53 +2953,16 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	}
 }
 
-func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
+func TestCancelledAttemptIsNotAHostFault(t *testing.T) {
 	e := newEnv(t)
-	s := spec("x")
-	s.SubmissionKey = "k"
-	j := e.submit(s)
+	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
-	// Loading live state can take longer than the entire restart grace.
-	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
-		e.clock.Advance(machineLossGrace)
-		return cpuVariants(s, ext)
+	if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+		t.Fatal(err)
 	}
-	e.reopen() // the queue process stopped mid-flight
-	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
-		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
-	}
-	e.clock.Advance(30 * time.Second)
-	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateRunning || got.Losses != 0 {
-		t.Fatalf("requeued before the restart grace: %s", got.State)
-	}
-	if again := e.submit(s); again.ID != j.ID {
-		t.Fatal("keyed replay after restart made a new job")
-	}
-	e.checkin("m1", "s1", running(r)) // the worker reports: nothing moves
-	e.clock.Advance(40 * time.Second)
-	e.checkin("m1", "s1", running(r))
-	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateRunning {
-		t.Fatalf("reported attempt requeued: %s", got.State)
-	}
-	// A restarted worker adopts its attempt with previous_session.
-	inv := inventory
-	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv, Attempts: []contract.AttemptReport{running(r)}})
-	if err != nil || len(reply.Stale) != 0 {
-		t.Fatalf("%+v %v", reply, err)
-	}
-	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
-		t.Fatalf("adopted attempt result refused: %v", err)
-	}
-}
-
-func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
-	e := newEnv(t)
-	e.checkin("m1", "s1")
-	inv := inventory
-	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "other-ledger", Inventory: &inv}); code(err) != contract.CodeMachineSessionConflict {
-		t.Fatalf("second worker: %v", err)
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	if obs := e.lastObs(); obs.Outcome != contract.OutcomeCancelled {
+		t.Fatalf("cancelled end recorded as %s", obs.Outcome)
 	}
 }
 

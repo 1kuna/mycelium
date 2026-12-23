@@ -602,10 +602,15 @@ func TestRestart(t *testing.T) {
 	j := f.submit(keyed(command("survivor"), "keep-1"))
 	f.until("running", m.runsAny(j.ID))
 	f.restart()
+	f.clock.Advance(2 * time.Minute) // preparing to serve takes longer than the whole grace
+	f.node.StartServing()
 	f.clock.Advance(10 * time.Second) // inside the restart grace
 	f.tick()
 	if f.state(j.ID) != contract.StateRunning {
 		t.Fatalf("requeued before the worker reported: %s", f.state(j.ID))
+	}
+	if v, err := f.node.Queue.View(f.ctx); err != nil || len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v %v", v.Machines, err)
 	}
 	m.checkin()
 	for range 30 {
