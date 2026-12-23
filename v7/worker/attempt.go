@@ -1520,9 +1520,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
-	} else if _, read := res.Peaks["ram"]; !read && stop == nil && exit.RAMPeak > 0 {
+	} else if _, read := res.Peaks["ram"]; !read && reading.Ref != a.ref && len(a.launch.Devices) == 0 && stop == nil && exit.RAMPeak > 0 {
 		// It ended before it was ever read. What the kernel counted also
-		// holds the files it touched, so it is at most this large.
+		// holds the files it touched, so it is at most this large. That says
+		// nothing of a run adopted late in its life, which may have read far
+		// more, or of the memory a GPU driver took, which it leaves out.
 		res.Peaks["ram"] = contract.PoolPeak{Bytes: exit.RAMPeak, Expected: a.launch.Expected["ram"], Clean: true}
 	}
 	switch {

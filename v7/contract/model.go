@@ -1196,6 +1196,8 @@ type LaunchFailure struct {
 	Failures int        `json:"failures,omitempty"`
 	// Unsupported marks an environment that can't be installed on this platform.
 	Unsupported bool `json:"unsupported,omitempty"`
+	// Cache marks a launch that lacked RAM only because file cache held it.
+	Cache bool `json:"cache,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.
