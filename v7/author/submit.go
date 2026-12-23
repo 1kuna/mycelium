@@ -137,6 +137,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.Supersedes != "" {
 		pl.intent = digest([]string{pl.intent, p.Supersedes})
 	}
+	if p.discovery != nil && p.discovery.suite.git {
+		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
+	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
 	lockErr := attachLock(&p.Environment, root)
 	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
@@ -270,11 +273,20 @@ func readLockFile(project *os.Root, name string) ([]byte, error) {
 func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	p, root := &pl.selected, pl.root
 	var err error
+	if p.Source.Git == "HEAD" {
+		if p.Source.Git, p.sent, err = worktree(ctx, root, p.Source, p.production()); err != nil {
+			var r *Refusal
+			if errors.As(err, &r) {
+				return "", refusal(r.Code, "entry_source_invalid: "+r.Message)
+			}
+			return "", refusal(64, "entry_source_invalid: cannot read the working tree: "+err.Error())
+		}
+	}
 	if p.Source, pl.sourceID, err = identifySource(ctx, root, p.Source); err != nil {
 		if errors.Is(err, errMyceConfig) {
 			return "", refusal(64, "entry_source_invalid: "+err.Error())
 		}
-		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
+		return "", refusal(64, "entry_source_invalid: "+err.Error())
 	}
 	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}
 	for dest, local := range p.Inputs {
@@ -527,6 +539,7 @@ type receipt struct {
 	RefusalCode       string            `json:"refusal_code,omitempty"`
 	RefusalReason     string            `json:"refusal_reason,omitempty"`
 	ResultReference   json.RawMessage   `json:"result_reference,omitempty"`
+	Source            *Sent             `json:"source,omitempty"`
 	Spec              contract.Spec     `json:"spec"`
 	Uploads           map[string]string `json:"uploads"`
 }

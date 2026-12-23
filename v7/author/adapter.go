@@ -207,6 +207,7 @@ func (s spec) production() bool { return s.Class == "production" || s.Priority =
 // bytes that become submission identity.
 type selected struct {
 	discovery *Discovery
+	sent      *Sent // how a Git HEAD source differs from the commit
 	spec
 	Source      source
 	Check       []string

@@ -284,6 +284,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
+	for _, id := range f.Args() {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			fmt.Fprintln(s.err, id+" ran "+note)
+		}
+	}
 	slices.Sort(failures)
 	switch {
 	case len(downloadErrors) > 0:

@@ -1,0 +1,44 @@
+package cli
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestOutcomeText(t *testing.T) {
+	noise := strings.Repeat("tests/test_a.py ........ [ 10%]\n", 500)
+	for _, tc := range []struct {
+		name, log, counts string
+		failed            bool
+		want, reject      []string
+	}{
+		{name: "pytest pass", log: noise + "==== 12 passed, 3 skipped in 1.20s ====\n", counts: "12 passed, 3 skipped in 1.20s"},
+		{name: "pytest failure", failed: true, counts: "1 failed, 2 passed in 0.1s",
+			log:  noise + "=== FAILURES ===\nlong trace\n=== short test summary info ===\nSKIPPED [1] x: no tool\nFAILED tests/a.py::test_x - AssertionError: 1 != 2\n\x1b[31m=== 1 failed, 2 passed in 0.1s ===\x1b[0m\n",
+			want: []string{"tests/a.py::test_x - AssertionError: 1 != 2"}, reject: []string{"SKIPPED", "10%", "\x1b"}},
+		{name: "go", failed: true, log: "ok  \tx/a\t0.1s\n" + noise + "--- FAIL: TestB (0.00s)\n    b_test.go:9: got 3\nFAIL\nFAIL\tx/b\t0.2s\n", want: []string{"--- FAIL: TestB", "got 3"}},
+		{name: "node", failed: true, log: "✖ adds (1ms)\n  Expected 3\nℹ tests 4\nℹ pass 3\nℹ fail 1\n", counts: "ℹ tests 4; ℹ pass 3; ℹ fail 1", want: []string{"✖ adds", "Expected 3"}},
+		{name: "missing tool", failed: true, log: noise + "run.sh: line 3: deno: command not found\n", want: []string{"deno: command not found"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counts, failures := outcomeText(tc.log, tc.failed)
+			if counts != tc.counts || !tc.failed && failures != "" || len(failures) > outcomeBytes+100 {
+				t.Fatalf("counts %q, %d bytes: %q", counts, len(failures), failures)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(failures, want) {
+					t.Fatalf("missing %q in %q", want, failures)
+				}
+			}
+			for _, reject := range tc.reject {
+				if strings.Contains(failures, reject) {
+					t.Fatalf("kept %q in %q", reject, failures)
+				}
+			}
+		})
+	}
+	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
+	if _, failures := outcomeText(many, true); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
+		t.Fatalf("unbounded failure: %d bytes", len(failures))
+	}
+}

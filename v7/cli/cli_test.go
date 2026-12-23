@@ -1109,8 +1109,9 @@ fs.readFile('a' + name, cb)
 	if err := os.WriteFile("measure.py", []byte("print(43)"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, diagnostic, code := run(); code != 64 || !strings.Contains(diagnostic, "dirty HEAD") {
-		t.Fatalf("dirty source: %d %q", code, diagnostic)
+	// An uncommitted edit is new work, so it can't adopt the committed run.
+	if out, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py"); code != 0 || out == "" || out == defaultID {
+		t.Fatalf("edited source: %d %q %q", code, out, diagnostic)
 	}
 	t.Run("bounded local hints", func(t *testing.T) {
 		dir := t.TempDir()
@@ -2213,7 +2214,7 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 	check([]string{"-m", "report"}, []string{"python", "-m", "report"})
 	for _, args := range [][]string{
 		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"}, {"python3.11", "report.py"},
-		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "--frozen", "report.py"},
+		{"--", "-m", "report"}, {"--locked", "--frozen", "report.py"},
 	} {
 		if _, diag, code := resolve(args...); code != 64 || !(strings.Contains(diag, "uv run") || strings.Contains(diag, "missing from frozen source")) {
 			t.Fatalf("unsafe uv run %v: %d %s", args, code, diag)
@@ -2243,9 +2244,27 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
-	if _, diag, code := resolve("python", "report.py"); code != 64 || !strings.Contains(diag, "--no-dev") {
-		t.Fatalf("dropped the default dev group: %d %s", code, diag)
+	// Only uv installs development groups and the project itself, so it
+	// runs in the job with a tool lock covering every kind of worker.
+	native := func(want []string, args ...string) {
+		t.Helper()
+		out, diag, code := runCLI(t, url, "", append([]string{"run", "--resolve", "--"}, args...)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var req adviceRequest
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+			!slices.Equal(req.Spec.Run.Command, want) || req.Spec.Environment.LockFile != "pixi.lock" || len(req.Spec.Needs.Tools) != 0 ||
+			!strings.Contains(string(req.Spec.Environment.Files["pixi.toml"]), "linux-aarch64") {
+			t.Fatalf("native uv %v: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
+		}
 	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	if err := os.WriteFile(filepath.Join(bin, "pixi"), []byte("#!/bin/sh\nprintf 'version: 6\\nenvironments: {}\\npackages: []\\n' > \"${3%/*}/pixi.lock\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	native([]string{"uv", "run", "python", "report.py"}, "uv", "run", "python", "report.py")
+	native([]string{"uv", "run", "--frozen", "--", "pytest", "-q"}, "pytest", "-q")
 	check([]string{"--locked", "--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
 	if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--input", "uv.toml=report.py", "--", "uv", "run", "--no-dev", "report.py"); code != 64 || !strings.Contains(diag, "uv.toml") {
 		t.Fatalf("ignored staged uv settings: %d %s", code, diag)
@@ -2254,9 +2273,7 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
-	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "explicit build") {
-		t.Fatalf("omitted the project install: %d %s", code, diag)
-	}
+	native([]string{"uv", "run", "report.py"}, "uv", "run", "report.py")
 	if err := os.WriteFile("uv.lock", []byte(lock), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -55,10 +55,11 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
-	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
+	portable := f.Bool("portable", false, "run the project as it is on disk with its own tools and lock")
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
+	system := f.String("os", "", "operating system the command needs: macos or linux, optionally with /arm64 or /amd64 (default: detect; implies --portable)")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -162,7 +163,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		*portable = true
 	}
-	if len(references) != 0 || *verified {
+	if len(references) != 0 || *verified || *system != "" {
 		*portable = true
 	}
 	if *resumable && !*portable {
@@ -226,7 +227,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
+			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{}}
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
@@ -245,6 +246,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
+		}
+		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve && !*idOnly {
+			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")
 		}
 		if *resolve {
 			applyPriority(&sub.Spec, o)
@@ -369,6 +373,14 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
+	if sent := author.JobSource(job.ID); sent != nil && !opts.idOnly {
+		if note := sourceNote(sent); note != "" {
+			fmt.Fprintln(s.err, "Sending "+note)
+		}
+		if len(sent.Left) > 0 {
+			fmt.Fprintln(s.err, "Left out "+shortList(sent.Left))
+		}
+	}
 	if opts.idOnly {
 		// Return the accepted ID even if updating the local receipt failed.
 		_, outputErr := fmt.Fprintln(s.out, job.ID)
@@ -487,10 +499,24 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		}
 		return err
 	}
+	if note := sourceNote(author.JobSource(id)); note != "" {
+		fmt.Fprintln(s.err, id+" ran "+note)
+	}
+	if summary && out == "" && last.State == contract.StateSucceeded {
+		j, err := c.Job(ctx, last.ID, "")
+		if err != nil {
+			return fail(exitInfra, "%s succeeded, but its details are unavailable: %s", id, err)
+		}
+		_, err = fmt.Fprintln(s.err, commandOutcome(ctx, c, j))
+		return err
+	}
 	if last.State != contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
+		}
+		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
+			return fail(commandExit(j), "%s", commandOutcome(ctx, c, j))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -501,11 +527,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j, time.Now())))
 	}
 	if out == "" {
-		line := waitLine(last)
-		if summary {
-			line = id + " succeeded"
-		}
-		_, err := fmt.Fprintln(s.err, line)
+		_, err := fmt.Fprintln(s.err, waitLine(last))
 		return err
 	}
 	n, err := fetchResult(ctx, c, id, out, 0, true)

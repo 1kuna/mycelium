@@ -71,7 +71,9 @@ type Discovery struct {
 	localReferences  []string
 	tool             string
 	detectedLock     string
+	suite            suite
 	Observed         struct {
+		Sent
 		SourceFiles int      `json:"source_files"`
 		Files       []string `json:"command_files,omitempty"`
 		Inputs      []string `json:"inputs,omitempty"`
@@ -80,6 +82,7 @@ type Discovery struct {
 		Tools       []string `json:"declared_tools,omitempty"`
 	} `json:"observed"`
 	Inferred struct {
+		Supplied      []string            `json:"supplied_tools,omitempty"`
 		Tools         []string            `json:"tools,omitempty"`
 		Imports       []string            `json:"imports,omitempty"`
 		UnstagedReads []string            `json:"unstaged_reads,omitempty"`
@@ -118,7 +121,7 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 // Locks participate in the submission key, before the full archive exists.
 // Read only a committed header, without following a checkout symlink. The
 // archive check below also covers an export substitution or a moving HEAD.
-func commandTool(ctx context.Context, root, command string) string {
+func commandTool(ctx context.Context, root, tree, command string) string {
 	if !strings.Contains(command, "/") {
 		return command
 	}
@@ -126,7 +129,7 @@ func commandTool(ctx context.Context, root, command string) string {
 	if !inputName(name) || credentialFile(name) {
 		return ""
 	}
-	cmd := git(offline(ctx), root, "cat-file", "blob", "HEAD:"+name)
+	cmd := git(offline(ctx), root, "cat-file", "blob", tree+":"+name)
 	out, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return ""
@@ -187,14 +190,14 @@ var launchers = []string{"sh", "bash", "dash", "zsh", "ksh", "env", "make", "jus
 
 // commandLock picks the project lock for a command. A tool with no known
 // language keeps to uv.lock or pixi.lock, and unused lists the rest.
-func commandLock(ctx context.Context, root, tool string) (lock string, unused []string, err error) {
+func commandLock(ctx context.Context, root, tree, tool string) (lock string, unused []string, err error) {
 	exists := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
 	}
-	// Only committed files can reach the job. An ignored lock must not
+	// Only files Git tracks or would add can reach the job. An ignored lock must not
 	// block a command that ran without it. Interpreters still refuse one.
-	names, err := git(offline(ctx), root, "ls-tree", "--name-only", "HEAD", "--",
+	names, err := git(offline(ctx), root, "ls-tree", "--name-only", tree, "--",
 		"package-lock.json", "pylock.toml", "requirements.txt").Output()
 	if err != nil {
 		return "", nil, errors.New("cannot read the committed files, commit the project first")
@@ -643,9 +646,8 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
-	var noDev, frozen, locked bool
+	var frozen, locked bool
 	for len(args) > 0 && (args[0] == "--no-dev" || args[0] == "--frozen" || args[0] == "--locked") {
-		noDev = noDev || args[0] == "--no-dev"
 		frozen = frozen || args[0] == "--frozen"
 		locked = locked || args[0] == "--locked"
 		args = args[1:]
@@ -660,7 +662,6 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	var lock struct {
 		Package []struct {
 			Source struct{ Virtual string }
-			Groups struct{ Dev []struct{} } `toml:"dev-dependencies"`
 		}
 	}
 	if toml.Unmarshal(s.Environment.Files["uv.lock"], &lock) != nil {
@@ -669,9 +670,6 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	for _, p := range lock.Package {
 		if p.Source.Virtual != "." {
 			continue
-		}
-		if !noDev && len(p.Groups.Dev) != 0 {
-			return mode, errors.New("uv run would include development dependencies, use uv run --no-dev or add required packages to project.dependencies")
 		}
 		if len(args) == 0 {
 			return mode, errors.New("uv run needs a Python command")
@@ -900,7 +898,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
-		if lock, ok := s.Environment.Files[h.Name]; ok {
+		dir, file := path.Split(h.Name)
+		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.supplied == nil {
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
@@ -970,7 +969,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		slices.Sort(d.Observed.Files)
 		d.Observed.Files = slices.Compact(d.Observed.Files)
 	}
-	if len(d.Observed.Locks) != len(s.Environment.Files) {
+	if d.suite.supplied == nil && len(d.Observed.Locks) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
@@ -996,9 +995,19 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		return d.lockError(err)
 	}
 	if uv.check {
-		return pl.checkUVLock(ctx, s.Environment)
+		if err := pl.checkUVLock(ctx, s.Environment); err != nil {
+			return err
+		}
+	}
+	if d.suite.git {
+		s.Run.Command = gitCheckout(s.Run.Command)
 	}
 	return nil
+}
+
+func lockDir(e environment) string {
+	dir, _ := path.Split(filepath.ToSlash(e.LockFile))
+	return dir
 }
 
 func requireTool(s *spec, name string) {

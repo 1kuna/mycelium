@@ -98,6 +98,7 @@ type PortableOptions struct {
 	Command, Outputs    []string
 	Lock                string // a root lock file, "none", or empty to detect
 	Project, GPU, Needs string
+	OS                  string // macos or linux, with an optional /ARCH
 	CPU                 int
 	Resolve             bool
 	Discovery           *Discovery
@@ -107,6 +108,10 @@ type PortableOptions struct {
 // Never widen a project's declared source or ignore its placement policy.
 func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (contract.Submission, func(), error) {
 	command := cmd.Command
+	variables, command, err := leadingVariables(command)
+	if err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
 	if len(command) == 0 {
 		return contract.Submission{}, nil, refusal(64, "--portable requires a command")
 	}
@@ -121,21 +126,38 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err != nil || strings.TrimRight(string(prefix), "\r\n") != "" {
 		return contract.Submission{}, nil, refusal(64, "--portable requires the root of a Git checkout")
 	}
-	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
-		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
+	if cmd.Project == "" {
+		cmd.Project = adapterProject(root)
 	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkPortableArgs(command, o.Inputs); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	tool := commandTool(ctx, root, command[0])
+	if path.IsAbs(filepath.ToSlash(command[0])) || strings.Contains(filepath.ToSlash(command[0]), "venv/bin/") {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+command[0]+" exists only on this machine. Start with uv run, or the tool's plain name, and commit the lock that installs it")
+	}
+	production := o.Class != nil && *o.Class == "production"
+	tree, sent, err := worktree(ctx, root, source{}, production)
+	var refused *Refusal
+	if errors.As(err, &refused) {
+		return contract.Submission{}, nil, err
+	}
+	if err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: cannot read the working tree: "+err.Error())
+	}
+	tool := commandTool(ctx, root, tree, command[0])
 	_, python := commandRuntime(path.Base(tool))
 	lock, unused := cmd.Lock, []string(nil)
 	if lock == "" {
-		if lock, unused, err = commandLock(ctx, root, tool); err != nil {
+		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
+	suite, err := suiteEnvironment(ctx, root, tree, command, cmd.Lock, lock)
+	if err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	command, lock = suite.command, suite.lock
 	const without = ", or add --lock none before -- to use the worker's own tools"
 	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
 		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
@@ -149,6 +171,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
+	e.Run.Env = variables
+	if suite.environment.LockFile != "" {
+		e.Environment = suite.environment
+	}
+	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
@@ -161,7 +190,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	cmd.Discovery.tool = tool
+	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
+	cmd.Discovery.Observed.Sent = *sent
+	cmd.Discovery.Inferred.Supplied = suite.supplied
 	cmd.Discovery.detectedLock = ""
 	if cmd.Lock == "" {
 		cmd.Discovery.detectedLock = e.Environment.LockFile
@@ -190,10 +221,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			e.Reference[dest], e.Outputs[dest] = ref, "results"
 		}
 	}
-	if lock := e.Environment.LockFile; lock != "" {
+	if lock := e.Environment.LockFile; lock != "" && e.Environment.Files == nil {
 		files, err := LockFiles(e.Environment.Backend, lock)
 		if err != nil {
 			return contract.Submission{}, nil, err
+		}
+		for i, file := range files {
+			files[i] = path.Join(path.Dir(filepath.ToSlash(lock)), file)
 		}
 		if e.Environment.Backend == "npm" {
 			for _, file := range []string{"pixi.lock", "pixi.toml"} {
@@ -208,8 +242,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name+without)
 			}
 		}
-		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
-			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", ")+without)
+		out, err := git(ctx, root, append([]string{"ls-tree", "--name-only", tree, "--"}, files...)...).Output()
+		if err != nil || len(strings.Fields(string(out))) != len(files) {
+			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
 		}
 	}
 	if !strings.ContainsAny(command[0], "/\\") {
@@ -229,7 +264,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	p.discovery = cmd.Discovery
+	p.discovery, p.sent = cmd.Discovery, sent
+	p.Source.Git = tree
 	if cmd.Resolve {
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err
@@ -553,7 +589,7 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
