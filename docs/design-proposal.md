@@ -522,8 +522,9 @@ Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades).
 
 ## Status, health and efficiency
 
-`myce status` and the web status page show every machine, job and the reason
-each waiting job waits. Default output stays small; heavy history is shown on
+`myce status` shows every machine, job and the reason each waiting job waits.
+The web status page, opened with `myce watch`, shows the same work live as one
+picture. Default output stays small; heavy history is shown on
 request (MY-43). Agents wait on many jobs with one batched call. The queue
 derives health alerts from check-ins, maintenance and attempt outcomes and can
 deliver them to a local hook, never with the fleet token. See [status](status.md)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
@@ -21,7 +22,9 @@ func TestPourRunsTheQueue(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
 			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-			watched := 0
+			watched, shown := 0, contract.Snapshot{}
+			var runs []contract.Observation
+			e.cfg.Show = func(s contract.Snapshot, _ contract.Plan, finished []contract.Observation) { shown, runs = s, finished }
 			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) { watched += len(p.Starts) }
 			r := newRig(t, e, returned)
 			w := r.station("worker")
@@ -97,6 +100,26 @@ func TestPourRunsTheQueue(t *testing.T) {
 				if got := r.read(t, id); got.State != contract.StateSucceeded {
 					t.Fatalf("%s ended as %s", id, got.State)
 				}
+			}
+			// The web page counts these, so an idle queue still shows them
+			// with its newest readings, on either engine and after a restart.
+			for range 2 {
+				w.report(t)
+				round()
+				n := 0
+				for _, o := range runs {
+					if o.Job != "" && o.Outcome == contract.OutcomeAccepted && !o.At.IsZero() && o.Machine == "worker" {
+						n++
+					}
+				}
+				if n != 4 {
+					t.Fatalf("shown %d finished jobs, want 4, at %s: %+v", n, shown.Now, runs)
+				}
+				if m := shown.Machines[0]; len(m.Running) != 0 || !m.Fresh || shown.Now.Sub(m.Sample.At) > 2*time.Second {
+					t.Fatalf("an idle queue shows %+v at %s", m, shown.Now)
+				}
+				shown, runs = contract.Snapshot{}, nil
+				r.restart(t)
 			}
 		})
 	}

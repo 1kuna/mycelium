@@ -77,6 +77,7 @@ type QueueNode struct {
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
+	pictures     *api.Watch            // what the web page draws
 	store        *files.Store
 	host         string // this machine, as its worker reports its holdings
 }
@@ -109,7 +110,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			root = cfg.FileStore.Root
 		}
 	}
-	n := &QueueNode{cfg: cfg}
+	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}}
 	host := "queue"
 	if cfg.API.Local != nil && cfg.API.Local.Host != "" {
 		host = cfg.API.Local.Host
@@ -171,7 +172,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 			return findings
 		},
-		Planner: newPlanner(), Watch: watch, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
@@ -221,6 +222,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	o.Watch = n.pictures
 	if n.backup != nil {
 		o.QueueBackup = n.backup.health
 	}
