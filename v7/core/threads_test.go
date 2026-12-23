@@ -77,3 +77,21 @@ func TestThreadsFollowSpareCores(t *testing.T) {
 		t.Fatalf("learned that it needs %v cores from cores it was lent", got)
 	}
 }
+
+// Production is lent nothing, so what it used is what it needs: capping it
+// changed its thread count from run to run.
+func TestProductionLearnsTheCoresItUses(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("production")
+	s.Class = "production"
+	e.submit(s)
+	ref := e.start("m1", "s1")
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", ExitCode: new(int), Released: true,
+		Outcome: contract.OutcomeAccepted, Run: 10 * time.Second, CPUCores: 1.8}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.lastObs().CPUCores; got != 1.8 {
+		t.Fatalf("learned %v cores from a production run that used 1.8", got)
+	}
+}
