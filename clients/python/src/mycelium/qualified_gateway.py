@@ -135,7 +135,7 @@ class QualifiedPool(Gateway):
 
     def can_yield(self, child, model, workflow):
         replica = self.live().get(child)
-        if (not replica or not self.admits(child) or self.reload_held() or self.releasing
+        if (not replica or not self.admits(child) or self.releasing
                 or replica.active or replica.pending or replica.streams):
             return False
         return not self.leased_by_other(child, model, workflow)
@@ -472,7 +472,6 @@ class QualifiedGateway:
         app.router.add_get("/status", self.status)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_post("/v1/drain", self.drain)
-        app.router.add_post("/v1/resume", self.drain)
         workflow_routes(app, self.workflow)
         replica = "/replica/{job}/{attempt:[0-9]+}"
         app.router.add_get(replica, self.worker)
@@ -494,7 +493,7 @@ class QualifiedGateway:
             state = PoolState(path, self.client, self.project)
             card = await asyncio.to_thread(self.recover_card, state)
             handoff = (state.deployment or {}).get("handoff", {})
-            if not (state.keys or state.pending_releases or state.holds) and handoff.get("until", 0) <= time.time():
+            if not (state.keys or state.pending_releases) and handoff.get("until", 0) <= time.time():
                 path.unlink()
                 continue
             pool = self.cards[card] = QualifiedPool(self, state)
@@ -577,8 +576,7 @@ class QualifiedGateway:
 
     async def drain(self, request):
         body = await self.read(request)
-        response = await drain_engines(self.lock, lambda: self.pools(body["model"]), body,
-                                       resume=request.path == "/v1/resume")
+        response = await drain_engines(self.lock, lambda: self.pools(body["model"]), body)
         # Turns that arrived during the drain can now load on the freed card.
         self.replan_waiters()
         return response
@@ -674,8 +672,7 @@ class QualifiedGateway:
                     load.workflows.discard(key)
         return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
                 and self.store.approved(load.route)
-                and not self.handing_back(load.route["machine"], load.route["device"])
-                and not any(pool.reload_held() for pool in self.pools(demand.model)))
+                and not self.handing_back(load.route["machine"], load.route["device"]))
 
     async def stage_pool(self, load, workflow, idle):
         route = load.route
@@ -697,7 +694,7 @@ class QualifiedGateway:
                 if not self.wanted(load, demand):
                     return
             state = PoolState(path, self.client, self.project)
-            if state.keys or any(until > time.time() for until in state.holds.values()):
+            if state.keys:
                 return
             state.save(deployment=dict(route=route, job=job), relay_key=relay_key, persistent=True)
             pool = self.cards[card] = QualifiedPool(self, state)
@@ -819,9 +816,6 @@ class QualifiedGateway:
             if queued is None:
                 queued = pool, child
                 movable = not current.get("attempt") and not pool.connected
-        if any(pool.reload_held() for pool in self.pools(model)):
-            raise Refusal(503, "model_not_loaded", "model reload is paused by the operator")
-
         # A recovering connection still occupies its card. Only verified
         # engines can promise a warm finish or rule out a healthy spare.
         occupied = {card for card, pool in self.cards.items() if pool in compatible and pool.live()}
@@ -855,7 +849,7 @@ class QualifiedGateway:
             if queued and pool is queued[0]:
                 if route["availability"]["ready"] or route["forecast"]["wait_us"] is not None:
                     return
-            if pool and (pool.requested or pool.releasing or pool.reload_held() or pool.state.keys):
+            if pool and (pool.requested or pool.releasing or pool.state.keys):
                 child = next(iter(pool.published), None)
                 if not child or not pool.leased_by_other(child, model, workflow):
                     all_leased = False
@@ -951,7 +945,7 @@ class QualifiedGateway:
     async def alternatives(self, model, context, turn, pools):
         """Quote spare cards before the final resident custody check."""
         if (any(load.route["request"]["model"] == model for load, _ in self.pending.values())
-                or any(pool.reload_held() or pool.published - pool.live().keys() for pool in pools)):
+                or any(pool.published - pool.live().keys() for pool in pools)):
             return []
         live = targets(pools)
         window = context or resident_window(live, turn)
@@ -963,7 +957,7 @@ class QualifiedGateway:
             return []
         occupied = set(self.pending)
         occupied.update(card for card, pool in self.cards.items()
-                        if pool.requested or pool.releasing or pool.reload_held() or pool.state.keys)
+                        if pool.requested or pool.releasing or pool.state.keys)
         # A host peer can arrive or leave before ready() reads current
         # custody. Only prune a spare that loses at every measured load.
         finish_by = min((max(turn.timing(cost, r.active + 1)["high_us"] for cost in p.host_costs)

@@ -1665,18 +1665,6 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 reply = await self.chat(http)
                 self.assertEqual((await reply.json())["model"], "Chat")
                 self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
-                # An operator hold with a similar name still pauses all growth
-                # for Chat, independently of the queue's machine handback.
-                hold = dict(model="Chat", hold_id="queue-waiting")
-                drain = dict(hold, engine="child-2", only_if_idle=True, hold_until=int(held.clock()) + 600)
-                self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
-                self.client._wait_batch.return_value = [dict(id="waiting", state="succeeded")]
-                self.assertEqual((await self.chat(http)).status, 503)
-                self.assertEqual(len(self.submissions), 2)
-                self.assertEqual((await self.chat(http, model="Other")).status, 503)
-                self.assertEqual(self.jobs["child-3"]["machine"], "worker")
-                response = await http.post("/v1/resume", headers=AUTH, json=hold)
-                self.assertFalse((await response.json())["reload_held"])
 
     async def test_host_and_device_handbacks_on_a_two_card_worker(self):
         self.config["allowed_machines"] = ["worker"]

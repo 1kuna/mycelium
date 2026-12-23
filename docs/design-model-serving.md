@@ -408,9 +408,10 @@ holdout. These are proposed release thresholds.
   A targeted drain closes admission atomically and waits for both counts
   to reach zero before requesting release. A conditional drain checks
   idleness and closes admission in the same operation. If busy, refuse
-  without changing admission. Journal the scheduler’s hold ID and deadline
-  with the fence. Block new loads until handoff or expiry, including
-  across a gateway restart. Fence just the expired child, retain
+  without changing admission. When the queue asks for an idle engine, journal
+  the waiting job and a deadline with the fence. Until then that backend
+  loads only on room no waiting job depends on, including across a gateway
+  restart. Fence just the expired child, retain
   the model identity and ceiling across restart, and retry uncertain
   cancellations before reuse. Fresh demand can reload the last copy.
 - Only the planner’s existing priority and placement rules can reclaim

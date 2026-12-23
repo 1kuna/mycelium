@@ -457,20 +457,17 @@ acknowledgement. The planner waits for physical handback before reusing
 memory. A subsequent ordinary turn can request another load.
 
 For voluntary reclaim, send `only_if_idle: true` on the drain. HTTP 409
-`engine_not_idle` leaves an active engine serving. To protect a scheduler
-turn, include its unique `hold_id` and `hold_until` (Unix time in seconds).
-The gateway journals the hold with the drain. HTTP 409 `capacity_changing`
-means another load or drain needs to settle first. While `reload_held` is
-true, other resident engines can serve, and growth gets HTTP 503. After
-handoff, send `POST /v1/resume` with `model` and that `hold_id`. The hold
-also expires at the supplied deadline. Neither event starts an engine.
+`engine_not_idle` leaves an active engine serving. HTTP 409
+`capacity_changing` means another load or drain needs to settle first.
 
-The operator hold applies to the whole model. When the queue asks for an
-idle engine's memory automatically, the qualified gateway pauses new loads
-on that card, or on that host if the waiting job needs host memory too.
-The pause ends when the job receives its grant or leaves the queue, with
-a two-minute limit. Existing engines keep serving. Use the same model name
-to reach a qualified peer during the handback.
+You don't need to drain an engine to make room for a job. Submit the job
+and let the queue decide. When a waiting job needs an idle engine's memory,
+the gateway releases that engine. For up to two minutes afterwards, its
+backend can load again only on room that no waiting job depends on
+(`reload_held` once this applies to every backend). The qualified gateway
+instead pauses new loads on that card, or on that host if the job needs
+host memory too, until the job starts or leaves the queue. Other engines
+keep serving in both cases.
 
 ### Resident-only turns
 
@@ -723,7 +720,12 @@ the previous configuration.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
-one copy. Set `--idle-seconds` once on the gateway to change the idle window
+one copy. The gateway adds a second when turns have waited, with every ready
+engine full, for as long as loading one takes. A burst that clears sooner
+loads nothing. Each further engine needs another wait that long. An added
+engine takes only free room. It stops no running work, and it leaves alone
+any card that is the only one a waiting job can use. It counts as idle like
+any other engine. Set `--idle-seconds` once on the gateway to change the idle window
 for every alias. Clients share the loaded engine automatically.
 
 The planner applies normal priority rules. For a ranked reclaim, the relay
@@ -738,7 +740,10 @@ at the same origin. Set this to the configured engine's verified native
 context per request. Its job supplies the project, supported `targets`, Python
 3.12 environment with aiohttp, and pinned `model_snapshots.chat` selection.
 Repeat `--extra-job FILE` for additional qualified backends
-for the same project, alias, weights and context. Give the gateway exclusive
+for the same project, alias, weights and context. List every backend you have
+tested and leave it listed. The gateway loads whichever has room, starting
+with the fastest measured load. If none has, the request waits for the one
+the planner expects to open first, and moves if another opens sooner. Give the gateway exclusive
 use of the state file, its `.extra` journal and the adjacent `.models` directory.
 Keep the same primary job, origin, certificate and state file when
 enabling deployment on an existing service.

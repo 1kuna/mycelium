@@ -2,10 +2,12 @@
 import argparse
 import asyncio
 import contextlib
+import datetime as dt
 import hashlib
 import hmac
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +33,8 @@ ACTIVE_SECONDS = 10 * 60
 # Legacy request budget and worker stop grace. Qualified turns use measured timings.
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
+GROWTH_SECONDS = 30  # how often waiting turns look for a card that opened
+NO_ROUTE = ("cant_run_anywhere", "machine_off", "owner_busy")
 TUNING_SECONDS = 30  # how often to look for a finished trial
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
@@ -493,6 +497,10 @@ class Replica:
         self.cancelling = {}
         self.drain_started = asyncio.Event()
         self.load = None  # the relay's admitted and queued turns, when it sizes them
+        self.load_changed = lambda: None
+
+    def waiting(self, slots):
+        return self.load["waiting"] if self.load else max(0, self.active - slots)
 
     def deliver(self, key, frame):
         queue = self.pending.get(key)
@@ -521,6 +529,7 @@ class Replica:
                         continue
                     if "load" in data:
                         self.load = data["load"]
+                        self.load_changed()
                         continue
                     key = data["id"]
                     if data.get("cancelled"):
@@ -561,6 +570,7 @@ class Replica:
         self.idle.clear()
         task = asyncio.current_task()
         self.clients[task] = request.transport
+        self.load_changed()
         is_stream = body.get("stream") is True
         self.streams += int(is_stream)
         key = next(self.ids)
@@ -703,6 +713,7 @@ class Replica:
             finally:
                 del self.clients[task]
                 self.streams -= int(is_stream)
+                self.load_changed()
                 if not self.active:
                     self.idle.set()
                     if qualified and self.draining and not self.ws.closed:
@@ -760,6 +771,7 @@ class Gateway:
             state.record_idle(recovered, clock())
         self.connected = {}
         self.changed = asyncio.Event()
+        self.capacity = Capacity([self])
 
     def app(self):
         app = web.Application(client_max_size=8 << 20, middlewares=[handle_errors])
@@ -767,7 +779,6 @@ class Gateway:
         app.router.add_get("/v1/deployments", self.status)
         app.router.add_get("/status", self.status)
         app.router.add_post("/v1/drain", self.drain)
-        app.router.add_post("/v1/resume", self.drain)
         app.cleanup_ctx.append(self.maintenance)
         app.router.add_post("/v1/chat/completions", self.chat)
         workflow_routes(app, self.workflow)
@@ -784,10 +795,11 @@ class Gateway:
 
     async def drain(self, request):
         body = await self.read(request)
-        return await drain_engines(self.admission, lambda: [self], body, resume=request.path == "/v1/resume")
+        return await drain_engines(self.admission, lambda: [self], body)
 
     async def maintenance(self, app):
-        async with maintain(self.admission, lambda: [self], self.wake):
+        async with (maintain(self.admission, lambda: [self], self.wake),
+                    growing(self.admission, lambda: [self.capacity], self.capacity.crowded)):
             yield
 
     async def workflow(self, request):
@@ -811,6 +823,7 @@ class Gateway:
 
     def notify_change(self):
         self.changed.set()
+        self.capacity.note_load()
 
     async def connect(self, request, *, verify=None):
         authorize(request, self.state.relay_key)
@@ -855,10 +868,16 @@ class Gateway:
             return ws
         started = self.loading.pop(job, None)
         if started is not None:
-            self.state.reload_ms[job] = self.state.cold_ms = max(1, round(1000 * (time.monotonic() - started)))
+            seconds = time.monotonic() - started
+            if granted := current.get("assigned_at"):
+                # Time spent waiting for a card says nothing about the load.
+                granted = dt.datetime.fromisoformat(re.sub(r"\.\d+", "", granted).replace("Z", "+00:00")).timestamp()
+                seconds = min(seconds, max(0, self.clock() - granted))
+            self.state.reload_ms[job] = self.state.cold_ms = max(1, round(1000 * seconds))
             self.state.activity[job] = self.clock()
             self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
+        replica.load_changed = self.capacity.note_load
         self.notify_change()
         try:
             if previous:
@@ -992,11 +1011,13 @@ class Gateway:
     def accepted_children(self, key, parent):
         return parent["fan_out"]["children"]
 
-    async def submit_set(self, job, count, *, queue=False, deadline=None):
+    async def submit_set(self, job, count, *, queue=False, spare=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
         if self.tuner:
             job = await asyncio.to_thread(self.tuner.configure, self.job, job)
         spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
+        if spare:
+            spec["replica_spare"] = True
         self.submit_intent(spec, count, queue)
         self.submitted.clear()
         started = time.monotonic()
@@ -1025,7 +1046,7 @@ class Gateway:
         finally:
             self.submitted.set()
 
-    async def reserve(self, count, job, *, chat=True, queue=True):
+    async def reserve(self, count, job, *, chat=True, queue=True, spare=False):
         # Fan-out children have independent custody. Keep ready children in
         # place and remove each surplus child only after its cancellation ACK.
         delta = count - self.requested
@@ -1038,7 +1059,7 @@ class Gateway:
         if delta <= 0:
             self.state.save(persistent=True)
             return
-        key = await self.submit_set(job, delta, queue=queue)
+        key = await self.submit_set(job, delta, queue=queue, spare=spare)
         try:
             self.publish(key, chat=chat)
         except (OSError, RuntimeError):
@@ -1150,9 +1171,10 @@ class Gateway:
 
     async def chat(self, request):
         body = await self.read(request)
-        return await serve(request, body, [self], self.admission)
+        return await serve(request, body, [self], self.admission, self.capacity.reserve)
 
     def reload_held(self):
+        """An idle engine just gave its room to a waiting job."""
         now = self.clock()
         return any(until > now for until in self.state.holds.values())
 
@@ -1249,6 +1271,161 @@ class Gateway:
                 await self.retire(child)
         if not self.requested and self.replacement == "failed":
             await self.release()
+
+
+class Capacity:
+    """Load one model's engines on whichever of its backends has room."""
+
+    def __init__(self, pools, *, clock=time.monotonic):
+        self.pools = pools
+        self.clock = clock
+        self.crowded = asyncio.Event()  # wakes growing()
+        self.full_since = None
+        self.full_until = -math.inf
+        self.waited = 0
+        for pool in pools:
+            pool.capacity = self
+
+    async def measured_job(self, pool):
+        return pool.job
+
+    async def candidates(self):
+        """Backends with their jobs, the one measured to load fastest first."""
+        rows = []
+        for pool in self.pools:
+            if pool.replacement or pool.closing:
+                continue
+            try:
+                rows.append((pool, await self.measured_job(pool)))
+            except Refusal as exc:
+                if exc.status != 409:
+                    raise
+        return sorted(rows, key=lambda row: (row[0].state.cold_ms or 0, -row[0].slots))
+
+    async def reserve(self, *, waiting=None, chat=True):
+        """Load an engine for a request that none can serve."""
+        if waiting:
+            await self.move_waiting(*waiting)
+            return
+        rows = await self.candidates()
+        if not rows:
+            raise Refusal(503, "not_ready", "waiting for an engine measurement")
+        # A backend that just gave its room to a waiting job may still load
+        # on any card that job doesn't need.
+        ranked = [row for row in rows if not row[0].reload_held()]
+        if (len(rows) > 1 or not ranked) and await self.load_spare(rows, chat=chat):
+            return
+        if ranked:
+            pool, job = ranked[0] if len(ranked) == 1 else await self.soonest(ranked)
+            await pool.reserve(pool.requested + 1, job, chat=chat)
+
+    async def load_spare(self, rows, *, chat=True):
+        """Load where nothing stops and no waiting job loses its only card."""
+        for pool, job in rows:
+            try:
+                await pool.reserve(pool.requested + 1, job, chat=chat, queue=False, spare=True)
+                return True
+            except ModelNotLoadedError:
+                continue
+        return False
+
+    async def soonest(self, rows):
+        """Only the planner knows what each card is running and promised to."""
+        reply = await asyncio.to_thread(rows[0][0].client.preview_replicas, [job for _, job in rows],
+                                        queue_replicas=True)
+
+        def order(item):
+            _, (quote,) = item
+            code, wait = quote["reason"]["code"], quote["wait_us"]
+            return (code in NO_ROUTE, not quote["ready"], code != "releasing", wait is None, wait or 0)
+
+        return min(zip(rows, reply["sets"], strict=True), key=order)[0]
+
+    async def move_waiting(self, current, child):
+        """Another backend may have opened since a cold request was queued."""
+        status = await asyncio.to_thread(current.client.get, child)
+        if status["state"] != "queued" or status.get("attempt") or current.connected:
+            return
+        for pool, job in await self.candidates():
+            if pool is current:
+                continue
+            try:
+                key = await pool.submit_set(job, 1, spare=True)
+            except ModelNotLoadedError:
+                continue
+            try:
+                chat = child not in current.state.workflow_only
+                if not await current.withdraw(child):
+                    return
+                pool.publish(key, chat=chat)
+                pool.workflows.move(child, pool.sets[key][0])
+                return
+            finally:
+                if pool.state.keys.get(key) is None:
+                    await pool.stop(key)
+
+    def note_load(self):
+        """Add up the time turns wait while every ready engine is full."""
+        ready = targets(self.pools)
+        waiting = any(replica.waiting(pool.slots) for pool, _, replica in ready) and all(map(full, ready))
+        now = self.clock()
+        if waiting and self.full_since is None:
+            if now - self.full_until >= min(map(self.load_seconds, self.pools)):
+                self.waited = 0  # that burst is over
+            self.full_since = now
+            self.crowded.set()
+        elif not waiting and self.full_since is not None:
+            self.waited += now - self.full_since
+            self.full_since, self.full_until = None, now
+
+    def load_seconds(self, pool):
+        known = [p.state.cold_ms for p in self.pools if p.state.cold_ms]
+        return (pool.state.cold_ms or max(known, default=1000 * pool.startup)) / 1000
+
+    def due(self):
+        """Seconds until some backend's load costs no more than turns have waited."""
+        waited = self.waited + self.clock() - self.full_since
+        return min(map(self.load_seconds, self.pools)) - waited
+
+    async def grow(self):
+        for pool in self.pools:
+            await pool.remove_finished()
+        if self.full_since is None or any(pool.published - pool.connected.keys() for pool in self.pools):
+            return
+        waited = self.waited + self.clock() - self.full_since
+        rows = [row for row in await self.candidates() if self.load_seconds(row[0]) <= waited]
+        if await self.load_spare(rows):
+            # The next engine, or a retry if this one fails, waits as long again.
+            self.waited = 0
+            if self.full_since is not None:
+                self.full_since = self.clock()
+
+
+@contextlib.asynccontextmanager
+async def growing(lock, groups, crowded):
+    """Load another engine once turns have waited as long as loading one takes."""
+    async def run():
+        while True:
+            await crowded.wait()
+            crowded.clear()
+            while waiting := [group for group in groups() if group.full_since is not None]:
+                delay = GROWTH_SECONDS
+                for group in waiting:
+                    if (due := group.due()) > 0:
+                        delay = min(delay, due)
+                        continue
+                    async with lock:
+                        with contextlib.suppress(Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable):
+                            await group.grow()
+                await asyncio.sleep(delay)
+
+    task = asyncio.create_task(run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def handoff(pools):
@@ -1356,11 +1533,11 @@ async def wait_idle(replicas):
             await replica.idle.wait()
 
 
-async def drain_engines(lock, pools, body, *, resume=False):
+async def drain_engines(lock, pools, body):
     if body.get("only_if_idle") and lock.locked():
         return error(409, "capacity change in progress", code="capacity_changing")
     async with lock:
-        started = begin_drain(pools(), body, resume=resume)
+        started = begin_drain(pools(), body)
     if isinstance(started, web.Response):
         return started
     pool, engine, replicas = started
@@ -1379,21 +1556,11 @@ async def drain_engines(lock, pools, body, *, resume=False):
     return web.json_response(dict(model=pool.model, engine=engine, state="drained", in_flight=0, streams=0))
 
 
-def begin_drain(pools, body, *, resume):
+def begin_drain(pools, body):
     """Check and fence one engine without yielding, or answer the request."""
-    hold = body.get("hold_id")
-    if resume:
-        if set(body) != {"model", "hold_id"} or not isinstance(hold, str) or not hold:
-            return error(400, "supply a model and hold ID", code="invalid_hold")
-        for pool in pools:
-            if hold in pool.state.holds:
-                pool.state.save(holds={key: until for key, until in pool.state.holds.items() if key != hold})
-        return web.json_response({"model": body["model"], "reload_held": any(p.reload_held() for p in pools)})
-
     engine = body.get("engine")
     conditional = body.get("only_if_idle", False)
-    until = body.get("hold_until")
-    if (body.keys() - {"model", "engine", "only_if_idle", "hold_id", "hold_until"}
+    if (body.keys() - {"model", "engine", "only_if_idle"}
             or not isinstance(engine, str) or not engine or type(conditional) is not bool):
         return error(400, "supply a model and engine ID", code="invalid_engine")
     pool = next((p for p in pools if engine in p.published or engine in p.state.retiring), None)
@@ -1406,13 +1573,6 @@ def begin_drain(pools, body, *, resume):
     replica = pool.live().get(engine)
     if conditional and (not replica or replica.active or replica.pending or pool.workflows.keeps(pool, engine)):
         return error(409, "engine is busy or unavailable", code="engine_not_idle")
-    if "hold_id" in body or "hold_until" in body:
-        if not isinstance(hold, str) or not hold or type(until) is not int or until <= pool.clock():
-            return error(400, "supply a hold ID and future Unix expiry", code="invalid_hold")
-        if any(p.requested > len(p.live()) for p in pools):
-            return error(409, "another load or drain is in progress", code="capacity_changing")
-        # The fence saves the hold and retirement together before queue I/O.
-        pool.state.holds[hold] = until
     return pool, engine, pool.fence([engine])
 
 
@@ -1420,6 +1580,11 @@ def targets(pools):
     ready = [(pool, child, replica) for pool in pools for child, replica in pool.live().items()
              if child in pool.published]
     return sorted(ready, key=lambda item: (len(item[2].pending) + 1) / item[0].slots)
+
+
+def full(engine):
+    pool, _, replica = engine
+    return replica.waiting(pool.slots) > 0 or replica.active >= pool.slots
 
 
 def allocation(ready):
@@ -1455,10 +1620,8 @@ def residency(pools, resident_only=False, *, ready=None):
                 phase = "loaded"
             else:
                 phase = "loading"
-            if replica and replica.load:
-                waiting += replica.load["waiting"]
-            elif replica:
-                waiting += max(0, replica.active - pool.slots)
+            if replica:
+                waiting += replica.waiting(pool.slots)
             engines.append(dict(id=job, state=phase, in_flight=replica.active if replica else 0,
                                 streams=replica.streams if replica else 0))
     draining = sum(engine["state"] == "draining" for engine in engines)
@@ -1474,7 +1637,7 @@ def residency(pools, resident_only=False, *, ready=None):
     serving = sum(engine["in_flight"] for engine in engines) - waiting
     row = dict(model=pools[0].model, state=state, engines=engines, loading=loading, draining=draining,
                requests_serving=serving, requests_waiting=waiting,
-               reload_held=any(pool.reload_held() for pool in pools))
+               reload_held=all(pool.reload_held() for pool in pools))
     if resident_only:
         row["resident_allocation"] = allocation(ready)
     return row
@@ -1490,17 +1653,15 @@ async def request_capacity(pools, load, *, chat=True):
         for pool in pools:
             if pool.published:
                 pool.keep_warm(pool.published)
-    if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
+    if all(pool.replacement for pool in pools):
         return
-    requested = sum(pool.requested for pool in pools)
-    if requested:
-        if load and requested == 1 and len(pools) > 1:
-            await load(reconsider=True)
-        return
-    if load:
+    # An engine that is draining for other work won't serve again.
+    coming = [(pool, child) for pool in pools for child in pool.published
+              if child not in pool.connected or not pool.connected[child].draining]
+    if not coming:
         await load(chat=chat)
-    else:
-        await pools[0].reserve(1, pools[0].job, chat=chat)
+    elif len(coming) == 1 and len(pools) > 1:
+        await load(waiting=coming[0])
 
 
 async def request_turn_capacity(pools, lock, load, workflow):
@@ -1517,7 +1678,7 @@ async def request_turn_capacity(pools, lock, load, workflow):
             demand.move(None, children[0], joining=joining)
 
 
-async def serve(request, body, pools, lock, load=None):
+async def serve(request, body, pools, lock, load):
     if any(pool.closing for pool in pools):
         return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
@@ -1530,10 +1691,6 @@ async def serve(request, body, pools, lock, load=None):
     if workflow is not None and not lease:
         return expired_workflow()
     ready = targets(pools)
-    draining = any(pool.state.retiring or any(r.draining for r in pool.connected.values())
-                   for pool in pools)
-    if not ready and draining:
-        return unavailable()
     if pins:
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
@@ -1562,7 +1719,11 @@ async def serve(request, body, pools, lock, load=None):
     if workflow is not None:
         if not demand.lease(workflow):
             return expired_workflow()
-        ready.sort(key=lambda item: item[1] != demand.child(workflow))
+        home = demand.child(workflow)
+        ready.sort(key=lambda item: item[1] != home)
+        if not pins and ready and full(ready[0]) and (free := next((item for item in ready if not full(item)), None)):
+            # Its other turns stay on their engine. This one is ordinary chat.
+            ready, workflow = [free], None
     if pins or workflow is not None:
         ready = ready[:1]
     for pool, child, replica in ready:
