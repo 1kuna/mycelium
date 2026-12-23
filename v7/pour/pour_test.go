@@ -548,8 +548,11 @@ func TestRepeatedPassesSettle(t *testing.T) {
 				break
 			}
 			for _, x := range pl.Stops {
+				if x.Cause == contract.StopMemory { // a size was wrong, and now it is known: that is news for every job
+					clear(moved)
+				}
 				if x.Cause == contract.StopMemory || w.bare {
-					continue // a size was wrong, and now it is known; without a growth reading only a stop or an end tells
+					continue // without a growth reading only a stop or an end tells
 				}
 				if moved[x.Ref.Job]++; moved[x.Ref.Job] > 1 {
 					t.Fatalf("seed %d: %s was stopped twice with nothing new in the queue", seed, x.Ref.Job)

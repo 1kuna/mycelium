@@ -37,6 +37,7 @@ type machine struct {
 	coming int64 // RAM kept for work on its way here
 	lagged bool  // the reading still includes an attempt that has gone
 	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
+	seen   int64 // the most a running job of unknown size is on its way to there
 	agreed bool  // its starts were weighed when they were planned
 }
 
@@ -71,6 +72,7 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	may    int64             // RAM a job of unknown size is on its way to; zero until it is measured
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
@@ -200,6 +202,13 @@ func (p *pass) account(m *machine) {
 			if pl := m.pools[name]; pl != nil {
 				pl.free -= held
 			}
+		}
+		if rd != nil && !a.Launching && h.guesses() {
+			h.may = h.need["ram"]
+			if _, ok := rd.Growth["ram"]; !ok { // nothing says how fast: as much again
+				h.may = max(h.may, 2*clamp(rd.Footprint["ram"]))
+			}
+			m.seen = max(m.seen, h.may)
 		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
@@ -422,7 +431,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !m.bears(r, g) {
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -457,6 +466,28 @@ func (m *machine) bears(r *route, g gone) bool {
 		left -= max(0, most-n)
 	}
 	return left >= 0
+}
+
+// widens says whether one more job of unknown size may start while no such
+// job has ever finished on this kind of machine. The first shows how large
+// they get, and then as many may start as are measured there already, so the
+// number doubles with every reading for as long as they fit.
+func (m *machine) widens(r *route, g gone) bool {
+	if !r.blind || urgent(r.j) {
+		return true
+	}
+	left, measured, unmeasured := m.free("ram", g)-r.ram, 0, 0
+	for _, h := range m.holds {
+		switch {
+		case g != nil && g(h) || !h.guesses():
+		case h.may > 0:
+			measured++
+			left -= h.may - h.need["ram"]
+		default:
+			unmeasured++
+		}
+	}
+	return measured+unmeasured == 0 || unmeasured < measured && left >= 0
 }
 
 // reach is how large a job of unknown size may get there: as large as nearly
