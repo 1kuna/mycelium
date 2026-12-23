@@ -210,7 +210,7 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   accepted attempt's outputs become the result. `myce result` verifies size
   and SHA-256 as it downloads. A failed attempt can publish `keep_on_failure`
   files, fetched with `--attempt N`.
-- Finished jobs' files are kept 72 hours (queue `--file-retention`), then
+- Finished jobs' files are kept 72 hours, then
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged

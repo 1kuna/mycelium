@@ -293,7 +293,7 @@ model logic and host preferences out of the table.
    before loading and recheck before publishing.
 
 Apply [rank and scarcity](design-proposal.md#how-the-queue-decides),
-[memory v2](design-memory-v2.md) and disk claims first. Set the
+[memory admission](v7/memory-model.md) and disk claims first. Set the
 [job minimums](jobs.md) from the validated whole-replica envelope,
 including launcher and relay. Require room for the larger of that
 envelope and current learned demand. Charge unified memory once as a
