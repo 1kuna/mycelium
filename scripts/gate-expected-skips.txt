@@ -5,6 +5,9 @@ darwin TestCandidate a release binary and a spare Mac
 linux TestKeepSigningIdentifier macOS code signing
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
+linux TestContainerFindsATreeWithoutItsSupervisor a delegated cgroup
+linux TestContainerIgnoresAnotherID a delegated cgroup
+linux TestXPUSetupIsKilledOnlyWithoutACard a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
 linux TestNativePublicClone a volume that can clone files

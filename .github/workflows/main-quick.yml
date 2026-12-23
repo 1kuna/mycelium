@@ -286,6 +286,15 @@ jobs:
         run: *worker-tools
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
+      - name: Test attempt containers in a real cgroup, as an installed worker has
+        run: |
+          go test -c -o "$RUNNER_TEMP/runtime.test" ./v7/runtime
+          go test -c -o "$RUNNER_TEMP/worker.test" ./v7/worker
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u) RUNTIME_TEST_SLICE=self
+          scope=(systemd-run --user --scope -q -p Delegate=yes)
+          (cd v7/runtime && "${scope[@]}" "$RUNNER_TEMP/runtime.test" -test.v -test.run 'Container|XPU|Cgroup')
+          (cd v7/worker && "${scope[@]}" "$RUNNER_TEMP/worker.test" -test.v -test.run '^TestWorkerKilledAtEveryStoredStep$')
 
   windows:
     name: windows-${{ matrix.check }}
