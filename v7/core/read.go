@@ -38,6 +38,7 @@ func (q queueView) find(id string) (*store.Job, error) {
 	var matched string
 	var found *store.Job
 	var ambiguous bool
+	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
 		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
 			if matched == "" {
@@ -49,9 +50,10 @@ func (q queueView) find(id string) (*store.Job, error) {
 		}); err != nil || matched == "" || ambiguous {
 			return err
 		}
-		var err error
-		found, err = tx.Job(matched)
-		return err
+		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+			return invalid
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, apiErr(503, "status_unavailable", "the queue could not read the job, retry with the same ID")
@@ -64,6 +66,9 @@ func (q queueView) find(id string) (*store.Job, error) {
 	}
 	j := q.jobs[matched]
 	if j == nil {
+		if invalid != nil {
+			return nil, invalid
+		}
 		j = found
 	}
 	if j.ID != matched {
