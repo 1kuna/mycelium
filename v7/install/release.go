@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/mod/semver"
 
@@ -190,6 +191,12 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			apiError(w, 409, "release_refused", err.Error())
 			return
 		}
+		// Versions order by their date. One from a clock that ran ahead would
+		// refuse every later release.
+		if at, ok := releaseTime(r.Manifest.Version); ok && at.After(time.Now()) {
+			apiError(w, 409, "release_refused", fmt.Sprintf("release %s is dated after this queue's clock; correct the signing machine's clock and build it again", r.Manifest.Version))
+			return
+		}
 		same := ok && r.sameTarget(old)
 		if restarting && !same {
 			apiError(w, 409, "release_refused", "queue restart in progress")
@@ -251,13 +258,20 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 	m.HandleFunc("GET /api/fleet/artifact", func(w http.ResponseWriter, req *http.Request) {
 		r, ok, err := current(req.Context())
 		a, found := r.Manifest.Artifact(req.URL.Query().Get("os"), req.URL.Query().Get("arch"))
-		if err != nil || !ok || !found {
+		if err != nil || !ok || !found || len(r.Targets) == 0 {
 			apiError(w, 404, contract.CodeArtifactUnknown, "no approved artifact for that target")
 			return
 		}
 		serveArtifact(w, req, r, a)
 	})
 	return m
+}
+
+// releaseTime is the date in a version like v7.0.20261222030405-gCOMMIT.
+func releaseTime(version string) (time.Time, bool) {
+	patch, _, _ := strings.Cut(strings.TrimPrefix(version, semver.MajorMinor(version)+"."), "-")
+	at, err := time.Parse("20060102150405", patch)
+	return at, err == nil
 }
 
 func serveArtifact(w http.ResponseWriter, req *http.Request, r Release, a Artifact) {
@@ -361,7 +375,7 @@ func (r *Release) EnableTargets() {
 
 // Converge runs before the queue serves. When the approved release is newer
 // than the one running, it puts the approved binary at Exe and returns true:
-// restart into it. Otherwise workers are sent it.
+// restart into it. Workers are only ever sent the release this queue runs.
 func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -378,13 +392,25 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 		return false, err
 	}
 	r.Manifest = verified
+	if r.Manifest.Version != s.Running && len(r.Targets) > 0 {
+		// The approved release got as far as naming itself to workers, and then
+		// this queue was recovered with another build: it could not serve.
+		r.Targets = nil
+		if err := storeRelease(ctx, q, r); err != nil {
+			return false, err
+		}
+	}
+	// A queue recovered with a newer build keeps it, and workers are sent
+	// nothing until a release passes it.
+	if semver.Compare(r.Manifest.Version, s.Running) < 0 {
+		return false, nil
+	}
 	if s.Followers != nil && len(r.Targets) == 0 {
 		if err := s.Followers(ctx, r.Manifest.Version); err != nil {
 			return false, err
 		}
 	}
-	// A queue recovered with a newer build keeps it until a release passes it.
-	if semver.Compare(r.Manifest.Version, s.Running) > 0 {
+	if r.Manifest.Version != s.Running {
 		err := s.install(ctx, r, nil)
 		return err == nil, err
 	}
@@ -396,6 +422,10 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 
 func enableWorkers(ctx context.Context, q contract.Queue, r Release) error {
 	r.EnableTargets()
+	return storeRelease(ctx, q, r)
+}
+
+func storeRelease(ctx context.Context, q contract.Queue, r Release) error {
 	value, _ := json.Marshal(r)
 	return q.SetSetting(ctx, contract.SettingRelease, value)
 }

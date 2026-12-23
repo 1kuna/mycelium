@@ -586,13 +586,39 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	if restart, err := self.Converge(context.Background(), q); !restart || err != nil {
 		t.Fatalf("converge from an older binary: %v %v", restart, err)
 	}
-	// A newer build installed to recover the queue is neither replaced nor
-	// restarted while the older release is still the approved one.
+	if len(targets()) != 0 {
+		t.Fatal("workers were left a release this queue does not run")
+	}
+	// A release can be named to workers and still fail to serve. A newer build
+	// installed to recover the queue is neither replaced nor restarted, and no
+	// machine is sent the older release, before or after another restart.
+	self.Running = "v7.1.0"
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil || len(targets()) == 0 {
+		t.Fatalf("workers not sent the running release: %v %v", restart, err)
+	}
 	recovered := fakeRelease("v7.2.0")
 	os.WriteFile(exe, recovered, 0o755)
 	self.Running = "v7.2.0"
 	if restart, err := self.Converge(context.Background(), q); restart || err != nil {
 		t.Fatalf("converge from a recovered queue: %v %v", restart, err)
+	}
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil || len(targets()) != 0 {
+		t.Fatalf("recovered queue sends the release it replaced: %v %v %+v", restart, err, targets())
+	}
+	resp, err := http.Get(queue.URL + "/api/fleet/artifact?os=" + goruntime.GOOS + "&arch=" + goruntime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("recovered queue serves the release it replaced: %d", resp.StatusCode)
+	}
+	join, _ := Handlers(q, "PIN", "", self)
+	invite := httptest.NewRecorder()
+	join.ServeHTTP(invite, httptest.NewRequest("POST", "/api/invites", strings.NewReader(`{"expires_seconds":60}`)))
+	var inv Invitation
+	if err := json.Unmarshal(invite.Body.Bytes(), &inv); err != nil || invite.Code != 200 || inv.Release != nil {
+		t.Fatalf("invited machines get the release it replaced: %d %s", invite.Code, invite.Body)
 	}
 	self.Running = "v7.0.0"
 	if restart, err := self.Converge(context.Background(), q); restart || !errors.Is(err, errNewerInstalled) {
@@ -600,6 +626,28 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, recovered) {
 		t.Fatalf("recovered binary became %q", b)
+	}
+}
+
+// Versions order by date, so approving one from a clock that ran ahead would
+// refuse every release after it.
+func TestApprovalRefusesFutureVersion(t *testing.T) {
+	pub, keyFile := publisherKeys(t)
+	for _, c := range []struct {
+		at   time.Time
+		code int
+	}{{time.Now().Add(-time.Minute), 200}, {time.Now().Add(time.Hour), 409}} {
+		signed, err := Sign(manifest("v7.0."+c.at.UTC().Format("20060102150405")+"-g0123456"), keyFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: "https://r.example", Provision: true})
+		q := &settings{m: map[string][]byte{}}
+		rec := httptest.NewRecorder()
+		fleetHandler(q, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/api/fleet/release", bytes.NewReader(body)))
+		if rec.Code != c.code || (len(q.m) == 1) != (c.code == 200) {
+			t.Errorf("dated %v: %d %s", c.at, rec.Code, rec.Body)
+		}
 	}
 }
 

@@ -1681,7 +1681,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
-				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"}, "")
 				close(upgraded)
 			}()
 			select {
@@ -1815,7 +1815,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 				t.Fatal("qualification did not start")
 			}
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"}, "")
 			var exited atomic.Bool
 			probed := make(chan contract.Custody, 1)
 			h.runner.exited = func(c contract.Custody) bool {
@@ -1880,6 +1880,34 @@ func (r blockedAttachmentRunner) Start(ctx context.Context, s contract.ProcessSp
 	}
 }
 
+// The queue sharing this machine's binary replaces it. The worker follows once
+// a queue running that build answers. The owner's Off outlasts that and every
+// other reason to restart: the next process would start On again.
+func TestRestartFollowsTheQueueAndNeverUndoesOff(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Replaced = func() bool { return true }
+			h.w.cfg.OnDisk = func(context.Context) (string, error) { return "v2", nil }
+			h.w.off = off
+			h.api.push(contract.CheckinReply{QueueRelease: "v1"})
+			h.cycle()
+			if h.w.restarting() {
+				t.Fatal("ran a binary its queue has not run")
+			}
+			h.api.push(contract.CheckinReply{QueueRelease: "v2"})
+			h.cycle()
+			if h.w.restarting() == off {
+				t.Fatalf("restarting = %v with off = %v", !off, off)
+			}
+			h.w.restartInto() // as a queue move or cluster discovery does
+			if h.w.restarting() == off {
+				t.Fatalf("restarting = %v with off = %v", !off, off)
+			}
+		})
+	}
+}
+
 func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
 	// The worker replaces its binary, or the queue sharing it does.
 	for _, by := range []string{"worker", "queue"} {
@@ -1907,7 +1935,7 @@ func testUpgradeDuringAttachment(t *testing.T, by string) {
 		if by == "queue" {
 			replaced.Store(true)
 		} else {
-			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"}, "")
 		}
 		close(upgraded)
 	}()
@@ -3261,15 +3289,15 @@ func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 			}
 			return nil
 		}}}
-		w.upgrade(context.Background(), target)
-		w.upgrade(context.Background(), target)
+		w.upgrade(context.Background(), target, "")
+		w.upgrade(context.Background(), target, "")
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 		}
 		if c.wantCalls == 1 {
 			corrected := *target
 			corrected.SHA256 = "corrected"
-			w.upgrade(context.Background(), &corrected)
+			w.upgrade(context.Background(), &corrected, "")
 			if calls != 2 || !w.upgraded {
 				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 			}

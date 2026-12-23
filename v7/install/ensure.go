@@ -49,7 +49,7 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 	if sum != b.SHA256 {
 		// An installed file that can't run has no version, so anything replaces it.
 		if released && sum != "" {
-			if v, err := reportedVersion(ctx, exe); err == nil && semver.Compare(v, b.Version) > 0 {
+			if v, err := ReportedVersion(ctx, exe); err == nil && semver.Compare(v, b.Version) > 0 {
 				return fmt.Errorf("%w: %s has %s, not %s", errNewerInstalled, exe, v, b.Version)
 			}
 		}
@@ -67,7 +67,7 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 	}
 	if released {
 		// A file that reports another version would be restarted into forever.
-		v, err := reportedVersion(ctx, next)
+		v, err := ReportedVersion(ctx, next)
 		if err != nil {
 			return fmt.Errorf("release %s does not run here: %w", b.Version, err)
 		}
@@ -95,9 +95,9 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 	return localfs.RenameDurable(next, exe)
 }
 
-// reportedVersion runs the myce at path, which reads no configuration and
+// ReportedVersion runs the myce at path, which reads no configuration and
 // contacts nothing to answer.
-func reportedVersion(ctx context.Context, path string) (string, error) {
+func ReportedVersion(ctx context.Context, path string) (string, error) {
 	for {
 		out, err := exec.CommandContext(ctx, path, "version").Output()
 		if errors.Is(err, syscall.ETXTBSY) {

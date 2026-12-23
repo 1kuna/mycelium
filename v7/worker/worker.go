@@ -82,8 +82,11 @@ type Config struct {
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
 	// Replaced reports that another role or the CLI put a different binary at
-	// this worker's path. Run then restarts into it as after Upgrade.
+	// this worker's path. Launches stop, and Run restarts into it once a
+	// queue running OnDisk's version answers: a release that can't run the
+	// queue must not take this worker down too.
 	Replaced func() bool
+	OnDisk   func(context.Context) (version string, err error)
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
 	// Disposable workers have no successor to adopt their attempts.
@@ -303,12 +306,8 @@ func (w *worker) run(ctx context.Context) error {
 	for {
 		idle := w.offIdle()
 		w.heard = false
-		if w.cfg.Replaced != nil && w.cfg.Replaced() {
-			w.restartInto()
-		} else {
-			w.cycle(ctx)
-		}
-		if w.upgraded {
+		w.cycle(ctx)
+		if w.restarting() {
 			w.stopPreparation()
 			// Re-exec skips defers. Let the probe finish its mount and
 			// release the staging volume before replacing the worker.
@@ -843,7 +842,7 @@ func (w *worker) cycle(ctx context.Context) {
 				log.Printf("worker: queue discovery: %v", err)
 				return
 			}
-			w.upgraded = true
+			w.restartInto()
 			return
 		}
 		if errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
@@ -1041,7 +1040,7 @@ func (w *worker) cycle(ctx context.Context) {
 	case w.logWake <- struct{}{}:
 	default:
 	}
-	w.upgrade(ctx, reply.Release)
+	w.upgrade(ctx, reply.Release, reply.QueueRelease)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
 	w.mu.Unlock()
@@ -1210,18 +1209,24 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names. Running work
-// keeps running: the restarted worker adopts it.
-func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
+// upgrade applies a release the queue names, or takes over the binary another
+// role installed here once the queue runs it. Running work keeps running: the
+// restarted worker adopts it.
+func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget, queue string) {
 	if t == nil {
 		w.refusedRelease = contract.ReleaseTarget{}
+	}
+	if w.upgraded || w.isOff() {
 		return
 	}
-	w.mu.Lock()
-	off := w.off
-	w.mu.Unlock()
-	// The new binary would start On again.
-	if off || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+	replaced := w.replaced()
+	if replaced {
+		if v, err := w.cfg.OnDisk(ctx); err == nil && v == queue {
+			w.restartInto()
+			return
+		}
+	}
+	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version && !replaced || *t == w.refusedRelease {
 		return
 	}
 	w.refusedRelease = contract.ReleaseTarget{}
@@ -1235,7 +1240,8 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 	w.restartInto()
 }
 
-// restartInto ends launches and the loop so the installed binary takes over.
+// restartInto ends launches, and the loop once restarting allows it, so that a
+// fresh process takes over. Every reason to restart goes through it.
 func (w *worker) restartInto() {
 	w.startMu.Lock()
 	w.reexec = true
@@ -1243,11 +1249,23 @@ func (w *worker) restartInto() {
 	w.upgraded = true
 }
 
+// restarting reports that this process should hand over now. The next one would
+// start On again, so while the owner has it Off this one stays until Off ends it.
+func (w *worker) restarting() bool { return w.upgraded && !w.isOff() }
+
+func (w *worker) isOff() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.off
+}
+
+func (w *worker) replaced() bool { return w.cfg.Replaced != nil && w.cfg.Replaced() }
+
 // leavingLocked reports that no launch may start in this process. A launch runs the
 // installed binary as its supervisor, so it must not follow a replacement
 // this process has not taken over from yet. Callers hold startMu.
 func (w *worker) leavingLocked() bool {
-	return w.reexec || w.cfg.Replaced != nil && w.cfg.Replaced()
+	return w.reexec || w.replaced()
 }
 
 // observe takes one sample, or with full false only the memory reading, and

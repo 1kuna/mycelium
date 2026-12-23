@@ -413,14 +413,19 @@ queue, for example a shadow queue for a rehearsal.
 
 A machine has one `myce`, at `~/.local/share/mycelium/worker/myce`. Its queue,
 its worker and the CLI on its owner's `PATH` all run that file, and a release
-replaces it once for all of them. The queue restarts into it, and the worker
-re-executes and adopts its running jobs. A release never replaces a newer one.
+replaces it once for all of them. The queue restarts into it. Once the queue
+runs it, the worker re-executes and adopts its running jobs, unless its owner
+has it Off. No machine is sent a release its queue does not run, and a release
+never replaces a newer one. The queue refuses a release dated after its own
+clock, because every later release would then count as older.
 
 A queue that can't start can't upgrade itself. Publish a release that fixes it
 with `--prepare-only`, copy that release's executable to the queue host and run
 `./myce install queue` there. The queue comes back on its own database and
-keeps the newer build. Then deploy the same commit as usual, which approves it
-and brings the workers along.
+keeps the newer build, and the failed release stays with it: other workers and
+invited machines get nothing until you deploy the same commit as usual, which
+approves it and brings the workers along. This also replaces a damaged `myce`.
+On a Mac the new build must then carry the published signing identifier.
 
 ### Enable plain macOS jobs
 

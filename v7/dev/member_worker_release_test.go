@@ -39,7 +39,8 @@ type releaseWorkers struct {
 	t         *testing.T
 	root      string
 	old, next string
-	queue     string
+	queue     string // its URL
+	address   string // where installQueue makes it listen
 	approval  install.Approval
 	job       contract.Job
 	busy      *exec.Cmd
@@ -73,19 +74,57 @@ func buildReleaseWorkers(t *testing.T, version string) *releaseWorkers {
 		t.Fatal(err)
 	}
 	f := &releaseWorkers{t: t, root: root, old: filepath.Join(root, "old"), next: filepath.Join(root, "next")}
-	for _, build := range []struct{ file, version string }{{f.old, oldTestRelease}, {f.next, version}} {
-		f.command(t.Context(), nil, "go", "build", "-ldflags", "-X main.version="+build.version, "-o", build.file, "../cmd")
-		if runtime.GOOS == "darwin" {
-			f.command(t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", build.file)
-		}
-	}
+	f.build(f.old, "../cmd", oldTestRelease)
+	f.build(f.next, "../cmd", version)
 	return f
 }
 
-// serveRelease publishes next, signed, from an HTTPS directory.
-func (f *releaseWorkers) serveRelease(version string) {
+func (f *releaseWorkers) build(file, source, version string) {
 	f.t.Helper()
-	artifact, err := os.ReadFile(f.next)
+	f.command(f.t.Context(), nil, "go", "build", "-ldflags", "-X main.version="+version, "-o", file, source)
+	if runtime.GOOS == "darwin" {
+		f.command(f.t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", file)
+	}
+}
+
+// installQueue installs bin as the queue on the busy worker's machine.
+func (f *releaseWorkers) installQueue(ctx context.Context, bin string) {
+	f.t.Helper()
+	home := filepath.Join(f.root, "busy")
+	if f.address == "" {
+		port, err := net.Listen("tcp", "127.0.0.1:0")
+		f.check(err)
+		f.address = port.Addr().String()
+		f.check(port.Close())
+		f.check(os.MkdirAll(home, 0700))
+	}
+	// A root override, even of /, writes the files and leaves the service manager alone.
+	f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
+		"install", "queue", "--root", "/", "--listen", f.address, "--joining-listen", "")
+}
+
+func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
+	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
+	return exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config())
+}
+
+func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
+	f.t.Helper()
+	cmd := f.role(f.queueCmd(ctx), filepath.Join(f.root, "busy"), "queue.log")
+	f.eventually(ctx, "queue serves", func() bool {
+		c, err := net.Dial("tcp", f.address)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	})
+	return cmd
+}
+
+// serveRelease publishes file, signed, from an HTTPS directory.
+func (f *releaseWorkers) serveRelease(file, version string) {
+	f.t.Helper()
+	artifact, err := os.ReadFile(file)
 	f.check(err)
 	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(artifact) }))
 	f.t.Cleanup(publisher.Close)
@@ -367,35 +406,11 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	const release = "v7.2.0"
 	f := buildReleaseWorkers(t, release)
 	ctx := t.Context() // the job waits until this machine has a free core
-	home := filepath.Join(f.root, "busy")
-	l := install.Layout{Home: home, OS: runtime.GOOS, Role: "queue"}
-	port, err := net.Listen("tcp", "127.0.0.1:0")
-	f.check(err)
-	address := port.Addr().String()
-	f.check(port.Close())
-	installQueue := func(bin string) {
-		t.Helper()
-		// A root override, even of /, writes the files and leaves the service manager alone.
-		f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
-			"install", "queue", "--root", "/", "--listen", address, "--joining-listen", "")
-	}
-	f.check(os.MkdirAll(home, 0700))
-	installQueue(f.old)
-	queue := func() *exec.Cmd {
-		t.Helper()
-		cmd := f.role(exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config()), home, "queue.log")
-		f.eventually(ctx, "queue serves", func() bool {
-			c, err := net.Dial("tcp", address)
-			if err == nil {
-				c.Close()
-			}
-			return err == nil
-		})
-		return cmd
-	}
-	running := queue()
-	f.start(ctx, "http://"+address)
-	f.serveRelease(release)
+	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
+	f.installQueue(ctx, f.old)
+	running := f.startQueue(ctx)
+	f.start(ctx, "http://"+f.address)
+	f.serveRelease(f.next, release)
 	f.rejectBadSignature(ctx)
 
 	before, err := os.Stat(l.Binary())
@@ -424,7 +439,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	}
 	_ = approve.Wait() // its reply may have been lost with the queue
 
-	running = queue()
+	running = f.startQueue(ctx)
 	f.busy = f.worker(ctx, "busy", false)
 	f.finish(ctx, release)
 	f.check(running.Process.Signal(os.Interrupt))
@@ -432,16 +447,84 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 
 	f.check(os.Remove(l.Binary()))
 	f.write(l.Binary(), []byte("#!/bin/sh\nexit 1\n"), 0700)
-	if err := exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config()).Run(); err == nil {
+	if err := f.queueCmd(ctx).Run(); err == nil {
 		t.Fatal("the broken executable ran")
 	}
-	installQueue(f.next)
-	running = queue()
+	f.installQueue(ctx, f.next)
+	running = f.startQueue(ctx)
 	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
 	f.check(err)
 	if job, err := c.Job(ctx, f.job.ID, ""); err != nil || job.State != contract.StateSucceeded {
 		t.Fatalf("recovered queue lost its job: %s %v", job.State, err)
 	}
+	f.check(running.Process.Signal(os.Interrupt))
+	f.check(running.Wait())
+}
+
+// A release answers "version" and then fails as a queue. The worker sharing its
+// file keeps running the old build, and once a newer build recovers the queue no
+// machine is sent the failed one. The worker then follows the recovered queue
+// with its job still running.
+func TestReleaseItsQueueCannotRunReachesNoWorker(t *testing.T) {
+	const broken, recovered = "v7.2.0", "v7.3.0"
+	f := buildReleaseWorkers(t, recovered)
+	ctx := t.Context()
+	f.write(filepath.Join(f.root, "broken.go"), []byte(`package main
+
+import (
+	"fmt"
+	"os"
+)
+
+var version string
+
+func main() {
+	if len(os.Args) != 2 || os.Args[1] != "version" {
+		os.Exit(1)
+	}
+	fmt.Printf("{\"version\":%q}\n", version)
+}
+`), 0600)
+	bad := filepath.Join(f.root, "broken")
+	f.build(bad, filepath.Join(f.root, "broken.go"), broken)
+
+	f.installQueue(ctx, f.old)
+	running := f.startQueue(ctx)
+	f.start(ctx, "http://"+f.address)
+	f.serveRelease(bad, broken)
+	f.rejectBadSignature(ctx) // also writes the files approval reads
+	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err != nil {
+		t.Fatalf("approve: %v %s", err, out)
+	}
+	if err := running.Wait(); err == nil {
+		t.Fatal("the broken release served")
+	}
+	if err := f.queueCmd(ctx).Run(); err == nil {
+		t.Fatal("the broken release served after a restart")
+	}
+
+	f.installQueue(ctx, f.next)
+	for range 2 {
+		running = f.startQueue(ctx)
+		c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+		f.check(err)
+		var held install.Release
+		f.check(c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &held))
+		if held.Manifest.Version != broken || len(held.Targets) != 0 {
+			t.Fatalf("recovered queue sends workers %s: %+v", held.Manifest.Version, held.Targets)
+		}
+		// This process was never restarted from outside.
+		f.eventually(ctx, "the worker follows the recovered queue", func() bool {
+			m := f.machine(ctx, "busy")
+			return m.Fresh && m.Release.Version == recovered
+		})
+		f.check(running.Process.Signal(os.Interrupt))
+		f.check(running.Wait())
+	}
+	running = f.startQueue(ctx)
+	f.serveRelease(f.next, recovered)
+	f.rejectBadSignature(ctx)
+	f.finish(ctx, recovered)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
 }
