@@ -542,6 +542,9 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if r.m.launches(removed) <= 0 {
 				return false
 			}
+			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
+				return false // j can already share: only cores of its own are worth more
+			}
 			c, ok := p.fits(r, removed)
 			return ok && !c.back
 		}

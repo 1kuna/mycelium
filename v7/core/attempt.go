@@ -324,7 +324,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		if a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
+		if !q.legacyPlacement && a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
 			if retry, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
 				j.RAMRetries = maps.Clone(j.RAMRetries)
 				if j.RAMRetries == nil {

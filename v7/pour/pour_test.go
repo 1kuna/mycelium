@@ -2009,18 +2009,62 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 	}
 }
 
-// Work a machine ran out of memory under goes back only to a larger opening.
+// Sharing is only where production begins: cores of its own are worth clearing
+// where it gains more by them than the work there loses.
+func TestProductionClearsCoresWorthHaving(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		cores     float64
+		run, most time.Duration
+		saves     bool
+	}{
+		"beside work that just began":      {cores: 8, run: 10 * time.Minute, most: 13 * time.Minute},
+		"an hour beside work it can save":  {cores: 8, run: time.Hour, most: 66 * time.Minute, saves: true},
+		"three hours on the whole machine": {cores: 16, run: 3 * time.Hour, most: 200 * time.Minute, saves: true},
+	} {
+		w := newWorld(box("a", 16, 128, "linux"))
+		for i := range 30 {
+			j := work(fmt.Sprintf("small%02d", i), 2*time.Hour, 1, 2, "linux")
+			j.v.Preemptible, j.v.Resumable, j.v.Variants[0].FirstRunHost, j.save, j.n = true, c.saves, 2*gb, 5*time.Second, 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1, Resumable: c.saves,
+				Expected: map[string]uint64{"ram": 2 * gb}, StartedAt: t0.Add(-5 * time.Second), LastSave: t0}
+			w.submit(j)
+		}
+		w.production("step", c.cores, c.run, false)
+		for !w.jobs["step"].ended && w.now.Sub(t0) <= c.most {
+			w.step(t, 10*time.Second)
+		}
+		if !w.jobs["step"].ended {
+			t.Errorf("%s: not finished after %s, though it takes %s alone", name, c.most, c.run)
+		}
+	}
+}
+
+// Work a machine ran out of memory under goes back only to a larger opening,
+// or to the machine with nothing else there.
 func TestARefusalNeedsALargerOpening(t *testing.T) {
 	t.Parallel()
-	for free, starts := range map[uint64]int{11: 0, 20: 1} {
+	for name, c := range map[string]struct {
+		beside, needs uint64
+		starts        int
+	}{
+		"as little as it ran out of": {beside: 21, needs: 12},
+		"more than it ran out of":    {beside: 12, needs: 12, starts: 1},
+		"all there is":               {needs: 40, starts: 1},
+	} {
 		w := newWorld(box("a", 8, 32, "linux"))
-		w.machines[0].Sample.Pools[0].FreeBytes = free * gb
+		if c.beside > 0 {
+			o := work("other", time.Hour, 1, c.beside, "linux")
+			o.on, o.n = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "other", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1,
+				Expected: map[string]uint64{"ram": c.beside * gb}, StartedAt: t0.Add(-time.Minute)}, 1
+			w.submit(o)
+		}
 		j := work("big", time.Hour, 1, 8, "linux")
 		j.v.Variants[0].FirstRunHost = 8 * gb
-		j.v.RAMRetries = map[string]contract.RAMRetry{"a": {Needs: 12 * gb}}
+		j.v.RAMRetries = map[string]contract.RAMRetry{"a": {Needs: c.needs * gb}}
 		w.submit(j)
-		if pl := New().Plan(w.snapshot()); len(pl.Starts) != starts {
-			t.Errorf("%d GiB free: %d starts, want %d (%+v)", free, len(pl.Starts), starts, pl.Reasons["big"])
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != c.starts {
+			t.Errorf("%s: %d starts, want %d (%+v)", name, len(pl.Starts), c.starts, pl.Reasons["big"])
 		}
 	}
 }

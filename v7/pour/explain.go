@@ -85,8 +85,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("programs there are stalling on memory: until that stops, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
 	case m.free("ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
-	case m.free("ram", nil) < r.opening:
-		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(r.opening), gib(max(0, m.free("ram", nil))), m.holders("ram"))
+	case m.free("ram", nil) < min(r.opening, m.empty):
+		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using"
 	case m.setups <= 0:
