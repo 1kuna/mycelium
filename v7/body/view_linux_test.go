@@ -2,7 +2,9 @@ package body
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -36,7 +38,14 @@ func (h *here) Fetch(p string, off int64) (Blob, error) {
 
 func TestALazyViewSendsHomeOnlyWhatChanged(t *testing.T) {
 	if os.Getuid() != 0 {
-		t.Skip("mounting takes root")
+		if os.Getenv("CI") != "true" {
+			t.Skip("mounting takes root")
+		}
+		out, err := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$").CombinedOutput()
+		if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+			t.Fatal("as root: ", err)
+		}
+		return
 	}
 	dir := t.TempDir()
 	if err := syscall.Mount("t", dir, "tmpfs", 0, ""); err != nil {
