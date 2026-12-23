@@ -349,7 +349,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 // time in a row. Nothing the worker reports shows whether the fault cleared.
 func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string) {
 	m := w.machine(machine)
-	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail}
+	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail,
+		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
 	if !q.legacyPlacement {
 		last := j.LaunchFailures[machine][variant]
 		if replicaEngine(j) {
