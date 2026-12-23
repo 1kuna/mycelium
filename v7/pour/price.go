@@ -24,10 +24,12 @@ type route struct {
 	trial   bool                        // unproven: may only run beside the normal route
 
 	ram       int64
+	opening   int64    // more than it had here when memory ran out; zero if it never did
 	guest     string   // RAM pool of the guest it runs in
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
 	guessed   bool     // its size is a try, not evidence
+	blind     bool     // and no other job says how large they get
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	stated    [2]int64 // that size: RAM, and memory on each card
@@ -133,6 +135,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = writesOf(j.v, v, m.v, nil, 0)
+	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
 	return r, lane, pending
 }
 
@@ -208,8 +211,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.ram = clamp(r.est.PeakHost)
 	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
-		r.guessed, r.ram = true, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
-		if t := p.typical.ram; t > 0 {
+		t := p.typical.ram
+		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
+		if r.blind {
+			r.ram = max(r.ram, min(most, m.seen)) // or what those running there are on their way to
+		} else {
 			r.ram = min(r.ram, t)
 		}
 	}

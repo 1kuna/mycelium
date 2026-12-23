@@ -426,7 +426,8 @@ func (p *pass) bearable(c *claim) time.Duration {
 
 // honors checks that every claim still fits beside n when its time comes, in
 // order, if the work g marks is gone. Unless n is out by then it must also
-// leave each claim all the cores it uses.
+// leave each claim all the cores it uses, less what work under the claim
+// shares with it.
 func (m *machine) honors(n *hold, g gone) bool {
 	var kept []*hold
 	defer func() {
@@ -441,7 +442,8 @@ func (m *machine) honors(n *hold, g gone) bool {
 			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.back && c.outranks(h))
 		}
 		devs, ok := m.fit(&at, out)
-		if !ok || !out(n) && n.cores > 0 && m.spare(out) < min(c.r.cores, m.cores) {
+		others := func(h *hold) bool { return h == n || out(h) }
+		if !ok || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
 			return false
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
@@ -525,7 +527,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait := contract.Unknown
 	for _, r := range routes {
-		if !r.open() || r.m.setups <= 0 && len(r.m.holds) == 0 || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		if !r.open() || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			continue
 		}
 		if at, _, ok := p.opening(r, false); ok {
@@ -536,7 +538,13 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
-		fits := func() bool { // nothing is stopped for room j would only borrow
+		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
+			if r.m.launches(removed) <= 0 {
+				return false
+			}
+			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
+				return false // j can already share: only cores of its own are worth more
+			}
 			c, ok := p.fits(r, removed)
 			return ok && !c.back
 		}
@@ -596,7 +604,20 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		if now.r != nil && gain <= best.cost+best.r.spread {
 			return false // starting now is as good
 		}
-		if gain <= best.cost && !slices.ContainsFunc(best.out, func(l leave) bool { return p.atOnce(j, l.h) }) {
+		// What gives way at once does so whatever it loses. The rest has to
+		// be worth it by itself, and between equals by more than the forecast
+		// may be out, or the next pass could want it back.
+		owed, unsure, asked := time.Duration(0), time.Duration(0), false
+		for _, l := range best.out {
+			if p.atOnce(j, l.h) {
+				continue
+			}
+			owed, asked = owed+l.cost, true
+			if l.h.tier == j.tier {
+				unsure = best.r.spread
+			}
+		}
+		if asked && gain <= owed+unsure {
 			return false
 		}
 		others := slices.DeleteFunc(slices.Clone(routes), func(r *route) bool { return r.m == best.r.m })
@@ -996,6 +1017,43 @@ func (p *pass) relieve() {
 				p.stop(worst, contract.StopMemory, nil, choice{})
 				break
 			}
+		}
+	}
+}
+
+// forestall puts back jobs whose size nobody knew when together they are on
+// their way to more RAM than there is, before the machine starts to swap. The
+// ones that have run least go, and never the last. It acts only once what is
+// free would be gone before another plan could.
+func (p *pass) forestall() {
+	for _, m := range p.machines {
+		ram := m.pools["ram"]
+		if ram == nil || m.lagged || m.v.Silent || !m.v.Fresh || m.v.AwaitingRAM || m.v.Sample.MemoryStale || slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves }) {
+			continue
+		}
+		free, rate, grows := int64(0), 0.0, int64(0)
+		for _, pl := range m.v.Sample.Pools {
+			if pl.Name == "ram" {
+				free = clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve())
+			}
+		}
+		var able []*hold
+		for _, h := range m.holds {
+			rate, grows = rate+h.rate, grows+h.grows
+			if h.climbs() && h.a.Guessed && !h.serves() && !h.stuck && !h.a.Exited && h.over > 0 &&
+				!slices.ContainsFunc(m.cards, func(c *card) bool { return c.d.Platform == "xpu" && slices.Contains(h.devs, c.d.ID) }) {
+				able = append(able, h)
+			}
+		}
+		if grows <= free || rate*(2*m.v.Allowance).Seconds() < float64(free) {
+			continue
+		}
+		slices.SortFunc(able, func(a, b *hold) int { return cmp.Or(b.start.Compare(a.start), strings.Compare(a.id(), b.id())) })
+		for len(able) > 1 && grows > free {
+			h := able[0]
+			able = able[1:]
+			grows, free = grows-h.grows, free+h.need["ram"]-h.grows
+			p.stop(h, contract.StopMemory, nil, choice{})
 		}
 	}
 }
