@@ -8,5 +8,13 @@
     <AssemblyName>Mycelium</AssemblyName>
     <RootNamespace>Mycelium.Windows</RootNamespace>
     <Nullable>enable</Nullable>
+    <!-- The public half of the update-signing key. Tests build with their own key and feed. -->
+    <UpdateKey Condition="'$(UpdateKey)' == ''">5rKyjuWjZHoNt/HIyrMmGRVKe6Dd2ehBbQgk3yPn6ks=</UpdateKey>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="NetSparkleUpdater.SparkleUpdater" Version="3.1.0" />
+    <AssemblyMetadata Include="UpdateKey" Value="$(UpdateKey)" />
+    <AssemblyMetadata Include="UpdateFeed" Value="$(UpdateFeed)" />
+  </ItemGroup>
 </Project>

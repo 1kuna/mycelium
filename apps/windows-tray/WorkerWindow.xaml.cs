@@ -26,6 +26,11 @@ public partial class WorkerWindow : Window
     private bool stoppingNow;
     private bool quitting;
     private bool accepted; // the join code is spent; the rest of the join needs none
+    private readonly Updates updates;
+    private readonly Forms.ToolStripMenuItem trayUpdate;
+    private readonly DispatcherTimer updateClock = new() { Interval = TimeSpan.FromMinutes(15) };
+    private string? fleetRelease;
+    private bool updating; // the owner chose to update; it runs once the worker is Off
     private bool checksDue; // checks wait until the owner opens the window
 
     public WorkerWindow()
@@ -36,6 +41,9 @@ public partial class WorkerWindow : Window
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open Mycelium", null, (_, _) => Dispatcher.InvokeAsync(Reveal));
         menu.Items.Add(trayToggle);
+        trayUpdate = new Forms.ToolStripMenuItem("Update Mycelium") { Visible = false };
+        trayUpdate.Click += (_, _) => Dispatcher.InvokeAsync(InstallUpdate);
+        menu.Items.Add(trayUpdate);
         menu.Items.Add("Quit Mycelium", null, (_, _) => Dispatcher.InvokeAsync(Quit));
         tray = new Forms.NotifyIcon
         {
@@ -45,6 +53,10 @@ public partial class WorkerWindow : Window
             Visible = true,
         };
         tray.DoubleClick += (_, _) => Dispatcher.InvokeAsync(Reveal);
+        tray.BalloonTipClicked += (_, _) => Dispatcher.InvokeAsync(Reveal);
+        updates = new Updates(() => Dispatcher.Invoke(() => Application.Current.Shutdown()));
+        updates.Changed += () => Dispatcher.InvokeAsync(ShowUpdate);
+        updateClock.Tick += async (_, _) => await LookForUpdate();
         Steps.ItemsSource = steps;
         clock.Tick += (_, _) => { foreach (var s in steps) s.Tick(); };
         Closed += (_, _) => { tray.Dispose(); menu.Dispose(); };
@@ -61,11 +73,99 @@ public partial class WorkerWindow : Window
     }
 
     /// At sign-in only the tray icon appears, unless a join waits to finish.
-    public async void Open(bool inTray)
+    /// After an update it carries on as it was: hidden or open, On or Off.
+    public async void Open(bool inTray, bool turnOn, string? updatedTo)
     {
         if (!inTray)
             Show();
-        await LoadStatus();
+        await LoadStatus(turnOn);
+        if (updatedTo != null && updatedTo != Updates.Number)
+            ShowUpdateRow("The update didn't install", "This version still works. Mycelium offers the update again shortly.", false);
+        updateClock.Start();
+        if (turnOn && Controls.Visibility == Visibility.Visible)
+            Switch();
+        if (updatedTo == null || updatedTo == Updates.Number)
+            await LookForUpdate();
+    }
+
+    private async Task LookForUpdate()
+    {
+        try
+        {
+            if (Controls.Visibility == Visibility.Visible)
+            {
+                fleetRelease = await FleetRelease() ?? fleetRelease;
+                if (fleetRelease == null)
+                    return; // the fleet is out of reach, so its version is unknown
+            }
+            ShowUpdate();
+            await updates.Check(fleetRelease);
+        }
+        catch (Exception)
+        {
+            // Offline, or not published yet: the next look settles it.
+        }
+    }
+
+    private static async Task<string?> FleetRelease()
+    {
+        string config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mycelium", "worker", "config.json");
+        using var status = JsonDocument.Parse(await Output(Start("status", "--json", "--config", config)));
+        return status.RootElement.TryGetProperty("queue_release", out var release) ? release.GetString() : null;
+    }
+
+    private void ShowUpdate()
+    {
+        bool news = updates.Ready && !trayUpdate.Visible;
+        trayUpdate.Visible = updates.Ready;
+        if (updating)
+            return;
+        if (updates.Ready)
+            ShowUpdateRow("Update ready", (updates.Notes + "\n" + (worker == null
+                ? "Mycelium reopens when it's done."
+                : "Jobs save and move first. Mycelium turns back On when it's done.")).Trim(), true);
+        else if (updates.Error.Length > 0)
+            ShowUpdateRow("The update didn't install", updates.Error, false);
+        else if (string.CompareOrdinal(fleetRelease, Updates.Release) > 0)
+            ShowUpdateRow("Your fleet has a newer version", "Getting it now. This PC can keep lending meanwhile.", false);
+        else
+            Update.Visibility = Visibility.Collapsed;
+        if (news && !IsVisible)
+            tray.ShowBalloonTip(5000, "Mycelium update ready", "Click to see what's new.", Forms.ToolTipIcon.None);
+    }
+
+    private void ShowUpdateRow(string title, string detail, bool ready)
+    {
+        Update.Visibility = Visibility.Visible;
+        UpdateTitle.Text = title;
+        UpdateDetail.Text = detail;
+        UpdateButton.Visibility = ready ? Visibility.Visible : Visibility.Collapsed;
+        UpdateButton.IsEnabled = ready && !busy;
+    }
+
+    private void InstallUpdate(object sender, RoutedEventArgs e) => InstallUpdate();
+
+    private async void InstallUpdate()
+    {
+        if (!updates.Ready || busy || updating)
+            return;
+        updating = true;
+        ShowUpdateRow("Updating", worker == null ? "Mycelium reopens when it's done." : "Saving this PC's jobs first.", false);
+        if (worker != null)
+        {
+            if (!stopping)
+                RequestOff(); // Switch installs once the worker has ended
+            return;
+        }
+        await RunInstaller(turnOn: false);
+    }
+
+    private async Task RunInstaller(bool turnOn)
+    {
+        await updates.Install((IsVisible ? "" : "--tray ") + (turnOn ? "--on" : ""));
+        // Reached only when the installer didn't take over.
+        updating = false;
+        ShowUpdate();
     }
 
     public async void Reveal()
@@ -92,7 +192,7 @@ public partial class WorkerWindow : Window
             quitting = false;
     }
 
-    private async Task LoadStatus()
+    private async Task LoadStatus(bool turningOn = false)
     {
         try
         {
@@ -106,7 +206,7 @@ public partial class WorkerWindow : Window
             {
                 SetState("Off", "");
                 checksDue = true;
-                if (IsVisible)
+                if (IsVisible && !turningOn)
                     await Qualify(false);
             }
             else
@@ -164,6 +264,8 @@ public partial class WorkerWindow : Window
         trayToggle.Enabled = Controls.Visibility == Visibility.Visible && ToggleButton.IsEnabled;
         trayToggle.Text = worker == null ? "Turn On" : stopping ? "Stop now" : "Turn Off";
         ToggleButton.Content = worker == null ? "Turn _On" : stopping ? "_Stop now" : "Turn _Off";
+        if (updates?.Ready == true)
+            ShowUpdate();
     }
 
     private sealed record StorageOption(string Root, long Free, string Label);
@@ -324,7 +426,7 @@ public partial class WorkerWindow : Window
         string detail = "";
         try
         {
-            using var proc = Start("run");
+            using var proc = Personal("run");
             worker = proc;
             SetState("Starting", "Getting this PC ready for jobs.");
             var errors = LastError(proc);
@@ -346,7 +448,14 @@ public partial class WorkerWindow : Window
             worker = null;
             stopping = stoppingNow = false;
             SetState(detail.Length == 0 ? "Off" : "Worker stopped", detail);
-            if (quitting && detail.Length == 0)
+            if (updating && detail.Length == 0)
+                await RunInstaller(turnOn: true);
+            else if (updating)
+            {
+                updating = false; // the worker's own problem comes first
+                ShowUpdate();
+            }
+            else if (quitting && detail.Length == 0)
                 Application.Current.Shutdown();
             else if (quitting)
             {
@@ -382,7 +491,7 @@ public partial class WorkerWindow : Window
     /// Runs a command whose stdout is JSON step lines and reports each one.
     private static async Task Stream(string action, string data, string input, Action<StepEvent> report)
     {
-        using var proc = Start(action, data);
+        using var proc = Personal(action, data);
         var errors = LastError(proc);
         await proc.StandardInput.WriteLineAsync(input);
         proc.StandardInput.Close();
@@ -404,7 +513,12 @@ public partial class WorkerWindow : Window
 
     private static async Task<string> Call(string action, string? data = null, string? input = null, bool retry = false)
     {
-        using var proc = Start(action, data, retry);
+        return await Output(Personal(action, data, retry), input);
+    }
+
+    private static async Task<string> Output(Process started, string? input = null)
+    {
+        using var proc = started;
         var output = proc.StandardOutput.ReadToEndAsync();
         var errors = LastError(proc);
         if (input != null)
@@ -419,7 +533,17 @@ public partial class WorkerWindow : Window
         return (await output).Trim();
     }
 
-    private static Process Start(string action, string? data = null, bool retry = false)
+    private static Process Personal(string action, string? data = null, bool retry = false)
+    {
+        List<string> arguments = ["_personal-windows", action];
+        if (retry)
+            arguments.Add("--retry");
+        if (data != null)
+            arguments.AddRange(["--data", data]);
+        return Start([.. arguments]);
+    }
+
+    private static Process Start(params string[] arguments)
     {
         var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "myce.exe"))
         {
@@ -429,15 +553,8 @@ public partial class WorkerWindow : Window
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        start.ArgumentList.Add("_personal-windows");
-        start.ArgumentList.Add(action);
-        if (retry)
-            start.ArgumentList.Add("--retry");
-        if (data != null)
-        {
-            start.ArgumentList.Add("--data");
-            start.ArgumentList.Add(data);
-        }
+        foreach (string argument in arguments)
+            start.ArgumentList.Add(argument);
         return Process.Start(start) ?? throw new InvalidOperationException("Could not start Mycelium.");
     }
 }

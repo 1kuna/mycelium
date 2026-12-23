@@ -17,6 +17,7 @@ on:
       - 'scripts/gate-test-*'
       - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
+      - 'scripts/test-windows-update.ps1'
       - go.mod
       - go.sum
 
@@ -341,6 +342,11 @@ jobs:
           ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
             -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
             -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Uninstall
+      - name: Update an older installed app from its own window
+        if: matrix.check == 'msi'
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./scripts/test-windows-update.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" -Version $env:MYCE_MSI_VERSION
       - name: Keep the tested installer for this commit's release
         if: matrix.check == 'msi' && github.event_name == 'push'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

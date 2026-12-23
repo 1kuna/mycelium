@@ -1,6 +1,9 @@
 param(
     [Parameter(Mandatory)][string] $Output,
-    [string] $CertThumbprint
+    [string] $CertThumbprint,
+    # An older copy for the update test, which takes updates only from this key and feed.
+    [string] $TestUpdateKey,
+    [string] $TestUpdateFeed
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,13 +30,18 @@ try {
     # year.month.minute of the month.
     $commit = git rev-parse HEAD
     $at = [DateTimeOffset]::FromUnixTimeSeconds([long](git show -s --format=%ct HEAD)).UtcDateTime
+    if ($TestUpdateKey) { $at = $at.AddMinutes(-1) }
     $version = 'v7.0.{0:yyyyMMddHHmmss}-g{1}' -f $at, $commit.Substring(0, 9)
     $installerVersion = '{0}.{1}.{2}' -f ($at.Year - 2000), $at.Month, ($at.Day * 1440 + $at.Hour * 60 + $at.Minute)
     New-Item -ItemType Directory -Path (Join-Path $stage 'payload') | Out-Null
     $payload = Join-Path $stage 'payload'
+    # An empty property here would erase the real key.
+    $test = @()
+    if ($TestUpdateKey) { $test = "-p:UpdateKey=$TestUpdateKey", "-p:UpdateFeed=$TestUpdateFeed" }
     Write-Host 'Publishing the Windows tray app'
     dotnet publish (Join-Path $project 'Mycelium.Windows.csproj') -c Release -r win-x64 --self-contained `
         -p:Version=$installerVersion -p:InformationalVersion=$version -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
+        @test `
         --artifacts-path (Join-Path $stage 'obj') -o $payload
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
