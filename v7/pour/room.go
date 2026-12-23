@@ -665,6 +665,17 @@ func (m *machine) bare() int64 {
 	return ram.free - ram.cache
 }
 
+// ungrown is the RAM running work was granted beyond what it is counted for
+// here. The worker still sets it aside when it checks a launch.
+func (m *machine) ungrown() (n int64) {
+	for _, h := range m.holds {
+		if h.a != nil {
+			n += max(0, clamp(h.a.Expected["ram"])-h.need["ram"])
+		}
+	}
+	return n
+}
+
 // atOnce is the RAM that is free or that the worker can free before a launch.
 func (m *machine) atOnce(g gone) int64 {
 	ram := m.pools["ram"]
