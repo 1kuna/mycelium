@@ -49,7 +49,7 @@ class ReleaseTests(unittest.TestCase):
                 if "--verify-only" not in args:
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
-                                check_ci=DEFAULT, publish=fake_publish,
+                                check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish,
                                 status=status, run=run), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
@@ -157,7 +157,7 @@ subprocess.run = run
             mac = Mock()
             mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
-                                sign=DEFAULT, check_ci=DEFAULT,
+                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT,
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
                                 run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
@@ -178,7 +178,7 @@ subprocess.run = run
             convergence = Mock(return_value=dict(queue=dict(version='new', converged_s=1), machines=[],
                                                  all_converged=True))
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                check_ci=DEFAULT,
+                                check_ci=DEFAULT, check_real_mac=DEFAULT,
                                 publish=fake_publish, status=status, upgrade_queue=upgrade,
                                 convergence=convergence, run=Mock()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -313,8 +313,8 @@ esac
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
 
     def test_release_needs_passing_ci_before_publication(self):
-        for conclusion in ("success", "failure"):
-            with self.subTest(conclusion=conclusion), tempfile.TemporaryDirectory() as tmp:
+        for conclusion, code in (("success", 0), ("failure", 0), ("success", 1)):
+            with self.subTest(conclusion=conclusion, code=code), tempfile.TemporaryDirectory() as tmp:
                 evidence = {"headSha": "commit", "status": "completed", "jobs": [
                     {"name": name, "status": "completed", "conclusion": conclusion} for name in deploy.RELEASE_JOBS]}
                 mac = Mock()
@@ -324,10 +324,12 @@ esac
                                     clean_commit=Mock(return_value="commit"), status=down,
                                     run=Mock(side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]),
                                     publish=Mock(side_effect=RuntimeError("published"))), \
+                        patch.object(deploy.subprocess, "run", Mock(return_value=Mock(returncode=code))) as gate, \
                         contextlib.redirect_stderr(io.StringIO()):
-                    with self.assertRaisesRegex(RuntimeError if conclusion == "success" else ValueError,
-                                                "published" if conclusion == "success" else "no passing release"):
+                    error = "failed on this Mac" if code else "published" if conclusion == "success" else "no passing release"
+                    with self.assertRaisesRegex(RuntimeError if error == "published" else ValueError, error):
                         deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+                self.assertEqual(gate.call_args.args[0], ["bash", "scripts/gate.sh", "release-real-mac"])
 
     def test_prepare_publishes_and_verifies_without_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -336,7 +338,7 @@ esac
             unavailable = Mock(side_effect=AssertionError("contacted queue"))
             verifier = Mock()
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
-                                sign=DEFAULT, check_ci=DEFAULT, publish=fake_publish,
+                                sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish,
                                 status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
                                                1, prepare_only=True), 0)

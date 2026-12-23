@@ -154,6 +154,9 @@ or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
 For ad-hoc tests, use
 `myce run --entry mycelium-go-test -- -race ./v7/scenario -run '^TestRestart$'`.
+`mycelium-core-darwin` and `mycelium-core-linux` split the whole core suite
+across the fleet from a commit you haven't pushed. Add
+`--priority low --preemptible` for background runs.
 
 ## Main CI and release gates
 
@@ -163,9 +166,9 @@ For ad-hoc tests, use
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
 volume. Pull requests split the core suite across four Linux runners. Each push
-to `main` splits every native macOS test across four macOS runners and runs the
+to `main` splits the native macOS tests across five macOS runners and runs the
 largest supported jobs on Linux. A deploy reads those results instead of
-testing the commit again. To run one shard, use
+testing the commit again, and runs only the tests that need a real Mac. To run one shard, use
 `scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
 Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).

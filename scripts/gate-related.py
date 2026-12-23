@@ -41,10 +41,15 @@ def test_files(target):
     return packages
 
 
+# Hosted macOS runners are virtual machines without Metal and with System
+# Integrity Protection off, so these packages' tests need a real Mac.
+REAL_MAC = ("./v7/probe", "./v7/runtime")
+
+
 def release_packages():
     """List common tests for macOS and Linux-specific tests for Linux."""
     darwin, linux = test_files("darwin"), test_files("linux")
-    selected = {"darwin": [], "linux": {}, "windows": [], "no_tests": []}
+    selected = {"darwin": [], "real_mac": list(REAL_MAC), "linux": {}, "windows": [], "no_tests": []}
     for name in sorted(set(darwin) | set(linux)):
         local, remote = darwin.get(name, set()), linux.get(name, set())
         if local:

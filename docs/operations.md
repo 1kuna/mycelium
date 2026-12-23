@@ -377,8 +377,10 @@ Running attempts keep running. The command performs these steps in order.
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
 3. Requires the `main-quick` results for the main push of this exact commit.
-   It runs no tests itself and doesn't contact the queue, so a fix can ship
-   while the queue is down. The `release` job passes only after every package's
+   It doesn't contact the queue, so a fix can ship while the queue is down.
+   The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
+   macOS runners lack Metal and System Integrity Protection, which their tests
+   check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
    to 30 minutes for both. A failed or missing job, or a change of checkout,

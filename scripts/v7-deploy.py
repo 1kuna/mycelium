@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deploy the checked-out v7 commit to the whole fleet in one command.
 
-Build every target in parallel, sign the Mac binary and require CI's release
-evidence for this commit. Only then publish, approve and wait for the queue
+Build every target in parallel, sign the Mac binary, run the tests that need a
+real Mac and require CI's evidence for this commit. Only then publish, approve and wait for the queue
 and workers to converge. See docs/operations.md#deploy-a-v7-hotfix.
 """
 import argparse
@@ -152,6 +152,14 @@ def check_ci(commit, out, deadline):
         if time.monotonic() > deadline:
             raise ValueError(f'main-quick for {commit} did not finish in time')
         time.sleep(CI_POLL)
+
+
+def check_real_mac(log):
+    """Hosted macOS runners can't run these packages, so CI leaves them here."""
+    result = subprocess.run(['bash', 'scripts/gate.sh', 'release-real-mac'], stdout=log, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, MYCE_GATE='native'))
+    if result.returncode:
+        raise ValueError(f'release checks failed on this Mac (exit {result.returncode}), see {log.name}')
 
 
 def fresh_workers(snapshot):
@@ -309,6 +317,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
             sign(out / 'myce-darwin-arm64', version)
             t = mark('sign', t)
             with log.open('w') as evidence:
+                check_real_mac(evidence)
                 check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
             t = mark('tests', t)
             target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})

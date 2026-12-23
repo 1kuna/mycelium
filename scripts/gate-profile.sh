@@ -5,8 +5,9 @@ set -euo pipefail
 mode=${1:-full}
 case "$mode:$#" in
   full:0|full:1) gate=(full) ;;
+  release:*) shift; gate=(release "$@") ;;
   quick:1) gate=(quick --selection gate-selection.tsv) ;;
-  *) echo 'usage: scripts/gate-profile.sh [full|quick]' >&2; exit 2 ;;
+  *) echo 'usage: scripts/gate-profile.sh [full|quick|release PACKAGE...]' >&2; exit 2 ;;
 esac
 export GATE_FAILURE_REPORT="$PWD/gate-failures.txt"
 : > "$GATE_FAILURE_REPORT"
@@ -30,7 +31,7 @@ for tool in go git python3 uv; do
   fi
 done
 # Don't silently skip the serving and agent tests in the locked gate.
-python3.11 -c 'import aiohttp, tomli_w'
+[[ $mode == release ]] || python3.11 -c 'import aiohttp, tomli_w'
 python3 - "$(go env GOVERSION)" <<'PYTHON'
 import re, sys
 version = re.match(r"go(\d+)\.(\d+)(?:\.(\d+))?", sys.argv[1])

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Native checks. Fleet quick supplies its selection. CI runs the release
-# modes, and a deploy reads their result for the commit it ships.
+# modes, and a deploy reads their result for the commit it ships. The
+# deploy itself runs release-real-mac, which hosted runners can't.
 set -euo pipefail
 usage() {
   echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
-  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-envelopes | release-linux' >&2
+  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-envelope NAME | release-real-mac | release-linux' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -20,7 +21,8 @@ case "$mode" in
     ;;
   full) [[ $# == 1 ]] || usage ;;
   release) shift; [[ $# -gt 0 ]] || usage ;;
-  release-envelopes) [[ $# == 1 ]] || usage ;;
+  release-envelope) [[ $# == 2 ]] || usage ;;
+  release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
   release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
 esac
@@ -79,9 +81,13 @@ if [[ $mode == release ]]; then
   fi
   exit 0
 fi
-if [[ $mode == release-envelopes ]]; then
-  release_tests -tags=demand_release -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' ./v7/core |
-    python3 scripts/gate-test-output.py ./v7/core
+if [[ $mode == release-real-mac ]]; then
+  packages=$(python3 scripts/gate-related.py --release | python3 -c 'import json, sys; print(*json.load(sys.stdin)["real_mac"])')
+  release_tests $packages | python3 scripts/gate-test-output.py $packages
+  exit 0
+fi
+if [[ $mode == release-envelope ]]; then
+  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | python3 scripts/gate-test-output.py ./v7/core
   exit 0
 fi
 if [[ $mode == release-linux ]]; then
