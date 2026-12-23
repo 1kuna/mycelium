@@ -121,7 +121,7 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 			"future_queue_field":{"enabled":true},
 			"directives":[
 				{"ref":{"id":"job-1","attempt":1},"action":"stop","grace":10000000000,"future_stop_timing":1},
-				{"ref":{"id":"job-2","attempt":1},"action":"future_action","fallback_action":"stop"}
+				{"ref":{"id":"job-2","attempt":1},"action":"future_action"}
 			]
 		}`)
 	})
@@ -137,8 +137,8 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 	if d.Ref != (contract.AttemptRef{Job: "job-1", Attempt: 1}) || d.Action != contract.ActStop || d.Grace != 10*time.Second {
 		t.Fatalf("directive: %+v", d)
 	}
-	if d := reply.Directives[1]; d.Action != "future_action" || d.FallbackAction != contract.ActStop {
-		t.Fatalf("directive with fallback: %+v", d)
+	if d := reply.Directives[1]; d.Action != "future_action" {
+		t.Fatalf("unknown directive: %+v", d)
 	}
 }
 

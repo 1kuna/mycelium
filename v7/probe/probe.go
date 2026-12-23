@@ -172,17 +172,21 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		inv = &i
 	}
-	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
+	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	if ram, err := hostMemory(); err == nil {
 		ram.Name = "ram"
 		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
-		ram.Pressure = p.pressure.read()
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 			ram.SliceBytes = uint64(p.cfg.SliceGB * (1 << 30))
 		}
-		if !slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
+		unifiedCUDA := slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA)
+		if !unifiedCUDA {
 			ram.ReclaimableBytes = 0
 		}
+		p.mu.Lock()
+		ram.OSWarning = p.pressure.read(s.At)
+		p.mu.Unlock()
+		ram.Pressure = noStartRoom(ram.OSWarning, unifiedCUDA)
 		s.Pools = append(s.Pools, ram)
 	}
 	s.At = time.Now()
@@ -198,6 +202,16 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 	}
 	return s, nil
+}
+
+// noStartRoom is the one place an OS memory warning can hold new starts.
+// A Linux stall means a task waited for memory, often to reclaim file cache
+// while most RAM stays available, so it says nothing about room. The
+// exception is a host whose CUDA device shares RAM: its driver has failed to
+// allocate during stalls with tens of GiB free, for a reason not yet known
+// (#3812). A macOS warning is a sustained level and counts everywhere.
+func noStartRoom(warning, unifiedCUDA bool) bool {
+	return warning && (goruntime.GOOS != "linux" || unifiedCUDA)
 }
 
 // presence is the machine's kind and the owner's switch (MY-65, MY-72). A

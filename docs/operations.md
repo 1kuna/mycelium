@@ -599,9 +599,9 @@ Outstanding grants, staging, foreground installs and prewarm share the
 window. A command frees its setup permit when it starts.
 
 If a grant returns with `reservation_superseded`, check the refusal reason
-in the attempt or worker log. It distinguishes a missing or late memory
-reading, operating system pressure, the RAM reserve, and reservations that
-no longer fit. Shared CUDA launches also need enough immediately free RAM.
+in the attempt or worker log. It distinguishes a missing memory reading,
+the RAM reserve, and reservations that no longer fit, and the worker log
+records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 

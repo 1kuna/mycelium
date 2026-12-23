@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"syscall"
@@ -349,6 +351,30 @@ func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
 				t.Fatalf("missing launch refusal diagnosis: %+v", misses)
 			}
 		})
+	}
+}
+
+func TestRoomHoldLogsItsReadingOnce(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+	j := e.submit(spec("x"))
+	inv := inventory
+	for range 3 {
+		e.clock.Advance(time.Second)
+		if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30, ReserveBytes: 4 << 30, Pressure: true}}}}); err != nil {
+			t.Fatal(err)
+		}
+		e.tick()
+	}
+	want := fmt.Sprintf("queue: job %s held for room on m1: RAM is short; free_bytes=%d reclaimable_bytes=0 reserve_bytes=%d room_bytes=%d pressure=true", j.ID, 30<<30, 4<<30, 26<<30)
+	if got := logged.String(); strings.Count(got, "held for room") != 1 || !strings.Contains(got, want) {
+		t.Fatalf("want one line %q, got:\n%s", want, got)
 	}
 }
 
