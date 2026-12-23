@@ -2560,6 +2560,22 @@ func TestCommandExitGuidance(t *testing.T) {
 	}
 }
 
+// A job that crashed twice in production left no exit code, signal or log to
+// say how it ended.
+func TestCommandSignalIsReported(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 139, Signaled: true})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	r, _ := h.api.result()
+	if r.Outcome != contract.OutcomeJobFault || r.ExitCode != nil || r.Cause == nil || r.Cause.Class != "command_exit" ||
+		!strings.Contains(r.Cause.Reason, "signal 11 (segmentation fault)") {
+		t.Fatalf("signal lost from the result: %+v cause %+v", r, r.Cause)
+	}
+}
+
 func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	for _, c := range []struct {
 		name    string
