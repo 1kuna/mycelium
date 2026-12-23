@@ -719,6 +719,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
+			NoGPUServer:    l.NoGPUServer,
 			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
@@ -763,8 +764,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
-			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost {
-				return w.refuse(a, lost, err), nil // the check never began, so it has no verdict
+			if lost := causeOf(err, ""); lost.Code == contract.CauseContactLost || lost.Operation == "qualification" && lost.Class == "host" {
+				return w.refuse(a, lost, err), nil // the check never began or the machine ended it, so it has no verdict
 			}
 			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				if l.CheckOnly {
@@ -781,7 +782,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 	}
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
+		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
 		}
 	}
@@ -793,11 +794,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
 		Dirs:            a.dirs,
+		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
+		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
 		Cores:           l.Cores,
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
@@ -1193,6 +1196,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if cause.ReservationSuperseded() {
 		// A heartbeat can race the refresh. Keep proving custody, but
 		// do not let an in-flight probe masquerade as post-refusal.
+		a.refusedSequence = max(a.refusedSequence, w.sample.Sequence)
 		w.probeGeneration++
 		w.refreshRAM = true
 		w.requestSample()
@@ -1747,6 +1751,14 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 	return out, cached, nil, nil
 }
 
+func collects(l *contract.Launch) []string {
+	names := slices.Collect(maps.Keys(l.Outputs))
+	for _, k := range l.KeepOnFailure {
+		names = append(names, filepath.ToSlash(k.Path))
+	}
+	return names
+}
+
 // uploadKept publishes the keep_on_failure files that exist, opened beneath
 // the work folder (confine). A file the failed command never wrote, or left
 // as anything but a regular file reached without symlinks, is simply
@@ -1938,9 +1950,10 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	w.mu.Unlock()
 }
 
-// keepFiles preserves the only local copy when the exit was lost.
+// keepFiles preserves the only local copy when the exit was lost. A check that
+// was lost leaves none.
 func keepFiles(res *contract.AttemptResult) bool {
-	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
+	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown && res.Cause.Operation != "qualification"
 }
 
 func privateInstallReason(v contract.Variant) string {

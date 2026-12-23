@@ -465,6 +465,7 @@ type ProcessSpec struct {
 	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
 	Sidecars        []Sidecar
 	Devices         []Device
+	GPUServer       bool // give it the GPU server its host keeps ready, if that host keeps one
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
@@ -486,6 +487,7 @@ type ProcessSpec struct {
 	Logs            io.Writer
 
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
+	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
@@ -616,6 +618,10 @@ type Exit struct {
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
 
+// CauseGPUServerLost is the host-class cause of an attempt whose GPU server
+// ended first. Its GPU work fails or never returns.
+const CauseGPUServerLost = "gpu_server_lost"
+
 // MemoryPeriod is memory v2's detection period on a pool the kernel doesn't
 // contain: how often the worker reads memory for the immediate stop (R4)
 // while an attempt runs, and the period in keep's stop term. The check-in
@@ -668,6 +674,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	Lent                    bool                   // read in place by a guest elsewhere, which keeps its own writes
 	SharedHost              bool                   // also lower the priority of staging and view helpers
 	DiskWeight              int                    // Linux I/O share of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
@@ -695,6 +702,7 @@ type EnvRequest struct {
 	Check                   bool                      // run the variant's check (qualification) after building
 	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout            time.Duration             // bounds the check command itself; 0 = none
+	NoGPUServer             bool                      // run the check without a GPU server, as its job would
 	QualificationRoot       string                    // attempt-owned work and custody for a supervised check
 	PrepareStep             func(*ProcessSpec) func() // install release checks and return cleanup for this step
 	OOMScoreAdj             int
@@ -727,6 +735,7 @@ type Activation struct {
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
+	Lent            bool          // Dir is on the machine the lane borrows from
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.

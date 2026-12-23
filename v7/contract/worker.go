@@ -251,6 +251,10 @@ func SetupLimit(configured int) int {
 
 const CauseSetupBusy = "setup_busy"
 
+// CauseGuestUnsuited says that a job needs what only a real machine of its kind
+// has. The queue keeps it out of guests from then on, and counts no failure.
+const CauseGuestUnsuited = "guest_unsuited"
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
@@ -870,6 +874,7 @@ type Launch struct {
 	Devices          []string                 `json:"devices,omitempty"`
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
+	NoGPUServer      bool                     `json:"no_gpu_server,omitempty"` // start it without a GPU server: it lost too many
 	Cores            float64                  `json:"cores"`
 	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
 	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it

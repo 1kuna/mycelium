@@ -42,6 +42,7 @@ type plan struct {
 	SidecarOverlays  []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
 	Exe              string                        `json:"exe"`
 	PreparedOverlays bool                          `json:"prepared_overlays,omitempty"` // supervisor inherits mount and lease FDs
+	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
 }
 
 func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
