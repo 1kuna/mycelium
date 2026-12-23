@@ -398,11 +398,14 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
+	ended := make(chan struct{})
 	if p.plan.GPUServer != "" {
-		go p.watchGPUServer()
+		go p.watchGPUServer(ended)
 	}
 	var exited *exec.ExitError
-	if err := wait(); err != nil && !errors.As(err, &exited) {
+	err := wait()
+	close(ended) // before the cleanup below takes the server too
+	if err != nil && !errors.As(err, &exited) {
 		p.retain(err)
 		return
 	}
@@ -560,14 +563,19 @@ func (p *process) enforceCap() {
 
 // watchGPUServer ends an attempt whose GPU server has ended. Its GPU work can
 // wait for that server for good, holding the GPU's memory.
-func (p *process) watchGPUServer() {
+func (p *process) watchGPUServer(ended <-chan struct{}) {
 	for {
 		select {
-		case <-p.gone:
+		case <-ended:
 			return
 		case <-time.After(time.Second):
 		}
 		if lostGPUServer(p.plan.GPUServer) {
+			select {
+			case <-ended:
+				return
+			default:
+			}
 			fmt.Fprintf(os.Stderr, "mycelium runtime: %v: its GPU server ended, so the attempt is ended too\n", p.plan.Ref)
 			if err := p.Kill(); err != nil {
 				p.retain(err)
