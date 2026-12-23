@@ -59,9 +59,10 @@ type gpuServer struct {
 }
 
 const (
-	gpuServerGroup   = "gpu-server-"
-	gpuServerCommand = "nvidia-cuda-mps-control"
-	gpuServerStart   = 30 * time.Second // it takes under a second, or five beside seven others
+	gpuServerGroup     = "gpu-server-"
+	gpuServerCommand   = "nvidia-cuda-mps-control"
+	gpuServerProcesses = "processes"      // in its folder, once a job has it
+	gpuServerStart     = 30 * time.Second // it takes under a second, or five beside seven others
 )
 
 var errNoGPUBlock = errors.New("the GPU driver found no piece of RAM large enough for a context")
@@ -307,6 +308,14 @@ func (s *gpuServer) join(g group) error {
 		return errors.New("runtime: a GPU server needs its job in a cgroup")
 	}
 	pids, err := s.group.members()
+	var births strings.Builder
+	for _, pid := range pids {
+		birth, berr := birthOf(pid)
+		fmt.Fprintln(&births, pid, birth)
+		err = errors.Join(err, berr)
+	}
+	// On disk, so a worker that adopts the job can watch them too.
+	err = errors.Join(err, os.WriteFile(filepath.Join(s.dir, gpuServerProcesses), []byte(births.String()), 0o600))
 	for _, pid := range pids {
 		err = errors.Join(err, job.write("cgroup.procs", strconv.Itoa(pid)))
 	}
@@ -314,6 +323,25 @@ func (s *gpuServer) join(g group) error {
 		return err
 	}
 	return os.Remove(s.group.path) // refused while anything is left in it
+}
+
+// lostGPUServer says whether any process of the server in dir has ended.
+func lostGPUServer(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, gpuServerProcesses))
+	if err != nil {
+		return false
+	}
+	for line := range strings.Lines(string(data)) {
+		var pid int
+		var birth string
+		if _, err := fmt.Sscan(line, &pid, &birth); err != nil {
+			continue
+		}
+		if live, err := sameProcess(pid, birth); err == nil && !live {
+			return true
+		}
+	}
+	return false
 }
 
 // end kills the server. Asking it to quit takes ten seconds, and nothing

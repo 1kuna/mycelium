@@ -20,3 +20,5 @@ func (s *gpuServer) serve(*contract.ProcessSpec) {}
 func (s *gpuServer) grant(*plan) {}
 
 func (s *gpuServer) join(group) error { return nil }
+
+func lostGPUServer(string) bool { return false }

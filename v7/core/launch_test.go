@@ -691,6 +691,34 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 
 // A sidecar that isn't ready in time is a launch that failed: the command
 // never started, so the job tries again, elsewhere first.
+// A lost GPU server is the machine's fault, until a job loses one every time.
+func TestLostGPUServerTriesAgain(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	end := func(code string) {
+		t.Helper()
+		if got := e.job(j.ID); got.State != contract.StateQueued {
+			t.Fatalf("before the next try: %s %s", got.State, got.Reason)
+		}
+		e.clock.Advance(time.Hour)
+		ref := e.start("m1", "s1")
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
+			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}))
+	}
+	end(contract.CauseGPUServerLost)
+	end(contract.CauseGPUServerLost)
+	end(contract.CauseExitUnknown) // ends the row
+	for range maxGPUServerLosses {
+		end(contract.CauseGPUServerLost)
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || e.stored(j.ID).Diagnostic != contract.CauseGPUServerLost || !strings.Contains(got.Reason, "3 times in a row") {
+		t.Fatalf("after its last try: %s %s %q", got.State, e.stored(j.ID).Diagnostic, got.Reason)
+	}
+}
+
 func TestSidecarNotReadyTriesAgain(t *testing.T) {
 	t.Parallel()
 	for _, detail := range []string{"sidecar_readiness_timeout", "sidecar_exited_before_ready"} {

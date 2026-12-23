@@ -513,6 +513,25 @@ func sidecarOutcome(j *store.Job, a *store.Attempt, r *contract.AttemptResult) c
 	return contract.OutcomeHostFault
 }
 
+// maxGPUServerLosses ends a job that takes its GPU server down every time.
+const maxGPUServerLosses = 3
+
+// gpuServerOutcome blames the job for the last of several lost GPU servers in
+// a row. No other job uses its server, so by then the job is what ends them.
+func gpuServerOutcome(j *store.Job, outcome contract.Outcome, r *contract.AttemptResult) contract.Outcome {
+	if outcome != contract.OutcomeHostFault || r.Cause == nil || r.Cause.Code != contract.CauseGPUServerLost {
+		j.GPUServerLosses = 0
+		return outcome
+	}
+	if j.GPUServerLosses++; j.GPUServerLosses < maxGPUServerLosses {
+		return outcome
+	}
+	cause := *r.Cause
+	cause.Reason += fmt.Sprintf(", %d times in a row; check what the job does on the GPU, then resubmit", j.GPUServerLosses)
+	r.Cause = &cause
+	return contract.OutcomeJobFault
+}
+
 func launchFailureStep(cause *contract.Cause) string {
 	if cause == nil {
 		return ""

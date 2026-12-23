@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -100,6 +101,45 @@ func TestEachGPUJobHasItsOwnServer(t *testing.T) {
 		t.Fatalf("the ended job's server left its folder: %v", err)
 	}
 	holdsServer(b)
+
+	// A server that dies takes its job with it as the machine's fault, whether
+	// the job hangs, fails first, or belongs to a worker that adopted it. A job
+	// that is done without it is unharmed.
+	killServer := func(p *process) {
+		t.Helper()
+		pids, _ := p.g.members()
+		for _, pid := range pids {
+			if cmd, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); string(cmd) == "sleep\x0061\x00" {
+				syscall.Kill(pid, syscall.SIGKILL)
+				return
+			}
+		}
+		t.Fatal("no server to kill")
+	}
+	for name, tc := range map[string]struct {
+		script string
+		adopt  bool
+		lost   bool
+	}{
+		"hangs":           {"sleep 60", false, true},
+		"hangs, adopted":  {"sleep 60", true, true},
+		"fails first":     {"sleep 0.3; exit 3", false, true},
+		"succeeds anyway": {"sleep 0.3", false, false},
+	} {
+		p := start(t, r, launch(tc.script)).(*process)
+		if tc.adopt {
+			q, err := New(Config{Slice: slice}).(*Runner).Adopt(t.Context(), p.Custody(), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p = q.(*process)
+		}
+		killServer(p)
+		if exit := waitExitOf(t, p); (exit.Cause != nil && exit.Cause.Code == contract.CauseGPUServerLost && exit.Cause.Class == "host") != tc.lost || !tc.lost && exit.Code != 0 {
+			t.Errorf("%s: %+v, cause %+v", name, exit, exit.Cause)
+		}
+	}
+	ready(true)
 
 	// With no block of RAM left the last server still serves a job. The next
 	// job is handed back until one starts again.

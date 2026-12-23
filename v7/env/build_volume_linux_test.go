@@ -2,6 +2,7 @@ package env
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -180,6 +181,16 @@ func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Kill(helper, syscall.SIGKILL)
+	// It can still answer until the kernel has stopped each of its threads.
+	for stopped := false; !stopped; time.Sleep(time.Millisecond) {
+		stopped = true
+		tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", helper))
+		for _, task := range tasks {
+			raw, _ := os.ReadFile(task)
+			_, state, _ := strings.Cut(string(raw), ") ")
+			stopped = stopped && strings.HasPrefix(state, "T")
+		}
+	}
 	stalled := make(chan error, 1)
 	go func() { stalled <- os.WriteFile(filepath.Join(work, "file"), []byte("x"), 0o600) }()
 	select {

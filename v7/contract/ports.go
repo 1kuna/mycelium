@@ -617,6 +617,10 @@ type Exit struct {
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
 
+// CauseGPUServerLost is the host-class cause of an attempt whose GPU server
+// ended first. Its GPU work fails or never returns.
+const CauseGPUServerLost = "gpu_server_lost"
+
 // MemoryPeriod is memory v2's detection period on a pool the kernel doesn't
 // contain: how often the worker reads memory for the immediate stop (R4)
 // while an attempt runs, and the period in keep's stop term. The check-in

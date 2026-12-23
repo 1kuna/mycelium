@@ -398,12 +398,19 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
+	if p.plan.GPUServer != "" {
+		go p.watchGPUServer()
+	}
 	var exited *exec.ExitError
 	if err := wait(); err != nil && !errors.As(err, &exited) {
 		p.retain(err)
 		return
 	}
 	exit := p.recordedExit()
+	if p.plan.GPUServer != "" && (exit.Code != 0 || exit.Signaled) && lostGPUServer(p.plan.GPUServer) {
+		exit.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost,
+			Reason: "the GPU server this attempt ran on ended before it did"}
+	}
 	cleanup := p.g.kill
 	if p.plan.hasDevice("xpu") {
 		cleanup = func() error { return waitForDeviceExit(p.g) }
@@ -543,6 +550,25 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capRAM = use.ram
 			p.mu.Unlock()
+			if err := p.Kill(); err != nil {
+				p.retain(err)
+			}
+			return
+		}
+	}
+}
+
+// watchGPUServer ends an attempt whose GPU server has ended. Its GPU work can
+// wait for that server for good, holding the GPU's memory.
+func (p *process) watchGPUServer() {
+	for {
+		select {
+		case <-p.gone:
+			return
+		case <-time.After(time.Second):
+		}
+		if lostGPUServer(p.plan.GPUServer) {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %v: its GPU server ended, so the attempt is ended too\n", p.plan.Ref)
 			if err := p.Kill(); err != nil {
 				p.retain(err)
 			}
