@@ -2310,16 +2310,22 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 	for name, c := range map[string]struct {
 		free          uint64
 		cards         int
-		building      bool // which holds the only launch a busy worker has
+		setup         string // beside the only launch a busy worker has
 		starts, stops int
 	}{
 		"a short step shares cores":        {free: 12, starts: 1},
 		"two cards share cores":            {free: 30, cards: 2, starts: 2},
 		"memory for the second is cleared": {free: 12, cards: 2, starts: 2, stops: 1},
-		"cores for a launch are cleared":   {free: 30, cards: 1, building: true, starts: 1, stops: 4},
+		"a setup keeps no launch":          {free: 30, cards: 1, setup: "building", starts: 1},
+		"cores for a launch are cleared":   {free: 30, cards: 1, setup: "stopping", starts: 1, stops: 4},
 	} {
 		w := crowded(c.free)
-		w.machines[0].PreparationHeld = c.building
+		switch c.setup {
+		case "building":
+			w.machines[0].Environments = map[string]contract.EnvironmentPreparation{"e": {State: contract.EnvironmentBuilding}}
+		case "stopping": // it holds that launch until its installer exits
+			w.machines[0].BuildRAM = gb
+		}
 		if c.cards == 0 {
 			w.production("step", 0.4, 15*time.Second, false)
 		}
@@ -2334,7 +2340,7 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 					busy += j.cores
 				}
 			}
-			if w.machines[0].SetupPermits = 4; c.building { // as its worker counts them
+			if w.machines[0].SetupPermits = 4; c.setup != "" { // as its worker counts them
 				w.machines[0].SetupPermits = max(1, int(16-busy))
 			}
 			pl := New().Plan(w.snapshot())

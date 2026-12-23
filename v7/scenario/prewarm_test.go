@@ -52,7 +52,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding}}
 	f.step()
 	f.tick()
-	if r := m.reply; r.PrepareKey != key || r.Recipe != nil {
+	if r := m.reply; r.PrepareInstead != "" || len(r.ReleasePreparations) != 0 || r.Recipe != nil {
 		t.Fatalf("repeated check-in should keep the build without starting it again: %+v", r.Recipe)
 	}
 	assertPreparation(t, f.job(first.ID), contract.EnvironmentBuilding)
@@ -194,7 +194,7 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	higher := variants[0].Environment.Key
 	f.submit(production)
 	f.step()
-	if m.reply.PrepareKey != higher || m.reply.Recipe != nil {
+	if m.reply.PrepareKey != higher || m.reply.PrepareInstead != lower || m.reply.Recipe != nil {
 		t.Fatalf("worker should yield %q for %q with no free CPU, got key %q and recipe %v", lower, higher, m.reply.PrepareKey, m.reply.Recipe)
 	}
 	m.environments = nil
@@ -226,6 +226,7 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 			lower := m.reply.Recipe.Key
 			m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
 			m.diskFree = 48 * gib
+			m.ownerCPUs = float64(m.k.cpus) // no core for a second build
 			m.checkin()
 			production, _ := gpuLock("needs more disk")
 			production.Class = "production"
@@ -242,17 +243,17 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 			}
 			f.submit(production)
 			f.step()
-			if m.reply.PrepareKey != lower || m.reply.Recipe != nil {
-				t.Errorf("disk-blocked job displaced the experiment in the plan: %q", m.reply.PrepareKey)
+			if m.reply.PrepareInstead != "" || m.reply.Recipe != nil {
+				t.Errorf("disk-blocked job displaced the experiment in the plan: %q", m.reply.PrepareInstead)
 			}
 			m.diskFree = 96 * gib
 			m.checkin()
 			f.tick()
-			if r := m.checkin(); r.PrepareKey == "" || r.PrepareKey == lower || r.Recipe != nil {
+			if r := m.checkin(); r.PrepareInstead != lower || r.Recipe != nil {
 				t.Fatalf("sufficient headroom did not select a yield for the production build: %q", r.PrepareKey)
 			}
 			m.diskFree = 48 * gib
-			if r := m.checkin(); r.PrepareKey != "" && r.PrepareKey != lower {
+			if r := m.checkin(); r.PrepareInstead != "" {
 				t.Errorf("check-in sent a yield based on stale disk headroom: %q", r.PrepareKey)
 			}
 		})

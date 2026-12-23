@@ -144,9 +144,9 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.disk = newDisk(v)
 	m.slots = max(0, v.Inventory.DarwinJobSlots-len(v.Sample.DarwinJobsUnavailable))
 	m.setups = contract.SetupLimit(v.SetupPermits)
-	m.build = newBuild(v)
-	if m.build.held {
-		m.setups--
+	m.build.active = v.ActiveBuilds()
+	if v.BuildRAM > 0 {
+		m.setups-- // a canceled installer keeps its permit until it exits
 	}
 	p.account(m)
 	m.empty = m.free("ram", func(*hold) bool { return true })

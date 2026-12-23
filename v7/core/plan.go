@@ -150,8 +150,8 @@ func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
 	return ok
 }
 
-func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64) (ok bool) {
-	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk) })
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, replaces) })
 	return ok
 }
 
@@ -170,8 +170,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	// selection, never for a repeated plan while the worker is preparing.
 	var hints []contract.WorkerSession
 	for _, m := range snap.Machines {
-		before, after := q.plan.Prewarm[m.ID], p.Prewarm[m.ID]
-		if after != nil && (before == nil || before.Key != after.Key) ||
+		if slices.ContainsFunc(p.Builds[m.ID], func(b *contract.Build) bool { return q.plan.Build(m.ID, b.Recipe.Key) == nil }) ||
 			p.Prefetch[m.ID] != "" && p.Prefetch[m.ID] != q.plan.Prefetch[m.ID] {
 			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
 		}
@@ -439,13 +438,10 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Unsized:           m.unsized,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
-		PreparationHeld:   m.preparing,
+		Preparing:         m.rec.Receipts(m.environments, m.offered),
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
-	}
-	if p := m.rec.Preparation; p != nil && m.preparing {
-		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes
 	}
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
@@ -911,7 +907,10 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
 		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
 	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
-	if j.StartWait != nil && (!wait || !sameBuild) {
+	// The release before this one can't read a build's receipt, so going back to
+	// it would lose the pause. Move the saved deadline on before much is at stake.
+	save := j.StartWait != nil && build != nil && w.now.Sub(*j.StartWait) >= min(time.Minute, j.StartBy.Sub(*j.StartWait)/2)
+	if j.StartWait != nil && (!wait || !sameBuild || save) {
 		j = w.job(j.ID)
 		q.endStartWait(j, w.now)
 	}

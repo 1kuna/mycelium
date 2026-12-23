@@ -2,6 +2,8 @@ package plan
 
 import (
 	"cmp"
+	"maps"
+	"slices"
 
 	"mycelium/v7/contract"
 )
@@ -82,20 +84,35 @@ func (p *pass) admitStart(r *route) string {
 	return ""
 }
 
-func (p *pass) admitPreparation(m *machine, key string, bytes uint64, commit bool) string {
+// admitPreparation charges a build of key on m beside the builds already
+// there. One that takes over replaces' room only asks it to yield, so its
+// permit and core stay with that build until a fresh reading confirms the exit.
+func (p *pass) admitPreparation(m *machine, key string, bytes uint64, replaces string, commit bool) string {
 	if m.block != nil {
 		return cmp.Or(m.block.Detail, m.block.Code)
 	}
 	prior := m.machineRoom
-	if !prior.preparationHeld && prior.setupFree <= 0 {
-		return setupDeficit
-	}
 	var deficit string
 	disk := clampBytes(bytes)
-	if !prior.preparationHeld {
-		m.setupFree--
+	building := m.v.Environments[key].State == contract.EnvironmentBuilding
+	if !slices.Contains(m.builds, key) {
+		m.builds = append(slices.Clip(m.builds), key)
+		if replaces == "" {
+			m.cpu--
+		}
+		switch {
+		case m.v.BuildRAM > 0:
+			deficit = "waiting for a canceled installer to exit"
+		case !m.builderRoom(key):
+			deficit = "waiting for builder memory"
+		case replaces != "":
+		case m.setupFree < len(m.builds): // a start never waits for a build's permit
+			deficit = setupDeficit
+		case m.v.Sample.FreeCPUs < 1 || m.cpu < 0:
+			deficit = "waiting for a builder core"
+		}
 	}
-	m.preparationHeld, m.preparationKey = true, key
+	m.preparationKey = key
 	// A live build is already in the reading. Shared recipes charge
 	// the largest staging request once.
 	if m.volumes.space != nil {
@@ -105,26 +122,15 @@ func (p *pass) admitPreparation(m *machine, key string, bytes uint64, commit boo
 			deficit = diskDeficit
 		}
 		m.volumes = m.volumes.charge(demand)
-	}
-	if m.v.Environments[key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 {
-		m.preparationDisk = max(prior.preparationDisk, disk)
-		if m.volumes.space == nil {
-			m.disk -= m.preparationDisk - prior.preparationDisk
+	} else if charged := prior.preparationDisk[key]; !building && disk > charged {
+		m.preparationDisk = maps.Clone(prior.preparationDisk)
+		if m.preparationDisk == nil {
+			m.preparationDisk = map[string]int64{}
 		}
-		// A replacement first asks the active builder to yield. Its
-		// core is already occupied until a fresh reading confirms exit.
-		if prior.preparationKey == "" && contract.OtherPreparation(m.v.Environments, key) == "" {
-			m.cpu--
-		}
-		switch {
-		case m.volumes.space == nil && m.disk < 0:
+		m.preparationDisk[key] = disk
+		if m.disk -= disk - charged; m.disk < 0 {
 			deficit = diskDeficit
-		case m.cpu < 0:
-			deficit = "waiting for a builder core"
 		}
-	}
-	if m.v.Environments[key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 && !m.builderRoom(key) {
-		deficit = "waiting for builder memory"
 	}
 	if deficit == "" {
 		if f := p.withOpenings(nil); f != nil {

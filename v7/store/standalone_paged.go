@@ -937,28 +937,24 @@ func seedProgress(ctx context.Context, tx *sql.Tx, j *PagedJob) error {
 	if err != nil {
 		return err
 	}
-	var prep Preparation
+	var receipts []*Preparation
 	err = readBlob(ctx, tx, Machines, "data", row, size, func(src io.Reader) error {
 		d := json.NewDecoder(src)
 		return readEntries(d, func(field string, _ uint64) error {
-			if field != "preparation" {
-				return skipJSON(d)
+			switch field {
+			case "preparations":
+				return d.Decode(&receipts)
+			case "preparation": // the one receipt a machine had room for before
+				receipts = []*Preparation{{}}
+				return d.Decode(receipts[0])
 			}
-			return readEntries(d, func(name string, _ uint64) error {
-				switch name {
-				case "id":
-					return d.Decode(&prep.ID)
-				case "progress_until":
-					return d.Decode(&prep.ProgressUntil)
-				}
-				return skipJSON(d)
-			})
+			return skipJSON(d)
 		})
 	})
-	if err != nil || prep.ID == "" || prep.ID != wait.Receipt {
+	if err != nil {
 		return err
 	}
-	j.BuildUntil = j.BuildProgress(&prep)
+	j.BuildUntil = j.BuildProgress(receipts)
 	return nil
 }
 
