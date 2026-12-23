@@ -48,6 +48,7 @@ func SameRows(ctx context.Context, v *paged.View, is *Queue) (rows int, allowed 
 		return 0, nil, err
 	}
 	m := newPagedImport(v)
+	m.found = map[string]bool{}
 	if m.detached, err = detachedJobs(v); err != nil {
 		return 0, nil, err
 	}
@@ -87,7 +88,9 @@ func SameRows(ctx context.Context, v *paged.View, is *Queue) (rows int, allowed 
 			}
 		}
 		for id := range m.seen {
-			return fmt.Errorf("the new queue lacks file %s", id)
+			if !m.found[id] {
+				return fmt.Errorf("the new queue lacks file %s", id)
+			}
 		}
 		if health != nil && allowed[healthMoved] != 1 {
 			return errors.New("the new queue lacks the health deliveries")
@@ -116,7 +119,7 @@ func (m *pagedImport) sameRow(tx *store.Tx, table string, row int64, was, is sto
 		if !ok {
 			return "", errors.New("the old queue has no such row")
 		}
-		delete(m.seen, late.SHA256)
+		m.found[late.SHA256] = true
 		data, err := json.Marshal(late)
 		if err != nil {
 			return "", err
@@ -143,13 +146,13 @@ func (m *pagedImport) sameRow(tx *store.Tx, table string, row int64, was, is sto
 		late, ok := m.seen[f.SHA256]
 		if ok && late.Seen.After(f.Seen) {
 			// Its later row was written after all others, so it can have any
-			// free number, this one too.
+			// free number. This one can hold another file's.
 			if is != nil {
 				return m.sameRow(tx, table, row, nil, is, health)
 			}
 			return "", nil
 		}
-		delete(m.seen, f.SHA256)
+		m.found[f.SHA256] = true // nothing later to look for
 	}
 	if m.detached[job] {
 		if is != nil {

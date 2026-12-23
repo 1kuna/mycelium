@@ -208,6 +208,14 @@ func TestSameRowsFindsAnyDamage(t *testing.T) {
 			if _, oerr := tx.Append(store.Observations, int64(len(row)), bytes.NewReader(row), int64(1)); oerr != nil {
 				err = errors.Join(err, oerr)
 			}
+			// All but the first of these files still have a later time to record.
+			for i := range 45 {
+				f := store.File{FileRef: ref(200 + i), Seen: r.clock.Now()}
+				err = errors.Join(err, writeRow(tx, store.Files, f.SHA256, f, f.Seen.UnixNano()))
+				if f.Seen = f.Seen.Add(time.Hour); i > 0 {
+					err = errors.Join(err, putJSON(b, maintenanceKey(sweepItems, uint64(i)), sweepItem{File: f}))
+				}
+			}
 			return true, errors.Join(err,
 				writeRow(tx, store.Policies, "current", map[string]any{"revision": 1}),
 				writeRow(tx, store.Usage, "u", map[string]any{"n": 1}),
@@ -218,6 +226,11 @@ func TestSameRowsFindsAnyDamage(t *testing.T) {
 		})
 		return err
 	}))
+
+	// The later rows take each other's old numbers in some imports.
+	for range 10 {
+		sameQueue(t, ctx, m, m.exec.data, e.cfg)
+	}
 
 	whole := filepath.Join(t.TempDir(), "whole.db")
 	must(t, m.exec.data.Freeze(ctx, func(v *paged.View, _ func() error) error {

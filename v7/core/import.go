@@ -33,10 +33,11 @@ type pagedImport struct {
 	v  *paged.View
 	to *store.Import
 
-	jobs     map[string]bool // imported
-	detached map[string]bool // expired, and only their storage is left
-	ends     map[int64]int64 // log row -> its live attempt's stream offset
-	seen     map[string]store.File
+	jobs     map[string]bool       // imported
+	detached map[string]bool       // expired, and only their storage is left
+	ends     map[int64]int64       // log row -> its live attempt's stream offset
+	seen     map[string]store.File // times still to be recorded
+	found    map[string]bool       // of those, what a comparison has settled
 
 	manifests planManifests
 	family    pagedFamily

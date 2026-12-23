@@ -5,6 +5,7 @@ package dev
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -66,7 +67,7 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 	runbook, err := os.ReadFile("../../docs/operations.md")
 	must(err)
 	sealed := t.TempDir()
-	follow := func(section string) {
+	follow := func(section, sealed string) error {
 		t.Helper()
 		_, steps, _ := strings.Cut(string(runbook), "```sh "+section+"\n")
 		steps, _, ok := strings.Cut(steps, "```")
@@ -76,10 +77,11 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 		cmd := exec.Command("sh", "-c", steps)
 		cmd.Dir, cmd.Env = root, append(os.Environ(), "SEALED="+sealed)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v\n%s", section, err, out)
+			return fmt.Errorf("%s: %w: %s", section, err, out)
 		}
+		return nil
 	}
-	follow("seal")
+	must(follow("seal", sealed))
 	next := filepath.Join(root, moveNext)
 	for _, step := range []string{"ended", "signed", "recorded", "cleared", "placed"} {
 		err := moveQueue(ctx, db, "v2", true, io.Discard, func(at string) error {
@@ -147,7 +149,14 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 	if got := accepted(); got != "settings" {
 		t.Fatalf("a queue nobody used changed %s", got)
 	}
-	follow("return")
+	if err := follow("return", filepath.Join(sealed, "none")); err == nil {
+		t.Fatal("returned without a sealed copy")
+	}
+	if n, err := open(); err == nil {
+		t.Fatalf("a queue started halfway through the return: %v", n)
+	}
+	must(follow("return", sealed))
+	must(follow("return", sealed)) // interrupted at its very end
 	n, err = open()
 	must(err)
 	if _, plain := n.Queue.(*core.Queue); plain {
@@ -157,6 +166,16 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 		t.Fatalf("the job after the return: %+v %v", j, err)
 	}
 	must(n.Close())
+	left := filepath.Join(member, "moved.json")
+	must(os.WriteFile(left, []byte("{}"), 0o600))
+	if err := MoveQueue(ctx, db, "v2", true, io.Discard); err == nil || !strings.Contains(err.Error(), "left from an earlier move") {
+		t.Fatalf("moved with an earlier move's signature in place: %v", err)
+	}
+	n, err = open()
+	must(err) // the old queue has not ended
+	must(n.Close())
+	must(os.Remove(left))
+	must(follow("seal", sealed))
 	must(MoveQueue(ctx, db, "v2", true, io.Discard))
 
 	n, err = open()

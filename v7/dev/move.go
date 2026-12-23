@@ -166,6 +166,12 @@ func moveQueue(ctx context.Context, db, version string, apply bool, out io.Write
 // prepareMove builds the new database from the old queue's final state and
 // proves it, then ends the old queue. It returns the new queue's ID.
 func prepareMove(ctx context.Context, file memberConfig, record returnRecord, member, next, version string, apply bool, out io.Writer) (string, error) {
+	// A later step would find another move's signature in its place, after
+	// the old queue has ended.
+	moved := filepath.Join(member, "moved.json")
+	if _, err := os.Lstat(moved); !errors.Is(err, os.ErrNotExist) {
+		return "", errors.Join(fmt.Errorf("queue move: %s is left from an earlier move, but this queue has not ended: remove it", moved), err)
+	}
 	if err := store.RemoveDatabase(next); err != nil { // an interrupted run's
 		return "", err
 	}

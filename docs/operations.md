@@ -1444,8 +1444,14 @@ Before the move, with the service stopped, copy the old queue's database from
 the folder of `queue.db` to a private folder with room for it:
 
 ```sh seal
+set -e
+rm -rf member/moved-back
+rm -f "$SEALED"/projection.db*
 cp member/projection/projection.db* "$SEALED/"
 ```
+
+Returning restores exactly this copy. If the old service has run since, seal
+again before the move, or a return loses what the old queue decided meanwhile.
 
 To return, keep the service stopped. If it has started since the move, stay on
 the new queue, even if this prints nothing but `settings`. Anything else it
@@ -1455,24 +1461,28 @@ prints means that the new queue has accepted work:
 sqlite3 'file:queue.db?mode=ro' 'SELECT DISTINCT tbl FROM changes'
 ```
 
-Then put the old queue back, in this order, and start the service. Copy over
-the existing file, because the queue refuses a database that is another file:
+Then put the old queue back, in this order, and start the service. If this is
+interrupted, run it again. It copies over the existing file, because the queue
+refuses a database that is another file:
 
 ```sh return
 set -e
-mv member-ended member
+if [ -d member-ended ]; then mv member-ended member; fi
+rm -f member/moved.json
 rm -f member/projection/projection.db-wal member/projection/projection.db-shm
 cp "$SEALED"/projection.db* member/projection/
-rm member/moved.json
-mkdir member/moved-back
+if [ ! -d member/moved-back ]; then
+  mkdir -p member/moving-back
+  for end in '' -wal -shm; do
+    if [ -e "queue.db$end" ]; then mv "queue.db$end" member/moving-back/; fi
+  done
+  mv member/moving-back member/moved-back
+fi
 for end in '' -wal -shm; do
-  if [ -e "queue.db$end" ]; then mv "queue.db$end" member/moved-back/; fi
   if [ -e "member/queue-before.db$end" ]; then mv "member/queue-before.db$end" "queue.db$end"; fi
 done
 sync
 ```
-
-Delete `member/moved-back` when the old queue serves again.
 
 ### No release rollback
 
