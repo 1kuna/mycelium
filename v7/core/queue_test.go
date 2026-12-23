@@ -810,6 +810,48 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 			if after.State != contract.StateRunning || after.Attempt != 1 {
 				t.Fatalf("grant changed: state %s attempt %d", after.State, after.Attempt)
 			}
+
+			// The machine keeps the recipe's launch failure after its engine goes.
+			round := func(reports ...contract.AttemptReport) contract.CheckinReply {
+				t.Helper()
+				check.Round++
+				check.Sample.Sequence++
+				check.Attempts = reports
+				reply, err := q.Checkin(ctx, check)
+				must(t, err)
+				return reply
+			}
+			offer := round()
+			if returned {
+				check.Staged = offer.Offers
+				offer = round()
+			}
+			if find(offer, contract.ActStart) == nil {
+				t.Fatalf("the engine was not offered: %+v", offer)
+			}
+			check.Staged = nil
+			round(contract.AttemptReport{Ref: contract.AttemptRef{Job: child, Attempt: 1}, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed", Reason: "no launcher"}})
+			_, err = q.Cancel(ctx, child)
+			must(t, err)
+			round()
+			other := s
+			other.Run.Command = []string{"another-engine"}
+			preview, err = q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, other}, Queued: true})
+			must(t, err)
+			refused := preview.Sets[0][0]
+			if refused.Ready || refused.Reason.Code != contract.ReasonRetrying || !refused.Reason.By.Equal(e.clock.Now().Add(time.Minute)) ||
+				!preview.Sets[1][0].Ready || preview.Best == nil || *preview.Best != 1 {
+				t.Fatalf("after a refused launch: %+v", preview)
+			}
+			e.clock.Advance(time.Minute)
+			check.Sample.At = e.clock.Now()
+			round()
+			preview, err = q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, other}, Queued: true})
+			must(t, err)
+			if !preview.Sets[0][0].Ready {
+				t.Fatalf("after the retry delay: %+v", preview)
+			}
 		})
 	}
 }

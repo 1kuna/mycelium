@@ -2,8 +2,11 @@
 import asyncio
 import base64
 from collections import Counter
+import contextlib
 import importlib.util
+import io
 import ipaddress
+import itertools
 import json
 import os
 from pathlib import Path
@@ -13,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -1937,6 +1941,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
         return Replica(Mock(closed=False, close=AsyncMock()), 1)
 
+    def quotes(self, client, **answers):
+        """Stand in for the queue's choice: which recipes have room, and whether a pending load is stuck."""
+        def preview(jobs, *, queue_replicas, load_ms, replaces):
+            assert queue_replicas
+            fits = [(ms, i) for i, (job, ms) in enumerate(zip(jobs, load_ms, strict=True)) if answers.get(job.get("name"), True)]
+            stands = replaces and not answers.get("stuck")
+            return dict(best=None if stands or not fits else min(fits)[1], blocked="" if fits else "no room")
+        client.preview_replicas.side_effect = preview
+        return answers
+
     def one_worker(self):
         kind = dict(os="darwin", arch="arm64", memory_layout="unified")
         device = dict(id="metal:0", platform="metal")
@@ -1944,6 +1958,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         machine = dict(inventory=dict(kind=kind, devices=[device]), sample=dict(pools=[ram]),
                        fresh=True, lending=True)
         client = Mock(url="test")
+        self.quotes(client)
         client.cancel.return_value = dict(will_not_run=True, release="confirmed")
         client.cancel_submission.return_value = dict(will_not_run=True, release="confirmed")
         client.status.return_value = {"machines": [machine]}
@@ -2215,7 +2230,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         from mycelium.serving import Gateway, PoolState
 
         client = self.one_worker()
-        client.submit.side_effect = [{"fan_out": {"children": [name]}} for name in ("one", "two")]
+        client.submit.side_effect = [{"fan_out": {"children": [name]}} for name in ("one", "two", "three")]
         with tempfile.TemporaryDirectory() as tmp:
             now = 0
             args = SimpleNamespace(state_file=Path(tmp, "state"), model="demo", deploy_context=4096)
@@ -2302,12 +2317,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["engines"], [engine])
                 self.assertEqual((row["requests_serving"], row["requests_waiting"]), (2, 0))
                 refusal = await http.post("/v1/drain", headers=headers,
-                                          json=dict(model="demo", engine="two", only_if_idle=True,
-                                                    hold_id="turn", hold_until=now + 60))
+                                          json=dict(model="demo", engine="two", only_if_idle=True))
                 self.assertEqual(refusal.status, 409)
                 self.assertEqual((await refusal.json())["error"]["code"], "engine_not_idle")
                 self.assertEqual((await status())["engines"], [engine])
-                self.assertFalse((await status())["reload_held"])
+                old = await http.post("/v1/drain", headers=headers, json=dict(model="demo", engine="two", hold_until=1))
+                self.assertEqual((old.status, "hold_until" in (await old.json())["error"]["message"]), (400, True))
                 drain = asyncio.create_task(http.post("/v1/drain", headers=headers,
                                                       json=dict(model="demo", engine="two")))
                 await asyncio.wait_for(pool.connected["two"].drain_started.wait(), 2)
@@ -2324,10 +2339,13 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 refused = await http.post(path, headers=headers, json=body)
                 self.assertEqual((refused.status, refused.headers["Retry-After"]), (503, "5"))
                 self.assertEqual((await refused.json())["error"]["code"], "not_ready")
+                # The draining engine can take minutes. Its successor needn't wait.
+                loading = dict(id="three", state="loading", in_flight=0, streams=0)
+                self.assertEqual(client.submit.call_count, 3)
                 await second.send_json(dict(id=buffered_key, status=200, stream=False))
                 await second.send_json(dict(id=buffered_key, done=True))
                 self.assertEqual((await buffered).status, 200)
-                self.assertEqual((await status())["engines"], [dict(engine, state="draining", in_flight=1)])
+                self.assertEqual((await status())["engines"], [loading, dict(engine, state="draining", in_flight=1)])
                 self.assertFalse(drain.done())
                 client.cancel.assert_called_once_with("one")
                 await second.send_bytes(key.to_bytes(8, "big") + b"data: [DONE]\n\n")
@@ -2336,7 +2354,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await (await drain).json(),
                                  dict(model="demo", engine="two", state="drained", in_flight=0, streams=0))
                 client.cancel.assert_called_with("two")
-                self.assertEqual((await status())["state"], "not_loaded")
+                self.assertEqual((await status())["engines"], [loading])
                 await second.close()
                 await relay.close()
 
@@ -2374,6 +2392,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all((r.status, r.headers["Retry-After"]) == (503, "5") for r in replies))
                 client.submit.assert_called_once()
                 relay = await http.ws_connect("/replica/engine/1", headers={"Authorization": "Bearer " + state.relay_key})
+                state.cold_ms = 60_000
 
                 # Independent contexts all enter the same relay while it is busy.
                 prompts = [f"request-{i}" for i in range(12)]
@@ -2598,14 +2617,13 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
                 with patch("asyncio.to_thread", side_effect=race):
                     await handoff([pool])
-                self.assertFalse(state.retiring or state.holds)
+                self.assertFalse(state.retiring)
                 self.assertEqual(pool.published, {"a", "b"})
 
             state.activity["b"] = 100 - ACTIVE_SECONDS
             client._call.return_value = advice
             def cancel(job):
                 self.assertFalse(pool.published)
-                self.assertTrue(pool.reload_held())
                 self.assertIn(job, state.retiring)
                 return client.cancel.return_value
 
@@ -2613,136 +2631,346 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             await handoff([pool])
             self.assertEqual(client.cancel.call_count, 2)
             self.assertEqual(len(client._call.call_args.args[2]), 2)
-            self.assertEqual(PoolState(state.path, client, "fixture").holds, {"queue-waiting": 220})
 
-    async def test_scheduler_hold_fences_reload_across_restart_until_handoff_or_expiry(self):
-        from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState
+    def busy_group(self, tmp, loads, *, slots=1):
+        """A model with one ready engine, and backends with these load times."""
+        from mycelium.serving import Capacity, Gateway, PoolState
+
+        client = self.one_worker()
+        pools = []
+        for name, seconds in loads.items():
+            state = PoolState(Path(tmp, name), client, "fixture")
+            state.cold_ms = 1000 * seconds
+            pools.append(Gateway(client, dict(project="fixture", name=name), "demo", "caller", state, slots))
+        now = [0]
+        group = Capacity(pools, clock=lambda: now[0])
+        pool = pools[0]
+        pool.sets, pool.state.keys = {"first": ["engine"]}, {"first": ["engine"]}
+        pool.published.add("engine")
+        pool.connected["engine"] = self.replica()
+
+        def turns(count, at, *, pool=pool, child="engine"):
+            now[0] = at
+            pool.connected[child].clients = dict.fromkeys(range(count))
+            group.note_load()
+
+        return client, group, turns
+
+    async def test_second_engine_waits_until_turns_have_waited_a_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"slow": 300, "fast": 40})
+            slow, fast = group.pools
+            client.submit.side_effect = [{"fan_out": {"children": ["second"]}}, {"fan_out": {"children": ["third"]}}]
+            # A slot in use with nobody waiting is not a shortage.
+            turns(1, 0)
+            self.assertFalse(group.crowded.is_set())
+            # A burst that clears before a load could finish, then another.
+            turns(4, 10)
+            self.assertTrue(group.crowded.is_set())
+            self.assertEqual(group.due(), 40)
+            turns(1, 45)
+            await group.grow()
+            turns(4, 100)
+            self.assertEqual(group.due(), 40)
+            await group.grow()
+            client.submit.assert_not_called()
+            # Short waits that keep coming back add up to a real shortage.
+            turns(1, 120)
+            turns(2, 125)
+            self.assertEqual(group.due(), 20)
+            turns(2, 145)
+            await group.grow()
+            self.assertEqual(client.submit.call_args.args[0]["name"], "fast")
+            self.assertTrue(client.submit.call_args.args[0]["replica_spare"])
+            self.assertEqual(fast.published, {"second"})
+            # Nothing more loads while that engine is on its way.
+            turns(9, 1000)
+            await group.grow()
+            client.submit.assert_called_once()
+            # Its free slot ends the shortage. A third needs both engines
+            # full for another whole load.
+            fast.connected["second"] = self.replica()
+            turns(9, 1001)
+            self.assertIsNone(group.full_since)
+            turns(2, 2000, pool=fast, child="second")
+            await group.grow()
+            client.submit.assert_called_once()
+            turns(2, 2041, pool=fast, child="second")
+            await group.grow()
+            self.assertEqual(client.submit.call_count, 2)
+
+    async def test_failed_growth_does_not_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            quotes = self.quotes(client, only=False)
+            client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("broken", "fixed")]
+            turns(3, 0)
+            turns(3, 40)
+            await group.grow()
+            client.submit.assert_not_called()
+            # The card opened. This engine then fails to start.
+            quotes["only"] = True
+            turns(3, 70)
+            await group.grow()
+            self.assertEqual(pool.published, {"engine", "broken"})
+            client.get.side_effect = lambda job: dict(id=job, state="failed" if job == "broken" else "running", attempt=1,
+                                                      release_confirmed=True, memory_attempts=[])
+            turns(3, 109)
+            await group.grow()
+            self.assertEqual(pool.published, {"engine"})
+            client.submit.assert_called_once()
+            turns(3, 110)
+            await group.grow()
+            self.assertEqual(client.submit.call_count, 2)
+
+    async def test_blocked_shows_only_the_current_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"only": 40})
+            quotes = self.quotes(client, only=False)
+            turns(3, 0)
+            turns(3, 40)
+            await group.grow()
+            self.assertEqual(group.report()["blocked"], "no room")
+            turns(1, 50)
+            self.assertNotIn("blocked", group.report())
+            turns(3, 60)  # not looked for room yet
+            self.assertNotIn("blocked", group.report())
+            await group.grow()
+            self.assertEqual(group.report()["blocked"], "no room")
+            quotes["only"] = True
+            client.submit.return_value = {"fan_out": {"children": ["added"]}}
+            await group.grow()
+            self.assertNotIn("blocked", group.report())
+
+    async def test_added_engine_moves_or_leaves_before_it_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"first": 40, "second": 60})
+            first, second = group.pools
+            quotes = self.quotes(client)
+            client.submit.side_effect = [{"fan_out": {"children": [child]}} for child in ("a", "b")]
+            client.withdraw_replica.side_effect = lambda child: dict(
+                job_id=child, state="cancelled", will_not_run=True, release="not_applicable")
+            turns(3, 0)
+            turns(3, 60)
+            await group.grow()
+            await group.grow()
+            self.assertEqual((first.published, second.published), ({"engine", "a"}, set()))
+            quotes.update(first=False, stuck=True)
+            await group.grow()
+            self.assertEqual((first.published, second.published), ({"engine"}, {"b"}))
+            client.cancel.assert_called_once_with("a")
+            quotes["stuck"] = False
+            turns(1, 70)
+            await group.grow()
+            self.assertEqual(second.published, {"b"})
+            turns(1, 110)  # the burst is over
+            await group.grow()
+            client.withdraw_replica.assert_called_once_with("b")
+            self.assertFalse(second.published or group.adding())
+
+    async def test_one_models_growth_cannot_stop_anothers(self):
+        from mycelium import serving
 
         with tempfile.TemporaryDirectory() as tmp:
-            now = 100
-            headers = {"Authorization": "Bearer caller"}
-            body = {"model": "demo"}
-            for handoff in (True, False):
-                client = self.one_worker()
-                path = Path(tmp, str(handoff))
-                state = PoolState(path, client, "fixture")
-                state.keys = {"old": ["engine"]}
-                pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 4, clock=lambda: now)
-                pool.connected["engine"] = self.replica()
-                async with TestClient(TestServer(pool.app())) as http:
-                    request = dict(body, engine="engine", only_if_idle=True, hold_id="turn", hold_until=150)
-                    reply = await http.post("/v1/drain", headers=headers, json=request)
-                    self.assertEqual((await reply.json())["state"], "drained")
-                    client.cancel.assert_called_once_with("engine")
-                restored = PoolState(path, client, "fixture")
-                pool = Gateway(client, pool.job, "demo", "caller", restored, 4, clock=lambda: now)
-                client.submit.return_value = {"fan_out": {"children": ["new"]}}
-                async with TestClient(TestServer(pool.app())) as http:
-                    chat = "/v1/chat/completions"
-                    reply = await http.post(chat, headers=headers, json=body)
-                    self.assertEqual((reply.status, reply.headers["Retry-After"]), (503, "5"))
-                    self.assertEqual((await reply.json())["error"]["code"], "not_ready")
-                    client.submit.assert_not_called()
-                    reply = await http.post("/v1/resume", headers=headers, json=dict(body, hold_id="stale"))
-                    self.assertTrue((await reply.json())["reload_held"])
-                    if handoff:
-                        reply = await http.post("/v1/resume", headers=headers, json=dict(body, hold_id="turn"))
-                        self.assertFalse((await reply.json())["reload_held"])
-                    else:
-                        now = 150
-                        await pool.expire()
-                    client.submit.assert_not_called()
-                    self.assertEqual((await http.post(chat, headers=headers, json=body)).status, 503)
-                    client.submit.assert_called_once()
+            groups = []
+            for name in ("faulty", "calmed", "crowded"):
+                Path(tmp, name).mkdir()
+                groups.append(self.busy_group(Path(tmp, name), {name: 1})[1])
+            faulty, calmed, crowded = groups
+            for group in groups:
+                group.full_since, group.waited = 0, 1
+            grown = asyncio.Event()
+            passes = 0
 
-    async def test_cold_admission_uses_fitting_backend_and_queues_only_once(self):
-        from mycelium.client import APIError, ModelNotLoadedError
-        from mycelium.deployments import Deployment
-        from mycelium.serving import Gateway, PoolState, request_capacity
-        from mycelium.gguf import TARGETS
+            async def fault():
+                nonlocal passes
+                passes += 1
+                calmed.full_since = None  # its turns finished while this one loaded
+                raise TypeError("fault")
+
+            async def grow():
+                if passes > 1:
+                    grown.set()
+
+            faulty.grow, crowded.grow = fault, grow
+            calmed.grow = AsyncMock()
+            wake = asyncio.Event()
+            wake.set()
+            errors = io.StringIO()
+            with patch.object(serving, "GROWTH_SECONDS", 0), contextlib.redirect_stderr(errors):
+                async with serving.growing(asyncio.Lock(), lambda: groups, wake):
+                    await asyncio.wait_for(grown.wait(), 5)
+            calmed.grow.assert_not_called()
+            self.assertIn("TypeError: fault", errors.getvalue())
+
+    async def test_reports_a_machine_that_lost_its_recipe(self):
+        from mycelium.serving import Capacity, Gateway, PoolState
 
         client = self.one_worker()
         with tempfile.TemporaryDirectory() as tmp:
-            def pool(name, target, width):
-                state = PoolState(Path(tmp, name), client, "fixture")
-                job = dict(project="fixture", name=name, targets=[target], needs=dict(memory_gb=2))
-                return Gateway(client, job, "demo", "caller", state, width)
+            def gateway(*names):
+                pools = [Gateway(client, dict(project="fixture", name=name, model_snapshots={"chat": "pinned"}),
+                                 "demo", "caller", PoolState(Path(tmp, f"state{i}"), client, "fixture"), 1,
+                                 clock=lambda: 100) for i, name in enumerate(names)]
+                return Capacity(pools)
 
-            wide = pool("cuda", TARGETS[1], 10)
-            narrow = pool("metal", TARGETS[0], 1)
-            group = Deployment(272000, [wide, narrow])
-            refused = ModelNotLoadedError(APIError(409, '{"code":"model_not_loaded"}'), "occupied")
-            client.submit.side_effect = [refused, refused, {"fan_out": {"children": ["other"]}}]
-            await request_capacity(group.pools, group.reserve)
-            await request_capacity(group.pools, group.reserve)
-            calls = client.submit.call_args_list
-            self.assertEqual([c.args[0]["name"] for c in calls], ["metal", "cuda", "metal"])
-            self.assertEqual([c.kwargs.get("queue_replicas", False) for c in calls], [False, False, True])
-            self.assertEqual(wide.state.keys, {})
-            self.assertEqual(narrow.published, {"other"})
-            narrow.connected["other"] = self.replica()
-            wide.connected["old"] = self.replica()
-            wide.published.add("old")
+            group = gateway("large", "small")
+            for pool, machine in zip(group.pools, ("a", "b")):
+                group.record_served(pool, machine)
+            client.status.return_value = dict(machines=[dict(id="a", lending=True, running=["job"]),
+                                                        dict(id="b", lending=True), dict(id="c", lending=True)])
+
+            def preview(jobs):
+                return dict(sets=[[dict(reason=dict(code="starting" if (job["name"], job["allowed_machines"]) in (
+                    ("large", ["a"]), ("small", ["b"])) else "cant_run_anywhere"))] for job in jobs])
+
+            client.preview_replicas.side_effect = preview
+            await group.check_offers()
+            self.assertEqual(group.report(), dict(unoffered_machines=[]))
+            # The recipe is removed "for now". Its machine sits idle.
+            group = gateway("large")
+            with patch("sys.stderr") as log:
+                await group.check_offers()
+                await group.check_offers()
+            self.assertEqual(sum("b served this model with small" in str(c) for c in log.write.call_args_list), 1)
+            self.assertEqual(group.report()["unoffered_machines"],
+                             [dict(machine="b", idle=True, last_recipe="small", last_served=100)])
+            # Different weights have proved nothing about that machine.
+            group.pools[0].job["model_snapshots"] = {"chat": "newer"}
+            await group.check_offers()
+            self.assertEqual(group.unoffered, [])
+
+    async def test_workflow_overflow_uses_the_second_engine(self):
+        from mycelium import serving
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, turns = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            pool.published.add("second")
+            pool.state.activity.update(engine=0, second=0)
+            pool.connected["second"] = self.replica()
+            pool.workflows.update("flow", dict(model="demo", used=True, child="engine", until=pool.clock() + 60))
+            request = Mock()
+            request.headers.getall = lambda name, default: ["flow"] if name == serving.WORKFLOW_HEADER else default
+            used = []
+
+            async def answer(request, body, pool, child, replica, workflow):
+                used.append((child, workflow))
+
+            with patch.object(serving, "answer_turn", answer):
+                for active in (0, 1):
+                    turns(active, 0)
+                    await serving.serve(request, {}, [pool], pool.admission, group.reserve)
+            self.assertEqual(used, [("engine", "flow"), ("second", None)])
+            self.assertEqual(pool.workflows.child("flow"), "engine")
+
+    def cold_group(self, tmp, **loads):
+        """A model with no engine, and backends with these measured loads."""
+        from mycelium.deployments import Deployment
+        from mycelium.gguf import TARGETS
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        quotes = self.quotes(client)
+        children = itertools.count(1)
+        client.submit.side_effect = lambda job, **_: {"fan_out": {"children": [f"{job['name']}-{next(children)}"]}}
+        client.withdraw_replica.side_effect = lambda child: dict(
+            job_id=child, state="cancelled", will_not_run=True, release="not_applicable")
+        pools = []
+        for name, seconds in loads.items():
+            state = PoolState(Path(tmp, name), client, "fixture")
+            state.cold_ms = seconds and 1000 * seconds
+            job = dict(project="fixture", name=name, targets=[TARGETS[1]], needs=dict(memory_gb=2))
+            pools.append(Gateway(client, job, "demo", "caller", state, 1))
+        group = Deployment(272000, pools)
+        now = [0]
+        group.clock = lambda: now[0]
+        return client, group, quotes, now
+
+    async def test_first_engine_follows_the_queues_choice(self):
+        from mycelium.client import APIError
+        from mycelium.serving import Refusal, request_capacity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client, group, answers, _ = self.cold_group(tmp, slow=272, fast=31)
+            slow, fast = group.pools
+
+            async def request():
+                await request_capacity(group.pools, group.reserve)
+                return slow.published, fast.published
+
+            answers.update(slow=False, fast=False)
+            with self.assertRaisesRegex(Refusal, "no room"):
+                await request()
+            client.submit.assert_not_called()
+            answers["fast"] = True
+            self.assertEqual(await request(), (set(), {"fast-1"}))
+            self.assertNotIn("replica_spare", client.submit.call_args.args[0])
+            self.assertTrue(client.submit.call_args.kwargs["queue_replicas"])
+            answers["slow"] = True
+            self.assertEqual(await request(), (set(), {"fast-1"}))
+            # The old load stays until its replacement is in the queue.
+            answers.update(stuck=True, fast=False)
+            submit, client.submit.side_effect = client.submit.side_effect, APIError(400, "{}")
+            with self.assertRaises(APIError):
+                await request()
+            self.assertEqual(fast.published, {"fast-1"})
+            client.cancel.assert_not_called()
+            client.submit.side_effect = submit
+            self.assertEqual(await request(), ({"slow-2"}, set()))
+            self.assertEqual(client.preview_replicas.call_args.kwargs["replaces"], ["fast-1"])
+            client.cancel.assert_called_once_with("fast-1")
+
+            # The old load comes up while the queue is answering, so it stays.
+            def connects(*args, **options):
+                slow.connected["slow-2"] = self.replica()
+                return submit(*args, **options)
+
+            answers.update(slow=False, fast=True)
+            client.submit.side_effect = connects
+            self.assertEqual(await request(), ({"slow-2"}, {"fast-3"}))
+            client.cancel.assert_called_once_with("fast-1")
+
+    async def test_turns_spread_by_engine_width(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, *_ = self.cold_group(tmp, wide=10, narrow=10)
+            for pool, slots in zip(group.pools, (10, 1)):
+                pool.slots = slots
+                pool.published.add("engine")
+                pool.connected["engine"] = self.replica()
             for i in range(64):
                 group.targets()[0].pending[i] = True
             self.assertEqual([len(r.pending) for r in group.targets()], [59, 5])
 
-    async def test_cold_admission_prefers_the_faster_measured_load(self):
-        from mycelium.deployments import Deployment
-        from mycelium.serving import Gateway, PoolState, request_capacity
-        from mycelium.gguf import TARGETS
+    async def test_broken_recipe_gives_way_and_backs_off(self):
+        from mycelium.serving import request_capacity
 
-        client = self.one_worker()
-        client.submit.return_value = {"fan_out": {"children": ["engine"]}}
         with tempfile.TemporaryDirectory() as tmp:
-            def pool(name, cold_ms):
-                state = PoolState(Path(tmp, name), client, "fixture")
-                state.cold_ms = cold_ms
-                job = dict(project="fixture", name=name, targets=[TARGETS[1]], needs=dict(memory_gb=2))
-                return Gateway(client, job, "demo", "caller", state, 1)
+            client, group, _, now = self.cold_group(tmp, broken=None, works=100)
+            broken, works = group.pools
+            ended = set()
+            client.get.side_effect = lambda job: dict(id=job, state="failed" if job in ended else "running", attempt=1,
+                                                      release_confirmed=True)
 
-            slow, fast = pool("slow", 272000), pool("fast", 31000)
-            await request_capacity([slow, fast], Deployment(272000, [slow, fast]).reserve)
-            self.assertEqual(client.submit.call_args.args[0]["name"], "fast")
-            self.assertEqual(fast.published, {"engine"})
-
-    async def test_retry_moves_only_an_unstarted_load(self):
-        from mycelium.client import APIError
-        from mycelium.deployments import Deployment
-        from mycelium.serving import Gateway, PoolState, request_capacity
-        from mycelium.gguf import TARGETS
-
-        for recheck in ("queued", "running"):
-            client = self.one_worker()
-            client.get.side_effect = [dict(id="old", state="queued") for _ in range(2)]
-            if recheck == "queued":
-                client.withdraw_replica.return_value = dict(job_id="old", state="cancelled",
-                                                            will_not_run=True, release="not_applicable")
-            else:
-                client.withdraw_replica.side_effect = APIError(409, '{"code":"replica_not_queued"}')
-            client.submit.return_value = {"fan_out": {"children": ["new"]}}
-            with tempfile.TemporaryDirectory() as tmp:
-                def backend(name, target):
-                    state = PoolState(Path(tmp, name), client, "fixture")
-                    if name == "original":
-                        state.keys = {"first": ["old"]}
-                    job = dict(project="fixture", targets=[target], needs=dict(memory_gb=2))
-                    return Gateway(client, job, "demo", "caller", state, 1)
-
-                old = backend("original", TARGETS[1])
-                new = backend("alternative", TARGETS[0])
-                group = Deployment(272000, [old, new])
+            async def request(at):
+                now[0] = at
                 await request_capacity(group.pools, group.reserve)
-                client.withdraw_replica.assert_called_once_with("old")
-                client.cancel.assert_not_called()
-                if recheck == "queued":
-                    self.assertEqual(new.published, {"new"})
-                    self.assertFalse(old.published)
-                else:
-                    client.cancel_submission.assert_called_once()
-                    self.assertEqual(old.published, {"old"})
-                    self.assertFalse(new.published)
+                child, = broken.published | works.published
+                ended.add(child)
+                return child
+
+            self.assertEqual(await request(0), "broken-1")  # no load measured, so as slow as the other
+            self.assertEqual(await request(10), "works-2")
+            works.failures, ended = 0, {"broken-1"}
+            for child in list(works.published):
+                await works.retire(child)
+            self.assertEqual(await request(109), "works-3")
+            await works.retire("works-3")
+            ended.discard("works-3")
+            self.assertEqual(await request(110), "broken-4")
+            self.assertEqual(await request(309), "works-5")
+            self.assertEqual(broken.failures, 2)
 
     async def test_one_worker_stops_before_unmeasured_growth(self):
         from mycelium.deployments import measure
@@ -3026,12 +3254,13 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             client.cancel_submission.assert_not_called()
             gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
             from mycelium.serving import request_capacity
-            await request_capacity([gateway], None)
+            self.quotes(client)
+            await request_capacity([gateway], gateway.capacity.reserve)
             client.submit.assert_not_called()
             self.assertEqual(PoolState(state.path, client, "fixture").keys, {"old": ["reloading"]})
             gateway.connected["reloading"] = self.replica()
             gateway.connected["reloading"].pending[0] = True
-            await request_capacity([gateway], None)
+            await request_capacity([gateway], gateway.capacity.reserve)
             client.submit.assert_not_called()
             self.assertEqual(gateway.published, {"reloading"})
             self.assertNotIn("ceiling", json.loads(state.path.read_bytes()))
@@ -3333,6 +3562,157 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.to_thread(self.client.wait, batch["id"], timeout=30))["state"], "succeeded")
         await gateway.release()
         self.assertEqual(gateway.live(), {})
+
+    REASON = "architecture: simulated host fixture"
+
+    async def occupy(self, name, host, needs, **fields):
+        """Start other work on one host."""
+        spec = dict(project="fixture", name=name, allowed_machines=[host], needs=dict(cpu_cores=1, **needs),
+                    requirement_reasons={"host": self.REASON, "device": self.REASON}, run={"command": ["sleep", "600"]},
+                    **{"class": "experiment", **fields})
+        return (await asyncio.to_thread(self.client.submit, spec))["id"]
+
+    async def until(self, what, check, seconds=30):
+        end = time.monotonic() + seconds
+        while not (value := await check()):
+            self.assertLess(time.monotonic(), end, what)
+            await asyncio.sleep(0.1)
+        return value
+
+    async def running(self, job):
+        view = await asyncio.to_thread(self.client.get, job)
+        return view["state"] == "running" and view["machine"]
+
+    async def leave(self, job):
+        await asyncio.to_thread(self.client.cancel, job)
+        await self.until("the job is gone", lambda: asyncio.to_thread(
+            lambda: self.client.get(job).get("release_confirmed") is True))
+
+    @contextlib.asynccontextmanager
+    async def group(self, *recipes):
+        """Serve one model from these recipes, checking for growth often."""
+        from mycelium import serving
+        from mycelium.deployments import restore_deployments
+
+        args = self.args
+        paths = [args.job.with_name(f"recipe-{i}.json") for i in range(len(recipes))]
+        for path, fields in zip(paths, recipes):
+            spec = json.loads(json.dumps(self.spec))
+            spec["run"]["sidecars"][0]["command"] += fields.pop("flags", [])
+            spec.update(model_snapshots={}, targets=[{"platform": "fake"}], requirement_reasons={"host": self.REASON}, **fields)
+            path.write_text(json.dumps(spec))
+        args.job, *args.extra_job = paths
+        args.deploy_context, args.idle_seconds, args.engine_model = 4096, 600, None
+        with patch.object(serving, "GROWTH_SECONDS", 0.5):
+            gateway = await restore_deployments(self.client, args, "caller")
+            await self.launch(gateway=gateway)
+            self.addCleanup(self.finish_turn.set)  # runs before the gateway waits for its turns
+            yield gateway.aliases["demo"]
+
+    def engines(self, group):
+        return {child for pool in group.pools for child in pool.live()}
+
+    async def crowd(self, group, only):
+        """Hold more long turns than one engine has slots, for longer than a load takes."""
+        turns = [asyncio.create_task(self.chat(only, stream=True)) for _ in range(6)]
+        await self.until("turns have waited a whole load",
+                         lambda: asyncio.sleep(0, group.full_since is not None and group.due() < -1))
+        return turns
+
+    @unittest.skipUnless(os.environ.get("MYCE_TEST_WORKERS") == "3", "requires myce dev --workers 3")
+    async def test_waiting_chat_fills_each_card_that_opens(self):
+        client, card = self.client, {"platform": ["fake"], "memory_gb": 6}
+        # One card is busy. The next host lacks only declared RAM: its job
+        # uses almost none. The third serves the model with another recipe.
+        busy = await self.occupy("busy", "fake-1", card, advanced={"exclusive": "device"})
+        declared = await self.occupy("declared", "fake-2", {"host_memory_gb": 7.5})
+        for job in (busy, declared):
+            await self.until("both hosts are taken", lambda: self.running(job))
+        self.args.job.with_name("requirements.txt").write_text("# No machine has built this environment.\n")
+        async with self.group(
+                dict(allowed_machines=["fake-1", "fake-2"], environment=dict(lock_file="requirements.txt", python="3.12")),
+                dict(allowed_machines=["fake-3"], flags=["--parallel", "2"])) as group:
+            def loaded(count):
+                return lambda: asyncio.sleep(0, len(self.engines(group)) == count)
+
+            self.assertEqual((await self.chat("hello"))[0], 503)
+            await self.until("the idle machine serves", loaded(1))
+            status, reply = await self.chat("hello")
+            self.assertEqual(status, 200)
+            only = reply["id"]
+            self.assertEqual(await self.running(only), "fake-3")
+
+            # No card is open to another engine.
+            turns = await self.crowd(group, only)
+            self.assertEqual(self.engines(group), {only})
+
+            # The card opens, but it is the only one a waiting job can use.
+            await self.occupy("beside", "fake-1", {"host_memory_gb": 4})
+            last = await self.occupy("last card", "fake-1", dict(card, host_memory_gb=5))
+            await self.leave(busy)
+            await asyncio.sleep(3)
+            self.assertEqual(self.engines(group), {only})
+            self.assertEqual((await asyncio.to_thread(client.get, last))["state"], "queued")
+            self.assertTrue(group.report()["blocked"])
+
+            await asyncio.to_thread(client.cancel, last)
+            # A Mac builds at background priority, which took a minute on a busy one.
+            await self.until("a second engine builds its environment and fills the open card", loaded(2), 120)
+            other, = self.engines(group) - {only}
+            self.assertEqual(await self.running(other), "fake-1")
+            self.assertFalse(any(turn.done() for turn in turns))
+            status, reply = await self.chat("served while the first engine is full")
+            self.assertEqual((status, reply["id"]), (200, other))
+
+            # Production takes the card back and the first engine keeps serving.
+            production = await self.occupy("urgent", "fake-1", card, **{
+                "class": "production", "advanced": {"exclusive": "device"}})
+            await self.until("production runs", lambda: self.running(production))
+            self.assertEqual(self.engines(group), {only})
+            self.finish_turn.set()
+            self.assertEqual({status for status, _ in await asyncio.gather(*turns)}, {200})
+
+            # Both recipes have served. Take away the one that fits fake-3.
+            await group.check_offers()
+            self.assertEqual(group.unoffered, [])
+            pools, group.pools = group.pools, group.pools[:1]
+            await group.check_offers()
+            self.assertEqual([row["machine"] for row in group.unoffered], ["fake-3"])
+            group.pools = pools
+
+            # The machine with the only engine disappears. Chat asks again,
+            # as clients do, and the other recipe serves it.
+            await self.leave(production)
+            await asyncio.to_thread(client._call, "POST", "/api/dev/workers/fake-3/lose", {})
+
+            async def served():
+                status, reply = await self.chat("still there?")
+                return status == 200 and reply["id"]
+
+            another = await self.until("another machine serves", served, 60)
+            self.assertNotEqual(another, only)
+            self.assertEqual(await self.running(another), "fake-1")
+
+    @unittest.skipUnless(os.environ.get("MYCE_TEST_CARDS") == "3", "requires myce dev --workers 1 --fake-cards 3")
+    async def test_added_engine_leaves_a_waiting_job_all_its_cards(self):
+        card = dict(platform=["fake"], memory_gb=6, host_memory_gb=1)
+        busy = await self.occupy("busy", "fake-1", card, advanced={"exclusive": "device"})
+        await self.until("one card is busy", lambda: self.running(busy))
+        async with self.group(dict(allowed_machines=["fake-1"])) as group:
+            await self.chat("hello")
+            only, = await self.until("an engine serves", lambda: asyncio.sleep(0, self.engines(group)))
+            pair = await self.occupy("pair", "fake-1", dict(card, memory_gb=14, gpu={"shardable": True}),
+                                     advanced={"exclusive": "device"})
+            turns = await self.crowd(group, only)
+            await asyncio.sleep(3)
+            self.assertEqual(self.engines(group), {only})
+            await self.leave(busy)
+            await self.until("the waiting job takes both cards", lambda: self.running(pair))
+            self.assertEqual(self.engines(group), {only})
+            await self.leave(pair)
+            await self.until("a second engine fills an open card", lambda: asyncio.sleep(0, len(self.engines(group)) == 2))
+            self.finish_turn.set()
+            self.assertEqual({status for status, _ in await asyncio.gather(*turns)}, {200})
 
 
 if __name__ == "__main__":
