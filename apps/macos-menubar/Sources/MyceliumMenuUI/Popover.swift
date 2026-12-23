@@ -8,6 +8,8 @@ public struct PopoverState: Equatable, Sendable {
     public var laptop: Bool
     /// The control is waiting for the last choice to take effect.
     public var busy: Bool
+    /// Stop now was pressed.
+    public var stoppingNow: Bool
     public var usage: Usage
     public var history: ShareHistory
     public var jobs: [LocalJob]
@@ -15,11 +17,12 @@ public struct PopoverState: Equatable, Sendable {
     public var statusPage: URL?
     public var error: String?
 
-    public init(phase: Phase, laptop: Bool, busy: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
+    public init(phase: Phase, laptop: Bool, busy: Bool = false, stoppingNow: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
                 jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil) {
         self.phase = phase
         self.laptop = laptop
         self.busy = busy
+        self.stoppingNow = stoppingNow
         self.usage = usage
         self.history = history
         self.jobs = jobs
@@ -35,15 +38,18 @@ public struct PopoverView: View {
     public var state: PopoverState
     public var choose: (LendMode) -> Void
     public var quit: () -> Void
+    public var stopNow: () -> Void
     public var changeStorage: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
 
     public init(state: PopoverState, choose: @escaping (LendMode) -> Void, quit: @escaping () -> Void,
+                stopNow: @escaping () -> Void = {},
                 changeStorage: (() -> Void)? = nil) {
         self.state = state
         self.choose = choose
         self.quit = quit
+        self.stopNow = stopNow
         self.changeStorage = changeStorage
     }
 
@@ -62,6 +68,13 @@ public struct PopoverView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
+            }
+
+            if state.phase == .stopping {
+                Button(state.stoppingNow ? "Stopping…" : "Stop now", action: stopNow)
+                    .disabled(state.stoppingNow)
+                    .help("Jobs restart elsewhere from their last save.")
+                    .padding(.top, 10)
             }
 
             if state.phase == .lending {

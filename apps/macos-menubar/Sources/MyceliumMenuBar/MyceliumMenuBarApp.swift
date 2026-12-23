@@ -17,7 +17,8 @@ struct MyceliumMenuBarApp: App {
                 if model.phase == .notSetUp {
                     enrollment
                 } else {
-                    PopoverView(state: model.state, choose: model.choose, quit: { NSApp.terminate(nil) },
+                    PopoverView(state: model.state, choose: model.choose, quit: { model.quit { NSApp.terminate(nil) } },
+                                stopNow: model.stopNow,
                                 changeStorage: changeStorage)
                 }
             }

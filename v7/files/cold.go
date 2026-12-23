@@ -126,6 +126,14 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 	return nil
 }
 
+func syncDirectory(root *os.Root, name string) error {
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
 func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
 	ref, ok, err := c.index.IndexedFile(sha)
 	if !ok || err != nil || size >= 0 && ref.SizeBytes != size {

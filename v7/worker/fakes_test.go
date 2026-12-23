@@ -101,6 +101,15 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 	return r, nil
 }
 
+func (f *fakeAPI) Leave(context.Context, string, bool) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return false, errOffline
+	}
+	return false, nil
+}
+
 func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -416,7 +425,6 @@ func (r *fakeRunner) spec(i int) contract.ProcessSpec {
 
 type fakeProber struct {
 	clock contract.Clock
-	pause time.Duration
 	sig   chan contract.HostSignal
 	inv   *contract.Inventory
 
@@ -476,7 +484,6 @@ func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	defer p.mu.Unlock()
 	s := p.sample
 	s.At = p.clock.Now()
-	s.Owner.Pause = p.pause
 	return s, nil
 }
 

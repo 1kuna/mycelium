@@ -46,6 +46,8 @@ func readCPU() (uint64, uint64, error) {
 	return total - min(total, ticks(idle)), total, nil
 }
 
+func diskBytes() uint64 { return 0 } // not counted
+
 func osVersion() string {
 	v := windows.RtlGetVersion()
 	return fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)

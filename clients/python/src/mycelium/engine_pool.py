@@ -8,7 +8,11 @@ pool never overflows mid-generation.
     python3 engine_pool.py --window TOKENS -- SERVER [server arguments]
 
 ENGINE_MEMORY_GB is the device memory the queue granted the engine. Omit
---parallel, --ctx-size and the unified-KV flags: this launcher sets them.
+--ctx-size and the unified-KV flags: this launcher sets them. Give a starting
+--parallel to this launcher, not the server, or leave it out to fill the grant.
+
+ENGINE_SETTINGS holds what tuning measured to be faster, as steps away from
+the command's own settings for each machine and device.
 """
 import argparse
 import json
@@ -33,6 +37,12 @@ PROJECTED = {"-m", "--model", "-ngl", "--n-gpu-layers", "--gpu-layers", "-ctk", 
              "--ubatch-size", "--load-mode"}
 DRAFT = {"-md", "--model-draft"}
 POOL_FILE = "engine.json"
+SETTINGS_FILE = "settings.json"
+# What tuning may change, most promising first. None of these alters the
+# weights, their precision or the window.
+KNOBS = ("parallel", "ubatch", "batch", "draft")
+FLAGS = {"ubatch": ("--ubatch-size", "-ub", 512), "batch": ("--batch-size", "-b", 2048),
+         "draft": ("--spec-draft-n-max", "--spec-draft-n-max", 3)}  # llama.cpp's own defaults
 
 
 def option(args, names):
@@ -40,6 +50,46 @@ def option(args, names):
         if arg in names:
             return args[index + 1]
     return None
+
+
+def device_key():
+    return os.environ.get("MYCE_MACHINE", "") + "/" + os.environ.get("MYCE_DEVICES", "")
+
+
+def tuned_steps():
+    return json.loads(os.environ.get("ENGINE_SETTINGS", "{}")).get(device_key(), {})
+
+
+def scaled(value, step):
+    """Each step doubles or halves, so a few trials cover a wide range."""
+    return max(1, value << step if step >= 0 else value >> -step)
+
+
+def tune(args, steps):
+    """Apply measured steps to the server's flags. Return the values in effect."""
+    args = list(args)
+    values = {}
+    for name, (long, short, default) in FLAGS.items():
+        if name == "draft" and not option(args, DRAFT):
+            continue
+        base = int(option(args, {long, short}) or default)
+        step = steps.get(name, 0)
+        values[name] = max(1, base + step) if name == "draft" else scaled(base, step)
+    values["batch"] = max(values["batch"], values["ubatch"])
+    if steps:
+        for name, value in values.items():
+            long, short, _ = FLAGS[name]
+            at = next((i for i, arg in enumerate(args[:-1]) if arg in (long, short)), None)
+            if at is None:
+                args += [long, str(value)]
+            else:
+                args[at + 1] = str(value)
+    return args, values
+
+
+def record_settings(values, window, pool, parallel):
+    Path(SETTINGS_FILE).write_text(json.dumps({"settings": values, "window": window, "pool": pool,
+                                               "parallel": parallel}))
 
 
 def projected_args(args):
@@ -78,8 +128,10 @@ def parallel_for(pool, window):
     return max(1, min(MAX_PARALLEL, 1 + (pool - window) // ACTIVE_TOKENS))
 
 
-def size(measure, budget, window):
+def size(measure, budget, window, parallel=None):
     """Fill the budget with pool, never below one full window.
+
+    A given parallel is kept, and the pool stops at a full window for each.
 
     Device use is linear in pool tokens and sequences, so three projections
     fix the slopes and a fourth checks the chosen point.
@@ -94,6 +146,13 @@ def size(measure, budget, window):
         tokens = window + int((budget - base - per_sequence * (parallel - 1)) / per_token)
         return max(window, tokens // 256 * 256)
 
+    if parallel:
+        pool = min(parallel * window, pool_for(parallel))
+        while measure(parallel, pool) > budget:
+            if pool == window:
+                raise RuntimeError(f"{parallel} parallel turns do not fit beside one {window}-token window")
+            pool = max(window, pool - ACTIVE_TOKENS // 4)
+        return parallel, pool
     parallel = next(n for n in range(MAX_PARALLEL, 0, -1) if parallel_for(pool_for(n), window) >= n)
     pool = pool_for(parallel)
     while measure(parallel, pool) > budget:
@@ -105,15 +164,18 @@ def size(measure, budget, window):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--window", type=int, required=True, help="tokens one request may use")
+    parser.add_argument("--parallel", type=int, help="turns to decode together before any tuning")
     parser.add_argument("server", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.server[:1] == ["--"]:
         args.server = args.server[1:]
     server, flags = args.server[0], args.server[1:]
-    if args.window <= 0 or not flags:
-        parser.error("supply a positive window and the server command")
+    if args.window <= 0 or not flags or (args.parallel is not None and args.parallel < 1):
+        parser.error("supply a positive window, any positive parallelism and the server command")
     if any(flag in SIZED for flag in flags):
         parser.error("the launcher sizes parallelism, context and the KV pool")
+    steps = tuned_steps()
+    flags, values = tune(flags, steps)
     fit = Path(server).with_name("llama-fit-params")
     projection = projected_args(flags)
     # The loader projection covers the target model. A draft model's
@@ -126,10 +188,13 @@ def main(argv=None):
     def measure(parallel, pool):
         return project(fit, projection, parallel, pool) + extra
 
-    parallel, pool = size(measure, budget, args.window)
+    parallel, pool = size(measure, budget, args.window, args.parallel)
+    if steps.get("parallel"):
+        parallel, pool = size(measure, budget, args.window, scaled(parallel, steps["parallel"]))
     projected = measure(parallel, pool)
     Path(POOL_FILE).write_text(json.dumps({"window": args.window, "pool": pool, "parallel": parallel,
                                            "projected_bytes": projected, "budget_bytes": budget}))
+    record_settings(dict(values, parallel=parallel), args.window, pool, parallel)
     print(f"engine pool {pool} tokens, {parallel} parallel, {args.window}-token window, "
           f"projected {projected // MIB} of {budget // MIB} MiB", flush=True)
     os.execv(server, [server, *flags, "--fit", "off", "--parallel", str(parallel), "--ctx-size", str(pool),

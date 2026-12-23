@@ -3,6 +3,7 @@ package files
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,8 +11,8 @@ import (
 )
 
 // A record names only an archive the store holds, and reads as missing
-// once that archive is gone, so a fetcher never trusts a stale image. A
-// want never replaces a published image.
+// once that archive is gone, so a fetcher never trusts a stale image. Each
+// machine's want is kept, and none replaces a published image.
 func TestEnvironmentImageRecordFollowsItsArchive(t *testing.T) {
 	q := newQueueSide(t)
 	share := q.t.(*transfer)
@@ -26,10 +27,12 @@ func TestEnvironmentImageRecordFollowsItsArchive(t *testing.T) {
 	if _, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || found {
 		t.Fatalf("unpublished image = %v, %v", found, err)
 	}
-	if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{}); err != nil {
-		t.Fatal(err)
+	for _, machine := range []string{"b", "a", "b"} {
+		if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{WantedBy: []string{machine}}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || !found || got.Published() {
+	if got, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || !found || got.Published() || !slices.Equal(got.WantedBy, []string{"a", "b"}) {
 		t.Fatalf("want = %+v, %v, %v", got, found, err)
 	}
 	if _, err := putPath(t.Context(), q.t, archive); err != nil {
@@ -38,7 +41,7 @@ func TestEnvironmentImageRecordFollowsItsArchive(t *testing.T) {
 	if err := share.PutEnvironmentImage(t.Context(), id, image); err != nil {
 		t.Fatal(err)
 	}
-	if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{}); err != nil {
+	if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{WantedBy: []string{"c"}}); err != nil {
 		t.Fatal(err)
 	}
 	got, found, err := share.GetEnvironmentImage(t.Context(), id)

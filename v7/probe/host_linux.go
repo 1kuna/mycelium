@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
 )
 
 func meminfo() (map[string]uint64, error) {
@@ -76,6 +77,8 @@ func readCPU() (uint64, uint64, error) {
 	busy := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
 	return busy, busy + n[3] + n[4], nil            // + idle iowait
 }
+
+func diskBytes() uint64 { return runtime.HostDiskBytes() }
 
 func osVersion() string {
 	var u unix.Utsname

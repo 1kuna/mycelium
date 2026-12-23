@@ -89,7 +89,7 @@ func (c *Client) Get(ctx context.Context, ref contract.FileRef, dest string) err
 
 // GetPath is Get from another route that serves verified bytes.
 func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef, dest string) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".myce-get-*")

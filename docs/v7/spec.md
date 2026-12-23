@@ -342,13 +342,14 @@ maintenance:
 - The job keeps its ID and key and spends no retry. A completion seen before
   the stop wins; cancellation wins over both. Capacity is reused only after
   exact release, never after elapsed time.
-- **Personal machine, owner returns** (MY-65): the attempt's process group is
-  frozen at once. If the owner leaves within their usual pause, it thaws and
-  continues. If they stay, a saving job thaws at background priority, saves
-  and moves; a non-saving job stays frozen until the owner leaves. On a sleep
-  announcement, attempts resume elsewhere from their last accepted save at
-  once. MY-72: a machine its owner switched On lends fully, and the owner's
-  own activity doesn't freeze it; Off is the only thing that takes it away.
+- **Personal machine** (MY-72): On lends fully, and Off is the only thing that
+  takes work away. While the owner uses the machine, its jobs keep running at
+  background priority; they get normal priority back when the owner steps
+  away. Off acts in the worker itself, so it needs no answer from the queue: a
+  saving job saves within its allowance, everything else stops, and the
+  worker exits. A second press stops a save too. If the queue is out of reach,
+  results wait on disk for the next On. On a sleep announcement, attempts
+  resume elsewhere from their last accepted save at once.
 
 ### 2.6 Machines
 

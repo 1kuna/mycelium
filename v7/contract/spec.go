@@ -583,12 +583,14 @@ type ExtensionRegistration struct {
 // published for others of the same OS, architecture and platform. Tree is
 // the SHA-256 of the image's canonical tar, which identifies the built
 // result; Archive holds that tar compressed. Marker is the builder's
-// completion record, opaque to the queue. The zero record is a want: a
-// machine of that kind needed the image and found none.
+// completion record, opaque to the queue. A record without an archive is a
+// want: the machines in WantedBy needed the image and found none.
 type EnvironmentImage struct {
 	Archive FileRef         `json:"archive,omitzero"`
 	Tree    string          `json:"tree,omitempty"`
 	Marker  json.RawMessage `json:"marker,omitempty"`
+
+	WantedBy []string `json:"wanted_by,omitempty"`
 }
 
 func (i EnvironmentImage) Published() bool { return i.Archive.SizeBytes > 0 }

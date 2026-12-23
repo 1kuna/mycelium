@@ -19,7 +19,7 @@ public enum Words {
         case .off: "Nothing from the fleet runs on this Mac."
         case .starting: "Joining the fleet. Work arrives at the next check-in."
         case .lending: "of this Mac is working for the fleet"
-        case .stopping: "Moving this Mac's work to other machines."
+        case .stopping: "Saving this Mac's jobs so other machines can carry on."
         }
     }
 

@@ -237,9 +237,10 @@ workers build environments for waiting jobs ahead of time.
 A verified image (a wheel image or an isolated build, with its own Python)
 is built once per OS, architecture and platform. A worker that needs one
 it doesn't have asks the queue's file store for it. If no machine of its
-kind has published it, the worker records that it wants it and builds it
-itself. A worker that holds the image publishes it the next time it uses
-it, so an image moves only after another machine asks for it. The
+kind has published it, the worker adds its machine to the image's list of
+wants and builds it itself. A worker that holds the image, including one
+that asked for it before building it, publishes it the next time it uses
+it if another machine is on that list. The
 published archive is a tar of the image with its own path replaced by a
 placeholder, and the SHA-256 of that tar identifies the build. The
 publisher keeps the archive in its file cache, like any other upload, so

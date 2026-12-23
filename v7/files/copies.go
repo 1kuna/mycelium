@@ -978,7 +978,7 @@ func (s *Store) release(sha string) error {
 	if !s.index.confirmOwn(sha) {
 		return nil
 	}
-	if err := s.local.removeStored(sha); err != nil {
+	if err := s.removeStored(sha); err != nil {
 		s.index.keepOwn(sha)
 		return err
 	}

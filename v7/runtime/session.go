@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // procInfo is one row of the process table.
@@ -28,17 +30,16 @@ type procInfo struct {
 // before; on macOS it keeps the attempt's Seatbelt mark however briefly its
 // parents lived.
 type sessionGroup struct {
-	mu      sync.Mutex
-	sid     int
-	birth   string
-	reused  bool                              // the session number now belongs to a different leader
-	marked  func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
-	known   map[int]string                    // pid -> birth of members seen
-	cpu     map[int]float64
-	cpuGone float64     // CPU seconds of members that exited
-	unsure  int         // processes the last scan couldn't place: unready, or their mark unreadable
-	reaper  reaperState // Linux supervisor and its direct zombies in the last scan
-	done    bool        // observed empty after the leader exited: never scan again
+	mu     sync.Mutex
+	sid    int
+	birth  string
+	reused bool                              // the session number now belongs to a different leader
+	marked func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
+	known  map[int]string                    // pid -> birth of members seen
+	used   usageLedger
+	unsure int         // processes the last scan couldn't place: unready, or their mark unreadable
+	reaper reaperState // Linux supervisor and its direct zombies in the last scan
+	done   bool        // observed empty after the leader exited: never scan again
 
 	deliver func(int, string, syscall.Signal) error
 
@@ -47,7 +48,7 @@ type sessionGroup struct {
 }
 
 func newSessionGroup(sid int, marked func(pid int) (member, sure bool)) *sessionGroup {
-	return &sessionGroup{sid: sid, deliver: signalProcess, marked: marked, known: map[int]string{}, cpu: map[int]float64{}}
+	return &sessionGroup{sid: sid, deliver: signalProcess, marked: marked, known: map[int]string{}}
 }
 
 func (g *sessionGroup) id() string { return "session:" + strconv.Itoa(g.sid) }
@@ -317,36 +318,61 @@ func (g *sessionGroup) leaderAlone(pids []int, previous reaperState) bool {
 		(runtime.GOOS != "linux" || g.reaper.stopped && g.reaper == previous)
 }
 
-func (g *sessionGroup) memory() (uint64, float64, error) {
+func (g *sessionGroup) usage() (usage, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	pids, err := g.scan()
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
-	var total uint64
 	var failed error
-	seen := map[int]bool{}
+	now := map[int]usage{}
 	for _, pid := range pids {
-		bytes, cpu, err := procUsage(pid)
+		u, err := procUsage(pid)
 		if err != nil {
 			if err != syscall.ESRCH && failed == nil {
 				failed = err
 			}
 			continue
 		}
-		total += bytes
-		g.cpu[pid] = max(g.cpu[pid], cpu)
-		seen[pid] = true
+		now[pid] = u
 	}
-	var cpu float64
-	for pid, c := range g.cpu {
-		if seen[pid] {
-			cpu += c
-		} else {
-			g.cpuGone += c
-			delete(g.cpu, pid)
+	return g.used.total(now), failed
+}
+
+// usageLedger adds up a tree from its processes, keeping what the ones
+// that exited had used.
+type usageLedger struct {
+	live map[int]usage
+	gone usage
+}
+
+func (l *usageLedger) total(now map[int]usage) usage {
+	out := usage{}
+	for pid, u := range now {
+		u.cpu = max(u.cpu, l.live[pid].cpu)
+		now[pid] = u
+		out.ram += u.ram
+		out.spend(u)
+	}
+	for pid, u := range l.live {
+		if _, alive := now[pid]; !alive {
+			l.gone.spend(u)
 		}
 	}
-	return total, cpu + g.cpuGone, failed
+	l.live = now
+	out.spend(l.gone)
+	return out
+}
+
+// spend adds what u has used up. RAM is held, not used up.
+func (total *usage) spend(u usage) {
+	total.cpu += u.cpu
+	if u.disk != nil {
+		if total.disk == nil {
+			total.disk = &contract.DiskUse{}
+		}
+		total.disk.ReadBytes += u.disk.ReadBytes
+		total.disk.WriteBytes += u.disk.WriteBytes
+	}
 }

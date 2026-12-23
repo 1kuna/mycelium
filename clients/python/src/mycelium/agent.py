@@ -2,12 +2,13 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import sys
 import tempfile
 from uuid import uuid4
@@ -399,7 +400,46 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
     ]
 
 
-async def launch(args, home):
+@contextmanager
+def codex_home():
+    """Yield a private Codex home and the lock that marks it in use.
+
+    Codex refuses a home under the system temporary directory. A killed launcher
+    can't remove its own home, so each launch removes the unlocked ones first.
+    """
+    import fcntl  # Keep the module importable on other platforms.
+
+    parent = Path.home() / ".cache/myce/codex"
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    gate = os.open(parent, os.O_RDONLY)
+    try:
+        # Held until the new home is locked, so another launch can't sweep it.
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        for old in parent.iterdir():
+            try:
+                lock = os.open(old, os.O_RDONLY)
+            except FileNotFoundError:
+                continue  # its launcher just finished
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(old, ignore_errors=True)
+            except BlockingIOError:
+                pass
+            finally:
+                os.close(lock)
+        directory = tempfile.TemporaryDirectory(dir=parent)
+        lock = os.open(directory.name, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    finally:
+        os.close(gate)
+    try:
+        with directory:
+            yield Path(directory.name), lock
+    finally:
+        os.close(lock)
+
+
+async def launch(args, home, lock):
     try:
         origin, tls, key, bearer = caller_access(args.origin, args.cert, args.key)
     except (OSError, ValueError) as error:
@@ -457,8 +497,14 @@ async def launch(args, home):
                     cmd.extend(["exec", "--ephemeral", "--json"])
                 if args.prompt:
                     cmd.extend(["--", args.prompt])
-                process = await asyncio.create_subprocess_exec(*cmd, env=env)
-                return await process.wait()
+                # Codex shares the lock, so a home outlives a killed launcher only while in use.
+                process = await asyncio.create_subprocess_exec(*cmd, env=env, pass_fds=(lock,))
+                try:
+                    return await process.wait()
+                finally:
+                    if process.returncode is None:
+                        process.terminate()
+                        await process.wait()
         finally:
             await runner.cleanup()
 
@@ -485,8 +531,11 @@ def main():
         args.context = CONTEXT
     if args.context is not None and args.context < 1:
         parser.error("--context requires a positive integer")
-    with tempfile.TemporaryDirectory(prefix="myce-codex-", dir=Path.home()) as directory:
-        return asyncio.run(launch(args, Path(directory)))
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) is not signal.SIG_IGN:  # nohup
+            signal.signal(signum, lambda number, _: sys.exit(128 + number))
+    with codex_home() as (home, lock):
+        return asyncio.run(launch(args, home, lock))
 
 
 if __name__ == "__main__":

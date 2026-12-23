@@ -2895,6 +2895,24 @@
           "$ref": "#/$defs/BatchWork",
           "x-contract": "diagnostic"
         },
+        "beside": {
+          "description": "What everything else on the machine used while the latest measured attempt's command ran, averaged over the run.",
+          "properties": {
+            "cores": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "disk_bytes_per_second": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "cores"
+          ],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "cancellation": {
           "$ref": "#/$defs/Cancellation",
           "description": "Read-only cancellation acknowledgement after durable cancellation. Same aggregate release as cancel, including descendants; not_applicable explicitly settles never-attempted work without physical-release evidence.",
@@ -2983,6 +3001,37 @@
         },
         "diagnostic_code": {
           "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "disk": {
+          "description": "Physical disk traffic of the latest measured attempt's processes. Operations and stall time need a Linux worker with the I/O controller.",
+          "properties": {
+            "read_bytes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reads": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "stall_seconds": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "write_bytes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "writes": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "read_bytes",
+            "write_bytes"
+          ],
+          "type": "object",
           "x-contract": "diagnostic"
         },
         "eligible_hosts": {

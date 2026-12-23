@@ -198,7 +198,7 @@ cat detached/r.txt
 	}
 	out.Reset()
 	errOut.Reset()
-	code = Session(t.Context(), []string{"--workers", "1", "--storage", "single", "--", "sh", "-ec", `
+	code = Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
 mkdir input
 cat > adapter.yaml <<'YAML'
 project: example
@@ -217,9 +217,8 @@ myce status "$job" --json > finished.json
 myce result "$job" --out verified
 cat verified/r.txt
 `}, nil, &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "Simulated storage domains · single") ||
-		!strings.Contains(out.String(), "kept\n") || strings.Count(errOut.String(), "One copy · no failover") < 3 {
-		t.Fatalf("single-copy run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "kept\n") {
+		t.Fatalf("adapter run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
 	}
 	body, err := os.ReadFile("finished.json")
 	if err != nil {

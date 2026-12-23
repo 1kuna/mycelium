@@ -145,7 +145,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores, s.Background)
+	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores)
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}
@@ -381,7 +381,7 @@ func (p *windowsProcess) Kill() error {
 }
 
 func (p *windowsProcess) Freeze() error   { return windows.ERROR_NOT_SUPPORTED }
-func (p *windowsProcess) Thaw(bool) error { return windows.ERROR_NOT_SUPPORTED }
+func (p *windowsProcess) Thaw(bool) error { return nil } // every job already runs below normal priority
 
 func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	p.mu.Lock()

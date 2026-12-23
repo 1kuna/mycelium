@@ -105,6 +105,8 @@ type Job struct {
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
 	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
+	Disk            *DiskUse         `json:"disk,omitempty"`
+	Beside          *Load            `json:"beside,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
 	FilesExpired    bool             `json:"files_expired,omitempty"`

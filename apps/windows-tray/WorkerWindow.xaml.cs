@@ -23,6 +23,7 @@ public partial class WorkerWindow : Window
     private Process? worker;
     private bool busy;
     private bool stopping;
+    private bool stoppingNow;
     private bool quitting;
 
     public WorkerWindow()
@@ -70,7 +71,10 @@ public partial class WorkerWindow : Window
     {
         quitting = true;
         if (worker != null)
-            RequestOff();
+        {
+            if (!stopping)
+                RequestOff();
+        }
         else if (!busy)
             Application.Current.Shutdown();
         else
@@ -136,10 +140,10 @@ public partial class WorkerWindow : Window
         StorageDrive.IsEnabled = !busy;
         MoveButton.IsEnabled = !busy && worker == null;
         RetryButton.IsEnabled = !busy && worker == null;
-        ToggleButton.IsEnabled = !busy && !stopping;
+        ToggleButton.IsEnabled = !busy && !stoppingNow;
         trayToggle.Enabled = Controls.Visibility == Visibility.Visible && ToggleButton.IsEnabled;
-        trayToggle.Text = worker == null ? "Turn On" : "Turn Off";
-        ToggleButton.Content = worker == null ? "Turn _On" : "Turn _Off";
+        trayToggle.Text = worker == null ? "Turn On" : stopping ? "Stop now" : "Turn Off";
+        ToggleButton.Content = worker == null ? "Turn _On" : stopping ? "_Stop now" : "Turn _Off";
     }
 
     private sealed record StorageOption(string Root, long Free, string Label);
@@ -287,7 +291,7 @@ public partial class WorkerWindow : Window
 
     private async void Switch()
     {
-        if (busy || stopping)
+        if (busy)
             return;
         if (worker != null)
         {
@@ -317,7 +321,7 @@ public partial class WorkerWindow : Window
         finally
         {
             worker = null;
-            stopping = false;
+            stopping = stoppingNow = false;
             SetState(detail.Length == 0 ? "Off" : "Worker stopped", detail);
             if (quitting && detail.Length == 0)
                 Application.Current.Shutdown();
@@ -329,13 +333,18 @@ public partial class WorkerWindow : Window
         }
     }
 
+    /// The first press switches Off and lets jobs save. The next stops them now.
     private void RequestOff()
     {
-        if (worker == null || stopping)
+        if (worker == null || stoppingNow)
             return;
+        stoppingNow = stopping;
         stopping = true;
-        SetState("Switching Off", "Waiting for the fleet to release local jobs before stopping WSL2.");
-        worker.StandardInput.Close();
+        SetState(stoppingNow ? "Stopping" : "Switching off",
+            stoppingNow ? "Jobs restart elsewhere from their last save."
+                : "Saving this PC's jobs so other machines can carry on.");
+        worker.StandardInput.WriteLine("off");
+        worker.StandardInput.Flush();
     }
 
     private static async Task<string> LastError(Process proc)
