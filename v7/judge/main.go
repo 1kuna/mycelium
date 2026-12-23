@@ -19,7 +19,7 @@ func main() {
 	fleet := flag.String("fleet", "", "machines for the week (json)")
 	world := flag.String("world", "", "a random world instead: laptop, odd, one, two, three, five, attach, leave, churn")
 	seed := flag.Uint64("seed", 1, "seed for a random world")
-	on := flag.String("forms", "", "muscles switched on: unpin,share,sharexpu,anycpu,guest,anygpu,move,pause")
+	on := flag.String("forms", "", "muscles switched on: unpin,share,sharexpu,anycpu,guest,anygpu,move,pause; proven spares rebuilt forms their trials")
 	slow := flag.String("slow", "anygpu=2,guest=1.3,anycpu=1", "each muscle's run time against the job's own form")
 	cold := flag.String("cold", "anygpu=60,guest=55,anycpu=55", "each muscle's one-off seconds")
 	unport := flag.Float64("unportable", 0, "share of GPU work whose rebuilt form never gives the right answer")
@@ -50,6 +50,9 @@ func main() {
 			j.Run *= math.Exp(.03 * nudge.NormFloat64())
 		}
 		forms(j, set, pairs(*slow), pairs(*cold))
+		for i := range j.Forms {
+			j.Forms[i].Check = j.Forms[i].Check && !set["proven"]
+		}
 	}
 	if *trace >= 0 {
 		w.Trace = func(now float64, s contract.Snapshot, p contract.Plan) {

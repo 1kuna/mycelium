@@ -72,6 +72,10 @@ func seamAttempt(s *sim, r *run, a *contract.RunningAttempt) {
 }
 
 func seamEstimate(s *sim, j *state, fi int, e *contract.Estimate) {
+	if s.w.On["proven"] {
+		e.Shown = true
+		return
+	}
 	if !j.Forms[fi].Check {
 		return
 	}

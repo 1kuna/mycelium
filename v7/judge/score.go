@@ -176,6 +176,9 @@ func (s *sim) finish() {
 		c.Jobs = append(c.Jobs, [2]float64{j.waited, float64(j.tries)})
 		if j.Class == "production" && j.first >= 0 {
 			c.Production = append(c.Production, j.first-j.readyAt)
+			if s.w.Stops && j.first-j.readyAt > 600 {
+				fmt.Printf("production %s ready at %.2f h waited %.0f s, own form %v\n", j.id, j.readyAt/3600, j.first-j.readyAt, j.Forms[0].Target)
+			}
 		}
 	}
 	slices.Sort(c.Production)
