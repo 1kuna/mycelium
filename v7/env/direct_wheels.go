@@ -67,17 +67,19 @@ type wheelServer struct {
 	cache    *Cache
 	project  string
 	unsized  uint64
+	admit    func(archive *os.File, size int64) error
 }
 
 // serveWheels starts a broker for plan. A caller whose disk reservation
 // covers the downloads passes zero for unsized. Otherwise each download
 // reserves its own size, or unsized bytes when the server omits the length.
-func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, unsized uint64, plan wheelPlan) ([]byte, *wheelServer, error) {
+// The installer gets an archive only once admit accepts it, if there is one.
+func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, unsized uint64, plan wheelPlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
-	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c, project: project, unsized: unsized}
+	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c, project: project, unsized: unsized, admit: admit}
 	add := func(wheel directWheel) string {
 		path := "/" + rand.Text() + "/" + wheel.filename
 		w.wheels[path] = &servedWheel{wheel: wheel}
@@ -186,6 +188,12 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 	c.inUse[held]++
 	c.mu.Unlock()
 	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.unsized))
+	if entry.err == nil && w.admit != nil {
+		if err := w.admit(entry.file, entry.size); err != nil {
+			_ = entry.file.Close()
+			entry.file, entry.err = nil, err
+		}
+	}
 	entry.held = entry.err == nil
 	if !entry.held {
 		c.Release(held)

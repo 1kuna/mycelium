@@ -294,7 +294,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", 0, plan)
+	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", 0, plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

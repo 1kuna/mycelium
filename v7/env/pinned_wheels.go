@@ -1,6 +1,7 @@
 package env
 
 import (
+	"archive/zip"
 	"cmp"
 	"context"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -20,10 +20,10 @@ import (
 
 var authoredHash = regexp.MustCompile(`--hash=sha256:([a-fA-F0-9]{64})`)
 
-// pinnedInstall is one requirements.txt installation into a clean venv.
+// pinnedInstall is one installation of pinned wheels into a clean venv.
 type pinnedInstall struct {
 	recipe  contract.EnvironmentRecipe
-	dir     string // holds requirements.txt, the installer's working directory
+	dir     string // holds the lock file, the installer's working directory
 	scratch string // worker-owned, on the wheel cache's volume
 	python  string
 	env     map[string]string
@@ -31,7 +31,7 @@ type pinnedInstall struct {
 	unsized uint64 // bytes to reserve for a wheel of unknown length
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
-	expect  func(bytes uint64) error // makes room for an install of this size; nil when nothing bounds it
+	admit   func(archive *os.File, size int64) error // reserves what a verified archive unpacks to before uv gets it
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -43,12 +43,13 @@ type pinnedInstall struct {
 //
 // It reports false with no error when uv should install directly: for a
 // source build, another registry, no room to keep the archives or a wheel
-// the registry refused. The venv is still clean then.
+// the registry refused. The venv is still clean then. With admit, a machine
+// with no room is an error instead.
 func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pinnedInstall) (bool, error) {
 	r := in.recipe
 	raw := string(r.Files["requirements.txt"])
-	// An attempt-owned cache is deleted with its attempt.
-	if req.AttemptOnly || c.measurements != nil || len(r.Files) != 1 || !registryRequirements(raw, false) {
+	locked := in.admit != nil && len(r.Files["uv.lock"]) != 0
+	if !c.keepsWheels(req) || !locked && (len(r.Files) != 1 || !registryRequirements(raw, false)) {
 		return false, nil
 	}
 	direct := func(reason string) (bool, error) {
@@ -59,7 +60,9 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	defer os.Remove(planFile)
 	compile := []string{"pip", "compile", "--no-build", "--no-deps", "--python", in.python,
 		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"}
-	if r.PublicPackages {
+	if locked {
+		compile = []string{"export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", wheelPlanFile, "-o", wheelPlanFile}
+	} else if r.PublicPackages {
 		compile = append(compile, "--no-config")
 	}
 	if err := in.run(in.env, compile...); err != nil {
@@ -72,18 +75,12 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
 	}
-	if in.expect != nil {
-		// uv's plan names the size of each wheel, which the pins did not.
-		if err := in.expect(plan.installBytes()); err != nil && !errors.Is(err, files.ErrNoRoom) {
-			return false, err
-		}
-	}
-	wheels := cmp.Or(c.public, c)
+	wheels := cmp.Or(c.public, c.sharedWheels, c)
 	wheels.mu.Lock()
 	wheels.inUse[r.Key]++ // keeps the record of which wheels this recipe used
 	wheels.mu.Unlock()
 	defer wheels.Release(r.Key)
-	lock, server, err := wheels.serveWheels(ctx, in.scratch, r.Key, "", in.unsized, plan)
+	lock, server, err := wheels.serveWheels(ctx, in.scratch, r.Key, "", in.unsized, plan, in.admit)
 	if err != nil {
 		return false, err
 	}
@@ -101,37 +98,50 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if in.cache != "" {
 		env["UV_CACHE_DIR"] = in.cache
 	}
+	sync := []string{"pip", "sync", "--python", in.python, "--no-config", "--no-build", "--no-index", "--require-hashes", wheelPlanFile}
+	if locked {
+		// A lock can name packages with no wheel for this machine.
+		if err := in.run(env, append(sync, "--dry-run")...); err != nil {
+			if ctx.Err() != nil || !IsInstallerExit(err) {
+				return false, err
+			}
+			return direct("a locked package has no wheel for this machine")
+		}
+	}
 	fmt.Fprintf(in.logs, "environment %s: installing verified wheels\n", short(r.Key))
-	err = in.run(env, "pip", "sync", "--python", in.python, "--no-config", "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
+	err = in.run(env, sync...)
 	if err == nil {
 		return true, nil
 	}
-	if failure := server.close(); failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
+	failure := server.close()
+	if in.admit != nil && errors.Is(failure, files.ErrNoRoom) {
+		return false, failure
+	}
+	if failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
 		return false, err
 	}
 	return direct("the worker could not keep a wheel this install needs")
 }
 
-// installBytes estimates the room installing p takes on this machine: for each
-// package, its largest wheel that could run here.
-func (p wheelPlan) installBytes() uint64 {
-	var archives uint64
-	for _, pkg := range p.packages {
-		var largest int64
-		for _, candidate := range wheelCandidates(pkg) {
-			artifact, _ := candidate.(map[string]any)
-			address, _ := artifact["url"].(string)
-			size, _ := artifact["size"].(int64)
-			platforms := wheelPlatforms(address)
-			if len(platforms) == 0 || slices.ContainsFunc(platforms, func(t contract.ExecutionTarget) bool {
-				return t.OS == runtime.GOOS && (t.Arch == "" || t.Arch == runtime.GOARCH)
-			}) {
-				largest = max(largest, size)
-			}
-		}
-		archives = contract.AddBytes(archives, uint64(largest))
+// keepsWheels is false for an attempt-owned cache, which is deleted with its
+// attempt.
+func (c *Cache) keepsWheels(req contract.EnvRequest) bool {
+	return !req.AttemptOnly && c.measurements == nil
+}
+
+// unpackedBytes is the most disk uv can take to install a wheel: the archive,
+// which uv saves first if it can't unpack the stream, and every file in it
+// with allocation and metadata overhead.
+func unpackedBytes(archive *os.File, size int64) (uint64, error) {
+	wheel, err := zip.NewReader(archive, size)
+	if err != nil {
+		return 0, err
 	}
-	return stagingForArchives(archives)
+	total := uint64(size)
+	for _, file := range wheel.File {
+		total = contract.AddBytes(total, allocationBytes(file.UncompressedSize64))
+	}
+	return total, nil
 }
 
 // readPinnedPlan parses uv's plan and drops every candidate the author's
