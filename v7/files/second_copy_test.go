@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,6 +63,16 @@ func copyAll(t *testing.T, c *ColdTier) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func scanNow(t *testing.T, c *ColdTier) error {
+	t.Helper()
+	root, err := c.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	return c.scan(t.Context(), root, noPause)
 }
 
 func counts(t *testing.T, c *ColdTier) contract.FileCopyCounts {
@@ -159,6 +170,100 @@ func TestUnreadableLocalFileDoesNotStopTheRest(t *testing.T) {
 	}
 }
 
+// A folder nobody can read or write, on either disk, or a queue disk gone
+// read-only costs only what it holds.
+func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("folder modes don't bind this user")
+	}
+	shard := func(root string, ref contract.FileRef) string { return filepath.Dir(blobPath(root, ref.SHA256)) }
+	for _, tc := range []struct {
+		name   string
+		broken func(hot, share string, victim contract.FileRef) string
+		mode   os.FileMode
+		lost   bool // the victim can't be copied
+	}{
+		{"read-only store", func(hot, _ string, _ contract.FileRef) string { return hot }, 0o500, false},
+		{"local shard", func(hot, _ string, v contract.FileRef) string { return shard(hot, v) }, 0, true},
+		{"local shard not listed", func(hot, _ string, v contract.FileRef) string { return shard(hot, v) }, 0o300, false},
+		{"local blobs not listed", func(hot, _ string, _ contract.FileRef) string { return filepath.Join(hot, "blobs") }, 0o300, false},
+		{"local wheels", func(hot, _ string, _ contract.FileRef) string { return filepath.Join(hot, wheelsFolder) }, 0, false},
+		{"share's shard", func(_, share string, v contract.FileRef) string { return shard(share, v) }, 0, true},
+		{"share's shard read-only", func(_, share string, v contract.FileRef) string { return shard(share, v) }, 0o500, true},
+		{"share's wheels", func(_, share string, _ contract.FileRef) string { return filepath.Join(share, wheelsFolder) }, 0, false},
+		{"share's tmp", func(_, share string, _ contract.FileRef) string { return filepath.Join(share, "tmp") }, 0, false},
+	} {
+		for _, pressure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, pressure %v", tc.name, pressure), func(t *testing.T) {
+				s, c, _, clock := secondCopies(t)
+				var refs []contract.FileRef
+				for i := range 6 {
+					refs = append(refs, store(t, s, fmt.Sprintf("accepted file %d", i)))
+				}
+				victim, rest := refs[0], refs[1:]
+				broken := tc.broken(s.root, c.path, victim)
+				if err := os.MkdirAll(broken, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var folders []string
+				if tc.name == "read-only store" { // every folder of it
+					if err := filepath.WalkDir(broken, func(path string, d fs.DirEntry, err error) error {
+						if err == nil && d.IsDir() {
+							folders = append(folders, path)
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					folders = []string{broken}
+				}
+				for _, folder := range folders {
+					if err := os.Chmod(folder, tc.mode); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(folder, 0o700) })
+				}
+				if pressure {
+					forceCold(s)
+				}
+				var starts, reads int
+				disk, verify := c.disk, c.verify
+				c.disk = func(root *os.Root) (uint64, uint64, error) { starts++; return disk(root) }
+				c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+					reads++
+					return verify(root, path, ref, ctx, t)
+				}
+				for range 20 {
+					copyAll(t, c)
+					clock.Advance(time.Minute)
+				}
+				for _, ref := range rest {
+					if got, err := os.ReadFile(blobPath(c.path, ref.SHA256)); err != nil || refOf(got) != ref {
+						t.Errorf("no second copy of an unharmed file: %q, %v", got, err)
+					}
+				}
+				if starts > len(refs)+1 || reads != 0 { // one may go before the first scan
+					t.Errorf("%d copies started and %d read back in twenty minutes", starts, reads)
+				}
+				h := c.Health()
+				if tc.lost && (h.State != "waiting" || h.Counts.OneCopy+h.Counts.NoCopy != 1) || !tc.lost && h.Counts.OneCopy != 0 {
+					t.Errorf("health: %+v %+v", h, h.Counts)
+				}
+				if tc.name == "read-only store" {
+					for range 40 { // copies age, and none can replace the local file
+						clock.Advance(time.Minute)
+						copyAll(t, c)
+					}
+					if reads != 0 {
+						t.Errorf("read %d copies back for local files that can't be removed", reads)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 	s, c, index, _ := secondCopies(t)
 	fine, rotten := store(t, s, "fine"), store(t, s, "good bytes")
@@ -167,7 +272,7 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 	writeFile(t, blobPath(c.path, fine.SHA256), []byte("fine"))
 	writeFile(t, blobPath(c.path, rotten.SHA256), []byte("GOOD bytes"))
 	writeFile(t, blobPath(c.path, lost.SHA256), []byte("ONLY here"))
-	if err := c.scan(t.Context(), noPause); err != nil {
+	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
 	if n := counts(t, c); n.Unchecked != 3 || n.OneCopy != 3 {
@@ -376,7 +481,7 @@ func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
 }
 
 func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
-	s, c, index, _ := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	kept := refOf([]byte("stored after the backup"))
 	writeFile(t, blobPath(c.path, kept.SHA256), []byte("stored after the backup"))
 	writeFile(t, s.gonePath(kept.SHA256), nil) // it had expired once before
@@ -385,7 +490,37 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	index.owed[owed.SHA256] = true
 	damaged := refOf([]byte("whole"))
 	writeFile(t, blobPath(c.path, damaged.SHA256), []byte("hole"))
-	copyAll(t, c)
+	// A file too big for the share waits, and a queue without a leader
+	// refuses the row at first. Neither hides what still needs a row.
+	big := store(t, s, strings.Repeat("too big for the share", 10))
+	c.disk = func(*os.Root) (uint64, uint64, error) { return 200, 10000, nil }
+	accept, reads, verify := s.stored, 0, c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+		if ref == kept {
+			reads++
+		}
+		return verify(root, path, ref, ctx, t)
+	}
+	s.stored = func(contract.FileRef) error { return errors.New("no leader") }
+	for range 3 {
+		copyAll(t, c)
+		if h := c.Health(); h.State != "waiting" || h.Counts.Unindexed == 0 {
+			t.Fatalf("health hid a file without a row: %+v %+v", h, h.Counts)
+		}
+		clock.Advance(time.Minute)
+	}
+	s.stored = accept
+	for range 3 {
+		copyAll(t, c)
+		clock.Advance(time.Minute)
+	}
+	if h := c.Health(); h.State != "waiting" || h.Counts.Unindexed != 0 || h.Counts.QueueDiskOnly != 1 || reads != 1 {
+		t.Fatalf("read back %d times: %+v %+v", reads, h, h.Counts)
+	}
+	if err := s.Remove(t.Context(), big); err != nil {
+		t.Fatal(err)
+	}
+	index.coldInventory = slices.DeleteFunc(index.coldInventory, func(ref contract.FileRef) bool { return ref == big })
 	readBlob(t, s, kept, "stored after the backup")
 	if len(index.coldInventory) != 1 || index.coldInventory[0] != kept {
 		t.Fatalf("indexed %+v, want only %+v", index.coldInventory, kept)
@@ -409,7 +544,7 @@ func TestFileLandingDuringAScanIsCounted(t *testing.T) {
 	store(t, s, "before")
 	var during contract.FileRef
 	c.index = landingIndex{index, func() { during = store(t, s, "during") }}
-	if err := c.scan(t.Context(), noPause); err != nil {
+	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
 	c.index = index
@@ -548,9 +683,11 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		time.Sleep(time.Duration(rand.IntN(20*(round+1))) * time.Millisecond)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		if _, err := os.Stat(filepath.Join(root, "nas", "tmp", "cold-tier.partial")); err == nil {
-			partials++
+		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+		if err != nil {
+			t.Fatal(err)
 		}
+		partials += len(left)
 		unlinked = 0
 		for i := range files {
 			data := killFile(i, size)

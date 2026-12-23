@@ -134,3 +134,6 @@ func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 	free, total, err = Usage(id)
 	return id, free, total, err
 }
+
+// Writable can't be told from the directory alone on Windows.
+func Writable(string) error { return nil }

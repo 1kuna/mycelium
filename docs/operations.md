@@ -737,9 +737,14 @@ A file the queue finds on the share counts as a copy only after the queue has
 read it back once and its SHA-256 matched. A damaged one is made again from
 the local file. This reading comes after all copying, and new files are copied
 in between. The results are kept in `file-store.checked` beside the database,
-so a restart doesn't read everything again. A file that can't be read or
-written is skipped until the next hourly comparison and doesn't hold up the
-others.
+so a restart doesn't read everything again.
+
+A file that can't be read or written is set aside until the next hourly
+comparison. A folder that can't be listed, a record that can't be saved or a
+queue disk gone read-only doesn't hold up the other files either. Copying
+stops only while the share is gone, `file-store.pause` exists or the queue is
+stopping. `myce health` shows `waiting` with a reason until nothing is left
+over.
 
 `myce health` reports the state on its `File copies` line, and
 `myce health --json` under `file_copies`:
@@ -756,7 +761,8 @@ others.
 - `no_copy` counts files the index names that have no good copy anywhere.
 - `unreadable` counts files the queue's disk couldn't read back. They are
   skipped, logged and tried again every hour.
-- `unindexed` counts files on the share that the index doesn't name yet.
+- `unindexed` counts files on the share that the index doesn't name yet. A
+  file whose row the queue refused is tried again every minute.
 
 Copying runs at idle I/O priority on Linux and rests after each MiB for as
 long as that MiB took to reach the share's storage, so it slows down when the
@@ -805,7 +811,9 @@ reads or cleans that folder any more. Each file in it is a duplicate of one in
 the store. After the first `myce health` that shows `queue_disk_only` at zero,
 delete the folder by hand. Delete mirrored checkpoints that older versions
 left directly under the checkpoint root only after checking they aren't a
-project's own data. `nas_root` still serves shared inputs.
+project's own data. `nas_root` still serves shared inputs. If
+`tmp/cold-tier.partial` is left in the store's folder on the share, delete it
+too: unfinished copies are now kept beside the file they become.
 
 Stage a candidate separately and validate it with the release binary
 before installing it and before any queue restart or release approval:

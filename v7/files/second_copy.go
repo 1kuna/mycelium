@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"iter"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,11 +68,12 @@ func (f storedFile) open(root string) (*os.File, os.FileInfo, error) {
 
 // fileCopies is where one file's bytes are.
 type fileCopies struct {
-	file   storedFile
-	hot    bool
-	bad    bool // the local copy could not be read back
-	cold   *coldCopy
-	rotten fs.FileInfo // the share's file failed its check and needs replacing
+	file    storedFile
+	hot     bool
+	bad     bool // the local copy could not be read back
+	refused bool // the share or the disk failed this file; the next scan tries it again
+	cold    *coldCopy
+	rotten  fs.FileInfo // the share's file failed its check and needs replacing
 }
 
 func (f fileCopies) hotGood() bool  { return f.hot && !f.bad }
@@ -91,6 +94,7 @@ type copyList struct {
 	held      []storedFile       // no room or busy: tried again next minute
 	unchecked []storedFile       // found on the share: read back once, after all copying
 	unindexed []contract.FileRef // on the share under no index row
+	rowless   []contract.FileRef // the same, after a try at giving them one failed
 
 	scanned    bool
 	state      string
@@ -98,9 +102,15 @@ type copyList struct {
 	lastCopied time.Time
 
 	// The driver's own, used by one goroutine.
-	nextScan, nextDemote time.Time
-	skipped              bool // the share refused some file since the last scan
+	nextScan, nextMinute time.Time
 	proven               provenCopies
+
+	// Why files wait, for health. A trouble never ends a pass.
+	scanTrouble, roomTrouble error
+	floor                    *nasFloorError // the share's, until next minute
+	indexBusy                bool           // the index refused a row, until next minute
+	refusals                 int            // files set aside since the last scan
+	partial                  bool           // the last scan could not list some folder
 }
 
 func (l *copyList) entry(file storedFile) *fileCopies {
@@ -165,7 +175,7 @@ func (l *copyList) expired(sha string) {
 	again := f != nil && f.hot
 	if f != nil {
 		f = l.entry(f.file)
-		f.cold, f.rotten = nil, nil
+		f.cold, f.rotten, f.refused = nil, nil, false
 		if !again {
 			delete(l.files, sha)
 		}
@@ -205,35 +215,33 @@ func (l *copyList) doubled() iter.Seq[coldCopy] {
 	}
 }
 
-// skip reports an error that belongs to this one file, on either disk. The
-// others go on, and the next scan tries it again.
-func (l *copyList) skip(file storedFile, err error) bool {
+// refuse sets one file aside until the next scan, on whichever disk it
+// failed. A local copy that can't be read stops counting as one.
+func (l *copyList) refuse(file storedFile, err error) {
+	if l.refusals++; l.refusals <= loggedRefusals {
+		log.Printf("queue: set %s aside until the next comparison: %v", file.key(), err)
+	}
 	var source sourceError
-	var entry entryError
-	switch {
-	case errors.As(err, &source):
-		log.Printf("queue: could not read the local copy of %s for its second copy: %v", file.key(), err)
-		l.change(file.key(), func(f *fileCopies) { f.bad = true })
-	case errors.As(err, &entry):
-		log.Printf("queue: skipped the share's copy of %s: %v", file.key(), err)
-		l.skipped = true
-	default:
+	bad := errors.As(err, &source)
+	l.change(file.key(), func(f *fileCopies) { f.refused, f.bad = true, f.bad || bad })
+}
+
+// loggedRefusals keeps a share that refuses everything out of the log.
+const loggedRefusals = 20
+
+// ends reports whether err may end the pass: the queue is stopping or
+// paused, or the share is gone. Every other failure costs only the file,
+// folder or record it happened to, and the pass goes on with the rest.
+func (c *ColdTier) ends(ctx context.Context, root *os.Root, err error) bool {
+	if err == nil {
 		return false
 	}
-	return true
+	return ctx.Err() != nil || errors.Is(err, errColdPaused) || errors.Is(err, errShareGone) || c.checkVolume(root) != nil
 }
 
-// entryError is one name on the share that fails while the share works.
-type entryError struct{ error }
-
-func (e entryError) Unwrap() error { return e.error }
-
-func (c *ColdTier) entryError(root *os.Root, err error) error {
-	if err == nil || c.checkVolume(root) != nil {
-		return err
-	}
-	return entryError{err}
-}
+// errShareGone marks a share that failed its check, which may pass again by
+// the time the error is looked at.
+var errShareGone = errors.New("the share is unavailable")
 
 func (l *copyList) report(state string, err error) {
 	l.mu.Lock()
@@ -247,47 +255,58 @@ func (l *copyList) report(state string, err error) {
 // copyReason keeps private paths out of health. The log has the cause.
 func copyReason(err error) string {
 	var floor *nasFloorError
-	if errors.As(err, &floor) {
+	switch {
+	case errors.As(err, &floor):
 		return floor.Error()
+	case errors.Is(err, errShareGone):
+		return "the share is unavailable, see queue log"
 	}
-	return "the share or the file index is unavailable, see queue log"
+	return "some files could not be read, copied or indexed, see queue log"
 }
 
 // pass makes room if the local disk is short and copies what the share
 // lacks, then spends one step on files already there. It reports whether
-// more work is ready at once.
+// more work is ready at once. Only ends can cut it short.
 func (c *ColdTier) pass(ctx context.Context, paused func() bool) (bool, error) {
 	l := &c.copies
-	if err := c.makeRoom(ctx, paused); err != nil {
-		return false, err
-	}
-	if now := c.clock.Now(); !now.Before(l.nextScan) {
-		if err := c.scan(ctx, paused); err != nil {
-			return false, err
-		}
-		l.nextScan = now.Add(scanEvery)
-	}
 	root, err := c.openShare()
 	if err != nil {
 		return false, err
 	}
 	defer root.Close()
+	if err := c.eachMinute(ctx, root, paused); err != nil {
+		return false, err
+	}
+	if now := c.clock.Now(); !now.Before(l.nextScan) {
+		l.scanTrouble = c.scan(ctx, root, paused)
+		l.nextScan = now.Add(scanEvery)
+		if c.ends(ctx, root, l.scanTrouble) {
+			l.nextScan = time.Time{}
+			return false, l.scanTrouble
+		}
+		if l.scanTrouble != nil {
+			log.Printf("queue: could not compare the index with both disks, copying what is known: %v", l.scanTrouble)
+			l.nextScan = now.Add(time.Minute)
+		}
+	}
 	if err := c.copyMissing(ctx, root, paused); err != nil {
 		return false, err
 	}
-	switch file, found := c.nextUnchecked(); {
-	case len(l.unindexed) > 0:
-		if found {
-			l.unchecked = append(l.unchecked, file)
-		}
+	if len(l.unindexed) > 0 && !l.indexBusy {
 		return true, c.adoptNext(ctx, root, paused)
-	case found:
+	}
+	if file, found := c.nextUnchecked(); found {
 		return true, c.checkCopy(ctx, root, file, paused)
 	}
-	switch {
-	case l.held != nil: // a hold keeps its reason
-	case l.skipped:
-		l.report("waiting", errors.New("the share refused a file"))
+	switch trouble := cmp.Or(l.scanTrouble, l.roomTrouble); {
+	case trouble != nil:
+		l.report("waiting", trouble)
+	case l.floor != nil:
+		l.report("waiting", l.floor)
+	case l.refusals > 0 || l.partial || len(l.unindexed)+len(l.rowless) > 0:
+		l.report("waiting", errors.New("some files failed"))
+	case len(l.held) > 0:
+		l.report("copying", nil) // settles next minute
 	default:
 		l.report("ready", nil)
 	}
@@ -300,34 +319,57 @@ func (c *ColdTier) openShare() (*os.Root, error) {
 	root, err := c.open()
 	if err != nil {
 		c.copies.nextScan = time.Time{}
+		return nil, fmt.Errorf("%w: %w", errShareGone, err)
 	}
-	return root, err
+	return root, nil
 }
 
-func (c *ColdTier) makeRoom(ctx context.Context, paused func() bool) error {
+// eachMinute lines up what was put off and makes local room.
+func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
 	now := c.clock.Now()
-	if now.Before(l.nextDemote) {
+	if now.Before(l.nextMinute) {
 		return nil
 	}
-	l.nextDemote = now.Add(time.Minute)
+	l.nextMinute = now.Add(time.Minute)
+	l.floor, l.indexBusy = nil, false
 	l.mu.Lock()
 	l.backlog, l.held = append(l.held, l.backlog...), nil
+	if !c.restoring.Load() {
+		// Those not read back whole yet wait for the scan.
+		l.rowless = slices.DeleteFunc(l.rowless, func(ref contract.FileRef) bool {
+			if l.proven.seen[ref.SHA256] == "" {
+				return false
+			}
+			l.unindexed = append(l.unindexed, ref)
+			return true
+		})
+	}
 	l.mu.Unlock()
 	count, bytes, err := c.demote(ctx, paused)
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
-	return err
+	if c.ends(ctx, root, err) {
+		return err
+	}
+	if l.roomTrouble = err; err != nil {
+		log.Printf("queue: could not make local room, trying again in a minute: %v", err)
+	}
+	return nil
 }
 
 // copyMissing gives every file without a copy one, making room on time in
 // between: room for uploads comes before a backlog that can take hours.
+// It returns only errors that end the pass.
 func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
 	for {
-		if err := c.makeRoom(ctx, paused); err != nil {
+		if err := c.eachMinute(ctx, root, paused); err != nil {
 			return err
+		}
+		if l.floor != nil && l.floor.atFloor() {
+			return nil // no file fits
 		}
 		file, ok := c.nextMissing()
 		if !ok {
@@ -336,20 +378,22 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 		l.report("copying", nil)
 		if err := ctx.Err(); err != nil || paused() {
 			l.hold(file)
-			return errors.Join(err, errColdPaused)
+			return cmp.Or(err, errColdPaused)
 		}
 		prepared, err := c.saveOne(ctx, root, file, paused)
 		var floor *nasFloorError
 		switch {
-		case prepared, l.skip(file, err):
-		case errors.As(err, &floor) && !floor.atFloor():
+		case prepared:
+		case c.ends(ctx, root, err):
+			l.hold(file)
+			return err
+		case errors.As(err, &floor):
+			l.floor = floor
 			l.hold(file) // a smaller file may still fit
-			l.report("waiting", err)
+		case err != nil:
+			l.refuse(file, err)
 		default:
-			l.hold(file) // with no error it expired or changed, which next minute settles
-			if err != nil {
-				return err
-			}
+			l.hold(file) // it expired or changed, which next minute settles
 		}
 	}
 }
@@ -384,7 +428,7 @@ func (c *ColdTier) shared(root *os.Root, file storedFile) (fs.FileInfo, error) {
 		err = errors.New("not a regular file")
 	}
 	if err != nil {
-		return nil, c.entryError(root, err)
+		return nil, err
 	}
 	return info, nil
 }
@@ -420,7 +464,7 @@ func (c *ColdTier) nextMissing() (storedFile, bool) {
 			l.mu.Unlock()
 		}
 	}
-	return l.next(func(f *fileCopies) bool { return f.hotGood() && f.cold == nil }, &l.urgent, &l.fresh, &l.backlog)
+	return l.next(func(f *fileCopies) bool { return f.hotGood() && !f.refused && f.cold == nil }, &l.urgent, &l.fresh, &l.backlog)
 }
 
 // nextUnchecked picks a copy that was found rather than made here, or a
@@ -503,10 +547,10 @@ func (c *ColdTier) checkCopy(ctx context.Context, root *os.Root, file storedFile
 			}
 		})
 		if file.wheel != "" && !l.get(file.key()).hot {
-			return c.returnWheel(ctx, root, file)
+			c.returnWheel(ctx, root, file)
 		}
 		return nil
-	case err != nil && !missing(err) && c.checkVolume(root) != nil:
+	case !missing(err) && c.ends(ctx, root, err):
 		return err
 	case err != nil && !missing(err):
 		log.Printf("queue: the share's copy of %s is bad: %v", file.key(), err)
@@ -518,32 +562,23 @@ func (c *ColdTier) checkCopy(ctx context.Context, root *os.Root, file storedFile
 	return nil
 }
 
-// returnWheel puts a wheel the queue's disk lost back on it.
-func (c *ColdTier) returnWheel(ctx context.Context, root *os.Root, file storedFile) error {
+// returnWheel puts a wheel the queue's disk lost back on it. Until that
+// works it is read from the share.
+func (c *ColdTier) returnWheel(ctx context.Context, root *os.Root, file storedFile) {
 	src, err := root.Open(file.path())
-	if err != nil {
-		return err
+	if err == nil {
+		defer src.Close()
+		err = c.hot.putProjectWheel(ctx, c.budget.reader(ctx, src), filepath.Join(c.hot.root, file.wheel), file.FileRef)
 	}
-	defer src.Close()
-	if err := c.hot.putProjectWheel(ctx, c.budget.reader(ctx, src), filepath.Join(c.hot.root, file.wheel), file.FileRef); err != nil {
+	if err != nil {
 		log.Printf("queue: could not bring %s back from the share yet: %v", file.wheel, err)
 	}
-	return ctx.Err()
 }
 
 // scan compares the index with the names and sizes on both disks. It reads
-// no contents.
-func (c *ColdTier) scan(ctx context.Context, paused func() bool) error {
-	root, err := c.openShare()
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	local, err := os.OpenRoot(c.hot.root)
-	if err != nil {
-		return err
-	}
-	defer local.Close()
+// no contents. A folder that can't be listed costs nothing but its listing:
+// its files are looked up by name.
+func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
 	l.mu.Lock()
 	l.touched = map[string]bool{}
@@ -559,121 +594,170 @@ func (c *ColdTier) scan(ctx context.Context, paused func() bool) error {
 		}
 		return ctx.Err()
 	}
-	cold, err := listFiles(root, "blobs", stop)
+	cold, err := listFiles(root, stop)
 	if err != nil {
 		return err
 	}
-	coldWheels, err := listFiles(root, wheelsFolder, stop)
+	hot := &fileList{}
+	local, err := os.OpenRoot(c.hot.root)
 	if err != nil {
-		return err
+		log.Printf("queue: could not list the local store for second copies: %v", err)
+	} else {
+		defer local.Close()
+		if hot, err = listFiles(local, stop); err != nil {
+			return err
+		}
 	}
-	if err := c.checkVolume(root); err != nil {
-		return err
-	}
-	hotWheels, err := listFiles(local, wheelsFolder, stop)
-	if err != nil {
-		return err
-	}
-	hot, _ := c.hot.list()
 	refs, err := c.index.OldestFiles() // after the share, so its new files have their rows
 	if err != nil {
-		return err
+		return err // which files are the queue's is unknown
 	}
 	l.proven.load(c.hot.root)
-	l.skipped = false
 
-	files := make([]storedFile, 0, len(refs)+len(coldWheels))
+	// Wheels have no rows. Those seen before still count while a folder
+	// that held them can't be listed.
+	wheels := map[string]storedFile{}
+	l.mu.Lock()
+	for key, f := range l.files {
+		if f.file.wheel != "" && (local == nil || hot.partial || cold.partial) {
+			wheels[key] = f.file
+		}
+	}
+	l.mu.Unlock()
+	for _, list := range []*fileList{cold, hot} {
+		for key, info := range list.files {
+			if strings.HasPrefix(key, wheelsFolder) {
+				wheels[key] = wheelFile(key, info.Size())
+			}
+		}
+	}
+	files := make([]storedFile, 0, len(refs)+len(wheels))
 	for _, ref := range refs {
 		files = append(files, blobFile(ref))
 	}
-	for path, info := range coldWheels {
-		cold[path] = info
-		if hotWheels[path] == nil {
-			files = append(files, wheelFile(path, info.Size()))
-		}
-	}
-	for path, info := range hotWheels {
-		hot[path] = info.Size()
-		files = append(files, wheelFile(path, info.Size()))
-	}
+	files = slices.AppendSeq(files, maps.Values(wheels))
 
 	ready := c.clock.Now().Add(coldMinAge)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	old := l.files
-	l.files = make(map[string]*fileCopies, len(files))
-	l.unchecked = nil
+	found := make(map[string]*fileCopies, len(files))
 	for _, file := range files {
-		key := file.key()
-		info := cold[key]
-		delete(cold, key)
-		if l.touched[key] {
-			continue // the events since are newer than the listings
+		if err := stop(); err != nil {
+			return err
 		}
+		key := file.key()
 		f := &fileCopies{file: file}
-		size, here := hot[key]
-		f.hot = here && size == file.SizeBytes
-		if info != nil && info.Size() == file.SizeBytes {
-			f.cold = &coldCopy{info: info, ready: ready, checked: l.proven.has(file, info)}
-			if was := old[key]; was != nil && was.cold != nil && sameCopy(was.cold.info, info) {
-				f.cold = was.cold
+		here, there := hot.files[key], cold.files[key]
+		delete(cold.files, key)
+		f.hot = here != nil && here.Size() == file.SizeBytes
+		if here == nil && (local == nil || hot.partial) {
+			src, _, err := file.open(c.hot.root)
+			f.hot, f.bad = src != nil || err != nil, err != nil
+			if src != nil {
+				src.Close()
 			}
 		}
-		l.files[key] = f
-	}
-	for key := range l.touched {
-		if f := old[key]; f != nil {
-			l.files[key] = f
+		if there == nil && cold.partial {
+			there, _ = c.shared(root, file)
 		}
-		delete(cold, key)
+		if there != nil && there.Size() == file.SizeBytes {
+			f.cold = &coldCopy{info: there, ready: ready, checked: l.proven.has(file, there)}
+		}
+		found[key] = f
 	}
-	l.backlog, l.held, l.unindexed = files, nil, nil
+	// A share that went away meanwhile looks empty.
+	if err := c.checkVolume(root); err != nil {
+		return fmt.Errorf("%w: %w", errShareGone, err)
+	}
+
+	l.mu.Lock()
+	for key, f := range found {
+		if was := l.files[key]; f.cold != nil && was != nil && was.cold != nil && sameCopy(was.cold.info, f.cold.info) {
+			f.cold = was.cold
+		}
+	}
+	for key := range l.touched { // the events since are newer than the listings
+		delete(found, key)
+		if f := l.files[key]; f != nil {
+			f.refused = false
+			found[key] = f
+		}
+		delete(cold.files, key)
+	}
+	l.files = found
+	l.backlog, l.held, l.unindexed, l.rowless = files, nil, nil, nil
 	l.unchecked = slices.Clone(files)
-	if !c.restoring.Load() {
-		for sha, info := range cold {
-			l.unindexed = append(l.unindexed, contract.FileRef{SHA256: sha, SizeBytes: info.Size()})
+	for key, info := range cold.files {
+		if !strings.HasPrefix(key, wheelsFolder) {
+			l.unindexed = append(l.unindexed, contract.FileRef{SHA256: key, SizeBytes: info.Size()})
 		}
 	}
-	l.scanned, l.landings = true, true
-	return l.proven.save(l.files)
+	if c.restoring.Load() { // the former store's expiries come first
+		l.unindexed, l.rowless = nil, l.unindexed
+	}
+	if l.refusals > loggedRefusals {
+		log.Printf("queue: set %d files aside since the last comparison", l.refusals)
+	}
+	l.scanned, l.landings, l.refusals, l.partial = true, true, 0, local == nil || hot.partial || cold.partial
+	good := map[string]fs.FileInfo{}
+	for key, f := range l.files {
+		if f.coldGood() {
+			good[key] = f.cold.info
+		}
+	}
+	l.mu.Unlock()
+	l.proven.save(good)
+	return nil
 }
 
-// listFiles finds the regular files named by a digest one folder below dir.
-// It keys blobs by digest and wheels by path. A name that can't be read is
-// logged and left out: copying to it decides what is wrong with it.
-func listFiles(root *os.Root, dir string, stop func() error) (map[string]fs.FileInfo, error) {
-	out := map[string]fs.FileInfo{}
-	parents, err := readDir(root, dir)
-	if err != nil {
-		return nil, err
+// fileList is what one disk's folders hold, blobs by digest and wheels by
+// path. partial means some folder or name in them could not be read.
+type fileList struct {
+	files   map[string]fs.FileInfo
+	partial bool
+}
+
+// listFiles finds the files named by a digest one folder below the store's
+// two. It clears copies a former driver left unfinished. The only errors it
+// returns are stop's.
+func listFiles(root *os.Root, stop func() error) (*fileList, error) {
+	out := &fileList{files: map[string]fs.FileInfo{}}
+	trouble := func(path string, err error) {
+		if err != nil && !missing(err) {
+			log.Printf("queue: could not list %s for second copies: %v", path, err)
+			out.partial = true
+		}
 	}
-	for _, parent := range parents {
-		if err := stop(); err != nil {
-			return nil, err
-		}
-		folder := filepath.Join(dir, parent.Name())
-		names, err := readDir(root, folder)
-		if err != nil {
-			log.Printf("queue: could not list %s for second copies: %v", folder, err)
-			continue
-		}
-		for _, name := range names {
-			if !validSHA(name.Name()) {
+	for _, dir := range []string{"blobs", wheelsFolder} {
+		parents, err := readDir(root, dir)
+		trouble(dir, err)
+		for _, parent := range parents {
+			if len(parent.Name()) != 2 && !validSHA(parent.Name()) {
 				continue
 			}
-			path := filepath.Join(folder, name.Name())
-			info, err := root.Lstat(path)
-			if err != nil && !missing(err) {
-				log.Printf("queue: could not read %s for second copies: %v", path, err)
+			if err := stop(); err != nil {
+				return nil, err
 			}
-			if err != nil || !info.Mode().IsRegular() {
-				continue
+			folder := filepath.Join(dir, parent.Name())
+			names, err := readDir(root, folder)
+			trouble(folder, err)
+			for _, name := range names {
+				path := filepath.Join(folder, name.Name())
+				if name.Name() == partialCopy {
+					trouble(path, root.Remove(path))
+				}
+				if !validSHA(name.Name()) {
+					continue
+				}
+				info, err := root.Lstat(path)
+				trouble(path, err)
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				key := name.Name()
+				if dir == wheelsFolder {
+					key = path
+				}
+				out.files[key] = info
 			}
-			key := name.Name()
-			if dir == wheelsFolder {
-				key = path
-			}
-			out[key] = info
 		}
 	}
 	return out, nil
@@ -688,15 +772,16 @@ func readDir(root *os.Root, name string) ([]os.DirEntry, error) {
 		return nil, err
 	}
 	defer dir.Close()
-	return dir.ReadDir(-1)
+	return dir.ReadDir(-1) // with the names before an error
 }
 
 // provenCopies remembers across restarts which copies on the share held the
 // right bytes. The record is on the queue's own disk, so a queue that lost
 // its disk checks every copy again.
 type provenCopies struct {
-	path string
-	seen map[string]string
+	path   string
+	seen   map[string]string
+	failed bool // the record can't be written, which is logged once
 }
 
 const provenName = "file-store.checked"
@@ -737,22 +822,25 @@ func (p *provenCopies) add(file storedFile, info fs.FileInfo) {
 		_, err = fmt.Fprintf(f, "%s %s\n", file.key(), stamp(info))
 		err = errors.Join(err, f.Close())
 	}
-	if err != nil {
-		log.Printf("queue: could not record a checked second copy: %v", err)
+	p.wrote(err)
+}
+
+func (p *provenCopies) wrote(err error) {
+	if err != nil && !p.failed {
+		log.Printf("queue: could not record checked second copies, a restart will read them again: %v", err)
 	}
+	p.failed = err != nil
 }
 
 // save drops the lines of files that are gone.
-func (p *provenCopies) save(files map[string]*fileCopies) error {
+func (p *provenCopies) save(good map[string]fs.FileInfo) {
 	var out bytes.Buffer
 	clear(p.seen)
-	for key, f := range files {
-		if f.coldGood() {
-			p.seen[key] = stamp(f.cold.info)
-			fmt.Fprintf(&out, "%s %s\n", key, p.seen[key])
-		}
+	for key, info := range good {
+		p.seen[key] = stamp(info)
+		fmt.Fprintf(&out, "%s %s\n", key, p.seen[key])
 	}
-	return writeAtomic(p.path, out.Bytes())
+	p.wrote(writeAtomic(p.path, out.Bytes()))
 }
 
 // adoptNext gives one unindexed file on the share an index row. A database
@@ -760,29 +848,64 @@ func (p *provenCopies) save(files map[string]*fileCopies) error {
 // the file can be read and named again, and ordinary retention removes it.
 func (c *ColdTier) adoptNext(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
-	ref := l.unindexed[len(l.unindexed)-1]
 	l.mu.Lock()
-	l.unindexed = l.unindexed[:len(l.unindexed)-1]
+	ref := l.unindexed[0]
+	l.unindexed = l.unindexed[1:]
 	l.mu.Unlock()
 	l.report("indexing", nil)
-	file := blobFile(ref)
-	owed, err := c.index.ReclaimPending(ref.SHA256)
-	if err != nil || owed {
-		return err // expired: its removal is already ordered
-	}
-	err = c.readBack(ctx, root, file, paused)
-	if missing(err) {
+	err := c.adopt(ctx, root, ref, paused)
+	if err == nil {
 		return nil
 	}
-	damaged := errors.Is(err, ErrIntegrity)
-	if err != nil && !damaged {
-		if !interrupted(ctx, err) && l.skip(file, c.entryError(root, err)) {
-			return nil
-		}
+	ends := interrupted(ctx, err) || c.ends(ctx, root, err)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ends {
+		l.unindexed = append(l.unindexed, ref)
 		return err
 	}
+	log.Printf("queue: file %s on the share has no index row yet: %v", ref.SHA256, err)
+	l.rowless = append(l.rowless, ref)
+	var index indexError
+	if errors.As(err, &index) {
+		l.indexBusy = true
+	}
+	return nil
+}
+
+// indexError is the index refusing a row, which it would do to the next
+// file as well.
+type indexError struct{ error }
+
+func (e indexError) Unwrap() error { return e.error }
+
+func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) error {
+	l := &c.copies
+	file := blobFile(ref)
+	owed, err := c.index.ReclaimPending(ref.SHA256)
+	if err != nil {
+		return indexError{err}
+	}
+	if owed {
+		return nil // expired: its removal is already ordered
+	}
+	info, err := c.shared(root, file)
+	if err != nil || info == nil {
+		return err
+	}
+	damaged := false
+	if !l.proven.has(file, info) {
+		err := c.readBack(ctx, root, file, paused)
+		if missing(err) {
+			return nil
+		}
+		damaged = errors.Is(err, ErrIntegrity)
+		if err != nil && !damaged {
+			return err
+		}
+	}
 	if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
-		return nil
+		return errors.New("it is being changed")
 	}
 	defer c.mutations.Delete(ref.SHA256)
 	release, err := c.hot.lockPublication(ctx, ref.SHA256)
@@ -790,34 +913,41 @@ func (c *ColdTier) adoptNext(ctx context.Context, root *os.Root, paused func() b
 		return err
 	}
 	defer release()
-	info, err := c.shared(root, file)
-	if err != nil || info == nil {
+	after, err := c.shared(root, file)
+	if err != nil || after == nil {
 		return err
 	}
-	if _, indexed, err := c.index.IndexedFile(ref.SHA256); indexed || err != nil {
-		return err
+	if !sameCopy(info, after) {
+		return errors.New("it changed while it was read")
 	}
-	if owed, err := c.index.ReclaimPending(ref.SHA256); owed || err != nil {
-		return err
+	if _, indexed, err := c.index.IndexedFile(ref.SHA256); err != nil {
+		return indexError{err}
+	} else if indexed {
+		return nil
+	}
+	if owed, err := c.index.ReclaimPending(ref.SHA256); err != nil {
+		return indexError{err}
+	} else if owed {
+		return nil
 	}
 	if damaged {
-		log.Printf("queue: removed damaged file %s from the share: no index row names it", ref.SHA256)
+		log.Printf("queue: removing damaged file %s from the share: no index row names it", ref.SHA256)
 		return root.Remove(file.path())
 	}
 	if err := c.checkVolume(root); err != nil {
+		return fmt.Errorf("%w: %w", errShareGone, err)
+	}
+	l.proven.add(file, after)
+	if err := unlink(c.hot.gonePath(ref.SHA256)); err != nil {
 		return err
 	}
 	if c.hot.stored != nil {
 		if err := c.hot.stored(ref); err != nil {
-			return err
+			return indexError{err}
 		}
 	}
-	if err := unlink(c.hot.gonePath(ref.SHA256)); err != nil {
-		return err
-	}
 	log.Printf("queue: indexed file %s (%d bytes) found on the share; retention removes it unless a job names it", ref.SHA256, ref.SizeBytes)
-	l.proven.add(file, info)
-	l.copied(file, coldCopy{info: info, ready: c.clock.Now().Add(coldMinAge), checked: true})
+	l.copied(file, coldCopy{info: after, ready: c.clock.Now().Add(coldMinAge), checked: true})
 	return nil
 }
 
@@ -828,7 +958,7 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 	l.mu.Lock()
 	out := contract.FileCopiesHealth{State: l.state, Reason: l.reason, LastCopied: l.lastCopied}
 	var single []fileCopies
-	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed)}
+	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed) + len(l.rowless)}
 	for _, f := range l.files {
 		if f.bad {
 			counts.Unreadable++

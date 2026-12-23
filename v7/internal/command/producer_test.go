@@ -76,7 +76,7 @@ func TestCommandProducers(t *testing.T) {
 		"putVerified.reserve/upload":            true, "createUpload.reserve/upload": true,
 		// The NAS copier: a wheel the queue's disk lost, and a file the
 		// restored database has no row for.
-		"returnWheel.putProjectWheel": true, "adoptNext.stored": true,
+		"returnWheel.putProjectWheel": true, "adopt.stored": true,
 		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
 		"repairCheckpoint.reserve/checkpoint repair": true,
 	}
