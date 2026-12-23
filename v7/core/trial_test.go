@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1199,8 +1200,8 @@ func TestAWithdrawnFormsSavesAreOut(t *testing.T) {
 				if ack := f.save(t, f.macs[0], 2, portable); ack.Accepted || ack.Generation != 2 { // the worker lets it be
 					t.Errorf("a late save: %+v", ack)
 				}
-				if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint != nil {
-					t.Errorf("still saved: %+v, %+v", j.FormSave, j.Checkpoint)
+				if j := f.q.jobs[id]; len(j.FormSaves) != 0 || j.Checkpoint != nil {
+					t.Errorf("still saved: %+v, %+v", j.FormSaves, j.Checkpoint)
 				}
 				f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopForm})
 				f.succeed(t, f.home)
@@ -1208,8 +1209,8 @@ func TestAWithdrawnFormsSavesAreOut(t *testing.T) {
 					t.Errorf("it goes on from the rebuilt program's save: %+v", d.Launch.Resume)
 				}
 				f.succeed(t, f.home)
-				if j := f.q.storedJob(id); j.State != contract.StateSucceeded || j.MadeRebuilt() != "" {
-					t.Errorf("%s, rebuilt %q", j.State, j.MadeRebuilt())
+				if j := f.q.storedJob(id); j.State != contract.StateSucceeded || len(j.MadeRebuilt()) > 0 {
+					t.Errorf("%s, rebuilt %+v", j.State, j.MadeRebuilt())
 				}
 			})
 		}
@@ -1248,13 +1249,13 @@ func TestASaveBelongsToItsForm(t *testing.T) {
 	if !f.save(t, f.home, 1, true).Accepted {
 		t.Error("its first save as written was refused")
 	}
-	if j := f.q.jobs[id]; j.FormSave == nil || j.FormSave.Generation != 2 || j.Checkpoint == nil || j.Checkpoint.Generation != 1 {
-		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	if j := f.q.jobs[id]; j.FormSaves[metalForm].Generation != 2 || j.Checkpoint == nil || j.Checkpoint.Generation != 1 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSaves, j.Checkpoint)
 	}
 	// Once it is as far as its rebuilt run was, that save is of no more use.
 	f.save(t, f.home, 2, true)
-	if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint.Generation != 2 {
-		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	if j := f.q.jobs[id]; len(j.FormSaves) != 0 || j.Checkpoint.Generation != 2 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSaves, j.Checkpoint)
 	}
 
 	// A rebuilt run that goes on from a save as written is still rebuilt, and
@@ -1266,38 +1267,256 @@ func TestASaveBelongsToItsForm(t *testing.T) {
 		t.Fatalf("rebuilt it goes on from save %d", n)
 	}
 	f.save(t, mac, 3, true)
-	if j := f.q.jobs[id]; j.FormSave == nil || j.FormSave.Generation != 3 || j.Checkpoint.Generation != 2 {
-		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSave, j.Checkpoint)
+	if j := f.q.jobs[id]; j.FormSaves[metalForm].Generation != 3 || j.Checkpoint.Generation != 2 {
+		t.Errorf("saves: rebuilt %+v, as written %+v", j.FormSaves, j.Checkpoint)
 	}
 	f.succeed(t, mac)
-	if j := f.q.storedJob(id); j.State != contract.StateSucceeded || j.MadeRebuilt() != metalForm {
-		t.Errorf("%s, rebuilt %q", j.State, j.MadeRebuilt())
+	if j := f.q.storedJob(id); j.State != contract.StateSucceeded || len(j.MadeRebuilt()) != 1 || j.MadeRebuilt()[0].Form != metalForm {
+		t.Errorf("%s, rebuilt %+v", j.State, j.MadeRebuilt())
 	}
 }
 
-// A job that gave up keeps its rebuilt save, but not one from another version
-// of the translation: nobody dropped it if that version was refused meanwhile.
-func TestAReopenedJobKeepsItsOwnVersionsSave(t *testing.T) {
+// upgrade gives the worker on s another translation.
+func (f *formRig) upgrade(t *testing.T, s *station, version string, attempts ...contract.AttemptReport) {
+	t.Helper()
+	f.q.mu.Lock()
+	inventory := f.q.machines[s.Machine].rec.Inventory
+	f.q.mu.Unlock()
+	inventory.FormVersion = version
+	s.Inventory = &inventory
+	s.report(t, attempts...)
+}
+
+// Every form keeps a save of its own, whichever of them ran last, and loses
+// only that when it is refused or the job gets as far as written.
+func TestEveryFormKeepsItsOwnSave(t *testing.T) {
 	t.Parallel()
-	for version, kept := range map[string]bool{anygpu.Version(): true, "earlier": false} {
-		f := newFormRig(t, 1)
-		id := f.resumableRun(t)
-		f.save(t, f.macs[0], 1, true)
-		f.end(t, f.macs[0], moved)
-		f.q.mu.Lock()
-		err := f.q.tx(func(w *txn) error {
-			j := w.job(id)
-			j.FormSave.Version = version
-			f.q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "")
-			return nil
-		})
-		f.q.mu.Unlock()
+	const cudaForm = "linux/arm64/cuda/1/gpu-from-xpu"
+	f := newFormRig(t, 1, contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1, Exclusive: true,
+		Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}})
+	id := f.resumableRun(t)
+	mac := f.macs[0]
+	off := func(s *station, off bool) {
+		_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: s.Machine, Off: off, Reason: "test"})
 		must(t, err)
-		_, err = f.q.Resume(t.Context(), id, contract.ResumeJobRequest{IfRevision: f.q.storedJob(id).PauseRevision})
-		must(t, err)
-		if got := f.q.jobs[id].FormSave != nil; got != kept {
-			t.Errorf("saved by version %q: kept %t", version, got)
+	}
+	saves := func(want map[string]int64) {
+		t.Helper()
+		got := map[string]int64{}
+		for form, s := range f.q.jobs[id].FormSaves {
+			got[form] = s.Generation
 		}
+		if !maps.Equal(got, want) {
+			t.Errorf("saves %v, want %v", got, want)
+		}
+	}
+	f.save(t, mac, 50, false)
+	f.end(t, mac, moved)
+	off(mac, true)
+	f.know(t, cudaForm, contract.FormResult{Shown: true})
+	other := gpuStation(f.rig, "other", "linux", "arm64", "cuda")
+	other.report(t)
+	f.macs = append(f.macs, other)
+	if n := resumes(f.runsOn(t, other, id)); n != 0 {
+		t.Errorf("a form that saved nothing goes on from %d", n)
+	}
+	f.save(t, other, 1, false)
+	saves(map[string]int64{metalForm: 50, cudaForm: 1})
+	if held, err := f.q.LiveCheckpoints(); err != nil || len(held) != 4 {
+		t.Errorf("files kept for it: %+v, %v", held, err)
+	}
+	f.end(t, other, moved)
+	off(other, true)
+	off(mac, false)
+	f.restart(t)
+	for _, s := range append([]*station{f.home}, f.macs...) {
+		if d := f.live[s]; d != nil {
+			s.report(t, running(d.Ref))
+		} else {
+			s.report(t)
+		}
+	}
+	if n := resumes(f.runsOn(t, mac, id)); n != 50 {
+		t.Errorf("back on its first form it goes on from %d", n)
+	}
+	f.save(t, mac, 51, false)
+	saves(map[string]int64{metalForm: 51, cudaForm: 1})
+
+	f.end(t, mac, moved)
+	off(mac, true)
+	f.succeed(t, f.home)
+	f.runsOn(t, f.home, id)
+	f.save(t, f.home, 1, false)
+	saves(map[string]int64{metalForm: 51})
+	f.end(t, f.home, moved)
+	off(f.home, true)
+	off(mac, false)
+	if n := resumes(f.runsOn(t, mac, id)); n != 51 { // though the save as written can go on only where it was made
+		t.Errorf("rebuilt again it goes on from %d", n)
+	}
+	f.know(t, cudaForm, contract.FormResult{Refused: "different"})
+	saves(map[string]int64{metalForm: 51})
+	f.know(t, metalForm, contract.FormResult{Refused: "different"})
+	saves(map[string]int64{})
+	if c := f.q.jobs[id].Checkpoint; c == nil || c.Generation != 1 {
+		t.Errorf("as written it saved %+v", c)
+	}
+}
+
+// A job that gave up keeps what its rebuilt runs saved, unless a translation
+// that had a part in it was refused meanwhile. Nothing drops it then, and a
+// later translation would go on from it.
+func TestAReopenedJobLeavesRefusedSaves(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		upgraded bool // a second translation went on from the first one's save
+		refused  string
+		goesOn   int64
+	}{
+		"nothing refused":                 {false, "", 1},
+		"its translation refused":         {false, "one", 0},
+		"another refused":                 {false, "older", 1},
+		"the first of its two refused":    {true, "one", 0},
+		"the last of its two refused":     {true, "two", 0},
+		"two translations, none of which": {true, "older", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormRig(t, 1)
+			mac := f.macs[0]
+			runs := func(version string) {
+				f.upgrade(t, mac, version)
+				f.know(t, metalForm, contract.FormResult{Shown: true})
+			}
+			runs("one")
+			id := f.resumableRun(t)
+			f.save(t, mac, 1, true)
+			f.end(t, mac, moved)
+			if c.upgraded {
+				runs("two")
+				f.runsOn(t, mac, id)
+				// Its worker is replaced again while it runs.
+				f.upgrade(t, mac, "three", running(f.live[mac].Ref))
+				f.save(t, mac, 2, true)
+				f.end(t, mac, moved)
+			}
+			f.q.mu.Lock()
+			err := f.q.tx(func(w *txn) error {
+				f.q.finish(w, w.job(id), contract.StateFailed, "infrastructure_retries_exhausted", "")
+				return nil
+			})
+			f.q.mu.Unlock()
+			must(t, err)
+			if c.refused != "" {
+				f.know(t, metalForm, contract.FormResult{Refused: "different", Version: c.refused})
+			}
+			_, err = f.q.Resume(t.Context(), id, contract.ResumeJobRequest{IfRevision: f.q.storedJob(id).PauseRevision})
+			must(t, err)
+			runs("four")
+			if n := resumes(f.runsOn(t, mac, id)); n != c.goesOn {
+				t.Errorf("it goes on from save %d, want %d", n, c.goesOn)
+			}
+		})
+	}
+}
+
+// Once a form is refused, the owner of what it made is told which results
+// those were, directly or further up, and what to do.
+func TestResultsOfARefusedFormAreFound(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	rebuilt := []string{f.rebuiltRun(t)}
+	f.succeed(t, mac)
+	f.upgrade(t, mac, "earlier")
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	other := f.job(t)
+	f.runsOn(t, mac, other)
+	f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: new(int), Outputs: f.blobs.keep(`{"p": [0.51234]}`), Form: &contract.FormReport{Version: "earlier"}})
+	f.upgrade(t, mac, "")
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+
+	// Two pieces, one of them made as written.
+	home := func(off bool) {
+		_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: f.home.Machine, Off: off, Reason: "test"})
+		must(t, err)
+	}
+	f.succeed(t, f.home) // what kept it busy
+	home(true)
+	s := spec("python", "a.py", "--seed", "1")
+	s.Outputs = map[string]string{"out.json": "results"}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	fan := f.queue(t, s).ID
+	for i := 0; i < 6 && f.live[mac] == nil; i++ {
+		f.round(t)
+	}
+	if f.live[mac] == nil {
+		t.Fatalf("setup: no piece runs rebuilt: %+v", f.q.plan.Reasons)
+	}
+	piece := f.q.jobs[f.live[mac].Ref.Job].Piece
+	rebuilt = append(rebuilt, f.live[mac].Ref.Job, fan)
+	f.succeed(t, mac)
+	f.q.cfg.RebuildFor = []string{}
+	home(false)
+	written := map[string]string{"a": "b", "b": "a"}[piece]
+	for range 6 {
+		f.round(t)
+	}
+	f.succeed(t, f.home)
+
+	// What takes the rebuilt piece is no better. What takes the other one is.
+	after := func(piece string) string {
+		s := spec("python", "last.py")
+		s.After = &contract.PieceDependency{Job: fan, Outputs: map[string]string{"in.json": piece + "/out.json"}}
+		id := f.queue(t, s).ID
+		f.runsOn(t, f.home, id)
+		f.succeed(t, f.home)
+		return id
+	}
+	taker := after(piece)
+	rebuilt = append(rebuilt, taker)
+	after(written)
+
+	found := func() map[string]contract.Job {
+		t.Helper()
+		v, err := f.q.View(t.Context())
+		must(t, err)
+		out := map[string]contract.Job{}
+		for _, j := range v.Jobs {
+			one, err := f.q.Job(t.Context(), j.ID)
+			must(t, err)
+			reason, next := j.RefusedResult()
+			if alone, _ := one.RefusedResult(); alone != reason || one.Reason != j.Reason || j.Reason != reason || j.Next != next {
+				t.Errorf("%s: listed %q, by itself %q; reasons %q and %q, next %q", j.ID, reason, alone, j.Reason, one.Reason, j.Next)
+			}
+			if reason != "" {
+				out[j.ID] = j
+			}
+		}
+		return out
+	}
+	if got := found(); len(got) != 0 {
+		t.Errorf("nothing was refused, yet: %+v", got)
+	}
+	f.know(t, metalForm, contract.FormResult{Refused: "its answers differ by 3%"})
+	slices.Sort(rebuilt)
+	for _, when := range []string{"at once", "after a restart"} {
+		got := found()
+		if ids := slices.Sorted(maps.Keys(got)); !slices.Equal(ids, rebuilt) {
+			t.Fatalf("%s: found %v, want %v", when, ids, rebuilt)
+		}
+		if r := got[fan].Reason; !strings.Contains(r, "the result of "+piece+" comes") || !strings.Contains(r, "rebuilt for metal") || !strings.Contains(r, "differ by 3%") {
+			t.Errorf("%s: the fan-out says %q", when, r)
+		}
+		if n := got[fan].Next; !strings.Contains(n, "--platform xpu") {
+			t.Errorf("%s: next %q", when, n)
+		}
+		if n := got[taker].Next; !strings.Contains(n, "run job "+fan+" again") {
+			t.Errorf("%s: next for what took it %q", when, n)
+		}
+		if by := got[taker].RebuiltBy; len(by) != 1 || by[0].Form != metalForm || len(by[0].Pieces) != 0 {
+			t.Errorf("%s: what took it was made by %+v", when, by)
+		}
+		f.restart(t)
 	}
 }
 
@@ -1311,8 +1530,8 @@ func TestTurningRebuildsOffDropsTheirSaves(t *testing.T) {
 	f.restart(t)
 	f.end(t, f.macs[0], moved)
 	f.plan(t)
-	if j := f.q.jobs[id]; j.FormSave != nil || j.Checkpoint != nil {
-		t.Errorf("still saved: %+v, %+v", j.FormSave, j.Checkpoint)
+	if j := f.q.jobs[id]; len(j.FormSaves) != 0 || j.Checkpoint != nil {
+		t.Errorf("still saved: %+v, %+v", j.FormSaves, j.Checkpoint)
 	}
 	f.succeed(t, f.home)
 	if d := f.runsOn(t, f.home, id); d.Launch.Resume != nil {

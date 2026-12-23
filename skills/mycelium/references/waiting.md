@@ -49,6 +49,9 @@ computing isn't detected; put a time limit in the command if you know one.
 
 `myce status --project PROJECT [--since DURATION]` prints one line of counts
 for the project's retained jobs, then what failed or stalled and what to do.
+It also lists finished jobs that `must not be used`: they ran rebuilt for another
+GPU maker, and a later check found that form wrong. Run them again as it says,
+then whatever used their results. In JSON, `rebuilt_by[].refused` says why.
 
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.

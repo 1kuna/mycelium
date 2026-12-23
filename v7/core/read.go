@@ -98,7 +98,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		q.mu.Unlock()
 		return contract.Job{}, err
 	}
-	out := q.project(j)
+	out, est := q.project(j), q.estimatesAt(q.clock.Now())
 	ports := q.portAdvice
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
@@ -120,6 +120,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
 	}
 	q.mu.Unlock()
+	markRefused(&out, est)
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
@@ -693,6 +694,9 @@ func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 		}
 		return nil
 	})
+	for i := range v.Jobs {
+		markRefused(&v.Jobs[i], v.Estimator)
+	}
 	return v, err
 }
 
@@ -776,6 +780,9 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
+	}
+	if j.Trial == nil { // nobody uses what a trial makes
+		out.RebuiltBy = j.MadeRebuilt()
 	}
 	out.PipelineTasks = j.PipelineTasks
 	if j.Pipeline != nil {

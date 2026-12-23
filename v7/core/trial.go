@@ -160,12 +160,12 @@ func (q *Queue) machineForms(machine string) string {
 }
 
 // formVersion is the one an attempt ran under: what its worker said, or what
-// its machine has.
+// its machine had when it was granted.
 func (q *Queue) formVersion(a *store.Attempt, res *contract.AttemptResult) string {
 	if res != nil && res.Form != nil && res.Form.Version != "" {
 		return res.Form.Version
 	}
-	return q.machineForms(a.Machine)
+	return cmp.Or(a.FormVersion, q.machineForms(a.Machine))
 }
 
 // dropSource gives up on checks against a job that has just finished in a
@@ -222,8 +222,12 @@ func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant st
 func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	q := w.q
 	for id := range q.jobs {
-		if j := w.view(id); j != nil && j.FormSave != nil && j.FormSave.Form == variant && q.program(j) == program {
-			w.dropFormSave(w.job(id))
+		j := w.view(id)
+		if j == nil {
+			continue
+		}
+		if _, ok := j.FormSaves[variant]; ok && q.program(j) == program {
+			w.dropFormSave(w.job(id), variant)
 		}
 	}
 	for id, a := range q.attempts {
@@ -239,10 +243,36 @@ func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	}
 }
 
-// dropFormSave leaves j only what it saved as written.
-func (w *txn) dropFormSave(j *store.Job) {
-	w.see = append(w.see, append(refs(j.FormSave.Files), j.FormSave.Marker)...)
-	j.FormSave = nil
+// dropFormSave takes from j what it saved in one form.
+func (w *txn) dropFormSave(j *store.Job, form string) {
+	s := j.FormSaves[form]
+	w.see = append(w.see, append(refs(s.Files), s.Marker)...)
+	j.FormSaves = maps.Clone(j.FormSaves) // memory keeps the original until the write commits
+	delete(j.FormSaves, form)
+}
+
+// rebuiltBy is what had a part in what a has made: its own form, under this
+// version, and those behind the save it went on from.
+func (q *Queue) rebuiltBy(j *store.Job, a *store.Attempt, version string) []contract.RebuiltBy {
+	var before []contract.RebuiltBy
+	if s, ok := j.FormSaves[a.VariantKey]; ok {
+		before = s.RebuiltBy
+	}
+	return contract.AddRebuilt(before, contract.RebuiltBy{Form: a.VariantKey, Program: q.program(j), Version: version})
+}
+
+// markRefused says on a job's reply which forms behind its result have been
+// found wrong since. It may learn first, so call it without q.mu.
+func markRefused(j *contract.Job, est contract.Estimator) {
+	if est == nil || len(j.RebuiltBy) == 0 {
+		return
+	}
+	for i := range j.RebuiltBy {
+		j.RebuiltBy[i].Refused = est.Refused(j.RebuiltBy[i])
+	}
+	if reason, next := j.RefusedResult(); reason != "" {
+		j.Reason, j.Next = reason, next
+	}
 }
 
 // dropFormSaves drops what rebuilt runs saved for jobs that may no longer run
@@ -252,15 +282,17 @@ func (q *Queue) dropFormSaves(w *txn) {
 	var fed map[string]bool
 	for id := range q.jobs {
 		j := w.view(id)
-		if j == nil || j.FormSave == nil {
+		if j == nil || len(j.FormSaves) == 0 {
 			continue
 		}
 		if fed == nil {
 			fed = q.forProduction()
 		}
-		off := q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, j.FormSave.Target.Platform)
-		if off || q.asWritten(j, fed) != "" {
-			w.dropFormSave(w.job(id))
+		all := q.asWritten(j, fed) != ""
+		for form, s := range j.FormSaves {
+			if all || q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, s.Target.Platform) {
+				w.dropFormSave(w.job(id), form)
+			}
 		}
 	}
 }

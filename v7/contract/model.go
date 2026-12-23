@@ -1107,6 +1107,8 @@ type Estimator interface {
 	// Met reports whether this job, or one whose work or recipe is the same,
 	// ever ran in this form. The rest of its kind are estimated alike.
 	Met(input EstimateInput, variant Variant, machine MachineView) bool
+	// Refused is why a rebuilt form was found wrong, "" if it was not.
+	Refused(RebuiltBy) string
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1316,11 +1318,11 @@ type JobView struct {
 	CheckIdentity string
 	Resumable     bool
 	Preemptible   bool
-	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets []ExecutionTarget // where its last save as written may resume (resume_compatibility); nil: anywhere
-	FormSave      *FormSave         `json:",omitempty"` // a rebuilt form's own save, which that form goes on from instead
-	NoGuest       string            `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
-	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
+	WallTime      time.Duration                // declared execution upper bound; 0 = unbounded
+	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
+	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
+	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
+	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason        *Reason               // set by core for paused / needs_you; planner keeps it
@@ -1344,17 +1346,13 @@ type JobView struct {
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 }
 
-// FormSave says which rebuilt form left a save, and where it may resume it.
-type FormSave struct {
-	Form    string            // variant key
-	Targets []ExecutionTarget // nil: anywhere
-}
-
 // Resumes reports whether v could go on from its save on machines of kind k.
 func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
 	targets := j.ResumeTargets
-	if j.FormSave != nil && v.Form != nil && VariantKeyOn(*v, k) == j.FormSave.Form {
-		targets = j.FormSave.Targets
+	if len(j.FormSaves) > 0 && v.Form != nil {
+		if own, ok := j.FormSaves[VariantKeyOn(*v, k)]; ok {
+			targets = own
+		}
 	}
 	return targets == nil || slices.ContainsFunc(targets, func(t ExecutionTarget) bool { return t.On(k) == v.Target.On(k) })
 }

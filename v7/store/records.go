@@ -25,10 +25,9 @@ type Job struct {
 	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
 	FormWhy    string `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
 	FormBy     string `json:"form_by,omitempty"`     // version of the translation it failed under
-	Rebuilt    string `json:"rebuilt,omitempty"`     // variant key of the derived form its result was made in
 
-	// RebuiltPieces names the form each rebuilt piece of a fan-out was made in.
-	RebuiltPieces map[string]string `json:"rebuilt_pieces,omitempty"`
+	// RebuiltBy is what rebuilt programs made its result, whole or in part.
+	RebuiltBy []contract.RebuiltBy `json:"rebuilt_by,omitempty"`
 
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
@@ -97,7 +96,7 @@ type Job struct {
 
 	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
 	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation of the job as written
-	FormSave   *FormSave                 `json:"form_save,omitempty"`  // a rebuilt form's own, ahead of Checkpoint
+	FormSaves  map[string]FormSave       `json:"form_saves,omitempty"` // each rebuilt form's own by variant key, ahead of Checkpoint
 	Parent     string                    `json:"parent,omitempty"`     // fan-out parent
 	Piece      string                    `json:"piece,omitempty"`      // piece key under Parent
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
@@ -134,20 +133,31 @@ func PieceHold(p *Job) *contract.JobPause {
 	return &h
 }
 
-// RebuiltIn is the form any of the taken outputs was made in or from, given
-// the forms its finished pieces were made in: a fan-out names each output
-// after its piece. Taking none in particular takes them all.
-func (j *Job) RebuiltIn(taken, pieces map[string]string) string {
-	if len(pieces) == 0 || len(taken) == 0 {
-		return j.MadeRebuilt()
-	}
-	for _, dest := range slices.Sorted(maps.Keys(taken)) {
-		piece, _, _ := strings.Cut(taken[dest], "/")
-		if form := pieces[piece]; form != "" {
-			return form
+// RebuiltIn is what rebuilt programs made of the taken outputs, given what
+// they made of j's: a fan-out names each output after its piece. Taking none
+// in particular takes them all.
+func (j *Job) RebuiltIn(taken map[string]string, made []contract.RebuiltBy) []contract.RebuiltBy {
+	var out []contract.RebuiltBy
+	for _, r := range made {
+		if len(r.Pieces) > 0 && len(taken) > 0 {
+			used := false
+			for _, source := range taken {
+				piece, _, _ := strings.Cut(source, "/")
+				used = used || slices.Contains(r.Pieces, piece)
+			}
+			if !used {
+				continue
+			}
 		}
+		out = append(out, r)
 	}
-	return ""
+	if j.Trial != nil && len(out) == 0 {
+		out = append(out, contract.RebuiltBy{Form: j.Trial.Variant, Program: j.Trial.Program})
+	}
+	if j.Dependency != nil {
+		out = contract.AddRebuilt(out, j.Dependency.RebuiltBy...)
+	}
+	return out
 }
 
 // Checkpoint is one accepted checkpoint generation and where it was written.
@@ -167,24 +177,26 @@ type Checkpoint struct {
 // that knows no rebuilt forms.
 type FormSave struct {
 	Checkpoint
-	Form    string `json:"form"`              // the variant key that wrote it
-	Version string `json:"version,omitempty"` // the translation it ran under
+	RebuiltBy []contract.RebuiltBy `json:"rebuilt_by"` // the form under each translation that had a part in it
 }
 
 // SaveFor is what a run of the given variant goes on from, nil for the start.
 func (j *Job) SaveFor(variant string) *Checkpoint {
-	if j.FormSave != nil && j.FormSave.Form == variant {
-		return &j.FormSave.Checkpoint
+	if s, ok := j.FormSaves[variant]; ok {
+		return &s.Checkpoint
 	}
 	return j.Checkpoint
 }
 
 // NewestSave is the job's furthest save, whichever form wrote it.
 func (j *Job) NewestSave() *Checkpoint {
-	if j.FormSave != nil {
-		return &j.FormSave.Checkpoint
+	newest := j.Checkpoint
+	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
+		if s := j.FormSaves[form]; newest == nil || s.Generation > newest.Generation {
+			newest = &s.Checkpoint
+		}
 	}
-	return j.Checkpoint
+	return newest
 }
 
 // SavedFiles are all the files the job may still go on from.
@@ -199,8 +211,9 @@ func (j *Job) SavedFiles() []contract.FileRef {
 	if j.Checkpoint != nil {
 		add(j.Checkpoint)
 	}
-	if j.FormSave != nil {
-		add(&j.FormSave.Checkpoint)
+	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
+		s := j.FormSaves[form]
+		add(&s.Checkpoint)
 	}
 	return out
 }
@@ -293,6 +306,7 @@ type Attempt struct {
 
 	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
 
+	FormVersion string           `json:"form_version,omitempty"` // the translation its machine had when it was granted a rebuilt form
 	FormRefused bool             `json:"form_refused,omitempty"` // its rebuilt form was shown wrong while it ran
 	Replacement *ReplacementStop `json:"replacement,omitempty"`  // placement hold survives changes to Stop
 }
@@ -340,17 +354,9 @@ type Submission struct {
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 }
 
-// MadeRebuilt is the rebuilt form j's result was made in or from, "" for one
+// MadeRebuilt is what rebuilt programs j's result came through, none for one
 // made only by programs run as written. Production takes no other.
-func (j *Job) MadeRebuilt() string {
-	switch {
-	case j.Trial != nil:
-		return j.Trial.Variant
-	case j.Rebuilt == "" && j.Dependency != nil:
-		return j.Dependency.Rebuilt
-	}
-	return j.Rebuilt
-}
+func (j *Job) MadeRebuilt() []contract.RebuiltBy { return j.RebuiltIn(nil, j.RebuiltBy) }
 
 // Fingerprint identifies a submission's content: the folded, normalized spec
 // without its key and authoring origin. An identical repeat under the same

@@ -44,6 +44,71 @@ func (f *Form) key() string {
 // wrote it, not one rebuilt from it.
 func WrittenKey(variant string) bool { return !strings.Contains(variant, "-from-") }
 
+// RebuiltBy names what made a result, or a checkpoint, that no program run as
+// written made alone: the form, the kind of work and the translation it ran
+// under. A verdict is about exactly these three.
+type RebuiltBy struct {
+	Form    string   `json:"form"` // variant key
+	Program WorkKey  `json:"program,omitempty"`
+	Version string   `json:"version,omitempty"`
+	Pieces  []string `json:"pieces,omitempty"`  // of a fan-out: those made by it
+	Refused string   `json:"refused,omitempty"` // only in replies: why that form was found wrong since
+}
+
+func (r RebuiltBy) same(o RebuiltBy) bool {
+	return r.Form == o.Form && r.Program == o.Program && r.Version == o.Version
+}
+
+// Platforms are the GPU platform the form runs on and the one it was written for.
+func (r RebuiltBy) Platforms() (on, from string) {
+	on, from, _ = strings.Cut(r.Form, "/"+FormGPU+"-from-")
+	if parts := strings.Split(on, "/"); len(parts) > 2 {
+		on = parts[2]
+	}
+	return on, from
+}
+
+// AddRebuilt is list with each of more in it once, leaving list as it was.
+func AddRebuilt(list []RebuiltBy, more ...RebuiltBy) []RebuiltBy {
+	out := slices.Clone(list)
+	for _, r := range more {
+		i := slices.IndexFunc(out, r.same)
+		if i < 0 {
+			out = append(out, r)
+			continue
+		}
+		for _, piece := range r.Pieces {
+			if !slices.Contains(out[i].Pieces, piece) {
+				out[i].Pieces = append(slices.Clip(out[i].Pieces), piece)
+			}
+		}
+	}
+	return out
+}
+
+// RefusedResult tells the owner of a finished job that a form its result came
+// from has been found wrong since, and what to do. Both are empty for others.
+func (j Job) RefusedResult() (reason, next string) {
+	if j.State != StateSucceeded {
+		return "", ""
+	}
+	i := slices.IndexFunc(j.RebuiltBy, func(r RebuiltBy) bool { return r.Refused != "" })
+	if i < 0 {
+		return "", ""
+	}
+	r := j.RebuiltBy[i]
+	on, from := r.Platforms()
+	what := "its result"
+	if len(r.Pieces) > 0 {
+		what = "the result of " + strings.Join(r.Pieces, ", ")
+	}
+	next = "run it again with --platform " + from + " and a new --key"
+	if d := j.Dependency; d != nil && slices.ContainsFunc(d.RebuiltBy, r.same) {
+		what, next = "a result it was made from", "run job "+d.Job+" again with --platform "+from+" and a new --key, then this one after it"
+	}
+	return what + " comes from a program written for " + from + " and rebuilt for " + on + ", which was found wrong there later: " + r.Refused, next
+}
+
 // FormBuild says which form of which kind of work an environment is rebuilt
 // for. How the build ends is a fact about that form, never about a job.
 type FormBuild struct {

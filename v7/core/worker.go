@@ -1560,9 +1560,18 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if !contract.WrittenKey(a.VariantKey) {
-			j.FormSave = &store.FormSave{Checkpoint: c, Form: a.VariantKey, Version: q.machineForms(a.Machine)}
-		} else if j.Checkpoint = &c; j.FormSave != nil && j.FormSave.Generation <= c.Generation {
-			w.dropFormSave(j)
+			s := store.FormSave{Checkpoint: c, RebuiltBy: q.rebuiltBy(j, a, q.formVersion(a, nil))}
+			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
+				j.FormSaves = map[string]store.FormSave{}
+			}
+			j.FormSaves[a.VariantKey] = s
+		} else {
+			j.Checkpoint = &c
+			for form, s := range j.FormSaves {
+				if s.Generation <= c.Generation {
+					w.dropFormSave(j, form)
+				}
+			}
 		}
 		w.see = append(w.see, refs(files)...)
 		return nil

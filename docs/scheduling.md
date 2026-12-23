@@ -59,9 +59,17 @@ a while. Work whose result a production job is waiting for runs as written, and
 is sent back if it had started rebuilt, even if it finishes before it hears.
 A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
 written as written, and saves its own beside it, but a run as written goes on only
-from its own last save, or starts over. Rebuilt saves are dropped when the form is
-refused, when production comes to wait for the job, or when it has got as far as
-written.
+from its own last save, or starts over. Each rebuilt form keeps its own save, so a
+job that moves from Apple to NVIDIA and back goes on from where Apple left it. A
+rebuilt save is dropped when its form is refused, also while the job lies failed,
+when production comes to wait for the job, or when it has got as far as written.
+
+When a form is refused after jobs have finished in it, those results are marked.
+`myce status --project PROJECT` lists them, `myce status JOB_ID` says why, and both
+say how to run the job again as written. Jobs that took such a result are listed too.
+Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
+expire, and the marks go with them.
+
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each

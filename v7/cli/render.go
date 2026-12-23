@@ -28,6 +28,9 @@ func jobReason(j contract.Job) (reason, next string) {
 	if c := j.ExecutionCause; j.State == contract.StateFailed && c != nil && c.Operation == "sidecar" && c.DetailCode != "" {
 		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
 	}
+	if reason, next := j.RefusedResult(); reason != "" {
+		return reason, next
+	}
 	if j.Stall != nil {
 		return j.Stall.String(), j.Stall.Action(j.ID)
 	}

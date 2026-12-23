@@ -171,6 +171,9 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 			state = "stalled"
 		}
 		counts[state]++
+		if j.State == contract.StateSucceeded && slices.ContainsFunc(j.RebuiltBy, func(r contract.RebuiltBy) bool { return r.Refused != "" }) {
+			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "must not be used:", oneLine(j.Reason)), oneLine(j.Next))})
+		}
 		if state == "stalled" || j.State == contract.StateFailed {
 			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "failed.", oneLine(j.Reason)), cmpOr(oneLine(j.Next), "check myce status "+j.ID))})
 			if j.Stall != nil {
