@@ -1322,58 +1322,100 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 }
 
 // Off is the owner's, not the queue's: a laptop away from the fleet still
-// stops at once, and the queue gets the result at the next On.
+// stops at once, and the queue gets the result at the next On. A final save
+// can't be published before then either, so the next worker reads the exit
+// again. It must still know Mycelium asked for it: a job that saved and
+// exited 0 has not finished its work, and one that was killed did not fail.
 func TestOffWithoutTheQueue(t *testing.T) {
-	h := makeHarness(t)
-	off := make(chan os.Signal, 2)
-	cfg := h.config()
-	cfg.Off, cfg.Clock = off, contract.SystemClock{}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable), start(contract.AttemptRef{Job: "plain", Attempt: 1})}})
-	done := make(chan error, 1)
-	go func() { done <- Run(t.Context(), cfg) }()
-	h.wait(func() bool { return h.runner.count() == 2 }, false, func() {})
-	saving, plain := h.runner.proc(0), h.runner.proc(1)
-	if saving.ref != ref1 {
-		saving, plain = plain, saving
+	for _, c := range []struct {
+		name string
+		now  bool // the owner presses again: "Stop now"
+		exit contract.Exit
+	}{
+		{name: "the job saves and exits", exit: contract.Exit{Code: 0}},
+		{name: "stop now", now: true, exit: contract.Exit{Code: -1, Signaled: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := makeHarness(t)
+			h.publish = func(_ contract.AttemptRef, dir, _ string) Publisher {
+				return queuePublisher{fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}, h.api}
+			}
+			off := make(chan os.Signal, 2)
+			cfg := h.config()
+			cfg.Off, cfg.Clock = off, contract.SystemClock{}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable), start(contract.AttemptRef{Job: "plain", Attempt: 1})}})
+			done := make(chan error, 1)
+			go func() { done <- Run(t.Context(), cfg) }()
+			h.wait(func() bool { return h.runner.count() == 2 }, false, func() {})
+			saving, plain := h.runner.proc(0), h.runner.proc(1)
+			if saving.ref != ref1 {
+				saving, plain = plain, saving
+			}
+			h.api.mu.Lock()
+			h.api.offline = true
+			h.api.mu.Unlock()
+			off <- os.Interrupt
+			stopped := func(p *fakeProc) func() bool {
+				return func() bool { term, killed, _, _ := p.state(); return term+killed > 0 }
+			}
+			h.wait(func() bool { return stopped(saving)() && stopped(plain)() }, false, func() {})
+			plain.exit(contract.Exit{Code: 143})
+			select {
+			case <-done:
+				t.Fatal("exited while a job was still saving")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if c.now {
+				off <- os.Interrupt
+				h.wait(func() bool { _, killed, _, _ := saving.state(); return killed == 1 }, false, func() {})
+			} else {
+				saving.exit(c.exit)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Off waited for an unreachable queue")
+			}
+			h.api.mu.Lock()
+			h.api.offline = false
+			h.api.mu.Unlock()
+			// The runtime keeps each exit until its result is recorded.
+			for p, exit := range map[*fakeProc]contract.Exit{saving: c.exit, plain: {Code: 143}} {
+				h.runner.adopt[p.ref] = newProc(p.ref, p.dirs, h.ev)
+				h.runner.adopt[p.ref].exit(exit)
+			}
+			h.boot()
+			h.until(func() bool {
+				h.api.mu.Lock()
+				defer h.api.mu.Unlock()
+				return len(h.api.results) == 2
+			}, false)
+			for _, r := range h.api.results {
+				if r.Success || r.Outcome != contract.OutcomePlanned || r.Cause.Code != string(contract.StopLeave) || r.StopKind != contract.StopLeave {
+					t.Errorf("result: %+v, cause %+v", r, r.Cause)
+				}
+			}
+		})
 	}
-	h.api.mu.Lock()
-	h.api.offline = true
-	h.api.mu.Unlock()
-	off <- os.Interrupt
-	stopped := func(p *fakeProc) func() bool {
-		return func() bool { term, killed, _, _ := p.state(); return term+killed > 0 }
+}
+
+// queuePublisher needs the queue to publish, as the real one does.
+type queuePublisher struct {
+	fakePublisher
+	api *fakeAPI
+}
+
+func (p queuePublisher) Final(ctx context.Context) error {
+	p.api.mu.Lock()
+	offline := p.api.offline
+	p.api.mu.Unlock()
+	if offline {
+		return errors.New("queue unreachable")
 	}
-	h.wait(func() bool { return stopped(saving)() && stopped(plain)() }, false, func() {})
-	plain.exit(contract.Exit{Code: 143})
-	select {
-	case <-done:
-		t.Fatal("exited while a job was still saving")
-	case <-time.After(20 * time.Millisecond):
-	}
-	off <- os.Interrupt // Stop now
-	h.wait(func() bool { _, killed, _, _ := saving.state(); return killed == 1 }, false, func() {})
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Off waited for an unreachable queue")
-	}
-	h.api.mu.Lock()
-	h.api.offline = false
-	h.api.mu.Unlock()
-	h.boot()
-	h.until(func() bool {
-		h.api.mu.Lock()
-		defer h.api.mu.Unlock()
-		return len(h.api.results) == 2
-	}, false)
-	for _, r := range h.api.results {
-		if r.Outcome != contract.OutcomePlanned || r.Cause.Code != string(contract.StopLeave) {
-			t.Fatalf("result: %+v", r)
-		}
-	}
+	return p.fakePublisher.Final(ctx)
 }
 
 // Two answered check-ins can carry the same clock reading: Windows' clock
@@ -3020,6 +3062,9 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 				}
 			}
 			h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+			if res, _ := h.api.result(); res.Success || res.Outcome != contract.OutcomePlanned || res.Cause.Code != string(contract.StopPreempt) {
+				t.Fatalf("result %+v, cause %+v", res, res.Cause)
+			}
 			saves := h.saves()
 			if len(saves) != 1 || saves[0].Checkpoint.Generation != 3 {
 				t.Fatalf("saves %+v", saves)

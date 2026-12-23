@@ -1389,6 +1389,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	}
 	w.mu.Unlock()
+	w.recordStop(a)
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -1398,11 +1399,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	a.phase = contract.PhaseExited
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
-	var stop *stopReq
-	if a.stop != nil {
-		copy := *a.stop
-		stop = &copy
-	}
+	stop := a.rec.Stopped
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.RAMRetry
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
@@ -1446,15 +1443,10 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
-	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault != nil:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, pipelineFault
-		if pipelineFault.Headroom(nil) != nil {
-			res.Outcome = contract.OutcomeHostFault
-		}
 	case stop != nil:
-		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
-		if stop.cause == contract.StopMemory {
+		res.Outcome, res.Cause = stop.Outcome, stop.Cause
+		res.StopKind, res.MemoryAtStop = stop.Kind, stop.Memory
+		if stop.Kind == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
 	case exit.MemoryLimitHit:
@@ -1521,6 +1513,32 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	return &res
+}
+
+// recordStop writes down what the stop makes of this exit before anything
+// waits on the queue or lets the worker go, so the next worker settles the
+// same exit the same way. Without it a job that saved and exited 0 would
+// count as finished, and one that was killed as failed.
+func (w *worker) recordStop(a *attempt) {
+	w.lockRecord(a)
+	defer w.mu.Unlock()
+	if a.stop == nil || a.rec.Stopped != nil {
+		return
+	}
+	s := &stopped{Kind: a.stop.cause, Memory: a.stop.reading}
+	s.Outcome, s.Cause = a.stop.outcome(peaks(a.reading, a.launch.Expected))
+	if fault := a.pipelineFault; fault != nil && s.Kind == contract.StopPipeline {
+		s.Outcome, s.Cause = contract.OutcomeJobFault, fault
+		if fault.Headroom(nil) != nil {
+			s.Outcome = contract.OutcomeHostFault
+		}
+	}
+	rec := a.rec
+	rec.Stopped = s
+	if err := w.writeRecordLocked(a, rec); err != nil {
+		log.Printf("worker: %v: record stop: %v", a.ref, err)
+	}
+	a.rec.Stopped = s
 }
 
 // publishFinal publishes the save the job made on its way out, after exit
