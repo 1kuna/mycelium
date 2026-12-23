@@ -18,6 +18,10 @@ type Job struct {
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
 
+	Trial      *Trial `json:"trial,omitempty"`       // this job only checks a form of another
+	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
+	FormWhy    string `json:"form_why,omitempty"`
+
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
 	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
@@ -557,4 +561,20 @@ func (t *Tx) Observe(o contract.Observation) error {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// Trial is one internal run of a job in a form not yet shown right. Its
+// output is compared with the job's own accepted result.
+type Trial struct {
+	Job     string           `json:"job"`    // the run itself
+	Source  string           `json:"source"` // the job whose result is the reference
+	Work    contract.WorkKey `json:"work"`
+	Variant string           `json:"variant"`
+	Machine string           `json:"machine"`
+	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise
+
+	Check      string               `json:"check,omitempty"` // a noise run's ordinary run
+	NeedsNoise bool                 `json:"needs_noise,omitempty"`
+	Report     *contract.FormReport `json:"report,omitempty"`
+	Failed     string               `json:"failed,omitempty"` // the program failed there
 }

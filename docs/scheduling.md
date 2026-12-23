@@ -13,6 +13,44 @@ then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
+### GPU forms
+
+A PyTorch job written for one maker's GPU also gets a derived variant for each
+other maker (`.../gpu-from-cuda`, `.../gpu-from-xpu`). The worker keeps the
+locked package versions but takes the builds for its own GPU, then runs the
+unedited program behind a layer that gives it the GPU it was written for. A
+derived variant is never first choice by default: it has to be shown.
+
+1. After a job succeeds as written, the planner may repeat its work in the new
+   form on an idle machine, as a separate internal trial. The first run of each
+   GPU operation is also redone on the CPU and compared.
+2. The queue compares the trial's output files with the job's. Text and whole
+   numbers must be equal. Other numbers that differ get a second trial with
+   rounding-sized noise, and must stay within three times the movement it causes.
+   In CSV and TSV tables that includes whole numbers the noise also moves, such
+   as an area. Black-and-white masks are judged by the share of pixels that
+   flips, with the noise measured over a numbered set of them.
+3. An agreeing form is shown: later jobs of the same project and kind of work
+   may run in it on that kind of GPU, priced from its measured setup and run
+   times. A disagreeing one is refused, and so is one whose answer
+   can't be judged: noise alone moves it by 1% or more, or it differs and the
+   job draws random numbers.
+
+A trial's output is never delivered. A shown form that later fails is run again
+as written, and is refused if that succeeds. Production jobs, jobs with a
+pinned card or `verified_only`, compiled extensions of one maker (Triton
+kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no
+derived variant.
+
+A registered extension gets one when it has a single variant for that maker's
+GPU, a qualification check, no setup command, and PyTorch locked in every
+environment it uses, sidecars included. All of them are rebuilt. Its own check
+and recorded baseline decide, on each card, as they do for the variant its
+author wrote: the trial runs that check first, and a pass shows the form. Files
+the extension expects on the machine but does not declare are not moved, so its
+check fails where they are missing. Production still runs only the authored variants, on
+the kinds in `myce parity list`.
+
 Placement learns duration and peak memory from comparable jobs per target.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the

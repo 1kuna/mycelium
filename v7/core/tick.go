@@ -23,6 +23,7 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
+	q.startJudging(ctx)
 	return q.planPass()
 }
 

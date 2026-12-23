@@ -542,9 +542,10 @@ type Variant struct {
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
-	BuildRecipe      string     `json:"build_recipe,omitempty"`
-	Comparison       Comparison `json:"comparison,omitzero"`
-	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
+	BuildRecipe      string      `json:"build_recipe,omitempty"`
+	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
+	Comparison       Comparison  `json:"comparison,omitzero"`
+	ReadyEnvironment bool        `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -1271,6 +1272,8 @@ type JobView struct {
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
+
+	FormFailed string `json:"-"` // variant key of a form this job failed in: it runs as written instead
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 }

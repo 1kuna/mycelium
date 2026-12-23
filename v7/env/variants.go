@@ -126,7 +126,57 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return append(out, gpuForms(s, nil, out)...), nil
+}
+
+// gpuForms are the ways to run a job on GPUs its author never wrote for: the
+// same program in environments rebuilt for that GPU, behind the layer in
+// package anygpu. They follow the authored variants, whose indexes persist.
+// Production runs only where its author put it.
+func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Variant) []contract.Variant {
+	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" {
+		return nil // an exact card, or an exact comparison
+	}
+	var from *contract.Variant
+	for i, v := range authored {
+		if (v.Target.Platform == "cuda" || v.Target.Platform == "xpu") && !v.PlatformConflict && from == nil {
+			from = &authored[i]
+		}
+	}
+	if from == nil || from.Environment == nil {
+		return nil
+	}
+	recipes := append([]contract.EnvironmentRecipe{*from.Environment}, from.SidecarEnvironments...)
+	if slices.ContainsFunc(recipes, func(r contract.EnvironmentRecipe) bool { return !usesTorch(&r) || r.LockedWheels() }) {
+		return nil
+	}
+	if x == nil {
+		if from.Sidecars {
+			return nil
+		}
+	} else if ev, ok := writtenFor(x, from.Target.Platform); !ok || len(ev.Check) == 0 || len(ev.Setup) > 0 {
+		return nil // its own check is what decides whether a form of it may run
+	}
+	var out []contract.Variant
+	for _, t := range []contract.ExecutionTarget{{OS: "linux", Platform: "cuda"}, {OS: "linux", Arch: "amd64", Platform: "xpu"}, {OS: "darwin", Arch: "arm64", Platform: "metal"}} {
+		has := func(o contract.ExecutionTarget) bool { return o.Platform == t.Platform }
+		if slices.ContainsFunc(authored, func(v contract.Variant) bool { return has(v.Target) }) ||
+			x != nil && slices.ContainsFunc(x.Variants, func(v contract.ExtensionVariant) bool { return has(v.Target) }) {
+			continue
+		}
+		rebuilt := make([]contract.EnvironmentRecipe, len(recipes))
+		for i, r := range recipes {
+			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", 0, ""
+			r.TargetStaging = nil
+			r.Key = RecipeKey(r)
+			rebuilt[i] = r
+		}
+		v := *from
+		v.Target, v.Environment, v.SidecarEnvironments = t, &rebuilt[0], rebuilt[1:]
+		v.Form = &contract.Form{Kind: contract.FormGPU, From: from.Target.Platform, Check: true}
+		out = append(out, v)
+	}
+	return out
 }
 
 // LockFindings checks the authored recipe independent of a worker's package
@@ -223,7 +273,8 @@ func targetsFor(declared []contract.ExecutionTarget, platforms []string) []contr
 }
 
 // extensionVariants: an extension runs only as its declared variants, with
-// no inheritance or fallback between them (MY-12).
+// no inheritance or fallback between them (MY-12). A variant rebuilt for
+// another GPU must still pass the extension's own check there.
 func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
 	if e == nil {
 		return nil, invalid("extension_unknown", fmt.Sprintf("extension %q (%s) is not registered", s.Extension, s.ExtensionDigest))
@@ -310,7 +361,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return append(out, gpuForms(s, e, out)...), nil
 }
 
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {

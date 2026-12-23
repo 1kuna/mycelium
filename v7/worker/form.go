@@ -1,0 +1,71 @@
+package worker
+
+import (
+	"log"
+	"path/filepath"
+
+	"mycelium/v7/anygpu"
+	"mycelium/v7/contract"
+)
+
+func gpuForm(l *contract.Launch) bool {
+	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
+}
+
+// formDir is inside the attempt's own temporary directory, which every
+// sandbox lets the job read and write.
+func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Tmp, "anygpu") }
+
+// installForm prepares what a derived form adds to the job's environment.
+func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[string]string), error) {
+	if !gpuForm(l) {
+		return func(map[string]string) {}, nil
+	}
+	mode := anygpu.Run
+	switch {
+	case l.Extension != nil: // its own check decides, and must see what its jobs will
+	case l.Trial == contract.TrialCheck:
+		mode = anygpu.Check
+	case l.Trial == contract.TrialNoise:
+		mode = anygpu.Noise
+	}
+	layer, err := anygpu.Install(formDir(d), l.Variant.Form.From, mode)
+	if err != nil {
+		return nil, err
+	}
+	return func(env map[string]string) {
+		for k, v := range layer {
+			if k == "PYTHONPATH" && env[k] != "" {
+				v += string(filepath.ListSeparator) + env[k]
+			}
+			env[k] = v
+		}
+	}, nil
+}
+
+// formResult adds what the translation saw to an exited attempt's result. A
+// program can catch a refusal, skip the work and still exit 0, so the report
+// decides, not the exit code.
+func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
+	if !gpuForm(&a.launch) {
+		return
+	}
+	r, err := anygpu.ReadReport(formDir(a.dirs))
+	if err != nil {
+		log.Printf("worker: %v: %v", a.ref, err)
+	}
+	res.Form = &contract.FormReport{Version: anygpu.Version(), Random: r.Random > 0}
+	if len(r.Mismatch) > 0 {
+		res.Form.Mismatch = r.Mismatch[0]
+	}
+	switch {
+	case len(r.Refused) > 0:
+		res.Form.Refused = r.Refused[0]
+	case res.Success && !r.Loaded:
+		res.Form.Refused = "its GPU work does not go through PyTorch"
+	default:
+		return
+	}
+	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeJobFault
+	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
+}

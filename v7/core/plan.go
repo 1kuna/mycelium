@@ -273,6 +273,9 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable, Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
+	if j := q.jobs[a.Ref.Job]; j != nil {
+		v.Trial = j.Trial != nil
+	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
 		if !q.legacyPlacement {
@@ -476,7 +479,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if parent := q.jobs[j.Parent]; parent != nil {
 		v.Entry = parent.Spec.Name
 	}
-	v.Opening = j.Opening
+	v.Opening, v.FormFailed = j.Opening, j.FormFailed
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
@@ -649,7 +652,11 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 				if !j.LegacyPlan && v.HasEnvironment() {
 					v = v.ForInventory(m.Inventory)
 				}
-				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
+				e := est.Estimate(input, v, m)
+				if v.Form != nil && j.FormFailed != "" && j.FormFailed == contract.VariantKey(j.Variants[vi]) {
+					e.Refused = "this job failed that way, so it runs as written"
+				}
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
 	}
@@ -784,6 +791,9 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
 			}
+		}
+		for i, st := range p.Trials {
+			q.startTrial(w, st, len(p.Starts)+i)
 		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)

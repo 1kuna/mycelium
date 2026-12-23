@@ -499,6 +499,7 @@ type EnvironmentRecipe struct {
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
+	Retarget         bool              `json:"retarget,omitempty" yaml:"-"` // the lock is for another GPU: rebuild it for Platform first
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
 	Manifest         string            `json:"manifest,omitempty" yaml:"manifest,omitempty"`
