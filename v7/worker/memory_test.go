@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +38,7 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	check := func(s contract.Sample, room uint64) {
 		t.Helper()
 		p := s.Pools[0]
-		if p.ReserveBytes != reserve || p.OwnersPeakBytes != 0 || p.Ceiling() != capacity-reserve {
+		if p.ReserveBytes != reserve || p.Ceiling() != capacity-reserve {
 			t.Fatalf("load changed the RAM reserve or ceiling: %+v", p)
 		}
 		m := contract.MachineView{ID: "node", Lending: true, Fresh: true, Sample: s, Inventory: contract.Inventory{
@@ -219,43 +218,4 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
-}
-
-func TestOwnersPeakUsesOnlyConsecutiveIdleReadings(t *testing.T) {
-	h := newHarness(t)
-	sample := func(used uint64) uint64 {
-		h.prober.set(func(s *contract.Sample) {
-			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 64*memoryGiB - used}}
-		})
-		h.clock.Advance(time.Second)
-		h.cycle()
-		return h.api.last().Sample.Pools[0].OwnersPeakBytes
-	}
-	sample(memoryGiB)
-	// An ordinary host still samples owner memory while prewarming.
-	ctx, cancel := context.WithCancelCause(h.ctx)
-	defer cancel(nil)
-	h.w.preparations = map[string]*preparation{"env": &preparation{key: "env", ctx: ctx, cancel: cancel, started: h.clock.Now()}}
-	sample(6 * memoryGiB)
-	if p := sample(6 * memoryGiB); p != 6*memoryGiB {
-		t.Fatalf("owners' peak %d; want 6 GiB", p)
-	}
-	h.w.preparations = nil
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	sample(40 * memoryGiB)
-	h.runner.proc(0).exit(contract.Exit{})
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
-	h.until(h.gone(ref1), false)
-	// RAM still reports the ended tree; the next idle reading drops it.
-	sample(40 * memoryGiB)
-	if p := sample(2 * memoryGiB); p != 6*memoryGiB {
-		t.Fatalf("attempt memory changed the owners' peak to %d", p)
-	}
-	h.clock.Advance(24 * time.Hour)
-	if p := sample(2 * memoryGiB); p != 2*memoryGiB {
-		t.Fatalf("expired owners' peak %d; want 2 GiB", p)
-	}
 }

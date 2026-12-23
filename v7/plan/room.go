@@ -571,7 +571,7 @@ func every(*holder) bool { return true }
 func (m *machine) ramCapacity() int64 {
 	for _, p := range m.v.Sample.Pools {
 		if p.Name == "ram" {
-			return clampBytes(p.AdmissionCapacity())
+			return clampBytes(p.Ceiling())
 		}
 	}
 	return clampBytes(m.v.Inventory.RAMBytes)

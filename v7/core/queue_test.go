@@ -3789,11 +3789,6 @@ func TestHostProfileInstalledSlice(t *testing.T) {
 	if mv.Inventory.SliceCores != 2 || ram.CapacityBytes != inv.RAMBytes || ram.AdmissionReserve() != 12<<30 || ram.Ceiling() != 4<<30 {
 		t.Fatalf("got %+v, cores %v", ram, mv.Inventory.SliceCores)
 	}
-	req.Sample.Pools[0].OwnersPeakBytes = 20 << 30
-	check()
-	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_control_invalid" {
-		t.Fatalf("accepted zero effective capacity: %v", err)
-	}
 }
 
 // A refused private attempt has no result to keep: its release lets the

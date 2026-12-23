@@ -69,6 +69,7 @@ type pass struct {
 	running  map[string]int
 	group    map[string]int
 	typical  typical
+	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
 	stuck    map[string]stuck // shape -> why its last job found no room, until room appears
 	starts   []*hold
 	out      contract.Plan
@@ -103,8 +104,16 @@ type typical struct {
 
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
-		stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
+		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		for k := range m.Running {
+			if a := &m.Running[k]; a.Exited && !a.Stopping && !a.ExitedAt.IsZero() && s.Now.Sub(a.ExitedAt) <= m.Allowance {
+				p.ended[a.Ref.Job] = true
+			}
+		}
+	}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project],
@@ -118,6 +127,7 @@ func newPass(s *contract.Snapshot) *pass {
 			p.waiting = append(p.waiting, j)
 		}
 	}
+	p.finishBegun()
 	slices.SortFunc(p.waiting, compareRank)
 	for i, j := range p.waiting {
 		j.pos = i
@@ -130,6 +140,40 @@ func newPass(s *contract.Snapshot) *pass {
 		p.byID[m.v.ID] = m
 	}
 	return p
+}
+
+// next says whether v can start, or could the moment the step before it,
+// which has just ended, has its result accepted.
+func (p *pass) next(v *contract.JobView) bool { return v.Ready || p.ended[v.Upstream] }
+
+// finishBegun keeps a project's own order when the room one of its jobs has
+// been waiting for is due: the next step of work it has begun still goes
+// before work it has not. Another project's turn is still its own.
+func (p *pass) finishBegun() {
+	type own struct {
+		tier    int
+		project string
+	}
+	due := map[own]int{} // the earliest stage of those jobs
+	for _, j := range p.waiting {
+		k := own{j.tier, j.v.Project}
+		if at, ok := due[k]; j.owed && (!ok || j.v.Stage < at) {
+			due[k] = j.v.Stage
+		}
+	}
+	turn := map[int]*job{} // whose turn it is at each rank
+	for _, j := range p.waiting {
+		if l := turn[j.tier]; j.v.Ready && j.v.Reason == nil && (l == nil || j.usage < l.usage) {
+			turn[j.tier] = j
+		}
+	}
+	for _, j := range p.waiting {
+		if l := turn[j.tier]; l != nil && l.v.Project != j.v.Project && l.usage < j.usage {
+			continue // another project has had less
+		}
+		at, ok := due[own{j.tier, j.v.Project}]
+		j.owed = j.owed || ok && j.v.Stage > at && p.next(j.v)
+	}
 }
 
 // compareRank is the order work gets room in. Class and priority come first,

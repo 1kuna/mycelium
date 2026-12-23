@@ -1463,7 +1463,7 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 func TestUnsharedParentPlacement(t *testing.T) {
 	ordinary := node("a", 8, 32)
 	ordinary.Sample.Pools[0].ReserveBytes = 4 * gb
-	ordinary.Sample.Pools[0].OwnersPeakBytes = 12 * gb
+	ordinary.Sample.Pools[0].FreeBytes = 20 * gb
 	active := cpuJob("active", 2, 8)
 	run(&ordinary, &active, t0.Add(-time.Minute))
 	gpu := node("b", 12, 64, card{"cuda:0", "cuda", 24})

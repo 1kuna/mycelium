@@ -283,8 +283,6 @@ func (w *worker) startLocked(l contract.Launch) {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
 	}
 	a := w.newAttempt(l, rec)
-	w.owners.generation++
-	w.owners.paired = false
 	w.attempts[l.Ref] = a
 	w.wg.Add(1)
 	if !ok {

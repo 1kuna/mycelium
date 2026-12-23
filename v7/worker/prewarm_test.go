@@ -587,11 +587,11 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	w.preparations = map[string]*preparation{"env": &preparation{ctx: ctx, cancel: cancel}}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.applyLocked(contract.Sample{}, true)
+	w.applyLocked(contract.Sample{})
 	if err := context.Cause(ctx); err != nil {
 		t.Fatalf("missing RAM reading canceled preparation: %v", err)
 	}
-	w.applyLocked(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 4 << 30}}}, true)
+	w.applyLocked(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 4 << 30}}})
 	if err := context.Cause(ctx); err != errPreparationPressure {
 		t.Fatalf("measured RAM exhaustion did not cancel preparation: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestPreparationPressure(t *testing.T) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			for range 36 {
-				w.applyLocked(sample, false)
+				w.applyLocked(sample)
 				if w.preparationRAM(sample) != 0 {
 					t.Fatal("pressure admitted new work")
 				}
@@ -653,7 +653,7 @@ func TestPreparationPressure(t *testing.T) {
 				t.Fatalf("restarted the build: %s", p.stopEvidence)
 			}
 			sample.Pools[0].FreeBytes = gib
-			w.applyLocked(sample, false)
+			w.applyLocked(sample)
 			if context.Cause(ctx) != errPreparationPressure {
 				t.Fatal("kept the build after its room was gone")
 			}
@@ -801,7 +801,7 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			if tc.foot != 0 {
 				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": tc.foot}}}
 			}
-			w.applyLocked(sample, false)
+			w.applyLocked(sample)
 			cause := context.Cause(prep.ctx)
 			w.mu.Unlock()
 			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
