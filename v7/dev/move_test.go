@@ -1,0 +1,98 @@
+//go:build darwin || linux
+
+package dev
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/contract"
+	"mycelium/v7/core"
+	"mycelium/v7/internal/paged"
+)
+
+// The move stops at every step in turn, as a crash would, and the next run
+// continues it. No queue starts until it is finished.
+func TestMoveQueueResumesAtEveryStep(t *testing.T) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	db, member := filepath.Join(root, "queue.db"), filepath.Join(root, "member")
+	owner, record := returnedOwner(t, member, "move-fixture")
+	must(os.WriteFile(filepath.Join(root, ".myce-format"), []byte(contract.StateFormat), 0o644))
+	// What the first conversion left behind.
+	must(os.WriteFile(db, []byte("sealed"), 0o600))
+	must(os.WriteFile(db+"-wal", []byte("its log"), 0o600))
+	open := func() (*QueueNode, error) {
+		return NewQueue(QueueConfig{DB: db, Clock: contract.SystemClock{}, API: api.Options{Token: "test"}})
+	}
+
+	n, err := open()
+	must(err)
+	must(n.Queue.SetSetting(ctx, "core.attempt-custody-v1", []byte("true")))
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, LogicalCPUs: 4, RAMBytes: 8 << 30, Fingerprint: "f"}
+	round := contract.Checkin{Machine: "worker", Session: "s", Ledger: "l", LedgerComplete: true, TerminalGeneration: "move-fixture", Version: "v2",
+		Round: 1, Inventory: &inv, Sample: contract.Sample{At: time.Now(), FreeCPUs: 4, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: inv.RAMBytes}}}}
+	_, err = n.Queue.Checkin(ctx, round)
+	must(err)
+	job, err := n.Queue.Submit(ctx, contract.SubmitRequest{Spec: contract.Spec{Name: "t", Project: "p", Run: contract.RunSpec{Command: []string{"true"}}}})
+	must(err)
+	must(n.Close())
+
+	if err := MoveQueue(ctx, db, "v3", true, io.Discard); err == nil || !strings.Contains(err.Error(), "machine worker last ran v2") {
+		t.Fatalf("a worker on another release: %v", err)
+	}
+	must(MoveQueue(ctx, db, "v2", false, io.Discard))
+	n, err = open()
+	must(err) // nothing has changed yet
+	must(n.Close())
+
+	crash := errors.New("crash")
+	for _, step := range []string{"ended", "signed", "recorded", "cleared", "placed"} {
+		err := moveQueue(ctx, db, "v2", true, io.Discard, func(at string) error {
+			if at == step {
+				return crash
+			}
+			return nil
+		})
+		if !errors.Is(err, crash) {
+			t.Fatalf("did not reach %s: %v", step, err)
+		}
+		if n, err := open(); err == nil || !strings.Contains(err.Error(), "myce queue move --apply") {
+			t.Fatalf("after %s a queue started: %v %v", step, n, err)
+		}
+		if _, err := paged.OpenWriter(filepath.Join(member, "projection"), owner.Limits, record.Root); !errors.Is(err, paged.ErrBase) {
+			t.Fatalf("after %s an older release can open the old queue: %v", step, err)
+		}
+	}
+	must(MoveQueue(ctx, db, "v2", true, io.Discard))
+	must(MoveQueue(ctx, db, "v2", true, io.Discard)) // already moved
+
+	n, err = open()
+	must(err)
+	defer n.Close()
+	if j, err := n.Queue.Job(ctx, job.ID); err != nil || j.State != contract.StateQueued {
+		t.Fatalf("the job after the move: %+v %v", j, err)
+	}
+	round.Round++
+	reply, err := n.Queue.Checkin(ctx, round)
+	must(err)
+	id := contract.QueueID(n.Queue.(*core.Queue).ID())
+	if m := reply.Moved; m == nil || m.Queue != id || !m.Valid(owner.SealKey, owner.Identity.Cluster, record.Root.Term) {
+		t.Fatalf("the worker was told %+v by queue %s", m, id)
+	}
+	if left, _ := filepath.Glob(filepath.Join(root, moveNext+"*")); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
+	}
+}

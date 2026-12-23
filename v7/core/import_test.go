@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,23 +17,29 @@ import (
 	"mycelium/v7/store"
 )
 
+// convert writes the paged queue to a plain database, and proves that both
+// say the same about every record.
+func (r *rig) convert(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	m := r.Queue.(*Member)
+	must(t, m.SetSetting(ctx, custodyModelVersion, []byte("true"))) // the first conversion wrote it
+	cfg := r.env.cfg
+	cfg.DB = filepath.Join(t.TempDir(), "queue.db")
+	must(t, m.exec.data.Freeze(ctx, func(v *paged.View, _ func() error) error {
+		return ImportPaged(ctx, cfg.DB, r.clock, v)
+	}))
+	q, err := Open(cfg)
+	must(t, err)
+	_, err = SameAnswers(ctx, m, q)
+	must(t, errors.Join(err, q.Close()))
+	return cfg.DB
+}
+
 // move replaces the paged engine with the plain one, as `myce queue move`
 // does, and opens it.
 func (r *rig) move(t *testing.T) {
 	t.Helper()
-	m := r.Queue.(*Member)
-	path := filepath.Join(t.TempDir(), "queue.db")
-	must(t, m.exec.data.Freeze(t.Context(), func(v *paged.View, _ func() error) error {
-		return ImportPaged(t.Context(), path, r.clock, v)
-	}))
-	cfg := r.env.cfg
-	cfg.DB = path
-	q, err := Open(cfg)
-	must(t, err)
-	n, err := SameAnswers(t.Context(), m, q)
-	must(t, err)
-	t.Logf("%d jobs", n)
-	must(t, q.Close())
+	path := r.convert(t, t.Context())
 	r.closeQueue()
 	db, err := store.Open(path, r.clock)
 	must(t, err)
@@ -52,7 +60,6 @@ func TestMoveToPlainQueue(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
 	r := newRig(t, e, true)
-	must(t, r.SetSetting(ctx, custodyModelVersion, []byte("true"))) // the first conversion brought it
 	must(t, r.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
 
 	common := contract.FileManifest{}

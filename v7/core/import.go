@@ -223,6 +223,15 @@ func (m *pagedImport) attempt(row int64) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if a.Live() && a.Executable() {
+		var on store.Machine
+		if _, err := readWorkerRow(m.v, store.Machines, a.Machine, &on); err != nil {
+			return nil, err
+		}
+		if on.Session == "" {
+			return nil, fmt.Errorf("attempt %s is live, and its machine %q has no session", store.AttemptID(a.Ref), a.Machine)
+		}
+	}
 	return json.Marshal(a.Attempt)
 }
 

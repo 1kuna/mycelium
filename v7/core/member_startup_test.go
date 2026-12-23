@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -22,7 +23,7 @@ import (
 
 func returnedMemberFixture(t *testing.T, cfg Config) (func() (*Member, func()), contract.TerminalGeneration) {
 	t.Helper()
-	ctx := t.Context()
+	ctx := context.WithoutCancel(t.Context()) // cleanups still use the queue
 	dir := t.TempDir()
 	cluster := [16]byte{42}
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}

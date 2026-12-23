@@ -26,6 +26,38 @@ import (
 	"mycelium/v7/store"
 )
 
+// returnedOwner fills member as a cluster's last queue left it.
+func returnedOwner(t *testing.T, member, generation string) (memberConfig, returnRecord) {
+	t.Helper()
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	projection := filepath.Join(member, "projection")
+	require(os.MkdirAll(projection, 0700))
+	cluster := [16]byte{42}
+	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
+	seed, err := paged.Open(projection, cluster, limits)
+	require(err)
+	require(seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(b *paged.Batch) error { return nil }))
+	origin := seed.Current()
+	require(seed.RetireWriter(ctx, origin))
+	require(seed.Close())
+	pub, sign, err := ed25519.GenerateKey(rand.Reader)
+	require(err)
+	clusterName := hex.EncodeToString(cluster[:])
+	g := contract.TerminalGeneration{Cluster: clusterName, Generation: generation, Term: origin.Term, Index: origin.Index, Sequence: origin.Sequence, Root: origin.Digest}
+	cfg := memberConfig{StoreMember: 1, SealKey: pub, Seed: origin, Limits: limits, Identity: store.ReplicaID{Cluster: clusterName, Member: 1, Generation: generation}}
+	record := returnRecord{Root: origin, Seal: contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(sign, g.SigningBytes())}}
+	require(saveDecision(filepath.Join(member, "member.json"), cfg))
+	require(saveDecision(filepath.Join(member, "retired.json"), record))
+	require(os.WriteFile(filepath.Join(member, "return.key"), sign.Seed(), 0600))
+	return cfg, record
+}
+
 func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	ctx := t.Context()
 	require := func(err error) {
@@ -40,16 +72,9 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	base, recovery := t.TempDir(), t.TempDir()
 	member, recoveredMember := filepath.Join(base, "member"), filepath.Join(recovery, "member")
 	projection := filepath.Join(member, "projection")
-	require(os.MkdirAll(projection, 0700))
 	require(os.Mkdir(recoveredMember, 0700))
-	cluster := [16]byte{42}
-	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
-	seed, err := paged.Open(projection, cluster, limits)
-	require(err)
-	require(seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(b *paged.Batch) error { return nil }))
-	origin := seed.Current()
-	require(seed.RetireWriter(ctx, origin))
-	require(seed.Close())
+	cfg, record := returnedOwner(t, member, generation)
+	limits, origin := cfg.Limits, record.Root
 	writer, err := store.OpenPagedStandalone(ctx, projection, limits, origin, paged.Format)
 	require(err)
 	attempt := store.PagedAttempt{Attempt: store.Attempt{
@@ -86,16 +111,8 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 		return nil
 	}))
 	require(writer.Close())
-	pub, sign, err := ed25519.GenerateKey(rand.Reader)
-	require(err)
-	clusterName := hex.EncodeToString(cluster[:])
-	g := contract.TerminalGeneration{Cluster: clusterName, Generation: generation, Term: origin.Term, Index: origin.Index, Sequence: origin.Sequence, Root: origin.Digest}
-	cfg := memberConfig{StoreMember: 1, SealKey: pub, Seed: origin, Limits: limits, Identity: store.ReplicaID{Cluster: clusterName, Member: 1, Generation: generation}}
-	record := returnRecord{Root: origin, Seal: contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(sign, g.SigningBytes())}}
-	for _, dir := range []string{member, recoveredMember} {
-		require(saveDecision(filepath.Join(dir, "member.json"), cfg))
-		require(saveDecision(filepath.Join(dir, "retired.json"), record))
-	}
+	require(saveDecision(filepath.Join(recoveredMember, "member.json"), cfg))
+	require(saveDecision(filepath.Join(recoveredMember, "retired.json"), record))
 
 	config := func(dir string) QueueConfig {
 		return QueueConfig{DB: filepath.Join(dir, "queue.db"), Clock: contract.SystemClock{}, API: api.Options{Token: "test"}}

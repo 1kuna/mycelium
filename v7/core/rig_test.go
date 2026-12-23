@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -51,6 +52,12 @@ func newRig(t *testing.T, e *env, returned bool) *rig {
 	}
 	r.open(t)
 	r.load(t)
+	t.Cleanup(func() {
+		// Whatever a test leaves in the paged queue must survive a move.
+		if r.returned && !t.Failed() {
+			r.convert(t, context.Background())
+		}
+	})
 	return r
 }
 

@@ -87,7 +87,20 @@ func SameAnswers(ctx context.Context, was *Member, is *Queue) (int, error) {
 		}
 	}
 	for _, id := range machines {
-		if err := check("machine "+id, func(q contract.Queue) (any, error) { return q.HostState(ctx, id) }); err != nil {
+		// Its whole record: sessions, ledger and inventory have no public answer.
+		if err := check("machine "+id, func(q contract.Queue) (any, error) {
+			m := new(store.Machine) // filled in by the read
+			if q == contract.Queue(is) {
+				return m, is.db.Read(func(tx *store.Tx) error {
+					_, err := tx.Get(store.Machines, id, m)
+					return err
+				})
+			}
+			return m, was.read(ctx, func(v *paged.View) error {
+				_, err := readWorkerRow(v, store.Machines, id, m)
+				return err
+			})
+		}); err != nil {
 			return 0, err
 		}
 	}
