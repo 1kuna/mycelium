@@ -23,3 +23,5 @@ func allocateBallast(string, uint64) (*os.File, error)      { return nil, errBui
 func (v *buildVolume) create(context.Context, uint64) error { return errBuildVolumeUnsupported }
 
 func unmountBuildVolume(context.Context, string) error { return errBuildVolumeUnsupported }
+
+func abortBuildVolume(string) error { return nil }

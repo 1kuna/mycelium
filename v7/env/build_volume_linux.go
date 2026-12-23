@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"mycelium/v7/localfs"
@@ -84,6 +86,37 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 func unmountBuildVolume(ctx context.Context, work string) error {
 	if err := procenv.CommandContext(ctx, "fusermount3", "-u", work).Run(); err != nil {
 		return buildVolumeError("detach backing file", err)
+	}
+	return nil
+}
+
+// abortBuildVolume fails every call on stage's volume at once. A call waiting
+// on a stalled fuse2fs ignores even SIGKILL, and so holds the process that made
+// it: an installer, or this worker as it is replaced. It never looks at the
+// mount itself, which could block the same way.
+func abortBuildVolume(stage string) error {
+	stage, err := filepath.EvalSymlinks(stage)
+	if err != nil {
+		return err
+	}
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	point := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(filepath.Join(stage, "work"))
+	for line := range strings.Lines(string(mounts)) {
+		mount, kind, _ := strings.Cut(line, " - ")
+		f := strings.Fields(mount)
+		if len(f) < 5 || f[4] != point || !strings.HasPrefix(kind, "fuse") {
+			continue
+		}
+		device, ok := strings.CutPrefix(f[2], "0:")
+		if !ok {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join("/sys/fs/fuse/connections", device, "abort"), []byte("1"), 0); err != nil {
+			return buildVolumeError("abort stalled volume", err)
+		}
 	}
 	return nil
 }

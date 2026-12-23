@@ -80,6 +80,7 @@ type Runner struct {
 	cfg      Config
 	exe      string
 	once     sync.Once
+	again    sync.Mutex
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
@@ -90,30 +91,37 @@ type Runner struct {
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
 func (r *Runner) init() error {
-	r.once.Do(func() {
-		exe, err := os.Executable()
-		if err == nil {
-			exe, err = filepath.EvalSymlinks(exe)
-		}
-		if err != nil {
-			r.setup = fmt.Errorf("runtime: own executable: %w", err)
-			return
-		}
-		r.exe = exe
-		r.host, r.setup = newHost(r.cfg)
-		if r.setup == nil && r.cfg.PublicImages != "" {
-			if r.host.protectsPublicImages() {
-				// A mount-based policy needs this root before the first job,
-				// even if images are published while that job is running.
-				r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
-			} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
-				r.cfg.PublicImages = ""
-			} else if err != nil {
-				r.setup = err
-			}
-		}
-	})
+	r.once.Do(r.prepare)
+	r.again.Lock()
+	defer r.again.Unlock()
+	if r.setup != nil {
+		r.prepare() // the service manager may only have been slow to answer
+	}
 	return r.setup
+}
+
+func (r *Runner) prepare() {
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		r.setup = fmt.Errorf("runtime: own executable: %w", err)
+		return
+	}
+	r.exe = exe
+	r.host, r.setup = newHost(r.cfg)
+	if r.setup == nil && r.cfg.PublicImages != "" {
+		if r.host.protectsPublicImages() {
+			// A mount-based policy needs this root before the first job,
+			// even if images are published while that job is running.
+			r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
+		} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
+			r.cfg.PublicImages = ""
+		} else if err != nil {
+			r.setup = err
+		}
+	}
 }
 
 func (r *Runner) ProtectsPublicImages() bool {

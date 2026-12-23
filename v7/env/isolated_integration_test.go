@@ -488,9 +488,13 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 		t.Errorf("the running installer could still write %d unreserved bytes", n)
 	}
 	late.Close()
-	if unlock, ok := c.tryLockKey(r.Key); ok {
+	if unlock, ok := c.tryLockKey(r.Key); !ok {
+		t.Error("an installer that has not exited holds every build of its recipe")
+	} else {
 		unlock()
-		t.Error("released the recipe before its installer exited")
+	}
+	if c.buildStage(r.Key) == stage {
+		t.Error("a new build would share the folder of an installer that has not exited")
 	}
 	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
 	runner.done <- contract.Exit{Signaled: true}
@@ -502,10 +506,21 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging volume remains after exit: %v", err)
 	}
-	if unlock, ok := c.tryLockKey(r.Key); !ok {
-		t.Fatal("recipe still held after cleanup")
-	} else {
-		unlock()
+	if c.buildStage(r.Key) != stage {
+		t.Fatal("the folder is still held after cleanup")
+	}
+	if goruntime.GOOS != "linux" {
+		return
+	}
+	// The next build of the recipe gets the same folder, before the canceled
+	// one would have given up on its disk.
+	volume, err := c.mountBuildVolume(t.Context(), stage, c.fixedStaging, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(leftoverRetry + time.Second)
+	if err := os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("a canceled build aborted the disk of the build after it: %v", err)
 	}
 }
 

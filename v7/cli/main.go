@@ -43,7 +43,7 @@ const usage = `Usage: myce COMMAND [options]
   cancel   Cancel a job
   feedback Report private workflow feedback
 
-To add a machine, run myce invite and paste its output there.
+To add a computer, run myce attach and paste its line there.
 Run myce COMMAND --help for command options.`
 
 type stdio struct {

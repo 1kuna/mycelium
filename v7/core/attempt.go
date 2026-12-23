@@ -263,7 +263,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
 		detail := cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep
 		j.Cause = cause
-		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {
+		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" || cause.Code == "sidecar_failed" {
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
@@ -323,6 +323,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				j.Preemptions++
 			}
 			j.YieldTo = yieldedTo(a)
+		}
+		if !q.legacyPlacement && a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
+			if retry, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
+				j.RAMRetries = maps.Clone(j.RAMRetries)
+				if j.RAMRetries == nil {
+					j.RAMRetries = map[string]contract.RAMRetry{}
+				}
+				j.RAMRetries[a.Machine] = retry
+			}
 		}
 		j.CarryTo = carriesTo(a)
 		detail := causeText(cause)
@@ -437,6 +446,7 @@ func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 	if q.legacyPlacement {
 		return
 	}
+	j.SidecarFailures = 0
 	if _, failed := j.LaunchFailures[a.Machine][a.VariantKey]; failed {
 		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
 	}
@@ -470,6 +480,38 @@ func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key 
 	return all
 }
 
+// maxSidecarTries ends a job whose sidecar can never get ready. Nothing tells
+// that from a slow machine on the first failure.
+const maxSidecarTries = 3
+
+// sidecarOutcome makes a sidecar that wasn't ready in time, or exited first, a
+// failed launch: the command never started, and the same sidecar can be ready
+// on another machine or once this one is less busy. Workers report it as the
+// job's fault, which the last try still is.
+func sidecarOutcome(j *store.Job, a *store.Attempt, r *contract.AttemptResult) contract.Outcome {
+	if r.Outcome != contract.OutcomeJobFault || r.Cause == nil || r.Cause.Code != "sidecar_failed" {
+		return r.Outcome
+	}
+	cause := *r.Cause
+	switch cause.DetailCode {
+	case "sidecar_readiness_timeout":
+		cause.Reason = "the sidecar was not ready within its readiness timeout, so the command never started"
+	case "sidecar_exited_before_ready":
+		cause.Reason = "the sidecar exited before it was ready, so the command never started"
+	default:
+		return r.Outcome
+	}
+	if a.Stop == nil {
+		if j.SidecarFailures++; j.SidecarFailures >= maxSidecarTries {
+			cause.Reason += fmt.Sprintf(", %d times in a row; check the sidecar's log and its readiness path and timeout, then resubmit", j.SidecarFailures)
+			r.Cause = &cause
+			return r.Outcome
+		}
+	}
+	r.Cause = &cause
+	return contract.OutcomeHostFault
+}
+
 func launchFailureStep(cause *contract.Cause) string {
 	if cause == nil {
 		return ""
@@ -483,6 +525,8 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "prepared the attempt for launch"
 	case contract.CauseLaunchBusy, "launcher_failed", "supervisor_failed":
 		return "requested the process launch"
+	case "sidecar_failed":
+		return "launched the sidecar"
 	default:
 		return ""
 	}

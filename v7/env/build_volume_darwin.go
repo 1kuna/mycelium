@@ -80,3 +80,6 @@ func unmountBuildVolume(ctx context.Context, work string) error {
 	}
 	return nil
 }
+
+// The kernel serves a disk image itself, with no helper to stall.
+func abortBuildVolume(string) error { return nil }

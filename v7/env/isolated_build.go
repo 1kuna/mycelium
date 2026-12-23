@@ -442,7 +442,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := lock.preflight(pinnedUVVersion); err != nil {
 		return marker{}, err
 	}
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	stage := c.buildStage(r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
@@ -467,13 +467,28 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		defer hold.Release()
 	}
 	var mounted *buildVolume
+	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
-		if errors.Is(err, errBuildStepStillRunning) {
+		var pending *BuildCleanupPending
+		if errors.As(err, &pending) {
+			// The late exit owns this folder through detach. The recipe is
+			// free: another build of it works in a folder of its own.
+			done := c.leaveBehind(stage)
+			pending.cleanup = func(ctx context.Context) error {
+				err := removeBuildStage(ctx, stage)
+				if err == nil {
+					finished() // before a new build can have this folder
+					done()
+				}
+				return err
+			}
+			// A stalled volume holds this no longer than its abort takes.
 			if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
 				log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
 			}
-			return
+			return // unfinished: its installer may be waiting on the volume
 		}
+		defer finished()
 		// A fresh, bounded detach can finish cleanup after cancellation
 		// interrupted the publication detach.
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {

@@ -60,7 +60,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|upgrade|invite|join|leave|dedicate|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -77,6 +77,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	err := commands[args[0]](ctx, args[1:], stdout, stderr)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		fmt.Fprintln(stderr, "Stopped.")
+		return 130
 	}
 	msg := err.Error()
 	if t := os.Getenv(contract.EnvToken); t != "" {
@@ -290,14 +294,14 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 	if token == "" {
-		return errors.New("install needs the hub's token in MYCE_TOKEN (or join with an invite line from myce invite)")
+		return errors.New("this computer isn't connected to a hub yet. To add it to yours, run myce attach on the hub. To make this one the hub, run myce install queue first")
 	}
 	if role == "queue" {
 		queue, pin = "http://"+n.Listen, ""
 	}
 	queue = cmpOr(queue, prev.Queue)
 	if queue == "" {
-		return errors.New("install worker needs --queue or MYCE_QUEUE (or join with an invite line from myce invite)")
+		return errors.New("install worker needs --queue or MYCE_QUEUE. To add this computer to a hub you have, run myce attach on the hub")
 	}
 	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
@@ -328,6 +332,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
+	}
+	if l.Root == "" {
+		stayOn(ctx, stderr)
 	}
 	_, err = fmt.Fprint(stdout, s.Describe())
 	return err
@@ -500,6 +507,9 @@ func (s Setup) applyUnit(ctx context.Context) error {
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}
+	if _, err := s.writeKeepRunning(); err != nil {
+		return err
+	}
 	return s.start(ctx)
 }
 
@@ -534,7 +544,9 @@ func (s Setup) placeIdentity() error {
 	if errors.Is(err, os.ErrNotExist) {
 		// The previous install never served its joining endpoint, so no
 		// client holds a pin for it.
-		_, err = newIdentity(dst)
+		if _, err = newIdentity(dst); err == nil {
+			claim(dst) // a disk that can't tell copies apart is no reason to fail; the hub's log says so
+		}
 		return err
 	}
 	if err != nil {
@@ -543,7 +555,13 @@ func (s Setup) placeIdentity() error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	return writeFile(dst, data, 0o600)
+	if err := writeFile(dst, data, 0o600); err != nil {
+		return err
+	}
+	if IsOriginal(s.Identity) { // the hub's folder moves here
+		claim(dst)
+	}
+	return nil
 }
 
 // linkCommand puts myce on the owner's PATH. It leaves a file it did not
@@ -759,7 +777,7 @@ func Started(config string) { os.Remove(ending(config)) }
 // unless the other role uses it.
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
-	installed := []string{l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
@@ -777,7 +795,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	for _, dir := range []string{filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
+	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
 	}
 	return nil

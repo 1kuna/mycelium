@@ -75,10 +75,26 @@ func (w *worker) cleanupRAMLocked() uint64 {
 		if c.pending.Settled() {
 			return true
 		}
+		if c.pending.Stuck() {
+			return false // it can't grow, and the host reading has what it holds
+		}
 		ram = contract.AddBytes(ram, c.ram)
 		return false
 	})
 	return ram
+}
+
+// stoppingLocked counts canceled installers that may still be running. One the
+// kernel has yet to let go holds no permit and keeps out no other build.
+// Caller holds w.mu.
+func (w *worker) stoppingLocked() int {
+	n := 0
+	for _, c := range w.buildCleanup {
+		if !c.pending.Stuck() {
+			n++
+		}
+	}
+	return n
 }
 
 func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key string, pending *env.BuildCleanupPending, elapsed time.Duration, ram uint64) map[string]contract.EnvironmentPreparation {
@@ -88,9 +104,9 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 		if returned, err := pending.StopResult(); err != nil {
 			cause.DetailCode = contract.BuildCleanupStopFailed
 			cause.Reason = "the isolated installer stop did not clear the process tree"
-			var failure *contract.CauseError
-			if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" && failure.Cause.Reason != "" {
-				cause.Reason = failure.Cause.Reason
+			if pending.Stuck() {
+				// It ends by itself; there is nothing for an operator to do.
+				cause.DetailCode, cause.Reason = "", env.StuckInstaller
 			}
 		} else if returned {
 			cause.Reason = "the isolated installer stop request returned; waiting for process exit"
@@ -104,6 +120,17 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 	return reports
 }
 
+// The folder an earlier worker process left behind. Its memory is already in the
+// host reading, so it holds back no other work.
+func putLeftoverReport(reports map[string]contract.EnvironmentPreparation, l env.Leftover, now time.Time) map[string]contract.EnvironmentPreparation {
+	if reports == nil {
+		reports = make(map[string]contract.EnvironmentPreparation)
+	}
+	reports["leftover/"+l.Name] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Detail: l.Reason, CleanupElapsed: now.Sub(l.Since),
+		Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: l.Reason}}
+	return reports
+}
+
 // Count custody, including pre-start records recovered before the first
 // check-in. A canceled setup holds its slot until its installer exits.
 // Builds yield to starts, so they take only the permits starts leave.
@@ -112,9 +139,9 @@ func (w *worker) setupFreeLocked() int {
 }
 
 func (w *worker) setupUsedLocked() int {
-	used := len(w.buildCleanup)
+	used := w.stoppingLocked()
 	for _, a := range w.attempts {
-		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
+		if (a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing) && !a.stuck() {
 			used++
 		}
 	}
@@ -136,7 +163,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= len(w.preparations) || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || w.stoppingLocked() > 0 || w.setupFreeLocked() <= len(w.preparations) || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -403,8 +430,29 @@ func (w *worker) stopPreparations() {
 	for _, p := range builds {
 		p.cancel(context.Canceled)
 	}
-	for _, p := range builds {
-		<-p.done
+	if len(builds) > 0 {
+		done := make([]<-chan struct{}, len(builds))
+		for i, p := range builds {
+			done[i] = p.done
+		}
+		w.leaveAfter("an environment build", done...)
+	}
+}
+
+// stopWait is how long a stop or an update waits for canceled work, however
+// much there is. A build on a stalled disk may never return; the next worker
+// process clears its folder.
+const stopWait = 10 * time.Second
+
+func (w *worker) leaveAfter(what string, done ...<-chan struct{}) {
+	limit := w.clock.After(stopWait)
+	for _, d := range done {
+		select {
+		case <-d:
+		case <-limit:
+			log.Printf("worker: stopping without %s that has not stopped in %s; the next start clears it", what, stopWait)
+			return
+		}
 	}
 }
 

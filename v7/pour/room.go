@@ -38,6 +38,7 @@ type machine struct {
 	coming  int64 // RAM kept for work on its way here
 	lagged  bool  // the reading still includes an attempt that has gone
 	large   int64 // what a job of unknown size may turn out to take; zero when nothing says
+	seen    int64 // the most RAM a running job of unknown size is on its way to there
 	agreed  bool  // its starts were weighed when they were planned
 }
 
@@ -72,6 +73,9 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	read   bool              // it is measured, and how fast it grows
+	rate   float64           // bytes of RAM it takes each second
+	grows  int64             // RAM it is still expected to take
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
@@ -180,14 +184,25 @@ func (p *pass) account(m *machine) {
 			}
 		}
 		for name, e := range a.Expected {
-			if n, ok := h.known[name]; ok {
-				e = min(e, n)
+			n, answered := h.known[name]
+			if answered {
+				e = n
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
 				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-					need = foot + int64(max(0, g)*ran.Seconds())
+					if !answered {
+						// As much again as it has is the most its past can promise.
+						need = foot + min(foot, int64(max(0, g)*ran.Seconds()))
+						if need-foot > foot/2 { // still climbing: it may well take what it was given
+							need = max(need, clamp(e))
+						}
+					}
+					need = max(need, foot)
+					if name == "ram" {
+						h.read, h.rate, h.grows = true, max(0, g), need-foot
+					}
 				}
 				need = max(need, foot, peak)
 				held = need - foot
@@ -202,6 +217,9 @@ func (p *pass) account(m *machine) {
 			if pl := m.pools[name]; pl != nil {
 				pl.free -= held
 			}
+		}
+		if h.read && h.guesses() {
+			m.seen = max(m.seen, h.need["ram"])
 		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
@@ -403,7 +421,7 @@ func (m *machine) free(name string, g gone) int64 {
 // gains.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	ram := m.pools["ram"]
-	if ram == nil || m.free("ram", g) < r.ram || r.guest != "" && m.free(r.guest, g) < r.ram {
+	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
 		return nil, false
 	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
@@ -424,7 +442,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !m.bears(r, g) {
+	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -461,6 +479,57 @@ func (m *machine) bears(r *route, g gone) bool {
 	return left >= 0
 }
 
+// widens says whether one more job of unknown size may start where nothing
+// yet says how large such jobs get. The first starts alone. It climbs before
+// those that start after it, so it is the warning: each time it has stayed
+// level for as long as news of it may take, one more joins. So does one for
+// each that ended without trouble since the first of them. While they climb,
+// another joins only after as long again as it took to add the last, and only
+// if all of them fit once they get as large as the largest is on its way to.
+// Work is never stopped to hurry this along: what g marks still counts.
+func (m *machine) widens(r *route, g gone) bool {
+	if !r.blind || urgent(r.j) {
+		return true
+	}
+	left, there, now := m.free("ram", g)-r.ram, 0, m.v.Sample.At
+	var oldest, first, last time.Time // first of those that climb
+	for _, h := range m.holds {
+		if !h.guesses() {
+			continue
+		}
+		there++
+		last = later(last, h.start)
+		if oldest.IsZero() || h.start.Before(oldest) {
+			oldest = h.start
+		}
+		if h.climbs() {
+			left -= max(0, m.seen-h.need["ram"])
+			if first.IsZero() || h.start.Before(first) {
+				first = h.start
+			}
+		}
+	}
+	allowance, ended := max(m.v.Allowance, time.Second), 0
+	if m.v.Unsized > 0 && oldest.Sub(m.v.UnsizedLast) <= allowance {
+		ended = m.v.Unsized
+	}
+	switch {
+	case there == 0:
+		return true
+	case left < 0 && !first.IsZero():
+		return false
+	case there <= ended:
+		return true
+	case !first.IsZero():
+		return now.Sub(last) >= last.Sub(first)
+	}
+	return now.Sub(oldest) >= time.Duration(there-ended)*allowance
+}
+
+// climbs says whether h, whose size nobody knew, still grows: at its present
+// pace it gains at least half its size again in the time it has run.
+func (h *hold) climbs() bool { return h.read && h.grows > (h.need["ram"]-h.grows)/2 }
+
 // reach is how large a job of unknown size may get there: as large as nearly
 // any, or all that what serves someone leaves.
 func (m *machine) reach(g gone) int64 {
@@ -481,9 +550,10 @@ func (h *hold) guesses() bool {
 
 // gains says whether adding r's use of the processors is worth it. While
 // cores sit unused more work raises the machine's output, up to the point
-// where it would take more from the work already there than it adds. It may
-// never slow work that outranks it. A GPU job is worth its cores: its GPU
-// would otherwise sit still.
+// where it would take more from the work already there than it adds. Work it
+// outranks shares its cores with it, which only slows that work. It may never
+// slow work that outranks it. A GPU job is worth its cores: its GPU would
+// otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
@@ -497,11 +567,23 @@ func (m *machine) gains(r *route, g gone) bool {
 	if outranked {
 		return false
 	}
-	if r.width > 0 {
+	if r.width > 0 || want <= idle+m.below(r.j.tier, g)+1e-9 {
 		return true
 	}
 	busy := m.cores - idle
 	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+}
+
+// below is how many cores work ranked under tier uses, once the work g marks
+// is gone.
+func (m *machine) below(tier int, g gone) float64 {
+	n := 0.0
+	for _, h := range m.holds {
+		if h.tier > tier && (g == nil || !g(h)) {
+			n += h.cores
+		}
+	}
+	return n
 }
 
 // spare is how many cores are unused once the work g marks is gone.
@@ -513,6 +595,23 @@ func (m *machine) spare(g gone) float64 {
 		}
 	}
 	return n
+}
+
+// launches is how many more launches its worker would prepare once the work g
+// marks is gone: each of those still launching gives its place back, and a
+// worker prepares one for each core it has free. Cores count as free by what
+// stays there, because a reading lags behind work that has just left.
+func (m *machine) launches(g gone) int {
+	n, idle := m.setups, m.cores
+	for _, h := range m.holds {
+		switch {
+		case !g(h):
+			idle -= h.cores
+		case h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited:
+			n++
+		}
+	}
+	return n + max(0, int(idle)-contract.SetupLimit(m.v.SetupPermits))
 }
 
 func (m *machine) sated(limit string) bool {

@@ -327,7 +327,7 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if hold != nil {
 		defer hold.Release()
 	}
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	stage := c.buildStage(r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, err
 	}

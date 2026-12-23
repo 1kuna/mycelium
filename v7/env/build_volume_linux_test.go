@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
@@ -152,6 +155,52 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			f.Close()
 		}
 		t.Fatalf("a new write open must respect the file mode: %v", err)
+	}
+}
+
+// A stopped fuse2fs answers nothing, and a call waiting on it can't be killed.
+func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(stage, buildVolumeBacking)
+	var helper int
+	procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+	for _, p := range procs {
+		if raw, err := os.ReadFile(p); err == nil && strings.HasPrefix(string(raw), "fuse2fs\x00") && strings.Contains(string(raw), image) {
+			helper, _ = strconv.Atoi(filepath.Base(filepath.Dir(p)))
+		}
+	}
+	if helper == 0 {
+		t.Fatal("no fuse2fs serves the volume")
+	}
+	if err := syscall.Kill(helper, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(helper, syscall.SIGKILL)
+	stalled := make(chan error, 1)
+	go func() { stalled <- os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600) }()
+	select {
+	case err := <-stalled:
+		t.Fatalf("a stopped helper answered: %v", err)
+	case <-time.After(time.Second):
+	}
+	if err := abortBuildVolume(stage); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stalled:
+		if err == nil {
+			t.Fatal("a write to an aborted volume succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call is still waiting on the stopped helper")
+	}
+	if err := removeBuildStage(t.Context(), stage); err != nil {
+		t.Fatal(err)
 	}
 }
 

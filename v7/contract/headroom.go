@@ -128,6 +128,24 @@ type RAMRetry struct {
 	Usable  uint64    `json:"usable"`
 	Blocked bool      `json:"blocked"`
 	Reason  string    `json:"reason"`
+
+	// Needs is set instead when the machine ran out of memory under a run that
+	// kept to its size: the opening it had was too small, so the next has to
+	// be larger by what the machine keeps free.
+	Needs uint64 `json:"needs,omitempty"`
+}
+
+// RanOut is the retry after a run stopped at the reserve, or false when the
+// reading does not say what room it had.
+func (r *MemoryStopReading) RanOut(reason string) (RAMRetry, bool) {
+	if r == nil {
+		return RAMRetry{}, false
+	}
+	ram, ok := r.Pools["ram"]
+	if !ok || ram.FootprintBytes == nil {
+		return RAMRetry{}, false
+	}
+	return RAMRetry{At: r.At, Reason: reason, Needs: AddBytes(*ram.FootprintBytes, max(ram.FreeBytes, ram.ReserveBytes))}, true
 }
 
 func (s Sample) RAMRetry(reason string) RAMRetry {
@@ -143,6 +161,9 @@ func (s Sample) RAMRetry(reason string) RAMRetry {
 }
 
 func (r RAMRetry) Waiting(sample Sample) bool {
+	if r.Needs > 0 {
+		return false // it waits for a larger opening, not a later reading
+	}
 	if sample.MemoryStale || !sample.At.After(r.At) {
 		return true
 	}
