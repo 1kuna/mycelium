@@ -392,6 +392,9 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if rec.Ref != s.Ref || rec.Dirs != s.Dirs || rec.Custody == nil {
 		return nil, errors.New("job would run before its custody was recorded")
 	}
+	if s.Container.ID == "" || s.Container != rec.Container {
+		return nil, errors.New("job would run outside its recorded container")
+	}
 	r.starts, r.procs = append(r.starts, s), append(r.procs, p)
 	r.ev.add("start")
 	return p, nil
