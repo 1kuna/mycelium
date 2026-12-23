@@ -8,7 +8,7 @@ ANYGPU_FROM    the GPU the program was written for: cuda (default) or xpu.
 ANYGPU=run     translate only.
 ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
                on the GPU, run it on the CPU too and compare. Works on the original CUDA machine as well.
-ANYGPU_JITTER  (check only) add rounding-sized noise, to learn how much the program's answer moves by itself.
+ANYGPU_JITTER  (check only) add noise the size of this GPU's own measured error, to learn how much the program's answer moves by itself.
 ANYGPU_RECORD  (check only) file: save every sampled choice (such as the next word) with the probabilities behind it.
 ANYGPU_GUIDE   (check only) such a file from the home machine: make the same choices, and compare the probabilities instead.
                One near-tie then can't send the rest of the output down a different path.
@@ -151,6 +151,12 @@ def install(torch):
     seen, lock = set(), threading.Lock()
     choices = torch.load(GUIDE) if CHECK and GUIDE else []
     if CHECK and RECORD: atexit.register(lambda: torch.save(choices, RECORD))
+    if real == "cuda" and SRC != "cuda":                           # NVIDIA's shorter number format: the settings do nothing on the GPU this was written for
+        torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        ignore = lambda *_: note("a request for NVIDIA's shorter number format was ignored, as at home")
+        type(torch.backends.cudnn).__dict__["allow_tf32"].setter = ignore
+        torch._C._set_cudnn_allow_tf32 = torch._C._set_cublas_allow_tf32 = torch._C._set_float32_matmul_precision = ignore
     NO_VALUE = ("empty", "new_empty", "resize", "set_", "record_stream", "_local_scalar_dense", "copy_", "_to_copy", "_pin", "is_pinned", "_unsafe_view",
                 "_has_compatible_shallow", "_amp_update")
     NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf")          # equally right answers differ (signs, order)
@@ -158,6 +164,22 @@ def install(torch):
     TOL = {torch.float32: 1e-3, torch.float16: 3e-2, torch.bfloat16: 1e-1, torch.complex64: 1e-3}
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
     EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8}
+    amp = R.setdefault("noise", {})                                                       # operation: its measured relative error here
+    def apart(got, ref, insize):
+        worst = 0.0
+        for g, r in zip(tree_flatten(got)[0], tree_flatten(ref)[0]):
+            if not is_t(g) or not is_t(r) or not g.is_floating_point() or g.dtype not in EPS or not g.numel(): continue
+            g, r = g.detach().float().cpu(), r.detach().float().cpu()
+            ok = g.isfinite() & r.isfinite(); size = r[ok].square().mean().sqrt().item() if ok.any() else 0
+            if size > 1e-3 * insize:                                # an answer that nearly cancels out says nothing about the others
+                worst = max(worst, (g[ok] - r[ok]).square().mean().sqrt().item() / size)
+        return min(worst, max(TOL.values()))
+    def home_error(f, name, args, kw, ref, insize):
+        """NVIDIA rounds the inputs of convolutions to TF32 unless told not to, and of matrix products when told to. The known-good answer has that error in it."""
+        if SRC != "cuda" or not (("conv" in name and torch.backends.cudnn.allow_tf32) or (("mm" in name or "linear" in name or "attention" in name) and (torch.backends.cuda.matmul.allow_tf32 or torch.get_float32_matmul_precision() != "highest"))): return 0
+        short = lambda x: (x.view(torch.int32) + 0x1000 & ~0x1FFF).view(torch.float32) if is_t(x) and x.dtype is torch.float32 and x.numel() else x
+        try: return apart([f(*tree_map(short, args), **tree_map(short, kw))], ref, insize)
+        except Exception as e: note(f"could not measure TF32 for {name} ({type(e).__name__})"); return 0
     MAX = 2**30                                                    # bytes copied for one check
 
     def is_t(x): return isinstance(x, Tensor)
@@ -249,6 +271,7 @@ def install(torch):
                 got, ref = ([tree_flatten(o)[0][0].detach().cpu().sort(d).values] for o in (got, ref))
             bad = compare(name, got, ref, insize)
             R["checked"] += 1
+            if JITTER and not any(n in name for n in TIES): amp[name] = max(amp.get(name, 0), apart(got, ref, insize), home_error(f, name, cargs, ckw, ref, insize))
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
@@ -271,7 +294,14 @@ def install(torch):
                 return tree_map(lambda x: x.to(REAL) if is_t(x) else x, out)
 
         def jit(self, name, out, schema):
-            if not JITTER or not any(n in name for n in NOISY): return out
+            """Noise the size by which this GPU and the CPU were seen to disagree on this operation, at least half a rounding step."""
+            a = amp.get(name, 0)
+            if not JITTER or not (a or any(n in name for n in NOISY)): return out
+            if a > 2**-24:
+                for x in tree_flatten(out)[0]:
+                    if is_t(x) and x.is_floating_point() and on_gpu(x):
+                        x.detach().mul_((1 + JITTER * a * torch.randn_like(x, dtype=torch.float32).clamp_(-3, 3)).to(x.dtype))
+                return out
             for x in tree_flatten(out)[0]:
                 if is_t(x) and x.dtype in EPS:
                     x.detach().mul_(1 + JITTER * EPS[x.dtype] * torch.randn_like(x, dtype=torch.float32).clamp_(-3, 3).to(x.dtype)

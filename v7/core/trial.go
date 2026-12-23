@@ -23,7 +23,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if src == nil || src.Trial != nil || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
+	if w.replicated() || src == nil || src.Trial != nil || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
 		return
 	}
 	v := variants[st.Variant]
@@ -163,7 +163,7 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 		if live[t.Job] || live[t.Source] || t.NeedsNoise {
 			continue
 		}
-		verdict, noise, err := q.judge(ctx, t, pending)
+		verdict, noise, err := q.judge(ctx, t)
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -196,7 +196,7 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 
 // judge settles one finished trial against its job's accepted result. An
 // empty verdict means there was nothing to compare it with.
-func (q *Queue) judge(ctx context.Context, t store.Trial, pending []store.Trial) (verdict contract.FormResult, noise bool, err error) {
+func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.FormResult, noise bool, err error) {
 	refuse := func(why string) (contract.FormResult, bool, error) {
 		return contract.FormResult{Refused: why}, false, nil
 	}
