@@ -456,6 +456,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	for i, node := range nodes {
 		if node.routes.member.LeaderTerm() != 0 {
 			restart, err := node.routes.release.Converge(ctx, node.Queue)
+			// The voter that restarted last may still be rejoining.
+			for err != nil && ctx.Err() == nil {
+				time.Sleep(50 * time.Millisecond)
+				restart, err = node.routes.release.Converge(ctx, node.Queue)
+			}
 			check(err)
 			if restart {
 				t.Fatal("extra restart")
