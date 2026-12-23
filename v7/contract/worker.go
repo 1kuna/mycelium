@@ -842,6 +842,8 @@ type LaunchPermit struct {
 	PlannedOn    PlanSample    `json:"planned_on"`
 	StartBy      *time.Time    `json:"start_by,omitempty"`
 	Interruption time.Duration `json:"interruption"`
+	// MemorySources is decided with the grant, so work staged before is still good.
+	MemorySources map[string]MemorySource `json:"memory_sources,omitempty"`
 }
 
 // Launch is everything a worker needs to run one exact attempt.

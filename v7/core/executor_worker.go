@@ -1952,8 +1952,8 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 			l.Variant.SidecarEnvironments[i].Files = nil
 		}
 	}
-	permit := contract.LaunchPermit{PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
-	l.PlannedOn, l.StartBy, l.Interruption = contract.PlanSample{}, nil, 0
+	permit := contract.LaunchPermit{PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption, MemorySources: l.MemorySources}
+	l.PlannedOn, l.StartBy, l.Interruption, l.MemorySources = contract.PlanSample{}, nil, 0, nil
 	basis := s.advertisements[d.Ref]
 	if len(l.Inputs) != 0 || basis == nil {
 		return false, paged.ErrCorrupt
