@@ -126,8 +126,9 @@ func freeStalled(stage string) {
 // freeOnceCanceled does that for a build of this process that has not ended
 // leftoverRetry after its cancel. The build calls finished when it has.
 func freeOnceCanceled(ctx context.Context, stage string) (finished func()) {
-	done := make(chan struct{})
+	done, ended := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(ended)
 		select {
 		case <-done:
 			return
@@ -139,7 +140,10 @@ func freeOnceCanceled(ctx context.Context, stage string) (finished func()) {
 			freeStalled(stage)
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		close(done)
+		<-ended
+	}
 }
 
 // leftoverRetry spaces attempts to clear a folder that nothing announces.
