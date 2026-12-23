@@ -1427,6 +1427,9 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
 				}
 			}
+			if !incomplete {
+				r.Quiet = a.observeQuiet(s.At, r)
+			}
 			a.reading = r
 			if incomplete {
 				// The last good footprint is not paired with today's free

@@ -156,6 +156,11 @@ func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, e
 		}
 		q.exts[digest] = *ext
 	}
+	if !j.State.Terminal() {
+		if q.obs, err = e.finishedRuns(v); err != nil {
+			return contract.Job{}, err
+		}
+	}
 	for _, child := range j.Children {
 		if q.jobs[child] == nil {
 			c, err := q.pinnedJob(child)
