@@ -72,8 +72,15 @@ type attempt struct {
 	refusedRAM      *contract.RAMRetry
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
-	killing         bool // a stop has an outstanding drain
-	background      bool // the owner is at this machine: the tree yields to them
+	killing         bool          // a stop has an outstanding drain
+	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
+	changing        bool          // it is on its way there, or back
+	unsure          bool          // the last change failed, or an earlier worker made it
+	waitedBefore    time.Duration // for a processor, under earlier workers
+	waitedKept      time.Duration // and in all, as the next one will find it
+	cores           float64
+	coresAt, cpuAt  time.Time
+	cpu             float64
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -724,7 +731,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
 			NoGPUServer:    l.NoGPUServer,
-			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
+			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -817,7 +824,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
-		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
+		Share:           contract.Share(l.Class, l.Priority),
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,
@@ -959,6 +966,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
 	w.beginDeviceUse(a, true)
+	w.backgroundRule()
 	defer untrack()
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
@@ -1117,6 +1125,7 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	reading.Need = files.RefusedNeed(err)
+	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	return &reading
 }
 
@@ -1454,7 +1463,13 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
-			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			// The limit is for its own run, not for the time that work ahead
+			// of it had the processors.
+			if left := a.launch.WallTime + a.reading.Waited - w.clock.Now().Sub(a.rec.StartedAt); left > 0 {
+				a.wall = w.clock.After(left)
+			} else {
+				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			}
 			w.mu.Unlock()
 		case <-w.ctx.Done():
 			if w.cfg.Disposable {
@@ -1472,6 +1487,10 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 				// The successor will publish from this same checkpoint directory.
 				<-a.pubDone
 			}
+			w.mu.Lock()
+			waited := a.reading.Waited
+			w.mu.Unlock()
+			keepWaited(a.dirs, waited)
 			return contract.Exit{}, false
 		}
 	}
@@ -1501,6 +1520,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
+	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
 	stop := a.rec.Stopped

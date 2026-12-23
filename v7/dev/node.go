@@ -614,9 +614,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober, sweeper)
 	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
-		Envs:     environ,
-		Stager:   stager,
-		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		FastCores: runtime.FastCores(),
+		Envs:      environ,
+		Stager:    stager,
+		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},

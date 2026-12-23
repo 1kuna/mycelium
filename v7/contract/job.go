@@ -148,13 +148,18 @@ type Job struct {
 	// QuietSeconds is how long the running command has shown no sign of
 	// work. Alone it proves nothing: Stall is the judgment.
 	QuietSeconds float64 `json:"quiet_seconds,omitempty"`
+	// WaitedSeconds is how much of its run the command was ready to go on
+	// while other work had the processors. Its wall_time leaves this out.
+	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
 }
 
 // Stall is evidence that a running job has stopped working: it has been
-// silent for far longer than finished runs of the same job took in full. The
-// job keeps running, and the evidence clears if it works again.
+// silent for far longer than finished runs of the same job took in full, or
+// other work has kept it from the processors for that long. The job keeps
+// running, and the evidence clears if it works again.
 type Stall struct {
 	QuietSeconds      float64 `json:"quiet_seconds"`
+	WaitedSeconds     float64 `json:"waited_seconds,omitempty"` // set when it is not silent, but kept waiting for a processor
 	LongestRunSeconds float64 `json:"longest_run_seconds"`
 	Runs              int     `json:"runs"` // finished runs compared
 	Machine           string  `json:"machine"`
@@ -165,7 +170,11 @@ type Stall struct {
 
 func (s Stall) String() string {
 	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
-	text := fmt.Sprintf("no CPU, disk, GPU or output for %s on %s; %d finished runs took at most %s", span(s.QuietSeconds), s.Machine, s.Runs, span(s.LongestRunSeconds))
+	what := "no CPU, disk, GPU or output for " + span(s.QuietSeconds)
+	if s.WaitedSeconds > 0 {
+		what = "other work had the processors for " + span(s.WaitedSeconds) + " of its run"
+	}
+	text := fmt.Sprintf("%s on %s; %d finished runs took at most %s", what, s.Machine, s.Runs, span(s.LongestRunSeconds))
 	switch {
 	case s.Upstream != "":
 		return "waits for stalled job " + s.Upstream + ": " + text
@@ -179,6 +188,9 @@ func (s Stall) String() string {
 // whether its work is worth keeping.
 func (s Stall) Action(id string) string {
 	id = cmp.Or(s.Upstream, s.Piece, id)
+	if s.WaitedSeconds > 0 {
+		return fmt.Sprintf("myce wait --verbose %s to keep waiting: it goes on as others finish", id)
+	}
 	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
 }
 

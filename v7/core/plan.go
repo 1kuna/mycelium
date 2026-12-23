@@ -857,6 +857,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	if !contract.WrittenKey(a.VariantKey) {
 		a.FormVersion = w.q.machineForms(a.Machine)
 	}
+	if _, refused := wj.DiskRetries[st.Machine]; refused {
+		a.DiskRoom = m.sample.FreeRoom()
+	}
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}

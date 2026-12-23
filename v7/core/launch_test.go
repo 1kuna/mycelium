@@ -907,7 +907,7 @@ func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract
 		t.Helper()
 		e.clock.Advance(time.Minute)
 		now, inv := e.clock.Now(), inventory
-		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Sample: contract.Sample{
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Cached: e.cached, Sample: contract.Sample{
 			At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
 			Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}})
 		must(t, err)
@@ -1088,6 +1088,105 @@ func TestRepeatedRefusalsSlowDown(t *testing.T) {
 				if launches == 0 || launches > most {
 					t.Errorf("launched %d times in an hour into the same refusal, want at most %d", launches, most)
 				}
+			})
+		}
+	}
+}
+
+func refusedDisk(ref contract.AttemptRef, retry contract.DiskRetry) contract.AttemptReport {
+	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+		Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}
+}
+
+// While repeated refusals delay production, its room is kept from other work,
+// and clearly more room ends the delay.
+func TestDelayedProductionKeepsItsRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			path := filepath.Join(root, "build")
+			build, err := sweep.Reserve(files.WithSpare(e.ctx), contract.DiskWrite{Path: path, Bytes: 2 * gib})
+			must(t, err)
+			s := spec("x")
+			s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: 5 * gib}
+			e.submit(s)
+			e.tick()
+			var reports []contract.AttemptReport
+			for refusals := 0; refusals < 5; {
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				refusals++
+				need := map[string]uint64{}
+				for _, v := range files.SampleWrites(sweep, nil) {
+					need[v.ID] = 5 * gib
+				}
+				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+			}
+			checkin(reports...)
+			checkin() // the reply that follows the plan
+			if err := files.Grow(files.WithSpare(e.ctx), build, map[string]uint64{path: 3 * gib}); !errors.Is(err, files.ErrNoRoom) {
+				t.Fatalf("a build took delayed production's room: %v", err)
+			}
+			if checkin() != nil {
+				t.Fatal("started during its delay with no more room than before")
+			}
+			build.Release()
+			for range 2 {
+				if checkin() != nil {
+					return
+				}
+			}
+			t.Error("still delayed after room came free")
+		})
+	}
+}
+
+// A shared input that another job brought in is no longer part of the room a
+// refused job needs, and is not evicted to make that room.
+func TestRefusedInputArrives(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		for _, inUse := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, "/in use ", inUse), func(t *testing.T) {
+				e, sweep, root, checkin := ledgerQueue(t, planner)
+				store := &storeEntries{}
+				sweep.Register(store)
+				checkin()
+				s := spec("x")
+				s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: gib}
+				e.submit(s)
+				e.tick()
+				got := checkin()
+				if got == nil {
+					t.Fatal("no launch")
+				}
+				hold, err := sweep.Need(e.ctx, root, 5*gib)
+				must(t, err)
+				refusal := files.CheckHeadroom(files.WithWriteContent(e.ctx, "files/shared"), sweep, root, 6*gib)
+				hold.Release()
+				retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+				retry.Content, retry.ContentBytes = files.RefusedContent(refusal)
+				store.entries = []contract.CacheEntry{{Key: "files/shared", Volume: root, Bytes: 6 * gib, InUse: inUse}}
+				e.cached = []string{"files/shared"}
+				must(t, sweep.Trim(e.ctx, root, false))
+				reports := []contract.AttemptReport{refusedDisk(got.Ref, retry)}
+				for range 3 {
+					if checkin(reports...) != nil {
+						if len(store.entries) != 1 {
+							t.Error("evicted the input the job reads")
+						}
+						return
+					}
+					reports = nil
+				}
+				t.Errorf("still waits for room it no longer needs: %+v", e.job(got.Ref.Job).Hold)
 			})
 		}
 	}

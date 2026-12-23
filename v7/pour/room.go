@@ -34,6 +34,7 @@ type machine struct {
 	short   bool                  // memory is at the reserve
 	under   bool                  // and below it
 	noSpare bool                  // it has no GPU server ready for the next job
+	failing time.Time             // since when its worker finds none
 	asOf    time.Time             // when a forecast looks at it, if later than now
 	tight   bool                  // too short of something for any start until work leaves
 	coming  int64                 // RAM kept for work on its way here
@@ -127,7 +128,9 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.noSpare = m.noSpare || pl.NoGPUServer
+		if pl.NoGPUServer {
+			m.noSpare, m.failing = true, pl.NoGPUServerSince
+		}
 		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
@@ -667,11 +670,13 @@ func (m *machine) gains(r *route, g gone) bool {
 	if outranked {
 		return false
 	}
-	if r.width > 0 || want <= idle+m.below(r.j.tier, g)+1e-9 {
+	below := m.below(r.j.tier, g)
+	room := idle + below // stopping what it outranks would add nothing to this
+	if r.width > 0 || want <= room+1e-9 {
 		return true
 	}
-	busy := m.cores - idle
-	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+	busy := m.cores - room
+	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)
 }
 
 // below is how many cores work ranked under tier uses, once the work g marks
@@ -742,6 +747,11 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 // noServer says whether r would find no GPU server to start on.
 func (m *machine) noServer(r *route) bool {
 	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
+}
+
+// fails says whether that has lasted.
+func (m *machine) fails(now time.Time, r *route) bool {
+	return m.noSpare && now.Sub(m.failing) >= serverTries && m.noServer(r)
 }
 
 // bare is the RAM that is free without freeing any cache.

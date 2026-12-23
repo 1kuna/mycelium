@@ -170,7 +170,7 @@ func (r *route) refuses(j *contract.JobView) string {
 			return why
 		}
 	}
-	if t, ok := j.DiskRetries[r.m.v.ID]; ok && t.Waiting(r.m.v.Sample) {
+	if t, ok := j.DiskRetries[r.m.v.ID]; ok && t.Waiting(r.m.v) {
 		return t.Reason
 	}
 	return ""

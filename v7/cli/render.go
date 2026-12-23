@@ -88,6 +88,9 @@ func statusLine(j contract.Job) string {
 	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
 	}
+	if j.Stall == nil && j.StartedAt != nil && j.WaitedSeconds > time.Since(*j.StartedAt).Seconds()/2 {
+		parts = append(parts, fmt.Sprintf("Other work had the processors for %s of its run", time.Duration(j.WaitedSeconds)*time.Second))
+	}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {

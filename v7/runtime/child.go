@@ -822,7 +822,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			return fail(faultSidecar, "sidecar_start_failed", fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
-			if detail, cause := awaitReady(m, r.done, eof, terms); cause != "" {
+			if detail, cause := awaitReady(m, func() time.Duration { return processWaited(r.cmd.Process.Pid) }, r.done, eof, terms); cause != "" {
 				return fail(faultSidecar, detail, errors.New(cause))
 			}
 		}
@@ -916,10 +916,13 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 }
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
-// sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
-	ctx, cancel := context.WithTimeout(context.Background(), m.ReadyTimeout)
+// sidecar exits, the supervisor goes, or the authored timeout passes. That
+// leaves out the time it waited for a processor that other work had.
+func awaitReady(m member, waited func() time.Duration, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	began, limit := time.Now(), time.NewTimer(m.ReadyTimeout)
+	defer limit.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.Ready, nil)
 	if err != nil {
 		return "sidecar_invalid_readiness", "sidecar " + m.Name + " has an invalid readiness URL"
@@ -942,17 +945,23 @@ func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (d
 			}
 		}
 	}()
-	select {
-	case <-ready:
-		return "", ""
-	case <-exited:
-		return "sidecar_exited_before_ready", "sidecar " + m.Name + " exited before it was ready"
-	case <-eof:
-		return "", "supervisor gone"
-	case <-terms:
-		return "", "attempt stopped before its sidecars were ready"
-	case <-ctx.Done():
-		return "sidecar_readiness_timeout", fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+	for {
+		select {
+		case <-ready:
+			return "", ""
+		case <-exited:
+			return "sidecar_exited_before_ready", "sidecar " + m.Name + " exited before it was ready"
+		case <-eof:
+			return "", "supervisor gone"
+		case <-terms:
+			return "", "attempt stopped before its sidecars were ready"
+		case <-limit.C:
+			left := m.ReadyTimeout + waited() - time.Since(began)
+			if left <= 0 {
+				return "sidecar_readiness_timeout", fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+			}
+			limit.Reset(left)
+		}
 	}
 }
 

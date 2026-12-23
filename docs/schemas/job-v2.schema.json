@@ -3454,6 +3454,12 @@
           "type": "number",
           "x-contract": "diagnostic"
         },
+        "waited_seconds": {
+          "description": "How much of its run the command was ready to go on while other work had the processors. Its wall_time leaves this out.",
+          "minimum": 0,
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "stall": {
           "$ref": "#/$defs/JobStall",
           "x-contract": "diagnostic"
@@ -3818,6 +3824,11 @@
         "upstream": {
           "description": "The stalled job this one waits for.",
           "type": "string"
+        },
+        "waited_seconds": {
+          "description": "Set when the job is not silent, but other work has had the processors for this long.",
+          "minimum": 0,
+          "type": "number"
         }
       },
       "required": [

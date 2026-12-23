@@ -343,7 +343,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			} else if res != nil {
 				refusedDisk = res.RefusedDisk
 			}
-			w.waitForDisk(j, a.Machine, cause, refusedDisk)
+			w.waitForDisk(j, a, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
 			var refusedRAM *contract.RAMRetry
 			if refusal != nil {
@@ -634,17 +634,18 @@ func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, re
 	j.RAMRetries[machine] = retry
 }
 
-func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, refused *contract.DiskRetry) {
+func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause, refused *contract.DiskRetry) {
 	j.DiskRetries = maps.Clone(j.DiskRetries)
 	if j.DiskRetries == nil {
 		j.DiskRetries = make(map[string]contract.DiskRetry)
 	}
-	reason := cmp.Or(cause.Reason, causeText(cause))
+	machine, reason := a.Machine, cmp.Or(cause.Reason, causeText(cause))
 	retry := w.refusalSample(machine).DiskRetry(reason)
 	if refused != nil && !refused.At.IsZero() {
 		retry = *refused
 		retry.Reason = reason
 	}
+	retry.Tried = a.DiskRoom
 	if last, again := j.DiskRetries[machine]; again {
 		retry = retry.Following(last)
 	}

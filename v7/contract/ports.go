@@ -198,11 +198,13 @@ func (r Receiver) MatchesSubmission(class string) bool {
 // control leaf. It exceeds every attempt and environment-build share.
 const ControlDiskWeight = 1000
 
-// DiskWeight uses JobTier order and preserves the default disk share of
-// 100 or more for production.
-func DiskWeight(class, priority string) int {
-	weights := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
-	return weights[JobTier(class, priority)]
+// Share is what a job gets of a processor or disk that several jobs want at
+// once, by JobTier. Work nobody else wants to do gets all it can use whatever
+// its share. So a job keeps its share for its whole run, and what outranks it
+// takes first only while both are running.
+func Share(class, priority string) int {
+	shares := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
+	return shares[JobTier(class, priority)]
 }
 
 // JobClasses returns the classes accepted on a job spec or subscription.
@@ -482,7 +484,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
-	DiskWeight      int      // Linux I/O share; zero uses the minimum weight
+	Share           int      // of the processors and disk, see Share; zero is the least
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -589,6 +591,7 @@ type Process interface {
 	Kill() error      // SIGKILL the whole tree, exact
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
+	Background(bool) error            // changes the priority alone, and resumes nothing
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
 	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }
@@ -676,7 +679,7 @@ type Environments interface {
 type EnvRequest struct {
 	Lent                    bool                   // read in place by a guest elsewhere, which keeps its own writes
 	SharedHost              bool                   // also lower the priority of staging and view helpers
-	DiskWeight              int                    // Linux I/O share of the work this build serves
+	Share                   int                    // that of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view
@@ -721,7 +724,7 @@ type EnvRequest struct {
 // Spare says whether r prepares an environment that no production job waits
 // for, ahead of its job or at its launch.
 func (r EnvRequest) Spare() bool {
-	return r.DiskWeight < DiskWeight("production", "low")
+	return r.Share < Share("production", "low")
 }
 
 type Activation struct {

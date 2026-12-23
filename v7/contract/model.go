@@ -278,6 +278,8 @@ type Pool struct {
 	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
 	// server for the next job that needs one (UsesGPUServer). It keeps trying.
 	NoGPUServer bool `json:"no_gpu_server,omitempty"`
+	// NoGPUServerSince is when its tries began to fail.
+	NoGPUServerSince time.Time `json:"no_gpu_server_since,omitzero"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
@@ -516,9 +518,10 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
-	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
-	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
+	Disk       *DiskUse          `json:"disk,omitempty"`   // nil where the host has no per-tree counter
+	Waited     time.Duration     `json:"waited,omitempty"` // it stood still, ready to run, because other work had the processors
+	Incomplete bool              `json:"-"`                // the current reading failed; local to the sampler
+	Clean      bool              `json:"clean"`            // every counter read for the whole run so far
 
 	// Quiet is how long the running command has shown no sign of work: no
 	// disk or device activity, output, progress report or save, and under a
@@ -1781,7 +1784,7 @@ type Build struct {
 	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
+	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
@@ -1814,7 +1817,7 @@ func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Var
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: DiskWeight(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}

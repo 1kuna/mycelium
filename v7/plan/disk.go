@@ -225,13 +225,16 @@ func (p *pass) reclaim(r *route) {
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 		return
 	}
+	production := r.j.v.Class == "production"
+	kept := production && r.j.v.DiskRetries[id].OnlyDelayed(m.v)
 	for _, on := range m.v.Sample.Disk {
 		v := m.volumes.space[on.ID]
-		need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, on.ID))
-		if !v.below && v.free >= need {
+		added := m.volumes.additional(r.writes, on.ID)
+		need := contract.AddBytes(v.committed, added)
+		if !v.below && v.free >= need && !(kept && added > 0) {
 			continue
 		}
-		p.out.WantDisk(id, on, need, r.j.v.Class == "production")
+		p.out.WantDisk(id, on, need, production)
 	}
 }
 
@@ -292,7 +295,7 @@ func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machin
 		on.disk = m.diskCeil
 		return &on, uint64(need - m.disk)
 	}
-	demand := m.volumes.atLeast(setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Need)
+	demand := m.volumes.atLeast(setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Missing(m.v))
 	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
 		return m, 0
 	}
