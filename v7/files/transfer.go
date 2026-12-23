@@ -744,7 +744,6 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 			if _, err := out.Write(held); err != nil {
 				return got, err
 			}
-			t.moved.avoided.Add(int64(len(held)))
 			got, offset = true, offset+int64(len(held))
 		}
 	}
@@ -837,7 +836,6 @@ func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint
 	defer closeBody()
 	n, err := io.Copy(out, io.LimitReader(body, end-start))
 	wire.Add(moved.Load())
-	t.moved.avoided.Add(max(0, n-moved.Load()))
 	if err == nil && n < end-start {
 		err = io.ErrUnexpectedEOF
 	}

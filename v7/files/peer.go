@@ -29,12 +29,12 @@ import (
 // every holdings report carries it. A transfer owns one; the stager and
 // peer server over it count into the same one.
 type meter struct {
-	queue, peer, nas, hub, served, avoided, hits, misses atomic.Int64
+	queue, peer, nas, hub, served, hits, misses atomic.Int64
 }
 
 func (m *meter) now() contract.Moved {
 	return contract.Moved{Queue: m.queue.Load(), Peer: m.peer.Load(), NAS: m.nas.Load(), Hub: m.hub.Load(),
-		Served: m.served.Load(), Avoided: m.avoided.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
+		Served: m.served.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
 }
 
 // meterOf is t's meter, or a fresh one for a transfer that keeps none.

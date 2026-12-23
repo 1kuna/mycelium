@@ -145,8 +145,7 @@ machines and workers installed with `--storage-role no-retained-data` serve
 no peers but still report what they move.
 
 `myce file holdings` prints the index and, since the queue started, the
-bytes each path moved (queue, peer, NAS, model hub), the file bytes that
-chunks and compression kept off the wire (`avoided_bytes`), bytes served to peers,
+bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
 the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -49,8 +50,8 @@ func TestDownloadMovesOnlyMissingChunks(t *testing.T) {
 		stageInput(t, s, ref)
 		moved := tr.moved.now()
 		wire := moved.Queue + moved.Peer - before.Queue - before.Peer
-		if wire <= 0 || wire > edits*2*maxChunk || wire+moved.Avoided-before.Avoided < ref.SizeBytes {
-			t.Fatalf("moved %d and avoided %d of %d bytes", wire, moved.Avoided-before.Avoided, ref.SizeBytes)
+		if wire <= 0 || wire > edits*2*maxChunk {
+			t.Fatalf("moved %d of %d bytes", wire, ref.SizeBytes)
 		}
 	}
 	s, tr := stager() // a restarted worker reads the lists back
@@ -93,6 +94,32 @@ func TestDownloadMovesOnlyMissingChunks(t *testing.T) {
 	next(tr, s, fifth, 3)
 	if !cut.cut || len(cut.ranges) < 2 {
 		t.Fatalf("ranges %v: want a resumed download", cut.ranges)
+	}
+}
+
+// A file that resembles nothing cached costs its source one stretch of chunk
+// list. One that does is listed to the end.
+func TestUnlikeFileStopsListing(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(2*listWindow + 8*mib)
+	cached, unlike := data[:8*mib], data[8*mib:]
+	var lists atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/chunks") {
+			lists.Add(1)
+		}
+		q.srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	s := NewStager(t.TempDir(), "", NewTransfer(proxy.URL, "secret-token", proxy.Client()), NewSweeper(0))
+	stageInput(t, s, q.storeBytes(t, cached))
+	stageInput(t, s, q.storeBytes(t, unlike))
+	if n := lists.Swap(0); n != 1 {
+		t.Fatalf("listed %d stretches of a file unlike anything cached", n)
+	}
+	stageInput(t, s, q.storeBytes(t, data)) // both files, end to end
+	if n := lists.Load(); n < 2 {
+		t.Fatalf("listed %d stretches of a file that is all cached", n)
 	}
 }
 
@@ -147,7 +174,7 @@ func TestTextMovesCompressed(t *testing.T) {
 		t.Fatalf("downloaded %v, %v", got, err)
 	}
 	up, down := q.store.index.received.Load(), q.store.index.served.Load()
-	if up > ref.SizeBytes/2 || down > ref.SizeBytes/2 || tr.moved.queue.Load() != down || tr.moved.avoided.Load() != ref.SizeBytes-down {
+	if up > ref.SizeBytes/2 || down > ref.SizeBytes/2 || tr.moved.queue.Load() != down {
 		t.Fatalf("%d bytes crossed as %d up and %d down; counted %+v", ref.SizeBytes, up, down, tr.moved.now())
 	}
 }
