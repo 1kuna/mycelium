@@ -279,7 +279,17 @@ omits. The v7 hotfix tool updates Go services separately.
    that forwards arguments verbatim to that environment's Python. Use `[]`
    only for a gateway with no agent installations. Direct HTTP callers are
    outside this inventory. Protect the file like a service script.
-2. From the staged gateway package, while the previous gateway still serves,
+2. Install the gateway from the full release commit in a new virtual
+   environment. Don't copy source folders or set `PYTHONPATH`, so the running
+   version is always one that shipped.
+
+   ```sh
+   python3.12 -m venv "$GATEWAY_ENV"
+   "$GATEWAY_ENV/bin/pip" install \
+     "mycelium-client[serving,agent] @ git+https://github.com/OWNER/mycelium.git@$RELEASE_SHA#subdirectory=clients/python"
+   ```
+
+   While the previous gateway still serves,
    run the following with the full release commit. Each registered interpreter
    needs pip, Git and the agent extra already installed.
 
@@ -297,6 +307,21 @@ omits. The v7 hotfix tool updates Go services separately.
    before queue recovery or listening. An unreadable inventory, unreachable
    interpreter or incompatible agent blocks startup. Restore the previous
    gateway if the switch fails.
+4. Deploy the same release to the queue, then point the gateway service at
+   the new environment's Python. An older queue refuses the gateway's new
+   load requests. Keep the job files, alias, origin, certificate and state
+   file. New relay scripts change the recipe, so the gateway replaces each
+   engine. The old one serves until its successor is ready, which needs room
+   for both. A [drain](services.md#drain-one-engine) returns HTTP 503 while
+   the successor starts. Wait until `replacement` leaves `GET /v1/deployments`
+   (it is ready) or shows `failed` (no room before `--startup-timeout`). After
+   `failed`, drain the old engine once it is idle. The next request loads the
+   new one, up to 30 seconds after the drain.
+
+   The new gateway ignores any hold a caller saved with the old one, so the
+   model can load at once. A
+   drain that still sends `hold_id` or `hold_until` gets HTTP 400 naming the
+   field, so tell those callers before the switch.
 
 ## Deploy a v7 hotfix
 
