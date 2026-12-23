@@ -2419,7 +2419,10 @@ func TestCommandDifferential(t *testing.T) {
 				source.clock.Advance(time.Second)
 			}
 			// Moved to a plain database, it is the queue that ran the same
-			// commands on the plain engine all along.
+			// commands on the plain engine all along. Cases that seed rows
+			// directly show them only once it opens again.
+			must(t, source.q.Close())
+			source.open()
 			sameQueue(t, ctx, source.q, engine.data, source.cfg)
 			if err := engine.data.Read(ctx, func(v *paged.View) error { return v.Verify() }); err != nil {
 				t.Fatal(err)
@@ -3466,9 +3469,12 @@ func TestCommandDifferential(t *testing.T) {
 				e.q.mu.Unlock()
 				a.Machine = "disconnected"
 				inflate(&a)
-				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+				must(t, e.q.write(func(tx *store.Tx) error {
+					return errors.Join(tx.PutAttempt(&a), tx.PutMachine(&store.Machine{ID: a.Machine, Session: "gone"}))
+				}))
 				e.q.mu.Lock()
 				e.q.attempts[attempt] = &a
+				e.q.machines[a.Machine] = &machine{rec: store.Machine{ID: a.Machine, Session: "gone"}}
 				e.q.mu.Unlock()
 			}
 			return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())

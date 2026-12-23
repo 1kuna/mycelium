@@ -543,7 +543,13 @@ func (cache planManifests) load(v *paged.View, j *pagedJob) (contract.FileManife
 func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile)) error {
 	it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: owner, Seq: piece}}
 	for {
-		if err := v.ReadStep(it.advance); err != nil {
+		from := it.key
+		err := v.ReadStep(it.advance)
+		if errors.Is(err, paged.ErrBase) { // a name too long for one step
+			it.key = from
+			err = it.advance(v)
+		}
+		if err != nil {
 			return err
 		}
 		if !it.valid {
