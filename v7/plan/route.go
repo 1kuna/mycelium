@@ -274,11 +274,13 @@ func (p *pass) fitRoute(r *route) *route {
 }
 
 // Retry a failed route after new worker evidence, not on another report of
-// the same session, software and execution environment.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant) string {
+// the same session, software and execution environment. A failure with a
+// retry time also clears then.
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
 	failure := j.LaunchFailures[m.ID][key]
-	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint {
+	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint &&
+		(failure.Until == nil || now.Before(*failure.Until)) {
 		return failure.Detail
 	}
 	return ""
@@ -354,8 +356,12 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if detail := launchFailure(j.v, m.v, *v); detail != "" {
+	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
 		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
+		if j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))].Until != nil {
+			reason.Clears = "the retry delay passes, or the worker restarts"
+			reason.Next = "restore the storage this input comes from"
+		}
 		r.block = &reason
 		return r
 	}

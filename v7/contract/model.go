@@ -1080,6 +1080,8 @@ type LaunchFailure struct {
 	Version     string `json:"version,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Detail      string `json:"detail"`
+	// Until retries a fault the worker's evidence can't show as repaired.
+	Until *time.Time `json:"until,omitempty"`
 }
 
 type JobView struct {
