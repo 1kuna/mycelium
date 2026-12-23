@@ -80,9 +80,11 @@ class QualifiedPool(Gateway):
         super().notify_change()
         self.gateway.notify_waiters()
 
-    def hold_for_queue(self, advice, until):
-        self.state.deployment["handoff"] = dict(head=advice["head"], until=until,
-                                                device_only=advice.get("device_only") is True)
+    def fence(self, children, advice=None):
+        if advice:  # leave this card to the job until it starts, or two minutes pass
+            self.state.deployment["handoff"] = dict(head=advice["head"], until=self.clock() + 120,
+                                                    device_only=advice.get("device_only") is True)
+        return super().fence(children)
 
     def handoff(self):
         value = self.state.deployment.get("handoff")

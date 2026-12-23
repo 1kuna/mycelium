@@ -2864,6 +2864,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.preview_replicas.call_args.kwargs["replaces"], ["fast-1"])
             client.cancel.assert_called_once_with("fast-1")
 
+            # The old load comes up while the queue is answering, so it stays.
+            def connects(*args, **options):
+                slow.connected["slow-2"] = self.replica()
+                return submit(*args, **options)
+
+            answers.update(slow=False, fast=True)
+            client.submit.side_effect = connects
+            self.assertEqual(await request(), ({"slow-2"}, {"fast-3"}))
+            client.cancel.assert_called_once_with("fast-1")
+
     async def test_turns_spread_by_engine_width(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, group, *_ = self.cold_group(tmp, wide=10, narrow=10)

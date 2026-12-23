@@ -1169,10 +1169,7 @@ class Gateway:
         body = await self.read(request)
         return await serve(request, body, [self], self.admission, self.capacity.reserve)
 
-    def hold_for_queue(self, advice, until):
-        """The planner decides when this card can load again."""
-
-    def fence(self, children):
+    def fence(self, children, advice=None):
         # Admission and counters are owned by one event loop. Fence the
         # entire selection synchronously before waiting for any one turn.
         self.state.retiring.update(children)
@@ -1315,8 +1312,9 @@ class Capacity:
         await chosen.reserve(chosen.requested + 1, jobs[best], chat=chat)
         new, = chosen.published - before
         for pool, child in stuck:
-            pool.workflows.move(child, new)
-            await pool.retire(child)
+            if child not in pool.connected:  # or it came up meanwhile, and serves
+                pool.workflows.move(child, new)
+                await pool.retire(child)
         return True
 
     def note_load(self):
@@ -1431,8 +1429,7 @@ async def handoff(pools):
         selected.setdefault(pool, []).append(job)
     # No await between the last identity/turn check and fencing the set.
     for pool, jobs in selected.items():
-        pool.hold_for_queue(advice, pool.clock() + 120)
-        pool.fence(jobs)
+        pool.fence(jobs, advice)
     for pool, jobs in selected.items():
         for job in jobs:
             await pool.retire(job)

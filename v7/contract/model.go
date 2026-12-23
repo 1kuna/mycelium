@@ -1074,8 +1074,9 @@ type MachineView struct {
 	PreparationKey   string `json:",omitempty"`
 	PreparationBytes uint64 `json:",omitempty"`
 	ID               string
-	Session          string `json:"-"`
-	Version          string // the release the machine's worker last checked in with
+	Session          string                               `json:"-"`
+	Version          string                               // the release the machine's worker last checked in with
+	LoadFailures     map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
 	Inventory        Inventory
 	Sample           Sample
 	Role             string            // node | services | interactive (MY-45, MY-62)
