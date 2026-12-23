@@ -1,0 +1,448 @@
+"""Run a PyTorch program written for one maker's GPU on the GPU this machine has, and say so when it can't.
+
+The program keeps seeing the GPU it was written for (its name on tensors and in saved files, its torch.cuda or torch.xpu,
+no other GPU present). Torch underneath gets the real one: cuda, xpu or mps.
+
+ANYGPU_FROM    the GPU the program was written for: cuda (default) or xpu.
+
+ANYGPU=run     translate only.
+ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
+               on the GPU, run it on the CPU too and compare. Works on the original CUDA machine as well.
+ANYGPU_JITTER  (check only) add rounding-sized noise, to learn how much the program's answer moves by itself.
+ANYGPU_RECORD  (check only) file: save every sampled choice (such as the next word) with the probabilities behind it.
+ANYGPU_GUIDE   (check only) such a file from the home machine: make the same choices, and compare the probabilities instead.
+               One near-tie then can't send the rest of the output down a different path.
+ANYGPU_LOG     folder for one JSON report per process.
+ANYGPU_FAULT   (test only) "aten::name": corrupt that operation on the GPU, to prove the check catches it.
+"""
+import atexit, collections, functools, json, os, sys, threading, time, types
+
+MODE = os.environ.get("ANYGPU", "run")
+CHECK = MODE == "check"
+JITTER = float(os.environ.get("ANYGPU_JITTER", 0))
+SRC = os.environ.get("ANYGPU_FROM", "cuda")
+FAULT = os.environ.get("ANYGPU_FAULT", "")
+LOG = os.environ.get("ANYGPU_LOG")
+R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
+     "mismatch": [], "cpu64": {}, "random_ops": 0, "guided": [], "notes": [], "errors": [], "gpu_ops": 0}
+RECORD, GUIDE = os.environ.get("ANYGPU_RECORD"), os.environ.get("ANYGPU_GUIDE")
+T0 = time.time()
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def refuse(why):
+    R["refused"].append(why)
+    raise Refused("any-gpu: this program can't run here: " + why)
+
+
+def note(s):
+    if s not in R["notes"]:
+        R["notes"].append(s)
+
+
+def install(torch):
+    from torch.overrides import TorchFunctionMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_map, tree_flatten
+
+    if os.environ.get("ANYGPU_FROM") == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available(): real = "xpu"
+    elif torch.cuda.is_available():
+        real = "cuda"
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        real = "xpu"
+    elif torch.backends.mps.is_available():
+        real = "mps"
+    else:
+        note("no GPU here"); return
+    R["target"] = real; R["from"] = SRC; R["torch"] = torch.__version__
+    away = real != SRC                     # the program is not on its own kind of GPU
+    Device, Tensor = torch.device, torch.Tensor
+    VIRTUAL = Device(SRC, 0)
+    REAL = Device(real, 0)
+
+    def dev(x):
+        """the program's GPU (any spelling) -> the real device. Anything else is returned unchanged."""
+        if type(x) is Device and x.type == SRC:
+            if (x.index or 0) != 0: refuse(f"asks for GPU {x.index}, and this machine has one")
+            return REAL
+        if type(x) is str and (x == SRC or x.startswith(SRC + ":")):
+            return dev(Device(x))
+        return x
+
+    def virt(d):
+        return VIRTUAL if type(d) is Device and d.type == real else d
+
+    # ---- 1. every torch call: translate the device going in, and what the program sees coming out -----------------
+    T_DEVICE = Tensor.device.__get__
+    T_ISCUDA = getattr(Tensor, "is_" + SRC).__get__
+    T_OTHER = {getattr(Tensor, "is_" + real).__get__} if away else set()
+    LEGACY = {f"torch.{SRC}.%sTensor" % n: d for n, d in dict(Float=torch.float32, Half=torch.float16, BFloat16=torch.bfloat16,
+              Double=torch.float64, Long=torch.int64, Int=torch.int32, Bool=torch.bool, Byte=torch.uint8).items()}
+
+    WIDE = (torch.float64, torch.complex128)
+    NO64 = ("float64", "complex128", "Double", "fp64")
+
+    def wide(f, args, kw):
+        """64-bit floats on a GPU that has none: do this call on the CPU, exactly, and keep 64-bit results there marked as
+        "on the GPU". Everything else goes back to the GPU. Slower, never rounded."""
+        R["cpu64"][getattr(f, "__name__", str(f))] = R["cpu64"].get(getattr(f, "__name__", str(f)), 0) + 1
+        ins = [x for x in tree_flatten((args, kw))[0] if isinstance(x, Tensor)]
+        moved = {id(x): x.cpu() for x in ins if T_DEVICE(x).type == real}
+        toc = lambda x: moved.get(id(x), x) if isinstance(x, Tensor) else Device("cpu") if type(x) is Device and x.type == real else x
+        r = f(*tree_map(toc, args), **tree_map(toc, kw))
+        name = getattr(f, "__name__", "")
+        if (name.endswith("_") and not name.endswith("__")) or name == "__setitem__" or name.startswith("__i") and name not in ("__invert__", "__index__", "__int__") or kw.get("out") is not None:
+            for x in ins:                                          # written in place: put the new values back where they belong
+                if id(x) in moved: x.detach().copy_(moved[id(x)].detach().to(x.dtype))
+        back = {id(c): x for x in ins for i, c in moved.items() if i == id(x)}
+        def out(t):
+            if not isinstance(t, Tensor): return t
+            if id(t) in back: return back[id(t)]
+            if t.dtype not in WIDE: return t.to(REAL)
+            if any(t is x for x in ins) and not getattr(t, "_anygpu", False): t = t.view_as(t)
+            t._anygpu = True
+            return t
+        return tree_map(out, r)
+
+    class Names(TorchFunctionMode):
+        def __torch_function__(self, f, types_, args=(), kw=None):
+            kw = kw or {}
+            if f == T_DEVICE: return VIRTUAL if getattr(args[0], "_anygpu", False) else virt(f(*args, **kw))
+            if f == T_ISCUDA: return getattr(args[0], "_anygpu", False) or T_DEVICE(args[0]).type == real
+            if f is getattr(Tensor, SRC):
+                d = kw.get("device", args[1] if len(args) > 1 else None)
+                d = Device(SRC, d) if isinstance(d, int) else d
+                f, args, kw = Tensor.to, (args[0], dev(d or VIRTUAL)), {"non_blocking": kw.get("non_blocking", False)}
+            args, kw, direct = self.translate(f, args, kw)
+            if direct is not None: return direct[0]
+            marked = [x for x in tree_flatten((args, kw))[0] if isinstance(x, Tensor) and getattr(x, "_anygpu", False)]
+            if marked:
+                if f is Tensor.cpu or f is Tensor.to and any(str(a) == "cpu" for a in [*args[1:], kw.get("device")]):
+                    return f(args[0].view_as(args[0]), *args[1:], **kw)
+                return wide(f, args, kw)
+            try:
+                return f(*args, **kw)
+            except (TypeError, RuntimeError) as e:
+                if isinstance(e, Refused): raise
+                if not any(w in str(e) for w in NO64):             # the program may swallow this, so remember it
+                    R["errors"].append(f"{getattr(f, '__name__', f)}: {type(e).__name__}: {str(e)[:200]}") if len(R["errors"]) < 20 else None
+                    raise
+            return wide(f, args, kw)
+
+        def translate(self, f, args, kw):
+            """(args, kw, None) with real devices in them, or (.., .., (answer,)) when no torch call is needed."""
+            if f in T_OTHER: return args, kw, (False,)
+            if f is Tensor.pin_memory and real == "mps": return args, kw, (args[0],)        # memory is already shared
+            if f is Tensor.type:
+                t = kw.get("dtype", args[1] if len(args) > 1 else None)
+                if t is None: return args, kw, (f(*args, **kw).replace(f"torch.{real}." if real != "cuda" else "torch.cuda.", f"torch.{SRC}."),)
+                if t in LEGACY: refuse(f"it converts to the legacy type {t}")
+            if f is Tensor.__repr__: return args, kw, (f(*args, **kw).replace(f"device='{real}:0'", f"device='{SRC}:0'"),)
+            args = tuple(dev(a) if type(a) in (Device, str) else a for a in args)
+            for k in ("device", "map_location"):
+                if k in kw: kw = {**kw, k: dev(kw[k])}
+            return args, kw, None
+
+    # ---- 2. every operation that reaches a device (forward and backward): random numbers, checks, gaps -----------
+    cpu_gen = torch.Generator(); cpu_gen.manual_seed(torch.initial_seed() % 2**63)
+    seen, lock = set(), threading.Lock()
+    choices = torch.load(GUIDE) if CHECK and GUIDE else []
+    if CHECK and RECORD: atexit.register(lambda: torch.save(choices, RECORD))
+    NO_VALUE = ("empty", "new_empty", "resize", "set_", "record_stream", "_local_scalar_dense", "copy_", "_to_copy", "_pin", "is_pinned", "_unsafe_view",
+                "_has_compatible_shallow", "_amp_update")
+    NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf")          # equally right answers differ (signs, order)
+    TIES = ("sort", "topk", "argmax", "argmin", "max.dim", "min.dim", "median", "mode", "unique")
+    TOL = {torch.float32: 1e-3, torch.float16: 3e-2, torch.bfloat16: 1e-1, torch.complex64: 1e-3}
+    NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
+    EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8}
+    MAX = 2**30                                                    # bytes copied for one check
+
+    def is_t(x): return isinstance(x, Tensor)
+    def on_gpu(x): return is_t(x) and T_DEVICE(x).type == real
+    def cpu(x): return x.detach().cpu().clone() if is_t(x) else (Device("cpu") if type(x) is Device else x)
+
+    def sig(f, flat):
+        o = [str(f)]
+        for x in flat:
+            if is_t(x):
+                n = x.numel()
+                o.append((x.dtype, x.dim(), x.is_contiguous(), n.bit_length() // 4, T_DEVICE(x).type))
+            elif isinstance(x, (bool, str)) or x is None: o.append(x)
+        return tuple(o)
+
+    def compare(name, got, want, insize):
+        """'' if they agree, else what differs. Errors are judged against the size of the whole result, plus rounding of the
+        inputs (insize), because an answer near zero can come from large numbers cancelling."""
+        g, w = [x for x in tree_flatten(got)[0] if is_t(x)], [x for x in tree_flatten(want)[0] if is_t(x)]
+        for i, (a, b) in enumerate(zip(g, w)):
+            if a.shape != b.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(b.shape)}"
+            if a.numel() == 0: continue
+            if any(t in name for t in TIES) and not b.is_floating_point(): continue
+            a = a.detach().cpu(); b = b.detach()
+            if not (b.is_floating_point() or b.is_complex()):
+                bad = (a != b).sum().item()
+                if bad: return f"output {i}: {bad} of {b.numel()} integers differ"
+                continue
+            tol = TOL.get(a.dtype, 1e-3)
+            c = torch.complex128 if b.is_complex() else torch.float64
+            a, b = a.to(c), b.to(c)
+            fin = torch.isfinite(b)
+            if (torch.isfinite(a) != fin).any(): return f"output {i}: infinities or NaNs in different places"
+            if not fin.any(): continue
+            a, b = a[fin], b[fin]
+            err = (a - b).abs().max().item(); scale = max(b.abs().max().item(), 1e-6)
+            if err > tol * scale + 16 * EPS.get(g[i].dtype, 2**-24) * insize: return f"output {i}: error {err:.3g} against a largest value of {scale:.3g}"
+        return ""
+
+    class Watch(TorchDispatchMode):
+        def __torch_dispatch__(self, f, types_, args=(), kw=None):
+            with torch._C.DisableTorchFunction():          # in here devices are the real ones
+                return self.each(f, args, kw or {})
+
+        def each(self, f, args, kw):
+            flat = tree_flatten((args, kw))[0]
+            gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
+            if not gpu: return f(*args, **kw)
+            R["gpu_ops"] += 1
+            name = f._schema.name
+            att = "scaled_dot_product" in name             # tagged random only because it can take dropout; check runs never pass any
+            if torch.Tag.nondeterministic_seeded in f.tags and not att:
+                return self.random(f, args, kw)
+            if not CHECK: return self.go(f, args, kw)
+            s = f._schema
+            view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
+            key = None
+            if not view and not any(n in name for n in NO_VALUE):
+                key = sig(f, flat)
+                with lock:
+                    key = None if key in seen else (seen.add(key) or key)
+            if key is None: return self.jit(name, self.go(f, args, kw), s)
+            size = sum(x.numel() * x.element_size() for x in flat if is_t(x))
+            if size > MAX or any(n in name for n in NOT_UNIQUE):
+                R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+                return self.go(f, args, kw)
+            memo = {}
+            def once(x):                      # keep "same tensor twice" the same on the CPU
+                if not is_t(x): return cpu(x)
+                return memo.setdefault(id(x), cpu(x))
+            cargs, ckw = tree_map(once, args), tree_map(once, kw)
+            out = self.go(f, args, kw)
+            if FAULT and name == FAULT: out = tree_map(lambda x: x.mul_(1.05) if is_t(x) and x.is_floating_point() else x, out)
+            try:
+                if att:                                     # each GPU has its own fused attention; the CPU's plain one is the reference
+                    n = dict(zip([a.name for a in s.arguments], cargs)) | ckw
+                    want = torch.nn.functional.scaled_dot_product_attention(n["query"], n["key"], n["value"], n.get("attn_mask", n.get("attn_bias")),
+                                                                            0.0, n.get("is_causal", False), scale=n.get("scale"))
+                else: want = f(*cargs, **ckw)
+            except Exception as e:
+                R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+                note(f"no CPU version to check {name} ({type(e).__name__})"); return out
+            if att: got, ref = [tree_flatten(out)[0][0]], [want]
+            else: got = [out] if tree_flatten(out)[0] and out is not None else [[a for a in tree_flatten(args)[0] if is_t(a)]]
+            if not att: ref = [want] if tree_flatten(want)[0] and want is not None else [[a for a in tree_flatten(cargs)[0] if is_t(a)]]
+            insize = max([torch.nan_to_num(x.detach(), 0, 0, 0).abs().max().item() for x in tree_flatten((cargs, ckw))[0] if is_t(x) and x.is_floating_point() and x.numel()] or [0])
+            if name == "aten::topk" and dict(zip([a.name for a in s.arguments], args)).get("sorted", kw.get("sorted", True)) is False:
+                d = dict(zip([a.name for a in s.arguments], args)).get("dim", kw.get("dim", -1))   # any order is right: compare the values as a set
+                got, ref = ([tree_flatten(o)[0][0].detach().cpu().sort(d).values] for o in (got, ref))
+            bad = compare(name, got, ref, insize)
+            R["checked"] += 1
+            if bad:
+                R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
+                sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
+            return self.jit(name, out, s)
+
+        def go(self, f, args, kw):
+            try:
+                return f(*args, **kw)
+            except NotImplementedError as e:
+                if "MPS" not in str(e) and "XPU" not in str(e): raise
+                name = f._schema.name
+                R["cpu_ops"][name] = R["cpu_ops"].get(name, 0) + 1
+                cargs, ckw = tree_map(cpu, args), tree_map(cpu, kw)
+                out = f(*cargs, **ckw)
+                w = [i for i, a in enumerate(f._schema.arguments) if a.alias_info is not None and a.alias_info.is_write]
+                if w:                                      # written in place: put the new values back
+                    if any(i >= len(args) for i in w): refuse(f"{name} has no {real} version")
+                    for i in w: tree_map(lambda t, c: t.copy_(c) if is_t(t) else None, args[i], cargs[i])
+                    return args[w[0]] if out is not None else None
+                return tree_map(lambda x: x.to(REAL) if is_t(x) else x, out)
+
+        def jit(self, name, out, schema):
+            if not JITTER or not any(n in name for n in NOISY): return out
+            for x in tree_flatten(out)[0]:
+                if is_t(x) and x.dtype in EPS:
+                    x.detach().mul_(1 + JITTER * EPS[x.dtype] * torch.randn_like(x, dtype=torch.float32).clamp_(-3, 3).to(x.dtype)
+                                    if x.dtype is torch.float32 else self.lsb(x))
+            return out
+
+        def lsb(self, x):                     # half types: move about one value in four by one rounding step
+            r = torch.rand_like(x, dtype=torch.float32)
+            return (1 + 2 * EPS[x.dtype] * ((r > .875).float() - (r < .125).float())).to(x.dtype)
+
+        def random(self, f, args, kw):
+            """Drawn on the CPU from one stream, so every machine gets the same numbers."""
+            if not CHECK: return self.go(f, args, kw)
+            R["random_ops"] += 1
+            if f._schema.name == "aten::multinomial" and (RECORD or GUIDE):
+                p = args[0].detach().float().cpu(); p = p / p.sum(-1, keepdim=True)
+                if GUIDE:
+                    if len(R["guided"]) >= len(choices): refuse("it samples more often than it did at home")
+                    q, pick = choices[len(R["guided"])]
+                    if p.shape != q.shape: refuse("it samples from a different set of choices than at home")
+                    R["guided"].append(round((p - q).abs().sum(-1).max().item() / 2, 6))
+                    return pick.to(REAL)
+                r = f(args[0].cpu(), *args[1:], **{**kw, "generator": kw.get("generator") or cpu_gen})
+                choices.append((p, r)); return r.to(REAL)
+            g = kw.get("generator"); kw2 = {k: v for k, v in kw.items()}
+            if any(a.name == "generator" for a in f._schema.arguments): kw2["generator"] = g if g is not None else cpu_gen
+            write = [a.name for a in f._schema.arguments if a.alias_info is not None and a.alias_info.is_write]
+            old = None
+            if "generator" not in kw2: old = torch.get_rng_state(); torch.set_rng_state(cpu_gen.get_state())
+            try:
+                out = f(*tree_map(cpu, args), **tree_map(cpu, kw2))
+            finally:
+                if old is not None: cpu_gen.set_state(torch.get_rng_state()); torch.set_rng_state(old)
+            if write:
+                tgt = kw.get(write[0], args[0] if args else None)
+                tgt.copy_(out); return tgt
+            return tree_map(lambda x: x.to(REAL) if is_t(x) else x, out)
+
+    def enter():
+        Watch().__enter__() if CHECK else None
+        Names().__enter__() if away else None
+    enter()
+    boot = threading.Thread._bootstrap_inner        # torch's modes belong to one thread; give them to every thread
+    def bootstrap(self):
+        enter(); boot(self)
+    threading.Thread._bootstrap_inner = bootstrap
+
+    # ---- 3. places torch reads a device without going through a function call ------------------------------------
+    if CHECK:
+        import random
+        random.seed(0); torch.manual_seed(0); cpu_gen.manual_seed(0)          # the program's own seeds replace these
+        if "numpy" in sys.modules: sys.modules["numpy"].random.seed(0)
+        G = torch.Generator
+        class Gen(type):
+            def __call__(cls, device="cpu"): return G()
+            def __instancecheck__(cls, x): return isinstance(x, G)
+        torch.Generator = Gen("Generator", (), {})
+        def seed_all(s): cpu_gen.manual_seed(int(s))
+        ms = torch.manual_seed
+        @functools.wraps(ms)
+        def manual_seed(s): seed_all(s); return ms(s)
+        torch.manual_seed = torch.random.manual_seed = manual_seed
+        for n in ("manual_seed", "manual_seed_all"): setattr(getattr(torch, SRC), n, seed_all)
+        F = torch.nn.functional; sdpa = F.scaled_dot_product_attention
+        def attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
+            if not dropout_p: return sdpa(q, k, v, attn_mask, 0.0, is_causal, scale=scale, enable_gqa=enable_gqa)
+            w = q @ k.transpose(-2, -1) * (scale or q.size(-1) ** -0.5)              # the formula in torch's own documentation
+            if is_causal: w = w.masked_fill(torch.ones(q.size(-2), k.size(-2), dtype=torch.bool, device=q.device).tril().logical_not(), float("-inf"))
+            elif attn_mask is not None: w = w.masked_fill(~attn_mask, float("-inf")) if attn_mask.dtype == torch.bool else w + attn_mask
+            return F.dropout(w.softmax(-1), dropout_p) @ v
+        F.scaled_dot_product_attention = attention
+        torch.compile = lambda model=None, **k: model if model is not None else (lambda m: m)
+        note("torch.compile runs uncompiled in a check run")
+    if away:
+        away_patches(torch, real, REAL, dev, virt, T_DEVICE)
+    atexit.register(report, torch, real)
+    hook = sys.excepthook
+    def excepthook(t, e, tb):
+        s = str(e)
+        if t is not Refused:
+            if isinstance(e, NotImplementedError) and real.upper() in s: R["refused"].append(s.split(".")[0][:200])
+            elif isinstance(e, (ModuleNotFoundError,)): R["refused"].append(s)
+            else: R["crashed"] = f"{t.__name__}: {s[:300]}"
+        hook(t, e, tb)
+    sys.excepthook = excepthook
+
+
+def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
+    backend = getattr(torch, real)
+    parse = torch._C._nn._parse_to
+    def _parse_to(*a, **k):
+        d, *rest = parse(*[dev(x) if type(x) in (str, torch.device) else x for x in a], **{n: dev(v) for n, v in k.items()})
+        return (dev(d) if d is not None else d, *rest)
+    torch._C._nn._parse_to = _parse_to
+
+    if not CHECK:
+        G = torch.Generator
+        class Gen(type):
+            def __call__(cls, device="cpu"): return G(device=dev(device))
+            def __instancecheck__(cls, x): return isinstance(x, G)
+        torch.Generator = Gen("Generator", (), {})
+
+    def tag(s): return SRC + ":0" if s.device.type == real else None              # files stay readable at home
+    def untag(s, loc): return s.to(device=REAL) if isinstance(loc, str) and loc.startswith(SRC) else None
+    torch.serialization.register_package(5, tag, untag)
+    load = torch.load
+    @functools.wraps(load)
+    def tload(f, map_location=None, *a, **k):
+        return load(f, dev(map_location) if not isinstance(map_location, dict) else {n: dev(v) for n, v in map_location.items()}, *a, **k)
+    torch.load = torch.serialization.load = tload
+
+    init = torch.amp.autocast_mode.autocast.__init__
+    @functools.wraps(init)
+    def ainit(self, device_type, *a, **k): init(self, real if str(device_type).startswith(SRC) else device_type, *a, **k)
+    torch.amp.autocast_mode.autocast.__init__ = ainit
+    for n in ("is_autocast_enabled", "get_autocast_dtype", "is_autocast_available", "set_autocast_enabled", "set_autocast_dtype"):
+        if hasattr(torch, n):
+            def w(*a, _f=getattr(torch, n)): return _f(*[real if x == SRC else x for x in a])
+            setattr(torch, n, w)
+    ginit = torch.amp.grad_scaler.GradScaler.__init__
+    @functools.wraps(ginit)
+    def sinit(self, device="cuda", *a, **k): ginit(self, real if str(device).startswith(SRC) else device, *a, **k)
+    torch.amp.grad_scaler.GradScaler.__init__ = sinit
+
+    c = getattr(torch, SRC)
+    mem = (lambda *a, **k: backend.current_allocated_memory()) if real == "mps" else (lambda *a, **k: backend.memory_allocated())
+    total = (lambda: backend.recommended_max_memory()) if real == "mps" else (lambda: backend.get_device_properties(0).total_memory)
+    ok = dict(
+        is_available=lambda: True, device_count=lambda: 1, current_device=lambda: 0, is_initialized=lambda: True, init=lambda: None,
+        _lazy_init=lambda: None, set_device=lambda d: dev(torch.device(SRC, d) if isinstance(d, int) else d) and None,
+        get_device_name=lambda *a, **k: f"any-gpu ({real})", synchronize=lambda *a, **k: backend.synchronize(), empty_cache=lambda: backend.empty_cache(),
+        memory_allocated=mem, max_memory_allocated=mem, memory_reserved=mem, max_memory_reserved=mem, reset_peak_memory_stats=lambda *a, **k: None,
+        reset_max_memory_allocated=lambda *a, **k: None, mem_get_info=lambda *a, **k: (total() - mem(), total()), ipc_collect=lambda: None,
+        is_bf16_supported=lambda *a, **k: True, get_device_capability=lambda *a, **k: (8, 0), get_arch_list=lambda: [], _is_in_bad_fork=lambda: False,
+        get_device_properties=lambda *a, **k: types.SimpleNamespace(name=f"any-gpu ({real})", total_memory=total(), major=8, minor=0, multi_processor_count=1),
+    )
+    here = lambda n: isinstance(getattr(backend, n, None), types.FunctionType)          # same call exists on the real GPU: use it
+    for n in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info",
+              "get_device_properties", "memory_stats", "synchronize"):
+        if here(n): ok[n] = lambda *a, _f=getattr(backend, n), **k: _f()
+    if not CHECK:
+        s = lambda x: backend.manual_seed(int(x))
+        ok.update(manual_seed=s, manual_seed_all=s, seed=lambda: backend.seed(), seed_all=lambda: backend.seed(), initial_seed=torch.initial_seed,
+                  get_rng_state=lambda *a, **k: backend.get_rng_state(), set_rng_state=lambda st, *a, **k: backend.set_rng_state(st))
+    else:
+        ok.update(manual_seed=c.manual_seed, manual_seed_all=c.manual_seed_all)
+    for n in dir(c):
+        v = getattr(c, n)
+        if n in ok: setattr(c, n, ok[n])
+        elif isinstance(v, types.FunctionType) and not n.startswith("_") and v.__module__.startswith("torch." + SRC):
+            
+            def gone(*a, _n=n, **k): refuse(f"it calls torch.{SRC}.{_n}, which has no equivalent here")
+            setattr(c, n, functools.wraps(v)(gone))
+    if SRC == "cuda": torch.version.cuda = torch.version.cuda or "0.0"
+    hide = lambda f, answer: functools.wraps(f)(lambda *a, **k: f(*a, **k) if sys._getframe(1).f_globals.get("__name__", "").split(".")[0] == "torch" else answer)
+    owner = torch.backends.mps if real == "mps" else backend            # as at home: no other maker's GPU here
+    owner.is_available = hide(owner.is_available, False)
+    if hasattr(torch, "accelerator"):
+        torch.accelerator.current_accelerator = hide(torch.accelerator.current_accelerator, torch.device(SRC))
+    if real == "mps" and not CHECK:
+        import warnings
+        show = warnings.showwarning
+        def sw(m, *a, **k):
+            s = str(m)
+            if "fall back to run on the CPU" in s: R["cpu_ops"][s.split("'")[1]] = 1
+            show(m, *a, **k)
+        warnings.showwarning = sw
+
+
+def report(torch, real):
+    R["seconds"] = round(time.time() - T0, 2)
+    if LOG and (R["gpu_ops"] or R["refused"] or R.get("crashed") or not CHECK):
+        os.makedirs(LOG, exist_ok=True)
+        with open(os.path.join(LOG, f"{os.getpid()}.json"), "w") as f: json.dump(R, f, indent=1)

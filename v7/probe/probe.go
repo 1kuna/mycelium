@@ -81,6 +81,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
+	if len(devices) > 0 {
+		inv.Forms = []string{contract.FormGPU}
+	}
 	inv.Fingerprint = fingerprint(inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint

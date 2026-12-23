@@ -47,6 +47,9 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		// A verified reuse key must never activate an earlier source build.
 		return hash("public-packages-v2:" + key)
 	}
+	if r.Retarget {
+		return hash("retarget-v1:" + r.Platform + ":" + key)
+	}
 	return key
 }
 

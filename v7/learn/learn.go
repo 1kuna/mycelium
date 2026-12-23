@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -192,14 +193,15 @@ type PoolPeaks struct {
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
-	Builds   setupTimes                    `json:"builds,omitempty"`
-	Routes   map[string]*route             `json:"routes,omitempty"`
-	Windows  map[string]*window            `json:"windows,omitempty"`
-	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
-	Firsts   map[string][]uint64           `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
-	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
-	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
-	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
+	Builds   setupTimes                     `json:"builds,omitempty"`
+	Routes   map[string]*route              `json:"routes,omitempty"`
+	Windows  map[string]*window             `json:"windows,omitempty"`
+	Siblings map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Firsts   map[string][]uint64            `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
+	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
+	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
+	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Forms    map[string]contract.FormResult `json:"forms,omitempty"` // formKey -> the newest verdict
 	// Readers outside the estimator: the portability report's clean peaks
 	// and each machine's interruption count (host faults and planned ends).
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
@@ -228,6 +230,9 @@ func (s *State) init() {
 	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.Forms == nil {
+		s.Forms = map[string]contract.FormResult{}
 	}
 	if s.CleanPeaks == nil {
 		s.CleanPeaks = map[contract.WorkKey]PoolPeaks{}
@@ -281,6 +286,7 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Forms = maps.Clone(s.Forms)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
 	}
@@ -420,6 +426,12 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 	return string(w) + "\x00" + variant + "\x00p:" + layout
 }
 
+// formKey names one form of one kind of work. The work's identity includes its
+// project. Every machine of the variant's kind shares the verdict.
+func formKey(w contract.WorkKey, variant, from string) string {
+	return string(w) + "\x00" + variant + "\x00" + from
+}
+
 func family(variant, layout string) string { return variant + "/" + layout }
 
 // A mismatch stays closed even if an overlapping attempt succeeds.
@@ -455,6 +467,9 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if f := o.Form; f != nil && (f.Shown || f.Refused != "") {
+		s.Forms[formKey(o.Work, o.Variant, f.From)] = *f
+	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
 		return
@@ -617,6 +632,13 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
+	if v.Form != nil {
+		lane, _ := m.Inventory.Lane(v.Target)
+		// Another version of the feature makes another form.
+		if f := e.Forms[formKey(work, vk, lane.From)]; v.Form.Kind != contract.FormGPU || f.Version == anygpu.Version() {
+			out.Shown, out.Refused = f.Shown, f.Refused
+		}
+	}
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)
 		for _, proof := range exact.Comparisons {

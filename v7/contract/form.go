@@ -40,3 +40,43 @@ func (f *Form) key() string {
 func (i Inventory) CanRunForm(v Variant) bool {
 	return v.Form == nil || v.Form.Kind == FormAway || slices.Contains(i.Forms, v.Form.Kind)
 }
+
+// FormReport is what the worker saw when it ran a derived form.
+type FormReport struct {
+	Version  string `json:"version,omitempty"`  // of the feature that made the form; a proof belongs to it
+	Refused  string `json:"refused,omitempty"`  // why it can't run there
+	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
+	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
+}
+
+// FormResult is a verdict on one form of one kind of work. Neither field set
+// means nothing was learned.
+type FormResult struct {
+	Version string `json:"version,omitempty"`
+	From    string `json:"from,omitempty"` // the lane's From, for files that follow a job
+	Shown   bool   `json:"shown,omitempty"`
+	Refused string `json:"refused,omitempty"`
+}
+
+// FormBlocker says why a planner may not put a job on form v there, given what
+// is known about it; "" means it may.
+func (v Variant) FormBlocker(i Inventory, e Estimate) string {
+	switch {
+	case v.Form == nil:
+		return ""
+	case !i.CanRunForm(v):
+		return "the worker cannot run this form"
+	case e.Refused != "":
+		return e.Refused
+	case v.Form.Check && !e.Shown:
+		return "not yet shown to give the same answer there"
+	}
+	return ""
+}
+
+// Trial runs: the ordinary one, and one with rounding-sized noise that shows
+// how far the program's own answer moves.
+const (
+	TrialCheck = "check"
+	TrialNoise = "noise"
+)

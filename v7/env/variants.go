@@ -126,7 +126,39 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return append(out, gpuForms(s, out)...), nil
+}
+
+// gpuForms are the ways to run a job on GPUs its author never wrote for: the
+// same program in an environment rebuilt for that GPU, behind the layer in
+// package anygpu. They follow the authored variants, whose indexes persist.
+func gpuForms(s contract.Spec, authored []contract.Variant) []contract.Variant {
+	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly {
+		return nil // an exact card, or an exact comparison
+	}
+	var from *contract.Variant
+	for i, v := range authored {
+		if (v.Target.Platform == "cuda" || v.Target.Platform == "xpu") && from == nil {
+			from = &authored[i]
+		}
+	}
+	if from == nil || !usesTorch(from.Environment) || from.Environment.LockedWheels() || from.Sidecars {
+		return nil
+	}
+	var out []contract.Variant
+	for _, t := range []contract.ExecutionTarget{{OS: "linux", Platform: "cuda"}, {OS: "linux", Arch: "amd64", Platform: "xpu"}, {OS: "darwin", Arch: "arm64", Platform: "metal"}} {
+		if slices.ContainsFunc(authored, func(v contract.Variant) bool { return v.Target.Platform == t.Platform }) {
+			continue
+		}
+		v, r := *from, *from.Environment
+		r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", 0, ""
+		r.TargetStaging = nil
+		r.Key = RecipeKey(r)
+		v.Target, v.Environment = t, &r
+		v.Form = &contract.Form{Kind: contract.FormGPU, From: from.Target.Platform, Check: true}
+		out = append(out, v)
+	}
+	return out
 }
 
 // LockFindings checks the authored recipe independent of a worker's package

@@ -325,6 +325,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	if r.ruled == "" {
+		r.ruled = v.FormBlocker(m.v.Inventory, e)
+	}
 	if r.ruled == "" && v.Cards == 0 {
 		r.ruled = e.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 	}

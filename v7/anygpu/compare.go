@@ -1,0 +1,447 @@
+package anygpu
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Verdict is what a comparison shows. Unproven is not a pass: the form stays
+// a trial, and nothing it makes is delivered.
+type Verdict string
+
+const (
+	Same       Verdict = "same"
+	NeedsNoise Verdict = "needs_noise" // not equal: only a noise run can tell how close is close enough
+	Unproven   Verdict = "unproven"
+	Differs    Verdict = "differs"
+)
+
+// NoiseFactor is how far past the program's own movement an answer may be.
+// Two independent runs that each move by n differ by about 1.4n on average,
+// and by more than 3n in well under one in a hundred.
+const NoiseFactor = 3
+
+// chaotic is a relative movement too large for agreement to mean anything.
+const chaotic = 0.1
+
+// maxNumeric bounds the files read into memory. Larger ones must be equal.
+const maxNumeric = 256 << 20
+
+// Files opens one run's outputs by name.
+type Files map[string]func() (io.ReadCloser, error)
+
+// Compare judges candidate against the known-good reference. noise is a
+// second run of the candidate with rounding-sized noise, which measures how
+// much the program's own answer moves; nil means it has not run, and an
+// answer that is not equal then NeedsNoise.
+func Compare(reference, candidate, noise Files) (Verdict, string, error) {
+	if len(reference) == 0 {
+		return Unproven, "the job leaves no output files to compare", nil
+	}
+	if missing := difference(reference, candidate); missing != "" {
+		return Differs, "output files differ: " + missing, nil
+	}
+	verdict, why := Same, ""
+	for _, name := range slices.Sorted(maps.Keys(reference)) {
+		v, reason, err := compareFile(name, reference[name], candidate[name], noise[name])
+		if err != nil {
+			return "", "", fmt.Errorf("compare %s: %w", name, err)
+		}
+		if v == Differs {
+			return v, name + ": " + reason, nil
+		}
+		// One file that can't be judged settles it, noise run or not.
+		if v == Unproven && verdict != Unproven || v == NeedsNoise && verdict == Same {
+			verdict, why = v, name+": "+reason
+		}
+	}
+	return verdict, why, nil
+}
+
+func difference(a, b Files) string {
+	var out []string
+	for name := range a {
+		if b[name] == nil {
+			out = append(out, name+" is missing")
+		}
+	}
+	for name := range b {
+		if a[name] == nil {
+			out = append(out, name+" is extra")
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, ", ")
+}
+
+type opener = func() (io.ReadCloser, error)
+
+func read(open opener) ([]byte, bool, error) {
+	f, err := open()
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxNumeric+1))
+	return b, len(b) <= maxNumeric, err
+}
+
+func compareFile(name string, reference, candidate, noise opener) (Verdict, string, error) {
+	r, whole, err := read(reference)
+	if err != nil {
+		return "", "", err
+	}
+	c, _, err := read(candidate)
+	if err != nil {
+		return "", "", err
+	}
+	if !whole {
+		return Unproven, "too large to compare by value", nil
+	}
+	if bytes.Equal(r, c) {
+		return Same, "", nil
+	}
+	want, ok := parse(name, r)
+	if !ok {
+		return Unproven, "not a kind of file whose values can be compared", nil
+	}
+	got, ok := parse(name, c)
+	if !ok {
+		return Differs, "unreadable", nil
+	}
+	var moved *content
+	if noise != nil {
+		n, _, err := read(noise)
+		if err != nil {
+			return "", "", err
+		}
+		if v, ok := parse(name, n); ok {
+			moved = &v
+		}
+	}
+	if !want.sameShape(got) {
+		if moved != nil && !got.sameShape(*moved) {
+			return Unproven, "rounding noise alone changes the words or the layout of the answer", nil
+		}
+		if noise == nil {
+			return NeedsNoise, "the words or the layout differ", nil
+		}
+		return Differs, "the words or the layout differ, and rounding noise does not change them", nil
+	}
+	if moved != nil && !got.sameShape(*moved) {
+		return Unproven, "rounding noise alone changes the words or the layout of the answer", nil
+	}
+	verdict, why := Same, ""
+	for _, key := range slices.Sorted(maps.Keys(want.values)) {
+		d := distance(want.values[key], got.values[key])
+		if d.zero() {
+			continue
+		}
+		if moved == nil {
+			return NeedsNoise, "the numbers differ", nil
+		}
+		own := distance(got.values[key], moved.values[key])
+		switch {
+		case own.rms >= chaotic:
+			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, own.rms)
+		case d.rms > NoiseFactor*own.rms || d.most > NoiseFactor*own.most:
+			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
+		}
+	}
+	return verdict, why, nil
+}
+
+// content is a file as fixed text plus named groups of measured numbers.
+// Whole numbers count as text: they are ids, counts and choices.
+type content struct {
+	text   string
+	values map[string][]float64
+}
+
+func (c content) sameShape(o content) bool {
+	return c.text == o.text && maps.EqualFunc(c.values, o.values, func(a, b []float64) bool { return len(a) == len(b) })
+}
+
+type gap struct{ rms, most float64 }
+
+func (g gap) zero() bool { return g.rms == 0 && g.most == 0 }
+
+// distance is relative to the size of a's values. A value that is infinite
+// or not a number must be the same in both.
+func distance(a, b []float64) gap {
+	var dd, aa, most, big float64
+	for i, x := range a {
+		y := b[i]
+		if x == y || math.IsNaN(x) && math.IsNaN(y) {
+			if !math.IsInf(x, 0) && !math.IsNaN(x) {
+				aa += x * x
+				big = max(big, math.Abs(x))
+			}
+			continue
+		}
+		d := math.Abs(x - y)
+		if math.IsNaN(d) || math.IsInf(d, 0) {
+			return gap{math.Inf(1), math.Inf(1)}
+		}
+		dd, aa, most, big = dd+d*d, aa+x*x, max(most, d), max(big, math.Abs(x))
+	}
+	if dd == 0 {
+		return gap{}
+	}
+	if big == 0 {
+		return gap{math.Inf(1), math.Inf(1)}
+	}
+	return gap{math.Sqrt(dd / aa), most / big}
+}
+
+func parse(name string, b []byte) (content, bool) {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".json", ".jsonl", ".ndjson":
+		return parseJSON(b)
+	case ".npy":
+		return parseNPY(b)
+	case ".safetensors":
+		return parseSafetensors(b)
+	case ".wav":
+		return parseWAV(b)
+	}
+	if bytes.IndexByte(b, 0) < 0 && utf8.Valid(b) {
+		return parseText(string(b)), true
+	}
+	return content{}, false
+}
+
+func parseJSON(b []byte) (content, bool) {
+	out := content{values: map[string][]float64{}}
+	var text strings.Builder
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	for {
+		var v any
+		if err := d.Decode(&v); err == io.EOF {
+			break
+		} else if err != nil {
+			return content{}, false
+		}
+		out.walk(&text, "", v)
+	}
+	out.text = text.String()
+	return out, true
+}
+
+func (c content) walk(text *strings.Builder, key string, v any) {
+	switch v := v.(type) {
+	case map[string]any:
+		text.WriteByte('{')
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			fmt.Fprintf(text, "%q:", k)
+			c.walk(text, strings.TrimPrefix(key+"."+k, "."), v[k])
+		}
+		text.WriteByte('}')
+	case []any:
+		text.WriteByte('[')
+		for _, e := range v {
+			c.walk(text, key, e)
+		}
+		text.WriteByte(']')
+	case json.Number:
+		c.number(text, key, v.String())
+	default:
+		fmt.Fprintf(text, "%#v,", v)
+	}
+}
+
+func (c content) number(text *strings.Builder, key, s string) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || !strings.ContainsAny(s, ".eE") {
+		text.WriteString(s + ",")
+		return
+	}
+	if key == "" {
+		key = "the values"
+	}
+	c.values[key] = append(c.values[key], f)
+	text.WriteString("#,")
+}
+
+var decimal = regexp.MustCompile(`[-+]?\b\d+\.\d+([eE][-+]?\d+)?\b`)
+
+func parseText(s string) content {
+	out := content{values: map[string][]float64{}}
+	var text strings.Builder
+	at := 0
+	for _, m := range decimal.FindAllStringIndex(s, -1) {
+		text.WriteString(s[at:m[0]])
+		out.number(&text, "", s[m[0]:m[1]])
+		at = m[1]
+	}
+	text.WriteString(s[at:])
+	out.text = text.String()
+	return out
+}
+
+// numbers decodes little-endian values. Whole-number types are kept as text.
+func (c *content) numbers(key, kind string, b []byte) bool {
+	size := map[string]int{"f2": 2, "f4": 4, "f8": 8, "bf": 2}[kind]
+	if size == 0 {
+		c.text += key + ":" + kind + ":" + string(b) + ";"
+		return true
+	}
+	if len(b)%size != 0 {
+		return false
+	}
+	out := make([]float64, len(b)/size)
+	for i := range out {
+		p := b[i*size:]
+		switch kind {
+		case "f8":
+			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(p))
+		case "f4":
+			out[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(p)))
+		case "bf":
+			out[i] = float64(math.Float32frombits(uint32(binary.LittleEndian.Uint16(p)) << 16))
+		case "f2":
+			out[i] = half(binary.LittleEndian.Uint16(p))
+		}
+	}
+	c.values[key] = out
+	return true
+}
+
+func half(h uint16) float64 {
+	sign := 1 - 2*float64(h>>15)
+	exp, frac := int(h>>10&31), float64(h&1023)
+	switch exp {
+	case 0:
+		return sign * math.Ldexp(frac, -24)
+	case 31:
+		if frac != 0 {
+			return math.NaN()
+		}
+		return math.Inf(int(sign))
+	}
+	return sign * math.Ldexp(1024+frac, exp-25)
+}
+
+var npyKind = regexp.MustCompile(`'descr':\s*'([<>|=])([a-z]\d+)'`)
+
+func parseNPY(b []byte) (content, bool) {
+	if len(b) < 12 || string(b[:6]) != "\x93NUMPY" {
+		return content{}, false
+	}
+	start, size := 10, int(binary.LittleEndian.Uint16(b[8:]))
+	if b[6] > 1 {
+		start, size = 12, int(binary.LittleEndian.Uint32(b[8:]))
+	}
+	if size < 0 || start+size > len(b) {
+		return content{}, false
+	}
+	header := string(b[start : start+size])
+	m := npyKind.FindStringSubmatch(header)
+	if m == nil || m[1] == ">" {
+		return content{}, false
+	}
+	out := content{text: header, values: map[string][]float64{}}
+	return out, out.numbers("the array", m[2], b[start+size:])
+}
+
+func parseSafetensors(b []byte) (content, bool) {
+	if len(b) < 8 {
+		return content{}, false
+	}
+	size := binary.LittleEndian.Uint64(b)
+	if size > uint64(len(b)-8) {
+		return content{}, false
+	}
+	var header map[string]struct {
+		DType   string `json:"dtype"`
+		Shape   []int  `json:"shape"`
+		Offsets [2]int `json:"data_offsets"`
+	}
+	data := b[8+size:]
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b[8:8+size], &raw) != nil {
+		return content{}, false
+	}
+	delete(raw, "__metadata__")
+	tensors, _ := json.Marshal(raw)
+	if json.Unmarshal(tensors, &header) != nil {
+		return content{}, false
+	}
+	out := content{values: map[string][]float64{}}
+	for _, name := range slices.Sorted(maps.Keys(header)) {
+		t := header[name]
+		if t.Offsets[0] < 0 || t.Offsets[1] < t.Offsets[0] || t.Offsets[1] > len(data) {
+			return content{}, false
+		}
+		out.text += fmt.Sprint(name, t.DType, t.Shape)
+		kind, known := map[string]string{"F16": "f2", "F32": "f4", "F64": "f8", "BF16": "bf"}[t.DType]
+		if !known {
+			kind = t.DType
+		}
+		if !out.numbers(name, kind, data[t.Offsets[0]:t.Offsets[1]]) {
+			return content{}, false
+		}
+	}
+	return out, true
+}
+
+// parseWAV reads PCM and float sound. Samples are measurements, even when
+// they are stored as whole numbers.
+func parseWAV(b []byte) (content, bool) {
+	if len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return content{}, false
+	}
+	out := content{values: map[string][]float64{}}
+	var format, bits uint16
+	for p := 12; p+8 <= len(b); {
+		id, size := string(b[p:p+4]), int(binary.LittleEndian.Uint32(b[p+4:]))
+		body := b[p+8:]
+		if size < 0 || size > len(body) {
+			size = len(body) // a streamed file's length is not filled in
+		}
+		body = body[:size]
+		switch id {
+		case "fmt ":
+			if size < 16 {
+				return content{}, false
+			}
+			format, bits = binary.LittleEndian.Uint16(body), binary.LittleEndian.Uint16(body[14:])
+			if format == 0xFFFE && size >= 26 {
+				format = binary.LittleEndian.Uint16(body[24:])
+			}
+			out.text = fmt.Sprint(format, binary.LittleEndian.Uint16(body[2:]), binary.LittleEndian.Uint32(body[4:]), bits)
+		case "data":
+			step := int(bits / 8)
+			switch {
+			case format == 3 && (bits == 32 || bits == 64):
+				return out, out.numbers("the sound", fmt.Sprint("f", step), body)
+			case format == 1 && (bits == 16 || bits == 24 || bits == 32):
+				v := make([]float64, len(body)/step)
+				for i := range v {
+					var n int32
+					for k := range step {
+						n |= int32(body[i*step+k]) << (32 - 8*step + 8*k)
+					}
+					v[i] = float64(n >> (32 - 8*step))
+				}
+				out.values["the sound"] = v
+				return out, true
+			}
+			return content{}, false
+		}
+		p += 8 + size + size%2
+	}
+	return content{}, false
+}

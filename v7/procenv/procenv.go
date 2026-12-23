@@ -100,6 +100,9 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
 	}
+	if f := l.Variant.Form; f != nil && f.Kind == contract.FormGPU {
+		platform = f.From // the program sees the GPU it was written for
+	}
 	cpus := strconv.Itoa(max(1, int(math.Ceil(l.Cores))))
 	selectors := make([]string, 0, len(devices))
 	for _, dev := range devices {

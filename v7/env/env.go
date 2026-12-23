@@ -356,6 +356,9 @@ func (c *Cache) attemptCache(root string) *Cache {
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Recipe.Retarget {
+		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
+	}
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	routes := c
 	if r.AttemptOnly {
@@ -1088,10 +1091,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
-	steps, err := plan(r, dir, c.root)
-	if err != nil {
-		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
-	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
@@ -1114,6 +1113,35 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
+	}
+	if r.Retarget {
+		uv, err := c.tool(ctx, "uv", env["PATH"])
+		if err != nil {
+			return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
+		}
+		if err := retarget(ctx, &r, dir, logs, func(args ...string) error {
+			argv := append([]string{uv}, args...)
+			_, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil && noResolution(output.tail) {
+				return errNoResolution
+			}
+			if err != nil {
+				return installerFailure(r.Key, err, output, installerLock{}, nil)
+			}
+			return nil
+		}); err != nil {
+			if req.BackgroundRAM == 0 && ctx.Err() == nil {
+				os.RemoveAll(dir)
+			}
+			return marker{}, err
+		}
+		env["UV_INDEX_STRATEGY"], env["UV_PRERELEASE"] = "unsafe-best-match", "allow"
+	}
+	steps, err := plan(r, dir, c.root)
+	if err != nil {
+		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
 	for _, step := range steps {
 		argv := step.argv

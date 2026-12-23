@@ -83,6 +83,8 @@ type Queue struct {
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
 	obs          []contract.Observation // retained observations, oldest first
+	trials       []store.Trial          // form checks without a verdict yet
+	judging      atomic.Bool            // one comparison at a time, outside mu
 	learned      *learn.State           // observations folded when their records expired
 	estimator    contract.Estimator
 	estAt        int // len(obs) the estimator was built from
@@ -462,6 +464,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
+	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
+		return err
+	}
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
@@ -584,7 +589,8 @@ type txn struct {
 	before          map[string]jobVersion
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
-	order           []string // job IDs in first-touch order
+	trials          []store.Trial // replaces q.trials when set
+	order           []string      // job IDs in first-touch order
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
@@ -755,7 +761,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && w.trials == nil && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -876,6 +882,11 @@ func (w *txn) persist(tx *store.Tx) error {
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
+	if w.trials != nil {
+		if err := tx.Put(store.Settings, trialsSetting, w.trials); err != nil {
+			return err
+		}
+	}
 	for _, fn := range w.extra {
 		if err := fn(tx); err != nil {
 			return err
@@ -938,6 +949,9 @@ func (w *txn) install() {
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage
+	}
+	if w.trials != nil {
+		q.trials = w.trials
 	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {

@@ -61,6 +61,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
+	formFault := q.formFault(a, outcome, cause)
+	if formFault != "" {
+		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
+	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
@@ -189,9 +193,18 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if stagingRefused {
 		lastLaunchStep = "received the launch grant"
 	}
+	if j.Trial != nil {
+		w.trialEnded(j, outcome, cause, res, formFault)
+	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
+	case j.Trial != nil && outcome != contract.OutcomeAccepted:
+		j.Cause = cause
+		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
+	case formFault != "":
+		j.Cause, j.FormFailed, j.FormWhy = cause, contract.VariantKey(q.variants[j.ID][a.Variant]), formFault
+		q.requeue(w, j, "runs as written instead: "+formFault)
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
 		// Demand ends with this drain. Only a new request may load a successor.
 		j.CancelledAt = tptr(w.now)
@@ -204,6 +217,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			})
 		}
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
+		if j.FormFailed != "" && a.VariantKey != j.FormFailed {
+			// The job was fine as written, so the form was at fault.
+			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Refused: j.FormWhy})
+		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
@@ -1000,6 +1017,9 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 // extension + models + memory limit + isolation, omitting inputs and piece
 // args); a fan-out's pieces share their parent's.
 func (q *Queue) work(j *store.Job) contract.WorkKey {
+	if j.Trial != nil {
+		return j.Trial.Work // its spec left out what a check must not repeat
+	}
 	var parent *store.Job
 	if j.Parent != "" {
 		parent = q.jobs[j.Parent]

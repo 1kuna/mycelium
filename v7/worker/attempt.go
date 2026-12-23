@@ -677,8 +677,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
+	form, err := installForm(l, a.dirs)
+	if err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err), nil
+	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
+		form(job)
 		w.tools.Activate(job, l.Variant.Tools)
 		return job
 	}
@@ -694,7 +699,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
-	var err error
 	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -1503,6 +1507,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
 		res.RefusedRAM = ramAtExit
 	}
+	if stop == nil {
+		w.formResult(a, &res)
+	}
 	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
 		return nil
 	}
@@ -2033,7 +2040,7 @@ func causeOf(err error, code string) *contract.Cause {
 }
 
 func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
-	if cause.LaunchFaultCode() != "" {
+	if cause.LaunchFaultCode() != "" || cause.Code == contract.CauseFormRefused {
 		return cause
 	}
 	if cause.Code == contract.CauseEnvironmentNotReady {
