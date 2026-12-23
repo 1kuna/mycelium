@@ -9,9 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Uname is what this system calls itself.
-func Uname() [3]string { return uname() }
-
 func uname() [3]string { return [3]string{} }
 
 func newDisk(context.Context, string) ([]extent, error) { return nil, errors.New("not a donor") }
