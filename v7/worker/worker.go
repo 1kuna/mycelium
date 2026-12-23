@@ -92,9 +92,12 @@ type Config struct {
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
 	// Ends reports, once this process is told to stop, that attempts here
-	// won't outlive it: the machine is switching off, or this computer was
-	// lent only while the command runs.
+	// won't outlive it: the machine is switching off.
 	Ends func() bool
+	// Final reports that no worker follows this process here at all: the
+	// computer was lent only while the command runs, or it is being taken
+	// out. Its attempts end even when the queue can't be told.
+	Final func() bool
 	// Disposable workers have no successor to adopt their attempts.
 	Disposable bool
 }
@@ -2168,7 +2171,8 @@ func (w *worker) goodbye() {
 	if w.lastCheckin.IsZero() {
 		return
 	}
-	ends := w.cfg.Ends != nil && w.cfg.Ends()
+	final := w.cfg.Final != nil && w.cfg.Final()
+	ends := final || w.cfg.Ends != nil && w.cfg.Ends()
 	w.mu.Lock()
 	if w.asleep {
 		w.mu.Unlock()
@@ -2184,7 +2188,7 @@ func (w *worker) goodbye() {
 	ctx, cancel := context.WithTimeout(w.ctx, goodbyeFor)
 	defer cancel()
 	w.sleep(ctx)
-	w.endTrees(false)
+	w.endTrees(final)
 }
 
 const goodbyeFor = 5 * time.Second // most of what a service manager allows before it kills
