@@ -403,7 +403,7 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	service := install.WorkerService(ctx, n, configPath, exe)
+	service := install.WorkerService(n, configPath, exe)
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),

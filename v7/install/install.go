@@ -165,49 +165,67 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New(usage)
 	}
 	role := args[0]
-	f := flag.NewFlagSet("install "+role, flag.ContinueOnError)
-	f.SetOutput(stderr)
-	dry := f.Bool("dry-run", false, "check and print the plan without changing anything")
-	serviceOnly := f.Bool("service-only", false, "apply only the installed worker's generated service unit")
-	root := f.String("root", "", "install under this directory instead of / (tests and previews)")
-	queue := f.String("queue", os.Getenv(contract.EnvQueue), "queue address")
-	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
-	f.StringVar(&n.NASRoot, "nas", "", "the fleet NAS root, when this machine mounts one")
-	if role == "queue" {
-		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
-		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
-		f.StringVar(&n.DB, "db", "", "the queue database (default: the installed database or the role's state root)")
-		f.StringVar(&n.HealthHook, "health-hook", "", "executable that receives health alerts (default: the previous install's)")
-		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the previous install's)", func(v string) error {
-			n.NotifyAllow = append(n.NotifyAllow, splitList(v)...)
-			return nil
-		})
-	} else {
-		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
-		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
-		f.StringVar(&n.StorageRole, "storage-role", "", "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
-		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
-		f.Float64Var(&n.StorageGB, "storage-gb", 0, storageUsage)
-		f.StringVar(&n.StorageDisk, "storage-disk", "", "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
-		f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", 0, "how much of the storage disk to lend, in GB")
-		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default: automatic)")
-		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
-		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
-		f.BoolVar(&n.Personal, "personal", false, "the owner's own machine (detected from a laptop chassis)")
-		f.Func("native-read-root", "folder native jobs may read (repeat)", func(v string) error { n.ReadRoots = append(n.ReadRoots, v); return nil })
-		f.Func("native-exec-root", "folder native jobs may read and execute (repeat)", func(v string) error { n.ExecRoots = append(n.ExecRoots, v); return nil })
+	var root, queue string
+	var dry, serviceOnly bool
+	// Settings the operator leaves out keep the value in n: the installed
+	// configuration on a reinstall, else the default.
+	parse := func(n *contract.NodeConfig) (*flag.FlagSet, error) {
+		f := flag.NewFlagSet("install "+role, flag.ContinueOnError)
+		f.SetOutput(stderr)
+		f.BoolVar(&dry, "dry-run", false, "check and print the plan without changing anything")
+		f.BoolVar(&serviceOnly, "service-only", false, "apply only the installed worker's generated service unit")
+		f.StringVar(&root, "root", "", "install under this directory instead of / (tests and previews)")
+		f.StringVar(&queue, "queue", os.Getenv(contract.EnvQueue), "queue address")
+		list := func(dst *[]string, name, usage string) {
+			set := false
+			f.Func(name, usage, func(v string) error {
+				if !set {
+					*dst, set = nil, true
+				}
+				*dst = append(*dst, v)
+				return nil
+			})
+		}
+		f.StringVar(&n.NASRoot, "nas", n.NASRoot, "the fleet NAS root, when this machine mounts one")
+		if role == "queue" {
+			f.StringVar(&n.Listen, "listen", cmpOr(n.Listen, "127.0.0.1:7331"), "address the queue serves on")
+			f.StringVar(&n.JoiningListen, "joining-listen", cmpOr(n.JoiningListen, ":7332"), "pinned TLS address other machines join and work through")
+			f.StringVar(&n.DB, "db", n.DB, "the queue database (default: the installed database or the role's state root)")
+			f.StringVar(&n.HealthHook, "health-hook", n.HealthHook, "executable that receives health alerts")
+			list(&n.NotifyAllow, "notify-allow", "hosts, addresses or CIDRs a completion receiver may use besides public HTTPS (comma-separated or repeat)")
+		} else {
+			f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", n.ReserveGB, "host RAM the owner keeps for itself")
+			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
+			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
+			f.Float64Var(&n.SliceGB, "slice-gb", n.SliceGB, "interactive host: the RAM slice it lends")
+			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
+			f.StringVar(&n.StorageDisk, "storage-disk", n.StorageDisk, "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
+			f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", n.StorageDiskGB, "how much of the storage disk to lend, in GB")
+			f.IntVar(&n.SetupPermits, "setup-permits", n.SetupPermits, "maximum concurrent staging, installs and background builds (default: automatic)")
+			f.Float64Var(&n.SliceCores, "slice-cores", n.SliceCores, "interactive host: the CPU cores it lends")
+			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
+			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")
+			list(&n.ReadRoots, "native-read-root", "folder native jobs may read (repeat)")
+			list(&n.ExecRoots, "native-exec-root", "folder native jobs may read and execute (repeat)")
+		}
+		if err := f.Parse(args[1:]); err != nil {
+			return nil, err
+		}
+		if f.NArg() != 0 {
+			return nil, errors.New("unexpected install arguments")
+		}
+		return f, nil
 	}
-	if err := f.Parse(args[1:]); err != nil {
-		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("unexpected install arguments")
-	}
-	l, err := localLayout(*root, role)
+	// The first pass only finds where the installed configuration is.
+	f, err := parse(new(contract.NodeConfig))
 	if err != nil {
 		return err
 	}
-	if *serviceOnly {
+	l, err := localLayout(root, role)
+	if err != nil {
+		return err
+	}
+	if serviceOnly {
 		var other []string
 		f.Visit(func(flag *flag.Flag) {
 			switch flag.Name {
@@ -219,13 +237,24 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if role != "worker" || len(other) != 0 {
 			return errors.New("usage: myce install worker --service-only [--dry-run]")
 		}
-		return workerUnitCmd(ctx, l, *dry, stdout)
+		return workerUnitCmd(ctx, l, dry, stdout)
 	}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
 		return err
 	}
-	prev.carry(&n, func(name string) bool { return isSet(f, name) })
+	n := prev.NodeConfig
+	n.Roles, n.Role, n.FileRetention = []string{role}, cmpOr(n.Role, "node"), 72*time.Hour
+	if _, err := parse(&n); err != nil {
+		return err
+	}
+	n.NotifyAllow = splitList(strings.Join(n.NotifyAllow, ","))
+	// Every credential file an earlier install used stays hidden from jobs.
+	for _, path := range []string{prev.Credentials, prev.JoiningFile} {
+		if path != "" && !slices.Contains(n.Hidden, path) {
+			n.Hidden = append(n.Hidden, path)
+		}
+	}
 	if n.SetupPermits < 0 || isSet(f, "setup-permits") && n.SetupPermits == 0 {
 		return errors.New("setup-permits must be positive")
 	}
@@ -246,22 +275,19 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("install needs the fleet token in MYCE_TOKEN (or join with an invite line from myce invite)")
 	}
 	if role == "queue" {
-		*queue, pin = "http://"+n.Listen, ""
+		queue, pin = "http://"+n.Listen, ""
 	}
-	*queue = cmpOr(*queue, prev.Queue)
-	if *queue == "" {
+	queue = cmpOr(queue, prev.Queue)
+	if queue == "" {
 		return errors.New("install worker needs --queue or MYCE_QUEUE (or join with an invite line from myce invite)")
 	}
-	if !strings.HasPrefix(*queue, "https://") {
+	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
 	}
-	if role == "queue" && n.DB == "" {
-		n.DB = prev.DB // a reinstall keeps the database it serves
-	}
-	n.Personal = n.Personal || !isSet(f, "personal") && (prev.Personal || laptop())
+	n.Personal = n.Personal || !isSet(f, "personal") && laptop()
 	// The service keeps the PATH it ran with (uv, pixi and npm live there),
 	// and a Linux worker keeps r6.77's GPU library environment beside it.
-	n.Path = cmpOr(prev.Path, os.Getenv("PATH"))
+	n.Path, n.UnitEnv = cmpOr(n.Path, os.Getenv("PATH")), ""
 	if gpu := filepath.Join(filepath.Dir(l.Config()), "gpu.env"); role == "worker" && l.OS == "linux" {
 		if _, err := os.Stat(gpu); err == nil {
 			n.UnitEnv = gpu
@@ -271,11 +297,11 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	s.Authorize(*queue, token, pin)
+	s.Authorize(queue, token, pin)
 	if role == "queue" {
 		s.Identity = prev.identity()
 	}
-	if *dry {
+	if dry {
 		if err := s.checkWorkerIdle(ctx); err != nil {
 			return err
 		}
@@ -292,67 +318,6 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 type previous struct {
 	contract.NodeConfig
 	StateDir string `json:"state_dir"` // r6.77 configuration marker
-}
-
-// An invite can change fleets. Carry the owner's storage policy and the
-// storage it lends independently of settings such as the native roots
-// granted to the previous fleet.
-func (p previous) carryStorage(n *contract.NodeConfig, set func(string) bool) {
-	if !set("storage-role") && p.StorageRole != "" {
-		n.StorageRole = p.StorageRole
-	}
-	if !set("storage-gb") && p.StorageGB != 0 {
-		n.StorageGB = p.StorageGB
-	}
-	if !set("storage-disk") && !set("storage-disk-gb") {
-		n.StorageDisk, n.StorageDiskGB = p.StorageDisk, p.StorageDiskGB
-	}
-}
-
-// A reinstall carries settings the operator did not override, including the
-// listeners pinned clients reach, the NAS root jobs stage from, the owner's
-// memory reserve, native roots and the machine's role. It also keeps every
-// credential file the previous install used hidden from jobs.
-func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
-	keep := func(flag string, dst *string, v string) {
-		if !set(flag) && v != "" {
-			*dst = v
-		}
-	}
-	keepGB := func(flag string, dst *float64, v float64) {
-		if !set(flag) && v != 0 {
-			*dst = v
-		}
-	}
-	keepList := func(flag string, dst *[]string, v []string) {
-		if !set(flag) && len(v) > 0 {
-			*dst = v
-		}
-	}
-	keep("nas", &n.NASRoot, p.NASRoot)
-	if n.Roles[0] == "queue" {
-		keep("listen", &n.Listen, p.Listen)
-		keep("joining-listen", &n.JoiningListen, p.JoiningListen)
-		keep("health-hook", &n.HealthHook, p.HealthHook)
-		keepList("notify-allow", &n.NotifyAllow, p.NotifyAllow)
-	} else {
-		keepGB("reserve-host-memory-gb", &n.ReserveGB, p.ReserveGB)
-		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
-		keepList("native-exec-root", &n.ExecRoots, p.ExecRoots)
-		p.carryStorage(n, set)
-		keep("role", &n.Role, p.Role)
-		keepGB("slice-gb", &n.SliceGB, p.SliceGB)
-		if !set("setup-permits") {
-			n.SetupPermits = p.SetupPermits
-		}
-		keepGB("slice-cores", &n.SliceCores, p.SliceCores)
-		keep("cgroup-slice", &n.Slice, p.Slice)
-	}
-	for _, path := range append([]string{p.Credentials, p.JoiningFile}, p.Hidden...) {
-		if path != "" && !slices.Contains(n.Hidden, path) {
-			n.Hidden = append(n.Hidden, path)
-		}
-	}
 }
 
 const storageUsage = "disk the worker lends Mycelium, in GB; its caches, environments, inputs, models and attempt folders all live inside (default: the room above the disk floor)"

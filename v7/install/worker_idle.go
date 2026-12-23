@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -56,6 +57,18 @@ func (s Setup) checkWorkerIdle(ctx context.Context) error {
 		return fmt.Errorf("worker_install_idle_unknown: could not verify the worker and its job trees are stopped: %w", err)
 	}
 	return err
+}
+
+var installProbe = workerProbe{
+	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	},
+	cgroups: "/sys/fs/cgroup",
+}
+
+type workerProbe struct {
+	output  func(context.Context, string, ...string) ([]byte, error)
+	cgroups string
 }
 
 func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string) error {

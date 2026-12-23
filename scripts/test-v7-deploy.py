@@ -36,7 +36,7 @@ class ReleaseTests(unittest.TestCase):
             def status(*_):
                 inv = dict(kind=dict(os="linux", arch="amd64"),
                            binary_sha256=deploy.hashlib.sha256(b"worker").hexdigest(),
-                           worker_service="pending: Delegate=memory cpu -> Delegate=memory cpu io")
+                           worker_service="pending: local unit differs from generated unit")
                 rows = [dict(id=name, fresh=name=="busy" or len(versions)==3,
                              inventory=inv, release=dict(version=versions[0])) for name in ("busy","away")]
                 return dict(queue_release=versions[0], machines=rows)

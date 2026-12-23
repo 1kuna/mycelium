@@ -47,6 +47,7 @@ type record struct {
 	PublicEnvironment     string                    `json:"public_environment,omitempty"`
 	RetainedImages        []string                  `json:"retained_images,omitempty"`
 	ImageViews            []string                  `json:"image_views,omitempty"`
+	SharedModels          []string                  `json:"shared_models,omitempty"`
 	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
