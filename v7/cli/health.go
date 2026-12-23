@@ -189,6 +189,22 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s\n", m.ID)
+			if m.Down {
+				seen := "since the queue started"
+				if !m.LastSeen.IsZero() {
+					seen = "for " + max(0, report.Now.Sub(m.LastSeen)).Round(time.Second).String()
+				}
+				fmt.Fprintf(&text, "  DOWN: its worker has not checked in %s. The worker starts again by itself while the computer is on; its own log says what it is waiting for (journalctl --user -u myce-worker on Linux, ~/.local/share/mycelium/worker/service.log on a Mac).\n", seen)
+			}
+			if l := m.Leftover; l != nil {
+				fmt.Fprintf(&text, "  Clearing a stopped environment setup: %s.", l.Cause.Reason)
+				if l.Next != "" {
+					fmt.Fprintf(&text, " %s", l.Next)
+				} else {
+					fmt.Fprint(&text, " It keeps only its own folder and memory, and the worker takes other work meanwhile.")
+				}
+				fmt.Fprintln(&text)
+			}
 			for rows := m.IdleBy; len(rows) > 0; {
 				slot, hours, n := rows[0].Slot, 0.0, 0
 				var why []string

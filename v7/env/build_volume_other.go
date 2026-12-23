@@ -21,3 +21,5 @@ func createBuildVolume(context.Context, string, string, uint64, contract.DiskRes
 }
 
 func unmountBuildVolume(context.Context, string) error { return errBuildVolumeUnsupported }
+
+func abortBuildVolume(string) error { return nil }
