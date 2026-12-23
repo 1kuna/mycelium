@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/v7/carry"
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -775,6 +776,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	command, sidecars := l.Command, l.Sidecars
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
+	}
+	if slices.Equal(command, carry.Job) { // this machine's own release runs it
+		exe, err := os.Executable()
+		if err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "start", Class: "host", Code: "executable_missing"}, err), nil
+		}
+		command = []string{exe, carry.Job[1]}
 	}
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,

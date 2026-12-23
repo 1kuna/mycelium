@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const starter = "firecracker"
-
 func ready() string {
 	if err := unix.Access("/dev/kvm", unix.R_OK|unix.W_OK); err != nil {
 		return "this account can't open /dev/kvm"
@@ -41,7 +39,7 @@ func start(g guestConfig, console io.Writer) (*exec.Cmd, error) {
 		return nil, err
 	}
 	// A stop is for the command's save, not for the machine under it.
-	c := exec.Command("/bin/sh", "-c", `trap "" TERM; exec "$0" --no-api --config-file "$1" --level Error`, filepath.Join(Kit(), starter), at)
+	c := exec.Command("/bin/sh", "-c", `trap "" TERM; exec "$0" --no-api --config-file "$1" --level Error`, filepath.Join(Kit(), Tool), at)
 	c.Stdout, c.Stderr = console, console
 	c.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
 	return c, c.Start()

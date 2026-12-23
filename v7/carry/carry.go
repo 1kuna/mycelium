@@ -13,12 +13,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
 
 // Env carries home's address to the job. It names where to ask, not what will run.
 const Env = "MYCE_CARRY"
+
+// Job is the command of every carried job.
+var Job = []string{"myce", "carry"}
 
 // Address is how a host reaches home.
 type Address struct {
@@ -111,14 +115,23 @@ func name(parts ...string) string {
 	return hex.EncodeToString(h[:16])
 }
 
-// Kit is the folder that holds the guest's kernel, its extra files and, per system, the
-// program that starts it.
+// Tool starts a guest. A worker that has it on its PATH says so, as with any other tool a
+// job needs, and the queue sends movable commands only there.
+const Tool = "myce-guest"
+
+// Kit is the folder that holds Tool and, beside it, the guest's kernel and files.
 func Kit() string {
 	if d := os.Getenv("MYCE_GUEST_KIT"); d != "" {
 		return d
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "share", "mycelium", "guest")
+	at, err := exec.LookPath(Tool)
+	if err == nil {
+		at, err = filepath.EvalSymlinks(at)
+	}
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(at)
 }
 
 const chunk = 1 << 20

@@ -12,11 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 // Home serves one command to whichever computer runs it.
@@ -42,7 +45,12 @@ func Open(argv []string, addr string) (*Home, Address, error) {
 	if path, err = filepath.Abs(path); err != nil {
 		return nil, Address{}, err
 	}
-	c := Command{Path: path, Argv: argv, Env: os.Environ(), UID: os.Getuid(), GID: os.Getgid()}
+	c := Command{Path: path, Argv: argv, UID: os.Getuid(), GID: os.Getgid()}
+	for _, e := range os.Environ() { // the queue's token is home's, not the command's
+		if !strings.HasPrefix(e, contract.EnvToken+"=") {
+			c.Env = append(c.Env, e)
+		}
+	}
 	if c.Cwd, err = os.Getwd(); err != nil {
 		return nil, Address{}, err
 	}
@@ -287,7 +295,7 @@ func (h *Home) apply(run string, w Write) error {
 
 // Here runs the command at home after all, exactly as typed.
 func (h *Home) Here() error {
-	return unix.Exec(h.cmd.Path, h.cmd.Argv, h.cmd.Env)
+	return unix.Exec(h.cmd.Path, h.cmd.Argv, os.Environ())
 }
 
 // Digest and Program hand out home's own myce, which the guest runs.

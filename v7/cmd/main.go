@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/carry"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -39,6 +40,7 @@ import (
 var version = "dev"
 
 func main() {
+	carry.Guest() // a guest's first process never returns from here
 	cli.Version, dev.Version, install.Version = version, version, version
 	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -52,6 +54,8 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) == 1 && args[0] == carry.Job[1]:
+			return carry.Host(stderr)
 		case len(args) > 1 && args[0] == "queue" && args[1] == "upgrade":
 			if len(args) >= 4 && len(args) <= 5 && args[2] == "--dry-run" &&
 				filepath.IsAbs(args[3]) && (len(args) == 4 || filepath.IsAbs(args[4])) {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -81,6 +82,11 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		name = "version"
 	}
 	cmd, ok := commands[name]
+	if !ok {
+		if _, err := exec.LookPath(name); err == nil {
+			cmd, ok, args = away, true, append([]string{""}, args...)
+		}
+	}
 	if !ok {
 		fmt.Fprintf(stderr, "unknown command %q\n%s\n", name, usage)
 		return 2

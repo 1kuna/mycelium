@@ -59,6 +59,9 @@ func host(stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer os.RemoveAll(dir)
+	if err := os.Chdir(dir); err != nil { // a socket's name has to be short
+		return 0, err
+	}
 	disk := filepath.Join(dir, "disk")
 
 	a := &hostAPI{freeze: make(chan bool, 1), tell: make(chan State, 64)}
@@ -86,7 +89,7 @@ func host(stderr io.Writer) (int, error) {
 	if err := s.RegisterName("Host", a); err != nil {
 		return 0, err
 	}
-	sock := filepath.Join(dir, "v")
+	const sock = "v"
 	l, err := net.Listen("unix", fmt.Sprintf("%s_%d", sock, hostSidePort))
 	if err != nil {
 		return 0, err
@@ -378,7 +381,7 @@ func guestMemory() int64 {
 
 // Ready says why this computer can't hold a movable command, or "".
 func Ready() string {
-	for _, f := range []string{"Image", "criu.cpio", "blank.zst", starter} {
+	for _, f := range []string{"Image", "criu.cpio", "blank.zst", Tool} {
 		if _, err := os.Stat(filepath.Join(Kit(), f)); err != nil {
 			return "the guest's " + f + " is missing"
 		}
