@@ -231,6 +231,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
 	delete(w.preparations, p.key)
+	if ctx.Err() != nil {
+		w.buildStopped = finished
+	}
 	if len(w.preparations) == 0 {
 		// Whatever a stopped build was short of may have gone to the others.
 		for key, report := range w.prepReports {
@@ -444,13 +447,19 @@ func (w *worker) buildCPUs(now time.Time) (cores float64) {
 }
 
 // checkPreparations has a build give up its room when resources get tight,
-// the newest first because it loses least. Each reading stops one, and the
-// next shows whether that was enough. The caller holds w.mu.
+// the newest first because it loses least. The next one stops only if a
+// reading after the first has exited still shows too little. The caller holds
+// w.mu.
 func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
 	p := w.newestPreparation(func(*preparation) bool { return true })
-	if p == nil || i < 0 {
+	if p == nil || i < 0 || s.At.Before(w.buildStopped) {
 		return
+	}
+	for _, other := range w.preparations {
+		if other.ctx.Err() != nil {
+			return
+		}
 	}
 	// A probe that crossed a supervisor change can count a running
 	// attempt in physical usage without its matching footprint. Keep

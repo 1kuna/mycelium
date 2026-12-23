@@ -1138,6 +1138,7 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	tight := w.sample
 	tight.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: gib, ReserveBytes: gib}}
 	w.checkPreparations(tight)
+	w.checkPreparations(tight) // the first has yet to give its room back
 	w.mu.Unlock()
 	select {
 	case <-quick:

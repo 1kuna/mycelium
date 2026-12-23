@@ -228,6 +228,7 @@ type worker struct {
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparations map[string]*preparation // environments being built, by recipe key
+	buildStopped time.Time               // when one last gave its room back
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
