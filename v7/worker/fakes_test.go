@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -83,7 +84,10 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		f.session = c.Session
 	}
 	var r contract.CheckinReply
-	if len(f.replies) > 0 {
+	// A queue holds a start until the check-in carries a current RAM reading.
+	held := c.Sample.MemoryStale && len(f.replies) > 0 && slices.ContainsFunc(f.replies[0].Directives,
+		func(d contract.Directive) bool { return d.Action == contract.ActStart })
+	if len(f.replies) > 0 && !held {
 		r, f.replies = f.replies[0], f.replies[1:]
 	}
 	r.CustodyProofs = r.CustodyProofs || f.custodyProofs

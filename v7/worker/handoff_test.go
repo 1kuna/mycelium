@@ -1206,7 +1206,7 @@ func TestRebindFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.cycle()
-		h.expectBound(false)
+		h.expectBound(api.plain) // a full disk must not keep releases from a plain worker
 		if err := os.Remove(block); err != nil {
 			t.Fatal(err)
 		}

@@ -114,6 +114,9 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			h := newHarness(t)
 			const expected, reserve = 84 * memoryGiB, 4 * memoryGiB
 			over := uint64(8439 * memoryGiB / 100)
+			h.prober.set(func(s *contract.Sample) {
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: 117 * memoryGiB, ReserveBytes: reserve}}
+			})
 			inside := contract.AttemptRef{Job: "inside", Attempt: 1}
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
 				start(ref1, func(l *contract.Launch) {

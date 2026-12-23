@@ -921,10 +921,12 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	// Checking in without a predecessor tells the queue to forget it.
 	// Keep naming it until both the session and custody records are current.
+	// Directives wait for the write. If it fails, a plain queue's worker still
+	// takes them: a release may be what frees a full disk.
 	if c.PreviousSession != "" {
 		if w.rebindLocked() && w.saved {
 			w.prevSession = ""
-		} else {
+		} else if w.rebinding != nil || w.cfg.Cluster != "" {
 			w.mu.Unlock()
 			return
 		}
