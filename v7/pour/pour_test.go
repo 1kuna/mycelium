@@ -691,7 +691,8 @@ func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
 }
 
 // Work shares a card unless device faults there cost more than sharing gains.
-// Production shares one only once sharing has proved as safe as not.
+// Once a shared run has faulted, production shares only if the record shows
+// sharing as safe as not.
 func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -703,7 +704,7 @@ func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 		{"nothing known", "experiment", contract.Sharing{Alone: 1000}, true},
 		{"rare faults", "experiment", contract.Sharing{Alone: 1000, Shared: 1000, SharedFaults: 5}, true},
 		{"frequent faults", "experiment", contract.Sharing{Alone: 1000, Shared: 10, SharedFaults: 6}, false},
-		{"production, nothing known", "production", contract.Sharing{Alone: 1000}, false},
+		{"production, nothing known", "production", contract.Sharing{Alone: 1000}, true},
 		{"production, one fault", "production", contract.Sharing{Alone: 1000, Shared: 100, SharedFaults: 1}, false},
 		{"production, proven", "production", contract.Sharing{Alone: 1000, AloneFaults: 2, Shared: 1000, SharedFaults: 2}, true},
 	} {
@@ -889,5 +890,68 @@ func BenchmarkPlan(b *testing.B) {
 				New().Plan(s)
 			}
 		})
+	}
+}
+
+// Only the size a job failed at is known. Twice that, or all of a card, is a
+// guess, and production does not wait for room to match a guess.
+func TestProductionDoesNotWaitForAGuess(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		past   uint64
+		starts bool
+	}{{"more room than it failed at", 3, true}, {"no more than it failed at", 11, false}} {
+		w := newWorld(box("a", 8, 16, "linux"))
+		holder, prod := work("holder", 5*time.Hour, 1, 5, "linux"), work("prod", time.Hour, 1, 6, "linux")
+		holder.v.Class, prod.v.Class = "production", "production"
+		w.peaks[fmt.Sprint(holder.v.Work, "/", contract.VariantKey(holder.v.Variants[0]))] = [2]uint64{holder.ram, 0}
+		w.submit(holder)
+		w.step(t, time.Minute)
+		w.submit(prod)
+		s := w.snapshot()
+		k := contract.RouteKey{Machine: "a"}
+		e := s.Jobs[1].Estimates[k]
+		e.PeakHost, e.HostSource, e.HostPast = 14*gb, contract.MemoryDoubled, c.past*gb
+		s.Jobs[1].Estimates[k] = e
+		if pl := New().Plan(s); (len(pl.Starts) == 1) != c.starts {
+			t.Errorf("%s: started %d (%s), want start %t", c.name, len(pl.Starts), pl.Reasons["prod"].Detail, c.starts)
+		}
+	}
+	// A driver keeps part of every card, so a whole card's worth never frees up.
+	w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24)))
+	w.machines[0].Sample.Pools[1].FreeBytes -= 40 << 20
+	prod := onGPU(work("prod", time.Hour, 1, 4, "linux"), "cuda", 20)
+	prod.v.Class = "production"
+	w.submit(prod)
+	s := w.snapshot()
+	k := contract.RouteKey{Machine: "a"}
+	e := s.Jobs[0].Estimates[k]
+	e.PeakCard, e.CardSource, e.CardPast = 24*gb, contract.MemoryDoubled, 16*gb
+	s.Jobs[0].Estimates[k] = e
+	if pl := New().Plan(s); len(pl.Starts) != 1 {
+		t.Errorf("a job sized to the whole card waits: %s", pl.Reasons["prod"].Detail)
+	}
+}
+
+// Low work gives way at once, but work that starts over does so once: sent
+// back by every arrival, it would never finish.
+func TestLowWorkStartsOverOnce(t *testing.T) {
+	t.Parallel()
+	for attempt, gives := range map[int]bool{1: true, 2: false} {
+		w := newWorld(box("a", 8, 16, "linux"))
+		low, next := work("low", 5*time.Hour, 8, 12, "linux"), work("next", time.Hour, 8, 12, "linux")
+		low.v.Priority, low.v.Preemptible = "low", true
+		for _, j := range []*truth{low, next} {
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: j.run[0], Spread: time.Minute, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown}
+		}
+		w.submit(low)
+		w.step(t, 4*time.Hour)
+		low.on.Ref.Attempt = attempt
+		w.submit(next)
+		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != gives {
+			t.Errorf("attempt %d, an hour from done: %d stops, want it to give way %t", attempt, len(pl.Stops), gives)
+		}
 	}
 }

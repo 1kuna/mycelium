@@ -77,7 +77,7 @@ func (p *pass) lacks(r *route) string {
 	case m.tight:
 		return "RAM is short"
 	case m.free("ram", nil) < r.ram:
-		return fmt.Sprintf("needs %s of RAM, %s is free", gib(r.ram), gib(max(0, m.free("ram", nil))))
+		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using"
 	case m.setups <= 0:
@@ -86,10 +86,34 @@ func (p *pass) lacks(r *route) string {
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
 		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
+	case r.whole:
+		return "needs exclusive use of the " + r.v.Target.Platform + " device"
+	case r.width > 1:
+		return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
+	case r.width > 0 && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.whole && len(h.devs) > 0 }):
+		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
+	case r.width > 0 && !r.rest:
+		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:
-		return fmt.Sprintf("needs room on %d %s GPU", r.width, r.v.Target.Platform)
+		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
 	}
 	return "needs the machine to itself"
+}
+
+// holders names the jobs that take the most of a pool, largest first.
+func (m *machine) holders(pool string) string {
+	hs := slices.DeleteFunc(slices.Clone(m.holds), func(h *hold) bool { return h.need[pool] == 0 || h.id() == "" })
+	if len(hs) == 0 {
+		return ""
+	}
+	slices.SortFunc(hs, func(a, b *hold) int {
+		return cmp.Or(cmp.Compare(b.need[pool], a.need[pool]), strings.Compare(a.id(), b.id()))
+	})
+	ids := make([]string, 0, 3)
+	for _, h := range hs[:min(3, len(hs))] {
+		ids = append(ids, h.id())
+	}
+	return ", held by " + strings.Join(ids, ", ")
 }
 
 func (p *pass) startOf(h *hold, why string) contract.Start {
@@ -180,7 +204,63 @@ func (p *pass) finish() contract.Plan {
 	}
 	p.prefetch()
 	p.idle()
+	p.replicas()
 	return p.out
+}
+
+// replicas says, for each engine set and each GPU, what one more copy meets.
+func (p *pass) replicas() {
+	seen := map[string]bool{}
+	for i := range p.s.Jobs {
+		j := p.jobs[p.s.Jobs[i].ID]
+		if !j.v.Replica || seen[j.v.Group] {
+			continue
+		}
+		seen[j.v.Group] = true
+		if p.out.ReplicaReasons == nil {
+			p.out.ReplicaReasons = map[contract.ReplicaLocation]string{}
+		}
+		for _, m := range p.machines {
+			for _, c := range m.cards {
+				p.out.ReplicaReasons[contract.ReplicaLocation{Parent: j.v.Group, Machine: m.v.ID, Device: c.d.ID}] = p.copyOn(j, m, c)
+			}
+		}
+	}
+}
+
+func (p *pass) copyOn(j *job, m *machine, c *card) string {
+	if c.off != "" {
+		return "device off: " + c.off
+	}
+	why := "no compatible variant"
+	for vi := range j.v.Variants {
+		on := *p.route(j, vi, m)
+		on.cards = slices.DeleteFunc(slices.Clone(on.cards), func(k *card) bool { return on.width == 1 && k != c })
+		switch {
+		case on.never != "":
+			why = on.never
+		case on.block != nil:
+			why = cmp.Or(on.block.Detail, on.block.Code)
+		case !slices.Contains(on.cards, c):
+			why = "device cannot provide " + gib(on.card) + " for this placement"
+		case on.missing != nil:
+			why = "environment needs preparation"
+		default:
+			if _, ok := p.canStart(&on); ok {
+				if limit := p.limit(j.v); limit != "" {
+					return "concurrency limit: " + limit
+				}
+				return "available after placement"
+			}
+			why = p.lacks(&on)
+			if slices.ContainsFunc(m.holds, func(h *hold) bool {
+				return h.a != nil && h.a.Class == "production" && slices.Contains(h.devs, c.d.ID)
+			}) {
+				why = "production holds device: " + why
+			}
+		}
+	}
+	return why
 }
 
 func sortedKeys[V any](m map[string]V) []string {

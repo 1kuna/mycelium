@@ -191,6 +191,14 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram > could:
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
+	if urgent(r.j) && m.empty > 0 && (r.squeezed || r.est.HostSource == contract.MemoryDoubled) {
+		// This much is a guess: more than the machine has, or twice what
+		// failed. Urgent work does not wait for a guess. It takes what there
+		// is once everything it outranks has gone, if that is more than failed.
+		if room := m.free("ram", func(h *hold) bool { return h.leaves || h.tier > r.j.tier }); room > clamp(r.est.HostPast) && room < r.ram {
+			r.ram, r.guessed, r.squeezed = room, true, true
+		}
+	}
 	if v.Cards == 0 {
 		return ""
 	}
@@ -239,6 +247,19 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	r.width, r.card = width, clamp(share)
 	r.cards = slices.DeleteFunc(r.cards, func(c *card) bool { return clamp(c.d.MemoryBytes) < r.card })
+	if (tried(r.est.CardSource) || r.est.CardSource == contract.MemoryDoubled) && r.card == clamp(slices.Max(caps)) && m.empty > 0 {
+		// The driver keeps part of every card, so a guess that asks for all of
+		// one gets what is there when it is empty.
+		var room int64
+		for _, c := range r.cards {
+			if c.pool != nil {
+				room = max(room, m.free(c.d.ID, func(*hold) bool { return true }))
+			}
+		}
+		if room > clamp(r.est.CardPast) && room < r.card {
+			r.card, r.guessed, r.squeezed = room, true, true
+		}
+	}
 	if m.fitsEmpty(r) {
 		return ""
 	}

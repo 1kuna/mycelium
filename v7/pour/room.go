@@ -2,6 +2,7 @@ package pour
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -68,10 +69,13 @@ type hold struct {
 }
 
 func (h *hold) id() string {
-	if h.a != nil {
+	switch {
+	case h.a != nil:
 		return h.a.Ref.Job
+	case h.j != nil:
+		return h.j.v.ID
 	}
-	return h.j.v.ID
+	return ""
 }
 
 type gone func(*hold) bool
@@ -143,7 +147,16 @@ func (p *pass) account(m *machine) {
 		}
 		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill}
 		ran := p.now.Sub(a.StartedAt)
+		learned := map[string]int64{}
+		if a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
+			if r := p.price(h.j, a.Variant, m); r.never == "" && !r.guessed {
+				learned = r.need(a.Devices) // the guess has been answered since, by a run like it
+			}
+		}
 		for name, e := range a.Expected {
+			if n, ok := learned[name]; ok {
+				e = min(e, uint64(n))
+			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
@@ -182,7 +195,18 @@ func (p *pass) account(m *machine) {
 		m.holds = append(m.holds, h)
 		p.describe(m, h)
 	}
+	// Work that has just gone is still in the reading. Its room is on its way.
 	m.lagged = len(readings) > 0
+	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
+		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
+	}) {
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: trialTier, leaves: true, end: p.soon(m)}
+		for name, n := range readings[ref].Footprint {
+			h.need[name] = clamp(n)
+		}
+		m.holds = append(m.holds, h)
+		used += h.cores
+	}
 	if ram := m.pools["ram"]; ram != nil && v.BuildRAM > 0 {
 		total["ram"] += clamp(v.BuildRAM)
 		ram.free -= clamp(v.BuildRAM)
@@ -431,9 +455,10 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 	if peers > 0 {
 		ram := m.pools["ram"]
 		// A fault takes everything on the card with it, so sharing has to
-		// gain more than that loses. Production waits for proof.
+		// gain more than that loses. Production shares until a shared run has
+		// faulted more than runs alone do, and then waits for proof.
 		s := r.est.Sharing
-		if customers && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
+		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
 			return false
 		}
 		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.free("ram", g)-ram.reclaim < r.ram {
@@ -458,11 +483,12 @@ func (r *route) sharesWell() bool {
 }
 
 // chooseCards prefers a pinned card, then one no bigger job is waiting for,
-// then the least busy, then the tightest that fits.
+// then the first to be free, then the least busy, then the tightest that fits.
 func (m *machine) chooseCards(r *route, g gone) []string {
 	type choice struct {
 		id          string
 		off, wanted bool
+		at          time.Time // when what is there now has gone
 		peers       int
 		free        int64
 	}
@@ -470,14 +496,20 @@ func (m *machine) chooseCards(r *route, g gone) []string {
 	for _, c := range r.cards {
 		if c.off == "" && m.cardFits(c, r, g) {
 			wanted := slices.ContainsFunc(m.claims, func(cl *claim) bool { return slices.Contains(cl.devs, c.d.ID) })
-			fits = append(fits, choice{c.d.ID, r.j.v.PinDevice != "" && r.j.v.PinDevice != c.d.ID, wanted, m.peers(c, g), m.free(c.d.ID, g)})
+			var at time.Time
+			for _, h := range m.holds {
+				if g != nil && g(h) && (h.need[c.d.ID] > 0 || slices.Contains(h.devs, c.d.ID)) {
+					at = later(at, h.end)
+				}
+			}
+			fits = append(fits, choice{c.d.ID, r.j.v.PinDevice != "" && r.j.v.PinDevice != c.d.ID, wanted, at, m.peers(c, g), m.free(c.d.ID, g)})
 		}
 	}
 	if len(fits) < r.width {
 		return nil
 	}
 	slices.SortStableFunc(fits, func(a, b choice) int {
-		return cmp.Or(falseFirst(a.off, b.off), falseFirst(a.wanted, b.wanted), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
+		return cmp.Or(falseFirst(a.off, b.off), falseFirst(a.wanted, b.wanted), a.at.Compare(b.at), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
 	})
 	set := make([]string, 0, r.width)
 	var walk func(int) []string
