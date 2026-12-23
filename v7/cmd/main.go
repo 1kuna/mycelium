@@ -383,6 +383,7 @@ func workerRole(args []string) error {
 		return err
 	}
 	configPath := flags.Lookup("config").Value.String()
+	install.Started(configPath)
 	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

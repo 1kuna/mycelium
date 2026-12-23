@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -257,11 +256,12 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 
 // An attached computer leaves as any worker does, once its work has ended and
 // no file is left that only it keeps, and gives up its own key last. One whose
-// access is already gone just cleans up.
+// access is already gone, or whom the queue has forgotten, just cleans up.
 func TestUninstallAttached(t *testing.T) {
 	noService(t)
-	for _, detached := range []bool{false, true} {
-		t.Run(fmt.Sprint("detached ", detached), func(t *testing.T) {
+	for _, how := range []string{"", "detached", "forgotten", "now"} {
+		t.Run(how, func(t *testing.T) {
+			detached, forgotten, now := how == "detached", how == "forgotten", how == "now"
 			root := t.TempDir()
 			l, _ := localLayout(root, "worker")
 			var mu sync.Mutex
@@ -278,8 +278,10 @@ func TestUninstallAttached(t *testing.T) {
 				switch call := asked[len(asked)-1]; {
 				case detached:
 					apiError(w, 401, contract.CodeMachineRemoved, "removed")
+				case forgotten && strings.Contains(call, "/m-1/"):
+					apiError(w, 404, contract.CodeMachineUnknown, "machine is unknown")
 				case call == "POST /api/workers/m-1/leave":
-					if only < 3 {
+					if only < 3 && !now {
 						t.Error("left while it still had the only copy: a worker that has left stops")
 					}
 					left = true
@@ -293,6 +295,9 @@ func TestUninstallAttached(t *testing.T) {
 				case call == "POST /api/files/leaving":
 					if _, err := os.Stat(kept); err != nil {
 						t.Error("the only copy was removed")
+					}
+					if now && !left {
+						t.Error("waited for its last copies")
 					}
 					left = false
 					only++
@@ -315,14 +320,18 @@ func TestUninstallAttached(t *testing.T) {
 			if err := writeFile(kept, []byte("a kept file"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			args := []string{"uninstall", "--root", root}
+			if now {
+				args = append(args, "--now")
+			}
 			var out, errOut bytes.Buffer
-			if code := Main([]string{"uninstall", "--root", root}, &out, &errOut); code != 0 {
+			if code := Main(args, &out, &errOut); code != 0 {
 				t.Fatalf("uninstall exit %d: %s", code, errOut.String())
 			}
 			if last := asked[len(asked)-1]; !detached && last != "DELETE /api/attach/self" {
 				t.Errorf("kept its access at the queue: %v", asked)
 			}
-			if !detached && only != 4 {
+			if how == "" && only != 4 {
 				t.Errorf("left after asking %d times, before its last file was copied", only)
 			}
 			filepath.WalkDir(root, func(path string, d os.DirEntry, _ error) error {
