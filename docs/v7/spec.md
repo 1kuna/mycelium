@@ -167,13 +167,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
-  companion files, declared placement and resume requirements, static fleet
-  feasibility against registered machines (refusing with `no_qualified_target`
-  and actionable fixes when no registered machine can ever satisfy the job's
-  targets, pins, or hardware requirements), stored files,
-  dependency mappings, and shared NAS paths readable from the queue. The
+  companion files, declared placement and resume requirements (refusing with
+  `no_qualified_target` when they contradict each other or the project's
+  policy), stored files, dependency mappings, and shared NAS paths readable from the queue. The
   response lists the independent problems found before any job is queued.
-  Workers verify source, inputs, model snapshots and accepted checkpoint
+  Work that no registered machine can run yet is accepted. It waits as
+  `cant_run_anywhere`, naming what is missing, and starts when a machine that
+  fits joins. Workers verify source, inputs, model snapshots and accepted checkpoint
   files before launch. An owner-fixable refusal ends the job as `failed`
   with the failing subject, a diagnostic code, and what to fix before
   resubmitting. `myce wait` wakes and exits 1, including when there were

@@ -86,7 +86,7 @@ func (q *Queue) preparePipeline(ctx context.Context, a *admission, id func(int) 
 		findings = append(findings, extErr, variantsErr)
 		if extErr == nil && variantsErr == nil {
 			q.mu.Lock()
-			findings = append(findings, q.checkFeasible(s, variants))
+			findings = append(findings, q.checkPossible(s, variants))
 			q.mu.Unlock()
 		}
 		if q.cfg.CheckInputs != nil {

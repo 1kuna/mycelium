@@ -671,20 +671,16 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("interactive resumes after production", m.runsAny(srv.ID))
 	})
 
-	// 5. Never stuck: unrunnable submissions fail at submit with concrete fixes,
+	// 5. Never stuck: unrunnable work waits with a concrete fix,
 	// unrecoverable RAM exhaustion fails cleanly, non-memory command exits do
 	// not double RAM E, and pending discrete-card grants recheck card room.
-	t.Run("never stuck: submit refusal, unrecoverable RAM fail, clean non-memory faults, discrete grant recheck", func(t *testing.T) {
+	t.Run("never stuck: unrunnable work, unrecoverable RAM fail, clean non-memory faults, discrete grant recheck", func(t *testing.T) {
 		f := newFleet(t, twoGPU) // two 24 GiB CUDA cards, 128 GiB RAM
 		m := f.machine("two-gpu-a")
 		m.reserve = 4 * gib // 124 GiB static RAM ceiling
 
-		// (a) Unrunnable job fails at submit with actionable fix.
-		if _, err := f.c.Submit(f.ctx, sized(gpu("no-shard-30g", 30), 4), ""); err == nil ||
-			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
-			!strings.Contains(err.Error(), "shardable: true") {
-			t.Fatalf("expected no_qualified_target suggesting shardable: true, got %v", err)
-		}
+		// (a) A job no machine can run waits with an actionable fix.
+		waits(f, f.submit(sized(gpu("no-shard-30g", 30), 4)), "shardable: true")
 
 		// (b) Non-memory command_exit whose RAM peak exceeded E above reserve
 		// must NOT double RAM E on the next run.

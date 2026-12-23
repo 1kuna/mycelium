@@ -1044,7 +1044,9 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
 		return "worker does not support resident stages on this target"
 	case !ok:
-		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+		t := []string{v.Target.OS, v.Target.Arch, v.Target.Platform}
+		t = slices.DeleteFunc(t, func(part string) bool { return part == "" })
+		return inv.Kind.OS + "/" + inv.Kind.Arch + " can't run " + strings.Join(t, "/")
 	case !jv.LegacyPlan && v.PlatformConflict:
 		if v.Cards == 0 {
 			return "CPU cannot satisfy the platform or device requirement"

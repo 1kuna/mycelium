@@ -14,6 +14,13 @@ import (
 type FileRef struct {
 	SHA256    string `json:"sha256" yaml:"sha256"`
 	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
+	// Executable is how to place the file. It is no part of its bytes.
+	Executable bool `json:"executable,omitempty" yaml:"executable,omitempty"`
+}
+
+// SameBytes reports whether both name the same content.
+func (ref FileRef) SameBytes(other FileRef) bool {
+	return ref.SHA256 == other.SHA256 && ref.SizeBytes == other.SizeBytes
 }
 
 // FileManifest maps a clean relative name to its bytes.

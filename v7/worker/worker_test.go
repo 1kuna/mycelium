@@ -5066,10 +5066,19 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		return !w.inventory.WheelImageProbePending
 	}, false)
 	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err == nil {
-		t.Fatal("accepted a wheel job while the only worker could not create a view")
-	} else if api := (*contract.APIError)(nil); !errors.As(err, &api) || api.Code != contract.CodeNoQualifiedTarget {
-		t.Fatalf("submit before storage recovery: %v", err)
+	early, err := q.Submit(ctx, submit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func() bool {
+		if err := q.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.Job(ctx, early.ID)
+		return err == nil && got.Hold != nil && got.Hold.Kind == contract.ReasonCantRunAnywhere
+	}
+	if !held() {
+		t.Fatal("the only worker cannot create a view, but the job does not say so")
 	}
 	if err := os.Chmod(attempts, 0700); err != nil {
 		t.Fatal(err)
@@ -5080,8 +5089,8 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		return w.wheelViewsProven
 	}, true)
 	w.cycle(ctx)
-	if _, err := q.Submit(ctx, submit); err != nil {
-		t.Fatalf("submit after storage recovery in the same session: %v", err)
+	if held() {
+		t.Fatal("the job still cannot run after storage recovered in the same session")
 	}
 }
 

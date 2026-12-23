@@ -65,9 +65,13 @@ type Config struct {
 	// Off is the owner's switch. The first value ends this machine's work at
 	// once, letting saving jobs save; a later one stops those too. It needs
 	// no answer from the queue.
-	Off     <-chan os.Signal
-	Storage func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
-	Collect func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
+	Off <-chan os.Signal
+	// TempLink, if set, is a short path the worker links to its attempts
+	// folder. Jobs get their temp folder through it, because a Unix socket's
+	// path can't exceed 103 bytes on macOS.
+	TempLink string
+	Storage  func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
+	Collect  func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher

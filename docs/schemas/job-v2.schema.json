@@ -2458,6 +2458,9 @@
     },
     "FileRef": {
       "properties": {
+        "executable": {
+          "type": "boolean"
+        },
         "sha256": {
           "type": "string"
         },

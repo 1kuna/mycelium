@@ -269,19 +269,20 @@ func TestRunAnywhere(t *testing.T) {
 			t.Fatalf("starts a=%d, reported a=%v b=%v", a.starts, a.tools, b.tools)
 		}
 	})
-	t.Run("a job no machine can run fails at submit (MY-75), and an empty fleet runs once one joins", func(t *testing.T) {
+	t.Run("a job no machine can run waits for one that can, and a contradictory one is refused", func(t *testing.T) {
+		for _, kinds := range [][]kind{nil, {cpuBox}} {
+			f := newFleet(t, kinds...)
+			j := f.submit(gpu("needs-cuda", 4))
+			waits(f, j)
+			g := f.join(smallGPU, "late-gpu")
+			f.until("it starts on the new machine", g.runsAny(j.ID))
+		}
 		f := newFleet(t, cpuBox)
-		if _, err := f.c.Submit(f.ctx, gpu("needs-cuda", 4), ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
+		s := command("nowhere")
+		s.AllowedMachines, s.ExcludedMachines = []string{"cpu-a"}, []string{"cpu-a"}
+		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
 			t.Fatalf("expected %s error, got %v", contract.CodeNoQualifiedTarget, err)
 		}
-		empty := newFleet(t)
-		j := empty.submit(gpu("needs-cuda", 4))
-		empty.step()
-		if r := empty.reason(j.ID); r != contract.ReasonCantRunAnywhere {
-			t.Fatalf("reason %q", r)
-		}
-		g := empty.join(smallGPU, "late-gpu")
-		empty.until("it starts on the new machine", g.runsAny(j.ID))
 	})
 }
 
