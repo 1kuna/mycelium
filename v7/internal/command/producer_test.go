@@ -57,6 +57,8 @@ func TestCommandProducers(t *testing.T) {
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
 		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects,
+		// Chunk lists are cut from stored bytes, by the store and by peers.
+		contract.RouteBlobChunks, contract.RouteBlobChunks,
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {
@@ -74,6 +76,9 @@ func TestCommandProducers(t *testing.T) {
 		"admitRequest.refused": true, "reserve.refused": true,
 		"servePreflight.admitRequest/preflight": true,
 		"putVerified.reserve/upload":            true, "createUpload.reserve/upload": true,
+		// The NAS copier: a wheel the queue's disk lost, and a file the
+		// restored database has no row for.
+		"returnWheel.putProjectWheel": true, "adopt.stored": true,
 		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
 		"repairCheckpoint.reserve/checkpoint repair": true,
 	}

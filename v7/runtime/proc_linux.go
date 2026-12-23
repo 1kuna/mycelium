@@ -36,20 +36,26 @@ func supervisorCodeHash() (string, error) {
 // statFields parses /proc/PID/stat after the command name, which may hold
 // spaces and parentheses. Field 3 (state) is index 0.
 func statFields(pid int) ([]string, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return readStat(fmt.Sprintf("/proc/%d/stat", pid))
+}
+
+// readStat returns ESRCH itself for a process that is gone. One can exit
+// before its file is opened (ENOENT) or between the open and the read (ESRCH).
+func readStat(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return nil, syscall.ESRCH
 		}
 		return nil, err
 	}
 	i := bytes.LastIndexByte(data, ')')
 	if i < 0 {
-		return nil, fmt.Errorf("malformed /proc/%d/stat", pid)
+		return nil, fmt.Errorf("malformed %s", path)
 	}
 	f := strings.Fields(string(data[i+1:]))
 	if len(f) < 20 {
-		return nil, fmt.Errorf("malformed /proc/%d/stat", pid)
+		return nil, fmt.Errorf("malformed %s", path)
 	}
 	return f, nil
 }

@@ -58,8 +58,8 @@ type Peers struct {
 }
 
 // ServePeers listens on every interface, on a port the system picks, and
-// serves GET and HEAD /api/files/blobs/SHA256 from cacheRoot/files and the
-// kept files beside it.
+// serves GET and HEAD /api/files/blobs/SHA256, and its chunk list, from
+// cacheRoot/files and the kept files beside it.
 func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	cert, pin, err := sessionCertificate()
 	if err != nil {
@@ -73,6 +73,7 @@ func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	p.ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteBlob, p.serveBlob)
+	mux.HandleFunc(contract.RouteBlobChunks, p.serveBlob)
 	p.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
 	go func() { _ = p.server.Serve(p.ln) }()
 	return p, nil
@@ -111,7 +112,16 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(counted{w, &p.moved.served}, r, "", time.Time{}, f)
+	if r.Pattern == contract.RouteBlobChunks {
+		serveChunks(w, r, f)
+		return
+	}
+	info, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	}
+	serveFile(w, r, f, info.Size(), &p.moved.served)
 }
 
 // sessionCertificate makes a self-signed certificate for this process. Its

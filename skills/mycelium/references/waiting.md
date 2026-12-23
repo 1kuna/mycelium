@@ -247,6 +247,9 @@ the loss in its history. A command failure still ends the job.
   `execution_cause.detail_code` and `execution_cause.reason` give the
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
+  `package_platform_unsupported` means a package has no build for that machine's
+  platform. The job goes to another machine, or fails if none can run it. Use a
+  version that supports the platform and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.
@@ -291,13 +294,13 @@ only the first action and may be reporting a different job or host.
 Recheck the changed entry with `myce spec check --resolve --entry NAME`.
 The accepted job keeps its submitted requirements.
 
-`myce health` labels fleet idle-hour estimates as current-plan figures.
-Its separate historical observations cover the last 24 hours. They show
-when the planner found spare room that a waiting job could have used with
-a compatible variant or a relaxed pin. Historical fleet idle hours are unknown.
+`myce health` reports how long each CPU pool or GPU sat idle beside ready
+work, by reason. Add `--since 72h` for a longer period, or `--until TIME` for
+an earlier one. Records go back 7 days. For the same period it counts the jobs
+Mycelium itself delayed or broke, by cause.
 
 `myce health --project PROJECT --json` reports each machine's
-`blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours. Hours summarize recorded spans once per slot within
+`blocked_jobs` by cause and `project_opportunity_hours`: the hours a compatible
+variant or a relaxed pin would have opened. Hours summarize recorded spans once per slot within
 the project. Projects can have
 opportunities on the same slot.

@@ -165,7 +165,8 @@ type worker struct {
 	toolCheck         chan struct{}
 	toolNames         []string
 	nextTools         time.Time
-	noRetainedData    bool // installed role or queue profile from the latest bound reply
+	noRetainedData    bool   // installed role or queue profile from the latest bound reply
+	neededVersion     string // the cache keys the sweeper protects, as the queue named them
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
@@ -302,7 +303,7 @@ func (w *worker) run(ctx context.Context) error {
 		idle := w.offIdle()
 		w.heard = false
 		w.cycle(ctx)
-		if w.upgraded {
+		if w.restarting() {
 			w.stopPreparation()
 			// Re-exec skips defers. Let the probe finish its mount and
 			// release the staging volume before replacing the worker.
@@ -837,7 +838,7 @@ func (w *worker) cycle(ctx context.Context) {
 				log.Printf("worker: queue discovery: %v", err)
 				return
 			}
-			w.upgraded = true
+			w.restartInto()
 			return
 		}
 		if errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
@@ -864,6 +865,14 @@ func (w *worker) cycle(ctx context.Context) {
 	if w.cfg.Cluster != "" {
 		if !reply.FitsControl() {
 			log.Print("worker: oversized control reply")
+			return
+		}
+		if reply.Moved != nil {
+			if err := w.acceptMove(*reply.Moved); err != nil {
+				log.Printf("worker: queue move: %v", err)
+				return
+			}
+			w.restartInto()
 			return
 		}
 		if reply.Seal != nil {
@@ -988,9 +997,9 @@ func (w *worker) cycle(ctx context.Context) {
 	if private {
 		// Build size history is useful even on hosts that must release
 		// all cache protection while the next detail transfer is pending.
-		w.cfg.Sweeper.SetNeeded(nil)
-	} else if detailsReady {
-		w.cfg.Sweeper.SetNeeded(reply.Needed)
+		w.setNeeded(nil, "")
+	} else if detailsReady && (reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion) {
+		w.setNeeded(reply.Needed, reply.NeededVersion)
 	}
 	if trim {
 		select {
@@ -1211,11 +1220,7 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		w.refusedRelease = contract.ReleaseTarget{}
 		return
 	}
-	w.mu.Lock()
-	off := w.off
-	w.mu.Unlock()
-	// The new binary would start On again.
-	if off || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+	if w.isOff() || w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
 		return
 	}
 	w.refusedRelease = contract.ReleaseTarget{}
@@ -1226,10 +1231,26 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		}
 		return
 	}
+	w.restartInto()
+}
+
+// restartInto ends launches, and the loop once restarting allows it, so that a
+// fresh process takes over. Every reason to restart goes through it.
+func (w *worker) restartInto() {
 	w.startMu.Lock()
 	w.reexec = true
 	w.startMu.Unlock()
 	w.upgraded = true
+}
+
+// restarting reports that this process should hand over now. The next one would
+// start On again, so while the owner has it Off this one stays until Off ends it.
+func (w *worker) restarting() bool { return w.upgraded && !w.isOff() }
+
+func (w *worker) isOff() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.off
 }
 
 // observe takes one sample, or with full false only the memory reading, and
@@ -1572,6 +1593,13 @@ func (w *worker) wheelImagesReadyLocked() bool {
 	return true
 }
 
+func (w *worker) setNeeded(keys map[string]string, version string) {
+	w.cfg.Sweeper.SetNeeded(keys)
+	w.mu.Lock()
+	w.neededVersion = version
+	w.mu.Unlock()
+}
+
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
@@ -1650,6 +1678,7 @@ func (w *worker) checkin() contract.Checkin {
 		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
+		NeededVersion:      w.neededVersion,
 	}
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0

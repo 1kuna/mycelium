@@ -204,15 +204,6 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	return m == nil || m.sample.At.After(cutoff)
 }
 
-// prune removes records past retention (retention.go). It touches no
-// in-memory queue state except under q.mu, and every statement reads only
-// the rows it deletes through an index, in short transactions: after
-// downtime the backlog is large, and every check-in's commit waits for the
-// writer.
-func (q *Queue) prune() error {
-	return q.pruneWith(q.maintenance())
-}
-
 // Reserve one writer turn per maintenance batch, just like a queue
 // decision. Otherwise batches from independent sweeps can queue on the
 // SQLite connection ahead of an already waiting custody change.

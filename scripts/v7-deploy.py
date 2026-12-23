@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deploy the checked-out v7 commit to the whole fleet in one command.
 
-Build every target in parallel, sign the Mac binary, run the tests that need a
-real Mac and require CI's evidence for this commit. Only then publish, approve and wait for the queue
-and workers to converge. See docs/operations.md#deploy-a-v7-hotfix.
+Build every target in parallel, sign the Mac binary, prove it on the spare
+Macs, run the tests that need a real Mac and require CI's evidence for this
+commit. Only then publish, approve and wait for the queue and workers to
+converge. See docs/operations.md#deploy-a-v7-hotfix.
 """
 import argparse
 import base64
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,6 +164,43 @@ def check_real_mac(log):
         raise ValueError(f'release checks failed on this Mac (exit {result.returncode}), see {log.name}')
 
 
+PROVE = """
+dir=$(mktemp -d /private/tmp/myce-prove-XXXXXX) && trap 'rm -rf "$dir"' EXIT && chmod 755 "$dir" && tar -xf - -C "$dir" &&
+    cd "$dir/v7/scenario" && MYCE_CANDIDATE="$dir/myce" ./scenario.test -test.v -test.timeout 20m -test.run '^TestCandidate$' 2>&1
+"""
+
+
+def prove(cfg, out, log):
+    """Run this exact Mac build as its own small fleet on the spare Macs,
+    beside their workers, before any machine can fetch it."""
+    if not cfg.get('spare_macs'):
+        raise ValueError('name spare_macs in the deploy config, or pass --outage to restore service without them')
+    checkpoint = Path('clients/python/src/mycelium/checkpoint.py')
+    root = out / 'prove'
+    (root / 'v7/scenario').mkdir(parents=True)
+    (root / checkpoint.parent).mkdir(parents=True)
+    shutil.copy(checkpoint, root / checkpoint)
+    shutil.copy(out / 'myce-darwin-arm64', root / 'myce')
+    run('go', 'test', '-c', '-o', str(root / 'v7/scenario/scenario.test'), './v7/scenario', capture=False,
+        env=dict(os.environ, GOOS='darwin', GOARCH='arm64', CGO_ENABLED='1'))
+    bundle = root.with_suffix('.tar')
+    subprocess.run(['tar', 'cf', str(bundle), '-C', str(root), '.'], check=True)
+
+    def on(host):
+        with bundle.open('rb') as stream:
+            return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, PROVE], stdin=stream,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(on, cfg['spare_macs']))
+    log.write_bytes(b''.join(r.stdout for r in results))
+    if any(r.returncode not in (0, 255) for r in results):
+        raise ValueError(f'the release failed on a spare Mac, see {log}')
+    # ssh exits 255 when it can't reach the Mac. One that is away proves nothing.
+    if not any(r.returncode == 0 and b'--- PASS: TestCandidate' in r.stdout for r in results):
+        raise ValueError(f'no spare Mac could try the release, see {log}')
+
+
 def fresh_workers(snapshot):
     # An off worker can still check in. The compact state alone cannot
     # distinguish that worker from one that has stopped reporting.
@@ -242,12 +281,12 @@ def save(path, value):
         os.close(directory)
 
 
-def deploy(cfg, timeout, *, prepare_only=False):
+def deploy(cfg, timeout, *, prepare_only=False, outage=False):
     root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only)
+        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only, outage=outage)
 
 
 def upgrade_queue(cfg, out, target):
@@ -275,7 +314,7 @@ def run_queue_step(spec, request, binary):
     result.check_returncode()
 
 
-def deploy_locked(cfg, timeout, root, *, prepare_only):
+def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
     start = time.monotonic()
     phases = {}
 
@@ -316,8 +355,11 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
             t = mark('build', t)
             sign(out / 'myce-darwin-arm64', version)
             t = mark('sign', t)
-            with log.open('w') as evidence:
+            with log.open('w') as evidence, ThreadPoolExecutor() as pool:
+                proof = None if outage else pool.submit(prove, cfg, out, ledger / 'prove.log')
                 check_real_mac(evidence)
+                if proof:
+                    proof.result()
                 check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
             t = mark('tests', t)
             target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
@@ -398,6 +440,8 @@ def main():
     p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
     p.add_argument('--prepare-only', action='store_true',
                    help='qualify and publish the signed release without contacting the queue')
+    p.add_argument('--outage', action='store_true',
+                   help='restore service without proving the release on the spare Macs first')
     p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
@@ -411,7 +455,7 @@ def main():
     if not args.config:
         p.error('a deploy config is required')
     cfg = json.loads(args.config.read_text())
-    return deploy(cfg, args.timeout, prepare_only=args.prepare_only)
+    return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 
 
 if __name__ == '__main__':

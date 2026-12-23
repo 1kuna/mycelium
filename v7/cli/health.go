@@ -24,22 +24,27 @@ func health(ctx context.Context, s stdio, args []string) error {
 	summary := f.Bool("summary", false, "group routine queue waits and show one example per group")
 	asJSON := f.Bool("json", false, "print capacity actions and counts as JSON")
 	project := f.String("project", "", "show portability opportunities for this project's jobs")
+	since := f.Duration("since", contract.HealthWindow, "length of the period to report, such as 72h (records are kept for 168h)")
+	until := f.String("until", "", "end of the period in RFC 3339, such as 2026-12-22T16:20:00-05:00 (default now)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 || *summary && *asJSON {
-		return errors.New("usage: myce health [--project PROJECT] [--json | --summary]")
+		return errors.New("usage: myce health [--project PROJECT] [--since DURATION] [--until TIME] [--json | --summary]")
 	}
 	c, err := auth.client()
 	if err != nil {
 		return err
 	}
 	var report contract.HealthReport
-	path := "/api/health"
+	query := url.Values{"since": {since.String()}}
 	if isSet(f, "project") {
-		path += "?" + (url.Values{"project": {*project}}).Encode()
+		query.Set("project", *project)
 	}
-	if err := c.Call(ctx, http.MethodGet, path, nil, &report); err != nil {
+	if *until != "" {
+		query.Set("until", *until)
+	}
+	if err := c.Call(ctx, http.MethodGet, "/api/health?"+query.Encode(), nil, &report); err != nil {
 		return err
 	}
 	if isSet(f, "project") {
@@ -47,9 +52,6 @@ func health(ctx context.Context, s stdio, args []string) error {
 			return errors.New("queue did not return project-scoped health")
 		}
 	} else {
-		if report.IdleHoursScope == "" {
-			report.IdleHoursScope = contract.IdleHoursCurrentPlan
-		}
 		addLocalProcesses(&report, auth.config, c.Queue())
 	}
 	if *asJSON {
@@ -107,17 +109,22 @@ func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetrie
 
 func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
-	window := report.Now.Sub(report.From).Hours()
+	window := report.Through.Sub(report.From).Hours()
+	period := fmt.Sprintf("the last %.0f h", window)
+	if report.Through.Before(report.Now) {
+		period = fmt.Sprintf("the %.0f h to %s", window, report.Through.Format(time.RFC3339))
+	}
 	if report.Project != "" {
-		fmt.Fprintf(&text, "Jobs in project %s that machines could not take in the last %.0f h, by missing variant or restrictive placement. Fix the job; Mycelium places it.\n",
-			report.Project, window)
+		fmt.Fprintf(&text, "Jobs in project %s that machines could not take in %s, by missing variant or restrictive placement. Fix the job; Mycelium places it.\n",
+			report.Project, period)
 		if len(report.Machines) == 0 {
 			fmt.Fprintln(&text, "  No jobs blocked by missing variants or restrictive placement.")
 		}
 	} else {
-		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h, with current-plan idle estimates. Eligible jobs are counted individually and may share the same capacity.\n", window)
-		fmt.Fprintln(&text, "Historical observations show spare room a waiting job could have used with a compatible variant or a relaxed pin. Historical idle and planner defect hours are unknown.")
+		fmt.Fprintf(&text, "Capacity evidence for %s. Eligible jobs are counted individually and may share the same capacity.\n", period)
+		fmt.Fprintln(&text, "Idle hours count a CPU pool with a free core, or an unused device, while ready work waited. Each hour has one reason: the one nearest to being solved.")
 	}
+	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
@@ -146,8 +153,27 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		}
 		fmt.Fprintln(&text, ".")
 	}
-	for _, alert := range report.CheckpointMirror {
-		fmt.Fprintln(&text, alert.Text)
+	if f := report.FileCopies; f != nil {
+		fmt.Fprintf(&text, "File copies %s", f.State)
+		if n := f.Counts; n != nil {
+			fmt.Fprintf(&text, ", %d of %d files have only one durable copy (%d on the queue's disk, %s; %d on the NAS)",
+				n.OneCopy, n.Files, n.QueueDiskOnly, contract.CapacityGiB(uint64(n.QueueDiskOnlyBytes)), n.NASOnly)
+			for _, bad := range []struct {
+				count int
+				what  string
+			}{{n.Unchecked, "found on the NAS are not checked yet"}, {n.WorkerOnly, "are only on a worker"}, {n.NoCopy, "have no good copy"}, {n.Unreadable, "can't be read on the queue's disk"}, {n.Unindexed, "found on the NAS await an index row"}} {
+				if bad.count > 0 {
+					fmt.Fprintf(&text, ", %d %s", bad.count, bad.what)
+				}
+			}
+		}
+		if !f.LastCopied.IsZero() {
+			fmt.Fprintf(&text, ", last copied %s ago", max(0, report.Now.Sub(f.LastCopied)).Round(time.Second))
+		}
+		if f.Reason != "" {
+			fmt.Fprintf(&text, ", %s", f.Reason)
+		}
+		fmt.Fprintln(&text, ".")
 	}
 	if w := report.OldestReady; w != nil {
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))
@@ -162,17 +188,19 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	printHealthWaits(&text, report.Waiting, summary)
 	for _, m := range report.Machines {
 		if report.Project == "" {
-			fmt.Fprintf(&text, "\n%s  current-plan idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
-				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
-			if len(m.IdleObserved) == 0 {
-				fmt.Fprintln(&text, "  Historical spare-room observations unavailable.")
-			}
-			for _, slot := range m.IdleObserved {
-				fmt.Fprintf(&text, "  %s had spare room, but a missing variant or restrictive pin blocked placement. Last observed %s ago.\n",
-					slot.Slot, max(0, report.Now.Sub(slot.Last)).Round(time.Second))
+			fmt.Fprintf(&text, "\n%s\n", m.ID)
+			for rows := m.IdleBy; len(rows) > 0; {
+				slot, hours, n := rows[0].Slot, 0.0, 0
+				var why []string
+				for ; n < len(rows) && rows[n].Slot == slot; n++ {
+					hours += rows[n].Hours
+					why = append(why, fmt.Sprintf("%s %.1f", strings.ReplaceAll(rows[n].Reason, "_", " "), rows[n].Hours))
+				}
+				fmt.Fprintf(&text, "  %s idle %.1f h beside waiting work: %s.\n", slot, hours, strings.Join(why, ", "))
+				rows = rows[n:]
 			}
 		} else {
-			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Idle.Opportunity)
+			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Opportunity)
 		}
 		for _, d := range m.Devices {
 			printDeviceFit(&text, d)
@@ -214,6 +242,22 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func printReliability(out io.Writer, r *contract.Reliability) {
+	if r == nil || r.Ran == 0 {
+		return
+	}
+	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs that ran (%.1f%%), %d of them after the command had started.\n",
+		r.Affected, r.Ran, 100*float64(r.Affected)/float64(r.Ran), r.Interrupted)
+	for _, t := range r.Faults {
+		fmt.Fprintf(out, "  %s: %d %s, %d %s, %.1f h.\n", strings.ReplaceAll(t.Cause, "_", " "),
+			t.Jobs, plural(t.Jobs, "job"), t.Attempts, plural(t.Attempts, "attempt"), t.Hours)
+	}
+	if y := r.Yields; y != nil {
+		fmt.Fprintf(out, "Policy stops, not faults: %d %s gave up a scarce machine in %d %s, %.1f h.\n",
+			y.Jobs, plural(y.Jobs, "job"), y.Attempts, plural(y.Attempts, "stop"), y.Hours)
+	}
 }
 
 // Group only routine queue-owned waits. Keep repairs, mixed fan-outs and

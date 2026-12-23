@@ -237,7 +237,8 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	worker := "user:" + service.Username + " allow "
 	workerRead := worker + "read,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
-	workerDirectory := worker + "search,delete_child,directory_inherit"
+	// Moving a folder the job owns also needs add_subdirectory on it.
+	workerDirectory := worker + "search,delete_child,add_subdirectory,directory_inherit"
 	grantWritableTree := func(path string) error {
 		// The slot needs access to worker-owned staged nodes. Its own
 		// files use POSIX owner bits, including after chmod removes write.
@@ -250,6 +251,16 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		return darwinDirectoryACL(ctx, path, workerDirectory)
 	}
 	root := canonical(p.Dirs.Root)
+	// An earlier launch of this attempt gave the work folder to its account.
+	info, err := os.Stat(p.Dirs.Work)
+	if err != nil {
+		return err
+	}
+	if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		if err := darwinOwnWork(ctx, p, ""); err != nil {
+			return err
+		}
+	}
 	// The recycled UID only gains search through this worker-owned gate.
 	// Do not rely on an inherited ACL or a preexisting mode at this path.
 	if err := darwinFenceAttempt(ctx, root); err != nil {
@@ -334,7 +345,29 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 			return err
 		}
 	}
-	return nil
+	return darwinOwnWork(ctx, p, p.Policy.JobUser)
+}
+
+// darwinOwnWork gives account the work folder, or takes it back for the worker
+// when account is empty. An ACL lets a job write staged files, but only their
+// owner can change modes or times, and git refuses a repository that belongs
+// to someone else. Only root can change an owner, so the account clones the
+// folder and the clone takes its place.
+func darwinOwnWork(ctx context.Context, p *plan, account string) error {
+	clone := filepath.Join(p.Dirs.Tmp, ".myce-work")
+	argv := []string{"/bin/cp", "-cRp", p.Dirs.Work, clone}
+	cmd := procenv.CommandContext(ctx, argv[0], argv[1:]...)
+	if account != "" {
+		cmd = darwinSudoContext(ctx, account, argv...)
+	}
+	cmd.Env = []string{}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("hand over the macOS job work folder: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if err := unix.RenamexNp(clone, p.Dirs.Work, unix.RENAME_SWAP); err != nil {
+		return fmt.Errorf("hand over the macOS job work folder: %w", err)
+	}
+	return os.RemoveAll(clone)
 }
 
 // Job accounts have the locked /var/empty home in Directory Service. System

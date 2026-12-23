@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -60,11 +61,12 @@ type Checkin struct {
 	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
 	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
-	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
-	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
-	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys, qualified and failed variant keys
-	Cached          []string        `json:"cached,omitempty"`    // input cache keys
-	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
+	Inventory       *Inventory      `json:"inventory,omitempty"`      // sent when changed and on the first check-in
+	Sample          Sample          `json:"sample"`                   // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
+	Ready           []string        `json:"ready,omitempty"`          // prepared environment keys, qualified and failed variant keys
+	Cached          []string        `json:"cached,omitempty"`         // input cache keys
+	Attempts        []AttemptReport `json:"attempts"`                 // every attempt this worker holds, including released ones not yet acknowledged
+	NeededVersion   string          `json:"needed_version,omitempty"` // the CheckinReply.Needed this worker protects
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
 	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
@@ -397,6 +399,51 @@ func (s TerminalSeal) Valid(key ed25519.PublicKey, cluster string, highest uint6
 		ed25519.Verify(key, s.SigningBytes(), s.Signature)
 }
 
+// QueueMove ends a replicated queue. Cluster signs it once, at the last
+// term it served; every machine then continues with Queue, which numbers no
+// rounds.
+type QueueMove struct {
+	Cluster   string `json:"cluster"`
+	Term      uint64 `json:"term"`
+	Queue     string `json:"queue"`
+	Signature []byte `json:"signature"`
+}
+
+func (m QueueMove) SigningBytes() []byte {
+	m.Signature = nil
+	data, _ := json.Marshal(m)
+	return append([]byte("mycelium/queue-move/v1\x00"), data...)
+}
+
+// Valid accepts only the pinned cluster's own word, and never from before a
+// term this worker has already followed.
+func (m QueueMove) Valid(key ed25519.PublicKey, cluster string, highest uint64) bool {
+	return len(key) == ed25519.PublicKeySize && m.Cluster == cluster && m.Cluster != "" &&
+		m.Queue != "" && m.Term != 0 && m.Term >= highest && ed25519.Verify(key, m.SigningBytes(), m.Signature)
+}
+
+// QueueMoveRecord is the queue.move setting. The queue checks its own copy
+// with SealKey; workers check theirs with the key they pinned.
+type QueueMoveRecord struct {
+	QueueMove
+	SealKey ed25519.PublicKey `json:"seal_key"`
+}
+
+// QueueID is how a move and QueueHeader write a queue's own number.
+func QueueID(id uint64) string { return fmt.Sprintf("%016x", id) }
+
+// QueueHeader names a queue in both directions. A moved worker sends the
+// queue it moved to and accepts no answer from another.
+const QueueHeader = "X-Myce-Queue"
+
+// QueueMoved answers a numbered round after the move. Session is the one the
+// queue holds for this machine: the round it never confirmed either
+// committed there or did not.
+type QueueMoved struct {
+	QueueMove
+	Session string `json:"session,omitempty"`
+}
+
 // CheckinBinding identifies the outstanding inventory a replicated reply
 // belongs to. A replay acknowledges reconciliation without issuing actions.
 type CheckinBinding struct {
@@ -451,6 +498,7 @@ type CheckinReply struct {
 	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
+	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
 	NoRetainedData bool            `json:"no_retained_data,omitempty"` // effective host policy, including a live shared profile
 
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
@@ -462,11 +510,12 @@ type CheckinReply struct {
 	Off           string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
 	Release       *ReleaseTarget    `json:"release,omitempty"`
-	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
-	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	Prefetch      string            `json:"prefetch,omitempty"`  // a waiting job expected here: stage its inputs now (#3378)
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
-	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
+	Stale         []AttemptRef      `json:"stale,omitempty"`          // reported attempts the queue does not own: stop and clean
+	Needed        map[string]string `json:"needed,omitempty"`         // protected cache key -> highest class or extension
+	NeededVersion string            `json:"needed_version,omitempty"` // names Needed, which is left out when the worker already has it
+	Prefetch      string            `json:"prefetch,omitempty"`       // a waiting job expected here: stage its inputs now (#3378)
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"`      // volume ID -> room wanted in the storage reservation
+	Tools         []string          `json:"tools,omitempty"`          // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
@@ -700,6 +749,7 @@ const (
 	BuildDiagnosticSetup        = "build_setup_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
+	BuildDiagnosticPlatform     = "package_platform_unsupported"
 )
 
 // BuildDiagnosticReason is the public description of an environment build finding.
@@ -731,6 +781,8 @@ func BuildDiagnosticReason(code string) string {
 		return "the lock requires a newer package manager than this worker provides"
 	case BuildDiagnosticTimeout:
 		return "the environment build exceeded its two-hour limit"
+	case BuildDiagnosticPlatform:
+		return "a required package has no build for this machine's platform"
 	default:
 		return "the worker could not complete environment setup"
 	}
@@ -919,6 +971,11 @@ type LogSpan struct {
 	Data   []byte `json:"data"`
 }
 
+func (s LogSpan) Valid() bool {
+	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count
+}
+
 const LogCursorConflict = "log_cursor_conflict"
 
 // Allow for worst-case JSON escaping in the retained log row.
@@ -931,6 +988,10 @@ type SleepNotice struct {
 	Machine string `json:"machine"`
 	Session string `json:"session"`
 }
+
+// SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.
+// The import writes it with the rows it brings over.
+const SettingQueueMove = "queue.move"
 
 // SettingRelease is the queue setting holding the approved fleet release.
 // Package install writes it; core reads its Targets ("os/arch" -> target)

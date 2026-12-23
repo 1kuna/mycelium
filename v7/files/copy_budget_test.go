@@ -97,7 +97,7 @@ func TestColdTierPauseStopsPreparingCopy(t *testing.T) {
 		t.Fatalf("paused demotion = %d, %v at %v", n, err, clock.Now())
 	}
 	assertHot(t, s, ref, true)
-	for _, path := range []string{blobPath(c.path, ref.SHA256), filepath.Join(c.path, "tmp", "cold-tier.partial")} {
+	for _, path := range []string{blobPath(c.path, ref.SHA256), filepath.Join(filepath.Dir(blobPath(c.path, ref.SHA256)), partialCopy)} {
 		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("paused copy left %s: %v", path, err)
 		}

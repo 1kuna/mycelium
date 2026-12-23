@@ -40,7 +40,11 @@ func prepare(t *testing.T, d *DB, id string, fn func(*Tx) error) []byte {
 // Read independently of the batch's column list and encoding.
 func tableRows(t *testing.T, d *DB, table string) [][]any {
 	t.Helper()
-	rows, err := d.r.Query("SELECT rowid, * FROM " + table + " ORDER BY rowid")
+	where := ""
+	if table == "meta" {
+		where = " WHERE key<>'queue'" // each database has its own ID
+	}
+	rows, err := d.r.Query("SELECT rowid, * FROM " + table + where + " ORDER BY rowid")
 	if err != nil {
 		t.Fatal(err)
 	}

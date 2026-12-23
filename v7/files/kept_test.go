@@ -293,7 +293,7 @@ func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 		defer w.keeper.mu.Unlock()
 		return len(w.keeper.fetching) == 0
 	})
-	if sent := f.q.store.index.served.Load() - served; sent != ref.SizeBytes {
+	if sent := f.q.store.index.served.Load() - served; !carried(sent, ref.SizeBytes) {
 		t.Fatalf("origin served %d bytes for a %d byte file", sent, ref.SizeBytes)
 	}
 	cached, err := os.Stat(path)
@@ -606,7 +606,7 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 			t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
 		}
 		dest := filepath.Join(t.TempDir(), "got")
-		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
+		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {

@@ -62,7 +62,10 @@ route costs only staging and a cold route has unknown setup time.
 When only one machine can fit a waiting job, portable work there can
 yield if it fits on another eligible machine once room frees. Both checks
 include the CPU cores the machine lends, host memory and whether the model
-fits on a compatible card or a supported set of cards. After exact release,
+fits on a compatible card or a supported set of cards. A job that would
+restart from scratch yields only when the waiter saves more time than the
+restart loses: the run it discards, its setup, and its wait for room on
+another machine. After exact release,
 the displaced job leaves room for the job it yielded to, even if the
 displaced job queued first. Both start when they fit together. The queue
 recovers the waiter from the last stop order after a restart.
