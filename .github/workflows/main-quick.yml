@@ -94,6 +94,11 @@ jobs:
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
           # Bubblewrap starts only after the namespace policy above changes.
           MYCE_TEST_REAL_UV=1 go test -v -count=1 ./v7/env -run '^TestIsolatedUVSourceBuild$/^registry$'
+          # Prepare a release's environments in a systemd user unit, as on a worker.
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          until systemctl --user show-environment >/dev/null 2>&1; do sleep 0.2; done
+          MYCE_TEST_USER_SYSTEMD=1 MYCE_TEST_REAL_UV=1 go test -v -count=1 ./v7/cmd -run '^TestPrepareBeforeSwitch$'
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
       - name: Check offline smoke with user namespaces enabled

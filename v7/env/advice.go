@@ -141,6 +141,12 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	if slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
 		variants = slices.DeleteFunc(variants, func(v contract.Variant) bool { return v.PlatformConflict })
 	}
+	// Variants of a plain job share one lock, so explain it once.
+	if len(variants) != 0 && variants[0].Extension == "" {
+		if r := variants[0].Environment; r.PythonLock() && r.ImageKey == "" {
+			report.Notes = append(report.Notes, PrivateInstallReason(r))
+		}
+	}
 	job.Work = s.SiblingRecipe()
 	if v.Estimator != nil {
 		job.MemoryWork = s.MemoryRecipe()

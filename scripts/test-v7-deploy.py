@@ -67,6 +67,35 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(all("--standalone-only" in call.args for call in approve.call_args_list))
 
 
+    def test_prepares_environments_before_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidate = b'#!/bin/sh\necho "$@" >> "$PREPARED"\nexit "$(cat "$PREPARED.code")"\n'
+            (root / 'myce-linux-amd64').write_bytes(candidate)
+            target = dict(version='new', artifacts={'myce-linux-amd64': deploy.hashlib.sha256(candidate).hexdigest()})
+            cfg = dict(prepare=[dict(shell='sh -c', artifact='myce-linux-amd64', extensions=['a@1', 'b@2 beta'])])
+            log = root / 'log'
+            with patch.dict(os.environ, HOME=tmp, PREPARED=str(log)):
+                (root / 'log.code').write_text('0')
+                deploy.prepare_environments(cfg, root, target)
+                self.assertEqual(log.read_text(), 'prepare a@1 b@2 beta\n')
+                (root / 'log.code').write_text('1')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deploy.prepare_environments(cfg, root, target)
+            self.assertEqual(list(root.glob('.myce-prepare.*')), [])
+
+            cfg.update(ledger=tmp, publisher_url='https://example.test')
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
+                                running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                publish=fake_publish, status=DEFAULT, run=DEFAULT,
+                                prepare_environments=Mock(side_effect=ValueError('not built'))) as calls, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, 'not built'):
+                    deploy.deploy(cfg, 1)
+                self.assertEqual(calls['run'].call_count, 1)  # verified the release, approved nothing
+
     def test_offline_queue_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -309,6 +309,7 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	err := errors.Join(c.public.recoverWheelBuilds(ctx), c.public.clearShares())
 	if c.project != nil {
 		err = errors.Join(err, c.project.recoverWheelBuilds(ctx), c.project.clearShares())
+		c.adoptPrepared(ctx)
 	}
 	return err
 }

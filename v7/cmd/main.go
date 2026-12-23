@@ -104,6 +104,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == "prepare":
+			return roleExit(stderr, prepare(args[1:], stdout, stderr))
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):
@@ -345,6 +347,34 @@ func listenQueue(ctx context.Context, address string, listen func(string, string
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// prepare builds the environments the named extensions need under this
+// binary's keys before it replaces the installed worker.
+func prepare(args []string, stdout, stderr io.Writer) error {
+	var flags *flag.FlagSet
+	var unit string
+	n, token, pin, err := node(args, "worker", func(f *flag.FlagSet) {
+		flags = f
+		f.StringVar(&unit, "unit", "", "the systemd user unit this process already runs in")
+	})
+	if err != nil {
+		return err
+	}
+	if flags.NArg() == 0 {
+		return errors.New("usage: myce prepare [--config FILE] EXTENSION@VERSION...")
+	}
+	hc := &http.Client{Transport: http.DefaultTransport}
+	if pin != "" {
+		hc.Transport = contract.PinnedTransport(pin)
+	}
+	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	return dev.Prepare(ctx, dev.PrepareConfig{Node: n, Unit: unit, Args: args, Prober: probe.Local, Call: c.Call, Out: stdout, Logs: stderr}, flags.Args())
 }
 
 // workerRole runs this machine's worker against the queue its install

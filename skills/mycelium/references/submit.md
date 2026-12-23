@@ -317,11 +317,11 @@ Workers with isolated build support prepare frozen recipes before a grant.
 Source builds and private packages reuse images within the project. Public
 wheel recipes use shared images.
 
-For ephemeral jobs, exact default-registry pins like `packaging==25.0` in
-`requirements.txt` can also reuse a verified wheel image. Each attempt
-refreshes missing hashes after grant and reuses the image when the selected
-wheel digests match. Supply SHA-256 pins for pre-grant
-preparation on workers with isolated build support.
+An exact PyPI or PyTorch pin such as `packaging==25.0` needs no hash. The
+first build decides its files and later attempts reuse them. With any other
+index in `requirements.txt`, hash every package. A version range or branch is
+installed again by each attempt, and so is every lock on a worker that can't
+build images.
 
 Upload each private wheel once using the same project name as the job.
 

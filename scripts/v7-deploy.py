@@ -276,6 +276,26 @@ def deploy(cfg, timeout, *, prepare_only=False):
         return deploy_locked(cfg, timeout, root, prepare_only=prepare_only)
 
 
+def release_binary(cfg, out, target, artifact):
+    # On resume, fetch the exact qualified bytes from the immutable release.
+    binary = out / artifact
+    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != target['artifacts'][artifact]:
+        with binary.open('wb') as dst:
+            remote = cfg['publisher_dir'] + '/' + shlex.quote(target['version'] + '/' + artifact)
+            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
+    return binary
+
+
+def prepare_environments(cfg, out, target):
+    """Build what the named extensions need under the new release's keys, beside each running worker."""
+    for spec in cfg.get('prepare', []):
+        # The remote binary goes away with the shell. The images it built stay.
+        script = ('t=$(mktemp "$HOME/.myce-prepare.XXXXXX") && trap \'rm -f "$t"\' EXIT && cat > "$t" && chmod 700 "$t" && "$t" prepare '
+                  + shlex.join(spec['extensions']))
+        subprocess.run(shlex.split(spec['shell']) + [script], stdout=sys.stderr, check=True,
+                       input=release_binary(cfg, out, target, spec['artifact']).read_bytes())
+
+
 def upgrade_queue(cfg, out, target):
     spec = cfg['queue_upgrade']
     artifact = spec['artifact']
@@ -284,13 +304,7 @@ def upgrade_queue(cfg, out, target):
                    origin=target['publisher'] + '/' + version,
                    signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
                    digest=target['artifacts'][artifact])
-    # On resume, fetch the exact qualified bytes from the immutable release.
-    binary = out / artifact
-    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != request['digest']:
-        with binary.open('wb') as dst:
-            remote = cfg['publisher_dir'] + '/' + shlex.quote(version + '/' + artifact)
-            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
-    run_queue_step(spec, request, binary)
+    run_queue_step(spec, request, release_binary(cfg, out, target, artifact))
 
 
 def run_queue_step(spec, request, binary):
@@ -365,6 +379,9 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
         save(intent, target)
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
+        if 'upgrade_from' not in target and cfg.get('prepare'):
+            prepare_environments(cfg, out, target)
+            t = mark('prepare', t)
         if prepare_only:
             print(json.dumps(dict(version=version, commit=commit, packages=packages, log=str(log))))
             return 0
@@ -426,7 +443,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
     p.add_argument('--prepare-only', action='store_true',
-                   help='qualify and publish the signed release without contacting the queue')
+                   help='qualify and publish the signed release, prepare its environments and stop before approval')
     p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')

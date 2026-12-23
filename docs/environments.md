@@ -64,9 +64,12 @@ fleet credential, which grants access to the queue. See
 
 ## Reuse Python builds from source
 
-Workers advertising `isolated_environment_builds: ready` prepare frozen
-`uv.lock` and requirements recipes before granting work. Pin registry
-requirements to exact versions. A pin or a wheel URL needs a SHA-256 hash
+One builder installs every Python lock. A worker advertising
+`isolated_environment_builds: ready` builds a sandboxed image before work is
+granted. A worker without that support runs the same install inside each
+attempt and shares nothing. Pin registry
+requirements to exact versions. A range or a branch means whatever it resolves to at the
+time, so each attempt installs it. A pin or a wheel URL needs a SHA-256 hash
 unless it comes from PyPI or PyTorch, and so does every package once
 `requirements.txt` names another index. Use a full commit for Git or an
 explicit URL and SHA-256 for a source archive in `requirements.txt`.
@@ -74,7 +77,7 @@ Without hashes, the first build decides which files an exact version
 means. Later attempts and other machines reuse that image without asking
 the registry, until every copy is evicted. Add hashes when a release's
 files could change under the same version. Hash-pinned public wheel images
-are shared. Unhashed pins, private packages and source builds use a
+are shared between projects. Unhashed pins, private packages and source builds use a
 project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
@@ -122,11 +125,11 @@ preallocated APFS disk image. Workers start reporting custody while the
 isolated build probe is pending. The probe runs the same pinned, verified uv
 as real isolated builds, writes its version through the sandbox, and unmounts
 the volume before advertising support. Windows and workers without these
-facilities or a usable copy-on-write view use ordinary preparation. Placement prefers
+facilities or a usable copy-on-write view install in the attempt. Placement prefers
 an eligible isolated route for the same variant. If the isolated staging or
 sandbox fails, the worker reports the reason, withdraws isolated build
-support until restart, and the queue can use ordinary preparation without
-charging the job a retry. An installer failure follows the normal build
+support until restart, and the queue can place the job to install in its
+attempt without charging a retry. An installer failure follows the normal build
 retry policy. Status and the worker log report a stable code, such as
 `hash_mismatch` or `git_fetch_failed`. When multiple packages share a Git
 repository, background preparation lets uv wait for the checkout lock up to
@@ -142,9 +145,8 @@ waits and repeats the install with a longer window, keeping finished downloads.
 A corrupt archive or a disk error still fails the build.
 
 Stopping uv discards every wheel it is still downloading or unpacking. For a
-`requirements.txt` made only of exact pins from public registries, shared
-installs and isolated image builds therefore get their wheels through the
-worker. uv still resolves, selects and installs them. The worker keeps each
+`requirements.txt` made only of exact pins from public registries, builds
+therefore get their wheels through the worker. uv still resolves, selects and installs them. The worker keeps each
 verified archive by SHA-256, along with the bytes of unfinished ones, so the
 next install on that worker continues where the last one stopped. An archive
 reaches uv only after its whole digest matches. The archives count against
@@ -245,12 +247,11 @@ after such a machine appears or asks. An image only one machine can run is
 never uploaded. An extension's image is the same for every project that
 runs the extension, so its qualification check builds the image production
 uses. The
-published archive is a tar of the image with its own path replaced by a
-placeholder, and the SHA-256 of that tar identifies the build. The
+published archive is a tar of the image, which works from any directory, and
+the SHA-256 of that tar identifies the build. The
 publisher keeps the archive in its file cache, like any other upload, so
 peers can fetch it from there instead of from the queue. A fetching
-worker unpacks the archive, rewrites the paths for its own cache and
-checks the wheel records. It installs the image only if the result packs
+worker unpacks the archive and checks the wheel records. It installs the image only if the result packs
 back to the same digest. A missing, expired or mismatched publication is
 a cache miss, and the worker builds. Images that refer to paths outside
 themselves, such as a system Python, aren't published. Fetched images

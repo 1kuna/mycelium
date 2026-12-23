@@ -345,6 +345,10 @@ Running attempts keep running. The command performs these steps in order.
    artifact hashes against the original build. Use `--prepare-only` to stop
    here, even while the queue is down. Keep the private deploy ledger and rerun
    the same commit without `--prepare-only` to approve the published target.
+   With a `prepare` list in the deploy configuration, it then builds the
+   environments of those extensions under the new release's keys while the
+   old release keeps working. A failed build stops the deploy before approval.
+   `--prepare-only` includes this step.
 5. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
@@ -435,6 +439,41 @@ release approval and restarts the queue after interruption.
 publisher's TLS certificate when it uses a private CA. The approving `myce`
 reads this Mac's installed config. Set `myce_config` to point it at another
 queue, for example a shadow queue for a rehearsal.
+
+#### Prepare environments before a release takes over
+
+Some releases change how environments are built or named, so the first job to
+need one would wait for a build. List the extensions that must not wait, per
+machine that runs them:
+
+```json
+"prepare": [{"shell": "ssh -o BatchMode=yes WORKER_HOST", "artifact": "myce-linux-amd64",
+             "extensions": ["NAME@VERSION"]}]
+```
+
+The driver sends the new binary to that machine and runs
+`myce prepare NAME@VERSION...`, which you can also run by hand. It prints one
+line for each environment that is present and whose files match their package
+records. A repeat checks them again and builds nothing.
+
+- The images go to `project-wheels/prepared` in the worker's environment
+  cache. A worker started from the old release never lists, evicts or writes
+  that folder. The new worker moves the images into its cache as it starts.
+- It builds one environment at a time at background priority. A build
+  reserves the image and its staging copy above the disk floor. It may use
+  the memory that is free above the machine's reserve when it starts, and it
+  is the first to be killed if memory runs out. The running worker counts
+  that disk and memory as used by the machine.
+- On Linux it runs in its own user unit, `myce-prepare.service`.
+  `systemctl --user stop myce-prepare` stops it.
+- Old images stay until the disk needs the room, so the old and new sets
+  coexist.
+- A GPU qualification check needs its card, so it isn't run here. Once the
+  new release is live and before production resumes, run
+  `myce extension check NAME@VERSION` on each device that needs a receipt.
+
+Without the `prepare` list a deploy never waits for builds. Remove it to ship
+an urgent fix.
 
 A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
