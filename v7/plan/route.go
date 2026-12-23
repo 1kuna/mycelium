@@ -289,8 +289,7 @@ func (p *pass) fitRoute(r *route) *route {
 func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
 	failure := j.LaunchFailures[m.ID][key]
-	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint &&
-		(failure.Until == nil || now.Before(*failure.Until)) {
+	if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
 		return failure.Detail
 	}
 	return ""
@@ -367,7 +366,11 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 	}
 	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
 		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
-		if j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))].Until != nil {
+		switch failure := j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]; {
+		case failure.Unsupported:
+			reason.Clears = "another machine that can install the packages has room"
+			reason.Next = "wait for that machine, or resubmit with packages that support this platform"
+		case failure.Until != nil:
 			reason.Clears = "the retry delay passes, or the worker restarts"
 			reason.Next = "restore the storage this input comes from"
 		}
