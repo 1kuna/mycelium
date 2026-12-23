@@ -56,8 +56,9 @@ fi
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  # A caller's later -timeout wins.
-  go test -json -count=1 -vet=off -timeout=30m ${test_io[@]+"${test_io[@]}"} "$@"
+  # A caller's later -timeout wins. In CI a hung test must print its stacks
+  # before the job's own 20 minute limit ends the run.
+  go test -json -count=1 -vet=off -timeout=30m ${CI:+-timeout=15m} ${test_io[@]+"${test_io[@]}"} "$@"
 }
 test_output() {
   # CI installs what the tests need, so a skip there must be a known one.

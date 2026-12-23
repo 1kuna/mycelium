@@ -13,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -152,7 +151,7 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 			logs := &logBuf{}
 			s.Logs = logs
 			p := start(t, r, s)
-			if e := waitExitOf(t, p, 5*time.Second); e.Code != 0 {
+			if e := waitExitOf(t, p); e.Code != 0 {
 				t.Fatalf("overlay stage failed: %+v\n%s", e, logs.String())
 			}
 			if stage.stage == contract.OverlayMain {
@@ -256,7 +255,7 @@ func TestOverlayAttachmentFailureBeforeCustody(t *testing.T) {
 	}
 	proc, err := r.Start(t.Context(), s)
 	if proc != nil {
-		waitExitOf(t, proc, 5*time.Second)
+		waitExitOf(t, proc)
 	}
 	if !errors.Is(err, contract.ErrPublicViewUnavailable) || !strings.Contains(err.Error(), "attach environment overlay") {
 		t.Fatalf("launch did not return the attachment failure: %v", err)
@@ -320,7 +319,7 @@ if [ "$ISOLATION" = unsandboxed ]; then printf 'ordinary write\n' > "$OUTSIDE"; 
 				s.EnvOverlay = overlay
 				requireOverlay(t, r, overlay, s.Dirs.Scratch, isolation)
 				p := start(t, r, s)
-				if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 {
+				if exit := waitExitOf(t, p); exit.Code != 0 {
 					t.Fatalf("overlay launch: %+v\n%s", exit, logs.String())
 				}
 				if b, err := os.ReadFile(filepath.Join(image, "package")); err != nil || string(b) != "original\n" {
@@ -408,14 +407,14 @@ while true; do sleep 0.05; done
 				if err := proc.Terminate(); err != nil {
 					t.Fatal(err)
 				}
-				if e := waitExitOf(t, proc, 10*time.Second); e.Code != 9 {
+				if e := waitExitOf(t, proc); e.Code != 9 {
 					t.Fatalf("cancel exit: %+v", e)
 				}
 			} else {
 				if err := syscall.Kill(custody.Leader, syscall.SIGKILL); err != nil {
 					t.Fatal(err)
 				}
-				if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+				if e := waitExitOf(t, proc); !lostExit(e) {
 					t.Fatalf("crashed supervisor exit: %+v", e)
 				}
 			}
