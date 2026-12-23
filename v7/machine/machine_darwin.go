@@ -238,6 +238,15 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		return err
 	}
 	_, _ = run(ctx, "/bin/launchctl", "bootout", "system/"+label) // not loaded is fine
+	// bootout returns while a running check is still stopping.
+	if err := eventually(ctx, func() error {
+		if _, err := run(ctx, "/bin/launchctl", "print", "system/"+label); err == nil {
+			return errors.New("the previous machine check is still stopping")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	_, err = run(ctx, "/bin/launchctl", "bootstrap", "system", daemonPlist)
 	return err
 }
@@ -266,9 +275,12 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 		}
 	}
 	// The first check after a start can run before the automatic login.
-	for deadline := time.Now().Add(time.Minute); !m.signedIn(ctx) && time.Now().Before(deadline); {
-		pause(ctx)
-	}
+	_ = eventually(ctx, func() error {
+		if !m.signedIn(ctx) {
+			return errors.New("not signed in")
+		}
+		return nil
+	})
 	findings := Reconcile(ctx, m.items(ctx))
 	data, err := json.Marshal(Status{At: time.Now(), Version: version, Findings: findings})
 	if err != nil {
@@ -339,13 +351,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			if _, err := run(ctx, "/usr/sbin/networksetup", "-setairportpower", device, "on"); err != nil {
 				return err
 			}
-			for ctx.Err() == nil { // joining takes a few seconds
-				pause(ctx)
-				if err = checkWiFi(ctx); err == nil || time.Since(started) > time.Minute {
-					break
-				}
-			}
-			return err
+			return eventually(ctx, func() error { return checkWiFi(ctx) })
 		}},
 		service("Remote Login", "com.openssh.sshd", "/System/Library/LaunchDaemons/ssh.plist", "22"),
 		service("Screen Sharing", "com.apple.screensharing", "/System/Library/LaunchDaemons/com.apple.screensharing.plist", "5900"),
@@ -398,8 +404,6 @@ func jobAccounts(context.Context) error {
 	}
 	return nil
 }
-
-var started = time.Now()
 
 // power keeps a Mac with no display awake and brings it back after an
 // outage. autorestartatconnect is left out: turning it on turns
@@ -481,18 +485,21 @@ func checkWiFi(ctx context.Context) error {
 }
 
 func service(name, id, plist, port string) Item {
-	return Item{Name: name, Check: func(ctx context.Context) error {
+	answers := func(ctx context.Context) error {
 		c, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", "127.0.0.1:"+port)
 		if err == nil {
 			c.Close()
 		}
 		return err
-	}, Repair: func(ctx context.Context) error {
+	}
+	return Item{Name: name, Check: answers, Repair: func(ctx context.Context) error {
 		if _, err := run(ctx, "/bin/launchctl", "enable", "system/"+id); err != nil {
 			return err
 		}
-		_, err := run(ctx, "/bin/launchctl", "bootstrap", "system", plist)
-		return err
+		if _, err := run(ctx, "/bin/launchctl", "bootstrap", "system", plist); err != nil {
+			return err
+		}
+		return eventually(ctx, func() error { return answers(ctx) })
 	}, Person: "Turn on " + name + " in System Settings > General > Sharing", Pane: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"}
 }
 
@@ -842,10 +849,20 @@ func (m *mac) asUser(ctx context.Context, name string, args ...string) (string, 
 	return run(ctx, "/usr/bin/sudo", append([]string{"-n", "-H", "-u", m.User, name}, args...)...)
 }
 
-func pause(ctx context.Context) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
+// eventually gives macOS up to a minute to finish something it has started.
+func eventually(ctx context.Context, done func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for {
+		err := done()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
