@@ -235,8 +235,8 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
-	if l.From != "" && (v.Network || v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed" || v.UsesIsolatedImages() || v.UsesWheelImages()) {
-		return false // the guest has no network, and layered images can't follow yet
+	if l.From != "" && (v.Network || v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // the guest has no network
 	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
@@ -884,6 +884,9 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
+	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
 	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))

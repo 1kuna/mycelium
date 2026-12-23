@@ -667,6 +667,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	Lent                    bool                   // read in place by a guest elsewhere, which keeps its own writes
 	SharedHost              bool                   // also lower the priority of staging and view helpers
 	DiskWeight              int                    // Linux I/O share of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views

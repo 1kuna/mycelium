@@ -187,7 +187,7 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out bytes.Buffer
-	act, err := d.Envs.Prepare(r.Context(), contract.EnvRequest{Recipe: q.Recipe, Target: q.Target, Isolation: q.Isolation, CacheOnly: q.CacheOnly, SharedHost: true, Logs: &out})
+	act, err := d.Envs.Prepare(r.Context(), contract.EnvRequest{Recipe: q.Recipe, Target: q.Target, Isolation: q.Isolation, CacheOnly: q.CacheOnly, SharedHost: true, Lent: true, Logs: &out})
 	p := prepared{Key: act.Key, Dir: act.Dir, Env: act.Env, Log: out.String()}
 	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
 		act.CloseViews()
