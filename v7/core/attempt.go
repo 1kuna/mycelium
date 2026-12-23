@@ -314,6 +314,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.YieldTo = yieldedTo(a)
 		}
 		detail := causeText(cause)
+		if cause != nil && cause.Code == contract.CauseContactLost {
+			j.Cause, detail = cause, cmp.Or(cause.Reason, detail)
+		}
 		if !q.legacyPlacement && cause == nil && a.Stop != nil {
 			detail = "stop: " + string(a.Stop.Cause)
 		}

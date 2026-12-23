@@ -1811,6 +1811,9 @@ func TestPlannedLaunchRefusalDoesNotChargeTheJob(t *testing.T) {
 		if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
 		}
+		if got := e.job(j.ID); code == contract.CauseContactLost && (got.ExecutionCause == nil || got.ExecutionCause.Code != code) {
+			t.Fatalf("the job doesn't say why it went back: %+v", got.ExecutionCause)
+		}
 	}
 	// The launcher found contact lost after the start was reported.
 	r := e.start("m1", "s1")

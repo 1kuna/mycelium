@@ -791,8 +791,18 @@ func TestCheckJobOutOfContact(t *testing.T) {
 }
 
 func TestCheckJobLosesContactInHandoff(t *testing.T) {
-	t.Run("recording", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{silentIn: "check"}, "setup") })
-	t.Run("launching", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{lateAt: "check"}, "setup,check") })
+	for _, tc := range []struct {
+		name     string
+		runner   admissionRunner
+		released string
+	}{
+		{"recording setup", admissionRunner{silentIn: "setup"}, ""},
+		{"launching setup", admissionRunner{lateAt: "setup"}, "setup"},
+		{"recording check", admissionRunner{silentIn: "check"}, "setup"},
+		{"launching check", admissionRunner{lateAt: "check"}, "setup,check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testCheckJobLosesContact(t, tc.runner, tc.released) })
+	}
 }
 
 func testCheckJobLosesContact(t *testing.T, runner admissionRunner, released string) {
