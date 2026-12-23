@@ -116,6 +116,16 @@ next one, resuming at the same byte offset. Bytes are verified by SHA-256
 before the file appears; a holder whose bytes fail is not used again for
 that file.
 
+Only the bytes a machine lacks cross the network. The source lists the
+file's content-defined chunks as it reads it, the worker copies the chunks
+its cached files already hold, checking each one, and requests the ranges
+between them. A new version of a source or dependency archive therefore
+moves little more than what changed. Bodies cross as zstd in both
+directions, which passes data that doesn't shrink through unchanged. Chunk
+lists are derived data: cache and queue still hold only whole files, and the
+whole file's SHA-256 decides. If it fails, the download starts again and
+reads every byte.
+
 On v8 workers, staging an individual cached file or retaining it for
 the queue checks its full SHA-256 again, including after restart. Jobs
 on one worker share a download on a miss. If a file is damaged, the
@@ -131,7 +141,8 @@ machines and workers installed with `--storage-role no-retained-data` serve
 no peers but still report what they move.
 
 `myce file holdings` prints the index and, since the queue started, the
-bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
+bytes each path moved (queue, peer, NAS, model hub), the file bytes that
+chunks and compression kept off the wire (`avoided_bytes`), bytes served to peers,
 the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS

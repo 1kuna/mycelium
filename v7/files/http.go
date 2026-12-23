@@ -36,6 +36,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(contract.RouteEnvironmentImagePut, s.serveEnvironmentImage)
 	mux.HandleFunc(contract.RouteEnvironmentImage, s.serveEnvironmentImage)
 	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
+	mux.HandleFunc(contract.RouteBlobChunks, s.serveBlobChunks)
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
@@ -143,7 +144,22 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+	serveFile(w, r, f, info.Size(), &s.index.served)
+}
+
+// serveBlobChunks lists the chunks of a file the store itself holds. A
+// reader without the list fetches the file whole, by the route that answers
+// for expired, cold and handed-off files.
+func (s *Store) serveBlobChunks(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	if validSHA(sha) {
+		if f, _, _, _ := s.openLocal(sha, -1); f != nil {
+			defer f.Close()
+			serveChunks(w, f)
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "file_unknown", "this store holds no such file")
 }
 
 func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
@@ -223,7 +239,7 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
-			for _, name := range []string{"Authorization", "Range", "If-Range"} {
+			for _, name := range []string{"Authorization", "Range", "If-Range", acceptHeader} {
 				if v := r.Header.Get(name); v != "" {
 					req.Header.Set(name, v)
 				}
@@ -236,7 +252,7 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 				res.Body.Close()
 				continue
 			}
-			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control"} {
+			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control", encodingHeader} {
 				if v := res.Header.Get(name); v != "" {
 					w.Header().Set(name, v)
 				}
@@ -427,6 +443,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	w.Header().Set(joinUpload, "1")
+	w.Header().Set(acceptHeader, encodingZstd) // the PATCH body may be compressed
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
 	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
@@ -480,8 +497,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	if st.Offset < st.Size {
-		before := st.Offset
-		body := io.Reader(r.Body)
+		body := io.Reader(countReader{r.Body, &s.index.received})
 		if r.Header.Get(joinUpload) == "1" {
 			// A joiner doesn't cancel this request. Retire an abandoned
 			// sender on read inactivity, never on total transfer time.
@@ -489,6 +505,12 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			defer stop()
 			ctx, body = watched, &ticker{r: body, tick: tick}
 		}
+		body, closeBody, err := original(body, r.Header)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		defer closeBody()
 		// A takeover has to wake a blocked body read. Join the interrupt
 		// before writing headers, even when the last bytes arrived in time.
 		cut := make(chan struct{})
@@ -505,7 +527,6 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 				w.Header().Set("Connection", "close")
 			}
 		}
-		s.index.received.Add(st.Offset - before)
 		if err != nil {
 			writeFailure(w, err)
 			return

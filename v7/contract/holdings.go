@@ -85,13 +85,14 @@ type Moved struct {
 	NAS         int64 `json:"nas_bytes"`
 	Hub         int64 `json:"hub_bytes"`
 	Served      int64 `json:"served_bytes"`
+	Avoided     int64 `json:"avoided_bytes"` // file bytes delivered without crossing the wire: cached chunks and compression
 	CacheHits   int64 `json:"cache_hits"`
 	CacheMisses int64 `json:"cache_misses"`
 }
 
 // Add sums two counts.
 func (m Moved) Add(o Moved) Moved {
-	return Moved{m.Queue + o.Queue, m.Peer + o.Peer, m.NAS + o.NAS, m.Hub + o.Hub, m.Served + o.Served,
+	return Moved{m.Queue + o.Queue, m.Peer + o.Peer, m.NAS + o.NAS, m.Hub + o.Hub, m.Served + o.Served, m.Avoided + o.Avoided,
 		m.CacheHits + o.CacheHits, m.CacheMisses + o.CacheMisses}
 }
 

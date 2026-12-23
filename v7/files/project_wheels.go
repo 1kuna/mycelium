@@ -141,5 +141,5 @@ func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, p
 }
 
 func (t *transfer) GetProjectWheel(ctx context.Context, project string, ref contract.FileRef, dest string) error {
-	return t.get(ctx, projectWheelURL(project, ref.SHA256), ref, dest, false)
+	return t.get(ctx, projectWheelURL(project, ref.SHA256), ref, dest, false, nil)
 }

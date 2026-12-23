@@ -49,6 +49,7 @@ type Stager struct {
 	sweep   contract.Sweeper
 	hub     hub
 	moved   *meter
+	chunks  *chunkIndex // parts of cached files a download can reuse
 	link    func(string, string) error
 
 	evictions atomic.Uint64
@@ -79,12 +80,12 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	moved := meterOf(t)
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved, link: os.Link,
+	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved, link: os.Link, chunks: newChunkIndex(cacheRoot),
 		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
 	}
-	for _, d := range []string{"files", "trees", "uses", "tmp"} {
+	for _, d := range []string{"files", "trees", "uses", "tmp", "chunks"} {
 		os.MkdirAll(filepath.Join(cacheRoot, d), 0o755)
 	}
 	if s != nil {
@@ -107,7 +108,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
 		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
-			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*semaphore.Weighted{}}
+			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, chunks: s.chunks, locks: map[string]*semaphore.Weighted{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
 				return contract.Staged{}, err
@@ -431,7 +432,12 @@ func openNAS(root, rel string) (*os.File, error) {
 
 func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(string) error {
 	return func(dest string) error {
-		err := s.t.Get(ctx, ref, dest)
+		var err error
+		if t, ok := s.t.(*transfer); ok {
+			err = t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, s.chunks)
+		} else {
+			err = s.t.Get(ctx, ref, dest)
+		}
 		var api *contract.APIError
 		switch {
 		case errors.As(err, &api) && api.Status == http.StatusGone:
@@ -687,6 +693,9 @@ func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path str
 	}
 	if err := os.Chmod(tmp, 0o444); err != nil {
 		return err
+	}
+	if !s.private {
+		s.chunks.add(ctx, ref.SHA256, tmp)
 	}
 	return os.Rename(tmp, path)
 }
@@ -950,6 +959,9 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	}
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return err
+	}
+	if kind == "files" {
+		s.chunks.remove(name)
 	}
 	s.evictions.Add(1)
 	return os.RemoveAll(s.usesDir(key))

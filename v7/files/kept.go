@@ -299,5 +299,6 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.Fi
 	if err := os.Rename(tmp, path); err != nil {
 		return contract.FileRef{}
 	}
+	s.chunks.add(ctx, ref.SHA256, path)
 	return ref
 }

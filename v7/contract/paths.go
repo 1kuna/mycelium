@@ -32,10 +32,11 @@ const (
 	RouteExtensionGet = "GET /api/extensions/{digest}"
 	RouteExtensions   = "GET /api/extensions" // -> []Extension, files left out
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
-	RouteUploads      = "/api/files/uploads/"          // tus 1.0: POST create, HEAD offset, PATCH append
-	RouteBlob         = "GET /api/files/blobs/{hash}"  // also HEAD; ETag "\"sha256\"", Content-Length exact
-	RouteInputClaim   = "POST /api/files/input-claims" // {project,class,file} -> {id,...}; any claim is good
-	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
+	RouteUploads      = "/api/files/uploads/"                // tus 1.0: POST create, HEAD offset, PATCH append
+	RouteBlob         = "GET /api/files/blobs/{hash}"        // also HEAD; ETag "\"sha256\"", Content-Length exact
+	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks in order: 32-byte SHA-256, 4-byte big-endian length
+	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
+	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
 	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers

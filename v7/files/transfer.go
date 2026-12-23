@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -354,6 +355,7 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return -1, err
 	}
 	placed := res.Header.Get(verifiedHead) == ref.SHA256
+	compress := res.Header.Get(acceptHeader) == encodingZstd
 	join := res.Header.Get(joinUpload) == "1"
 	done()
 	if placed {
@@ -388,7 +390,14 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 			tus["Expect"] = "100-continue"
 		}
 	}
-	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, length-offset), length-offset, tus)
+	body, size := io.Reader(io.NewSectionReader(f, offset, length-offset)), length-offset
+	if compress && size > 0 {
+		if body, err = newCompressed(body); err != nil {
+			return offset, err
+		}
+		size, tus[encodingHeader] = -1, encodingZstd
+	}
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, body, size, tus)
 	if err != nil {
 		return offset, err
 	}
@@ -443,7 +452,7 @@ func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (b
 // else the queue, resuming a partial download with Range from whichever
 // source comes next, and verifying size and SHA-256 before dest appears.
 func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
-	return t.get(ctx, blobsPath+ref.SHA256, ref, dest, true)
+	return t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, nil)
 }
 
 // sources is one download's view of who holds its bytes.
@@ -454,7 +463,7 @@ type sources struct {
 	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
-func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool) error {
+func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool, cache *chunkIndex) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
@@ -478,7 +487,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used)
+		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used, cache)
 		_, local := CauseOf(err)
 		// Sync even a prefix we intend to resume after a transport error.
 		// Reopening the file can lose evidence of a writeback failure.
@@ -516,7 +525,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			if restarted || ctx.Err() != nil {
 				return err
 			}
-			restarted = true
+			restarted, cache = true, nil // the second try reads every byte
 			continue
 		}
 		if ctx.Err() != nil {
@@ -640,10 +649,13 @@ func (t *transfer) pinned(pin string) *http.Client {
 	return hc.(*http.Client)
 }
 
-// fetch appends the rest of the blob to f and reports whether any byte
-// arrived. File failures carry a cause so get can discard the partial.
+// fetch appends the rest of the blob to f and reports whether it got any
+// further. Chunks the cache holds are copied from it, and each run of bytes
+// between them is one range request. Without a cache or a chunk list the
+// whole rest is one run. File failures carry a cause so get can discard the
+// partial.
 func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
-	f *os.File, used map[string]string) (bool, error) {
+	f *os.File, used map[string]string, cache *chunkIndex) (got bool, err error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, fail("input_staging", "io_error", "", err)
@@ -655,47 +667,146 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if offset == ref.SizeBytes {
 		return false, nil
 	}
-	headers := map[string]string{}
-	if offset > 0 {
-		headers["Range"] = "bytes=" + strconv.FormatInt(offset, 10) + "-"
+	if offset == 0 {
+		clear(used) // a fresh file
 	}
 	if src.peer != nil {
 		p = &pace{} // a peer's pace is its own
 	}
-	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, headers)
-	if err != nil {
-		return false, err
-	}
-	defer done()
-	switch {
-	case res.StatusCode == http.StatusPartialContent && offset > 0:
-	case res.StatusCode == http.StatusOK:
-		offset = 0
-	default:
-		return false, apiError(res)
-	}
-	if etag := res.Header.Get("ETag"); etag != "" && etag != `"`+ref.SHA256+`"` {
-		return false, ErrIntegrity
-	}
 	if err := f.Truncate(offset); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
-	}
-	if offset == 0 {
-		clear(used) // fresh file or a server that ignored Range
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := io.Copy(downloadWriter{t, f, newDrain(f, offset)}, io.LimitReader(res.Body, ref.SizeBytes-offset))
-	if src.peer != nil {
-		if n > 0 {
-			used[src.peer.URL] = src.peer.Machine
+	ctx, stop := context.WithCancel(ctx)
+	defer stop() // ends the chunk list's request with this attempt
+	list := t.chunkList(ctx, src, ref, cache)
+	out := downloadWriter{t, f, newDrain(f, offset)}
+	var listed int64 // where the chunks read from the list end
+	for offset < ref.SizeBytes {
+		// Take the missing bytes the list has named so far. It is cut much
+		// faster than they arrive, so runs grow to fill the link.
+		end, held := offset, []byte(nil)
+	run:
+		for held == nil && end < ref.SizeBytes {
+			var c chunk
+			var ok bool
+			if end == offset {
+				c, ok = <-list
+			} else {
+				select {
+				case c, ok = <-list:
+				default:
+					break run
+				}
+			}
+			start := listed
+			if listed += c.size; !ok || listed > ref.SizeBytes {
+				list, end = nil, ref.SizeBytes // no list from here on
+				break
+			}
+			if listed <= offset {
+				continue // before a resumed download's offset
+			}
+			if start == end {
+				held = cache.read(c)
+			}
+			if held == nil {
+				end = listed
+			}
 		}
-		t.moved.peer.Add(n)
-	} else {
-		t.moved.queue.Add(n)
+		if src.peer != nil {
+			used[src.peer.URL] = src.peer.Machine // for its bytes or its list
+		}
+		if end > offset {
+			n, err := t.fetchRange(ctx, p, src, endpoint, ref, out, offset, end)
+			got, offset = got || n > 0, offset+n
+			if err != nil {
+				return got, err
+			}
+		}
+		if held != nil {
+			if _, err := out.Write(held); err != nil {
+				return got, err
+			}
+			t.moved.avoided.Add(int64(len(held)))
+			got, offset = true, offset+int64(len(held))
+		}
 	}
-	return n > 0, err
+	return got, nil
+}
+
+// chunkList streams the file's chunks from src while the caller fetches. It
+// ends early when src can't list them or there is nothing to reuse.
+func (t *transfer) chunkList(ctx context.Context, src source, ref contract.FileRef, cache *chunkIndex) <-chan chunk {
+	if cache == nil || ref.SizeBytes <= minChunk || !cache.ready() {
+		none := make(chan chunk)
+		close(none)
+		return none
+	}
+	list := make(chan chunk, ref.SizeBytes/minChunk+1)
+	go func() {
+		defer close(list)
+		res, done, err := t.doAt(ctx, src, &pace{}, http.MethodGet, blobsPath+ref.SHA256+"/chunks", nil, 0, nil)
+		if err != nil {
+			return
+		}
+		defer done()
+		if res.StatusCode != http.StatusOK {
+			return
+		}
+		for {
+			c, err := readChunk(res.Body)
+			if err != nil {
+				return
+			}
+			select {
+			case list <- c:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return list
+}
+
+// fetchRange appends bytes [start, end) of the blob to out and returns how
+// many arrived.
+func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
+	out io.Writer, start, end int64) (int64, error) {
+	headers, status := map[string]string{acceptHeader: encodingZstd}, http.StatusOK
+	if end-start < ref.SizeBytes {
+		headers["Range"], status = fmt.Sprintf("bytes=%d-%d", start, end-1), http.StatusPartialContent
+	}
+	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, headers)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	if res.StatusCode >= 300 {
+		return 0, apiError(res)
+	}
+	if etag := res.Header.Get("ETag"); res.StatusCode != status || etag != "" && etag != `"`+ref.SHA256+`"` {
+		return 0, ErrIntegrity
+	}
+	wire := &t.moved.queue
+	if src.peer != nil {
+		wire = &t.moved.peer
+	}
+	var moved atomic.Int64
+	body, closeBody, err := original(countReader{res.Body, &moved}, res.Header)
+	if err != nil {
+		return 0, err
+	}
+	defer closeBody()
+	n, err := io.Copy(out, io.LimitReader(body, end-start))
+	wire.Add(moved.Load())
+	t.moved.avoided.Add(max(0, n-moved.Load()))
+	if err == nil && n < end-start {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // Mark destination failures at the write boundary. io.Copy also returns
