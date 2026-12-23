@@ -1719,7 +1719,7 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 	if bound.FitsControl() {
 		return nil
 	}
-	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, ProductionDisk: r.ProductionDisk, Tools: r.Tools, Recipe: r.Recipe}
 	if details.Recipe != nil {
 		details.PolicyRevision = base.planPolicyRevision
 		details.ParityGeneration = base.parityGeneration
@@ -1733,7 +1733,7 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 	}
 	version := contract.VersionOf(data)
 	bound.ReleasePreparations = nil
-	bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil
+	bound.DiskNeed, bound.ProductionDisk, bound.Tools, bound.Recipe = nil, nil, nil, nil
 	bound.Details = &version
 	if !bound.FitsControl() {
 		return command.ErrLimit

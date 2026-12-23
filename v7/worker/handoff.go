@@ -354,7 +354,7 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 			return false
 		}
 		reply.ReleasePreparations = d.ReleasePreparations
-		reply.DiskNeed, reply.Recipe = d.DiskNeed, d.Recipe
+		reply.DiskNeed, reply.ProductionDisk, reply.Recipe = d.DiskNeed, d.ProductionDisk, d.Recipe
 		reply.Tools = append(reply.Tools, d.Tools...)
 		return true
 	}

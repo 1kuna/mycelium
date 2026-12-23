@@ -135,7 +135,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
-	r.writes = writesOf(j.v, v, m.v, nil, 0)
+	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Need)
 	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
 	return r, lane, pending
 }
@@ -516,8 +516,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			return say(contract.ReasonLaunchFailure, nil, f.Detail)
 		}
 	}
-	if t, ok := j.DiskRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
-		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
+	if why := r.refuses(j); why != "" {
+		return say(contract.ReasonDiskHeadroom, nil, why)
 	}
 	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
 		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)

@@ -203,7 +203,9 @@ type worker struct {
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
+	diskAsked         time.Time         // last sweep for diskNeed
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
+	productionDisk    map[string]uint64 // the same for waiting production
 	prefetchEvictions uint64
 	prefetchHint      string // coalesce an uninterrupted series of successful hints
 	prefetchActive    string // may still be finishing after a hint was withdrawn
@@ -504,20 +506,27 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim = true
 		}
 		w.mu.Lock()
-		disk, need := w.sample.Disk, w.diskNeed
+		disk, need, production := w.sample.Disk, w.diskNeed, w.productionDisk
 		idlePackages := w.noRetainedData && len(w.attempts) == 0 && len(w.preparations) == 0 && len(w.buildCleanup) == 0
 		if w.noRetainedData {
 			trim, all = true, true
 		}
 		w.mu.Unlock()
-		sweep := func(path string, bytes uint64) {
+		sweep := func(ctx context.Context, path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
 			if len(vol.Roots) > 0 {
-				sweep(vol.Roots[0], need[vol.ID])
+				// The floor comes first: a request that can't be met evicts nothing.
+				sweep(ctx, vol.Roots[0], 0)
+				if bytes := production[vol.ID]; bytes > 0 {
+					sweep(ctx, vol.Roots[0], bytes)
+				}
+				if bytes := need[vol.ID]; bytes > 0 {
+					sweep(files.WithSpare(ctx), vol.Roots[0], bytes)
+				}
 			}
 		}
 		// The sampler may be late or miss one root. Restore room at
@@ -526,7 +535,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
 				return slices.Contains(vol.Roots, root)
 			}) {
-				sweep(root, 0)
+				sweep(ctx, root, 0)
 			}
 		}
 		if trim {
@@ -1142,7 +1151,7 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	if detailsReady {
-		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
+		w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
 		w.answerTools(reply.Tools)
 	}
 	if canPrefetch {
@@ -1270,7 +1279,7 @@ func (w *worker) lend() bool {
 
 // requestDisk runs after the queue has supplied current cache custody. A
 // stable shortage does not rescan the caches on every check-in.
-func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
+func (w *worker) requestDisk(volumes []contract.DiskVolume, need, production map[string]uint64) {
 	for _, vol := range volumes {
 		if vol.RoomBytes == 0 {
 			if need == nil {
@@ -1282,10 +1291,15 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 		}
 	}
 	w.mu.Lock()
-	same := maps.Equal(w.diskNeed, need)
-	w.diskNeed = need
+	// Files that were in use at the last sweep may be idle by now.
+	now := w.clock.Now()
+	due := !maps.Equal(w.diskNeed, need) || !maps.Equal(w.productionDisk, production) || !now.Before(w.diskAsked.Add(time.Minute))
+	if due {
+		w.diskAsked = now
+	}
+	w.diskNeed, w.productionDisk = need, production
 	w.mu.Unlock()
-	if !same && len(need) > 0 {
+	if due && len(need)+len(production) > 0 {
 		select {
 		case w.diskWake <- struct{}{}:
 		default:
