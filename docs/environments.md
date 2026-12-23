@@ -93,7 +93,10 @@ platform tags. The factor covers downloading, unpacking and building.
 When `uv.lock` supplies no usable sizes, staging starts with 1 GiB.
 Admission reserves room above the disk floor for the build volume and a
 verified copy of the same size. Only the host's room above its floor, or
-its storage reservation, bounds them.
+its storage reservation, bounds them. The build also compiles the image's Python
+files, so jobs don't compile their imports at every start. If the compiled
+files don't fit in the reserved copy, the image is published without them
+and the next build reserves more.
 The worker holds that room until the build and its staging cleanup finish,
 so competing admissions share the same disk budget.
 Status gives the required and available bytes when the build is waiting for

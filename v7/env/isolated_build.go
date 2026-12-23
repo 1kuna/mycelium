@@ -597,12 +597,16 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// without bytecode is compiled again at every start. The recorded path is
 	// neutral: Python replaces it on import, and the files can be shared and
 	// moved. A checked hash still notices a source file the attempt edits.
-	// Packages ship templates that do not compile, which is not a failure.
+	// Packages ship templates that do not compile, and an image works without
+	// bytecode, so only a build that has to stop returns here.
 	phase("compile")
 	python := filepath.Join(image, "venv", "bin", "python")
 	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-m", "compileall", "-qq", "-j", "0",
-		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil && !IsInstallerExit(err) {
-		return marker{}, err
+		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
+			return marker{}, err
+		}
+		fmt.Fprintf(logs, "environment %s: some files have no bytecode\n", short(r.Key))
 	}
 	phase("verify")
 	free, _, err := localfs.Usage(volume)
@@ -652,6 +656,16 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, err
 	}
+	needed := copyBytes
+	if copyBytes > staging {
+		// Bytecode is not worth another build. The next one has room for it.
+		if err := dropBytecode(image); err != nil {
+			return marker{}, err
+		}
+		if copyBytes, imageBytes, err = isolatedPublishBytes(ctx, image, relocated); err != nil {
+			return marker{}, err
+		}
+	}
 	m.Bytes = imageBytes
 	if copyBytes > staging {
 		// The completed image gives the exact copy requirement, regardless
@@ -695,7 +709,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	// Keep learned headroom for transient installer files on future rebuilds.
-	c.recordBytes(r.Key, max(measured, copyBytes, used+used/8))
+	c.recordBytes(r.Key, max(measured, needed, used+used/8))
 	return m, nil
 }
 
@@ -826,6 +840,16 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 		return nil
 	})
 	return reservation, payload, err
+}
+
+// dropBytecode removes compiled files, which Python remakes in memory.
+func dropBytecode(image string) error {
+	return filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() && strings.HasSuffix(name, ".pyc") && filepath.Base(filepath.Dir(name)) == "__pycache__" {
+			err = os.Remove(name)
+		}
+		return err
+	})
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

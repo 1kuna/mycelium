@@ -584,6 +584,36 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	}
 }
 
+// Bytecode is optional: an image that fits without it is published, and the
+// next build reserves room for both.
+func TestBytecodeNeverForcesAnotherBuild(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	c := newCacheAt(t.TempDir(), nil, &stepRunner{install: func(spec contract.ProcessSpec) error {
+		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+		site := filepath.Join(venv, "lib", "python3.12", "site-packages")
+		if !slices.Contains(spec.Command, "compileall") {
+			mustWrite(t, filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			mustWrite(t, filepath.Join(venv, "bin", "python"), nil, 0700)
+			return os.MkdirAll(site, 0700)
+		}
+		for i := range 8000 { // a block each, more than the volume in all
+			mustWrite(t, filepath.Join(site, "__pycache__", fmt.Sprint(i, ".pyc")), nil, 0600)
+		}
+		return nil
+	}}, nil)
+	c.fixedStaging = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	r.Key = isolatedImageKey(r, "fixture")
+	if _, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(filepath.Join(c.envDir(r.Key), "venv", "lib", "python3.12", "site-packages", "__pycache__"))
+	if err != nil || len(left) != 0 || c.measuredBytes(r.Key) <= c.fixedStaging {
+		t.Fatalf("published %d compiled files, learned %d bytes, %v", len(left), c.measuredBytes(r.Key), err)
+	}
+}
+
 func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
