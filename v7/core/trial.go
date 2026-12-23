@@ -23,7 +23,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || src.Trial != nil || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
+	if w.replicated() || src == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
 		return
 	}
 	v := variants[st.Variant]
@@ -58,9 +58,6 @@ func trialSpec(src *store.Job, v contract.Variant) contract.Spec {
 	s := src.Spec
 	s.Name = cmp.Or(s.Name, "job") + " (check on " + v.Target.Platform + ")"
 	s.SubmissionKey, s.Supersedes, s.After, s.FanOut, s.Deadline, s.StartBy, s.StartWindow, s.GiveUpAt = "", "", nil, nil, nil, nil, "", nil
-	if s.Class == "production" {
-		s.WorkerData = contract.WorkerDataEphemeral // nothing of a customer's stays on the borrowed machine
-	}
 	s.Class, s.JobPriority, s.Preemptible, s.Resumable = "", "low", true, false
 	s.KeepOnFailure = nil
 	if d := src.Dependency; d != nil && len(d.Files) > 0 {
@@ -140,12 +137,13 @@ func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant st
 }
 
 // withdrawForm sends back every job of the kind still running in a form that
-// has just been shown wrong. They run again as written.
+// has just been shown wrong. They run again as written. Production never runs
+// in a form that needs checking, so none of it is ever here to stop.
 func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 	q := w.q
 	for _, a := range q.attempts {
 		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
-		if j == nil || j.Trial != nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
 			variants[a.Variant].Form == nil || contract.VariantKey(variants[a.Variant]) != variant || q.program(j) != program {
 			continue
 		}

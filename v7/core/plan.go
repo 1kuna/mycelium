@@ -488,9 +488,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
-	if slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool { return v.Form != nil }) {
-		v.Program = q.program(j)
-	}
+	v.Program = q.program(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
 	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo

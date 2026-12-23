@@ -164,6 +164,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
+		if !w.replicated() {
+			o.Program = q.program(j)
+		}
 	}
 	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
 		// The wait costs no retry, but a kernel kill is evidence for R5.

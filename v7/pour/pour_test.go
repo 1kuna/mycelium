@@ -997,6 +997,64 @@ func BenchmarkPlan(b *testing.B) {
 	}
 }
 
+// A job nobody has measured takes what others of its kind have needed. A
+// program rebuilt for another GPU is not tried where that does not fit, and
+// production never runs in one, shown or not.
+func TestAKindSizesItsNextJob(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		mac    uint64
+		stated uint64
+		class  string
+		shown  bool
+		wants  string
+	}{
+		{"fits", 64, 0, "experiment", false, "trial"},
+		{"more than the machine has", 16, 0, "experiment", false, ""},
+		{"more than was stated", 16, 4, "experiment", false, ""},
+		{"shown, more than the machine has", 16, 4, "experiment", true, ""},
+		{"shown", 64, 4, "experiment", true, "start"},
+		{"production, unproven", 64, 4, "production", false, ""},
+		{"production, shown", 64, 4, "production", true, ""},
+	} {
+		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 24)), box("mac", 8, c.mac, "darwin", gpu("metal:0", "metal", c.mac)))
+		mac := &w.machines[1]
+		mac.Inventory.Forms, mac.Inventory.Kind.MemoryLayout, mac.Inventory.Devices[0].Unified = []string{contract.FormGPU}, "unified", true
+		mac.Sample.Pools = mac.Sample.Pools[:1]
+		w.submit(onGPU(work("busy", time.Hour, 1, 4, "linux"), "cuda", 20))
+		w.jobs["busy"].v.Class, w.jobs["busy"].v.Variants[0].Exclusive = "production", true
+		w.step(t, time.Minute)
+		j := onGPU(work("next", time.Hour, 2, 6, "linux"), "cuda", 18)
+		j.v.Class, j.v.Variants[0].FirstRunHost = c.class, c.stated*gb
+		rebuilt := j.v.Variants[0]
+		rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
+		rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		j.v.Variants, j.run = append(j.v.Variants, rebuilt), append(j.run, time.Hour)
+		w.submit(j)
+		s := w.snapshot()
+		for k, e := range s.Jobs[1].Estimates {
+			if e.Samples = 3; k.Variant == 0 {
+				e.KindHost, e.KindCard = 6*gb, 18*gb
+			}
+			e.Shown = c.shown && k.Variant == 1
+			s.Jobs[1].Estimates[k] = e
+		}
+		pl, got := New().Plan(s), ""
+		if len(pl.Trials) > 0 {
+			got = "trial"
+		} else if len(pl.Starts) > 0 {
+			got = "start"
+		}
+		if got != c.wants {
+			t.Errorf("%s: got %q, want %q: starts %+v, trials %+v, %+v", c.name, got, c.wants, pl.Starts, pl.Trials, pl.Reasons["next"])
+		}
+		if got != "" && slices.Concat(pl.Starts, pl.Trials)[0].Expected["ram"] < 24*gb {
+			t.Errorf("%s: takes %v, and its kind needs 24 GiB", c.name, slices.Concat(pl.Starts, pl.Trials)[0].Expected)
+		}
+	}
+}
+
 // A job goes where its stated size fits, and is tried in less only when
 // nothing could hold it or the wait is long, and never beside production.
 func TestLessThanStatedIsALastResort(t *testing.T) {

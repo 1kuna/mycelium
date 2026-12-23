@@ -206,7 +206,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		p.sizeLike(r, lane)
 	}
 	r.ram = clamp(r.est.PeakHost)
-	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
+	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; r.est.KindHost > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && clamp(r.est.KindHost) > r.ram) {
+		r.guessed, r.ram = true, clamp(r.est.KindHost) // others of its kind have needed this much
+	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		r.guessed, r.ram = true, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
 		if t := p.typical.ram; t > 0 {
@@ -222,6 +224,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:
+	case rebuiltKind(v) != "":
+		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
 	case r.ram > could:
@@ -261,7 +265,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		total = 0 // it is part of RAM
 	case r.est.CardSource == contract.MemoryCapacity || total == 0:
 		r.guessed = true
-		if total = uint64(p.typical.card[v.Target.Platform]); total == 0 || r.whole {
+		if total = cmp.Or(r.est.KindCard, uint64(p.typical.card[v.Target.Platform])); total == 0 || r.whole {
 			r.rest, total = true, 0
 		}
 	}
@@ -273,6 +277,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if width == 0 {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
+		}
+		if rebuiltKind(v) != "" {
+			return fmt.Sprintf("rebuilt it needs about %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
 		if leastCard > clamp(share) { // one card is less than it can work with
@@ -327,7 +334,7 @@ func (p *pass) sizeLike(r *route, lane contract.ExecutionLane) {
 	measured := func(s contract.MemorySource) bool {
 		return s == contract.MemoryLearned || s == contract.MemorySibling || s == contract.MemoryDoubled
 	}
-	var host, card uint64
+	var host, card, kindHost, kindCard uint64
 	for k, e := range r.j.v.Estimates {
 		if k.Variant >= len(r.j.v.Variants) || r.j.v.Variants[k.Variant].Form != nil {
 			continue
@@ -338,11 +345,13 @@ func (p *pass) sizeLike(r *route, lane contract.ExecutionLane) {
 		if measured(e.CardSource) {
 			card = max(card, e.PeakCard)
 		}
+		kindHost, kindCard = max(kindHost, e.KindHost), max(kindCard, e.KindCard)
 	}
 	unified := lane.Kind.MemoryLayout == "unified"
 	if unified {
-		host = contract.AddBytes(host, card)
+		host, kindHost = contract.AddBytes(host, card), contract.AddBytes(kindHost, kindCard)
 	}
+	r.est.KindHost, r.est.KindCard = max(r.est.KindHost, kindHost), max(r.est.KindCard, kindCard)
 	if host > 0 {
 		r.est.PeakHost, r.est.HostSource = host, contract.MemorySibling
 	}
@@ -403,6 +412,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "it asks for a platform this form does not use", ""
 	case lane.From != "" && j.Class == "production":
 		return "production needs its tools on the machine itself", ""
+	case v.Form != nil && v.Form.Check && j.Class == "production":
+		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
 		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):

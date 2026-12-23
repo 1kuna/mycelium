@@ -10,7 +10,8 @@ type Form struct {
 	From string `json:"from,omitempty"` // what it was written for, e.g. "cuda"
 	// Check marks a form whose program is not the one the author ran. Its
 	// result counts only once Estimate.Shown says this kind of work matched
-	// a known-good result here. Until then it can only run as a trial.
+	// a known-good result here. Until then it can only run as a trial, and
+	// production never runs in it: a later sample may still find it wrong.
 	Check bool `json:"check,omitempty"`
 	// Private runs the attempt with everything it stages, builds and writes
 	// under its own root, deleted when it ends. It is how a job pinned for its

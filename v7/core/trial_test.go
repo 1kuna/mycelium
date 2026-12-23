@@ -92,7 +92,7 @@ func TestFormTrial(t *testing.T) {
 
 	job := func(name string) contract.Job {
 		s := spec("python", name)
-		s.Class, s.Outputs = "production", map[string]string{"out.json": "results"}
+		s.Outputs = map[string]string{"out.json": "results"}
 		return r.queue(t, s)
 	}
 	begin := func(s *station) *contract.Directive {
@@ -116,7 +116,7 @@ func TestFormTrial(t *testing.T) {
 		must(t, r.q.judgeTrials(t.Context()))
 		est := learn.BuildCommitted(r.q.learned, r.q.obs)
 		s := spec("python", work)
-		s.Class, s.Outputs = "production", map[string]string{"out.json": "results"}
+		s.Outputs = map[string]string{"out.json": "results"}
 		vs, _ := formVariants(s, nil)
 		got := est.Estimate(contract.EstimateInput{Work: s.SiblingRecipe()}, vs[1], contract.MachineView{ID: "mac", Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"metal"}}}})
 		return contract.FormResult{Shown: got.Shown, Refused: got.Refused}
@@ -130,8 +130,8 @@ func TestFormTrial(t *testing.T) {
 		check = begin(mac)
 	}
 	if check.Ref.Job == first.ID || check.Launch.Trial != contract.TrialCheck || check.Launch.Variant.Form == nil ||
-		check.Launch.Class != "" || check.Launch.WorkerData != contract.WorkerDataEphemeral {
-		t.Fatalf("the check must be its own private, ordinary-class run: %+v", check)
+		check.Launch.Class != "" {
+		t.Fatalf("the check must be its own ordinary-class run: %+v", check)
 	}
 	mac.report(t, running(check.Ref))
 	done(mac, check.Ref, `{"p": [0.5001]}`, report)
@@ -186,7 +186,7 @@ func TestFormTrial(t *testing.T) {
 	}
 	third := job("a.py")
 	moved := begin(mac)
-	if moved.Ref.Job != third.ID || moved.Launch.Trial != "" || moved.Launch.Class != "production" {
+	if moved.Ref.Job != third.ID || moved.Launch.Trial != "" {
 		t.Fatalf("shown work did not run there: %+v", moved)
 	}
 

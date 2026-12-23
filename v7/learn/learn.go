@@ -197,6 +197,7 @@ type State struct {
 	Routes   map[string]*route              `json:"routes,omitempty"`
 	Windows  map[string]*window             `json:"windows,omitempty"`
 	Siblings map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Kinds    map[string]*window             `json:"kinds,omitempty"`    // program|family|pool -> clean peaks across a kind of work
 	Firsts   map[string][]uint64            `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
 	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
@@ -219,6 +220,9 @@ func (s *State) init() {
 	}
 	if s.Siblings == nil {
 		s.Siblings = map[string]*window{}
+	}
+	if s.Kinds == nil {
+		s.Kinds = map[string]*window{}
 	}
 	if s.Firsts == nil {
 		s.Firsts = map[string][]uint64{}
@@ -272,7 +276,7 @@ func (s *State) Clone() *State {
 			}
 			return o
 		}
-		out.Windows, out.Siblings = cloneWindows(s.Windows), cloneWindows(s.Siblings)
+		out.Windows, out.Siblings, out.Kinds = cloneWindows(s.Windows), cloneWindows(s.Siblings), cloneWindows(s.Kinds)
 		out.Firsts = make(map[string][]uint64, len(s.Firsts))
 		for k, f := range s.Firsts {
 			out.Firsts[k] = slices.Clone(f)
@@ -552,6 +556,19 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	fam := family(o.Variant, layout)
 	for pool, pk := range o.Peaks {
+		if o.Program != "" {
+			// A kill says only that some of the kind need more than this.
+			// The next one starts above it instead of finding out again.
+			w := windowOf(s.Kinds, o.Program, fam, pool)
+			if accepted && pk.Clean {
+				w.addPeak(pk.Bytes)
+				if pk.Bytes >= w.From {
+					w.Raised, w.From = 0, 0
+				}
+			} else if past := max(pk.Bytes, pk.Expected); !accepted && pk.Killed && past > w.From {
+				w.From, w.Raised = past, contract.AddBytes(past, past)
+			}
+		}
 		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
 		switch {
 		case accepted && pk.Clean:
@@ -715,6 +732,12 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
+	if w := e.Kinds[windowKey(input.Program, fam, "ram")]; w != nil && input.Program != "" {
+		out.KindHost = max(w.e(), w.Raised)
+	}
+	if w := e.Kinds[windowKey(input.Program, fam, "card")]; w != nil && input.Program != "" {
+		out.KindCard = max(w.e(), w.Raised)
+	}
 	if w := e.Windows[windowKey(memoryWork, fam, "ram")]; w != nil && out.HostSource == contract.MemoryDoubled {
 		out.HostPast = w.From
 	}

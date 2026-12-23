@@ -381,6 +381,47 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	}
 }
 
+// What jobs of a kind have needed is told apart from what this work has: it
+// follows the largest of them, and a kill raises it for the next one.
+func TestAKindRemembersWhatItNeeded(t *testing.T) {
+	m := machine("a", "fp1")
+	kind := func(runs ...contract.Observation) contract.Estimate {
+		in := workInput("")
+		in.Work, in.MemoryWork, in.Program = "new", "new", "train"
+		return Build(nil, runs, t0.Add(time.Hour)).Estimate(in, cpuVariant, m)
+	}
+	run := func(k int, program contract.WorkKey, bytes uint64, killed bool) contract.Observation {
+		o := obs(k, "a", contract.OutcomeAccepted, time.Hour)
+		o.Program, o.MemoryWork = program, contract.WorkKey("seed"+string(rune('a'+k)))
+		o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: bytes, Clean: !killed, Killed: killed}}
+		if killed {
+			o.Outcome = contract.OutcomeJobFault
+		}
+		return o
+	}
+	none, small, big, other := kind(), run(0, "train", 4*gb, false), run(1, "train", 9*gb, false), run(2, "other", 30*gb, false)
+	dead, after := run(3, "train", 10*gb, true), run(4, "train", 11*gb, false)
+	for _, c := range []struct {
+		name string
+		runs []contract.Observation
+		want uint64
+	}{
+		{"nothing seen", nil, 0},
+		{"another kind", []contract.Observation{other}, 0},
+		{"the largest", []contract.Observation{small, big, small}, 9 * gb},
+		{"after a kill", []contract.Observation{small, dead}, 20 * gb},
+		{"once one got past it", []contract.Observation{small, dead, after}, 11 * gb},
+	} {
+		got := kind(c.runs...)
+		if got.KindHost != c.want {
+			t.Errorf("%s: %d GiB, want %d", c.name, got.KindHost/gb, c.want/gb)
+		}
+		if got.HostSource != none.HostSource {
+			t.Errorf("%s: it counts as this work's own evidence: %s", c.name, got.HostSource)
+		}
+	}
+}
+
 // Record retention folds expired observations into State. Every estimate
 // built from the folded state plus the retained tail equals the estimate
 // from all raw observations, including through a JSON round trip.
