@@ -43,7 +43,7 @@ type machine struct {
 type pool struct {
 	free, cap int64
 	owner     int64 // part of what it could lend that its owner's programs usually take
-	reclaim   int64 // part of free that has to be reclaimed first (unified CUDA)
+	reclaim   int64 // part of free that is file cache its worker can't free (unified CUDA)
 }
 
 type card struct {
@@ -117,7 +117,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
-			reclaim: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
+			reclaim: clamp(pl.OthersCache()), owner: clamp(pl.AdmissionCapacity() - min(pl.AdmissionCapacity(), pl.Ceiling()))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
 		m.tight = m.tight || pl.BlocksStart()
 	}
@@ -519,10 +519,10 @@ func (m *machine) sated(limit string) bool {
 }
 
 // crowdsLaunch protects a CUDA launch on a unified machine: until its command
-// starts, its worker needs RAM that is free at once, not reclaimable.
+// starts, its worker needs RAM that is free at once or that it can free itself.
 func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	ram := m.pools["ram"]
-	if ram.reclaim == 0 || m.free("ram", g)-ram.reclaim >= r.ram {
+	if ram.reclaim == 0 || m.atOnce(g) >= r.ram {
 		return false
 	}
 	for _, c := range m.cards {
@@ -536,6 +536,15 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 		}
 	}
 	return false
+}
+
+// atOnce is the RAM that is free or that the worker can free before a launch.
+func (m *machine) atOnce(g gone) int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return m.free("ram", g) - ram.reclaim
 }
 
 func (m *machine) peers(c *card, g gone) int {
@@ -566,7 +575,6 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		if r.guessed && (c.d.Platform == "xpu" || serves && c.pool != nil) {
 			return false // one that runs out of memory there can take the others with it
 		}
-		ram := m.pools["ram"]
 		// A fault takes everything on the card with it, so sharing has to
 		// gain more than that loses. Production shares until a shared run has
 		// faulted more than runs alone do, and then waits for proof.
@@ -574,7 +582,7 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
 			return false
 		}
-		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.free("ram", g)-ram.reclaim < r.ram {
+		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.atOnce(g) < r.ram {
 			return false
 		}
 	}

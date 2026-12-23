@@ -168,8 +168,9 @@ head, or a paused job and its owner.
 
 - A Mycelium-owned reason also carries `by`, the time it should have cleared,
   derived from measurements: a release grace, the next check-in, a build's
-  expected time, a head's expected start. A reason Mycelium can't bound isn't
-  allowed. It is either a constraint someone else owns, with their next action,
+  expected time, a head's expected start. Waiting for room is the exception: it
+  has no `by` when the room is held by work that never ends by itself, because
+  any time would be made up. No other reason Mycelium can't bound is allowed. It is either a constraint someone else owns, with their next action,
   or a defect.
 - A job says "can't run anywhere" only when every machine rules it out.
   Otherwise its reason is the one on the machine where it is nearest to starting.

@@ -260,6 +260,9 @@ type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
 	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+	// The part of ReclaimableBytes that is the worker's own file cache. The
+	// worker frees what a shared CUDA launch needs of it before the launch.
+	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
@@ -291,6 +294,13 @@ func (p *Pool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// OthersCache is the part of FreeBytes that is file cache the worker cannot
+// give back. Only RAM outside it can be made free at once.
+func (p Pool) OthersCache() uint64 {
+	cache := min(p.ReclaimableBytes, p.FreeBytes)
+	return cache - min(cache, p.ReleasableBytes)
+}
+
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return !p.LegacyDiscount && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -317,8 +327,8 @@ func (s Sample) RAMEvidence(room uint64, attempts int) string {
 	if i := slices.IndexFunc(s.Pools, func(p Pool) bool { return p.Name == "ram" }); i >= 0 {
 		ram = s.Pools[i]
 	}
-	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
-		ram.FreeBytes, ram.ReclaimableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
+	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d releasable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
+		ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
 }
 
 // AdmissionReserve protects a burst of interactive use without moving the

@@ -1609,3 +1609,52 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
 	}
 }
+
+// CUDA has failed to allocate over file cache the kernel counted as free, so
+// jobs share a unified card only within RAM that is free, or that the worker
+// can free before the launch.
+func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes = 4 * gb
+	w := newWorld(m)
+	job := func(id, class string, need uint64) *truth {
+		j := onGPU(work(id, time.Hour, 1, need, "linux"), "cuda", 0)
+		j.v.Class = class
+		j.v.Variants[0].FirstRunHost = need * gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+		return j
+	}
+	service, next := job("service", "interactive", 47), job("next", "experiment", 50)
+	w.submit(service)
+	if pl := w.step(t, time.Minute); len(pl.Starts) != 1 {
+		t.Fatalf("the service did not start: %+v", pl.Reasons)
+	}
+	w.submit(next)
+	// 74 GiB is available beside the service: 13 free, 61 file cache.
+	ram.ReclaimableBytes = 61 * gb
+	pl := New().Plan(w.snapshot())
+	mustHold(t, w.snapshot(), pl)
+	why := pl.Reasons["next"]
+	if len(pl.Starts) != 0 || why.Code != contract.ReasonWaitingForRoom || why.By != nil {
+		t.Fatalf("a service that never ends leaves 9 GiB free at once: starts %+v, reason %+v", pl.Starts, why)
+	}
+	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache", "held by service"} {
+		if !strings.Contains(why.Detail, text) {
+			t.Errorf("%q does not say %q", why.Detail, text)
+		}
+	}
+	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
+		ram.ReleasableBytes = own * gb
+		s := w.snapshot()
+		pl := New().Plan(s)
+		mustHold(t, s, pl)
+		if len(pl.Starts) != starts {
+			t.Errorf("%d GiB of the cache is the worker's own: %d starts, want %d: %+v", own, len(pl.Starts), starts, pl.Reasons)
+		}
+	}
+}
