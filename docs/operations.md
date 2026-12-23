@@ -1192,6 +1192,23 @@ isolated queue and compare job, attempt and ledger records. Fence the old
 authority and reconcile worker custody and external files before exposing a
 disaster recovery queue to workers.
 
+### Move workers to a plain queue
+
+Install the release that serves the plain queue on every worker first. An
+older worker keeps its running jobs but can't follow the move. Then start the
+plain queue at the same address, and only then let workers check in: a plain
+queue from an older release stores log chunks from a new worker as empty text.
+
+The new database has its own ID, fixed when it is created. Sign the move for
+that ID. The queue refuses to start if the move is unsigned, was signed for
+another database, or came without the session or log offset of a running
+attempt. Log offsets count each attempt's own bytes.
+
+A moved worker accepts answers only from that queue. If the ended queue comes
+back at the address, workers treat it as an outage and keep their jobs,
+results and logs. `myce status --sections alerts` names each machine that was told to move and
+has not: install the release there, or switch its worker On.
+
 ### Compact at a planned restart
 
 Use a fresh verified backup to build a prepared member with the restore
