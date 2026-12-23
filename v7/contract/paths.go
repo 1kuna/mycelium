@@ -34,7 +34,7 @@ const (
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
 	RouteUploads      = "/api/files/uploads/"                // tus 1.0: POST create, HEAD offset, PATCH append
 	RouteBlob         = "GET /api/files/blobs/{hash}"        // also HEAD; ETag "\"sha256\"", Content-Length exact
-	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks in order: 32-byte SHA-256, 4-byte big-endian length
+	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
 	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"

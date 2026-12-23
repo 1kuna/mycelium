@@ -1,14 +1,16 @@
 package files
 
 import (
-	"context"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	chunkers "github.com/PlakarKorp/go-cdc-chunkers"
@@ -75,70 +77,142 @@ func readChunk(r io.Reader) (chunk, error) {
 	return c, nil
 }
 
-// serveChunks streams f's chunk list as it is cut. The caller goes on to
-// read only the ranges it lacks, so the extra read here replaces most of the
-// read a whole download makes, and the page cache serves the rest.
-func serveChunks(w http.ResponseWriter, f *os.File) {
+// listWindow is how much of a file one chunk list covers. The reader asks for
+// the next one as it starts fetching this one, so the source cuts just ahead
+// of what it sends and both reads share the page cache.
+const listWindow = 64 << 20
+
+var errWindow = errors.New("chunk list window is full")
+
+// serveChunks lists the chunks of the next window of f, from the offset the
+// reader names. Cuts depend only on nearby bytes, so any offset will do.
+func serveChunks(w http.ResponseWriter, r *http.Request, f *os.File) {
+	from, err := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+	if err != nil || from < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "from must be a byte offset")
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	flush := http.NewResponseController(w)
-	if err := cutChunks(f, func(record []byte) error {
+	listed := 0
+	err = cutChunks(io.NewSectionReader(f, from, math.MaxInt64-from), func(record []byte) error {
 		if _, err := w.Write(record); err != nil {
 			return err
 		}
-		return flush.Flush()
-	}); err != nil {
+		if listed += int(binary.BigEndian.Uint32(record[sha256.Size:])); listed >= listWindow {
+			return errWindow
+		}
+		return flush.Flush() // a slow disk still shows progress
+	})
+	if err != nil && err != errWindow {
 		panic(http.ErrAbortHandler) // a cut list must not end like a whole one
 	}
 }
 
-// chunkIndex finds chunks in the files this machine's cache already holds.
-// Each cached file's list is kept in chunks/SHA256 beside files/.
-type chunkIndex struct {
-	root string
-	load sync.Once
-	mu   sync.Mutex
-	at   map[[16]byte]chunkAt // by the first half of the chunk's SHA-256
+// cutter cuts a download as its bytes arrive, so the list costs no second
+// read and no wait. The list counts only once the whole file's digest does.
+type cutter struct {
+	w    *io.PipeWriter
+	done chan struct{}
+	n    int64
+	list []byte
+	err  error
 }
 
+func newCutter() *cutter {
+	r, w := io.Pipe()
+	c := &cutter{w: w, done: make(chan struct{})}
+	go func() {
+		defer close(c.done)
+		c.err = cutChunks(r, func(record []byte) error { c.list = append(c.list, record...); return nil })
+		r.CloseWithError(io.ErrClosedPipe)
+	}()
+	return c
+}
+
+func (c *cutter) add(b []byte) {
+	n, _ := c.w.Write(b) // a failed cut only costs the list
+	c.n += int64(n)
+}
+
+// finish returns the list of a file of size bytes, or nil if c missed any.
+func (c *cutter) finish(size int64) []byte {
+	c.w.Close()
+	<-c.done
+	if c.err != nil || c.n != size {
+		return nil
+	}
+	return c.list
+}
+
+// chunkIndex finds chunks in the files this machine downloaded and still
+// caches. Each file's list is kept in chunks/SHA256 beside files/. Memory
+// holds one chunk in sampleEvery and each file's lowest, enough to notice
+// that a download resembles a file; only then is that file's list read.
+type chunkIndex struct {
+	root    string
+	load    sync.Once
+	mu      sync.Mutex
+	samples map[[16]byte]string // half a chunk's SHA-256 to its file's SHA-256
+}
+
+const sampleEvery = 16
+
+// chunkAt is a listed chunk and where the cache may hold it.
 type chunkAt struct {
-	file string // the cached file's SHA-256
+	chunk
+	file string
 	off  int64
 }
 
 func newChunkIndex(root string) *chunkIndex {
-	return &chunkIndex{root: root, at: map[[16]byte]chunkAt{}}
+	return &chunkIndex{root: root, samples: map[[16]byte]string{}}
 }
 
 func (x *chunkIndex) list(sha string) string { return filepath.Join(x.root, "chunks", sha) }
 func (x *chunkIndex) data(sha string) string { return filepath.Join(x.root, "files", sha) }
 
-// add cuts the verified file at path, which the cache holds or is about to
-// hold as sha. Without its list the file is only never reused in part.
-func (x *chunkIndex) add(ctx context.Context, sha, path string) {
-	f, err := os.Open(path)
-	if err != nil {
-		return
+func sampled(list []byte) (keys [][16]byte) {
+	var lowest [16]byte
+	for i := 0; i+chunkRecord <= len(list); i += chunkRecord {
+		key := [16]byte(list[i:])
+		if key[15]%sampleEvery == 0 {
+			keys = append(keys, key)
+		}
+		if i == 0 || bytes.Compare(key[:], lowest[:]) < 0 {
+			lowest = key
+		}
 	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil || info.Size() <= minChunk {
-		return
-	}
-	var list []byte
-	if cutChunks(contextReader{ctx, f}, func(record []byte) error { list = append(list, record...); return nil }) != nil {
-		return
-	}
-	if writeAtomic(x.list(sha), list) == nil {
-		x.index(sha, list)
+	return append(keys, lowest)
+}
+
+// add keeps the list of a verified file the cache is about to hold.
+func (x *chunkIndex) add(sha string, list []byte) {
+	if len(list) > chunkRecord && writeAtomic(x.list(sha), list) == nil {
+		x.sample(sha, list)
 	}
 }
 
-func (x *chunkIndex) index(sha string, list []byte) {
+func (x *chunkIndex) sample(sha string, list []byte) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	var off int64
-	for ; len(list) >= chunkRecord; list = list[chunkRecord:] {
-		x.at[[16]byte(list)] = chunkAt{sha, off}
-		off += int64(binary.BigEndian.Uint32(list[sha256.Size:]))
+	for _, key := range sampled(list) {
+		x.samples[key] = sha
+	}
+}
+
+func (x *chunkIndex) remove(sha string) {
+	list, _ := os.ReadFile(x.list(sha))
+	os.Remove(x.list(sha))
+	if len(list) == 0 {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, key := range sampled(list) {
+		if x.samples[key] == sha {
+			delete(x.samples, key)
+		}
 	}
 }
 
@@ -151,38 +225,60 @@ func (x *chunkIndex) ready() bool {
 			if _, err := os.Stat(x.data(e.Name())); errors.Is(err, os.ErrNotExist) {
 				x.remove(e.Name())
 			} else if list, err := os.ReadFile(x.list(e.Name())); err == nil {
-				x.index(e.Name(), list)
+				x.sample(e.Name(), list)
 			}
 		}
 	})
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return len(x.at) > 0
+	return len(x.samples) > 0
 }
 
-func (x *chunkIndex) remove(sha string) { os.Remove(x.list(sha)) }
+// resembling is where one download has found its chunks: every chunk of each
+// cached file that shares a sample with it.
+type resembling struct {
+	x  *chunkIndex
+	at map[[16]byte]chunkAt
+}
+
+// locate fills in where the cache holds a window's chunks.
+func (h *resembling) locate(window []chunkAt) {
+	for _, c := range window {
+		key := [16]byte(c.sum[:])
+		if _, ok := h.at[key]; ok {
+			continue
+		}
+		h.x.mu.Lock()
+		file, ok := h.x.samples[key]
+		h.x.mu.Unlock()
+		if !ok {
+			continue
+		}
+		list, _ := os.ReadFile(h.x.list(file))
+		var off int64
+		for ; len(list) >= chunkRecord; list = list[chunkRecord:] {
+			h.at[[16]byte(list)] = chunkAt{file: file, off: off}
+			off += int64(binary.BigEndian.Uint32(list[sha256.Size:]))
+		}
+	}
+	for i := range window {
+		at := h.at[[16]byte(window[i].sum[:])]
+		window[i].file, window[i].off = at.file, at.off
+	}
+}
 
 // read returns c's bytes from a cached file, or nil unless they still match.
-func (x *chunkIndex) read(c chunk) []byte {
-	key := [16]byte(c.sum[:])
-	x.mu.Lock()
-	at, ok := x.at[key]
-	x.mu.Unlock()
-	if !ok {
+func (x *chunkIndex) read(c chunkAt) []byte {
+	if c.file == "" {
 		return nil
 	}
-	b := make([]byte, c.size)
-	f, err := os.Open(x.data(at.file))
-	if err == nil {
-		_, err = f.ReadAt(b, at.off)
-		f.Close()
+	f, err := os.Open(x.data(c.file))
+	if err != nil {
+		return nil // evicted
 	}
-	if err != nil || sha256.Sum256(b) != c.sum {
-		x.mu.Lock()
-		if x.at[key] == at {
-			delete(x.at, key) // evicted or damaged
-		}
-		x.mu.Unlock()
+	defer f.Close()
+	b := make([]byte, c.size)
+	if _, err := f.ReadAt(b, c.off); err != nil || sha256.Sum256(b) != c.sum {
 		return nil
 	}
 	return b

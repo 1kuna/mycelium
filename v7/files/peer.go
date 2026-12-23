@@ -113,7 +113,7 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	if r.Pattern == contract.RouteBlobChunks {
-		serveChunks(w, f)
+		serveChunks(w, r, f)
 		return
 	}
 	info, err := f.Stat()

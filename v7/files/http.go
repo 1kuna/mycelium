@@ -155,7 +155,7 @@ func (s *Store) serveBlobChunks(w http.ResponseWriter, r *http.Request) {
 	if validSHA(sha) {
 		if f, _, _, _ := s.openLocal(sha, -1); f != nil {
 			defer f.Close()
-			serveChunks(w, f)
+			serveChunks(w, r, f)
 			return
 		}
 	}

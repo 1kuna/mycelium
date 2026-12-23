@@ -452,7 +452,7 @@ func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (b
 // else the queue, resuming a partial download with Range from whichever
 // source comes next, and verifying size and SHA-256 before dest appears.
 func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
-	return t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, nil)
+	return t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, nil, false)
 }
 
 // sources is one download's view of who holds its bytes.
@@ -463,7 +463,8 @@ type sources struct {
 	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
-func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool, cache *chunkIndex) error {
+// cache is where to look for parts of the file, and keep adds the file to it.
+func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool, cache *chunkIndex, keep bool) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
@@ -476,7 +477,12 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		return fail("input_staging", "io_error", "", err)
 	}
 	p := &pace{}
-	restarted := false
+	restarted, reuse := false, cache
+	var cut *cutter
+	if keep {
+		cut = newCutter()
+		defer func() { cut.w.Close() }()
+	}
 	from := sources{excluded: map[string]bool{}, used: map[string]string{}}
 	for {
 		src := t.queue()
@@ -487,7 +493,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used, cache)
+		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used, reuse, cut)
 		_, local := CauseOf(err)
 		// Sync even a prefix we intend to resume after a transport error.
 		// Reopening the file can lose evidence of a writeback failure.
@@ -502,6 +508,9 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err == nil {
 			err = verifyPart(part, ref)
 			if err == nil {
+				if keep {
+					cache.add(ref.SHA256, cut.finish(ref.SizeBytes))
+				}
 				return os.Rename(part, dest)
 			}
 			local = true
@@ -525,7 +534,11 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			if restarted || ctx.Err() != nil {
 				return err
 			}
-			restarted, cache = true, nil // the second try reads every byte
+			restarted, reuse = true, nil // the second try reads every byte
+			if keep {
+				cut.w.Close()
+				cut = newCutter()
+			}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -655,7 +668,7 @@ func (t *transfer) pinned(pin string) *http.Client {
 // whole rest is one run. File failures carry a cause so get can discard the
 // partial.
 func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
-	f *os.File, used map[string]string, cache *chunkIndex) (got bool, err error) {
+	f *os.File, used map[string]string, cache *chunkIndex, cut *cutter) (got bool, err error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, fail("input_staging", "io_error", "", err)
@@ -681,39 +694,35 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop() // ends the chunk list's request with this attempt
-	list := t.chunkList(ctx, src, ref, cache)
-	out := downloadWriter{t, f, newDrain(f, offset)}
-	var listed int64 // where the chunks read from the list end
+	list := t.chunkList(ctx, src, ref, cache, offset)
+	out := downloadWriter{t, f, newDrain(f, offset), cut}
+	var window []chunkAt // listed chunks from offset on
 	for offset < ref.SizeBytes {
 		// Take the missing bytes the list has named so far. It is cut much
 		// faster than they arrive, so runs grow to fill the link.
 		end, held := offset, []byte(nil)
-	run:
 		for held == nil && end < ref.SizeBytes {
-			var c chunk
-			var ok bool
-			if end == offset {
-				c, ok = <-list
-			} else {
-				select {
-				case c, ok = <-list:
-				default:
-					break run
+			if len(window) == 0 {
+				ok := true
+				if end == offset {
+					window, ok = <-list
+				} else {
+					select {
+					case window, ok = <-list:
+					default:
+					}
+				}
+				if !ok {
+					end = ref.SizeBytes // no list from here on
+				}
+				if len(window) == 0 {
+					break
 				}
 			}
-			start := listed
-			if listed += c.size; !ok || listed > ref.SizeBytes {
-				list, end = nil, ref.SizeBytes // no list from here on
-				break
-			}
-			if listed <= offset {
-				continue // before a resumed download's offset
-			}
-			if start == end {
-				held = cache.read(c)
-			}
-			if held == nil {
-				end = listed
+			c := window[0]
+			window = window[1:]
+			if held = cache.read(c); held == nil {
+				end += c.size
 			}
 		}
 		if src.peer != nil {
@@ -737,38 +746,56 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	return got, nil
 }
 
-// chunkList streams the file's chunks from src while the caller fetches. It
-// ends early when src can't list them or there is nothing to reuse.
-func (t *transfer) chunkList(ctx context.Context, src source, ref contract.FileRef, cache *chunkIndex) <-chan chunk {
+// chunkList lists the file's chunks from offset on while the caller fetches,
+// one window ahead. It ends early when src can't list them or there is
+// nothing to reuse.
+func (t *transfer) chunkList(ctx context.Context, src source, ref contract.FileRef, cache *chunkIndex, offset int64) <-chan []chunkAt {
+	list := make(chan []chunkAt)
 	if cache == nil || ref.SizeBytes <= minChunk || !cache.ready() {
-		none := make(chan chunk)
-		close(none)
-		return none
+		close(list)
+		return list
 	}
-	list := make(chan chunk, ref.SizeBytes/minChunk+1)
 	go func() {
 		defer close(list)
-		res, done, err := t.doAt(ctx, src, &pace{}, http.MethodGet, blobsPath+ref.SHA256+"/chunks", nil, 0, nil)
-		if err != nil {
-			return
-		}
-		defer done()
-		if res.StatusCode != http.StatusOK {
-			return
-		}
-		for {
-			c, err := readChunk(res.Body)
-			if err != nil {
+		found := resembling{cache, map[[16]byte]chunkAt{}}
+		for offset < ref.SizeBytes {
+			window := t.chunkWindow(ctx, src, ref, offset)
+			for _, c := range window {
+				offset += c.size
+			}
+			if len(window) == 0 || offset > ref.SizeBytes {
 				return
 			}
+			found.locate(window)
 			select {
-			case list <- c:
+			case list <- window:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 	return list
+}
+
+// chunkWindow asks src for the chunks that follow offset.
+func (t *transfer) chunkWindow(ctx context.Context, src source, ref contract.FileRef, offset int64) (window []chunkAt) {
+	res, done, err := t.doAt(ctx, src, &pace{}, http.MethodGet, blobsPath+ref.SHA256+"/chunks?from="+strconv.FormatInt(offset, 10), nil, 0, nil)
+	if err != nil {
+		return nil
+	}
+	defer done()
+	if res.StatusCode != http.StatusOK {
+		return nil
+	}
+	for {
+		c, err := readChunk(res.Body)
+		if err == io.EOF {
+			return window
+		} else if err != nil {
+			return nil
+		}
+		window = append(window, chunkAt{chunk: c})
+	}
 }
 
 // fetchRange appends bytes [start, end) of the blob to out and returns how
@@ -815,6 +842,7 @@ type downloadWriter struct {
 	t *transfer
 	f *os.File
 	d *drain
+	c *cutter
 }
 
 func (w downloadWriter) Write(b []byte) (int, error) {
@@ -824,6 +852,9 @@ func (w downloadWriter) Write(b []byte) (int, error) {
 	}
 	if err != nil {
 		return n, fail("input_staging", "io_error", "", err)
+	}
+	if w.c != nil {
+		w.c.add(b)
 	}
 	return n, nil
 }

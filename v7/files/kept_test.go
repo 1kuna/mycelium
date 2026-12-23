@@ -606,7 +606,7 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 			t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
 		}
 		dest := filepath.Join(t.TempDir(), "got")
-		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false, nil); err != nil {
+		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {

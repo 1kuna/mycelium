@@ -434,7 +434,7 @@ func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(strin
 	return func(dest string) error {
 		var err error
 		if t, ok := s.t.(*transfer); ok {
-			err = t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, s.chunks)
+			err = t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, s.chunks, !s.private)
 		} else {
 			err = s.t.Get(ctx, ref, dest)
 		}
@@ -693,9 +693,6 @@ func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path str
 	}
 	if err := os.Chmod(tmp, 0o444); err != nil {
 		return err
-	}
-	if !s.private {
-		s.chunks.add(ctx, ref.SHA256, tmp)
 	}
 	return os.Rename(tmp, path)
 }
@@ -960,7 +957,7 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return err
 	}
-	if kind == "files" {
+	if kind == "files" && !s.private {
 		s.chunks.remove(name)
 	}
 	s.evictions.Add(1)
