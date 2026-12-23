@@ -762,7 +762,7 @@ func (j *PagedJob) Restore(source Job) {
 		j.LaunchFailures = source.LaunchFailures
 		j.ReplacementRelease = source.ReplacementRelease
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
-		j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
+		j.Checkpoint, j.Cause, j.NoGuest = source.Checkpoint, source.Cause, source.NoGuest
 		j.DiskRetries = source.DiskRetries
 		j.RAMRetries = source.RAMRetries
 	}
