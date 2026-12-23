@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
 )
 
 // InitOptions is `myce init`.
@@ -40,10 +42,10 @@ func Init(dir string, o InitOptions) error {
 		Command []string `yaml:"command"`
 	}
 	type initEntry struct {
-		Run         initRun           `yaml:"run,flow"`
-		Environment *environment      `yaml:"environment,omitempty,flow"`
-		Outputs     map[string]string `yaml:"outputs,omitempty"`
-		Advanced    *advanced         `yaml:"advanced,omitempty,flow"`
+		Run         initRun               `yaml:"run,flow"`
+		Environment *contract.Environment `yaml:"environment,omitempty,flow"`
+		Outputs     map[string]string     `yaml:"outputs,omitempty"`
+		Advanced    *contract.Advanced    `yaml:"advanced,omitempty,flow"`
 	}
 	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs, Advanced: e.Advanced}
 	if e.Environment.LockFile != "" {
@@ -116,7 +118,7 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	e.Run.Command = command
 	e.Outputs = outputs
 	if o.Resumable {
-		e.Advanced = &advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		e.Advanced = &contract.Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	}
 	if env != nil {
 		e.Environment = *env
@@ -127,7 +129,7 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 var errPythonVersion = errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
 
 // detectLock finds the project's default lock (or the one named), or nil.
-func detectLock(root, lock, python string) (*environment, error) {
+func detectLock(root, lock, python string) (*contract.Environment, error) {
 	has := func(name string) bool {
 		info, err := os.Stat(filepath.Join(root, name))
 		return err == nil && info.Mode().IsRegular()
@@ -151,12 +153,12 @@ func detectLock(root, lock, python string) (*environment, error) {
 		if !has(lock) || !has("package.json") {
 			return nil, errors.New("init: npm needs package-lock.json and package.json in the project root")
 		}
-		return &environment{Backend: "npm", LockFile: lock}, nil
+		return &contract.Environment{Backend: "npm", LockFile: lock}, nil
 	case "pixi.lock":
 		if !has("pixi.lock") || !has("pixi.toml") {
 			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml in the project root")
 		}
-		return &environment{Backend: "pixi", LockFile: "pixi.lock"}, nil
+		return &contract.Environment{Backend: "pixi", LockFile: "pixi.lock"}, nil
 	case "uv.lock", "pylock.toml", "requirements.txt":
 		if !has(lock) || lock == "uv.lock" && !has("pyproject.toml") {
 			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
@@ -170,7 +172,7 @@ func detectLock(root, lock, python string) (*environment, error) {
 		if python == "" {
 			return nil, errPythonVersion
 		}
-		return &environment{LockFile: lock, Python: python}, nil
+		return &contract.Environment{LockFile: lock, Python: python}, nil
 	}
 	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, requirements.txt, package-lock.json or none")
 }

@@ -347,6 +347,24 @@ func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
 	}
 }
 
+// Clients up to 600232374 sent profile_memory. Repeating one of their
+// submissions must still find its job, while other changes conflict.
+func TestRepeatFindsJobBoundWithProfileMemory(t *testing.T) {
+	e := newEnv(t)
+	s := spec("echo")
+	s.SubmissionKey, s.ProfileMemory = "key", "old"
+	first := e.submit(s)
+	e.reopen()
+	s.ProfileMemory = ""
+	if again := e.submit(s); again.ID != first.ID {
+		t.Fatalf("repeat started %s beside %s", again.ID, first.ID)
+	}
+	s.Args = []string{"other"}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeSubmissionConflict {
+		t.Fatalf("changed work under one key: %v", err)
+	}
+}
+
 func TestInvalidSubmissionNeverRebinds(t *testing.T) {
 	checkInvalidSubmission(t, "/api/jobs", func(s contract.Spec) any { return s })
 }

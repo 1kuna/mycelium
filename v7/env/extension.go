@@ -78,11 +78,11 @@ func Register(in contract.Extension) (contract.Extension, error) {
 }
 
 func validate(x contract.Extension) error {
-	if x.Isolation != "" && x.Isolation != "sandboxed" && x.Isolation != "ci" && x.Isolation != "unsandboxed" {
-		return errors.New("isolation must be sandboxed, ci or unsandboxed")
+	if err := contract.ValidateIsolation(x.Isolation, x.Reason); err != nil {
+		return err
 	}
-	if x.Isolation == "unsandboxed" && strings.TrimSpace(x.Reason) == "" || x.Isolation == "" && x.Reason != "" {
-		return errors.New("isolation: unsandboxed requires a reason, and a reason requires an explicit isolation mode")
+	if x.Isolation == "" && x.Reason != "" {
+		return errors.New("reason requires an explicit isolation mode")
 	}
 	seen := map[string]bool{}
 	for _, o := range x.Outputs {

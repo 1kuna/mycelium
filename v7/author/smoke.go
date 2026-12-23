@@ -155,7 +155,7 @@ func untar(archive, dest string) error {
 }
 
 // buildOffline installs a locked environment from the package cache alone.
-func buildOffline(ctx context.Context, dir, cache string, e environment, base map[string]string) (map[string]string, error) {
+func buildOffline(ctx context.Context, dir, cache string, e contract.Environment, base map[string]string) (map[string]string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}

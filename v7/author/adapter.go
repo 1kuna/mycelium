@@ -8,17 +8,18 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
 )
 
 const (
 	maxDocument = 1 << 20
-	piecePrefix = ".myce-pieces/"
+	piecePrefix = contract.PiecePrefix
 	// ProductionTargets is the refusal for a production plain entry without
 	// explicit targets (MY-19 parity).
 	productionTargets = "production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"
@@ -70,7 +71,7 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 		if !nameRule.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
-		if err := e.fold(); err != nil {
+		if err := e.FoldAdvanced(nil); err != nil {
 			return a, fmt.Errorf("entry %s: %w", name, err)
 		}
 		a.Entries[name] = e
@@ -119,22 +120,13 @@ func refuseFlatBesideVariants(data []byte) error {
 	return nil
 }
 
-func validIsolation(mode, reason string) error {
-	switch {
-	case mode != "" && mode != "sandboxed" && mode != "ci" && mode != "unsandboxed":
-		return errors.New("isolation must be sandboxed, ci or unsandboxed")
-	case mode == "unsandboxed" && strings.TrimSpace(reason) == "":
-		return errors.New("isolation: unsandboxed requires a nonempty reason")
-	case mode == "" && reason != "":
-		return errors.New("reason requires an explicit isolation mode")
-	}
-	return nil
-}
-
 func (e entry) validate() error {
-	s := e.spec
-	if err := validIsolation(s.Isolation, s.Reason); err != nil {
+	s := e.Spec
+	if err := contract.ValidateIsolation(s.Isolation, s.Reason); err != nil {
 		return err
+	}
+	if s.Isolation == "" && s.Reason != "" {
+		return errors.New("reason requires an explicit isolation mode")
 	}
 	if e.Version != "" && !nameRule.MatchString(e.Version) {
 		return errors.New("version must be a native version label of at most 64 characters")
@@ -142,14 +134,11 @@ func (e entry) validate() error {
 	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.RequireTarget || len(s.Files) > 0 {
 		return errors.New("project belongs to the header; persisted selectors/files/keys are not author fields")
 	}
-	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
-		return errors.New("memory_class must be per_item or omitted")
-	}
 	if s.Run.Workdir != "" {
 		return errors.New("source entries use an isolated attempt directory and native commands")
 	}
 	if len(e.Variants) > 0 {
-		if !s.Run.zero() || s.Execution != nil || !s.Needs.zero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Checks.Result) > 0 {
+		if !zero(s.Run) || s.Execution != nil || !zero(s.Needs) || len(s.Targets) > 0 || !zero(s.Environment) || len(e.Checks.Result) > 0 {
 			return errors.New("variants are complete recipes; flat recipe fields cannot accompany variants")
 		}
 	} else {
@@ -166,7 +155,7 @@ func (e entry) validate() error {
 		if len(command) == 0 || command[0] == "" {
 			return errors.New("declare application argv before result checks or appended arguments")
 		}
-		if len(s.Targets) == 0 && s.production() {
+		if len(s.Targets) == 0 && s.EffectiveClass() == "production" {
 			return errors.New(productionTargets)
 		}
 	}
@@ -198,21 +187,16 @@ func (e entry) validate() error {
 	return nil
 }
 
-func (r runSpec) zero() bool { return reflect.ValueOf(r).IsZero() }
-
-func (s spec) production() bool { return s.Class == "production" || s.Priority == "production" }
-
 // selected is one entry lowered: header project applied, defaults filled,
 // a native recipe built for a variant entry, and the canonical authoring
 // bytes that become submission identity.
 type selected struct {
 	discovery *Discovery
-	spec
-	Source      source
-	Check       []string
-	MemoryClass string
-	Native      *extension
-	canonical   []byte
+	contract.Spec
+	Source    source
+	Check     []string
+	Native    *contract.Extension
+	canonical []byte
 }
 
 // PlatformError is an --platform the entry doesn't allow.
@@ -236,10 +220,10 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if !ok {
 		return selected{}, errors.New("entry does not exist")
 	}
-	if len(e.Variants) == 0 && e.Needs.zero() {
-		e.Needs = needs{Platform: platform{Required: []string{"cpu"}}}
+	if len(e.Variants) == 0 && zero(e.Needs) {
+		e.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}}
 	}
-	p := selected{spec: e.spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result}
 	p.Project = a.Project
 	if p.Name == "" {
 		p.Name = name
@@ -247,15 +231,15 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if p.Class == "" && p.Priority == "" {
 		p.Class = "experiment"
 	}
-	if p.Source.zero() {
+	if zero(p.Source) {
 		p.Source.Git = "HEAD"
 	}
 	if len(e.Variants) > 0 {
 		if err := p.native(name, e); err != nil {
 			return p, err
 		}
-	} else if n := &p.Needs; n.Platform.zero() && !n.contract().RequiresDevice(false) {
-		n.Platform = platform{Required: []string{"cpu"}}
+	} else if n := &p.Needs; zero(n.Platform) && !n.RequiresDevice(false) {
+		n.Platform = contract.Platform{Required: []string{"cpu"}}
 	}
 	if err := p.pieces(e.Pieces); err != nil {
 		return p, err
@@ -266,12 +250,15 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		}
 	}
 	// The canonical selected authoring, apart from its frozen bytes.
-	var err error
+	value, err := keyOrder(e, specFields, "")
+	if err != nil {
+		return p, err
+	}
 	p.canonical, err = yaml.Marshal(struct {
-		Project string `yaml:"project"`
-		Name    string `yaml:"entry"`
-		Value   entry  `yaml:"value"`
-	}{a.Project, name, e})
+		Project string     `yaml:"project"`
+		Name    string     `yaml:"entry"`
+		Value   *yaml.Node `yaml:"value"`
+	}{a.Project, name, value})
 	if err == nil && narrow != "" {
 		p.canonical, err = yaml.Marshal(struct {
 			Entry    string `yaml:"entry"`
@@ -283,7 +270,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 
 // native builds the frozen extension recipe of an entry with variants.
 func (p *selected) native(name string, e entry) error {
-	x := &extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class,
+	x := &contract.Extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class,
 		Resumable: p.Resumable, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
 	x.Outputs = slices.Sorted(maps.Keys(e.Outputs))
 	if x.Version == "" {
@@ -300,15 +287,20 @@ func (p *selected) native(name string, e entry) error {
 			return fmt.Errorf("each variant requires its authored extension:%s baseline", x.Name)
 		}
 		run := v.Execution
+		environments := maps.Clone(v.Environments)
+		for name, r := range environments {
+			r.Platform = v.Target.Platform
+			environments[name] = r
+		}
 		run.Main.Command = checkedCommand(run.Main.Command, v.Checks.Result)
-		x.Variants = append(x.Variants, extensionVariant{Quality: v.Quality, Target: v.Target, Needs: v.Needs, Environments: v.Environments,
+		x.Variants = append(x.Variants, contract.ExtensionVariant{Quality: v.Quality, Target: v.Target, Needs: v.Needs, Environments: environments,
 			Execution: run, Setup: v.Setup, Check: v.Checks.Qualification, Baselines: v.Baselines, References: v.References})
 		p.Targets = append(p.Targets, v.Target)
 	}
 	p.Targets = slices.Compact(p.Targets)
 	p.Native = x
 	p.Isolation, p.Reason = "", "" // the frozen registration owns native policy
-	p.Execution, p.Run, p.Needs, p.Environment, p.Check = nil, runSpec{}, needs{}, environment{}, nil
+	p.Execution, p.Run, p.Needs, p.Environment, p.Check = nil, contract.RunSpec{}, contract.ResourceNeeds{}, contract.Environment{}, nil
 	return nil
 }
 
@@ -335,7 +327,7 @@ func (p *selected) pieces(pieces []piece) error {
 			return fmt.Errorf("input names under %s are reserved for pieces", piecePrefix)
 		}
 	}
-	f := &fanOut{}
+	f := &contract.FanOut{}
 	seen := map[string]bool{}
 	for _, pc := range pieces {
 		if !nameRule.MatchString(pc.Key) || seen[pc.Key] {
@@ -348,7 +340,7 @@ func (p *selected) pieces(pieces []piece) error {
 			}
 			inputs[piecePrefix+pc.Key+"/"+dest] = local
 		}
-		f.Pieces = append(f.Pieces, fanOutPiece{Key: pc.Key, Args: pc.Args})
+		f.Pieces = append(f.Pieces, contract.FanOutPiece{Key: pc.Key, Args: pc.Args})
 	}
 	p.Inputs, p.FanOut = inputs, f
 	return nil
@@ -356,7 +348,7 @@ func (p *selected) pieces(pieces []piece) error {
 
 // Any and preferred leave the other accelerators available. CPU requires
 // an explicit choice or fallback.
-func (p platform) allows(want string, cpuFallback bool) bool {
+func allows(p contract.Platform, want string, cpuFallback bool) bool {
 	if want == "cpu" {
 		return cpuFallback || slices.Contains(p.Required, want) || slices.Contains(p.Preferred, want)
 	}
@@ -366,36 +358,36 @@ func (p platform) allows(want string, cpuFallback bool) bool {
 // narrow keeps one allowed platform (myce run --platform), so variant and
 // plain entries share one boundary. Explicit targets stay constraints.
 func (p *selected) narrow(want string) error {
-	allows := func(c string) bool {
+	allowed := func(c string) bool {
 		if p.Native != nil {
-			return slices.ContainsFunc(p.Native.Variants, func(v extensionVariant) bool { return v.Target.Platform == c })
+			return slices.ContainsFunc(p.Native.Variants, func(v contract.ExtensionVariant) bool { return v.Target.Platform == c })
 		}
-		if c == "cpu" && p.Needs.contract().RequiresDevice(p.AllowCPUFallback) {
+		if c == "cpu" && p.Needs.RequiresDevice(p.AllowCPUFallback) {
 			return false
 		}
-		if !p.Needs.Platform.allows(c, p.AllowCPUFallback) {
+		if !allows(p.Needs.Platform, c, p.AllowCPUFallback) {
 			return false
 		}
-		return len(p.Targets) == 0 || slices.ContainsFunc(p.Targets, func(t target) bool { return t.Platform == "" || t.Platform == c })
+		return len(p.Targets) == 0 || slices.ContainsFunc(p.Targets, func(t contract.ExecutionTarget) bool { return t.Platform == "" || t.Platform == c })
 	}
-	var allowed []string
+	var names []string
 	for _, c := range []string{"cpu", "cuda", "fake", "metal", "xpu"} {
-		if allows(c) {
-			allowed = append(allowed, c)
+		if allowed(c) {
+			names = append(names, c)
 		}
 	}
-	if !slices.Contains(allowed, want) {
-		return &PlatformError{want, allowed}
+	if !slices.Contains(names, want) {
+		return &PlatformError{want, names}
 	}
-	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t target) bool { return t.Platform != "" && t.Platform != want })
+	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t contract.ExecutionTarget) bool { return t.Platform != "" && t.Platform != want })
 	if p.Native != nil {
 		x := *p.Native
-		x.Variants = slices.DeleteFunc(slices.Clone(x.Variants), func(v extensionVariant) bool { return v.Target.Platform != want })
+		x.Variants = slices.DeleteFunc(slices.Clone(x.Variants), func(v contract.ExtensionVariant) bool { return v.Target.Platform != want })
 		p.Native = &x
 	} else {
-		p.Needs.Platform = platform{Required: []string{want}}
+		p.Needs.Platform = contract.Platform{Required: []string{want}}
 		if want == "cpu" && p.AllowCPUFallback {
-			if field, _ := p.Needs.contract().GPU.Invalid(); field == "" {
+			if field, _ := p.Needs.GPU.Invalid(); field == "" {
 				p.Needs.GPU = nil
 			}
 		}

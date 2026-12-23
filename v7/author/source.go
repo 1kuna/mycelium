@@ -20,6 +20,8 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
+
+	"mycelium/v7/contract"
 )
 
 // Only explicit source bytes travel with a job: a Git tree (whole, or the
@@ -109,7 +111,7 @@ func identifySource(ctx context.Context, root string, s source) (source, string,
 		return s, "snapshot:" + sourceDigest(ref), err
 	}
 	type file struct {
-		Ref  fileRef
+		Ref  contract.FileRef
 		Mode uint32
 	}
 	files := map[string]file{}
@@ -267,14 +269,14 @@ func (b *bundle) link(n, target string) error {
 
 // freezeSource writes the source bundle to dest (a new file) and returns
 // its identity and exported names. identifySource has resolved pl.Source.
-func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[string]bool, error) {
+func (pl *plan) freezeSource(ctx context.Context, dest string) (contract.FileRef, map[string]bool, error) {
 	root, s := pl.root, pl.Source
 	if !s.valid() {
-		return fileRef{}, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
+		return contract.FileRef{}, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return fileRef{}, nil, err
+		return contract.FileRef{}, nil, err
 	}
 	b := &bundle{tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
@@ -315,7 +317,7 @@ func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[str
 		err = validNames(b.names, b.links, inputs)
 	}
 	if err = errors.Join(err, b.tw.Close(), out.Sync(), out.Close()); err != nil {
-		return fileRef{}, nil, err
+		return contract.FileRef{}, nil, err
 	}
 	ref, err := identifyFile(ctx, dest)
 	return ref, b.names, err
@@ -485,10 +487,10 @@ func myceConfig(name string) bool {
 }
 
 // identifyFile hashes a regular file; its parent may be reached by symlink.
-func identifyFile(ctx context.Context, p string) (fileRef, error) {
+func identifyFile(ctx context.Context, p string) (contract.FileRef, error) {
 	f, err := openRegular(p)
 	if err != nil {
-		return fileRef{}, err
+		return contract.FileRef{}, err
 	}
 	defer f.Close()
 	return hashReader(ctx, f)
@@ -513,10 +515,10 @@ func openRegular(p string) (*os.File, error) {
 	return os.Open(full)
 }
 
-func hashReader(ctx context.Context, r io.Reader) (fileRef, error) {
+func hashReader(ctx context.Context, r io.Reader) (contract.FileRef, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, readerCtx{ctx, r})
-	return fileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
+	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
 }
 
 type readerCtx struct {
@@ -533,7 +535,7 @@ func (r readerCtx) Read(p []byte) (int, error) {
 
 // copyVerified copies an identified file to a new private path, verifying
 // the bytes as they are written.
-func copyVerified(ctx context.Context, p, dest string, want fileRef) error {
+func copyVerified(ctx context.Context, p, dest string, want contract.FileRef) error {
 	in, err := openRegular(p)
 	if err != nil {
 		return err

@@ -86,7 +86,6 @@ entries:
             lock_file: env/mycelium-gate/pixi.lock
         inputs:
             .mycelium/adapter.yaml: .mycelium/adapter.yaml
-        memory_class: per_item
         needs:
             cpu_cores: 2
             memory: auto
@@ -123,7 +122,6 @@ entries:
             lock_file: env/mycelium-gate/pixi.lock
         inputs:
             .mycelium/adapter.yaml: .mycelium/adapter.yaml
-        memory_class: per_item
         needs:
             cpu_cores: 2
             memory: auto

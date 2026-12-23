@@ -286,6 +286,10 @@ func (q decision) replay(a *admission) (*store.Job, error) {
 			return nil
 		})
 	default:
+		if spec.ProfileMemory == "" && j.Spec.ProfileMemory != "" {
+			spec.ProfileMemory = j.Spec.ProfileMemory
+			fp = submissionFingerprint(a.request, store.Fingerprint(spec))
+		}
 		if err := checkRetry(sub, fp); err != nil {
 			return nil, err
 		}

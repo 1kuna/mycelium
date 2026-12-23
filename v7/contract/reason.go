@@ -145,11 +145,3 @@ func (h Hold) Summary() string {
 	}
 	return text
 }
-
-// Holder names what withholds a resource from waiting work: a live attempt,
-// a fence for a named head, or a paused job and its owner.
-type Holder struct {
-	Kind  string `json:"kind"` // attempt | fence | paused
-	Job   string `json:"job"`
-	Owner Owner  `json:"owner,omitempty"`
-}
