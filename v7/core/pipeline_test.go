@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -349,5 +350,40 @@ func (f *pipelineFixture) finish(w contract.PipelineWorker, r contract.AttemptRe
 	f.e.t.Helper()
 	if err := f.e.q.SettlePipeline(f.e.ctx, f.result(w, r, cause)); err != nil {
 		f.e.t.Fatal(err)
+	}
+}
+
+// Cancelling one item must not cost its siblings their leases, however long
+// the resident takes to reach a safe point. Alone with it, the resident gets
+// one control window from when it could turn to that item.
+func TestItemCancelKeepsSiblingLeases(t *testing.T) {
+	f := newPipelineFixture(t, 3)
+	f.finish(f.worker, f.pull(f.worker).Tasks[0].Ref, "")
+	batch := f.pull(f.worker).Tasks
+	if len(batch) != 2 {
+		t.Fatalf("leases: %+v", batch)
+	}
+	_, err := f.e.q.Cancel(f.e.ctx, batch[0].Ref.Job)
+	must(t, err)
+	pass := func(seconds int) contract.PipelineLeases {
+		for range seconds {
+			f.e.clock.Advance(time.Second)
+			f.checkin("m1", "initial", "", running(f.worker.Replica))
+			f.e.tick()
+		}
+		return f.pull(f.worker)
+	}
+	if got := pass(60); got.Drain || len(got.Tasks) != 2 {
+		t.Fatalf("a sibling's cancel stopped the resident: %+v", got)
+	}
+	f.finish(f.worker, batch[1].Ref, "")
+	if got := f.e.job(batch[1].Ref.Job); got.State != contract.StateSucceeded || len(got.Pipeline.Attempts) != 1 {
+		t.Fatalf("sibling: %s %+v", got.State, got.Pipeline)
+	}
+	if got := pass(2); got.Drain {
+		t.Fatal("stopped before the resident could reach the cancelled item")
+	}
+	if got := pass(30); !got.Drain {
+		t.Fatal("kept a resident that ignores the cancel of its only item")
 	}
 }
