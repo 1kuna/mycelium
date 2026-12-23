@@ -154,7 +154,7 @@ def pool_room(sample):
         name = pool["pool"]
         reserve = max(pool.get("reserve_bytes", 0), pool.get("interactive_reserve_bytes", 0))
         free = pool["free_bytes"] - reserve
-        ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - reserve - pool.get("owners_peak_bytes", 0)
+        ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - reserve
         if pool.get("slice_bytes"):
             ceiling = min(ceiling, pool["slice_bytes"])
         for attempt in sample.get("attempts") or []:

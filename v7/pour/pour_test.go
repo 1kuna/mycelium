@@ -1454,7 +1454,7 @@ func TestAnOwnersMemoryIsNotWaitedForForEver(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("laptop", 8, 16, "linux"))
 	pl := &w.machines[0].Sample.Pools[0]
-	pl.OwnersPeakBytes, pl.FreeBytes = 6*gb, 10*gb
+	pl.FreeBytes = 10 * gb
 	busy := work("busy", 9*time.Hour, 1, 8, "linux")
 	busy.v.Resumable, busy.v.Variants[0].FirstRunHost = true, busy.ram
 	w.submit(busy)
