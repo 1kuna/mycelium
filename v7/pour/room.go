@@ -35,6 +35,7 @@ type machine struct {
 	under  bool  // and below it
 	tight  bool  // too short of something for any start until work leaves
 	coming int64 // RAM kept for work on its way here
+	owed   int64 // RAM the next job its worker froze needs before it continues
 	lagged bool  // the reading still includes an attempt that has gone
 	large  int64 // what a job of unknown size may turn out to take; zero when nothing says
 	agreed bool  // its starts were weighed when they were planned
@@ -184,6 +185,9 @@ func (p *pass) account(m *machine) {
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
+				if name == "ram" && rd.Frozen {
+					m.owed = max(m.owed, clamp(rd.Footprint[name]))
+				}
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
 				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
 					need = foot + int64(max(0, g)*ran.Seconds())
@@ -495,6 +499,13 @@ func (m *machine) gains(r *route, g gone) bool {
 	busy := m.cores - idle
 	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+}
+
+// owes says whether r would take the room a frozen job needs to continue.
+// Until it does, it only holds memory. Its worker lets it go on once there is
+// room for it to double.
+func (m *machine) owes(r *route) bool {
+	return m.owed > 0 && !urgent(r.j) && m.free("ram", nil)-r.ram < m.owed
 }
 
 // spare is how many cores are unused once the work g marks is gone.

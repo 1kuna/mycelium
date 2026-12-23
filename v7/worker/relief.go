@@ -22,6 +22,7 @@ import (
 type easing struct {
 	at    time.Time // the last hold or continue took effect
 	since time.Time // the current shortage began; zero while there is none
+	free  uint64    // the most there has been free since the last thing it did
 }
 
 // eased reports that the planner that placed the attempt counts on the worker
@@ -113,7 +114,7 @@ func (w *worker) ease(s contract.Sample) bool {
 		return false
 	}
 	if w.easing.since.IsZero() {
-		w.easing.since = s.At
+		w.easing.since, w.easing.free = s.At, p.FreeBytes
 	}
 	if len(jobs) == 0 || s.At.Before(w.easing.at) {
 		return false // this reading is older than what was just done
@@ -122,7 +123,7 @@ func (w *worker) ease(s contract.Sample) bool {
 		for _, ref := range held {
 			w.hold(w.attempts[ref], true)
 		}
-		w.easing.at = s.At
+		w.easing.at, w.easing.free = s.At, p.FreeBytes
 		return false
 	}
 	// Holding frees nothing by itself: the system still has to move the held
@@ -134,6 +135,10 @@ func (w *worker) ease(s contract.Sample) bool {
 	}
 	if !waited && (runtime.GOOS != "linux" || growth <= 0 || !w.meter.Memory.Gone(p)) {
 		return false
+	}
+	if p.FreeBytes > w.easing.free && !w.meter.Memory.Gone(p) {
+		w.easing.at, w.easing.free = s.At, p.FreeBytes
+		return false // it is working
 	}
 	if len(jobs) == 1 {
 		return w.outgrown(s.Pools[i], s, jobs[0])
@@ -163,7 +168,7 @@ func (w *worker) ease(s contract.Sample) bool {
 	}
 	a := w.attempts[ref]
 	log.Printf("worker: %v: put back in the queue: memory stayed short (%s free, running jobs growing %.2f GiB/s) with %d jobs", ref, gib(p.FreeBytes), growth/(1<<30), len(jobs)+1)
-	w.easing.at = s.At
+	w.easing.at, w.easing.free = s.At, p.FreeBytes
 	w.haltLocked(a, stopReq{cause: contract.StopMemory, putBack: true, save: a.launch.Resumable, kill: !a.launch.Resumable, reading: s.MemoryAtStop(ref)})
 	return true
 }

@@ -1205,6 +1205,34 @@ func TestMemoryIsTakenFromProductionLast(t *testing.T) {
 	}
 }
 
+// A job its worker froze for memory continues only once it has room to grow.
+// Work that would take that room waits; work that fits beside it does not,
+// and production never does.
+func TestAFrozenJobGetsItsRoomFirst(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		class  string
+		ram    uint64
+		starts bool
+	}{{"experiment", 9 * gb, false}, {"experiment", 7 * gb, true}, {"production", 9 * gb, true}} {
+		w := newWorld(box("a", 8, 16, "linux"))
+		w.submit(work("frozen", time.Hour, 1, 4, "linux"))
+		w.step(t, time.Minute)
+		next := work("next", time.Hour, 1, 4, "linux")
+		next.ram, next.v.Class = tc.ram, tc.class
+		next.v.Variants[0].FirstRunHost = tc.ram
+		w.submit(next)
+		s := w.snapshot()
+		if len(s.Machines[0].Sample.Attempts) != 1 {
+			t.Fatal("nothing runs")
+		}
+		s.Machines[0].Sample.Attempts[0].Frozen = true
+		if pl := New().Plan(s); len(pl.Starts) == 1 != tc.starts {
+			t.Errorf("%s of %d GiB beside a frozen 4 GiB on 16: starts %+v, want %t; %+v", tc.class, tc.ram/gb, pl.Starts, tc.starts, pl.Reasons)
+		}
+	}
+}
+
 // The planner this one replaces is the measure: whatever a machine holds and
 // however its reading looks, production is stopped only where that one would
 // stop it too.

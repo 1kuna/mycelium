@@ -1532,11 +1532,11 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s)
-	known := make(map[contract.AttemptRef]map[string]uint64, len(w.attempts))
+	known, frozen := make(map[contract.AttemptRef]map[string]uint64, len(w.attempts)), map[contract.AttemptRef]bool{}
 	for ref, a := range w.attempts {
-		known[ref] = a.known()
+		known[ref], frozen[ref] = a.known(), a.frozen
 	}
-	w.meter.Memory.Observe(&s, known)
+	w.meter.Memory.Observe(&s, known, frozen)
 	if w.ease(s) || w.memoryRule(s) {
 		w.poke()
 	}

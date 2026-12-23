@@ -83,7 +83,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using", true
 	}
-	if !m.holdsBeside(r) {
+	if m.owes(r) || !m.holdsBeside(r) {
 		return p.lacks(r), false
 	}
 	m.add(r, st.Devices, p.now)
