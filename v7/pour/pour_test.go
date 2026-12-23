@@ -957,18 +957,21 @@ func TestAddedEnginesGiveWay(t *testing.T) {
 
 // A Linux job on a Mac is the same program with its own machine's files, so
 // it is placed there like anywhere else and nothing has to be proven first.
+// One that a guest refused is not sent to a guest again.
 func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("home", 4, 16, "linux"), box("mac", 10, 16, "darwin"))
 	mac := &w.machines[1].Inventory
 	mac.Lanes = []contract.ExecutionLane{{Kind: mac.Kind}, {Kind: w.machines[0].Inventory.Kind, From: "home"}}
-	w.submit(work("one", time.Hour, 4, 1, "linux"), work("two", time.Hour, 4, 1, "linux"))
-	on := map[string]bool{}
+	refused := work("refused", time.Hour, 4, 1, "linux")
+	refused.v.NoGuest, refused.v.Allowed = "it looks for /mnt/data", []string{"mac"}
+	w.submit(refused, work("one", time.Hour, 4, 1, "linux"), work("two", time.Hour, 4, 1, "linux"))
+	on := map[string]string{}
 	for _, s := range New().Plan(w.snapshot()).Starts {
-		on[s.Machine] = true
+		on[s.Machine] = s.Job
 	}
-	if !on["home"] || !on["mac"] {
-		t.Fatalf("two jobs run on %v, want both machines", on)
+	if len(on) != 2 || on["mac"] == "refused" {
+		t.Fatalf("the machines run %v, want one and two", on)
 	}
 }
 
