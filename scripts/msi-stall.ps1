@@ -3,7 +3,7 @@ $dir = Join-Path $env:RUNNER_TEMP 'watch'; mkdir $dir | Out-Null
 $progress = "$dir/progress"
 function Say($t) { "$(Get-Date -f HH:mm:ss.fff) $t" | Tee-Object -Append $progress | Write-Host }
 dotnet tool install dotnet-stack --tool-path "$dir/tools" | Out-Null
-Set-Content -NoNewline "$dir/token" $env:TOKEN
+[IO.File]::WriteAllText("$dir/token", $env:TOKEN)
 Say 'start'
 # Outside this console and the runner's process tree.
 $w = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$((Get-Process -Id $PID).Path)`" -NoProfile -File `"$PSScriptRoot\msi-watch.ps1`" $dir $env:ID" }
@@ -32,5 +32,5 @@ foreach ($i in 1..18) {
     if (Get-Process myce -ErrorAction SilentlyContinue | Where-Object Path -eq $worker) { Say "$i worker still running" }
     Msi '/x' 'new' $i
 }
-Set-Content "$dir/done" 1
+[IO.File]::WriteAllText("$dir/done", "1")
 Start-Sleep 12
