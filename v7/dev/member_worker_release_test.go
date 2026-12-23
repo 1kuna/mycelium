@@ -30,6 +30,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/testhost"
 )
 
 const oldTestRelease = "v7.1.0"
@@ -42,7 +43,7 @@ type releaseWorkers struct {
 	queue     string // its URL
 	address   string // where installQueue makes it listen
 	approval  install.Approval
-	job       contract.Job
+	job       contract.Job // as last read before its command began
 	busy      *exec.Cmd
 	process   []byte // the job process's own random name; Linux jobs have private PIDs
 }
@@ -110,7 +111,7 @@ func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
 
 func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
 	f.t.Helper()
-	cmd := f.role(f.queueCmd(ctx), filepath.Join(f.root, "busy"), "queue.log")
+	cmd := f.role(f.queueCmd(f.t.Context()), filepath.Join(f.root, "busy"), "queue.log")
 	f.eventually(ctx, "queue serves", func() bool {
 		c, err := net.Dial("tcp", f.address)
 		if err == nil {
@@ -174,7 +175,7 @@ func (f *releaseWorkers) jsonFile(name string, data any) {
 	f.write(name, raw, 0600)
 }
 
-func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *exec.Cmd {
+func (f *releaseWorkers) worker(name string, setup bool) *exec.Cmd {
 	f.t.Helper()
 	home := filepath.Join(f.root, name)
 	l := install.Layout{Home: home, OS: runtime.GOOS, Role: "worker"}
@@ -192,10 +193,12 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 			StateRoot: l.State(), CacheRoot: filepath.Join(home, "cache"), Role: "node", StorageGB: 1})
 		f.write(l.Unit(), []byte((install.Setup{Layout: l}).UnitText()+"<!-- local change -->\n"), 0600)
 	}
-	cmd := exec.CommandContext(ctx, l.Binary(), "join", "--config", l.Config())
+	cmd := exec.CommandContext(f.t.Context(), l.Binary(), "join", "--config", l.Config())
 	return f.role(cmd, home, "worker.log")
 }
 
+// role starts a process that runs until the test ends, not until its waits
+// do: explain asks the queue why a wait failed.
 func (f *releaseWorkers) role(cmd *exec.Cmd, home, logName string) *exec.Cmd {
 	f.t.Helper()
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
@@ -223,11 +226,15 @@ func (f *releaseWorkers) role(cmd *exec.Cmd, home, logName string) *exec.Cmd {
 func (f *releaseWorkers) explain() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
-	f.check(err)
-	job, err := c.Job(ctx, f.job.ID, "")
-	view, _ := json.Marshal(job)
-	f.t.Logf("job: %s (%v)", view, err)
+	if f.job.ID != "" {
+		c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+		f.check(err)
+		job, err := c.Job(ctx, f.job.ID, "")
+		view, _ := json.Marshal(job)
+		f.t.Logf("job: %s (%v)", view, err)
+		history, err := c.Logs(ctx, f.job.ID, 0)
+		f.t.Logf("job history: %+v (%v)", history, err)
+	}
 	processes, _ := exec.CommandContext(ctx, "ps", "-axo", "pid,ppid,stat,etime,time,command").Output()
 	for line := range strings.Lines(string(processes)) {
 		if strings.Contains(line, f.root) {
@@ -276,20 +283,20 @@ func (f *releaseWorkers) machine(ctx context.Context, name string) releaseMachin
 
 func (f *releaseWorkers) workDir() string {
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "worker"}
-	return filepath.Join(l.State(), "attempts", f.job.ID+"-1", "work")
+	return filepath.Join(l.State(), "attempts", fmt.Sprintf("%s-%d", f.job.ID, f.job.Attempt), "work")
 }
 
 func (f *releaseWorkers) start(ctx context.Context, queue string) {
 	f.t.Helper()
 	f.queue = queue
-	away := f.worker(ctx, "away", true)
+	away := f.worker("away", true)
 	f.eventually(ctx, "away worker reports its unit", func() bool {
 		m := f.machine(ctx, "away")
 		return m.Fresh && m.Inventory.WorkerService == pendingTestUnit
 	})
 	f.check(away.Process.Signal(os.Interrupt))
 	f.check(away.Wait())
-	f.busy = f.worker(ctx, "busy", true)
+	f.busy = f.worker("busy", true)
 	f.eventually(ctx, "busy worker reports full inventory", func() bool {
 		m := f.machine(ctx, "busy")
 		return m.Fresh && m.Inventory.Kind.OS == runtime.GOOS
@@ -314,7 +321,11 @@ func (f *releaseWorkers) start(ctx context.Context, queue string) {
 		// the worker transferred custody to the replacement binary.
 		_ = os.WriteFile(filepath.Join(f.workDir(), "finish"), nil, 0600)
 	})
+	// The queue takes back a grant whose core became busy before the worker
+	// received it, so the command may begin in a later attempt than the first.
 	f.eventually(ctx, "attempt starts", func() bool {
+		f.job, err = c.Job(ctx, f.job.ID, "")
+		f.check(err)
 		f.process, err = os.ReadFile(filepath.Join(f.workDir(), "name"))
 		return err == nil
 	})
@@ -382,7 +393,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 	f.check(err)
 	job, err := c.Job(ctx, f.job.ID, "")
 	f.check(err)
-	if job.State != contract.StateRunning || job.Attempt != 1 || job.Starts != 1 {
+	if job.State != contract.StateRunning || job.Attempt != f.job.Attempt || job.Starts != 1 {
 		f.t.Fatalf("job custody changed: %s attempt=%d starts=%d", job.State, job.Attempt, job.Starts)
 	}
 	_, err = exec.CommandContext(ctx, "kill", "-0", fmt.Sprint(f.busy.Process.Pid)).Output()
@@ -391,7 +402,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 		m.Inventory.WorkerService != pendingTestUnit {
 		f.t.Fatalf("offline worker lost its last observed state: %+v", m)
 	}
-	away := f.worker(ctx, "away", false)
+	away := f.worker("away", false)
 	f.eventually(ctx, "returning worker converges", func() bool { return current("away") })
 	f.write(filepath.Join(f.workDir(), "finish"), nil, 0600)
 	f.eventually(ctx, "attempt completes and releases", func() bool {
@@ -399,7 +410,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 		f.check(err)
 		return job.State.Terminal() && job.ReleaseConfirmed
 	})
-	if job.State != contract.StateSucceeded || job.Starts != 1 || job.Attempt != 1 || len(job.OutputRefs) != 1 {
+	if job.State != contract.StateSucceeded || job.Starts != 1 || job.Attempt != f.job.Attempt || len(job.OutputRefs) != 1 {
 		f.t.Fatalf("completion was not accepted once: %s attempt=%d starts=%d outputs=%v", job.State, job.Attempt, job.Starts, job.OutputRefs)
 	}
 	result := filepath.Join(f.root, "result")
@@ -424,7 +435,8 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	const release = "v7.2.0"
 	f := buildReleaseWorkers(t, release)
-	ctx := t.Context() // the job waits until this machine has a free core
+	ctx, cancel := testhost.Context(t) // the job waits until this machine has a free core
+	defer cancel()
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
@@ -445,7 +457,10 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 		if !os.SameFile(before, now) {
 			break
 		}
-		f.check(ctx.Err())
+		if ctx.Err() != nil {
+			f.explain()
+			t.Fatalf("the approved release never replaced the shared binary: %v", ctx.Err())
+		}
 	}
 	// Stop the queue first, so what is checked is what is killed.
 	f.check(running.Process.Signal(syscall.SIGSTOP))
@@ -459,7 +474,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	_ = approve.Wait() // its reply may have been lost with the queue
 
 	running = f.startQueue(ctx)
-	f.busy = f.worker(ctx, "busy", false)
+	f.busy = f.worker("busy", false)
 	f.finish(ctx, release)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
@@ -487,7 +502,8 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 func TestReleaseItsQueueCannotRunReachesNoWorker(t *testing.T) {
 	const broken, recovered = "v7.2.0", "v7.3.0"
 	f := buildReleaseWorkers(t, recovered)
-	ctx := t.Context()
+	ctx, cancel := testhost.Context(t)
+	defer cancel()
 	f.write(filepath.Join(f.root, "broken.go"), []byte(`package main
 
 import (
@@ -554,12 +570,13 @@ func main() {
 func TestNewerInstallThanItsQueue(t *testing.T) {
 	const newer = "v7.2.0"
 	f := buildReleaseWorkers(t, newer)
-	ctx := t.Context()
+	ctx, cancel := testhost.Context(t)
+	defer cancel()
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
 	f.start(ctx, "http://"+f.address)
 	started := time.Now()
-	away := f.worker(ctx, "away", false)
+	away := f.worker("away", false)
 	f.eventually(ctx, "away worker is back", func() bool { return f.machine(ctx, "away").Sample.At.After(started) })
 	next, err := os.ReadFile(f.next)
 	f.check(err)
