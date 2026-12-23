@@ -72,18 +72,14 @@ func (t *Tx) ExpireInputs(id string) error {
 
 const jobInputs = "json_extract(data, '$.inputs')"
 
-// jobRow is a job as stored, with only the inputs it does not share.
-type jobRow struct {
-	*Job
-	Spec contract.Spec `json:"spec"`
-}
-
-func storedRow(j *Job) jobRow {
-	row := jobRow{Job: j, Spec: j.Spec}
-	if j.Inputs != "" {
-		row.Spec.Files = j.OwnInputs
+// storedRow is a job as stored, with only the inputs it does not share.
+func storedRow(j *Job) *Job {
+	if j.Inputs == "" {
+		return j
 	}
-	return row
+	row := *j
+	row.Spec.Files = j.OwnInputs
+	return &row
 }
 
 func (t *Tx) decodeJob(data []byte) (*Job, error) {
