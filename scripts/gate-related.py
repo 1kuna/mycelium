@@ -120,8 +120,6 @@ def pr_suites(paths):
                 tests.add("v7/internal/paged")
         elif directory in {"v7/contract/pinned/schemas", "v7/contract/pinned/examples"} and path.endswith(".json"):
             sources.add("v7/contract/pinned")
-        elif path == "v7/install/retired_host_bridge.ps1":
-            sources.add("v7/install")
         elif path.startswith("v7/author/testdata/"):
             tests.update(("v7/author", "v7/env"))
         elif path.startswith("v7/env/testdata/"):
@@ -138,8 +136,6 @@ def pr_suites(paths):
             tests.add("@python-client")
         elif path.endswith(".md") and (directory == "." or path.startswith("docs/")):
             # The quick gate already checks the Markdown links.
-            if path == "docs/operations.md":
-                tests.add("@python-client")
             if path == "docs/v7/pipelines.md":
                 tests.add("v7/author")
         elif path in {"docs/assets/how-it-works.svg", "docs/assets/how-it-works-dark.svg"}:
@@ -189,7 +185,7 @@ def select(base):
     for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
     if (any(path.startswith(("clients/python/", "skills/")) for path in paths)
-            or paths & {"docs/operations.md", "examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
+            or paths & {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
         selection["@python-client"] = "."
     if "docs/v7/pipelines.md" in paths:
         selection["v7/author"] = "."

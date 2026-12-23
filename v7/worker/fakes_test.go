@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -100,6 +99,15 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errOffline
 	}
 	return r, nil
+}
+
+func (f *fakeAPI) Leave(context.Context, string, bool) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return false, errOffline
+	}
+	return false, nil
 }
 
 func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
@@ -417,7 +425,6 @@ func (r *fakeRunner) spec(i int) contract.ProcessSpec {
 
 type fakeProber struct {
 	clock contract.Clock
-	pause time.Duration
 	sig   chan contract.HostSignal
 	inv   *contract.Inventory
 
@@ -426,7 +433,6 @@ type fakeProber struct {
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 	entered     chan struct{} // receipt of a blocked read
 	hostGate    chan struct{} // set: Sample blocks here after its memory reading
-	pulse       bool          // a pressure event the next memory reading consumes
 	memoryReads int
 }
 
@@ -477,13 +483,7 @@ func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
-	if p.pulse {
-		p.pulse = false
-		s.Pools = slices.Clone(s.Pools)
-		s.Pools[0].Pressure = true
-	}
 	s.At = p.clock.Now()
-	s.Owner.Pause = p.pause
 	return s, nil
 }
 

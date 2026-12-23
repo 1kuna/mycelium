@@ -382,6 +382,8 @@ type Staged struct {
 	Bytes uint64            // fetched to this machine for it (cache misses)
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
+	// Models an ephemeral attempt read from the machine's cache, as REPO@REVISION.
+	SharedModels []string
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the
@@ -605,13 +607,6 @@ const CauseExitUnknown = "exit_unknown"
 // period (1 to 5 s) is too slow for it: at 12 GiB/s of model-load growth,
 // 5 s is 60 GiB the stop term would have to keep free.
 const MemoryPeriod = 200 * time.Millisecond
-
-// LinuxPressureWindow is the kernel PSI trigger's notification interval.
-const LinuxPressureWindow = 2 * time.Second
-
-// LinuxPressureStall is the full memory stall within that window that raises
-// a pressure event.
-const LinuxPressureStall = 50 * time.Millisecond
 
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {

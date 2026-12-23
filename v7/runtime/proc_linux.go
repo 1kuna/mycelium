@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 func processCapacityError(err error) bool { return errors.Is(err, syscall.EAGAIN) }
@@ -321,23 +323,38 @@ func setBackground(pid int, background bool) error {
 	return unix.Setpriority(unix.PRIO_PROCESS, pid, prio)
 }
 
-// procUsage is one process's anonymous and shared memory (the counting
-// rule's anon+shmem; per-process kernel memory has no counter) and CPU.
-func procUsage(pid int) (uint64, float64, error) {
+// procUsage reads one process: anonymous and shared memory (the counting
+// rule's anon+shmem; per-process kernel memory has no counter), CPU
+// seconds, and disk bytes where the kernel lets this user see them.
+func procUsage(pid int) (usage, error) {
 	f, err := statFields(pid)
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
 	bytes, err := groupRSS(pid)
 	if err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
 	var ticks float64
 	for _, i := range []int{11, 12, 13, 14} { // utime stime cutime cstime
 		n, _ := strconv.ParseFloat(f[i], 64)
 		ticks += n
 	}
-	return bytes, ticks / clockTicks, nil
+	u := usage{ram: bytes, cpu: ticks / clockTicks}
+	if counts, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid)); err == nil {
+		u.disk = &contract.DiskUse{}
+		for line := range strings.Lines(string(counts)) {
+			k, v, _ := strings.Cut(strings.TrimSpace(line), ": ")
+			n, _ := strconv.ParseUint(v, 10, 64)
+			switch k {
+			case "read_bytes":
+				u.disk.ReadBytes = n
+			case "write_bytes":
+				u.disk.WriteBytes = n
+			}
+		}
+	}
+	return u, nil
 }
 
 // All live threads share one address space. After pthread_exit the leader

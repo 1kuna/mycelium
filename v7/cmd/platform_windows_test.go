@@ -307,7 +307,7 @@ func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTr
 	cfg.Bound = func() { close(bound) }
 	if tray != nil {
 		cfg.API = &windowsTrialClient{Client: c, t: t}
-		go watchWindowsSwitch(run, cfg, bound, tray, io.Discard)
+		cfg.Off = windowsSwitch(tray)
 	}
 	w := &windowsTrialWorker{root: node.StateRoot, exited: make(chan struct{})}
 	go func() {

@@ -58,9 +58,9 @@ func windowsQualification(out io.Writer, retry bool) error {
 	// native command. Leave enough time for WSL boot and queue check-ins.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	result := "Qualification passed. Windows and WSL2 CUDA ran together on the selected drive. CUDA jobs took turns on the GPU."
+	result := "This PC passed its checks. It can run Windows, Linux and GPU jobs."
 	if err := qualifyWindows(ctx, n); err != nil {
-		result = "Qualification incomplete. " + err.Error()
+		result = "Some checks did not pass. " + err.Error()
 	}
 	report = windowsQualificationReport{Version: version, Root: n.StateRoot, Result: result}
 	data, err := json.Marshal(report)

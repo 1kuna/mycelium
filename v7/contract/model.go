@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -260,8 +261,9 @@ type Pool struct {
 	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
 	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
 	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
-	Pressure        bool   `json:"pressure,omitempty"`
-	LegacyDiscount  bool   `json:"-" yaml:"-"` // pre-upgrade free was already discounted
+	Pressure        bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning       bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	LegacyDiscount  bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -300,18 +302,32 @@ func (s Sample) WithInteractiveReserve(gb uint64) Sample {
 	return s
 }
 
+// RAMEvidence describes the reading behind a memory decision and the room
+// calculated from it, for the log.
+func (s Sample) RAMEvidence(room uint64, attempts int) string {
+	var ram Pool
+	if i := slices.IndexFunc(s.Pools, func(p Pool) bool { return p.Name == "ram" }); i >= 0 {
+		ram = s.Pools[i]
+	}
+	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
+		ram.FreeBytes, ram.ReclaimableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
+}
+
 // AdmissionReserve protects a burst of interactive use without moving the
 // worker's memory-stop threshold.
 func (p Pool) AdmissionReserve() uint64 {
 	return max(p.ReserveBytes, p.InteractiveReserveBytes)
 }
 
-// BlocksStart includes OS pressure, which can signal stalls even with room.
+// AtAdmissionReserve reports that no measured RAM is left for work to use.
+func (p Pool) AtAdmissionReserve() bool {
+	return p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes || p.AtReserve()
+}
+
+// BlocksStart holds new starts. Work that already holds a grant keeps its
+// room through Pressure and answers only to AtAdmissionReserve.
 func (p Pool) BlocksStart() bool {
-	if p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes {
-		return true
-	}
-	return p.AtReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
+	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
 // AdmissionCapacity is the hardware and owner limit before live usage.
@@ -350,6 +366,8 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`
+	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
+	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
@@ -419,6 +437,28 @@ type OwnerPresence struct {
 	Pause time.Duration `json:"usual_pause,omitempty"`
 }
 
+// DiskUse is what one process tree has moved to and from physical disks.
+type DiskUse struct {
+	ReadBytes    uint64  `json:"read_bytes"`
+	WriteBytes   uint64  `json:"write_bytes"`
+	Reads        uint64  `json:"reads,omitempty"`  // operations, where the kernel counts them
+	Writes       uint64  `json:"writes,omitempty"` // operations, where the kernel counts them
+	StallSeconds float64 `json:"stall_seconds,omitempty"`
+}
+
+func (d *DiskUse) Bytes() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.ReadBytes + d.WriteBytes
+}
+
+// Load is what a machine's shared resources carried, averaged over a time.
+type Load struct {
+	Cores              float64 `json:"cores"`                           // busy CPU cores
+	DiskBytesPerSecond float64 `json:"disk_bytes_per_second,omitempty"` // zero where the host has no counter
+}
+
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
 	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
@@ -427,8 +467,9 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
-	Incomplete bool              `json:"-"`     // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"` // every counter read for the whole run so far
+	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
+	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
+	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
 }
 
 // ---- Learning ----------------------------------------------------------
@@ -495,6 +536,8 @@ type Observation struct {
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
+	Disk        *DiskUse            `json:"disk,omitempty"`
+	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 }
 
@@ -1080,6 +1123,8 @@ type LaunchFailure struct {
 	Version     string `json:"version,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Detail      string `json:"detail"`
+	// Until retries a fault the worker's evidence can't show as repaired.
+	Until *time.Time `json:"until,omitempty"`
 }
 
 type JobView struct {

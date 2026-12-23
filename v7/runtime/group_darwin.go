@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 const procRealUIDOnly = 5 // PROC_RUID_ONLY
@@ -25,12 +27,11 @@ type darwinUIDGroup struct {
 	lease     string
 	uid       uint32
 	empty     bool
-	cpu       map[int]float64
-	exitedCPU float64
+	used      usageLedger
 }
 
 func newDarwinUIDGroup(leader int, p *plan) *darwinUIDGroup {
-	return &darwinUIDGroup{leader: leader, exe: p.Exe, user: p.Policy.JobUser, root: p.Dirs.Root, lease: p.Policy.JobLease, uid: p.Policy.JobUID, cpu: map[int]float64{}}
+	return &darwinUIDGroup{leader: leader, exe: p.Exe, user: p.Policy.JobUser, root: p.Dirs.Root, lease: p.Policy.JobLease, uid: p.Policy.JobUID}
 }
 
 func (g *darwinUIDGroup) id() string {
@@ -284,55 +285,43 @@ func (g *darwinUIDGroup) close() {
 }
 
 type darwinUsage struct {
-	PID int
-	RAM uint64
-	CPU float64
+	PID  int
+	RAM  uint64
+	CPU  float64
+	Disk *contract.DiskUse `json:",omitempty"` // nil from an older installed helper
 }
 
-func (g *darwinUIDGroup) memory() (uint64, float64, error) {
+func (g *darwinUIDGroup) usage() (usage, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.empty {
-		return 0, g.exitedCPU, nil
+		return g.used.total(nil), nil
 	}
-	var ram uint64
-	cpu := g.exitedCPU
+	var u usage
 	err := g.own(func(string, darwinJobLease) error {
 		var err error
-		ram, cpu, err = g.memoryOwned()
+		u, err = g.usageOwned()
 		return err
 	})
-	return ram, cpu, err
+	return u, err
 }
 
-func (g *darwinUIDGroup) memoryOwned() (uint64, float64, error) {
+func (g *darwinUIDGroup) usageOwned() (usage, error) {
 	// Darwin permits a foreign real-UID inventory but denies its physical
 	// footprint. Use the administrator's non-interactive measurement path.
 	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "read", strconv.FormatUint(uint64(g.uid), 10)).Output()
 	if err != nil {
-		return 0, 0, fmt.Errorf("read plain macOS process footprint: %w", err)
+		return usage{}, fmt.Errorf("read plain macOS process footprint: %w", err)
 	}
 	var readings []darwinUsage
 	if err := json.Unmarshal(out, &readings); err != nil {
-		return 0, 0, err
+		return usage{}, err
 	}
-	next := make(map[int]float64, len(readings))
-	var ram uint64
+	now := make(map[int]usage, len(readings))
 	for _, r := range readings {
-		ram += r.RAM
-		next[r.PID] = max(g.cpu[r.PID], r.CPU)
+		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk}
 	}
-	for pid, cpu := range g.cpu {
-		if _, alive := next[pid]; !alive {
-			g.exitedCPU += cpu
-		}
-	}
-	g.cpu = next
-	cpu := g.exitedCPU
-	for _, t := range next {
-		cpu += t
-	}
-	return ram, cpu, nil
+	return g.used.total(now), nil
 }
 
 func darwinJobProcesses(action, rawUID string) error {
@@ -373,14 +362,14 @@ func darwinJobProcesses(action, rawUID string) error {
 		}
 		var usage []darwinUsage
 		for _, pid := range pids {
-			ram, cpu, err := procUsage(pid)
+			u, err := procUsage(pid)
 			if err == syscall.ESRCH {
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			usage = append(usage, darwinUsage{PID: pid, RAM: ram, CPU: cpu})
+			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk})
 		}
 		return json.NewEncoder(os.Stdout).Encode(usage)
 	}
