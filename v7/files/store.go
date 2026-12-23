@@ -35,7 +35,6 @@ type Store struct {
 	root       string
 	peerToken  string
 	cold       *ColdTier
-	local      localStorage
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
 	publishing sync.Map        // per-digest publication and hot expiry
@@ -61,16 +60,6 @@ type StoreOption func(*Store)
 
 // WithPeerToken authorizes checkpoint verification against registered holders.
 func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerToken = token } }
-
-// Blob operations run under the placement lock. Upload operations
-// run with the sole writer for that digest.
-type localStorage interface {
-	openStored(string, int64) (*os.File, os.FileInfo, bool, error)
-	install(contract.FileRef, string, bool) error
-	removeStored(string) error
-	savePrefix(uploadState, int64, hash.Hash) error
-	clearUpload(string)
-}
 
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.
@@ -98,7 +87,6 @@ func OnExpired(fn func(context.Context, string) (bool, error)) StoreOption {
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex()}
-	s.local = s
 	for _, o := range opts {
 		o(s)
 	}
@@ -195,7 +183,7 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	return s.local.openStored(sha, size)
+	return s.openStored(sha, size)
 }
 
 func (s *Store) openStored(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
@@ -302,7 +290,7 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 		} else if corruptHot {
 			// The verified cold copy can serve reads once this exact
 			// corrupt inode stops shadowing it.
-			err = s.local.removeStored(sha)
+			err = s.removeStored(sha)
 		} else {
 			present = true
 		}
@@ -498,7 +486,7 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 		return err
 	}
 	s.index.removed(ref.SHA256, true)
-	return s.local.removeStored(ref.SHA256)
+	return s.removeStored(ref.SHA256)
 }
 
 func (s *Store) removeStored(sha string) error {
@@ -549,7 +537,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) err
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.local.install(ref, path, replace); err != nil {
+	if err := s.install(ref, path, replace); err != nil {
 		return err
 	}
 	s.index.landed(ref)
@@ -870,7 +858,7 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		next.Offset, next.Sum = offset, sum
 		// A lost final PATCH reply can expose even the complete offset
 		// through HEAD before finishUpload publishes the blob.
-		if err := s.local.savePrefix(next, st.Offset, h); err != nil {
+		if err := s.savePrefix(next, st.Offset, h); err != nil {
 			return err
 		}
 		st = next
@@ -916,7 +904,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		}
 	}
 	if hex.EncodeToString(h.Sum(nil)) != st.SHA256 {
-		s.local.clearUpload(st.SHA256)
+		s.clearUpload(st.SHA256)
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
@@ -938,7 +926,7 @@ func (s *Store) expireUploads(before time.Time) {
 		}
 		path := s.statePath(st.SHA256)
 		if info, err := os.Stat(path); err == nil && info.ModTime().Before(before) {
-			s.local.clearUpload(st.SHA256)
+			s.clearUpload(st.SHA256)
 		}
 		release()
 	}
