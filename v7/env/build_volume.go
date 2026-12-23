@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,16 +109,22 @@ func (v *buildVolume) fill(ctx context.Context) error {
 		if free < left+volumeUnit {
 			return v.charge()
 		}
+		largest := uint64(math.MaxUint64)
 		for excess := free - left; excess > 0; {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			// The last files are the smallest, and the first released.
-			n := min(excess, max(ballastChunk, excess/16))
+			n := min(excess, largest, max(ballastChunk, excess/16))
 			path := filepath.Join(dir, strconv.Itoa(len(v.ballast)))
 			open, err := allocateBallast(path, n)
 			if err != nil {
-				return buildVolumeError("bound the volume", errors.Join(err, os.RemoveAll(path)))
+				err = errors.Join(err, os.RemoveAll(path))
+				if errors.Is(err, syscall.ENOSPC) && n > volumeUnit {
+					largest = n / 2 // the file's own metadata needs room too
+					continue
+				}
+				return buildVolumeError("bound the volume", err)
 			}
 			v.ballast = append(v.ballast, ballastFile{path, n, open})
 			excess -= n
