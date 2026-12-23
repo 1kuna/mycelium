@@ -129,25 +129,45 @@ type DiskRetry struct {
 	// back after it, ends it.
 	After time.Duration     `json:"after,omitempty"`
 	Tried map[string]uint64 `json:"tried,omitempty"`
+
+	// Kept counts the refusals of launches the machine had made room for, up
+	// to the last one, at KeptAt. See Presses.
+	Kept   int       `json:"kept,omitempty"`
+	KeptAt time.Time `json:"kept_at,omitzero"`
 }
 
-// The delay only has to prevent a tight loop. Production's room is kept from
-// other work meanwhile, so a long one would leave the machine idle.
+// Presses says whether the machine may still make room for this work: stop
+// other work for it, or keep disk free for it. After a few refusals that did
+// not help, so it leaves the others alone and only takes room that is free. It
+// presses once more after each of ever longer waits, or room that others always
+// use would never come to it.
+func (r DiskRetry) Presses(now time.Time) bool {
+	const few = 3
+	return r.Kept < few || now.After(r.KeptAt.Add(maxDiskDelay<<min(r.Kept-few, 6)))
+}
+
+// The delay only has to prevent a tight loop. While production's room is kept
+// from other work, a long one would leave the machine idle.
 const (
 	maxDiskDelay           = 32 * time.Minute
 	maxProductionDiskDelay = 2 * time.Minute
 )
 
-// Following spaces out r, a refusal on the machine that already gave last.
-// The delay halves for each maxDiskDelay without a refusal since it ended.
-func (r DiskRetry) Following(last DiskRetry, production bool) DiskRetry {
-	most := maxDiskDelay
-	if production {
-		most = maxProductionDiskDelay
-	}
+// Following spaces out r, the refusal of a launch granted at granted on the
+// machine that already gave last. The delay halves for each maxDiskDelay
+// without a refusal since it ended.
+func (r DiskRetry) Following(last DiskRetry, granted time.Time, production bool) DiskRetry {
+	r.Kept, r.KeptAt = last.Kept, last.KeptAt
 	if r.At.Equal(last.At) {
 		r.After, r.Tried = last.After, last.Tried // the same one, reported again
 		return r
+	}
+	if last.Presses(granted) {
+		r.Kept, r.KeptAt = last.Kept+1, r.At
+	}
+	most := maxDiskDelay
+	if production && r.Presses(r.At) {
+		most = maxProductionDiskDelay
 	}
 	quiet := max(0, r.At.Sub(last.At)-last.After) / maxDiskDelay
 	if faded := last.After >> min(quiet, 63); quiet == 0 || faded >= time.Minute {

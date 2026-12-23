@@ -728,7 +728,7 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 // A strict tier advantage reclaims room immediately from non-production
 // attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil ||
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil || !j.v.DiskRetries[h.a.Machine].Presses(p.now) ||
 		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}

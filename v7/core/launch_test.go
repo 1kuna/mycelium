@@ -1115,7 +1115,7 @@ func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 			e.submit(s)
 			e.tick()
 			var reports []contract.AttemptReport
-			for refusals := 0; refusals < 5; {
+			for refusals := 0; refusals < 3; {
 				got := checkin(reports...)
 				reports = nil
 				if got == nil {
@@ -1164,7 +1164,7 @@ func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 			}
 			production := submit("production", 5*gib)
 			var reports []contract.AttemptReport
-			for refusals := 0; refusals < 6; {
+			for refusals := 0; refusals < 3; {
 				got := checkin(reports...)
 				reports = nil
 				if got == nil {
@@ -1206,6 +1206,104 @@ func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 				t.Errorf("started in minute: production %d, the large experiment %d", started[production], started[large])
 			}
 		})
+	}
+}
+
+// Production that a machine refuses every time costs other work there little:
+// after a few tries nothing is stopped for it and no disk is kept for it.
+func TestRefusalsCostOtherWorkLittle(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+		for _, c := range []struct {
+			name             string
+			cores            int
+			production, disk uint64
+			lasts            time.Duration
+			finish, stops    int
+		}{
+			{"cores full", 2, gib, gib / 4, time.Hour, 20, 12},
+			{"disk short", 1, 5 * gib, 4 * gib, 5 * time.Minute, 90, 0},
+		} {
+			t.Run(name+"/"+c.name, func(t *testing.T) {
+				e, sweep, root, _ := ledgerQueue(t, planner())
+				id, err := localfs.Volume(root)
+				must(t, err)
+				submit := func(class string, disk uint64) string {
+					s := spec(class)
+					s.Class, s.Needs.CPUCores, s.Disk = class, c.cores, &contract.DiskNeeds{MinScratchBytes: disk}
+					return e.submit(s).ID
+				}
+				production := submit("production", c.production)
+				for range 100 {
+					submit("experiment", c.disk)
+				}
+				type run struct {
+					ref   contract.AttemptRef
+					began time.Time
+					hold  contract.DiskReservation
+				}
+				var live []run
+				var reports []contract.AttemptReport
+				finished, stops := 0, 0
+				end := func(r run, outcome contract.Outcome) {
+					r.hold.Release()
+					must(t, e.complete("m1", "s1", r.ref, outcome == "", outcome, nil))
+				}
+				for range 600 {
+					e.clock.Advance(time.Minute)
+					now, inv := e.clock.Now(), inventory
+					inv.LogicalCPUs = 8
+					live = slices.DeleteFunc(live, func(r run) bool {
+						if now.Sub(r.began) < c.lasts {
+							reports = append(reports, contract.AttemptReport{Ref: r.ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &r.began})
+							return false
+						}
+						end(r, "")
+						finished++
+						return true
+					})
+					sample := contract.Sample{At: now, DiskAt: now, FreeCPUs: float64(8 - c.cores*len(live)), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
+						Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}
+					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Sample: sample})
+					must(t, err)
+					reports = nil
+					files.Keep(sweep, map[string]uint64{root: r.ProductionDisk[id]})
+					for _, d := range r.Directives {
+						if d.Action == contract.ActStop {
+							live = slices.DeleteFunc(live, func(r run) bool {
+								if r.ref != d.Ref {
+									return false
+								}
+								end(r, contract.OutcomePlanned)
+								stops++
+								return true
+							})
+						}
+						if d.Action != contract.ActStart {
+							continue
+						}
+						retry := sample.DiskRetry("")
+						if d.Ref.Job == production {
+							retry.Need = map[string]uint64{id: c.production}
+							reports = append(reports, refusedDisk(d.Ref, retry))
+							continue
+						}
+						hold, err := sweep.Need(files.WithSpare(files.WithWriteOwner(e.ctx, d.Ref)), root, c.disk)
+						if err != nil {
+							retry.Need = files.RefusedNeed(err)
+							reports = append(reports, refusedDisk(d.Ref, retry))
+							continue
+						}
+						live = append(live, run{d.Ref, now, hold})
+					}
+					e.tick()
+				}
+				if finished < c.finish || stops > c.stops {
+					t.Errorf("in ten hours %d finished and %d were stopped, want at least %d and at most %d", finished, stops, c.finish, c.stops)
+				}
+			})
+		}
 	}
 }
 

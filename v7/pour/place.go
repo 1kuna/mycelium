@@ -565,6 +565,9 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
+		if !j.v.DiskRetries[r.m.v.ID].Presses(p.now) {
+			outs = nil
+		}
 		if r.m.noServer(r) {
 			if !urgent(j) || p.now.Sub(r.m.failing) < serverTries {
 				continue

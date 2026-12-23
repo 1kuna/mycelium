@@ -657,7 +657,7 @@ func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause,
 		retry.Tried[id] = room + min(a.DiskRoom[id]-min(a.DiskRoom[id], room), max(own, retry.Need[id]))
 	}
 	if last, again := j.DiskRetries[machine]; again {
-		retry = retry.Following(last, j.Spec.Class == "production")
+		retry = retry.Following(last, a.GrantedAt, j.Spec.Class == "production")
 	}
 	j.DiskRetries[machine] = retry
 }

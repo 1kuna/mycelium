@@ -1126,6 +1126,13 @@ func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	reading.Need = files.RefusedNeed(err)
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
+	if !files.KeptRoom(err) { // the sample may be from before others wrote
+		for id := range reading.Need {
+			if room, ok := reading.Tried[id]; ok {
+				reading.Tried[id] = files.ReservationRoom(err, room)
+			}
+		}
+	}
 	return &reading
 }
 

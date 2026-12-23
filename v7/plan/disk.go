@@ -246,8 +246,9 @@ func (p *pass) reclaim(r *route) {
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 		return
 	}
-	production := r.j.v.Class == "production"
-	kept := production && r.j.v.DiskRetries[id].OnlyDelayed(m.v)
+	retry := r.j.v.DiskRetries[id]
+	production := r.j.v.Class == "production" && retry.Presses(p.now)
+	kept := production && retry.OnlyDelayed(m.v)
 	for _, on := range m.v.Sample.Disk {
 		v := m.volumes.space[on.ID]
 		added := m.volumes.additional(r.writes, on.ID)
@@ -288,7 +289,7 @@ func (r *route) diskShort() string {
 // is all r's job lacks there.
 func (p *pass) yieldDisk(r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked || r.diskFits() {
+	if _, taken := p.out.Yields[id]; taken || !r.j.v.DiskRetries[id].Presses(p.now) || m.volumes.space == nil || r.block != nil && !r.diskBlocked || r.diskFits() {
 		return false
 	}
 	roomy := *r
