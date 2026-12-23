@@ -631,6 +631,10 @@ when a job can traverse their parent directories. Set the existing worker's
 
 ### Run Linux jobs on Macs
 
+This is off unless the machines that take part were installed with
+`--commands` (`"commands": true` in their configuration): the donor and each
+Mac. Other machines run their jobs as before.
+
 A Mac worker runs ARM Linux CPU jobs in a small Linux guest, one per job, with
 the tools, prepared environments and system files of an ARM Linux worker (the
 donor). The Mac needs nothing installed. `myce status` shows these jobs like
@@ -645,7 +649,7 @@ install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
 ```
 
 Macs fetch the kernel from the donor and find a new donor by themselves. To
-turn this off, move that file away and restart the donor's worker.
+turn this off on one machine, install it with `--commands=false`.
 
 A Mac also runs Intel Linux CPU jobs when an Intel Linux worker is attached to
 lend its files. Guests still start from the ARM donor's kernel, and Apple's
