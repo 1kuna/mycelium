@@ -57,7 +57,8 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 			case opportunity.Opportunity:
 				ledger = append(ledger, opportunity)
 			}
-			if s.idle {
+			// Without a memory reading only the reason is worth reporting.
+			if s.idle && (!m.memoryUnavailable() || s.report.Reason != "") {
 				for i := range p.out.Capacity {
 					a := &p.out.Capacity[i]
 					if a.Machine == m.v.ID && slices.Contains(a.Slots, s.report.Slot) {
@@ -113,7 +114,7 @@ func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
 	if best == nil && (s.device == nil || !slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 })) {
 		return
 	}
-	if j.v.Reason == nil && j.v.Ready && s.roomy(m) {
+	if !j.v.LegacyPlan && j.v.Reason == nil && j.v.Ready && s.roomy(m) {
 		s.report.Reason = contract.NearerIdleReason(s.report.Reason, p.idleReason(s, j, best, physical))
 	}
 	if why := p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID); why != "" {
