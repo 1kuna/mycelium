@@ -1328,9 +1328,11 @@ func TestSampleOrder(t *testing.T) {
 		if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 			t.Fatal("a successor reused the predecessor's sample sequence")
 		}
+		h.w.mu.Lock() // the log sender reads the attempts
 		delete(h.w.attempts, peer.Ref)
-		a.launch.PlannedOn.Session = h.w.session
 		h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
+		h.w.mu.Unlock()
+		a.launch.PlannedOn.Session = h.w.session
 		if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
 			t.Fatal("ignored new installer cleanup on the planned reading")
 		}
