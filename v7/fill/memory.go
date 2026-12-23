@@ -26,7 +26,6 @@ type footprints struct {
 	pools map[string][]reading // thinned as they age, always spanning the whole run
 	high  map[string]uint64
 	rate  map[string]float64
-	held  time.Duration // spent frozen, which says nothing about its growth
 }
 
 type reading struct {
@@ -35,9 +34,8 @@ type reading struct {
 }
 
 // Observe folds in one memory reading. known holds each attempt's learned
-// peaks; a guess or a declared size does not belong there. frozen are the
-// attempts held in place.
-func (m *Memory) Observe(s *contract.Sample, known map[contract.AttemptRef]map[string]uint64, frozen map[contract.AttemptRef]bool) {
+// peaks; a guess or a declared size does not belong there.
+func (m *Memory) Observe(s *contract.Sample, known map[contract.AttemptRef]map[string]uint64) {
 	if m.jobs == nil {
 		m.jobs, m.growth = map[contract.AttemptRef]*footprints{}, map[string]float64{}
 	}
@@ -59,24 +57,13 @@ func (m *Memory) Observe(s *contract.Sample, known map[contract.AttemptRef]map[s
 			m.jobs[r.Ref] = j
 		}
 		j.known = known[r.Ref]
-		if frozen[r.Ref] {
-			j.held += dt
-		}
-		at := s.At.Add(-j.held)
 		for pool, b := range r.Footprint {
 			total[pool] += b
+			if h := j.pools[pool]; dt > 0 && len(h) > 0 {
+				j.rate[pool] = (float64(b) - float64(h[len(h)-1].bytes)) / s.At.Sub(h[len(h)-1].at).Seconds()
+			}
 			j.high[pool] = max(j.high[pool], b, r.HighWater[pool])
-			h := j.pools[pool]
-			if frozen[r.Ref] && len(h) > 0 {
-				h[len(h)-1].bytes, j.rate[pool] = b, 0 // it may have been moved out
-				continue
-			}
-			if len(h) > 0 {
-				if ran := at.Sub(h[len(h)-1].at).Seconds(); dt > 0 && ran > 0 {
-					j.rate[pool] = (float64(b) - float64(h[len(h)-1].bytes)) / ran
-				}
-			}
-			j.pools[pool] = thin(append(h, reading{at, b}))
+			j.pools[pool] = thin(append(j.pools[pool], reading{s.At, b}))
 		}
 		r.Growth = j.rate
 	}
@@ -148,15 +135,10 @@ func (m *Memory) margin(pool string) uint64 {
 
 // Room is what a pool can hand out: free now, less what running jobs are
 // expected to take, less what they could take before the worker reacts.
-func (m *Memory) Room(p contract.Pool) uint64 { return m.room(p, nil) }
-
-// room leaves out what the jobs in held would take: they do not run.
-func (m *Memory) room(p contract.Pool, held map[contract.AttemptRef]bool) uint64 {
+func (m *Memory) Room(p contract.Pool) uint64 {
 	var ahead uint64
 	for ref := range m.jobs {
-		if !held[ref] {
-			ahead += m.Ahead(ref, p.Name)
-		}
+		ahead += m.Ahead(ref, p.Name)
 	}
 	return p.FreeBytes - min(p.FreeBytes, ahead+m.margin(p.Name))
 }
@@ -235,16 +217,15 @@ func PutBack(jobs []Job) (contract.AttemptRef, bool) {
 // faster than expected, so it must be able to double. With nothing else
 // running it continues regardless, or the machine would sit still.
 func (m *Memory) Thaw(p contract.Pool, jobs []Job) (contract.AttemptRef, bool) {
-	best, found, running, held := Job{}, false, false, map[contract.AttemptRef]bool{}
+	best, found, running := Job{}, false, false
 	for _, j := range jobs {
-		held[j.Ref] = j.Frozen
 		if !j.Frozen {
 			running = true
 		} else if !found || j.Work > best.Work {
 			best, found = j, true
 		}
 	}
-	if !found || running && (m.Short(p) || m.room(p, held) < best.Footprint) {
+	if !found || running && (m.Short(p) || m.Room(p) < best.Footprint) {
 		return contract.AttemptRef{}, false
 	}
 	return best.Ref, true

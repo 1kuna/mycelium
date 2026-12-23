@@ -38,7 +38,7 @@ func run(t *testing.T, cpus int, output func(jobs int) float64, seconds int) (in
 				Footprint: map[string]uint64{"ram": 1 << 26}})
 			running[ref] = true
 		}
-		m.Memory.Observe(&s, nil, nil)
+		m.Memory.Observe(&s, nil)
 		m.Observe(&s, cpus, running)
 		last = s.Fill
 		jobs += s.Fill.Starts
@@ -75,7 +75,7 @@ func TestMemoryStillExpected(t *testing.T) {
 		var m Memory
 		for i := range 40 {
 			s := contract.Sample{At: time.Unix(int64(i), 0), Attempts: []contract.AttemptReading{{Ref: ref, Footprint: map[string]uint64{"ram": shape(i)}}}}
-			m.Observe(&s, known, nil)
+			m.Observe(&s, known)
 		}
 		return &m
 	}
@@ -86,16 +86,6 @@ func TestMemoryStillExpected(t *testing.T) {
 	level := grow(func(i int) uint64 { return uint64(min(i, 5)) << 30 }, nil)
 	if got := level.Ahead(ref, "ram"); got != 0 {
 		t.Errorf("a level job expects nothing more, got %d", got)
-	}
-	// It climbed for 20 s, was frozen for 20 and has just gone on: the time it
-	// was held does not make it level.
-	var held Memory
-	for i := range 42 {
-		s := contract.Sample{At: time.Unix(int64(i), 0), Attempts: []contract.AttemptReading{{Ref: ref, Footprint: map[string]uint64{"ram": uint64(min(i, 20)+max(0, i-40)) << 27}}}}
-		held.Observe(&s, nil, map[contract.AttemptRef]bool{ref: i > 20 && i <= 40})
-	}
-	if got, size := held.Ahead(ref, "ram"), uint64(21)<<27; got < size*4/10 {
-		t.Errorf("a climbing job that was held is expected to climb on, got %d of %d", got, size)
 	}
 	known := grow(func(int) uint64 { return 1 << 30 }, map[contract.AttemptRef]map[string]uint64{ref: {"ram": 5 << 30}})
 	if got := known.Ahead(ref, "ram"); got != 4<<30 {
