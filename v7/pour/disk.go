@@ -80,9 +80,9 @@ func newDisk(m *contract.MachineView) disk {
 // there, and private is what that attempt has reserved so far.
 func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) writes {
 	d := j.PrivateDisk
-	growth := contract.AddBytes(max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch), contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	growth := d.Writes(*v)
 	if a != nil && !a.Launching {
-		return writes{state: growth}
+		return writes{state: growth - min(private, growth)}
 	}
 	alone := isPrivate(j, v)
 	w := writes{shared: map[string]uint64{}}
@@ -116,7 +116,8 @@ func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView,
 	for i := range v.SidecarEnvironments {
 		recipe(&v.SidecarEnvironments[i])
 	}
-	w.state = contract.AddBytes(w.state-min(private, w.state), growth)
+	w.state = contract.AddBytes(w.state, growth)
+	w.state -= min(private, w.state)
 	return w
 }
 
@@ -136,6 +137,19 @@ func (d disk) added(w writes, id string) uint64 {
 	return n
 }
 
+// atLeast raises w to the room a refused write turned out to need.
+func (d disk) atLeast(w writes, need map[string]uint64) writes {
+	for id, bytes := range need {
+		more := bytes - min(bytes, d.added(w, id))
+		if id == d.state {
+			w.state = contract.AddBytes(w.state, more)
+		} else if id == d.cache {
+			w.cache = contract.AddBytes(w.cache, more)
+		}
+	}
+	return w
+}
+
 // fits asks for room now, or with empty for room once everything else on
 // the machine is gone.
 func (d disk) fits(w writes, empty bool) bool {
@@ -146,6 +160,20 @@ func (d disk) fits(w writes, empty bool) bool {
 		}
 	}
 	return len(d.vols) > 0
+}
+
+// refuses says why j's disk can't be had on r's machine now, whatever the
+// worker evicts, or "".
+func (r *route) refuses(j *contract.JobView) string {
+	for _, on := range r.m.v.Sample.Disk {
+		if why := on.Short(r.m.disk.added(r.writes, on.ID), j.Class == "production"); why != "" {
+			return why
+		}
+	}
+	if t, ok := j.DiskRetries[r.m.v.ID]; ok && t.Waiting(r.m.v.Sample) {
+		return t.Reason
+	}
+	return ""
 }
 
 // short says what w lacks on the first volume it does not fit.

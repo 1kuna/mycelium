@@ -442,6 +442,27 @@ type DiskVolume struct {
 	// free. LentBytes is the most it may ever hold here (#3372).
 	RoomBytes uint64 `json:"room_bytes"`
 	LentBytes uint64 `json:"lent_bytes"`
+	// Idle is what evicting unused files would add to RoomBytes, as of the
+	// worker's last count. It is nil before the first.
+	Idle *IdleDisk `json:"idle,omitempty"`
+}
+
+// IdleDisk is larger for production, which may also take the files that other
+// waiting production reads.
+type IdleDisk struct {
+	ForProduction uint64 `json:"for_production"`
+	ForOthers     uint64 `json:"for_others"`
+}
+
+// Reach is the most room the volume can give work now, evictions included.
+func (v DiskVolume) Reach(production bool) uint64 {
+	switch {
+	case v.Idle == nil:
+		return math.MaxUint64
+	case production:
+		return AddBytes(v.RoomBytes, v.Idle.ForProduction)
+	}
+	return AddBytes(v.RoomBytes, v.Idle.ForOthers)
 }
 
 func (s Sample) HasVolumeLedger() bool {
@@ -1433,6 +1454,12 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 	return r.StagingEstimate
 }
 
+// Writes is what an attempt's own command may put on disk beside its inputs and
+// environment. Its worker holds that much until the command ends.
+func (d DiskNeeds) Writes(v Variant) uint64 {
+	return AddBytes(max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes), AddBytes(d.OutputBytes, d.CheckpointBytes))
+}
+
 // DiskDemand includes the cold build and staging peak on hosts that own
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
@@ -1444,10 +1471,8 @@ func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool)
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
-	need := max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes)
+	need := d.Writes(v)
 	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
-	add(d.OutputBytes)
-	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
 		target := v.isolatedBuildTarget(m.Inventory, legacy)
@@ -1670,9 +1695,13 @@ type Plan struct {
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
-	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
-	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
-	Yields     map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
+
+	// ProductionNeed is the same for waiting production, which alone may take
+	// the files that production reads. It leaves out the writes already held there.
+	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
+	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build        `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
@@ -1916,4 +1945,45 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// WantDisk asks a worker to make room on a volume for waiting work. A request
+// that nothing there can meet now never hides one that can be met. When none
+// can, the smallest keeps the worker's count of its idle files current.
+func (p *Plan) WantDisk(machine string, v DiskVolume, need uint64, production bool) {
+	p.DiskNeed[machine] = max(p.DiskNeed[machine], need)
+	to, reach := &p.VolumeNeed, v.Reach(production)
+	if production {
+		to = &p.ProductionNeed
+		for _, write := range v.Writes {
+			need -= min(need, write.Remaining)
+			reach -= min(reach, write.Remaining)
+		}
+	}
+	if *to == nil {
+		*to = map[string]map[string]uint64{}
+	}
+	if (*to)[machine] == nil {
+		(*to)[machine] = map[string]uint64{}
+	}
+	asked := (*to)[machine]
+	if last, ok := asked[v.ID]; ok {
+		if need > reach || last > reach {
+			need = min(need, last)
+		} else {
+			need = max(need, last)
+		}
+	}
+	asked[v.ID] = need
+}
+
+// Short says why work that adds bytes can't start on v even once every
+// idle file there is gone, or "" when it can.
+func (v DiskVolume) Short(bytes uint64, production bool) string {
+	reach := v.Reach(production)
+	if bytes <= reach {
+		return ""
+	}
+	gib := func(n uint64) float64 { return float64(n) / (1 << 30) }
+	return fmt.Sprintf("needs %.1f GiB of disk, but this machine can free only %.1f GiB now", gib(bytes), gib(reach))
 }

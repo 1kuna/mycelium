@@ -185,7 +185,6 @@ func (b *wheelBudget) room(ctx context.Context, size int64) (contract.DiskReserv
 	part, err := files.Carve(ctx, b.hold, bytes)
 	if err == nil && part != nil {
 		b.held -= bytes
-		b.kept += bytes
 	}
 	return part, err
 }
@@ -234,7 +233,7 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		var charged uint64
+		var charged, before uint64
 		for last := false; ; {
 			began := time.Now()
 			var written uint64
@@ -249,9 +248,16 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 				}
 				return nil // uv moves files while this looks
 			})
-			if written > charged {
-				files.Charge(b.hold, written-charged)
-				charged = written
+			// A folder uv renames during the walk can be seen under both names,
+			// so while uv runs only what two walks agree on counts.
+			sure := written
+			if !last {
+				sure = min(written, before)
+			}
+			before = written
+			if sure > charged {
+				files.Charge(b.hold, sure-charged)
+				charged = sure
 			}
 			if last {
 				return

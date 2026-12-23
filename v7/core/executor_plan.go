@@ -661,6 +661,12 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
+		if need, ok := p.plan.VolumeNeed[id]; ok {
+			plan.VolumeNeed = map[string]map[string]uint64{id: need}
+		}
+		if need, ok := p.plan.ProductionNeed[id]; ok {
+			plan.ProductionNeed = map[string]map[string]uint64{id: need}
+		}
 		worker := planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision}
 		if plan.Builds[id] != nil || plan.Prefetch[id] != "" {
 			worker.ParityGeneration = p.parityGeneration

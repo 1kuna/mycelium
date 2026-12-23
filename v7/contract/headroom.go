@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -112,7 +113,21 @@ func (e Exit) ResourceError() error {
 type DiskRetry struct {
 	At     time.Time         `json:"at"`
 	Room   map[string]uint64 `json:"room"`
+	Need   map[string]uint64 `json:"need,omitempty"` // volume -> room the refused write needs; absent when the system refused it
 	Reason string            `json:"reason"`
+	// After is how long to leave the machine alone once refusals there repeat:
+	// a reading that says the write fits was wrong last time.
+	After time.Duration `json:"after,omitempty"`
+}
+
+// Following spaces out r, a refusal on the machine that already gave last.
+func (r DiskRetry) Following(last DiskRetry) DiskRetry {
+	if r.At.Equal(last.At) {
+		r.After = last.After // the same one, reported again
+	} else {
+		r.After = min(max(2*last.After, time.Minute), 32*time.Minute)
+	}
+	return r
 }
 
 func (s Sample) DiskRetry(reason string) DiskRetry {
@@ -126,9 +141,20 @@ func (s Sample) DiskRetry(reason string) DiskRetry {
 	return retry
 }
 
+// Waiting says whether the refused write still wouldn't fit. When its size is
+// unknown, only more room than there was can tell.
 func (r DiskRetry) Waiting(sample Sample) bool {
-	if sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At) {
+	if sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At.Add(r.After)) {
 		return true
+	}
+	if len(r.Need) > 0 {
+		return slices.ContainsFunc(sample.Disk, func(v DiskVolume) bool {
+			need, refused := r.Need[v.ID]
+			for _, write := range v.Writes {
+				need = AddBytes(need, write.Remaining)
+			}
+			return refused && v.RoomBytes < need
+		})
 	}
 	legacy := !sample.HasVolumeLedger()
 	for _, v := range sample.Disk {

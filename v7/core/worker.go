@@ -569,8 +569,15 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		for _, row := range vol.Writes {
 			pending = contract.AddBytes(pending, row.Remaining)
 		}
-		if volumes := q.plan.VolumeNeed[c.Machine]; volumes != nil {
+		volumes, production := q.plan.VolumeNeed[c.Machine], q.plan.ProductionNeed[c.Machine]
+		if volumes != nil || production != nil {
 			want, wanted = volumes[vol.ID]
+		}
+		if need, ok := production[vol.ID]; ok {
+			if reply.ProductionDisk == nil {
+				reply.ProductionDisk = map[string]uint64{}
+			}
+			reply.ProductionDisk[vol.ID] = need
 		}
 		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
 			if demand := q.cfg.StoreDemand(); demand > 0 {
@@ -985,8 +992,10 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		fits := func(v contract.DiskVolume) bool {
 			return v.RoomBytes >= scratch
 		}
+		reach := func(v contract.DiskVolume, production bool) uint64 { return v.Reach(production) >> 30 }
 		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes || (x.RoomBytes == 0) != (y.RoomBytes == 0) ||
-			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
+			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) ||
+			reach(x, true) != reach(y, true) || reach(x, false) != reach(y, false) {
 			return true
 		}
 	}
@@ -1745,7 +1754,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000,
+		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if pipelineResident(j) {

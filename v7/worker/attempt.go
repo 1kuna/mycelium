@@ -53,6 +53,7 @@ type attempt struct {
 	spool   *spool
 	envKeys []string // holds acquired by this worker process
 	replay  bool     // a pre-start record recovered from another worker
+	promise *diskPromise
 
 	// Guarded by worker.mu.
 	writing         chan struct{} // non-nil while a replicated record is being synced
@@ -102,7 +103,11 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		phase:    contract.PhaseStaging,
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
-	a.launchCtx, a.stopLaunch = context.WithCancel(files.WithWriteOwner(a.ctx, a.ref))
+	launchCtx := files.WithWriteOwner(a.ctx, a.ref)
+	if l.Class != "production" {
+		launchCtx = files.WithSpare(launchCtx)
+	}
+	a.launchCtx, a.stopLaunch = context.WithCancel(launchCtx)
 	return a
 }
 
@@ -301,7 +306,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		return
 	}
 	if a.cause.Code == contract.CauseDiskHeadroom {
-		a.refusedDisk = diskRefusal(w.sample)
+		a.refusedDisk = diskRefusal(w.sample, nil)
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
@@ -333,8 +338,10 @@ func (w *worker) life(a *attempt) {
 		if !ok {
 			return
 		}
+		a.endPromise()
 		res = w.settle(a, exit)
 	}
+	a.endPromise()
 	w.finishAttempt(a, res)
 }
 
@@ -593,7 +600,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 		}
 	}
-	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
+	if err := w.promiseDisk(a); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
 	}
 	w.mu.Lock()
@@ -913,6 +920,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	spec.StartBefore = w.contactEnds
 	w.freeRoom(startCtx, a)
+	if a.promise != nil {
+		a.promise.base = attemptBytes(a.dirs)
+		w.mu.Lock()
+		a.rec.DiskBase = a.promise.base
+		w.mu.Unlock()
+	}
 	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
@@ -935,6 +948,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			return w.refuseViewFallback(a, reason, err), nil
 		}
 		return w.refuse(a, causeOf(err, "launch_failed"), err), nil
+	}
+	if a.promise != nil {
+		go w.settlePromise(a, a.promise)
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
@@ -1094,8 +1110,9 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-func diskRefusal(sample contract.Sample) *contract.DiskRetry {
+func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
+	reading.Need = files.RefusedNeed(err)
 	return &reading
 }
 
@@ -1113,7 +1130,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	var refusedRAM *contract.RAMRetry
 	if cause.Code == contract.CauseDiskHeadroom {
 		w.mu.Lock()
-		refusedDisk = diskRefusal(w.sample)
+		refusedDisk = diskRefusal(w.sample, err)
 		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {

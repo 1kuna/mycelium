@@ -99,10 +99,9 @@ func (d *diskDemand) share(key string, size uint64) {
 
 func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) diskDemand {
 	d := j.PrivateDisk
-	growth := max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch)
-	growth = contract.AddBytes(growth, contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	growth := d.Writes(v)
 	if a != nil && !a.Launching {
-		return diskDemand{state: growth}
+		return diskDemand{state: growth - min(private, growth)}
 	}
 	var demand diskDemand
 	privateInputs := j.Ephemeral || !m.Inventory.RetainsData(0)
@@ -134,8 +133,8 @@ func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineVie
 	for i := range v.SidecarEnvironments {
 		addRecipe(&v.SidecarEnvironments[i])
 	}
-	demand.state -= min(private, demand.state)
 	demand.state = contract.AddBytes(demand.state, growth)
+	demand.state -= min(private, demand.state)
 	return demand
 }
 
@@ -154,6 +153,19 @@ func (d diskRoom) additional(w diskDemand, id string) uint64 {
 		})
 	}
 	return n
+}
+
+// atLeast raises w to the room a refused write turned out to need.
+func (d diskRoom) atLeast(w diskDemand, need map[string]uint64) diskDemand {
+	for id, bytes := range need {
+		more := bytes - min(bytes, d.additional(w, id))
+		if id == d.state {
+			w.state = contract.AddBytes(w.state, more)
+		} else if id == d.cache {
+			w.cache = contract.AddBytes(w.cache, more)
+		}
+	}
+	return w
 }
 
 func (d diskRoom) fits(w diskDemand, ceiling bool) bool {
@@ -213,27 +225,35 @@ func (p *pass) reclaim(r *route) {
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 		return
 	}
-	for volume, v := range m.volumes.space {
-		need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, volume))
+	for _, on := range m.v.Sample.Disk {
+		v := m.volumes.space[on.ID]
+		need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, on.ID))
 		if !v.below && v.free >= need {
 			continue
 		}
-		if p.out.VolumeNeed == nil {
-			p.out.VolumeNeed = map[string]map[string]uint64{}
-		}
-		if p.out.VolumeNeed[id] == nil {
-			p.out.VolumeNeed[id] = map[string]uint64{}
-		}
-		p.out.VolumeNeed[id][volume] = max(p.out.VolumeNeed[id][volume], need)
-		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
+		p.out.WantDisk(id, on, need, r.j.v.Class == "production")
 	}
+}
+
+// diskShort says why r's machine can't free the disk r needs, or "".
+func (r *route) diskShort() string {
+	for i := range r.m.v.Sample.Disk {
+		on := &r.m.v.Sample.Disk[i]
+		if on.Idle == nil || r.m.volumes.space == nil {
+			continue
+		}
+		if why := on.Short(r.m.volumes.additional(r.writes, on.ID), r.j.v.Class == "production"); why != "" {
+			return why
+		}
+	}
+	return ""
 }
 
 // yieldDisk has less urgent builds on r's machine give up their disk when it
 // is all r's job lacks there.
 func (p *pass) yieldDisk(r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked {
+	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked || r.diskFits() {
 		return false
 	}
 	roomy := *r
@@ -272,7 +292,7 @@ func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machin
 		on.disk = m.diskCeil
 		return &on, uint64(need - m.disk)
 	}
-	demand := setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0)
+	demand := m.volumes.atLeast(setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Need)
 	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
 		return m, 0
 	}

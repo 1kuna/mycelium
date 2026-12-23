@@ -377,7 +377,10 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	if got := causeCode(t, err); got.Operation != "input_staging" || got.Class != "storage_full" || got.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("staging lost the sweep's disk refusal: %+v", got)
 	}
-	if len(cache.entries) != 1 || cache.entries[0].Key != "live" {
+	if len(cache.removed) != 4 {
+		t.Fatalf("writes that can never fit evicted %v", cache.removed[4:])
+	}
+	if err := CheckHeadroom(context.Background(), s, vol, 6*gb); err != nil || len(cache.entries) != 1 || cache.entries[0].Key != "live" {
 		t.Fatalf("a write that needs the room takes waiting work's entries, never a running one's: %v", cache.entries)
 	}
 }
@@ -399,6 +402,9 @@ func TestProductionEntriesAreEvictedLast(t *testing.T) {
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, 1000 * gb, nil }
 	if err := CheckHeadroom(t.Context(), s, vol, gb); err != nil || !reflect.DeepEqual(cache.removed, []string{"queued-input"}) {
 		t.Fatalf("removed %v, %v", cache.removed, err)
+	}
+	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 3*gb); !errors.Is(err, ErrNoRoom) || len(cache.removed) != 1 {
+		t.Fatalf("other work took what production reads: removed %v, %v", cache.removed, err)
 	}
 }
 
@@ -519,6 +525,14 @@ func TestFullReservationAdmitsNewWorkByEvictingCache(t *testing.T) {
 	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "too-big"), Bytes: 70 * gb}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a write larger than everything evictable was admitted: %v", err)
 	}
+	if len(cache.removed) != 3 {
+		t.Fatalf("a write that can never fit evicted %v", cache.removed[3:])
+	}
+	rest, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "fits"), Bytes: 60 * gb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest.Release()
 	if len(cache.entries) != 1 || cache.entries[0].Key != "input-9" {
 		t.Fatalf("lost the running attempt's input: %v", cache.entries)
 	}
@@ -650,5 +664,38 @@ func TestPrefetchEvictsOnlyEntriesNobodyReads(t *testing.T) {
 	hold.Release()
 	if _, err := s.Reserve(ahead, contract.DiskWrite{Path: filepath.Join(vol, "more"), Bytes: 30 * gb}); !errors.Is(err, ErrNoRoom) || len(cache.entries) != 2 {
 		t.Fatalf("prefetch took a running or queued entry: removed %v: %v", cache.removed, err)
+	}
+}
+
+// A restarted worker takes back a running job's whole hold before it knows how
+// much of it is on disk. Counting those bytes twice once emptied the caches.
+func TestResumedHoldEvictsNothingBeforeItsCount(t *testing.T) {
+	const written = 55 * gib // of 60 GiB held
+	vol := t.TempDir()
+	var freed uint64
+	cache := &shelf{freed: &freed}
+	for i := range 10 {
+		cache.entries = append(cache.entries, contract.CacheEntry{Key: strconv.Itoa(i), Volume: vol, Bytes: 5 * gib})
+	}
+	s := NewSweeper(900 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + 10*gib + freed, 1000 * gib, nil }
+	hold, err := Resume(t.Context(), s, vol, 60*gib, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(t.Context(), s, vol, 0); err != nil || len(cache.removed) > 0 {
+		t.Fatalf("the startup pass evicted %v, %v", cache.removed, err)
+	}
+	wrote := make(chan error)
+	go func() { wrote <- CheckHeadroom(t.Context(), s, vol, 5*gib) }()
+	select {
+	case err := <-wrote:
+		t.Fatalf("a write didn't wait for the count: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	Settle(hold, written)
+	if err := <-wrote; err != nil || len(cache.removed) > 0 {
+		t.Fatalf("a write that fits evicted %v, %v", cache.removed, err)
 	}
 }
