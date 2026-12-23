@@ -524,3 +524,51 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 		t.Fatalf("fresh proof should make the route eligible without waiting: %+v", retry)
 	}
 }
+
+// A machine whose NAS mount is gone refuses the same job on every offer.
+// It waits out the retry delay while another machine takes the job.
+func TestRefusedStagingHoldsTheMachine(t *testing.T) {
+	refuse := func(t *testing.T) (*env, contract.Job) {
+		e := newEnv(t)
+		e.cfg.Planner = plan.New()
+		e.reopen()
+		j := e.submit(spec("x"))
+		e.checkin("m1", "s1")
+		e.tick()
+		first := find(e.checkin("m1", "s1"), contract.ActStart)
+		if first == nil {
+			t.Fatal("missing first offer")
+		}
+		cause := &contract.Cause{Operation: "input_staging", Class: "storage_unavailable", Reason: `shared input "data"`}
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+		e.reopen()
+		e.checkin("m1", "s1")
+		e.tick()
+		if again := find(e.checkin("m1", "s1"), contract.ActStart); again != nil {
+			t.Fatalf("regranted at once to the refusing machine: %+v", again.Ref)
+		}
+		got := e.job(j.ID)
+		if got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 ||
+			got.Hold == nil || got.Hold.Scope != "m1" || !strings.Contains(got.Hold.Detail, cause.Reason) {
+			t.Fatalf("state %s, losses %d, retries %d, hold %+v", got.State, got.Losses, got.InfrastructureRetries, got.Hold)
+		}
+		return e, j
+	}
+	t.Run("another machine", func(t *testing.T) {
+		e, j := refuse(t)
+		e.checkin("m2", "s2")
+		e.tick()
+		if next := find(e.checkin("m2", "s2"), contract.ActStart); next == nil || next.Ref.Job != j.ID {
+			t.Fatal("a healthy machine did not take the job")
+		}
+	})
+	t.Run("same machine", func(t *testing.T) {
+		e, j := refuse(t)
+		e.clock.Advance(contract.EnvironmentRetryDelay)
+		e.checkin("m1", "s1")
+		e.tick()
+		if next := find(e.checkin("m1", "s1"), contract.ActStart); next == nil || next.Ref.Job != j.ID {
+			t.Fatal("the machine was not tried again after the retry delay")
+		}
+	})
+}

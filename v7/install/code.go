@@ -15,8 +15,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/client"
@@ -241,6 +243,7 @@ func claimCode(ctx context.Context, code, origin, host string, report func(Step)
 	}
 	defer func() {
 		if err != nil && current != "" {
+			err = plainReach(err)
 			report(Step{ID: current, State: StepFailed, Detail: err.Error()})
 		}
 	}()
@@ -291,6 +294,18 @@ func claimCode(ctx context.Context, code, origin, host string, report func(Step)
 		return "", "", "", errors.Join(failures...)
 	}
 	return "", "", "", errors.New("no fleet on this network recognises this code: it may be mistyped, used or expired")
+}
+
+// plainReach puts a failed connection in the owner's words.
+func plainReach(err error) error {
+	var dial *net.OpError
+	switch {
+	case !errors.As(err, &dial):
+		return err
+	case runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH):
+		return errors.New("macOS is blocking the local network: allow Mycelium in System Settings > Privacy & Security > Local Network, then try again")
+	}
+	return fmt.Errorf("could not reach the fleet at %s: check that it is running and that this machine is on its network", dial.Addr)
 }
 
 // discoverFleet prints "found" when a queue answers on the local network

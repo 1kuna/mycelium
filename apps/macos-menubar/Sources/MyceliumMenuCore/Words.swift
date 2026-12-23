@@ -23,6 +23,15 @@ public enum Words {
         }
     }
 
+    /// Where to get the join code. The word joiners keep --app on one line.
+    public static func nearby(_ fleet: Bool?) -> String {
+        switch fleet {
+        case true?: "Your fleet is on this network. Run myce invite -\u{2060}-\u{2060}app on one of its machines and type the code here."
+        case false?: "No fleet found on this network. Connect to its network, or get a code that includes its address: myce invite -\u{2060}-\u{2060}app --queue HOST."
+        case nil: "Run myce invite -\u{2060}-\u{2060}app on a fleet machine and type the code here. Allow Local Network access if macOS asks."
+        }
+    }
+
     /// Whole percent, without the sign: 0.384 → "38".
     public static func percent(_ fraction: Double) -> String {
         "\(Int((max(0, min(1, fraction)) * 100).rounded()))"
