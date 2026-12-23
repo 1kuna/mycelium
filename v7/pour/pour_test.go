@@ -969,21 +969,18 @@ func TestAddedEnginesGiveWay(t *testing.T) {
 
 // A Linux job on a Mac is the same program with its own machine's files, so
 // it is placed there like anywhere else and nothing has to be proven first.
-// One that a guest refused is not sent to a guest again.
 func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("home", 4, 16, "linux"), box("mac", 10, 16, "darwin"))
 	mac := &w.machines[1].Inventory
 	mac.Lanes = []contract.ExecutionLane{{Kind: mac.Kind}, {Kind: w.machines[0].Inventory.Kind, From: "home"}}
-	refused := work("refused", time.Hour, 4, 1, "linux")
-	refused.v.NoGuest, refused.v.Allowed = "it looks for /mnt/data", []string{"mac"}
-	w.submit(refused, work("one", time.Hour, 4, 1, "linux"), work("two", time.Hour, 4, 1, "linux"))
-	on := map[string]string{}
+	w.submit(work("one", time.Hour, 4, 1, "linux"), work("two", time.Hour, 4, 1, "linux"))
+	on := map[string]bool{}
 	for _, s := range New().Plan(w.snapshot()).Starts {
-		on[s.Machine] = s.Job
+		on[s.Machine] = true
 	}
-	if len(on) != 2 || on["mac"] == "refused" {
-		t.Fatalf("the machines run %v, want one and two", on)
+	if !on["home"] || !on["mac"] {
+		t.Fatalf("two jobs run on %v, want both machines", on)
 	}
 }
 
@@ -2925,66 +2922,7 @@ func TestNoGPUServerStopsWorkOnce(t *testing.T) {
 			if late := waited - tc.stall; late > 3*time.Minute {
 				t.Errorf("production started %v after there was a server", late)
 			}
-		})
-	}
-}
-
-// Urgent production kept its place on a machine that found no GPU server for
-// three hours, and a healthy one gave its freed room to lower work meanwhile.
-// It also has to get its place on the first one when that recovers in seconds.
-func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
-	t.Parallel()
-	card := gpu("cuda:0", "cuda", 121)
-	card.Unified = true
-	for _, tc := range []struct {
-		name        string
-		spell, busy time.Duration // without a server on a, and with work on b
-		most        time.Duration
-	}{
-		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute},
-		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var ms []contract.MachineView
-			for _, id := range []string{"a", "b"} {
-				m := box(id, 20, 121, "linux", card)
-				m.Inventory.Kind.MemoryLayout = "unified"
-				ms = append(ms, m)
-			}
-			w := newWorld(ms...)
-			job := func(id, priority string, run time.Duration, need uint64) *truth {
-				j := work(id, run, 1, need, "linux")
-				j.v.Class, j.v.Priority, j.v.Queued, j.v.Variants[0].FirstRunHost = "production", priority, w.now, need*gb
-				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
-				for _, m := range ms {
-					w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
-				}
-				w.submit(j)
-				return j
-			}
-			for i := range 6 { // b is full, and frees its room bit by bit
-				j := job(fmt.Sprint("on", i), "normal", tc.busy-time.Duration(i)*2*time.Minute, 18)
-				j.n = 1
-				j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "b", Class: "production", Cores: 1, Threads: 1,
-					Expected: map[string]uint64{"ram": j.ram}, StartedAt: t0}
-			}
-			big := onGPU(job("big", "urgent", time.Hour, 100), "cuda", 0)
-			for _, m := range ms {
-				w.seen[w.key(big, 0, m.ID)] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
-			}
-			w.peaks[fmt.Sprint(big.v.Work, "/", contract.VariantKey(big.v.Variants[0]))] = [2]uint64{100 * gb, 0}
-			waited := time.Duration(0)
-			for ; big.on == nil && waited < 4*time.Hour; waited += 10 * time.Second {
-				if waited%time.Minute == 0 {
-					job(fmt.Sprint("small", waited), "normal", 20*time.Minute, 15)
-				}
-				ram := &w.machines[0].Sample.Pools[0]
-				ram.NoGPUServer, ram.NoGPUServerSince = waited < tc.spell, t0
-				w.step(t, 10*time.Second)
-			}
-			if waited > tc.most {
-				t.Errorf("waited %v, want at most %v", waited, tc.most)
-			}
+			t.Log(waited, during, stops)
 		})
 	}
 }

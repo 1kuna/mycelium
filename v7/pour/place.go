@@ -561,7 +561,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		if !r.open() {
 			continue
 		}
-		if at, _, ok := p.opening(r, false); ok && !r.m.noServer(r) {
+		if at, _, ok := p.opening(r, false); ok {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
@@ -921,14 +921,9 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 // smaller work cannot keep slipping in ahead of it. Once it gathers somewhere
 // it stays, unless that halves the wait. It returns why j waits,
 // and for which machine.
-//
-// A machine without a GPU server may take j in a moment or in hours. So its
-// place counts only where no other machine has one. It is kept as well while
-// it may still be the sooner of the two: what has lasted a minute is as likely
-// as not to last another.
 func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
-	var best, maybe *claim
-	soonest, perhaps := contract.Unknown, contract.Unknown
+	var best *claim
+	soonest := contract.Unknown
 	for _, r := range routes {
 		if r.never != "" || r.trial || r.block != nil {
 			continue
@@ -938,19 +933,10 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			if j.gathers(r) {
 				f /= 2
 			}
-			if r.m.noServer(r) {
-				if f < perhaps {
-					perhaps, maybe = f, &claim{j: j, r: r, devs: devs, at: at, due: at}
-				}
-			} else if f < soonest {
+			if f < soonest {
 				soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
 			}
 		}
-	}
-	if best == nil {
-		best = maybe
-	} else if maybe != nil && later(maybe.at, p.now.Add(p.now.Sub(maybe.r.m.failing))).Before(best.at) && len(maybe.r.m.claims) == 0 {
-		maybe.r.m.claims = append(maybe.r.m.claims, maybe)
 	}
 	var near *contract.Reason
 	var there *route
