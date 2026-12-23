@@ -284,7 +284,7 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			}
 			reported[entry.Ref] = true
 			span := entry.Span
-			if entry.Text != "" || span == nil || span.Stream != "combined" || span.Count <= 0 || span.Count > contract.LogSpanLimit || span.Count != int64(len(span.Data)) || span.Offset < 0 || span.Offset > 1<<63-1-span.Count {
+			if entry.Text != "" || span == nil || !span.Valid() {
 				return nil, command.ErrFormat
 			}
 		}

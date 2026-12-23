@@ -18,6 +18,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/internal/testhost"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var errLost = errors.New("disk I/O error")
@@ -71,12 +73,23 @@ func (t faultyTx) Commit() error {
 	case "not run":
 		*t.fault = ""
 		return errLost // the transaction is still open on this connection
+	case "sync failed":
+		*t.fault = ""
+		return syncFailed{}
 	case "disk gone":
 		*t.fault = "gone"
 		return errLost
 	}
 	return t.Tx.Commit()
 }
+
+// syncFailed is SQLite's error when the commit was written but not synced.
+// SQLite reads the database as if the commit never ran, while a copy of its
+// files opens with the commit in it.
+type syncFailed struct{}
+
+func (syncFailed) Error() string { return "disk I/O error (1034)" }
+func (syncFailed) Code() int     { return sqlite3.SQLITE_IOERR_FSYNC }
 
 func TestUncertainCommitIsReadBack(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
@@ -114,14 +127,45 @@ func TestUncertainCommitIsReadBack(t *testing.T) {
 		t.Fatalf("the queue did not recover: %d %v", seq, err)
 	}
 	want(4)
-	fault = "disk gone"
-	if _, err := put(5); !errors.Is(err, errUnsettled) {
-		t.Fatalf("an unknown result was guessed: %v", err)
+	stops := func(d *DB) {
+		t.Helper()
+		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", 5) }); !errors.Is(err, errUnsettled) {
+			t.Fatalf("an unknown result was guessed: %v", err)
+		}
+		select {
+		case <-d.Damaged():
+		default:
+			t.Fatal("the queue kept running with an unknown result")
+		}
 	}
-	select {
-	case <-d.Damaged():
-	default:
-		t.Fatal("the queue kept running with an unknown result")
+	fault = "disk gone"
+	stops(d)
+	d.Close()
+
+	d = openTest(t, path)
+	defer d.Close()
+	d.w.Close()
+	d.w = sql.OpenDB(faultyCommits{sqliteDSN(path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
+	d.w.SetMaxOpenConns(1)
+	fault = "sync failed"
+	stops(d)
+}
+
+// The checkpoint, the full check and any reader can hold SQLite's writer lock
+// for a moment. A decision waits for it.
+func TestWriteWaitsForWriterLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := openTest(t, path)
+	defer d.Close()
+	other := quietsql.Open(sqliteDSN(path, "mode=rw&_txlock=immediate"))
+	defer other.Close()
+	held, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(100*time.Millisecond, func() { held.Rollback() })
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", 1) }); err != nil {
+		t.Fatal(err)
 	}
 }
 

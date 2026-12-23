@@ -62,7 +62,7 @@ func TestDurationConverges(t *testing.T) {
 	}
 }
 
-// Planned and cancelled ends teach nothing; faults lower success, and a
+// Planned and cancelled ends teach nothing about time or success; faults lower success, and a
 // route that only failed stays a route.
 func TestOnlyAttributedEndsTeach(t *testing.T) {
 	base := []contract.Observation{obs(0, "a", contract.OutcomeAccepted, time.Hour)}
@@ -282,6 +282,28 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	m.Inventory.Devices[0].MemoryBytes = 32 * gb
 	if e := Build(nil, []contract.Observation{cardFailure}, t0.Add(time.Hour)).Estimate(workInput(""), card, m).PeakCard; e != 32*gb {
 		t.Fatalf("failed card overshoot taught %d GiB; want doubled and capped at 32", e/gb)
+	}
+	// A stopped run might still have grown: it can raise E, never lower it.
+	stopped := func(k int, bytes uint64) contract.Observation {
+		o := peak(k, bytes, contract.PoolPeak{Clean: true, Expected: 2 * gb})
+		o.Outcome, o.Stopped = contract.OutcomePlanned, true
+		return o
+	}
+	unmarked := stopped(0, 36*gb)
+	unmarked.Stopped = false
+	for _, tc := range []struct {
+		name string
+		runs []contract.Observation
+		want uint64
+	}{
+		{"under its declaration", []contract.Observation{stopped(0, gb)}, 2 * gb},
+		{"over its declaration, then under", []contract.Observation{stopped(0, 36*gb), stopped(1, gb)}, 36 * gb},
+		{"below a raise", []contract.Observation{peak(0, 12*gb, contract.PoolPeak{OverE: true}), stopped(1, 20*gb)}, 24 * gb},
+		{"recorded before stops taught", []contract.Observation{unmarked}, 2 * gb},
+	} {
+		if e := host(tc.runs, m); e != tc.want {
+			t.Errorf("stopped %s: %d GiB, want %d", tc.name, e/gb, tc.want/gb)
+		}
 	}
 	dirty := []contract.Observation{peak(0, 30*gb, contract.PoolPeak{})}
 	if e := host(dirty, m); e != 2*gb {

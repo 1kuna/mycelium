@@ -12,8 +12,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// Only project opportunities have durable endpoints. A later plan can
-// replace a defect or a legitimate wait without preserving its duration.
 func replayOpportunities(t *testing.T, v *paged.View, from, until time.Time) error {
 	if cutoff := until.Add(-contract.CapacityWindow); from.Before(cutoff) {
 		from = cutoff
@@ -27,12 +25,7 @@ func replayOpportunities(t *testing.T, v *paged.View, from, until time.Time) err
 		return err
 	}
 	view := contract.View{At: until, CapacityHistory: closed, CapacitySpells: history.Spells}
-	byHost := view.OpportunityHours("", from)
-	var hours float64
-	for _, h := range byHost {
-		hours += h
-	}
-	t.Logf("recorded project opportunities over %s: %.6f slot-hours on %d machines", until.Sub(from), hours, len(byHost))
+	t.Logf("idle slot hours beside ready work over %s: %+v", until.Sub(from), view.IdleBy(from, until))
 	return nil
 }
 

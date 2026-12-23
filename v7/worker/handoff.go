@@ -108,6 +108,30 @@ func (w *worker) acceptSeal(seal contract.TerminalSeal) error {
 	return w.persistSwitch()
 }
 
+// acceptMove leaves the ended cluster for the queue that continues it. The
+// pinned record is the switch: a crash before it is replaced repeats the
+// round, and one after it starts standalone from the session file. The
+// restart then adopts the running attempts, as an upgrade does.
+func (w *worker) acceptMove(moved contract.QueueMoved) error {
+	pending := w.rounds.pending
+	if pending == nil || !moved.Valid(w.cfg.SealKey, w.cfg.Cluster, w.rounds.highest) {
+		return errors.New("worker: invalid queue move")
+	}
+	session := pending.Session
+	switch moved.Session {
+	case "", pending.Session: // a forgotten machine introduces itself again
+	case pending.PreviousSession: // the last round never committed
+		session = pending.PreviousSession
+	default:
+		return errors.New("worker: queue holds another session for this machine")
+	}
+	root := w.cfg.Node.StateRoot
+	if err := replaceFile(sessionPath(root), []byte(session), w.syncFile); err != nil {
+		return err
+	}
+	return pinQueue(root, pinnedQueue{QueueCluster: contract.QueueCluster{Cluster: w.cfg.Cluster, SealKey: w.cfg.SealKey}, Moved: &moved.QueueMove})
+}
+
 func (w *worker) persistSwitch() error {
 	pending := w.rounds.pending
 	if err := w.saveHandoff(pending.Session, pending); err != nil {
@@ -127,8 +151,14 @@ func (w *worker) initLedger(dir string) (string, error) {
 		if err := localfs.SyncParent(dir); err != nil {
 			return "", err
 		}
-	} else if w.ledger != "" {
-		return "", nil
+	} else {
+		// A move ends the rounds this recorded.
+		if err := os.Remove(w.handoffPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if w.ledger != "" {
+			return "", nil
+		}
 	}
 	if w.ledger == "" {
 		w.ledger = w.session
@@ -407,7 +437,14 @@ func (w *worker) stagingInventory(cache stagingCache) *stagingPublication {
 	return nil
 }
 
-func PinnedCluster(root string) (*contract.QueueCluster, error) {
+// pinnedQueue is the replicated queue this machine follows, or followed
+// until it moved.
+type pinnedQueue struct {
+	contract.QueueCluster
+	Moved *contract.QueueMove `json:"moved,omitempty"`
+}
+
+func readPinned(root string) (*pinnedQueue, error) {
 	raw, err := os.ReadFile(filepath.Join(root, "queue-cluster.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -415,14 +452,40 @@ func PinnedCluster(root string) (*contract.QueueCluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	var profile contract.QueueCluster
-	if err := json.Unmarshal(raw, &profile); err != nil {
+	var pinned pinnedQueue
+	if err := json.Unmarshal(raw, &pinned); err != nil {
 		return nil, err
 	}
-	if !profile.Valid() {
+	if !pinned.Valid() {
 		return nil, errors.New("worker: invalid pinned queue cluster")
 	}
-	return &profile, nil
+	return &pinned, nil
+}
+
+func pinQueue(root string, pinned pinnedQueue) error {
+	raw, err := json.Marshal(pinned)
+	if err != nil {
+		return err
+	}
+	return replaceFile(filepath.Join(root, "queue-cluster.json"), raw, (*os.File).Sync)
+}
+
+// PinnedCluster is the replicated queue to follow, nil for a standalone one.
+func PinnedCluster(root string) (*contract.QueueCluster, error) {
+	pinned, err := readPinned(root)
+	if err != nil || pinned == nil || pinned.Moved != nil {
+		return nil, err
+	}
+	return &pinned.QueueCluster, nil
+}
+
+// MovedTo is the queue this machine moved to, "" if it never moved.
+func MovedTo(root string) (string, error) {
+	pinned, err := readPinned(root)
+	if err != nil || pinned == nil || pinned.Moved == nil {
+		return "", err
+	}
+	return pinned.Moved.Queue, nil
 }
 
 func (w *worker) pinCluster(ctx context.Context) error {
@@ -442,19 +505,18 @@ func (w *worker) pinCluster(ctx context.Context) error {
 		return errors.New("worker: invalid cluster announcement")
 	}
 	root := w.cfg.Node.StateRoot
-	pinned, err := PinnedCluster(root)
+	pinned, err := readPinned(root)
 	if err != nil {
 		return err
 	}
 	if pinned != nil {
+		if pinned.Moved != nil {
+			return errors.New("worker: this machine moved to queue " + pinned.Moved.Queue)
+		}
 		if pinned.Cluster != profile.Cluster || !bytes.Equal(pinned.SealKey, profile.SealKey) {
 			return errors.New("worker: queue identity changed")
 		}
 		return nil
 	}
-	raw, err := json.Marshal(profile)
-	if err != nil {
-		return err
-	}
-	return replaceFile(filepath.Join(root, "queue-cluster.json"), raw, (*os.File).Sync)
+	return pinQueue(root, pinnedQueue{QueueCluster: profile})
 }

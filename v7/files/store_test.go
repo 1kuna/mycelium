@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type cutTransport struct {
 	base    http.RoundTripper
 	mu      sync.Mutex
 	cut     bool
+	after   int64 // body bytes on the wire before the cut
 	offsets []int64
 	ranges  []string
 }
@@ -55,7 +57,7 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		c.offsets = append(c.offsets, off)
 		if !c.cut {
 			c.cut = true
-			r.Body = &cutBody{ReadCloser: r.Body, left: r.ContentLength / 2}
+			r.Body = &cutBody{ReadCloser: r.Body, left: c.after}
 		}
 	}
 	if v := r.Header.Get("Range"); v != "" {
@@ -63,9 +65,9 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	c.mu.Unlock()
 	res, err := c.base.RoundTrip(r)
-	if err == nil && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, blobsPath) && !c.cut && res.ContentLength > 1 {
+	if err == nil && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, blobsPath) && !strings.HasSuffix(r.URL.Path, "/chunks") && !c.cut {
 		c.cut = true
-		res.Body = &cutBody{ReadCloser: res.Body, left: res.ContentLength / 2}
+		res.Body = &cutBody{ReadCloser: res.Body, left: c.after}
 	}
 	return res, err
 }
@@ -73,7 +75,7 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
-	cut := &cutTransport{base: q.srv.Client().Transport}
+	cut := &cutTransport{base: q.srv.Client().Transport, after: 3 * mib}
 	transport := rivalTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodPatch {
 			wantJoin := !cut.cut
@@ -330,7 +332,7 @@ func TestCorruptedByteFailsVerificationAndLeavesNoBlob(t *testing.T) {
 
 func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	q := newQueueSide(t)
-	data := pattern(100_000)
+	data := pattern(mib)
 	ref := q.storeBytes(t, data)
 	head := rawRequest(t, q, http.MethodHead, blobsPath+ref.SHA256, nil, nil)
 	if head.StatusCode != 200 || head.ContentLength != ref.SizeBytes || head.Header.Get("ETag") != `"`+ref.SHA256+`"` {
@@ -344,7 +346,7 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 
 	// A download starts over from a crashed process's part, and resumes
 	// its own after a cut.
-	cut := &cutTransport{base: q.srv.Client().Transport}
+	cut := &cutTransport{base: q.srv.Client().Transport, after: 400_000}
 	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
 	dest := t.TempDir() + "/out/data.bin"
 	writeFile(t, dest+".myce-part", data[:30_000])
@@ -354,7 +356,8 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("resumed download differs")
 	}
-	if len(cut.ranges) != 1 || cut.ranges[0] != "bytes=50000-" {
+	// Whole 128 KiB blocks of the cut reply are kept.
+	if want := []string{"bytes=393216-1048575"}; !slices.Equal(cut.ranges, want) {
 		t.Fatalf("ranges %v", cut.ranges)
 	}
 

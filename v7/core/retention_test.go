@@ -1574,3 +1574,32 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 		t.Fatal("settled delivery remains")
 	}
 }
+
+// Replicated history holds cleanup events without a cutoff. They must keep
+// removing what they removed when they were committed.
+func TestCapacityCleanupReplaysItsCommittedCutoff(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		window time.Duration // zero: an event committed without a cutoff
+		left   int
+	}{{0, 0}, {contract.CapacityWindow, 1}} {
+		env := newEnv(t)
+		must(t, env.q.RecordStoreRefusal("m", "upload", "free space", 1))
+		env.clock.Advance(25 * time.Hour)
+		e, _, _ := migrateCommands(t, env)
+		f := testChoices(e)
+		f.Clock = env.clock.Now().UnixNano()
+		event := command.Event{Op: command.Prune, Phase: pruneMisses}
+		if c.window != 0 {
+			event.Cutoff = f.Clock - int64(c.window)
+		}
+		applyEvent(t, e, event, f)
+		n := 0
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			return planRows(v, store.CapacityMisses, func(*paged.View, int64) error { n++; return nil })
+		}))
+		if n != c.left {
+			t.Errorf("window %s left %d of 1 record, want %d", c.window, n, c.left)
+		}
+	}
+}

@@ -63,7 +63,7 @@ platform family.
 | Evidence | Expected peak |
 | --- | --- |
 | Proven memory failure | Twice the larger of the peak and grant, capped when the machine can provide an increase |
-| Clean exact-recipe history | Maximum of the last 20 accepted peaks for the frozen command, environment and inputs |
+| Clean exact-recipe history | Maximum of the last 20 learned peaks for the frozen command, environment and inputs |
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
@@ -74,6 +74,11 @@ bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
 commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner
 reserve, and the job's hard minimum still apply.
+
+An accepted run teaches its clean peak. An attempt that was stopped might
+still have grown, so its peak counts only when it passed the job's charge. It
+can raise the next charge, never lower it. A model engine is no exception: one
+released before it did much work peaks below what the next one will need.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card

@@ -101,6 +101,15 @@ func (m *Member) CapacityHistory(from, through time.Time) (out []contract.Capaci
 	return out, err
 }
 
+func (m *Member) Reliability(from, through time.Time) (out contract.Reliability, err error) {
+	err = m.bulkRead(context.Background(), func(v *paged.View) error {
+		var err error
+		out, err = queueView{pin: v}.reliability(from, through)
+		return err
+	})
+	return out, err
+}
+
 func (m *Member) EventSequence() uint64 {
 	root, err := m.Barrier(context.Background(), m.LeaderTerm())
 	if err != nil {

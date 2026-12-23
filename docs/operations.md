@@ -329,8 +329,10 @@ Running attempts keep running. The command performs these steps in order.
    check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
-   to 30 minutes for both. A failed or missing job, or a change of checkout,
-   stops publication. Rerun a failed job on GitHub, then rerun the deploy.
+   to 30 minutes for the run to appear, then until it ends. A failed or missing
+   job, or a change of checkout, stops publication. Rerun a failed job on
+   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
+   that commit.
 5. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned
@@ -459,8 +461,11 @@ and after each worker update. It keeps:
 - Spotlight indexing off;
 - the job accounts, the worker service and the helper's own release.
 
-`myce dedicate --status` lists each item. `myce status` shows a machine that
-needs a person, with what to do. When a repair needs a restart, the helper
+It also checks that the worker's NAS share is mounted; the
+[remount helper](../deploy/macos-nas-remount.md) mounts it.
+
+`myce dedicate --status` lists each item. `myce status` shows what isn't right
+and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
@@ -1322,6 +1327,17 @@ isolated queue and compare job, attempt and ledger records. Fence the old
 authority and reconcile worker custody and external files before exposing a
 disaster recovery queue to workers.
 
+### When a plain queue finds damage
+
+A queue kept in plain SQLite rows checks the structure of its database when it
+opens, and each row when it reads it. After it starts serving, it checks every
+index and row once in the background, at low disk priority on Linux. If any
+check fails, the queue stops, logs what is damaged and records it in
+`queue.db.damaged`. While that file exists, each start checks the whole
+database before serving and refuses to serve if it is still damaged. Restore a
+backup as described below. The next start removes the record once the database
+passes.
+
 ### Schedule backups of a plain queue
 
 A queue kept in plain SQLite rows uses the same `queue-backup.json`, NAS copy
@@ -1330,12 +1346,18 @@ one committed state to a file beside `queue.db`, checks every page and row
 there, then copies it to the mount and checks that copy before replacing the
 previous backup. Allow local space for one copy of the database, and space on
 the mount for the previous backup and the new one. A pass refuses to replace a
-backup of another queue or a newer one.
+backup of another queue or a newer one. Start a new queue once before adding
+`queue-backup.json`: a new queue refuses a directory that already holds other
+files.
 
 To restore, stop the queue, move the damaged `queue.db`, `queue.db-wal` and
 `queue.db-shm` aside and run `myce queue restore-backup BACKUP_FILE QUEUE_DIR`
 with absolute paths. The command refuses a directory that still holds a
-database, and publishes the restored one only after checking it. Decisions made
+database or a queue member, and publishes the restored one only after checking
+it against the digest in the backup. The restored queue keeps its ID, so the
+machines that moved to it accept it, but it refuses to replace a backup made
+before the restore. Move the old `queue-backup.db` aside once the restored
+queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
 
@@ -1361,6 +1383,30 @@ exchange, durability sync and queue startup take their own time. Keep the
 retired directory private until the restarted queue and backup are verified.
 The new projection releases surplus free pages a page at a time in the
 background collector.
+
+### Move workers to a plain queue
+
+Install the release that serves the plain queue on every worker first. An
+older worker keeps its running jobs but can't follow the move. Then start the
+plain queue at the same address, and only then let workers check in: a plain
+queue from an older release stores log chunks from a new worker as empty text.
+
+The new database has its own ID, fixed when it is created. Sign the move for
+that ID. The queue refuses to start if the move is unsigned or was signed for
+another database. The first start with the move also refuses if the import
+lacks the machine session of a running attempt, or the log offset of any
+attempt that hasn't ended. That includes attempts that expired because their
+worker is offline: the worker can return and recover them. Log offsets count
+each attempt's own bytes. Later starts don't repeat this check of the import.
+
+Seal or stop the old queue before the export. Before workers check in, confirm
+that the new queue holds the `queue.move` setting: without it the queue starts
+as an ordinary one, and moved workers stay offline until it is added.
+
+A moved worker accepts answers only from that queue. If the ended queue comes
+back at the address, workers treat it as an outage and keep their jobs,
+results and logs. `myce status --sections alerts` names each machine that was told to move and
+has not: install the release there, or switch its worker On.
 
 ### No release rollback
 

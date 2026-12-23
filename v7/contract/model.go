@@ -543,8 +543,9 @@ type Observation struct {
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
-	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
-	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
+	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`   // "ram", "card" -> peak
+	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
+	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
@@ -1206,6 +1207,12 @@ type JobView struct {
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
+}
+
+// PinnedOff reports a placement field that keeps the job off this slot.
+func (j *JobView) PinnedOff(machine, slot string) bool {
+	return j.PinHost != "" && j.PinHost != machine || j.PinDevice != "" && j.PinDevice != slot ||
+		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine)
 }
 
 type SetupDisk struct {

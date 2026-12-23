@@ -3,6 +3,7 @@ package dev
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,10 +21,24 @@ var plainBackupMagic = [8]byte{'M', 'Y', 'C', 'E', 'Q', 'D', 'B', 1}
 
 // plainBackupHeader precedes the SQLite file in a published backup.
 type plainBackupHeader struct {
-	Magic    [8]byte
-	Queue    uint64
-	Sequence uint64
-	At       int64
+	Magic      [8]byte
+	Queue      uint64
+	Generation uint64
+	Sequence   uint64
+	At         int64
+	Digest     [sha256.Size]byte // of the other fields and the file
+}
+
+// digest covers what the row checksums and SQLite's own check do not, such
+// as SQLite's file header and its counters.
+func (h plainBackupHeader) digest(file io.Reader) ([sha256.Size]byte, error) {
+	h.Digest = [sha256.Size]byte{}
+	hash := sha256.New()
+	err := binary.Write(hash, binary.BigEndian, h)
+	if err == nil {
+		_, err = io.Copy(hash, file)
+	}
+	return [sha256.Size]byte(hash.Sum(nil)), err
 }
 
 func readPlainHeader(in io.Reader) (h plainBackupHeader, err error) {
@@ -35,6 +50,8 @@ func readPlainHeader(in io.Reader) (h plainBackupHeader, err error) {
 	}
 	return h, nil
 }
+
+var errDamagedBackup = errors.New("the backup does not match its digest; use another one")
 
 // plainBackup backs up the plain SQLite queue. It copies the database on
 // the local disk first, so a slow mount never holds the queue's WAL open.
@@ -59,6 +76,9 @@ func (b plainBackup) prior(f *os.File) (at time.Time, seq uint64, current bool, 
 	if h.Queue != b.queue.ID() {
 		return at, seq, false, errors.New("the published backup belongs to another queue")
 	}
+	if h.Generation != b.queue.Generation() {
+		return at, seq, false, errors.New("the published backup is from before a restore, or from another restored copy of this queue; move it aside to back up this one")
+	}
 	now := b.queue.EventSequence()
 	if seq > now {
 		return at, seq, false, fmt.Errorf("the published backup is newer (sequence %d) than this queue (%d)", seq, now)
@@ -67,19 +87,10 @@ func (b plainBackup) prior(f *os.File) (at time.Time, seq uint64, current bool, 
 }
 
 func (b plainBackup) write(ctx context.Context, open func(context.Context) *bufio.Writer) (at time.Time, seq uint64, err error) {
-	remove := func() error {
-		var failed error
-		for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
-			if err := os.Remove(b.stage + suffix); !errors.Is(err, os.ErrNotExist) {
-				failed = errors.Join(failed, err)
-			}
-		}
-		return failed
-	}
-	if err := remove(); err != nil { // left by a killed pass
+	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
 		return at, 0, err
 	}
-	defer remove()
+	defer store.RemoveCopy(b.stage)
 	at = b.clock.Now().UTC()
 	if seq, err = b.queue.Backup(ctx, b.stage); err != nil {
 		return at, 0, err
@@ -89,8 +100,15 @@ func (b plainBackup) write(ctx context.Context, open func(context.Context) *bufi
 		return at, 0, err
 	}
 	defer in.Close()
+	h := plainBackupHeader{Magic: plainBackupMagic, Queue: b.queue.ID(), Generation: b.queue.Generation(), Sequence: seq, At: at.UnixNano()}
+	if h.Digest, err = h.digest(in); err != nil {
+		return at, 0, err
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return at, 0, err
+	}
 	out := open(ctx)
-	if err := binary.Write(out, binary.BigEndian, plainBackupHeader{plainBackupMagic, b.queue.ID(), seq, at.UnixNano()}); err != nil {
+	if err := binary.Write(out, binary.BigEndian, h); err != nil {
 		return at, 0, err
 	}
 	_, err = io.Copy(out, in)
@@ -99,17 +117,22 @@ func (b plainBackup) write(ctx context.Context, open func(context.Context) *bufi
 
 // restorePlain puts a plain queue's backup into an empty state directory.
 func restorePlain(ctx context.Context, in io.Reader, h plainBackupHeader, dir string, out io.Writer) error {
+	// A start opens the member and would ignore the restored queue.
+	if _, err := os.Lstat(filepath.Join(dir, "member")); err == nil {
+		return fmt.Errorf("%s holds a queue member; restore a plain queue into an empty directory", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	fmt.Fprintf(out, "Restoring queue backup from %s at sequence %d.\n", time.Unix(0, h.At).UTC().Format(time.RFC3339), h.Sequence)
-	seq, err := store.Restore(ctx, filepath.Join(dir, "queue.db"), func(f *os.File) error {
-		_, err := io.Copy(f, in)
+	if err := store.Restore(ctx, filepath.Join(dir, "queue.db"), h.Sequence, func(f *os.File) error {
+		digest, err := h.digest(io.TeeReader(in, f))
+		if err == nil && digest != h.Digest {
+			err = errDamagedBackup
+		}
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	if seq != h.Sequence {
-		return fmt.Errorf("restored sequence %d, but the backup says %d", seq, h.Sequence)
-	}
-	fmt.Fprintf(out, "Restored and checked the queue at sequence %d.\n", seq)
+	fmt.Fprintf(out, "Restored and checked the queue at sequence %d.\n", h.Sequence)
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,13 +78,16 @@ func writeFile(t *testing.T, path string, data []byte) {
 	}
 }
 
+// pattern is n fixed bytes that zstd cannot shrink, so tests can count what
+// crosses the wire.
 func pattern(n int) []byte {
 	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(i*7 + i/251)
-	}
+	rand.NewChaCha8([32]byte{}).Read(b)
 	return b
 }
+
+// carried reports whether wire is size incompressible bytes plus framing.
+func carried(wire, size int64) bool { return wire >= size && wire <= size+size/1000 }
 
 // fakeQueue is the queue's file reference index, enough to drive retention:
 // it learns uploads through OnStored, holds live jobs' inputs, condemns the
