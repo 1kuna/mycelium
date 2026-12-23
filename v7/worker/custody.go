@@ -678,7 +678,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.
-			if err := proc.Thaw(false); err != nil {
+			if err := a.proc.Thaw(a.background); err != nil {
 				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
 			}
 			if rec.Launch.WallTime > 0 {

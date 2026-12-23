@@ -84,6 +84,7 @@ type Runner struct {
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
+	gpu      gpuServers
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)
@@ -171,10 +172,24 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("runtime: attempt directory: %w", err)
 		}
 	}
+	var gpu *gpuServer
+	if s.GPUServer {
+		var err error
+		if gpu, err = r.takeGPUServer(ctx); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if gpu != nil {
+				r.giveBackGPUServer(gpu)
+			}
+		}()
+		gpu.serve(&s)
+	}
 	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
 	if err != nil {
 		return nil, err
 	}
+	gpu.grant(p)
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
@@ -288,7 +303,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
 				}
 			}
-		} else if p.Policy.JobUser != "" {
+		} else if p.Policy.JobUser != "" || s.GPUServer {
 			err = errors.Join(err, g.kill())
 		}
 		g.close()
@@ -315,6 +330,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		proc.exits = stream
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
+		// A launch refused before this leaves the server for the next job.
+		if err := gpu.join(g); err != nil {
+			return err
+		}
+		gpu = nil
 		_, err := io.WriteString(hold, goLine(s.StartDeadline()))
 		return err
 	}); err != nil {

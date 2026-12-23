@@ -1051,6 +1051,11 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		t := []string{v.Target.OS, v.Target.Arch, v.Target.Platform}
 		t = slices.DeleteFunc(t, func(part string) bool { return part == "" })
 		return inv.Kind.OS + "/" + inv.Kind.Arch + " can't run " + strings.Join(t, "/")
+	case lane.From != "" && jv.Class == "production":
+		// Approval for this kind of machine was earned on a real one.
+		return "production needs its tools on the machine itself"
+	case lane.From != "" && jv.NoGuest != "":
+		return "a guest can't run it: " + jv.NoGuest
 	case !jv.LegacyPlan && v.PlatformConflict:
 		if v.Cards == 0 {
 			return "CPU cannot satisfy the platform or device requirement"

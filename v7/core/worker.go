@@ -980,7 +980,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
-		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.AtReserve() != y.AtReserve() {
+		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.NoGPUServer != y.NoGPUServer || x.AtReserve() != y.AtReserve() {
 			return true
 		}
 	}
@@ -1755,6 +1755,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil

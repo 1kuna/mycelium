@@ -108,6 +108,7 @@ type process struct {
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
 	started    time.Time
+	serverLost bool // its GPU server ended while its supervisor lived
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -398,12 +399,30 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
+	ended := make(chan struct{})
+	// A tree that had ended before a worker adopted it may have gone with the
+	// machine. That says nothing about its server.
+	watched := p.plan.GPUServer != "" && (p.exits != nil || p.LiveTree())
+	if watched {
+		go p.watchGPUServer(ended)
+	}
 	var exited *exec.ExitError
-	if err := wait(); err != nil && !errors.As(err, &exited) {
+	err := wait()
+	close(ended) // before the cleanup below takes the server too
+	if err != nil && !errors.As(err, &exited) {
 		p.retain(err)
 		return
 	}
 	exit := p.recordedExit()
+	p.mu.Lock()
+	lost := p.serverLost
+	p.mu.Unlock()
+	// Without a record of the exit the supervisor went too, unless the watcher
+	// ended it.
+	if lost || watched && exit.Cause == nil && (exit.Code != 0 || exit.Signaled) && lostGPUServer(p.plan.GPUServer) {
+		exit.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost,
+			Reason: "the GPU server this attempt ran on ended before it did"}
+	}
 	cleanup := p.g.kill
 	if p.plan.hasDevice("xpu") {
 		cleanup = func() error { return waitForDeviceExit(p.g) }
@@ -434,6 +453,9 @@ func (p *process) watch(wait func() error) {
 		exit.At = time.Now()
 	}
 	p.g.close()
+	if p.plan.GPUServer != "" {
+		os.RemoveAll(p.plan.GPUServer) // the server went with the tree
+	}
 	p.exit = exit
 	close(p.gone)
 	if p.drained != nil {
@@ -540,6 +562,28 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capRAM = use.ram
 			p.mu.Unlock()
+			if err := p.Kill(); err != nil {
+				p.retain(err)
+			}
+			return
+		}
+	}
+}
+
+// watchGPUServer ends an attempt whose GPU server has ended. Its GPU work can
+// wait for that server for good, holding the GPU's memory.
+func (p *process) watchGPUServer(ended <-chan struct{}) {
+	for {
+		select {
+		case <-ended:
+			return
+		case <-time.After(time.Second):
+		}
+		if lostGPUServer(p.plan.GPUServer) && p.LiveTree() {
+			p.mu.Lock()
+			p.serverLost = true
+			p.mu.Unlock()
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %v: its GPU server ended, so the attempt is ended too\n", p.plan.Ref)
 			if err := p.Kill(); err != nil {
 				p.retain(err)
 			}

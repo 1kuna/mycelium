@@ -410,7 +410,7 @@ func measureDarwinRetiredResidue(uid uint32, dir darwinResidue) (darwinResidue, 
 	if _, err := root.Lstat(dir.Name); errors.Is(err, os.ErrNotExist) {
 		return dir, false
 	}
-	dir.Bytes, dir.Unmeasured = darwinResidueBytes(root.FS(), dir.Name)
+	dir.Bytes, dir.Unmeasured = darwinResidueBytes(root, dir.Name)
 	return dir, true
 }
 

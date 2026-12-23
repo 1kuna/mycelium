@@ -226,9 +226,15 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 		v.Environment == nil && v.Extension == "" && !v.Sidecars
 }
 
+// SandboxGuest marks a lane that runs each job in a guest of its own.
+const SandboxGuest = "guest"
+
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")
@@ -240,6 +246,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // its guest has one command and is always a sandbox
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
@@ -265,6 +274,9 @@ type Pool struct {
 	// The part of ReclaimableBytes that is the worker's own file cache. The
 	// worker frees what a shared CUDA launch needs of it before the launch.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
+	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
+	// server for the next job that needs one (UsesGPUServer). It keeps trying.
+	NoGPUServer bool `json:"no_gpu_server,omitempty"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
@@ -347,13 +359,6 @@ func (p Pool) AtAdmissionReserve() bool {
 // room through Pressure and answers only to AtAdmissionReserve.
 func (p Pool) BlocksStart() bool {
 	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
-}
-
-// Stalled reports a memory stall on a machine that also measured how much RAM
-// is wholly free. The kernel stalls to free cache or join pages too, so the
-// stall alone is no shortage. Where nothing measured that, BlocksStart decides.
-func (p Pool) Stalled() bool {
-	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
 }
 
 // Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
@@ -916,6 +921,9 @@ func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -1254,6 +1262,7 @@ func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Tim
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
+	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
@@ -1294,7 +1303,8 @@ type JobView struct {
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	YieldTo       string            `json:"-"` // job this attempt yielded to, until the next grant
+	NoGuest       string            `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
+	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason        *Reason               // set by core for paused / needs_you; planner keeps it
