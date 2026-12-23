@@ -1255,7 +1255,8 @@ func TestCommandPlanningDevices(t *testing.T) {
 				must(t, e.q.planPass())
 				got := replayPlan(t, r, 2)
 				comparePlans(t, got, e.q.plan)
-				if i < 2 && len(e.q.capacitySpells) != cards+1 || i == 2 && len(got.Starts) != 1 {
+				// The project's CPU and card spells, and each card's reason.
+				if i < 2 && len(e.q.capacitySpells) != 2*cards+1 || i == 2 && len(got.Starts) != 1 {
 					t.Fatalf("missing capacity transition %+v", got)
 				}
 				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
