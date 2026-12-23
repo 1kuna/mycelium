@@ -265,7 +265,7 @@ approve individual workloads for production or change shared model defaults.
 - 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Reliability first
-<a id="my-80"></a><a id="my-82"></a>
+<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a>
 
 - Making Mycelium dependable is the top priority. Dependable means stable, and also that every machine able to do waiting work is filled with it. (MY-80)
 - Mycelium decides what runs where, so agents never spend tokens working it out. It should run for anyone, on any mix of computers. (MY-80)
@@ -275,6 +275,7 @@ approve individual workloads for production or change shared model defaults.
 - A project can run its uncommitted changes. (MY-80)
 - Tests may run on GitHub-hosted runners while those are free for public repositories. (MY-81)
 - Mycelium is released under the MIT License. (MY-82)
+- Work isn’t tied to the computer it runs on, and no computer repeats finished work. Both are carried through until they fully work ([#3969](https://github.com/1kuna/mycelium/issues/3969), [#3970](https://github.com/1kuna/mycelium/issues/3970)). (MY-83)
 - Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
 
 <details><summary>Sources</summary>
@@ -283,6 +284,7 @@ approve individual workloads for production or change shared model defaults.
 - MY-80, later the same day: “what I mean by reliability is, yes, the stability, but also like actually filling up machines that are capable of doing the work”; “the purpose is to not have agents talking to each other and wasting tokens figuring out what should go where, just make a piece of software that's intelligent enough to figure it out”; on a local decision model, “maybe it could be … a toggleable option … It's just ideas that I had. You can do the research and figure it out”; “I don't really care about the Windows thing right now”.
 - MY-81, direct from Zach, 2026-12-22, withdrawing a request made the same evening to move every test off GitHub-hosted runners because of their cost: “oh if they don’t charge for public repos then it’s fine to keep them on github my bad”
 - MY-82, 2026-12-23: “go with MIT for the license”.
+- MY-83, 2026-12-23, on the orchestrator’s proposal: “save it so you can make sure we work on that till it’s done and fully functioning”; “yes i’d like you to work on it”.
 
 </details>
 
