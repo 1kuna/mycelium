@@ -770,8 +770,8 @@ func TestBackgroundCopyYields(t *testing.T) {
 	}
 }
 
-// The queue process is killed at arbitrary moments while it copies and
-// unlinks. Every indexed file must still read back whole.
+// The queue process is killed once in the middle of a copy, then at arbitrary
+// moments while it copies and unlinks. Every indexed file must still read back whole.
 func TestKilledQueueLosesNoFile(t *testing.T) {
 	const files, size = 12, 3 * mib
 	if root := os.Getenv("MYCE_TEST_COPY_ROOT"); root != "" {
@@ -788,7 +788,19 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		c := s.WithColdTier(filepath.Join(root, "nas"), "", 1, index, clock, nil)
 		c.disk = func(*os.Root) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
 		os.Stdout.WriteString("ready\n")
-		c.Run(context.Background(), noPause)
+		c.Run(context.Background(), func() bool {
+			if os.Getenv("MYCE_TEST_COPY_HOLD") == "" {
+				return false
+			}
+			names, _ := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+			for _, name := range names {
+				if info, err := os.Stat(name); err == nil && info.Size() > 0 {
+					os.Stdout.WriteString("copying\n")
+					select {} // until the kill
+				}
+			}
+			return false
+		})
 		return
 	}
 	root := t.TempDir()
@@ -810,6 +822,13 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 	for round := 0; round < 40 && unlinked < files; round++ {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKilledQueueLosesNoFile$")
 		cmd.Env = append(os.Environ(), "MYCE_TEST_COPY_ROOT="+root)
+		said := "ready\n"
+		if round == 0 {
+			// A fast disk can outrun every random kill, so the first waits
+			// for a half-written copy.
+			cmd.Env = append(cmd.Env, "MYCE_TEST_COPY_HOLD=1")
+			said += "copying\n"
+		}
 		out, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -817,11 +836,13 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.ReadFull(out, make([]byte, len("ready\n"))); err != nil {
+		if _, err := io.ReadFull(out, make([]byte, len(said))); err != nil {
 			t.Fatal(err)
 		}
-		// Early kills land in the first copies, later ones among unlinks.
-		time.Sleep(time.Duration(rand.IntN(20*(round+1))) * time.Millisecond)
+		if round > 0 {
+			// Early kills land in the first copies, later ones among unlinks.
+			time.Sleep(time.Duration(rand.IntN(20*(round+1))) * time.Millisecond)
+		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
