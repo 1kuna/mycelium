@@ -253,7 +253,7 @@ func TestPartialWheelResume(t *testing.T) {
 			c := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
 			partial := filepath.Join(c.root, publicWheelDir, wheel.digest+partialWheel)
 			mustWrite(t, partial, tc.partial, 0600)
-			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), 0)
 			if got, _ := registry.take(); !slices.Equal(got, tc.requests) {
 				t.Errorf("requests %q, want %q", got, tc.requests)
 			}
@@ -283,7 +283,7 @@ func TestPartialWheelResume(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
-			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), true, 0)
+			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), 0)
 			done <- err
 		}()
 		<-registry.stalled
@@ -297,7 +297,7 @@ func TestPartialWheelResume(t *testing.T) {
 		registry.stall[name] = false
 		registry.mu.Unlock()
 		scratch := t.TempDir()
-		f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, scratch, 0)
 		if err != nil {
 			t.Fatalf("concurrent download: %v", err)
 		}
@@ -451,7 +451,7 @@ func TestWheelFailureClassification(t *testing.T) {
 	open := func(t *testing.T, c *Cache, transport wheelTransport) error {
 		t.Helper()
 		http.DefaultTransport = transport
-		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), 0)
 		if err == nil {
 			f.Close()
 			t.Fatal("download succeeded")
@@ -617,7 +617,8 @@ wheels = [
 	}
 }
 
-// The isolated volume is discarded with each interrupted build. Its
+// #3054: exact unhashed pins build one image from verified wheels. The
+// isolated volume is discarded with each interrupted build. Its
 // sandboxed installer must reach the broker, and the archives must survive.
 func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 	requireBuildVolume(t)
@@ -652,12 +653,11 @@ esac
 `)
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	c := NewWithProjectWheels(root, files.NewSweeper(0), run, nil, nil).(*Cache)
-	c.public.fixedStaging = 96 << 20
+	c.project.fixedStaging = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
 	}
-	recipe := pythonRequirements(fmt.Sprintf("small==1.0 --hash=sha256:%x\nlarge==1.0 --hash=sha256:%x\n",
-		sha256.Sum256(registry.files[small]), sha256.Sum256(registry.files[large])))
+	recipe := pythonRequirements("small==1.0\nlarge==1.0\n")
 	selectIsolatedRecipe(&recipe, "fixture")
 	recipe = recipe.SelectImage()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -676,7 +676,7 @@ esac
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted install: %v", err)
 	}
-	if exists(filepath.Join(c.public.root, publicBuilds, recipe.Key)) {
+	if exists(filepath.Join(c.project.root, publicBuilds, recipe.Key)) {
 		t.Fatal("interrupted build left its volume")
 	}
 	registry.take()
@@ -691,8 +691,23 @@ esac
 	if got, sent := registry.take(); !slices.Equal(got, []string{large + " bytes=50000-"}) || sent != 50_000 {
 		t.Fatalf("resumed build requested %q and %d bytes", got, sent)
 	}
-	payload, err := os.ReadFile(filepath.Join(PublicImageRoot(root), act.Key, "venv", "payload"))
+	payload, err := os.ReadFile(filepath.Join(c.project.envDir(act.Key), "venv", "payload"))
 	if err != nil || !bytes.Equal(payload, append(bytes.Clone(registry.files[small]), registry.files[large]...)) {
 		t.Fatalf("published payload has %d bytes: %v", len(payload), err)
+	}
+	// The image names the bytes behind its unhashed pins, and later
+	// attempts use it with the registry gone.
+	want := []string{fmt.Sprintf("%x", sha256.Sum256(registry.files[small])), fmt.Sprintf("%x", sha256.Sum256(registry.files[large]))}
+	slices.Sort(want)
+	if m, err := readMarker(c.project.envDir(act.Key)); err != nil || !slices.Equal(m.WheelDigests, want) {
+		t.Fatalf("recorded wheels %v, %v; installed %v", m.WheelDigests, err, want)
+	}
+	repeat, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(repeat.Key)
+	if got, _ := registry.take(); repeat.Key != act.Key || len(got) != 0 {
+		t.Fatalf("repeat used %s and requested %q", repeat.Key, got)
 	}
 }

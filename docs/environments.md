@@ -56,16 +56,6 @@ worker publishes the completed image and uses copy-on-write views for
 attempts. The queue keys images with uploaded wheels by project and recipe.
 Public-only wheel plans use shared image keys.
 
-For ephemeral jobs with only exact default-registry pins in
-`requirements.txt` (for example, `packaging==25.0`), a worker with protected
-views can build an image after grant. When a pin lacks a hash, each attempt
-refreshes the registry's list of candidate wheels. The worker reuses the
-image if every installed wheel's digest still appears under its package
-and version. Changes to unused candidates leave the image usable. A new
-selection gets a separate image. The worker checks each downloaded
-wheel and any hashes you supplied. If resolution fails, source builds are
-needed or the worker cannot provide a view, the job uses ordinary preparation.
-
 Project wheel uploads are durable queue package assets and use the queue
 volume's disk floor. Worker images follow the regular cache eviction policy.
 Project scope is based on the submitting project name and the existing
@@ -76,10 +66,16 @@ fleet credential, which grants access to the queue. See
 
 Workers advertising `isolated_environment_builds: ready` prepare frozen
 `uv.lock` and requirements recipes before granting work. Pin registry
-requirements to exact versions with SHA-256 hashes. Use a full commit for
-Git or an explicit URL and SHA-256 for a source archive in
-`requirements.txt`. Public wheel images are shared. Private packages and
-source builds use a project and recipe identity. Jobs use attempt-owned
+requirements to exact versions. A pin or a wheel URL needs a SHA-256 hash
+unless it comes from PyPI or PyTorch, and so does every package once
+`requirements.txt` names another index. Use a full commit for Git or an
+explicit URL and SHA-256 for a source archive in `requirements.txt`.
+Without hashes, the first build decides which files an exact version
+means. Later attempts and other machines reuse that image without asking
+the registry, until every copy is evicted. Add hashes when a release's
+files could change under the same version. Hash-pinned public wheel images
+are shared. Unhashed pins, private packages and source builds use a
+project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
 and isolated images for each extension's most recently registered version,

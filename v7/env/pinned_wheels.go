@@ -28,6 +28,7 @@ type pinnedInstall struct {
 	unsized uint64 // bytes to reserve for a wheel of unknown length
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
+	wheels  *[]string // receives the digests of the installed archives
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -94,6 +95,9 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	fmt.Fprintf(in.logs, "environment %s: installing verified wheels\n", short(r.Key))
 	err = in.run(env, "pip", "sync", "--python", in.python, "--no-config", "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
 	if err == nil {
+		if in.wheels != nil {
+			*in.wheels = server.installed()
+		}
 		return true, nil
 	}
 	if failure := server.close(); failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {

@@ -292,10 +292,15 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 			return frozenUVLock(r)
 		}
 	}
-	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
+	return false, invalid("job_environment_invalid", "environment images require exact Python pins, with SHA-256 hashes for packages from outside PyPI and PyTorch and full Git commits")
 }
 
+// frozenRequirements reports whether the text alone fixes what it installs.
+// PyPI and PyTorch name one release per version, so an exact pin or wheel
+// URL there needs no hash. The first build then decides the bytes, as it
+// does for an ordinary shared environment. Any other source needs one.
 func frozenRequirements(requirements string) bool {
+	unhashed, otherIndex := false, false
 	for line := range requirementLines(requirements) {
 		if line[0] == '-' {
 			at := strings.IndexAny(line, " =\t")
@@ -304,13 +309,16 @@ func frozenRequirements(requirements string) bool {
 			}
 			switch line[:at] {
 			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
+				index := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))
+				if networkArtifact(index) != nil {
+					otherIndex = otherIndex || !publicRegistryURL(index)
 					continue
 				}
 			}
 			return false
 		}
-		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
+		if pinnedRequirement.MatchString(line) {
+			unhashed = unhashed || !strings.Contains(line, "--hash=sha256:")
 			continue
 		}
 		m := requirementsDirect.FindStringSubmatch(line)
@@ -333,11 +341,11 @@ func frozenRequirements(requirements string) bool {
 			return false
 		}
 		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
-		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
+		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) && !(publicRegistryURL(m[1]) && strings.HasSuffix(u.Path, ".whl")) {
 			return false
 		}
 	}
-	return true
+	return !unhashed || !otherIndex
 }
 
 func networkArtifact(raw string) *url.URL {
@@ -549,10 +557,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err == nil {
 			python := filepath.Join(image, "venv", "bin", "python")
 			var installed bool
-			if public {
-				installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-					unsized: staging, logs: logs, run: runWith})
-			}
+			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
+				unsized: staging, logs: logs, run: runWith, wheels: &m.WheelDigests})
 			if err == nil && !installed {
 				args := []string{"pip", "sync", "--python", python}
 				if public {

@@ -147,7 +147,7 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		r := variants[0].Environment
 		if r != nil && r.ImageKey == "" && !r.PublicPackages && len(r.Files["requirements.txt"]) != 0 {
 			if why := publicWheelFinding(*r); why != "" {
-				report.Notes = append(report.Notes, "Each attempt installs privately because "+why+". To prepare before a grant on workers with isolated builds, specify the Python version and pin every package with a SHA-256 hash.")
+				report.Notes = append(report.Notes, "Each attempt installs privately because "+why+". To prepare before a grant on workers with isolated builds, specify the Python version and pin every package to an exact version, with a SHA-256 hash if it comes from outside PyPI and PyTorch.")
 			}
 		}
 	}

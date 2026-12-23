@@ -457,7 +457,19 @@ func TestPipCompileRequirements(t *testing.T) {
 }
 
 func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
-	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
+	for _, lines := range []string{
+		"example==1",
+		"--extra-index-url https://download.pytorch.org/whl/xpu\nexample[extra]==1+xpu ; sys_platform == 'linux'",
+		"example @ https://download.pytorch.org/whl/example-1-py3-none-any.whl",
+	} {
+		r := pythonRequirements(lines + "\n")
+		a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b")
+		if a == "" || a == b {
+			t.Errorf("exact pins from a public registry need one image per project: %q, %q", a, b)
+		}
+	}
+	for _, line := range []string{"example>=1", "--index-url https://registry.invalid/simple\nexample==1",
+		"example @ https://example.invalid/example-1-py3-none-any.whl", "example @ https://files.pythonhosted.org/example-1.tar.gz", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
 		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
 			t.Errorf("%q selected retained image %s", line, key)
 		}

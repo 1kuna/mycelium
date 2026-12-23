@@ -1216,11 +1216,11 @@ func TestSidecarFallbackCarriesViewReason(t *testing.T) {
 
 func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 	for _, tc := range []struct {
-		lock, reason string
-		files        map[string][]byte
+		lock  string
+		files map[string][]byte
 	}{
-		{"requirements.txt", "shared requirements builds need sha-256 pins", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
-		{"uv.lock", "shared uv.lock builds need verified public registry wheels", map[string][]byte{
+		{"requirements.txt", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
+		{"uv.lock", map[string][]byte{
 			"uv.lock":        []byte("version = 1\n[[package]]\nname = 'fixture'\nsource = {registry = 'https://pypi.org/simple'}\nsdist = {url = 'https://files.pythonhosted.org/fixture.tar.gz', hash = 'sha256:" + strings.Repeat("a", 64) + "'}\n"),
 			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
 		}},
@@ -1233,7 +1233,7 @@ func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 				t.Fatal("the recipe qualified for an ordinary retained install")
 			}
 			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
-				!strings.Contains(strings.ToLower(WheelImageReason(err)), tc.reason) {
+				!strings.Contains(WheelImageReason(err), "Shared builds need verified public registry wheels") {
 				t.Fatalf("image decision: %v", err)
 			}
 		})

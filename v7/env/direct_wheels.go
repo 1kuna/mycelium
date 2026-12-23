@@ -176,16 +176,14 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 		return
 	}
 	c := w.wheelCache()
-	if key != "" {
-		if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
-			return
-		}
+	if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
+		return
 	}
 	held := publicWheelDir + "/" + entry.wheel.digest
 	c.mu.Lock()
 	c.inUse[held]++
 	c.mu.Unlock()
-	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.unsized))
+	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, w.unsized))
 	entry.held = entry.err == nil
 	if !entry.held {
 		c.Release(held)
@@ -215,6 +213,18 @@ func (w *wheelServer) completed() map[string]*servedWheel {
 		}
 	}
 	return out
+}
+
+// installed lists the digests of the archives served to the installer.
+func (w *wheelServer) installed() []string {
+	var digests []string
+	for _, entry := range w.completed() {
+		if entry.file != nil {
+			digests = append(digests, entry.wheel.digest)
+		}
+	}
+	slices.Sort(digests)
+	return slices.Compact(digests)
 }
 
 func (w *wheelServer) downloadFailures() error {
@@ -263,22 +273,17 @@ func (w *wheelServer) openProjectWheel(ctx context.Context, scratch string, whee
 	return verifyCachedWheel(ctx, dest, wheel)
 }
 
-func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, retain bool, unsized uint64) (*os.File, error) {
+func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, unsized uint64) (*os.File, error) {
 	key := publicWheelDir + "/" + wheel.digest
 	cached := filepath.Join(c.root, key)
 	f, err := c.cachedWheel(ctx, key, cached, scratch, wheel)
 	if f != nil || err != nil {
 		return f, err
 	}
-	// Unhashed requirements get their immutable key only after uv selects
-	// the wheels. Never leave a shared download before journaling that key.
-	if !retain {
-		cached = filepath.Join(scratch, key)
-	}
 	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
 		return nil, err
 	}
-	return c.downloadDirectWheel(ctx, wheel, cached, scratch, retain, unsized)
+	return c.downloadDirectWheel(ctx, wheel, cached, scratch, unsized)
 }
 
 // Lock the local digest lookup and quarantine only. Concurrent misses can
@@ -356,11 +361,11 @@ func (r contextReader) Read(b []byte) (int, error) {
 	return r.Reader.Read(b)
 }
 
-func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string, retain bool, unsized uint64) (*os.File, error) {
+func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string, unsized uint64) (*os.File, error) {
 	if publicArtifactURL(wheel.source, false) == nil {
 		return nil, contract.ErrPublicEnvironment
 	}
-	f, settle, err := c.wheelSpool(wheel, cached, scratch, retain)
+	f, settle, err := c.wheelSpool(wheel, cached, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -406,37 +411,35 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 	return confine.Open(filepath.Dir(cached), filepath.Base(cached))
 }
 
-// wheelSpool opens the file a download appends to. A retained download uses
-// one file per digest, which an interruption or a dead worker leaves for
+// wheelSpool opens the file a download appends to. A download uses one
+// file per digest, which an interruption or a dead worker leaves for
 // the next install. Its key lock admits one writer. A concurrent download
 // of the same wheel uses scratch and starts from zero.
-func (c *Cache) wheelSpool(wheel directWheel, cached, scratch string, retain bool) (*os.File, func(), error) {
+func (c *Cache) wheelSpool(wheel directWheel, cached, scratch string) (*os.File, func(), error) {
 	key := publicWheelDir + "/" + wheel.digest + partialWheel
-	if retain {
-		if unlock, ok := c.tryLockKey(key); ok {
-			f, err := os.OpenFile(cached+partialWheel, os.O_RDWR|os.O_CREATE, 0600)
-			if errors.Is(err, fs.ErrPermission) {
-				// A complete archive became read-only just before its rename.
-				if err = os.Chmod(cached+partialWheel, 0600); err == nil {
-					f, err = os.OpenFile(cached+partialWheel, os.O_RDWR, 0600)
-				}
+	if unlock, ok := c.tryLockKey(key); ok {
+		f, err := os.OpenFile(cached+partialWheel, os.O_RDWR|os.O_CREATE, 0600)
+		if errors.Is(err, fs.ErrPermission) {
+			// A complete archive became read-only just before its rename.
+			if err = os.Chmod(cached+partialWheel, 0600); err == nil {
+				f, err = os.OpenFile(cached+partialWheel, os.O_RDWR, 0600)
 			}
-			if err != nil {
-				unlock()
-				return nil, nil, err
-			}
-			c.mu.Lock()
-			c.inUse[key]++
-			c.mu.Unlock()
-			return f, func() {
-				_ = f.Close()
-				if info, err := os.Stat(f.Name()); err == nil && info.Size() == 0 {
-					_ = os.Remove(f.Name())
-				}
-				c.Release(key)
-				unlock()
-			}, nil
 		}
+		if err != nil {
+			unlock()
+			return nil, nil, err
+		}
+		c.mu.Lock()
+		c.inUse[key]++
+		c.mu.Unlock()
+		return f, func() {
+			_ = f.Close()
+			if info, err := os.Stat(f.Name()); err == nil && info.Size() == 0 {
+				_ = os.Remove(f.Name())
+			}
+			c.Release(key)
+			unlock()
+		}, nil
 	}
 	f, err := os.CreateTemp(scratch, wheelDownloadFile+"-")
 	if err != nil {

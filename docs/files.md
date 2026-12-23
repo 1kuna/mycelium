@@ -266,9 +266,8 @@ reflinks on Linux. Linux workers can also mount an OverlayFS view with an
 attempt-owned writable layer when reflinks are unavailable. When the worker
 cannot create a view, ordinary environment preparation applies, including
 read-only reuse on workers that support it. A worker can also prepare a
-verified image for [exact registry pins](environments.md#reuse-prebuilt-python-wheels)
-on the first attempt. Pins without hashes require a fresh registry check
-on each attempt and cannot use a cache-only grant to activate an image.
+verified image for [exact pins](environments.md#reuse-python-builds-from-source)
+before the first attempt.
 Shared caches follow the worker's normal disk retention.
 
 For authored wheel locks and isolated images, Linux can use a writable
