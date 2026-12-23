@@ -38,6 +38,7 @@ const (
 	routePrepare = "/follow/prepare"
 	routeRelease = "/follow/release"
 	routeList    = "/follow/list"
+	routeTree    = "/follow/tree"
 	routeFetch   = "/follow/fetch"
 	routeMany    = "/follow/many"
 	routeHot     = "/follow/hot"
@@ -84,6 +85,7 @@ type FetchAsk struct {
 type hotAsk struct {
 	Kind  string
 	Roots []string // environments, wanted whole
+	Near  string   // the folder it is in: what lies around it is a good guess
 }
 
 // hot is what a job is expected to open: all of its environments, and what
@@ -91,6 +93,7 @@ type hotAsk struct {
 type hot struct {
 	Dirs  map[string]*body.Listing
 	Files []string
+	Guess []string // it may open these; not worth a long wait
 }
 
 // many is a part of one of the files asked for together. The last part of
@@ -208,6 +211,7 @@ type Plan struct {
 	About   about
 	Kind    string   // jobs that open the same files
 	Roots   []string // environments, which are here whole
+	Near    string   // the folder a typed command is in
 	Known   string   // a file of the donor's folders as they were found
 	Dir     string   // kernel and guest programs
 	Cache   string

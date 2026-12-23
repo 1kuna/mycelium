@@ -99,11 +99,12 @@ type watched struct {
 // Part, exported for net/rpc, is a piece of what a command left behind: how it ended, a change, or
 // more of the last change's contents. The last part says so.
 type Part struct {
-	End   *body.Ending
-	Was   []body.Read // what the changed names were when it began
-	Write *body.Write
-	Data  []byte
-	Last  bool
+	End    *body.Ending
+	Was    []body.Read // what the changed names were when it began
+	Write  *body.Write
+	Data   []byte
+	Last   bool
+	Opened []string // with the last
 }
 
 func (c *Caller) init(spool string) {
@@ -499,7 +500,8 @@ func equal(a, b io.Reader) bool {
 var caches = sync.OnceValue(func() (out []string) {
 	home, _ := os.UserHomeDir()
 	own, _ := os.UserCacheDir()
-	out = append(out, own, filepath.Join(home, ".cache"), filepath.Join(home, ".npm"), os.Getenv("XDG_CACHE_HOME"), os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"),
+	config, _ := os.UserConfigDir()
+	out = append(out, own, filepath.Join(home, ".cache"), filepath.Join(home, ".npm"), filepath.Join(config, "go", "telemetry"), os.Getenv("XDG_CACHE_HOME"), os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"),
 		filepath.Join(cmp.Or(os.Getenv("GOPATH"), filepath.Join(home, "go")), "pkg"), filepath.Join(cmp.Or(os.Getenv("CARGO_HOME"), filepath.Join(home, ".cargo")), "registry"))
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
 })
@@ -510,7 +512,7 @@ func cached(p string) bool {
 
 // sendBack gives the caller how it ended and what it changed. each calls its
 // argument for every change, with where a file's contents are.
-func sendBack(send func(Part) error, end body.Ending, seen map[string]string, each func(func(body.Write, string) error) error) error {
+func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[string]string, each func(func(body.Write, string) error) error) error {
 	end.Out = nil
 	first := Part{End: &end}
 	if end.Why != "" {
@@ -524,8 +526,11 @@ func sendBack(send func(Part) error, end body.Ending, seen map[string]string, ea
 	}); err != nil {
 		return err
 	}
-	for _, w := range ws {
+	for i, w := range ws {
 		if s, ok := seen[w.Path]; ok {
+			if w.Kind == 'o' && s == (*body.Meta)(nil).Sig() { // new then, so there is nothing it replaces
+				ws[i].Kind = 'd'
+			}
 			first.Was = append(first.Was, body.Read{Path: w.Path, Sig: s})
 		}
 	}
@@ -562,7 +567,7 @@ func sendBack(send func(Part) error, end body.Ending, seen map[string]string, ea
 		}
 		f.Close()
 	}
-	return send(Part{Last: true})
+	return send(Part{Last: true, Opened: opened})
 }
 
 // kindOf names what opens the same files: the command in its folder.

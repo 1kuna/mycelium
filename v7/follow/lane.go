@@ -495,10 +495,14 @@ func (r *Runner) typed(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	a.UID, a.GID, a.Groups, a.Uname = c.UID, c.GID, c.Groups, c.Uname
 	p.About, p.Dir, p.Cache, p.CPUs, p.Limit, p.Network, p.Intel = a, l.State, l.Cache, goruntime.NumCPU(), s.MemoryLimit, true, l.Base != nil
-	p.Kind, p.Disk = kindOf(c), beside(s.Dirs, "disk")
+	p.Near, p.Kind, p.Disk = c.Cwd, kindOf(c), beside(s.Dirs, "disk")
 	if goruntime.GOOS != "linux" {
 		p.Known = beside(s.Dirs, "known")
 	}
+	began := time.Now()
+	defer func() {
+		log.Printf("follow: ready for a typed command after %v", time.Since(began).Round(time.Millisecond))
+	}()
 	if err := fetchAll(ctx, d, boot, a, p); err != nil {
 		return nil, cause("donor_lost", "fetching what the command needs: "+err.Error())
 	}

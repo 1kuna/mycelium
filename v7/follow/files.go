@@ -43,6 +43,7 @@ type shelf struct {
 	asked  map[string]bool
 	dirs   map[string]*body.Listing
 	flight map[string]*flight
+	room   map[string]int64 // how much to bring at once from around a folder, below zero while it comes
 }
 
 // late is what a job had to wait for because it wasn't foreseen.
@@ -57,7 +58,7 @@ type flight struct {
 }
 
 func newShelf(ctx context.Context, d *Donor, p Plan) *shelf {
-	return &shelf{d: d, dir: p.Cache, job: p, ctx: ctx, born: time.Now(), dirs: map[string]*body.Listing{}, asked: map[string]bool{}, flight: map[string]*flight{}}
+	return &shelf{d: d, dir: p.Cache, job: p, ctx: ctx, born: time.Now(), dirs: map[string]*body.Listing{}, asked: map[string]bool{}, flight: map[string]*flight{}, room: map[string]int64{}}
 }
 
 // ask waits out a donor that is restarting. Once it has waited as long as the
@@ -163,6 +164,19 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	} else if only {
 		l = &body.Listing{Err: 2}
 		s.job.lead(p, l)
+	} else if s.job.Typed != "" {
+		var tree map[string]*body.Listing
+		if err := s.ask(routeTree, p, &tree); err != nil {
+			return nil, err
+		}
+		l = tree[p]
+		s.mu.Lock()
+		for d, o := range tree {
+			if s.dirs[d] == nil && d != p {
+				s.dirs[d] = o
+			}
+		}
+		s.mu.Unlock()
 	} else {
 		l = &body.Listing{}
 		if err := s.ask(routeList, p, l); err != nil {
@@ -213,11 +227,52 @@ func (s *shelf) fetch(at, p, sig string) error {
 	n, err := s.keep(at, p, sig, func(off int64) (b body.Blob, err error) {
 		return b, s.ask(routeFetch, FetchAsk{p, off}, &b)
 	})
+	if s.job.Typed != "" {
+		go s.around(filepath.Dir(p))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.late.Files++
 	s.late.Bytes += n
 	return err
+}
+
+// around brings what lies near a file that had to be waited for, more each
+// time: programs open what belongs together, and each question takes as long
+// as many files.
+func (s *shelf) around(dir string) {
+	s.mu.Lock()
+	room := max(1<<20, 2*s.room[dir])
+	if s.room[dir] < 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.room[dir] = -1
+	var files []wanted
+	left := room
+	for next := []string{dir}; len(next) > 0 && left > 0; next = next[1:] {
+		l := s.dirs[next[0]]
+		if l == nil {
+			continue
+		}
+		for _, n := range slices.Sorted(maps.Keys(l.Ents)) {
+			m, p := l.Ents[n], filepath.Join(next[0], n)
+			if m.Dir() {
+				next = append(next, p)
+			} else if m.Regular() && m.Size <= left && s.flight[s.name(p, m.Sig())] == nil {
+				if _, err := os.Stat(filepath.Join(s.dir, s.name(p, m.Sig()))); err != nil {
+					files, left = append(files, wanted{p, m.Sig(), m.Size}), left-m.Size-4096
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	if len(files) > 0 {
+		_ = s.gather(files)
+	}
+	s.mu.Lock()
+	s.room[dir] = room
+	s.mu.Unlock()
 }
 
 // keep puts a file on the shelf, a chunk at a time.
@@ -235,6 +290,9 @@ func (s *shelf) keep(at, p, sig string, next func(off int64) (body.Blob, error))
 		}
 		if b.Err != "" {
 			return off, errors.New(b.Err)
+		}
+		if s.job.Typed != "" && off == 0 && sized(b.Sig) == sized(sig) {
+			sig = b.Sig // it might have opened it later at home, too
 		}
 		if b.Sig != sig {
 			return off, fmt.Errorf("changed on the machine it comes from: %s", p)
@@ -255,6 +313,13 @@ func (s *shelf) keep(at, p, sig string, next func(off int64) (body.Blob, error))
 		return off, err
 	}
 	return off, nil
+}
+
+// sized is the part of a file's Sig that a program has been told already.
+func sized(sig string) string {
+	mode, rest, _ := strings.Cut(sig, ".")
+	size, _, _ := strings.Cut(rest, ".")
+	return mode + "." + size
 }
 
 // wanted is a file that isn't on the shelf yet.
@@ -360,17 +425,36 @@ func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 	return foresee(ctx, d, p)
 }
 
+// hot asks what a job is expected to open.
+func (d *Donor) hot(ctx context.Context, q hotAsk, h *hot) error {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(q); err != nil {
+		return err
+	}
+	resp, err := d.post(ctx, routeHot, &b)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	z, err := zstd.NewReader(resp.Body)
+	if err != nil {
+		return err
+	}
+	defer z.Close()
+	return gob.NewDecoder(z).Decode(h)
+}
+
 // foresee brings what the job is expected to open. What has gone or changed
 // since an earlier job is left for this one to ask about.
 func foresee(ctx context.Context, d *Donor, p Plan) error {
 	h := hot{}
-	if err := d.call(ctx, routeHot, hotAsk{p.Kind, p.Roots}, &h); err != nil {
+	if err := d.hot(ctx, hotAsk{p.Kind, p.Roots, p.Near}, &h); err != nil {
 		return err
 	}
 	s := newShelf(ctx, d, p)
-	var missing []wanted
+	var missing, guess []wanted
 	var size int64
-	for _, f := range h.Files {
+	for i, f := range slices.Concat(h.Files, h.Guess) {
 		l := h.Dirs[filepath.Dir(f)]
 		if l == nil || !l.Ents[filepath.Base(f)].Regular() {
 			continue
@@ -379,6 +463,10 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 		at := filepath.Join(p.Cache, s.name(f, m.Sig()))
 		if _, err := os.Stat(at); err == nil {
 			_ = os.Chtimes(at, time.Now(), time.Unix(0, 0)) // when it was last wanted
+			continue
+		}
+		if i >= len(h.Files) || p.Typed != "" {
+			guess = append(guess, wanted{f, m.Sig(), m.Size})
 			continue
 		}
 		missing, size = append(missing, wanted{f, m.Sig(), m.Size}), size+m.Size
@@ -392,6 +480,15 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 	}
 	if err := s.gather(missing); err != nil {
 		return err
+	}
+	if len(guess) > 0 { // someone waits, and it asks for what isn't here yet
+		short, stop := context.WithTimeout(ctx, 3*time.Second)
+		g := newShelf(short, d, p)
+		err := g.gather(guess)
+		stop()
+		if err != nil && short.Err() == nil {
+			return err
+		}
 	}
 	var known bytes.Buffer
 	if err := gob.NewEncoder(&known).Encode(h.Dirs); err != nil {

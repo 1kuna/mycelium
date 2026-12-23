@@ -265,8 +265,8 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		last.Free, err = putAway(v, dir, k)
 	case q.Typed:
 		var reads []body.Read
-		reads, _, _, _ = v.Seen()
-		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, sigsOf(reads), func(each func(body.Write, string) error) error {
+		reads, opened, _, _ = v.Seen()
+		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, opened, sigsOf(reads), func(each func(body.Write, string) error) error {
 			return body.HarvestWhole(dir+"/u", end.Began, end.Ended, func(w body.Write, at string) error {
 				if w.Path == "/etc/resolv.conf" || body.Under(w.Path, "/dev") || body.Under(w.Path, "/run") || body.Under(w.Path, "/proc") || body.Under(w.Path, "/sys") {
 					return nil

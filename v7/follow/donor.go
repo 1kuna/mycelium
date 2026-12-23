@@ -95,6 +95,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routePrepare, d.prepare)
 	m.HandleFunc(routeRelease, d.release)
 	m.HandleFunc(routeList, d.list)
+	m.HandleFunc(routeTree, d.tree)
 	m.HandleFunc(routeFetch, d.fetch)
 	m.HandleFunc(routeMany, d.many)
 	m.HandleFunc(routeHot, d.hot)
@@ -115,7 +116,14 @@ func Serve(ctx context.Context, l Lend) error {
 		}
 		m.ServeHTTP(w, r)
 	})}
-	context.AfterFunc(ctx, func() { srv.Close() })
+	ended := make(chan bool)
+	context.AfterFunc(ctx, func() { // whoever just got an answer should have all of it
+		short, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		_ = srv.Shutdown(short)
+		srv.Close()
+		close(ended)
+	})
 	go func() {
 		b := contract.Body{Machine: l.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH, Donor: l.Caller == nil, Call: l.Caller != nil, Port: ln.Addr().(*net.TCPAddr).Port, Pin: id.Pin, Key: id.Key}
 		if c, err := net.Dial("udp", "192.0.2.1:9"); err == nil { // sends nothing, and says which address leads out
@@ -138,6 +146,7 @@ func Serve(ctx context.Context, l Lend) error {
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	<-ended
 	return nil
 }
 
@@ -285,6 +294,26 @@ func (d *donor) list(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tree is a folder and as much of what is below it as takes no longer to
+// look at than the question took to get here.
+func (d *donor) tree(w http.ResponseWriter, r *http.Request) {
+	var p string
+	if !ask(w, r, &p) {
+		return
+	}
+	dirs, until := map[string]*body.Listing{}, time.Now().Add(20*time.Millisecond)
+	for next := []string{filepath.Clean(p)}; len(next) > 0 && (len(dirs) == 0 || time.Now().Before(until)); next = next[1:] {
+		l := d.listing(next[0])
+		dirs[next[0]] = l
+		for n, m := range l.Ents {
+			if m.Dir() {
+				next = append(next, filepath.Join(next[0], n))
+			}
+		}
+	}
+	answer(w, dirs)
+}
+
 func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
 	l := &body.Listing{Seq: 1, Ents: map[string]*body.Meta{}}
@@ -410,7 +439,44 @@ func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
 	for _, p := range u.Dirs {
 		way(p)
 	}
-	answer(w, h)
+	if q.Near != "" && d.Caller != nil {
+		d.near(q.Near, &h)
+	}
+	z, _ := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	_ = gob.NewEncoder(z).Encode(h)
+	z.Close()
+}
+
+// near adds the project that dir belongs to: its folders, nearest the top
+// first, as far as a second goes, and its files but for large ones.
+func (d *donor) near(dir string, h *hot) {
+	top := dir
+	home, _ := os.UserHomeDir()
+	for up := dir; up != "/" && up != home; up = filepath.Dir(up) {
+		if body.Lstat(filepath.Join(up, ".git")) != nil {
+			top = up
+			break
+		}
+	}
+	if top == "/" || top == home {
+		return
+	}
+	until := time.Now().Add(time.Second)
+	for next := []string{top}; len(next) > 0 && time.Now().Before(until); next = next[1:] {
+		l := h.Dirs[next[0]]
+		if l == nil {
+			l = d.listing(next[0])
+			h.Dirs[next[0]] = l
+		}
+		for n, m := range l.Ents {
+			p := filepath.Join(next[0], n)
+			if m.Dir() {
+				next = append(next, p)
+			} else if m.Regular() && m.Size <= 1<<20 && !(strings.Contains(p, "/.git/objects/") && m.Size > 64<<10) {
+				h.Guess = append(h.Guess, p)
+			}
+		}
+	}
 }
 
 // whole adds everything in the given environments, and in what they link to

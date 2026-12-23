@@ -128,8 +128,10 @@ func (t *typed) run() (int, error) {
 				go t.caller.Signal(syscall.SIGPIPE) // as it would have met writing here
 			}
 		}}
-	known := make(chan error, 1)
+	known, quiet := make(chan error, 1), make(chan bool)
+	defer func() { stop(); <-quiet }()
 	go func() {
+		defer close(quiet)
 		defer os.Remove(filepath.Join(state, id+".json"))
 		err := follow.Serve(ctx, follow.Lend{Machine: id, Identity: id + ".json", State: state, Caller: t.caller, Report: func(ctx context.Context, b contract.Body) error {
 			err := t.c.Call(ctx, "POST", "/api/bodies", b, nil)

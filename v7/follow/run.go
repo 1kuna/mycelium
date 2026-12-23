@@ -397,7 +397,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		}
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
-	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, k.left()}); err != nil {
+	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, k.left(func(opened []string) { k.ended(shelf, d, said{End: &body.Ending{}, Opened: opened}) })}); err != nil {
 		return 0, false, err
 	}
 	go srv.ServeConn(fc)
@@ -455,7 +455,6 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 			if m.End.Why != "" {
 				return 0, up, errors.New(m.End.Why)
 			}
-			k.ended(shelf, d, m)
 			return m.End.Code, up, nil
 		case m.Use != nil:
 			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, m.Use.RAM), m.Use.CPU })
@@ -499,17 +498,22 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 }
 
 // left hands what a typed command leaves behind to where it was typed.
-func (k *keeper) left() func(Part) error {
+func (k *keeper) left(ended func(opened []string)) func(Part) error {
 	var w *io.PipeWriter
 	var enc *gob.Encoder
 	var done chan error
 	var said *string
+	code := 0
 	return func(p Part) error {
 		if p.End != nil {
+			code = p.End.Code
 			if err := k.call.flush(); err != nil {
 				return err
 			}
 			w, enc, done, said = k.call.stream(routeEnd)
+		}
+		if p.Last && p.End == nil && code == 0 {
+			ended(p.Opened) // while there is still someone to tell
 		}
 		if err := enc.Encode(p); err != nil || !p.Last {
 			return err
