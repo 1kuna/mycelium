@@ -1264,6 +1264,7 @@ func TestWaitPieces(t *testing.T) {
 		return tx.PutJob(p)
 	})
 	must(t, err)
+	env.reopen()
 	e, _, _ := migrateCommands(t, env)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
 	m := readMember(t, env, e)
@@ -1280,10 +1281,14 @@ func TestWaitPieces(t *testing.T) {
 		}
 		checkinCommand(t, e, workerRound(uint64(round+1)), 2)
 	}
-	detail, err := m.Job(t.Context(), "parent")
-	must(t, err)
-	if detail.Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
-		t.Fatalf("detail: %q", detail.Reason)
+	for _, q := range []contract.Queue{env.q, m} {
+		got, err := q.Wait(t.Context(), contract.WaitRequest{IDs: []string{"parent", "piece031"}})
+		must(t, err)
+		detail, err := q.Job(t.Context(), "parent")
+		must(t, err)
+		if want := "31/33 pieces accepted, 1 paused, 1 cancelled"; len(got.Jobs) != 2 || got.Jobs[0].Reason != want || detail.Reason != want {
+			t.Fatalf("%T wait %+v, detail %q", q, got.Jobs, detail.Reason)
+		}
 	}
 }
 
@@ -1361,14 +1366,18 @@ func TestWaitBuildProgress(t *testing.T) {
 	})
 	must(t, err)
 	env.clock.Advance(20 * time.Minute)
+	env.reopen()
 	e, _, _ := migrateCommands(t, env)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
-	for _, mode := range []string{"seed", "restored"} {
-		if mode == "restored" {
-			e = planCopy(t, e)
+	for _, mode := range []string{"plain", "seed", "restored"} {
+		q := contract.Queue(env.q)
+		if mode != "plain" {
+			if mode == "restored" {
+				e = planCopy(t, e)
+			}
+			q = readMember(t, env, e)
 		}
-		m := readMember(t, env, e)
-		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
+		reply, err := q.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
 		must(t, err)
 		if len(reply.Jobs) != 2 {
 			t.Fatal(reply)

@@ -24,11 +24,15 @@ import (
 type ColdIndex interface {
 	IndexedFile(sha string) (contract.FileRef, bool, error)
 	OldestFiles() ([]contract.FileRef, error)
+	// LiveCheckpoints are the files unfinished jobs would resume from.
+	LiveCheckpoints() ([]contract.FileRef, error)
+	// ReclaimPending reports an expired file whose removal is still owed.
+	ReclaimPending(sha string) (bool, error)
 }
 
-// ColdTier serves immutable blobs already on the share and prepares cold
-// copies when the local volume needs headroom. A pass only unlinks local
-// bytes it has verified in a separate, later pass.
+// ColdTier keeps a second copy of every indexed file on the share, and
+// drops the local one only when the local volume needs headroom. A pass
+// only unlinks local bytes whose copy it verified after an earlier pass.
 type ColdTier struct {
 	expiryMu     sync.Mutex
 	expiredCount int
@@ -41,31 +45,34 @@ type ColdTier struct {
 	clock       contract.Clock
 	budget      *NASCopyBudget
 	space       nasSpace
-	pending     map[string]coldCopy
 	mutations   sync.Map      // digests undergoing expiry or final demotion mutations
 	reclaimed   chan struct{} // wake upload recovery when a hot name is freed
 	restoring   atomic.Bool
 	uploads     sync.Map // legacy digests awaiting handback
+	copies      copyList
 	open        func() (*os.Root, error)
 	disk        func(*os.Root) (uint64, uint64, error)
 	flush       func(*os.Root, string) error
-	verify      func(*os.Root, string, contract.FileRef, context.Context) error
+	verify      func(*os.Root, string, contract.FileRef, context.Context, *turn) error
 }
 
 type coldCopy struct {
-	info  fs.FileInfo
-	ready time.Time
+	info    fs.FileInfo
+	ready   time.Time
+	checked bool // its bytes had the right SHA-256
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
 func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, clock contract.Clock, budget *NASCopyBudget) *ColdTier {
 	c := &ColdTier{hot: s, path: path, mount: mount, floor: floor, index: index, clock: clock,
-		budget: budget, pending: make(map[string]coldCopy), reclaimed: make(chan struct{}, 1),
+		budget: budget, reclaimed: make(chan struct{}, 1),
 		disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
-	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
-		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget)
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
 	}
+	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
+	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	return c
 }
@@ -144,37 +151,39 @@ func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, er
 		return nil, nil, false, unavailable()
 	}
 	defer root.Close()
-	f, info, gone, err := openColdBlob(root, sha, ref.SizeBytes, c.restoring.Load())
-	if err != nil || f == nil && !gone {
+	f, info, err := openColdBlob(root, sha, ref.SizeBytes)
+	if f == nil && err == nil && c.restoring.Load() {
+		// The former release marked an expired file before its row went.
+		if gone, err := c.expiredMarker(root, sha); gone || err != nil {
+			return nil, nil, gone, err
+		}
+	}
+	if err != nil || f == nil {
 		// The index says the queue accepted these bytes. Readers need
 		// to distinguish a lost cold copy from an unknown digest.
 		return nil, nil, false, unavailable()
 	}
-	return f, info, gone, nil
+	return f, info, false, nil
 }
 
-func openColdBlob(root *os.Root, sha string, size int64, checkExpiry bool) (*os.File, os.FileInfo, bool, error) {
-	path := blobPath("", sha)
-	if checkExpiry {
-		if _, err := root.Lstat(path + ".expired"); err == nil {
-			return nil, nil, true, nil
-		} else if !missing(err) {
-			return nil, nil, false, err
-		}
-	}
-	f, err := root.Open(path)
+func openColdBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo, error) {
+	f, err := root.Open(blobPath("", sha))
 	if missing(err) {
-		return nil, nil, false, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
-		f.Close()
-		return nil, nil, false, err
+	f, info, _, err := checkedBlob(f, size)
+	return f, info, err
+}
+
+func (c *ColdTier) expiredMarker(root *os.Root, sha string) (bool, error) {
+	_, err := root.Lstat(blobPath("", sha) + ".expired")
+	if missing(err) {
+		return false, nil
 	}
-	return f, info, false, nil
+	return err == nil, err
 }
 
 // restoreReplacement checks the bytes behind an old cold marker. The
@@ -186,7 +195,7 @@ func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef)
 	}
 	defer root.Close()
 	path := blobPath("", ref.SHA256)
-	err = c.verify(root, path, ref, ctx)
+	_, err = c.readCopy(ctx, root, blobFile(ref), nil)
 	if missing(err) {
 		return false, nil
 	}
@@ -225,18 +234,24 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	}
 	for ctx.Err() == nil {
 		c.reportExpiry()
-		if !paused() {
-			count, bytes, err := c.demote(ctx, paused)
-			if count > 0 {
-				log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
-			}
-			if err != nil && ctx.Err() == nil {
+		again := false
+		if paused() {
+			c.copies.report("paused", nil)
+		} else {
+			var err error
+			if again, err = c.pass(ctx, paused); err != nil && ctx.Err() == nil {
+				c.copies.report("waiting", err)
 				log.Printf("queue: cold tier deferred: %v", err)
+				again = false
 			}
+		}
+		if again {
+			continue
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.copies.wake:
 		case <-c.clock.After(time.Minute):
 		}
 	}
@@ -254,6 +269,8 @@ func (c *ColdTier) shortfall() (uint64, error) {
 	return target - min(target, free), err
 }
 
+// demote removes local files whose copies have aged, and copies more to age.
+// A file that fails is set aside. An error means none can make room now.
 func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
 	need, err := c.shortfall()
 	if err != nil || need == 0 {
@@ -266,7 +283,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	if c.hot.Demand() == 0 {
 		now := c.clock.Now()
 		var aging uint64
-		for _, copy := range c.pending {
+		for copy := range c.copies.doubled() {
 			if !now.Before(copy.ready) {
 				aging = 0
 				break
@@ -277,11 +294,16 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			return 0, 0, ctx.Err()
 		}
 	}
+	// A disk gone read-only keeps every file. Learn that before reading
+	// whole copies back.
+	if err := localfs.Writable(filepath.Join(c.hot.root, "blobs")); err != nil && !missing(err) {
+		return 0, 0, err
+	}
 	refs, err := c.index.OldestFiles()
 	if err != nil {
 		return 0, 0, err
 	}
-	root, err := c.open()
+	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -293,13 +315,20 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if ctx.Err() != nil || paused() {
 			break
 		}
-		previous := c.pending[ref.SHA256]
+		if f := c.copies.get(ref.SHA256); f.bad || f.tries > 0 && (f.cold == nil || f.cold.checked) {
+			continue // it failed: copying it again comes first, and removing it waits for the next scan
+		}
+		previous, _ := c.copies.cold(ref.SHA256)
 		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
-		if err != nil && !errors.Is(err, ErrNoRoom) {
+		if c.ends(ctx, root, err) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
+		}
+		if err != nil && !errors.Is(err, ErrNoRoom) {
+			c.copies.refuse(blobFile(ref), err)
+			continue // the rest can still make room
 		}
 		if removed {
 			select {
@@ -310,7 +339,8 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			reclaimed += ref.SizeBytes
 		}
 		// A large transfer can outlast the shortage that triggered it.
-		if removed || prepared && previous.ready != c.pending[ref.SHA256].ready {
+		copied, _ := c.copies.cold(ref.SHA256)
+		if removed || prepared && previous.ready != copied.ready {
 			need, err = c.shortfall()
 			if err != nil {
 				return count, reclaimed, err
@@ -328,37 +358,43 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 
 func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
-		return false, false, ErrIntegrity
+		return false, false, sourceError{ErrIntegrity}
 	}
-	src, info, _, err := openBlob(c.hot.root, ref.SHA256, ref.SizeBytes)
+	file := blobFile(ref)
+	src, info, err := file.open(c.hot.root)
+	if err != nil {
+		return false, false, sourceError{err}
+	}
 	if src == nil {
-		delete(c.pending, ref.SHA256)
-		return false, false, err
+		c.copies.hotGone(ref.SHA256)
+		return false, false, nil
 	}
 	defer src.Close()
-	path := blobPath("", ref.SHA256)
+	path := file.path()
 	if c.restoring.Load() {
 		// Keep a fresh hot copy authoritative over any legacy tombstone
 		// while the cutover still consults the old expiry markers.
-		if _, err := root.Lstat(path + ".expired"); !missing(err) {
+		if gone, err := c.expiredMarker(root, ref.SHA256); gone || err != nil {
 			return false, false, err
 		}
 	}
-	current, err := root.Lstat(path)
-	if err != nil && !missing(err) {
+	current, err := c.shared(root, file)
+	if err != nil {
 		return false, false, err
 	}
-	if current != nil && !current.Mode().IsRegular() {
-		return false, false, ErrIntegrity
-	}
-	previous, known := c.pending[ref.SHA256]
-	if current != nil && known && os.SameFile(previous.info, current) && previous.info.ModTime().Equal(current.ModTime()) {
+	previous, known := c.copies.cold(ref.SHA256)
+	if current != nil && known && sameCopy(previous.info, current) {
 		if c.clock.Now().Before(previous.ready) {
 			return true, false, nil
 		}
+		if err := localfs.Writable(filepath.Dir(src.Name())); err != nil {
+			return false, false, err
+		}
 		err := c.flush(root, path)
 		if err == nil {
-			err = c.verify(root, path, ref, ctx)
+			_, err = c.readCopy(ctx, root, file, nil)
+		} else if ctx.Err() == nil {
+			c.copies.distrust(file, current)
 		}
 		if err == nil {
 			if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
@@ -367,58 +403,80 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			defer c.mutations.Delete(ref.SHA256)
 			// Recheck the namespace after reading through the fresh handle.
 			after, err := root.Lstat(path)
-			if err != nil || !os.SameFile(current, after) || !current.ModTime().Equal(after.ModTime()) {
-				delete(c.pending, ref.SHA256)
+			if err != nil || !sameCopy(current, after) {
+				c.copies.coldGone(ref.SHA256)
 				return false, false, err
 			}
 			if err := c.checkVolume(root); err != nil {
 				return false, false, err
 			}
 			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
-			if removed || err == nil {
-				delete(c.pending, ref.SHA256)
-			}
 			return false, removed, err
 		}
-		if !missing(err) && !errors.Is(err, ErrIntegrity) {
+		if c.ends(ctx, root, err) {
 			return false, false, err
 		}
-		current = nil
+		current = nil // the share works and this copy doesn't: make it again
 	}
 
-	// Without evidence surviving from an earlier pass, even a valid copy
-	// already on the share has to age. A lost or damaged copy gets rebuilt.
-	delete(c.pending, ref.SHA256)
-	if current != nil {
-		err := c.verify(root, path, ref, ctx)
-		if err != nil && !errors.Is(err, ErrIntegrity) && !missing(err) {
-			return false, false, err
-		}
-		if err != nil {
-			current = nil
-		}
-	}
-	if current == nil {
-		current, err = c.copy(ctx, root, src, info, path, ref, paused)
-		if err != nil || current == nil {
-			return false, false, err
-		}
-	}
-	c.pending[ref.SHA256] = coldCopy{current, c.clock.Now().Add(coldMinAge)}
-	return true, false, nil
+	c.copies.coldGone(ref.SHA256)
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, func() bool { return c.hot.Demand() == 0 })
+	return prepared, false, err
 }
 
-func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, original fs.FileInfo, path string, ref contract.FileRef, paused func() bool) (fs.FileInfo, error) {
+// save makes the share hold file and starts the copy's age. A copy made here
+// was hashed as it was written. One already there under the final name may
+// have gone bad since, so it doesn't count until it has been read back, and
+// neither does the replacement of one that failed.
+func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info fs.FileInfo, file storedFile, current fs.FileInfo, paused, rests func() bool) (bool, error) {
+	if rotten := c.copies.get(file.key()).rotten; rotten != nil && current != nil && sameCopy(rotten, current) {
+		current = nil
+	}
+	made := current == nil || current.Size() != file.SizeBytes
+	if made {
+		var err error
+		current, err = c.copy(ctx, root, src, info, file, paused, rests)
+		if err != nil || current == nil {
+			return false, err
+		}
+	}
+	if _, busy := c.mutations.LoadOrStore(file.key(), struct{}{}); busy {
+		return false, nil // it is being removed
+	}
+	defer c.mutations.Delete(file.key())
+	// The rename reaches the share's journal with this flush.
+	if err := c.flush(root, file.path()); err != nil {
+		return false, err
+	}
+	after, err := c.shared(root, file)
+	if err != nil || after == nil || !os.SameFile(current, after) {
+		return false, err
+	}
+	var checked bool
+	if made {
+		c.copies.mu.Lock()
+		c.copies.lastCopied = c.clock.Now()
+		c.copies.mu.Unlock()
+		checked = c.copies.proven.made(file, after)
+	} else {
+		checked = c.copies.proven.has(file, after)
+	}
+	c.copies.copied(file, coldCopy{info: after, ready: c.clock.Now().Add(coldMinAge), checked: checked})
+	return true, nil
+}
+
+func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, original fs.FileInfo, file storedFile, paused, rests func() bool) (fs.FileInfo, error) {
 	if err := c.checkVolume(root); err != nil {
 		return nil, err
 	}
-	// Discard the previous driver's incomplete copy before measuring
-	// free space. Only this queue's demotion driver uses this name.
-	tmp := filepath.Join("tmp", "cold-tier.partial")
+	// The unfinished copy stays in the file's own folder, so no folder can
+	// fail more files than it holds. Only this driver uses this name.
+	path := file.path()
+	tmp := filepath.Join(filepath.Dir(path), partialCopy)
 	if err := root.Remove(tmp); err != nil && !missing(err) {
 		return nil, err
 	}
-	release, err := c.space.reserve(uint64(ref.SizeBytes), c.floor, func() (uint64, uint64, error) {
+	release, err := c.space.reserve(uint64(file.SizeBytes), c.floor, func() (uint64, uint64, error) {
 		return c.disk(root)
 	})
 	if err != nil {
@@ -428,29 +486,32 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if err := root.MkdirAll("tmp", 0o700); err != nil {
-		return nil, err
-	}
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Remove(tmp)
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), c.budget.reader(ctx, coldSource{src, paused}))
-	if err == nil && (n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256) {
-		err = ErrIntegrity
+	turn := newTurn(ctx, c.clock, src, rests)
+	defer turn.end()
+	// Draining keeps the share's own pace in what the turn measures.
+	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h)), c.budget.reader(ctx, turn.reader(coldSource{src, paused})))
+	if err == nil && (n != file.SizeBytes || hex.EncodeToString(h.Sum(nil)) != file.SHA256) {
+		err = sourceError{ErrIntegrity}
 	}
 	if err == nil {
-		err = f.Sync()
+		turn.work(func() { err = f.Sync() })
+	}
+	if err == nil {
+		err = turn.rest()
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
+	if _, busy := c.mutations.LoadOrStore(file.key(), struct{}{}); busy {
 		return nil, nil
 	}
-	defer c.mutations.Delete(ref.SHA256)
+	defer c.mutations.Delete(file.key())
 	if paused() {
 		return nil, errColdPaused
 	}
@@ -459,9 +520,12 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	}
 	// Retention can expire the source while we read its open descriptor.
 	// Publish only while the same hot inode and the checked share remain.
-	hot, current, _, err := openBlob(c.hot.root, ref.SHA256, ref.SizeBytes)
+	hot, current, err := file.open(c.hot.root)
+	if err != nil {
+		return nil, sourceError{err}
+	}
 	if hot == nil {
-		return nil, err
+		return nil, nil
 	}
 	hot.Close()
 	if !os.SameFile(original, current) {
@@ -473,7 +537,7 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Rename(tmp, path); err != nil {
 		return nil, err
 	}
-	return root.Lstat(path)
+	return c.shared(root, file)
 }
 
 type coldSource struct {
@@ -485,8 +549,19 @@ func (r coldSource) Read(p []byte) (int, error) {
 	if r.paused() {
 		return 0, errColdPaused
 	}
-	return r.Reader.Read(p)
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = sourceError{err}
+	}
+	return n, err
 }
+
+const partialCopy = "cold-tier.partial"
+
+// sourceError is a local file the queue's own disk can't read.
+type sourceError struct{ error }
+
+func (e sourceError) Unwrap() error { return e.error }
 
 // Samba must honor SMB FLUSH. On the supported ext4 share, flushing the
 // final inode after the waiting period commits its data and journal. The
@@ -507,8 +582,11 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 		return false, ctx.Err()
 	}
 	f, current, _, err := openBlob(s.root, ref.SHA256, ref.SizeBytes)
+	if err != nil {
+		return false, sourceError{err}
+	}
 	if f == nil {
-		return false, err
+		return false, nil
 	}
 	defer f.Close()
 	if !os.SameFile(original, current) {
@@ -518,6 +596,7 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 		return false, err
 	}
 	s.index.removed(ref.SHA256, false)
+	s.cold.copies.hotGone(ref.SHA256)
 	return true, localfs.SyncParent(f.Name())
 }
 
@@ -536,6 +615,9 @@ func (c *ColdTier) remove(ctx context.Context, ref contract.FileRef, current fun
 	if changed, err := c.hot.expireGuarded(ctx, ref, current); err != nil || !changed {
 		return err
 	}
+	// Also after the share's own file goes: the driver may see it meanwhile.
+	c.copies.expired(ref.SHA256)
+	defer c.copies.expired(ref.SHA256)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

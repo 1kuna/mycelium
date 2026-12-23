@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,6 +169,37 @@ func TestSecondProcessRefused(t *testing.T) {
 	}
 	if err := openTest(t, path).Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A process being started holds a copy of every open file until it runs its
+// own program. That copy must not keep a closed queue locked.
+func TestReopenWhileProcessesStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	stop := make(chan struct{})
+	var starting sync.WaitGroup
+	for range 4 {
+		starting.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					exec.Command(os.Args[0], "-test.run=^$").Run()
+				}
+			}
+		})
+	}
+	defer starting.Wait()
+	defer close(stop)
+	for n := range 200 {
+		lock, err := lockDatabase(path)
+		if err != nil {
+			t.Fatalf("after %d reopens: %v", n, err)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/localfs"
 
 	_ "modernc.org/sqlite"
 )
@@ -136,7 +136,7 @@ type DB struct {
 	clock contract.Clock
 	role  databaseRole
 	seed  *seedFile
-	lock  *os.File // held until Close: one process owns a standalone queue
+	lock  *localfs.HeldLock // held until Close: one process owns a standalone queue
 
 	path    string // of a standalone queue
 	damage  atomic.Pointer[error]

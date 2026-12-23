@@ -65,7 +65,7 @@ func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, 
 
 // Only one worker may take a complete inventory or start from this ledger.
 // The descriptor closes on exec; the successor inventories before check-in.
-func lockCustody(stateRoot string) (*os.File, error) {
+func lockCustody(stateRoot string) (*localfs.HeldLock, error) {
 	if err := os.MkdirAll(custodyDir(stateRoot), 0o700); err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func lockCustody(stateRoot string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("worker: lock custody: %w", err)
 	}
-	return f, nil
+	return &localfs.HeldLock{File: f}, nil
 }
 
 func readLedger(dir string) (string, error) {
@@ -347,9 +347,6 @@ func (w *worker) lockRecord(a *attempt) {
 // Caller holds w.mu and owns the next write to a. Publish the change only
 // if the same attempt and session still own the record after the sync.
 func (w *worker) writeRecordLocked(a *attempt, rec record) error {
-	if w.cfg.Cluster == "" {
-		return w.writeRecord(rec)
-	}
 	session := a.rec.Session
 	a.writing = make(chan struct{})
 	w.mu.Unlock()
@@ -390,32 +387,26 @@ func (w *worker) removeRecordLocked(ref contract.AttemptRef) error {
 		return nil
 	}
 	path := recordPath(w.cfg.Node.StateRoot, ref)
-	if w.cfg.Cluster != "" {
-		a := w.attempts[ref]
-		var pin *contract.LaunchVersion
-		if a != nil {
-			pin = a.rec.Pin
-		}
-		w.mu.Unlock()
-		err := os.Remove(path)
-		if err == nil || errors.Is(err, fs.ErrNotExist) {
-			err = localfs.SyncParent(path)
-			if err == nil && pin != nil {
-				if file, ok := pinPath(w.cfg.Node.StateRoot, *pin); ok {
-					err = removePin(file)
-				}
+	a := w.attempts[ref]
+	var pin *contract.LaunchVersion
+	if a != nil {
+		pin = a.rec.Pin
+	}
+	w.mu.Unlock()
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		err = localfs.SyncParent(path)
+		if err == nil && pin != nil {
+			if file, ok := pinPath(w.cfg.Node.StateRoot, *pin); ok {
+				err = removePin(file)
 			}
 		}
-		w.mu.Lock()
-		if w.attempts[ref] != a {
-			return errors.New("worker: attempt custody changed during journal removal")
-		}
-		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	w.mu.Lock()
+	if w.attempts[ref] != a {
+		return errors.New("worker: attempt custody changed during journal removal")
 	}
-	return nil
+	return err
 }
 
 func writeAtomic(path string, data []byte) error {
@@ -658,13 +649,9 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		// The record on disk already names this attempt; rewriting it only
 		// refreshes it, so a full disk never keeps the worker from starting.
-		if w.cfg.Cluster != "" {
-			w.mu.Unlock()
-		}
+		w.mu.Unlock()
 		err = w.writeRecord(a.rec)
-		if w.cfg.Cluster != "" {
-			w.mu.Lock()
-		}
+		w.mu.Lock()
 		if err != nil {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
