@@ -130,6 +130,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
+		if v := q.variants[a.Ref.Job]; a.Threads > 0 && a.Variant < len(v) && o.CPUCores < float64(a.Threads+1) {
+			// Cores it only used because it was lent them are not what it needs.
+			o.CPUCores = min(o.CPUCores, float64(max(v[a.Variant].CPUCores, v[a.Variant].MinCPUCores)))
+		}
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks

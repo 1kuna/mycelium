@@ -360,8 +360,11 @@ can be shared. Use `advanced: {worker_data: ephemeral}` to request an
 
 Leave sizes out unless you know the real peak; Mycelium measures every run.
 A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
-job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
-declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
+job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). Leave it out and an
+experiment gets one thread plus a share of the cores its machine has spare when
+it starts, so read `MYCE_CPUS` instead of the machine's core count. Production
+and `--reference` runs get no extra threads, because a thread count can change
+the last digits of a result. GPU and memory declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 

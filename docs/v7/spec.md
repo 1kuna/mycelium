@@ -327,6 +327,10 @@ built whole. What package `plan` must do:
     attempt has an expected peak E in each pool it uses. The planner applies
     R1–R3 and the queue's RAM move. The worker applies the immediate short-RAM
     stop. Learning applies R5. CPU is charged measured cores (MY-61).
+    The threads a command is told are fixed at grant, apart from that charge:
+    its declared `cpu_cores`, or its charge plus a share of the machine's
+    spare cores. Production and compared runs are told their charge. Cores
+    lent this way count as free to new work and are not learned as a need.
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.
