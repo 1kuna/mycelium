@@ -234,7 +234,7 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	if err != nil {
 		return nil, err
 	}
-	return &heldDiskReservation{sweep: s, device: dev, reservation: reservation}, nil
+	return &heldDiskReservation{sweep: s, volume: volume, device: dev, reservation: reservation}, nil
 }
 
 // Refused is the size of the last write that needed room now and found
@@ -257,6 +257,7 @@ func AdmissionRoom(hold contract.DiskReservation, fallback uint64) uint64 {
 
 type heldDiskReservation struct {
 	sweep       *sweeper
+	volume      string
 	device      uint64
 	reservation *diskReservation
 }
@@ -283,6 +284,32 @@ func (h *heldDiskReservation) Allocate(path string, bytes uint64, allocate func(
 		return ok, err
 	}
 	return false, errors.New("path is outside disk reservation")
+}
+
+// Grow adds bytes for each path to a hold that already covers it, taking the
+// room from the same reservation. A refusal leaves the hold as it was.
+func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]uint64) error {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return nil // no reservation to answer to
+	}
+	extra := &diskReservation{noEvict: h.reservation.noEvict}
+	for _, bytes := range more {
+		extra.receipt.Remaining = contract.AddBytes(extra.receipt.Remaining, bytes)
+	}
+	room, err := h.sweep.reserve(ctx, h.volume, extra)
+	if err != nil {
+		return err
+	}
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	delete(h.sweep.reserved[h.device], room.(*heldDiskReservation).reservation)
+	for i := range h.reservation.writes {
+		h.reservation.writes[i].Bytes += more[h.reservation.writes[i].Path]
+	}
+	h.reservation.receipt.Remaining += extra.receipt.Remaining
+	h.reservation.receipt.Peak += extra.receipt.Remaining
+	return nil
 }
 
 func (h *heldDiskReservation) Finish() {

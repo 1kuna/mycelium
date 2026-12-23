@@ -20,33 +20,67 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation, diskWeight int) (string, error) {
-	work := filepath.Join(stage, "work")
-	if err := os.MkdirAll(work, 0700); err != nil {
-		return "", err
+func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation, diskWeight int) (*buildVolume, error) {
+	v := &buildVolume{stage: stage, work: filepath.Join(stage, "work"), image: filepath.Join(stage, buildVolumeBacking), bytes: bytes, hold: hold, run: (*exec.Cmd).Run}
+	if err := os.MkdirAll(v.work, 0700); err != nil {
+		return nil, err
 	}
-	run := (*exec.Cmd).Run
 	if runner, ok := c.run.(interface{ RunBuildVolumeCommand(*exec.Cmd, int) error }); ok {
-		run = func(cmd *exec.Cmd) error { return runner.RunBuildVolumeCommand(cmd, diskWeight) }
+		v.run = func(cmd *exec.Cmd) error { return runner.RunBuildVolumeCommand(cmd, diskWeight) }
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes, hold, run); err != nil {
-		return "", err
+	if err := v.create(ctx); err != nil {
+		return nil, err
 	}
-	mounted, err := mountedBuildVolume(stage, work)
+	return v, v.attach(ctx)
+}
+
+// buildVolume is the bounded filesystem one build writes to.
+type buildVolume struct {
+	stage, work, image string
+	bytes              uint64
+	hold               contract.DiskReservation
+	run                func(*exec.Cmd) error
+	served             *os.File // Linux: reads EOF once the FUSE server has written everything and exited
+}
+
+func (v *buildVolume) attach(ctx context.Context) error {
+	if err := v.mount(ctx); err != nil {
+		return err
+	}
+	mounted, err := mountedBuildVolume(v.stage, v.work)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if !mounted {
-		return "", errors.New("isolated environment build volume did not mount")
+		return errors.New("isolated environment build volume did not mount")
 	}
-	_, total, err := localfs.Usage(work)
+	_, total, err := localfs.Usage(v.work)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if total == 0 || total > bytes {
-		return "", errors.New("isolated environment build volume exceeds its disk budget")
+	if total == 0 || total > v.bytes {
+		return errors.New("isolated environment build volume exceeds its disk budget")
 	}
-	return work, nil
+	return nil
+}
+
+// grow gives a volume that filled up more room and keeps all it holds. No
+// installer may be running. The caller has reserved the difference.
+func (v *buildVolume) grow(ctx context.Context, bytes uint64) error {
+	// Once detached, finish: a canceled resize could leave neither size.
+	ctx = context.WithoutCancel(ctx)
+	if err := detachBuildVolume(ctx, v.stage, unmountBuildVolume); err != nil {
+		return err
+	}
+	if err := v.settle(); err != nil {
+		return err
+	}
+	more := bytes - v.bytes
+	if err := allocateBuildBacking(v.hold, v.image, more, func() (bool, error) { return v.extend(ctx, bytes) }); err != nil {
+		return err
+	}
+	v.bytes = bytes
+	return v.attach(ctx)
 }
 
 func allocateBuildBacking(hold contract.DiskReservation, path string, bytes uint64, allocate func() (bool, error)) error {
@@ -212,10 +246,11 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	}
 	// Once mounting starts, wait for the helper's actual result before
 	// cleanup inspects the mount. Killing an attaching helper can race it.
-	volume, err := c.mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold, 0)
+	mounted, err := c.mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold, 0)
 	if err != nil {
 		return err
 	}
+	volume := mounted.work
 	if err := ctx.Err(); err != nil {
 		return err
 	}

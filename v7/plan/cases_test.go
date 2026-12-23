@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -124,7 +125,7 @@ func TestReferenceRoutes(t *testing.T) {
 			p := planChecked(t, snapshot([]contract.MachineView{host}, jobs...))
 			start := startOf(p, j.ID)
 			if tc.want == "prepare" {
-				if start != nil || p.Prewarm[host.ID] == nil || p.Reasons[j.ID].Code != contract.ReasonPreparing {
+				if start != nil || buildOn(p, host.ID) == nil || p.Reasons[j.ID].Code != contract.ReasonPreparing {
 					t.Fatalf("3s including preparation beats 5s: %+v, reasons %+v", p.Starts, p.Reasons)
 				}
 			} else if start == nil || (len(start.Devices) == 1) != (tc.want == "cuda") {
@@ -303,7 +304,7 @@ func TestPrivateDiskRoutesAndRunningCharges(t *testing.T) {
 	j.Variants[0].SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar"}}
 	m.BuildStaging = map[string]uint64{"isolated": 2 * gb, "sidecar": gb}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if len(p.Starts) != 1 || len(p.Prewarm) != 0 {
+	if len(p.Starts) != 1 || len(p.Builds) != 0 {
 		t.Fatalf("exact fit must start without prewarm: %+v", p)
 	}
 	m.Sample.Disk[0].RoomBytes--
@@ -338,7 +339,7 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
 	ready := cardJob("ready", "cuda", 1, 4, 16, 20)
 	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j, ready))
-	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
+	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || buildOn(p, "a") != j.Variants[0].Environment {
 		t.Fatalf("build must prepare without taking device room: %+v", p)
 	}
 	if st := startOf(p, ready.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1"}) {
@@ -346,7 +347,7 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
-func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
+func TestSetupPermitsIncludeOffers(t *testing.T) {
 	m := node("a", 16, 64, card{"cuda:0", "cuda", 24})
 	m.Prewarm = true
 	cold := cardJob("cold", "cuda", 1, 1, 1, 1)
@@ -357,18 +358,18 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 		jobs = append(jobs, cpuJob(id, 1, 1))
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
-		t.Fatalf("default should allow prewarm and one start: %+v", p)
+	if buildOn(p, m.ID) == nil || len(p.Starts) != 2 {
+		t.Fatalf("default should allow two starts beside a build: %+v", p)
 	}
 	m.SetupPermits = 0
 	m.Sample.Pools[0].FreeBytes = gb
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if p.Prewarm[m.ID] == nil || len(p.Starts) != 0 {
+	if buildOn(p, m.ID) == nil || len(p.Starts) != 0 {
 		t.Fatalf("last GiB taken from production builder: %+v", p)
 	}
 	peer := node("peer", 8, 8)
 	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, jobs...))
-	if p.Prewarm[m.ID] == nil || len(p.Starts) != 2 || p.Starts[0].Machine != peer.ID || p.Starts[1].Machine != peer.ID {
+	if buildOn(p, m.ID) == nil || len(p.Starts) != 2 || p.Starts[0].Machine != peer.ID || p.Starts[1].Machine != peer.ID {
 		t.Fatalf("peer capacity lost beside preparation: %+v", p)
 	}
 	m.Sample.Pools[0].FreeBytes = 64 * gb
@@ -378,23 +379,18 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	jobs = append(jobs, offered)
 	m.Running[0].Launching = true
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if len(p.Starts)+len(p.Prewarm) != 0 {
+	if len(p.Starts)+len(p.Builds) != 0 {
 		t.Fatalf("outstanding grant lost its permit: %+v", p)
 	}
 	m.Running[0].Launching = false
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if len(p.Starts) != 0 || p.Prewarm[m.ID] == nil {
+	if len(p.Starts) != 1 || buildOn(p, m.ID) == nil {
 		t.Fatalf("running job held setup: %+v", p)
 	}
-	m.PreparationHeld = true
-	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
-	if len(p.Starts) != 0 {
-		t.Fatalf("outstanding recipe lost its permit: %+v", p.Starts)
-	}
-	m.PreparationHeld = false
+	m.Preparing = map[string]uint64{"offered": 0}
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
 	if len(p.Starts) != 1 {
-		t.Fatalf("released recipe still holding permit: %+v", p.Starts)
+		t.Fatalf("an offered build took a ready job's permit: %+v", p.Starts)
 	}
 }
 
@@ -409,7 +405,7 @@ func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
 	batch := cardJob("batch", "cuda", 1, 4, 16, 20)
 	batch.Variants[0].Exclusive = true
 	p := planChecked(t, snapshot([]contract.MachineView{m}, batch, replica, second, cpuJob("other", 2, 2)))
-	if p.Prewarm[m.ID] == nil || startOf(p, batch.ID) != nil || startOf(p, "other") == nil {
+	if buildOn(p, m.ID) == nil || startOf(p, batch.ID) != nil || startOf(p, "other") == nil {
 		t.Fatalf("lost the device or blocked disjoint work: %+v", p)
 	}
 	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
@@ -417,12 +413,12 @@ func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
 	a.Prewarm, b.Prewarm = true, true
 	batch.Queued = t0.Add(-2 * time.Hour)
 	p = planChecked(t, snapshot([]contract.MachineView{a, b}, batch, replica, second))
-	if len(p.PrewarmJobs[a.ID]) != 1 || len(p.PrewarmJobs[b.ID]) != 1 || startOf(p, batch.ID) != nil {
-		t.Fatalf("replicas shared a full worker's build: %+v, starts %+v", p.PrewarmJobs, p.Starts)
+	if len(jobsOn(p, a.ID)) != 1 || len(jobsOn(p, b.ID)) != 1 || startOf(p, batch.ID) != nil {
+		t.Fatalf("replicas shared a full worker's build: %+v, starts %+v", p.Builds, p.Starts)
 	}
 	a.Ready = []string{"new-engine"}
 	p = planChecked(t, snapshot([]contract.MachineView{a, b}, batch, replica, second))
-	if len(p.PrewarmJobs[b.ID]) != 1 || len(p.Starts) != 1 || startOf(p, batch.ID) != nil {
+	if len(jobsOn(p, b.ID)) != 1 || len(p.Starts) != 1 || startOf(p, batch.ID) != nil {
 		t.Fatalf("a warm but occupied worker stranded a cold copy: %+v", p)
 	}
 }
@@ -491,8 +487,8 @@ func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	retry.Variants[0].Environment = first.Variants[0].Environment
 	retry.Refused = map[string]int{a.ID: 1}
 	p := planChecked(t, snapshot([]contract.MachineView{a, b}, first, retry))
-	if !slices.Equal(p.PrewarmJobs[a.ID], []string{first.ID}) || !slices.Equal(p.PrewarmJobs[b.ID], []string{retry.ID}) {
-		t.Fatalf("shared build overrode retry routing: %+v", p.PrewarmJobs)
+	if !slices.Equal(jobsOn(p, a.ID), []string{first.ID}) || !slices.Equal(jobsOn(p, b.ID), []string{retry.ID}) {
+		t.Fatalf("shared build overrode retry routing: %+v", p.Builds)
 	}
 }
 
@@ -500,7 +496,7 @@ func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {
 	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
 	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})
 	a.Prewarm, b.Prewarm = true, true
-	a.BuildRAM = gb
+	a.SetupPermits = 1 // no room beside the active build
 	a.Sample.At = t0.Add(time.Second)
 	a.Environments = map[string]contract.EnvironmentPreparation{
 		"other": {State: contract.EnvironmentBuilding},
@@ -512,13 +508,13 @@ func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {
 	s := snapshot([]contract.MachineView{a, b}, j)
 	s.Now = a.Sample.At
 	s.BuildTiers = map[string]int{"other": contract.JobTier("experiment", "normal")}
-	if p := planChecked(t, s); p.Prewarm[a.ID] == nil {
-		t.Fatalf("expected the preferred route to be able to yield its builder: %+v", p.Prewarm)
+	if p := planChecked(t, s); buildOn(p, a.ID) == nil {
+		t.Fatalf("expected the preferred route to be able to yield its builder: %+v", p.Builds)
 	}
 	a.Environments["wanted"] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed,
 		RetryRAM: &contract.BuildRAMWait{At: t0, Room: a.Sample.RAMRetry("").Usable}}
-	if p := planChecked(t, s); p.Prewarm[a.ID] != nil || p.Prewarm[b.ID] == nil {
-		t.Fatalf("expected the healthy cold peer to prepare: %+v", p.Prewarm)
+	if p := planChecked(t, s); buildOn(p, a.ID) != nil || buildOn(p, b.ID) == nil {
+		t.Fatalf("expected the healthy cold peer to prepare: %+v", p.Builds)
 	}
 }
 
@@ -539,17 +535,17 @@ func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "shared"}
 	s := snapshot([]contract.MachineView{m}, j)
 	s.Now = t0.Add(time.Hour)
-	if p := planChecked(t, s); p.Prewarm[m.ID] != nil || p.Environments[j.ID].Detail != m.Environments["shared"].Detail {
+	if p := planChecked(t, s); buildOn(p, m.ID) != nil || p.Environments[j.ID].Detail != m.Environments["shared"].Detail {
 		t.Fatalf("unchanged evidence should keep the build waiting: %+v", p)
 	}
 	s.Now = t0.Add(time.Second)
 	s.Machines[0].Sample.DiskAt = s.Now
 	s.Machines[0].Sample.Disk[1].RoomBytes += gib
-	if p := planChecked(t, s); p.Prewarm[m.ID] != nil {
+	if p := planChecked(t, s); buildOn(p, m.ID) != nil {
 		t.Fatalf("room on the state volume did not clear the cache refusal: %+v", p)
 	}
 	s.Machines[0].Sample.Disk[0].Writes = nil
-	if p := planChecked(t, s); p.Prewarm[m.ID] == nil {
+	if p := planChecked(t, s); buildOn(p, m.ID) == nil {
 		t.Fatalf("fresh cache room should allow a build immediately: %+v", p)
 	}
 }
@@ -578,7 +574,7 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	}
 	j.Refused = map[string]int{warm.ID: 1}
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
-	if st := startOf(p, j.ID); st != nil || p.Prewarm[cold.ID] != j.Variants[0].Environment {
+	if st := startOf(p, j.ID); st != nil || buildOn(p, cold.ID) != j.Variants[0].Environment {
 		t.Fatalf("failed warm route prevented preparing the healthy peer: %+v", p)
 	}
 	cold.Sample.FreeCPUs = 0
@@ -587,13 +583,15 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 		t.Fatalf("warm retry did not run when the cold peer lacked build room: %+v", p)
 	}
 	cold.Sample.FreeCPUs = 4
+	cold.SetupPermits = 1
 	cold.Environments = map[string]contract.EnvironmentPreparation{
 		"other": {State: contract.EnvironmentBuilding},
 	}
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
-	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
-		t.Fatalf("warm retry did not run while the cold peer built another recipe: %+v", p)
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || buildOn(p, cold.ID) != nil {
+		t.Fatalf("warm retry did not run while the cold peer had no permit beside another build: %+v", p)
 	}
+	cold.SetupPermits = 0
 	cold.Environments = map[string]contract.EnvironmentPreparation{
 		"recipe": {State: contract.EnvironmentBuilding},
 	}
@@ -604,7 +602,7 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	cold.Environments = nil
 	cold.Sample.Disk[0].RoomBytes = 0
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
-	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || buildOn(p, cold.ID) != nil {
 		t.Fatalf("warm retry did not run when the cold peer's disk was at its floor: %+v", p)
 	}
 }
@@ -667,13 +665,13 @@ func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
 		t.Fatalf("pending proof failed admission: %s", why)
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.Reasons[j.ID].Code != contract.ReasonPreparing {
+	if len(p.Starts) != 0 || len(p.Builds) != 0 || p.Reasons[j.ID].Code != contract.ReasonPreparing {
 		t.Fatalf("pending proof should hold the route: %+v", p)
 	}
 	m.Inventory.WheelImageProbePending = false
 	m.Inventory.WheelImages = true
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if p.Prewarm[m.ID] != j.Variants[0].Environment {
+	if buildOn(p, m.ID) != j.Variants[0].Environment {
 		t.Fatalf("the verified route should prepare the image: %+v", p)
 	}
 }
@@ -2230,7 +2228,7 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	m.Inventory.IsolatedEnvironmentBuilds, m.Prewarm = "ready", true
 	b.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
-	if p.Prewarm[m.ID] == nil || p.Reasons[b.ID].Code != contract.ReasonDarwinJobCleanup {
+	if buildOn(p, m.ID) == nil || p.Reasons[b.ID].Code != contract.ReasonDarwinJobCleanup {
 		t.Fatalf("repair must allow preparation and keep the operator hold: %+v", p.Reasons[b.ID])
 	}
 	m.Ready = []string{"isolated"}
@@ -2256,18 +2254,18 @@ func TestExtensionPrewarmsBothNamedImagesBeforeGrant(t *testing.T) {
 	m.Ready = []string{"main-ordinary", "sidecar-ordinary"}
 	for _, key := range []string{"main-isolated", "sidecar-isolated"} {
 		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-		if st, prep := startOf(p, j.ID), p.Prewarm[m.ID]; st != nil || prep == nil || prep.Key != key {
+		if st, prep := startOf(p, j.ID), buildOn(p, m.ID); st != nil || prep == nil || prep.Key != key {
 			t.Fatalf("want prewarm %q before grant, start=%+v prewarm=%+v", key, st, prep)
 		}
 		m.Ready = append(m.Ready, key)
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if st := startOf(p, j.ID); st == nil || p.Prewarm[m.ID] != nil {
-		t.Fatalf("want a grant only after both images are ready, start=%+v prewarm=%+v", st, p.Prewarm)
+	if st := startOf(p, j.ID); st == nil || buildOn(p, m.ID) != nil {
+		t.Fatalf("want a grant only after both images are ready, start=%+v prewarm=%+v", st, p.Builds)
 	}
 	m.Ready = slices.Delete(m.Ready, len(m.Ready)-1, len(m.Ready))
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if st, prep := startOf(p, j.ID), p.Prewarm[m.ID]; st != nil || prep == nil || prep.Key != "sidecar-isolated" {
+	if st, prep := startOf(p, j.ID), buildOn(p, m.ID); st != nil || prep == nil || prep.Key != "sidecar-isolated" {
 		t.Fatalf("eviction must withdraw the grant, start=%+v prewarm=%+v", st, prep)
 	}
 }
@@ -2280,7 +2278,7 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 	j.Ephemeral = true
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
 	p := planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
-	if st, prep := startOf(p, j.ID), p.Prewarm[capable.ID]; st != nil || prep == nil || prep.Key != "isolated" {
+	if st, prep := startOf(p, j.ID), buildOn(p, capable.ID); st != nil || prep == nil || prep.Key != "isolated" {
 		t.Fatalf("must request the isolated image first: start=%+v preparation=%+v", st, prep)
 	}
 	capable.Ready = []string{"isolated"}
@@ -2482,7 +2480,7 @@ func TestRegistryWaitKeepsReceiptAndAllowsReadyPeer(t *testing.T) {
 	j := cardJob("j", "cuda", 1, 4, 16, 20)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if p.Prewarm[m.ID] == nil || p.Environments[j.ID].PrepareID != "waiting" ||
+	if buildOn(p, m.ID) == nil || p.Environments[j.ID].PrepareID != "waiting" ||
 		!strings.Contains(p.Reasons[j.ID].Detail, "package registry") {
 		t.Fatalf("registry wait dropped its live receipt or detail: %+v", p)
 	}
@@ -2491,7 +2489,7 @@ func TestRegistryWaitKeepsReceiptAndAllowsReadyPeer(t *testing.T) {
 	peer.Prewarm = true
 	peer.Ready = []string{"recipe"}
 	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, j))
-	if start := startOf(p, j.ID); p.Prewarm[m.ID] != nil || start == nil || start.Machine != peer.ID {
+	if start := startOf(p, j.ID); buildOn(p, m.ID) != nil || start == nil || start.Machine != peer.ID {
 		t.Fatalf("the registry wait blocked a ready peer: %+v", p)
 	}
 }
@@ -2509,7 +2507,7 @@ func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
 	reason := p.Reasons[j.ID]
-	if p.Prewarm[m.ID] != nil || reason.Code != contract.ReasonLaunchFailure || reason.Owner != contract.OwnerOperator ||
+	if buildOn(p, m.ID) != nil || reason.Code != contract.ReasonLaunchFailure || reason.Owner != contract.OwnerOperator ||
 		!strings.Contains(reason.Detail, "Last completed step: started the installer") {
 		t.Fatalf("expected the last successful step without another offer: %+v", p)
 	}
@@ -2517,14 +2515,14 @@ func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 	peer := node("healthy", 16, 128, card{"cuda:0", "cuda", 24})
 	peer.Prewarm = true
 	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, j))
-	if p.Prewarm[m.ID] != nil || p.Prewarm[peer.ID] != j.Variants[0].Environment {
-		t.Fatalf("the failed host blocked the healthy peer: %+v", p.Prewarm)
+	if buildOn(p, m.ID) != nil || buildOn(p, peer.ID) != j.Variants[0].Environment {
+		t.Fatalf("the failed host blocked the healthy peer: %+v", p.Builds)
 	}
 
 	m.Environments = nil // a fresh worker session has no failed preparation
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
-	if p.Prewarm[m.ID] != j.Variants[0].Environment {
-		t.Fatalf("the new session did not make the recipe eligible: %+v", p.Prewarm)
+	if buildOn(p, m.ID) != j.Variants[0].Environment {
+		t.Fatalf("the new session did not make the recipe eligible: %+v", p.Builds)
 	}
 }
 
@@ -2698,5 +2696,83 @@ func TestExtensionDeviceHold(t *testing.T) {
 	s.Machines[0].Inventory.Devices[1].Identity = "left"
 	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:0"}) {
 		t.Fatalf("renumbered: %+v", next)
+	}
+}
+
+// Different environments are set up at once while each has a permit, a core
+// and its disk. Two jobs that need the same one share its build.
+func TestEnvironmentsBuildBesideEachOther(t *testing.T) {
+	m := node("a", 8, 64, card{"cuda:0", "cuda", 24})
+	m.Prewarm, m.SetupPermits = true, 8
+	var jobs []contract.JobView
+	for i, key := range []string{"one", "two", "two", "three"} {
+		j := cardJob(fmt.Sprint("job-", i), "cuda", 1, 4, 16, 20)
+		j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: key, StagingEstimate: 4 * gb}
+		jobs = append(jobs, j)
+	}
+	m.Sample.Disk = []contract.DiskVolume{{ID: "v", StateRoot: true, CacheRoot: true, RoomBytes: 100 * gb, LentBytes: 100 * gb}}
+	keys := func() (keys []string) {
+		for _, b := range planChecked(t, snapshot([]contract.MachineView{m}, jobs...)).Builds[m.ID] {
+			keys = append(keys, fmt.Sprint(b.Recipe.Key, len(b.Jobs)))
+		}
+		return keys
+	}
+	if got := keys(); !slices.Equal(got, []string{"one1", "two2", "three1"}) {
+		t.Fatalf("builds %v", got)
+	}
+	m.Sample.Disk[0].RoomBytes = 9 * gb // two of the three
+	if got := keys(); !slices.Equal(got, []string{"one1", "two2"}) {
+		t.Fatalf("builds in 9 GB of disk: %v", got)
+	}
+	m.Sample.Disk[0].RoomBytes, m.Sample.FreeCPUs = 100*gb, 2
+	if got := keys(); !slices.Equal(got, []string{"one1", "two2"}) {
+		t.Fatalf("builds on two free cores: %v", got)
+	}
+	// Builds take the permits starts leave, never one a ready job needs.
+	m.Sample.FreeCPUs, m.SetupPermits = 8, 2
+	m.Environments = map[string]contract.EnvironmentPreparation{"one": {State: contract.EnvironmentBuilding}, "two": {State: contract.EnvironmentBuilding}}
+	jobs = append(jobs, cpuJob("ready-1", 1, 1), cpuJob("ready-2", 1, 1))
+	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if startOf(p, "ready-1") == nil || startOf(p, "ready-2") == nil || p.Build(m.ID, "three") != nil {
+		t.Fatalf("starts %+v and builds %v in 2 permits", p.Starts, p.Builds[m.ID])
+	}
+}
+
+// A waiting copy's environment was built twice: when the build on the machine
+// with the open card stopped for a while, a second one began on a machine with
+// no room for the copy (#3923).
+func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
+	open := node("open", 8, 64, card{"cuda:0", "cuda", 24})
+	full := node("full", 8, 64, card{"cuda:0", "cuda", 24})
+	open.Prewarm, full.Prewarm = true, true
+	full.Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "other", Attempt: 1}, Expected: map[string]uint64{"ram": 60 * gb}}}
+	j := cardJob("copy", "cuda", 1, 4, 16, 20)
+	j.Replica = true
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
+	stopped := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "why it stopped",
+		RetryRAM: &contract.BuildRAMWait{At: open.Sample.At, Room: 1 << 40}}
+	open.Environments = map[string]contract.EnvironmentPreparation{"image": stopped}
+	p := planChecked(t, snapshot([]contract.MachineView{open, full}, j))
+	if e := p.Environments[j.ID]; len(p.Builds) != 0 || e.Machine != open.ID || e.Detail != stopped.Detail {
+		t.Fatalf("while the build waits: %+v, %+v", e, p.Builds)
+	}
+	// Nor is a late report a reason to begin again elsewhere.
+	open.Environments = map[string]contract.EnvironmentPreparation{"image": {State: contract.EnvironmentBuilding}}
+	open.Sample.MemoryStale = true
+	p = planChecked(t, snapshot([]contract.MachineView{open, full}, j))
+	if e := p.Environments[j.ID]; len(p.Builds) != 0 || e.Machine != open.ID || e.State != contract.EnvironmentBuilding {
+		t.Fatalf("while a report is due: %+v, %+v", e, p.Builds)
+	}
+	// Its owner taking it back is: nobody knows when that ends.
+	lent := open
+	lent.Lending, lent.Inventory.Chassis, lent.Sample.MemoryStale = false, "laptop", false
+	other := node("other", 8, 64, card{"cuda:0", "cuda", 24})
+	other.Prewarm = true
+	if p := planChecked(t, snapshot([]contract.MachineView{lent, other}, j)); buildOn(p, other.ID) == nil {
+		t.Fatalf("waited for a machine that is not lent: %+v", p.Environments[j.ID])
+	}
+	open.Environments, open.Sample.MemoryStale = nil, false
+	if p := planChecked(t, snapshot([]contract.MachineView{open, full}, j)); buildOn(p, open.ID) == nil || buildOn(p, full.ID) != nil {
+		t.Fatalf("the build did not resume where the copy fits: %+v", p.Builds)
 	}
 }

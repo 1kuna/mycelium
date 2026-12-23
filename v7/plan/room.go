@@ -46,9 +46,9 @@ type machineRoom struct {
 	disk            int64     // smallest room in the storage reservation over its volumes
 	holders         []*holder // known ends first, earliest first; unknown ends last
 	setupFree       int
-	preparationHeld bool
-	preparationKey  string
-	preparationDisk int64
+	builds          []string         // recipes that hold a setup permit: under way, offered or chosen by this pass
+	preparationKey  string           // the last recipe this pass chose
+	preparationDisk map[string]int64 // charged by this pass where volumes report no ledger, by recipe
 }
 
 type pool struct {
@@ -229,10 +229,10 @@ func accountMemory(mv *contract.MachineView) *machine {
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
+	m.builds = mv.ActiveBuilds()
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
-	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
-	if m.preparationHeld {
-		m.setupFree--
+	if mv.BuildRAM > 0 {
+		m.setupFree-- // a canceled installer keeps its permit until it exits
 	}
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
 	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
@@ -590,7 +590,7 @@ func (m *machine) slack(name string, g gone) int64 {
 			}
 		}
 	}
-	// The worker sizes its builder from residual RAM. Preserve its strict
+	// The worker sizes its builders from residual RAM. Preserve its strict
 	// positive-slack condition for later placements. Explicit BuildRAM
 	// was already charged in accountMemory.
 	if name == "ram" && m.preparationKey != "" && m.v.BuildRAM == 0 && s > 0 {

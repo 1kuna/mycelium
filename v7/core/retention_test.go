@@ -1383,7 +1383,7 @@ func TestWaitBuildProgress(t *testing.T) {
 				return err
 			}
 		}
-		return tx.PutMachine(&store.Machine{ID: "builder", Preparation: &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}})
+		return tx.PutMachine(&store.Machine{ID: "builder", Preparations: []*store.Preparation{{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}}})
 	})
 	must(t, err)
 	env.clock.Advance(20 * time.Minute)
