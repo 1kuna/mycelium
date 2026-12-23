@@ -445,7 +445,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	case j.v.Class == "production" && j.tier < h.tier:
 	case !restart:
 		return l, false
-	case j.tier < h.tier || h.back && compareRank(j, h.j) < 0:
+	case j.tier < h.tier || h.back && compareRank(j, h.j) < 0 && j.v.Opening != nil && j.v.Opening.Machine == h.a.Machine: // it borrowed that room from j
 	default: // an equal only makes way if it can carry on somewhere else now
 		if h.a.Class == "interactive" {
 			return l, false
@@ -467,7 +467,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
 	if h.a.Launching {
-		return 0
+		return p.typical.beat
 	}
 	if h.a.CanMove != "" || h.a.Resumable {
 		if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
@@ -718,10 +718,11 @@ func (p *pass) move() {
 }
 
 // relieve takes one attempt off a machine whose memory is at the reserve,
-// if its own work is why.
+// if its own work is why. Work that is there alone stays, unless someone
+// uses the machine: stopping it would give the room to nobody.
 func (p *pass) relieve() {
 	for _, m := range p.machines {
-		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
+		if len(m.holds) == 1 && m.v.Role != "interactive" && !m.v.Sample.Owner.Personal || !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
 		}
