@@ -1611,10 +1611,15 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 // placed afresh.
 func TestLostStartIsPlacedAgain(t *testing.T) {
 	for _, returned := range []bool{false, true} {
-		for _, change := range []string{"upgrade", "worker off"} {
+		changes := []string{"worker off"}
+		if !returned { // the paged engine takes its variants from the build, not from cfg
+			changes = append(changes, "upgrade")
+		}
+		for _, change := range changes {
 			t.Run(fmt.Sprintf("returned=%t/%s", returned, change), func(t *testing.T) {
 				ctx := t.Context()
 				e := newEnv(t)
+				e.cfg.Planner = plan.New()
 				upgraded := false
 				e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
 					vs, err := cpuVariants(s, x)
@@ -1693,7 +1698,7 @@ func TestLostStartIsPlacedAgain(t *testing.T) {
 				}
 				var again *contract.Directive
 				for range 3 {
-					e.clock.Advance(memberPlanEvery)
+					e.clock.Advance(time.Second)
 					tick()
 					if again = next(); again != nil {
 						break
