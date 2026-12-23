@@ -232,6 +232,7 @@ func (r *Runner) giveBackGPUServer(s *gpuServer) {
 	g.set(func() {
 		if g.kept && g.spare == nil {
 			g.spare, s = s, nil
+			g.failed, g.since = nil, time.Time{}
 		}
 	})
 	s.end()
