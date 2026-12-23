@@ -19,37 +19,32 @@ follow the [six-step project journey](../skills/mycelium/setup-project.md#try-a-
 
 ## 2. Run it on two machines
 
-You need two Linux or Apple Silicon Mac computers on the same trusted home or
-office network. This way of joining sends the hub's secret token over plain
-HTTP, and anyone who has the token can run commands on your machines.
+You need two Linux or Apple Silicon Mac computers on the same home or office
+network.
 
-**On the hub**, the computer that stays on, find its local address (HUB_IP, for
-example from `ipconfig getifaddr en0` on a Mac or `hostname -I` on Linux).
-Install the queue on that address and a worker beside it, from the checkout in
-step 1:
+**On the hub**, the computer that stays on, install the queue and a worker
+beside it, from the checkout in step 1:
 
 ```sh
-./myce install queue --listen HUB_IP:7331
+./myce install queue
 ./myce install worker
 ```
 
-If you already installed both for one computer, run `./myce uninstall` first. It
-removes only the worker, and the queue keeps its jobs. If the hub has a
-firewall, open TCP port 7331.
+If the hub has a firewall, open TCP port 7332.
 
-**On the second machine**, get a `myce` built for it. Either clone and build
-there as in step 1, or build on the hub and copy it over, for example
-`GOOS=linux GOARCH=amd64 go build -o myce-linux ./v7/cmd` (build a Mac binary
-on a Mac). In that folder, fetch the hub's address and token, then install:
+**Add the second computer.** Run this on the hub, and paste the line it prints
+into a terminal on the new computer:
 
 ```sh
-scp HUB_IP:.local/share/mycelium/queue/credentials.json hub.env
-set -a; . ./hub.env; set +a
-./myce install worker
-rm hub.env
+./myce attach
 ```
 
-From either machine, check that both workers joined:
+The hub then shows which computer is asking. Answer yes. See
+[add a computer](../README.md#add-a-computer) for what the line does and what to
+do when the two computers are of different kinds.
+
+From either machine, check that both joined (`~/.local/bin/myce` on the new
+one):
 
 ```sh
 ./myce status
@@ -57,9 +52,6 @@ From either machine, check that both workers joined:
 
 Each one is listed as a hypha, the name for a machine that runs jobs. Mycelium
 detects laptops by itself and lends them only when idle, plugged in and cool.
-
-A fleet that publishes signed releases can add a machine by pasting one line,
-over an encrypted connection. See [`myce invite`](operations.md#4-add-each-other-machine).
 
 ## 3. Run a first real job
 

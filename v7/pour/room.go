@@ -422,7 +422,7 @@ func (m *machine) free(name string, g gone) int64 {
 // gains.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	ram := m.pools["ram"]
-	if ram == nil || m.free("ram", g) < r.ram || r.guest != "" && m.free(r.guest, g) < r.ram {
+	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
 		return nil, false
 	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
@@ -542,9 +542,10 @@ func (h *hold) guesses() bool {
 
 // gains says whether adding r's use of the processors is worth it. While
 // cores sit unused more work raises the machine's output, up to the point
-// where it would take more from the work already there than it adds. It may
-// never slow work that outranks it. A GPU job is worth its cores: its GPU
-// would otherwise sit still.
+// where it would take more from the work already there than it adds. Work it
+// outranks shares its cores with it, which only slows that work. It may never
+// slow work that outranks it. A GPU job is worth its cores: its GPU would
+// otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
@@ -557,12 +558,24 @@ func (m *machine) gains(r *route, g gone) bool {
 	if outranked {
 		return false
 	}
-	if r.width > 0 {
+	if r.width > 0 || want <= idle+m.below(r.j.tier, g)+1e-9 {
 		return true
 	}
 	busy := m.cores - idle
 	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+}
+
+// below is how many cores work ranked under tier uses, once the work g marks
+// is gone.
+func (m *machine) below(tier int, g gone) float64 {
+	n := 0.0
+	for _, h := range m.holds {
+		if h.tier > tier && (g == nil || !g(h)) {
+			n += h.cores
+		}
+	}
+	return n
 }
 
 // spare is how many cores are unused once the work g marks is gone.
@@ -574,6 +587,23 @@ func (m *machine) spare(g gone) float64 {
 		}
 	}
 	return n
+}
+
+// launches is how many more launches its worker would prepare once the work g
+// marks is gone: each of those still launching gives its place back, and a
+// worker prepares one for each core it has free. Cores count as free by what
+// stays there, because a reading lags behind work that has just left.
+func (m *machine) launches(g gone) int {
+	n, idle := m.setups, m.cores
+	for _, h := range m.holds {
+		switch {
+		case !g(h):
+			idle -= h.cores
+		case h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited:
+			n++
+		}
+	}
+	return n + max(0, int(idle)-contract.SetupLimit(m.v.SetupPermits))
 }
 
 func (m *machine) sated(limit string) bool {
