@@ -217,12 +217,18 @@ func (w *world) snapshot() contract.Snapshot {
 	return s
 }
 
-// rate is how fast t runs now: its machine's speed, shared cores and all.
+// rate is how fast t runs now: its machine's speed, and what of the cores work
+// that outranks it leaves to it and others of its rank.
 func (w *world) rate(t *truth) float64 {
-	used, cores := 0.0, 1.0
+	tier := func(t *truth) int { return contract.BuildTier(t.v.Spare, t.v.Class, t.v.Priority) }
+	ahead, level, cores := 0.0, 0.0, 1.0
 	for _, o := range w.jobs {
-		if o.on != nil && o.on.Machine == t.on.Machine {
-			used += o.cores
+		switch {
+		case o.on == nil || o.on.Machine != t.on.Machine:
+		case tier(o) < tier(t):
+			ahead += o.cores
+		case tier(o) == tier(t):
+			level += o.cores
 		}
 	}
 	for _, m := range w.machines {
@@ -230,7 +236,7 @@ func (w *world) rate(t *truth) float64 {
 			cores = float64(m.Inventory.LogicalCPUs)
 		}
 	}
-	return w.fast(t.on.Machine) * min(1, cores/max(1, used))
+	return w.fast(t.on.Machine) * max(0.01, min(1, (cores-ahead)/max(1, level)))
 }
 
 // next is when something finishes or leaves, so a quiet stretch takes one step.
@@ -649,9 +655,15 @@ func TestNoRoomIsLeftBesideWaitingWork(t *testing.T) {
 					for vi, v := range j.v.Variants {
 						_, ok := m.Inventory.Lane(v.Target)
 						pk := w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(v))]
-						if why := pl.Reasons[id]; why.Code == contract.ReasonFasterElsewhere &&
-							why.By.Sub(w.now).Seconds()+j.run[vi].Seconds()/w.fast(why.Machine) < j.run[vi].Seconds()/w.fast(m.ID) {
-							continue // it is done sooner there, even after the wait
+						if why := pl.Reasons[id]; why.Code == contract.ReasonFasterElsewhere {
+							here, sooner := w.seen[w.key(j, vi, m.ID)].Duration, false
+							for vi := range j.v.Variants {
+								there := w.seen[w.key(j, vi, why.Machine)].Duration
+								sooner = sooner || there > 0 && (here == 0 || why.By.Sub(w.now)+there < here)
+							}
+							if sooner {
+								continue // by what was measured, it is done sooner there even after the wait
+							}
 						}
 						if ok && v.Cards == 0 && vi == 0 && max(float64(v.CPUCores), w.seen[w.key(j, vi, m.ID)].Cores) <= cores && pk[0] < ram && pk[0] > 0 {
 							t.Fatalf("seed %d: %s waits (%s %s) though %s has %.1f cores and %s free", seed, id, pl.Reasons[id].Code, pl.Reasons[id].Detail, m.ID, cores, gib(int64(ram)))
@@ -2420,6 +2432,30 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 		}
 		if starts != c.starts || stops != c.stops {
 			t.Errorf("%s: %d starts and %d stops, want %d and %d", name, starts, stops, c.starts, c.stops)
+		}
+	}
+}
+
+// Short production steps that overlap for a while still share cores with the
+// work they outrank: stopping it would give them no more than they take anyway.
+func TestOverlappingProductionStopsNothing(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 10, 24, "linux"))
+	for i := range 10 {
+		j := work(fmt.Sprint("small", i), time.Hour, 1, 1, "linux")
+		j.v.Preemptible, j.v.Variants[0].FirstRunHost = true, gb
+		w.submit(j)
+	}
+	for range 5 {
+		w.step(t, time.Minute)
+	}
+	for i, cores := range []float64{5, 3, 5} {
+		j := work(fmt.Sprint("step", i), 5*time.Minute, cores, 1, "linux")
+		j.v.Class, j.v.Variants[0].FirstRunHost = "production", gb
+		w.submit(j)
+		w.step(t, 10*time.Second)
+		if j.on == nil || w.stops > 0 {
+			t.Fatalf("step %d started %t, %d stops", i, j.on != nil, w.stops)
 		}
 	}
 }

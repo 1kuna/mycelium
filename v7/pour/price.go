@@ -609,7 +609,7 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
 		run /= max(0.001, 1-loss)
 	}
-	idle := r.m.spare(g)
+	idle := r.m.spare(g) + r.m.below(r.j.tier, g) // it goes first on the cores of what it outranks
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}
