@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -502,6 +503,13 @@ func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	defer p.mu.Unlock()
 	s := p.sample
 	s.At = p.clock.Now()
+	// Each real reading has maps of its own, which the worker changes and then
+	// hands on to results that are written without its lock.
+	s.Attempts = slices.Clone(s.Attempts)
+	for i := range s.Attempts {
+		r := &s.Attempts[i]
+		r.Footprint, r.HighWater = maps.Clone(r.Footprint), maps.Clone(r.HighWater)
+	}
 	return s, nil
 }
 
