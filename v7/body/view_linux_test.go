@@ -32,10 +32,11 @@ func (here) List(d string) (*Listing, error) {
 
 func (here) Place(p, _ string) (string, error) { return p, nil }
 
-// asRoot runs the test again as root where that is allowed, and only then goes on.
-func asRoot(t *testing.T) {
+// asRoot says whether this test is root. Where it may become root it runs the
+// test again that way, and passes or fails with it.
+func asRoot(t *testing.T) bool {
 	if os.Getuid() == 0 {
-		return
+		return true
 	}
 	if os.Getenv("CI") != "true" {
 		t.Skip("mounting takes root")
@@ -44,11 +45,13 @@ func asRoot(t *testing.T) {
 	if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatal("as root: ", err)
 	}
-	t.SkipNow()
+	return false
 }
 
 func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
-	asRoot(t)
+	if !asRoot(t) {
+		return
+	}
 	room, work := t.TempDir(), t.TempDir()
 	if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 		t.Skip(err)
@@ -130,7 +133,9 @@ func (keepsBack) List(d string) (*Listing, error) {
 
 // What home has and doesn't show is never taken for something that isn't there.
 func TestWhatIsKeptBackEndsTheJob(t *testing.T) {
-	asRoot(t)
+	if !asRoot(t) {
+		return
+	}
 	for script, closed := range map[string]bool{"cat /mnt/data || true": true, "ls /mnt": true, "cat /mnt/none || true": false, "ls / >/dev/null": false} {
 		room := t.TempDir()
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
