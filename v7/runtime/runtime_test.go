@@ -214,6 +214,7 @@ var testSlice = sync.OnceValue(func() string {
 	slice := os.Getenv("RUNTIME_TEST_SLICE")
 	if slice == "self" {
 		slice, _ = ownCgroup()
+		os.Setenv("RUNTIME_TEST_SLICE", slice) // a child starts in this process's leaf
 	}
 	return slice
 })

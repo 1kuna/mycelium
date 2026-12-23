@@ -97,6 +97,8 @@ func TestContainerFindsATreeWithoutItsSupervisor(t *testing.T) {
 	if slices.ContainsFunc(pids, alive) {
 		t.Fatalf("processes outlived their container: %v", pids)
 	}
+	// Emptying it under the step's own watcher must not cost the exit.
+	waitExitOf(t, proc, 10*time.Second)
 }
 
 // Work that must finish by itself is waited for, never killed.

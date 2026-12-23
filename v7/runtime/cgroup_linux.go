@@ -167,10 +167,6 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
-	if err := g.setCPUWeight(weight); err != nil {
-		g.close()
-		return nil, err
-	}
 	if err := g.setDiskWeight(max(1, p.DiskWeight)); err != nil {
 		g.close()
 		return nil, err
@@ -194,7 +190,7 @@ const limitLeaf = "limit"
 const stepPrefix = "step-"
 
 func (g *cgroupGroup) configure(weight int, limit uint64) error {
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+	if err := g.setCPUWeight(weight); err != nil {
 		return err
 	}
 	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
@@ -548,7 +544,7 @@ func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) e
 	pause := time.Millisecond
 	for {
 		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
+		if cgroupGone(err) {
 			return nil
 		}
 		if err != nil {
@@ -590,13 +586,21 @@ func (g *cgroupGroup) thaw(background bool) error {
 }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
+	err := g.write("cgroup.kill", "1")
+	if err == nil {
+		err = g.waitKilled(statFields)
+	}
+	if cgroupGone(err) {
 		return nil
 	}
-	if err := g.write("cgroup.kill", "1"); err != nil {
-		return err
-	}
-	return g.waitKilled(statFields)
+	return err
+}
+
+// cgroupGone reports that a group was removed, before or after its file was
+// opened. Only an empty group can be. A step's watcher and EmptyContainer
+// both remove groups, so either can find one already gone.
+func cgroupGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV)
 }
 
 // Once the kernel accepts SIGKILL, the same uninterruptible threads in
@@ -766,11 +770,10 @@ func (r *Runner) EmptyContainer(ctx context.Context, c contract.Container, kill 
 
 func emptyCgroup(ctx context.Context, path string, kill bool) error {
 	g := &cgroupGroup{path: path}
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
 	if kill {
-		if err := g.write("cgroup.kill", "1"); err != nil {
+		if err := g.write("cgroup.kill", "1"); cgroupGone(err) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 	}
@@ -780,6 +783,9 @@ func emptyCgroup(ctx context.Context, path string, kill bool) error {
 	// Only directories can be removed from a cgroup, deepest first.
 	var groups []string
 	err := filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err == nil && d.IsDir() {
 			groups = append(groups, path)
 		}

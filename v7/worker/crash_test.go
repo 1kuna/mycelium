@@ -167,7 +167,10 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("RUNTIME_TEST_SLICE", strings.TrimPrefix(strings.TrimSpace(string(data)), "0::"))
-		runtime.New(runtime.Config{StateRoot: base, Slice: os.Getenv("RUNTIME_TEST_SLICE")}) // moves this process into a leaf
+		// First use moves this process into a leaf, which its children share.
+		if err := crashRunner(contract.NodeConfig{StateRoot: base}).EmptyContainer(t.Context(), contract.Container{Root: base}, false); err != nil {
+			t.Fatal(err)
+		}
 	}
 	node, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(base, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
 	if err != nil {
