@@ -99,6 +99,12 @@ type Home interface {
 	Fetch(path string, off int64) (Blob, error) // at most Chunk bytes
 }
 
+// Placer is a Home whose file contents are already in a folder of this
+// guest: Place says where, once they are there.
+type Placer interface {
+	Place(path, sig string) (string, error)
+}
+
 const Chunk = 4 << 20
 
 // Under reports whether p is d or inside it.

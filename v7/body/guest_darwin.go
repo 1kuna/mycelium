@@ -23,7 +23,9 @@ static char *myce_text(NSError *e) { return strdup(e.localizedDescription.UTF8St
 
 // The guest gets a processor, memory, a console and one socket to this
 // program. It gets no network card and no disk.
-static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, char **err) {
+// Folders in shares, one path a line with r or w before it, appear in the
+// guest under the names 0, 1, 2 and so on.
+static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, const char *shares, char **err) {
 	@autoreleasepool {
 		VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@(kernel)]];
 		boot.initialRamdiskURL = [NSURL fileURLWithPath:@(initrd)];
@@ -38,6 +40,17 @@ static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, 
 		c.serialPorts = @[port];
 		c.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 		c.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
+		NSMutableDictionary<NSString *, VZSharedDirectory *> *dirs = [NSMutableDictionary new];
+		for (NSString *line in [@(shares) componentsSeparatedByString:@"\n"]) {
+			if (line.length < 2) continue;
+			dirs[[NSString stringWithFormat:@"%lu", (unsigned long)dirs.count]] = [[VZSharedDirectory alloc]
+				initWithURL:[NSURL fileURLWithPath:[line substringFromIndex:1]] readOnly:[line characterAtIndex:0] == 'r'];
+		}
+		if (dirs.count) {
+			VZVirtioFileSystemDeviceConfiguration *d = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"myce"];
+			d.share = [[VZMultipleDirectoryShare alloc] initWithDirectories:dirs];
+			c.directorySharingDevices = @[d];
+		}
 		NSError *e = nil;
 		if (![c validateWithError:&e]) { *err = myce_text(e); return NULL; }
 		MyceGuest *g = [MyceGuest new];
@@ -102,6 +115,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -124,7 +138,16 @@ func cError(e *C.char) error {
 }
 
 // startGuest boots kernel with initrd in its own virtual machine.
-func startGuest(kernel, initrd string, cpus int, memory uint64, console *os.File) (guest, error) {
+func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, console *os.File) (guest, error) {
+	var list strings.Builder
+	for _, s := range shares {
+		if strings.Contains(s.Path, "\n") {
+			return nil, errors.New("guest: a folder name with a line break can't be shared")
+		}
+		list.WriteString(map[bool]string{true: "r", false: "w"}[s.ReadOnly] + s.Path + "\n")
+	}
+	l := C.CString(list.String())
+	defer C.free(unsafe.Pointer(l))
 	k, i := C.CString(kernel), C.CString(initrd)
 	defer C.free(unsafe.Pointer(k))
 	defer C.free(unsafe.Pointer(i))
@@ -133,7 +156,7 @@ func startGuest(kernel, initrd string, cpus int, memory uint64, console *os.File
 		return nil, err
 	}
 	var e *C.char
-	p := C.myce_guest_start(k, i, C.int(cpus), C.ulonglong(memory), C.int(fd), &e)
+	p := C.myce_guest_start(k, i, C.int(cpus), C.ulonglong(memory), C.int(fd), l, &e)
 	if p == nil {
 		return nil, cError(e)
 	}

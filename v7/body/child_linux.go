@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -19,36 +20,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-// Child is one process as home was about to start it.
-type Child struct {
-	Path      string
-	Argv, Env []string
-	Cwd       string
-	Umask     int
-	Same      bool                  // stdout and stderr are one stream
-	Stdin     string                // the file it reads, "" for nothing
-	TTY       map[int]*unix.Winsize // which of its channels are terminals, and their size
-	UID, GID  int
-	Groups    []int
-	Uname     [3]string // home's hostname, release and version
-	Root      string    // set by Run
-}
-
-// Out is output in the order it was made.
-type Out struct {
-	FD   uint32
-	Data []byte
-}
-
-// Ending is how a child ended. Why is not empty when the result can't be
-// trusted away from home.
-type Ending struct {
-	Code         int
-	Why          string
-	Began, Ended int64
-	Out          []Out `json:"-"`
-}
 
 const maxOutput = 256 << 20
 
@@ -89,7 +60,9 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 			b := make([]byte, 64<<10)
 			for {
 				n, err := pr.Read(b)
-				if n > 0 {
+				if n > 0 && c.Emit != nil {
+					c.Emit(Out{fd, b[:n]})
+				} else if n > 0 {
 					mu.Lock()
 					if size += n; size > maxOutput {
 						mu.Unlock()
@@ -140,6 +113,9 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		return Ending{Why: "here: " + err.Error()}
 	}
 	v.OnDistrust(func() { _ = cmd.Process.Kill() })
+	if c.Started != nil {
+		c.Started(func(s syscall.Signal) { _ = cmd.Process.Signal(s) })
+	}
 	_ = json.NewEncoder(sw).Encode(c)
 	sw.Close()
 	vb, _ := io.ReadAll(vr)
@@ -217,8 +193,19 @@ func inside() {
 	must("proc", unix.Mount("proc", s.Root+"/proc", "proc", unix.MS_NOSUID, ""))
 	must("sys", unix.Mount("/sys", s.Root+"/sys", "", unix.MS_BIND, ""))
 	must("sys", unix.Mount("", s.Root+"/sys", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""))
-	must("cpu", unix.Mount(s.Root+"/"+Special, s.Root+"/proc/cpuinfo", "", unix.MS_BIND, ""))
+	if !s.Whole {
+		must("cpu", unix.Mount(s.Root+"/"+Special, s.Root+"/proc/cpuinfo", "", unix.MS_BIND, ""))
+	}
 	must("dev", devices(s.Root+"/dev"))
+	for _, d := range s.Hold {
+		if st, err := os.Stat(s.Root + d); err == nil && st.IsDir() {
+			must("folder "+d, unix.Mount("tmpfs", s.Root+d, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777"))
+		}
+	}
+	for _, b := range s.Bind {
+		must("folder "+b[1], os.MkdirAll(s.Root+b[1], 0o755))
+		must("folder "+b[1], unix.Mount(b[0], s.Root+b[1], "", unix.MS_BIND, ""))
+	}
 	_ = unix.Sethostname([]byte(s.Uname[0]))
 	loUp()
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
@@ -240,6 +227,9 @@ func inside() {
 	_, _ = pw.Write(sb)
 	pw.Close()
 	oob := make([]byte, 64)
+	if s.Whole {
+		whole(c)
+	}
 	_, n, _, _, err := unix.Recvmsg(sp[0], make([]byte, 1), oob, 0)
 	must("gate", err)
 	ms, err := unix.ParseSocketControlMessage(oob[:n])
@@ -280,6 +270,36 @@ func inside() {
 			_, _ = syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
 		}
 		finish(e)
+	}
+}
+
+// whole looks after a job's main process: signals go to it, orphans are
+// reaped, and when it ends so does everything it left behind.
+func whole(c *exec.Cmd) {
+	sig := make(chan os.Signal, 8)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
+	go func() {
+		for s := range sig {
+			_ = syscall.Kill(-c.Process.Pid, s.(syscall.Signal))
+		}
+	}()
+	began := time.Now().UnixNano()
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &ws, 0, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		must("wait", err)
+		if pid != c.Process.Pid {
+			continue
+		}
+		e := Ending{Code: ws.ExitStatus(), Began: began, Ended: time.Now().UnixNano()}
+		if ws.Signaled() {
+			e.Code, e.Signal = 128+int(ws.Signal()), int(ws.Signal())
+		}
+		must("verdict", json.NewEncoder(os.NewFile(4, "v")).Encode(e))
+		os.Exit(0)
 	}
 }
 
@@ -349,6 +369,22 @@ func become() {
 	quit(json.Unmarshal(b, &s))
 	syscall.Umask(s.Umask)
 	quit(os.Chdir(s.Cwd))
+	if s.Whole {
+		_, _ = syscall.Setsid()
+		unix.CloseOnExec(3)
+		unix.CloseOnExec(4)
+		os.Clearenv()
+		for _, e := range s.Env {
+			k, val, _ := strings.Cut(e, "=")
+			_ = os.Setenv(k, val)
+		}
+		p, err := exec.LookPath(s.Path) // by the job's own PATH
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "myce:", err)
+			os.Exit(127)
+		}
+		quit(fmt.Errorf("%s: %w", p, syscall.Exec(p, s.Argv, s.Env)))
+	}
 	fd, err := Filter(unix.SECCOMP_RET_USER_NOTIF, unix.SECCOMP_FILTER_FLAG_NEW_LISTENER, nrUname, nrConnect)
 	quit(err)
 	quit(unix.Sendmsg(4, []byte{1}, unix.UnixRights(fd), nil, 0))

@@ -492,7 +492,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
 			if ctx.Err() == nil {

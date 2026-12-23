@@ -12,9 +12,10 @@ type Body struct {
 	Arch    string `json:"arch"`
 	Places  int    `json:"places"` // processes it could run at once now
 	Port    int    `json:"port"`
-	Pin     string `json:"pin"`           // Fingerprint of its certificate, new on every start
-	Key     string `json:"key"`           // what a home shows it; made with the certificate, known only to homes
-	URL     string `json:"url,omitempty"` // host:port, set by the queue from where the report came
+	Pin     string `json:"pin"`             // Fingerprint of its certificate, new on every start
+	Key     string `json:"key"`             // what a home shows it; made with the certificate, known only to homes
+	Donor   bool   `json:"donor,omitempty"` // it serves its tools and environments instead (package follow)
+	URL     string `json:"url,omitempty"`   // host:port, set by the queue from where the report came
 }
 
 // Bodies is the reply of GET /api/bodies.
@@ -35,7 +36,16 @@ const BodiesWait = 20 * time.Second
 const BodyPeriod = 2 * time.Second
 
 const (
-	RouteBody     = "POST /api/bodies"   // Body -> {}
-	RouteBodies   = "GET /api/bodies"    // ?after=Version waits up to BodiesWait -> Bodies
-	RouteBodyGone = "DELETE /api/bodies" // Body{Machine, Pin}: it stops lending -> {}
+	RouteBody     = "POST /api/bodies"        // Body -> {}
+	RouteBodies   = "GET /api/bodies"         // ?after=Version waits up to BodiesWait -> Bodies
+	RouteDonor    = "POST /api/workers/donor" // DonorAsk -> Body, or no_donor
+	RouteBodyGone = "DELETE /api/bodies"      // Body{Machine, Pin}: it stops lending -> {}
 )
+
+// DonorAsk is a worker looking for a machine whose tools and environments
+// its jobs can use.
+type DonorAsk struct {
+	Machine string `json:"machine"`
+	OS      string `json:"os"`
+	Arch    string `json:"arch"`
+}

@@ -30,6 +30,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
+	"mycelium/v7/follow"
 	"mycelium/v7/install"
 	"mycelium/v7/one"
 	"mycelium/v7/probe"
@@ -110,6 +111,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == follow.Command:
+			return follow.Main(args[1:])
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):

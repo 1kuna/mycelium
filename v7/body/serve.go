@@ -159,7 +159,11 @@ func (h *host) serve(c net.Conn) {
 		if say(Reply{Send: true}) != nil {
 			return
 		}
-		if err := saveInit(initrd, q.Init, io.LimitReader(r, q.Size)); err != nil {
+		program, err := io.ReadAll(io.LimitReader(r, q.Size))
+		if err == nil {
+			err = saveInit(initrd, q.Init, program)
+		}
+		if err != nil {
 			_ = say(Reply{Err: err.Error()})
 			return
 		}
@@ -237,7 +241,7 @@ func (h *host) boot(initrd string) (guest, error) {
 		return nil, err
 	}
 	defer console.Close()
-	g, err := startGuest(filepath.Join(h.Dir, Kernel), initrd, runtime.NumCPU(), memory, console)
+	g, err := startGuest(filepath.Join(h.Dir, Kernel), initrd, runtime.NumCPU(), memory, nil, console)
 	if err != nil {
 		return nil, err
 	}
@@ -337,11 +341,7 @@ func (h *host) measure(ctx context.Context) {
 }
 
 // saveInit checks home's program and wraps it as the guest's whole system.
-func saveInit(to, sha string, r io.Reader) error {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
+func saveInit(to, sha string, b []byte) error {
 	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
 		return errors.New("the program does not match its digest")
 	}

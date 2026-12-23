@@ -202,6 +202,14 @@ func (c *Cache) Kept(p, sig string) bool { return c.store.has(c.key(p, sig)) }
 // open returns a local copy of a file's contents and how much had to travel.
 func (c *Cache) open(p string, m *Meta) (f *os.File, moved int64, err error) {
 	sig := m.Sig()
+	if h, ok := c.home.(Placer); ok {
+		at, err := h.Place(p, sig)
+		if err != nil {
+			return nil, 0, err
+		}
+		f, err := os.Open(at)
+		return f, 0, err
+	}
 	key := c.key(p, sig)
 	for range 3 { // a copy can be evicted between being kept and being opened
 		c.once("f"+key, func() bool { f = c.store.open(key); return f != nil }, func() {

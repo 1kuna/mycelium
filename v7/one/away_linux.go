@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/body"
+	"mycelium/v7/follow"
 )
 
 // away is a guest's side of one command.
@@ -41,6 +42,10 @@ func serve(c io.ReadWriteCloser, gate *body.Gate) {
 	var m AttachMsg
 	if gob.NewDecoder(oneByte{c}).Decode(&m) != nil {
 		c.Close()
+		return
+	}
+	if m.Job {
+		follow.InGuest(c, m.Files)
 		return
 	}
 	guest.Lock()

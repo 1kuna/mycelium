@@ -235,6 +235,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Network || v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed" || v.UsesIsolatedImages() || v.UsesWheelImages()) {
+		return false // the guest has no network, and layered images can't follow yet
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 

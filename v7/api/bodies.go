@@ -117,3 +117,26 @@ func (s *server) listBodies(w http.ResponseWriter, r *http.Request) {
 	slices.SortFunc(out.Bodies, func(a, b contract.Body) int { return strings.Compare(a.Machine, b.Machine) })
 	reply(w, out)
 }
+
+// donor answers a worker, never a stranger: whoever is told may read the
+// donor's system files and prepared environments.
+func (s *server) donor(w http.ResponseWriter, r *http.Request) {
+	var q contract.DonorAsk
+	if !decode(w, r, &q) {
+		return
+	}
+	s.bodies.mu.Lock()
+	var best *contract.Body
+	for _, b := range s.bodies.seen {
+		if b.Donor && b.OS == q.OS && b.Arch == q.Arch && b.Machine != q.Machine && time.Since(b.at) <= contract.SilentPeriods*contract.BodyPeriod &&
+			(best == nil || b.Machine < best.Machine) {
+			best = &b.Body
+		}
+	}
+	s.bodies.mu.Unlock()
+	if best == nil {
+		fail(w, &contract.APIError{Status: http.StatusNotFound, Code: "no_donor", Message: "no attached machine has those tools"})
+		return
+	}
+	reply(w, best)
+}

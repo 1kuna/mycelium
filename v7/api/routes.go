@@ -74,6 +74,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteBody, s.body)
 	m.HandleFunc(contract.RouteBodies, s.listBodies)
 	m.HandleFunc(contract.RouteBodyGone, s.bodyGone)
+	m.HandleFunc(contract.RouteDonor, s.donor)
 
 	m.HandleFunc(contract.RouteHostOff, s.hostOff)
 	m.HandleFunc(contract.RouteHostState, s.hostState)

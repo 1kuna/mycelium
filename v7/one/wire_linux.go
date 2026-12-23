@@ -10,8 +10,9 @@ import (
 
 // AttachMsg opens each of a home's two connections to a guest.
 type AttachMsg struct {
-	Run  string // the same on both
-	Bulk bool   // file contents and results; the other carries work and signs of life
+	Run        string // the same on both
+	Job, Files bool   // a guest that belongs to one job (package follow)
+	Bulk       bool   // file contents and results; the other carries work and signs of life
 }
 
 type Hello struct{ Places int }
