@@ -11,7 +11,10 @@ static void say(const char *n, L a, L b, L r) { if (r != r) printf("%s(%La, %La)
 #define TWO(n, i) static L n(L a, L b) { __asm__(i : "+t"(a) : "u"(b)); return a; }
 #define POP(n, i) static L n(L a, L b) { __asm__(i : "+t"(a) : "u"(b) : "st(1)"); return a; }
 ONE(fsqrt_, "fsqrt") ONE(frndint_, "frndint") ONE(fsin_, "fsin") ONE(fcos_, "fcos") ONE(f2xm1_, "f2xm1") ONE(fabs_, "fabs") ONE(fchs_, "fchs")
-TWO(fprem_, "fprem") TWO(fprem1_, "fprem1") TWO(fscale_, "fscale") POP(fyl2x_, "fyl2x") POP(fyl2xp1_, "fyl2xp1") POP(fpatan_, "fpatan")
+// These two may stop halfway, and say so: a program goes on until they are done.
+#define REM(n, i) static L n(L a, L b) { __asm__("1: " i "; fnstsw %%ax; testb $4, %%ah; jnz 1b" : "+t"(a) : "u"(b) : "ax", "cc"); return a; }
+REM(fprem_, "fprem") REM(fprem1_, "fprem1")
+TWO(fscale_, "fscale") POP(fyl2x_, "fyl2x") POP(fyl2xp1_, "fyl2xp1") POP(fpatan_, "fpatan")
 static L add_(L a, L b) { return a + b; } static L mul_(L a, L b) { return a * b; } static L div_(L a, L b) { return a / b; }
 static struct { const char *n; L (*f)(L, L); int two; } ops[] = {{"fsqrt", fsqrt_, 0}, {"frndint", frndint_, 0}, {"fsin", fsin_, 0}, {"fcos", fcos_, 0}, {"f2xm1", f2xm1_, 0},
   {"fabs", fabs_, 0}, {"fchs", fchs_, 0}, {"fprem", fprem_, 1}, {"fprem1", fprem1_, 1}, {"fscale", fscale_, 1}, {"fyl2x", fyl2x_, 1}, {"fyl2xp1", fyl2xp1_, 1}, {"fpatan", fpatan_, 1},
