@@ -31,11 +31,11 @@ If a job waits on a `qualified host sharing limit`, the model has reached the nu
 
 This is off unless the machine was installed with `--commands`; `myce` then calls the command unknown.
 
-`myce COMMAND ARGS`, typed in any folder of an attached machine, is one job in the queue. It has that machine's files, tools and environment wherever it runs, and its output, exit code, changed files, typed input and Ctrl-C behave as if it ran there. `myce status JOB_ID` shows where it runs and where it was typed. Use it for a command you wait for. Use `myce run` or `myce submit` for work that must outlive your terminal.
+`myce COMMAND ARGS`, typed in any folder, starts at once on that machine, exactly as it would without `myce`. Use it for a command you wait for. Use `myce run` or `myce submit` for work that must outlive your terminal.
 
-- A command typed on Linux runs on the machine that has the result first. A new or quick one starts at once where it was typed. If it filled its machine before, its child processes also use cores elsewhere that no job wants.
-- A command typed on a Mac queues and always runs on that Mac. No other machine can show it the Mac's files yet. To use other machines from a Mac, submit a job with `myce run`.
-- A command that used an NVIDIA GPU before waits for that much memory on it. A first run can't know, so it starts at once.
+- On Linux, a command that still only computes after a second also becomes a low-priority job for other machines, and the first copy to end well counts. The job is the second copy: `myce status` shows it, and cancelling it stops the command.
+- One that has written a file, printed, opened a connection or used a GPU by then stays where it was typed. So do most builds and test runs, `uv run`, and everything typed on a Mac. To use other machines for those, submit a job with `myce run`.
+- If it filled its machine before, its child processes also use cores elsewhere that no job wants.
 
 ## Submit and get the result
 

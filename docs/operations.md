@@ -716,22 +716,29 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 
 ### Type a command on any attached machine
 
-`myce COMMAND` is one job in the queue that sees the files, tools and
-environment of the machine it was typed on. It is off unless `--commands` was
-given when the machine was installed (`"commands": true` in its configuration).
-Without it a machine neither runs such commands nor lends its files, and its
-jobs run as before.
+`myce COMMAND` starts at once on the machine it was typed on, as it would
+without `myce`. It is off unless `--commands` was given when the machine was
+installed (`"commands": true` in its configuration). Without it a machine
+neither runs such commands nor lends its files, and its jobs run as before.
 
-- **Typed on Linux**, it runs there or in a Linux guest on another machine,
-  whichever has the result first. One that nobody has timed, or that is over
-  before another machine would be ready, starts there at once, even when its
-  processors are busy. Leaving needs the guest kernel described above.
-- **Typed on a Mac**, it queues and always runs on that Mac. No other machine
-  can show it the Mac's files yet, and `myce` says so when it ends.
+- **A second copy** of a command typed on Linux becomes a low-priority job when
+  the first is still going after a second and has only computed: it has written
+  and printed nothing, opened no socket or device, and none of its processes has
+  come and gone. The copy runs in a Linux guest on another machine, which needs
+  the guest kernel described above, and sees the files of the first one's
+  machine.
+- **The copy counts** when it ends with exit code 0, reached for no network,
+  GPU or service, and the first one still has only computed. Then the first is
+  stopped, and the copy's output and changed files appear where it was typed.
+  Otherwise it is dropped and the first goes on, so a machine that is slow, lost
+  or wrong costs nothing.
+- **Most builds and test runs stay** where they are typed, because they write as
+  they go. So does everything typed on a Mac or on Windows: no other machine can
+  show it those files yet.
 - **Child processes** of a Linux command that filled its machine before can also
   run on Macs with the same processor, on cores that no waiting job wants. A job
   that needs those cores takes them back, and the work starts again elsewhere.
-- Cancelling its job (`myce cancel JOB_ID`) stops the command.
+- Cancelling the copy's job (`myce cancel JOB_ID`) stops the command.
 - `sudo` and programs that keep running afterwards work, but once `myce` has
   seen a command use them it never spreads that command's child processes.
 

@@ -514,7 +514,7 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 		now, still := family(t.pid), true
 		for p, x := range now {
 			_, had := held[p]
-			still = still && had && x.State == 'T'
+			still = still && had && (x.State == 'Z' || stands(p))
 		}
 		if still {
 			break
@@ -536,6 +536,18 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 			all(syscall.SIGCONT)
 		}
 	}, true
+}
+
+// stands says that every thread of a process has stopped.
+func stands(pid int) bool {
+	ts, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
+	for _, at := range ts {
+		b, err := os.ReadFile(at)
+		if i := bytes.LastIndexByte(b, ')'); err != nil || i < 0 || len(b) < i+3 || b[i+2] != 'T' {
+			return false
+		}
+	}
+	return len(ts) > 0
 }
 
 // habit is what running a command here has shown about its kind.

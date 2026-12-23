@@ -48,11 +48,10 @@ const usage = `Usage: myce COMMAND [options]
 To add a computer, run myce attach and paste its line there.
 Run myce COMMAND --help for command options.
 
-On computers installed with --commands, myce ANY COMMAND runs it on all of
-them as if they were one. If a program has the name of a myce command, put
--- before it. A command typed on Linux can run on any of them that can show it
-this one's files. A command typed on a Mac waits its turn in the queue and
-runs on that Mac: no other computer can show it the Mac's files yet.`
+On computers installed with --commands, myce ANY COMMAND starts it here at
+once. On Linux, other computers may then run a second copy of one that only
+computes, and the first to end well counts. If a program has the name of a
+myce command, put -- before it.`
 
 type stdio struct {
 	in       io.Reader
