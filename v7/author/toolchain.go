@@ -403,7 +403,7 @@ func gitCheckout(command, inputs []string) []string {
 
 const gitCheckoutScript = `export GIT_CONFIG_GLOBAL="${TMPDIR:-/tmp}/myce-gitconfig"
 printf '[safe]\n\tdirectory = *\n[user]\n\tname = mycelium\n\temail = mycelium@localhost\n[init]\n\tdefaultBranch = main\n' > "$GIT_CONFIG_GLOBAL" &&
-git init -q . && git add -A -f -- . ':(exclude).myce*'%s && git commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
+git init -q . && git add -A -f -- . ':(exclude).myce-*'%s && git commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
 
 var variable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 var credentialVariable = regexp.MustCompile(`(?i)(token|secret|passw|api_?key|credential)[^=]*=.`)
