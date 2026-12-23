@@ -80,7 +80,7 @@ type Reason struct {
 	Code          string     `json:"code"`
 	Owner         Owner      `json:"owner"`
 	Clears        string     `json:"clears"`            // the clearing condition, one plain sentence
-	By            *time.Time `json:"by,omitempty"`      // required when Owner is mycelium
+	By            *time.Time `json:"by,omitempty"`      // required when Owner is mycelium, except for room nobody can say the end of
 	Machine       string     `json:"machine,omitempty"` // where the job is nearest to starting; "" = everywhere
 	Next          string     `json:"next"`              // the owner's next action
 	Detail        string     `json:"detail,omitempty"`
@@ -107,7 +107,7 @@ func (r Reason) Validate() error {
 		return fmt.Errorf("reason %q is owned by %s, not %s", r.Code, owner, r.Owner)
 	case r.Clears == "":
 		return fmt.Errorf("reason %q has no clearing condition", r.Code)
-	case r.Owner == OwnerMycelium && r.By == nil:
+	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonWaitingForRoom:
 		return fmt.Errorf("mycelium reason %q has no by time", r.Code)
 	case r.Owner != OwnerMycelium && r.Next == "":
 		return fmt.Errorf("reason %q owned by %s names no next action", r.Code, r.Owner)

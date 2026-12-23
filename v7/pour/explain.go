@@ -48,10 +48,13 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 
 func nearer(a, b contract.Reason) bool {
 	rank := func(r contract.Reason) (int, time.Time) {
-		if r.Owner == contract.OwnerMycelium {
+		switch {
+		case r.By != nil && r.Owner == contract.OwnerMycelium:
 			return 0, *r.By
+		case r.Owner == contract.OwnerMycelium:
+			return 1, time.Time{}
 		}
-		return 1, time.Time{}
+		return 2, time.Time{}
 	}
 	ra, ta := rank(a)
 	rb, tb := rank(b)
@@ -67,7 +70,9 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	case r.trial:
 		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
 	}
-	return p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
+	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
+	x.By = nil // it doesn't fit even once all that will end by itself has ended
+	return x
 }
 
 // lacks names what r is short of now.
@@ -76,6 +81,8 @@ func (p *pass) lacks(r *route) string {
 	switch {
 	case m.tight:
 		return "RAM is short"
+	case m.stalls(r):
+		return fmt.Sprintf("programs there are stalling on memory: until that stops, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
 	case m.free("ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
@@ -92,6 +99,13 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
 	case r.width > 0 && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.whole && len(h.devs) > 0 }):
 		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
+	case m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram:
+		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
+			gib(r.ram), gib(max(0, m.atOnce(nil))), gib(m.pools["ram"].reclaim), m.holders("ram"))
+	case !m.bears(r, nil):
+		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
+	case r.width > 0 && r.cards[0].pool == nil:
+		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
 	case r.width > 0 && !r.rest:
 		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:

@@ -988,7 +988,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
 				log.SetOutput(previous)
-				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
+				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
 				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
 					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
 				}
