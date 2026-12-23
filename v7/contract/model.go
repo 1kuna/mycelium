@@ -223,7 +223,14 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
+// SandboxGuest marks a lane that can run a job in a guest of its own, and so
+// wake one that was frozen whole.
+const SandboxGuest = "guest"
+
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")
@@ -235,6 +242,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // its guest has one command and is always a sandbox
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
@@ -882,6 +892,9 @@ func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -1226,7 +1239,8 @@ type JobView struct {
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	YieldTo       string            `json:"-"` // job this attempt yielded to, until the next grant
+	Frozen        bool              `json:",omitempty"` // its save is the whole job, which only a guest can wake
+	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason        *Reason               // set by core for paused / needs_you; planner keeps it

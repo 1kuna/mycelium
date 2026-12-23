@@ -409,6 +409,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	v.ResumeTargets = q.resumeTargets(j, v.Variants)
+	v.Frozen = j.Checkpoint.Whole()
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
@@ -429,15 +430,6 @@ func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contr
 		return []contract.ExecutionTarget{} // never fill an unknown writer from the destination
 	}
 	targets := []contract.ExecutionTarget{writer}
-	if contract.ProgramCheckpoint(c.Generation, c.Files) {
-		for _, os := range []string{"linux", "darwin", "windows"} {
-			if t := writer; os != writer.OS {
-				t.OS = os
-				targets = append(targets, t)
-			}
-		}
-		return targets
-	}
 	rc := j.Spec.ResumeCompatibility
 	if rc == nil || !q.legacyResume && j.Spec.ValidateResumeCompatibility(variants) != nil {
 		return targets
@@ -722,7 +714,7 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	if wa == nil || wa.Class == "production" && priorityStop(sp.Cause) {
 		return
 	}
-	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
 		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)

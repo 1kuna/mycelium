@@ -225,6 +225,11 @@ func renewFileIndex(v *paged.View, t *store.PagedTx, ref contract.FileRef, clock
 	return writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: now}, clock)
 }
 
+// dropFile lets the next retention pass remove a file that nothing holds.
+func dropFile(t *store.PagedTx, ref contract.FileRef, clock int64) error {
+	return writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: store.Dropped}, clock)
+}
+
 // RunFileRetention responds to committed work, including work left by a
 // previous leader. The idle wait holds neither a database pin nor a writer.
 func (m *Member) RunFileRetention(ctx context.Context) {

@@ -316,6 +316,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		recordLoss(j)
+		if cause != nil && cause.Operation == "follow" {
+			// Its guest failed, not the machine. Nothing reports that mended,
+			// so without a pause the only route would fail again every second.
+			holdRoute(j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
+				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
@@ -518,6 +524,10 @@ func causeText(c *contract.Cause) string {
 	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
 }
 
+func (w *txn) dropSave(c *store.Checkpoint) {
+	w.drop = append(w.drop, append(refs(c.Files), c.Marker)...)
+}
+
 // requeue returns a job to the queue. A piece of a paused fan-out returns
 // paused under its parent's pause, so no piece runs until the parent
 // resumes.
@@ -543,7 +553,9 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)
 	}
-	if j.Checkpoint != nil {
+	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
+		w.dropSave(j.Checkpoint)
+	} else if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {

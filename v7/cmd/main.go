@@ -23,14 +23,16 @@ import (
 	"time"
 
 	"mycelium/v7/api"
-	"mycelium/v7/carry"
+	"mycelium/v7/body"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
+	"mycelium/v7/follow"
 	"mycelium/v7/install"
+	"mycelium/v7/one"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -40,7 +42,12 @@ import (
 var version = "dev"
 
 func main() {
-	carry.Guest() // a guest's first process never returns from here
+	one.Reexec()
+	body.Reexec()
+	if body.IsGuest() {
+		one.Guest()
+		return
+	}
 	cli.Version, dev.Version, install.Version = version, version, version
 	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -54,8 +61,6 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
-		case len(args) == 1 && args[0] == carry.Job[1]:
-			return carry.Host(stderr)
 		case len(args) > 1 && args[0] == "queue" && args[1] == "upgrade":
 			if len(args) >= 4 && len(args) <= 5 && args[2] == "--dry-run" &&
 				filepath.IsAbs(args[3]) && (len(args) == 4 || filepath.IsAbs(args[4])) {
@@ -106,6 +111,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == follow.Command:
+			return follow.Main(args[1:])
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):

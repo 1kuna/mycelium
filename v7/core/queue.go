@@ -590,6 +590,7 @@ type txn struct {
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
 	see             []contract.FileRef
+	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
@@ -755,7 +756,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -874,6 +875,9 @@ func (w *txn) persist(tx *store.Tx) error {
 		}
 	}
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
+		return err
+	}
+	if err := tx.DropFiles(w.drop...); err != nil {
 		return err
 	}
 	for _, fn := range w.extra {

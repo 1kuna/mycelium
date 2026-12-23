@@ -104,6 +104,11 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if r.save {
 		a.stays = ""
 		os.Remove(filepath.Join(a.dirs.Checkpoint, contract.CheckpointRefused))
+		if a.moves() {
+			if err := os.WriteFile(filepath.Join(a.dirs.Checkpoint, contract.CheckpointWanted), nil, 0o600); err != nil {
+				log.Printf("worker: %v: ask for a save: %v", a.ref, err)
+			}
+		}
 	}
 	if err := a.proc.Terminate(); err != nil {
 		log.Printf("worker: %v: terminate: %v", a.ref, err)
@@ -121,7 +126,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 				grace = 2 * a.launch.SaveTime
 			}
 		}
-		if a.carried() && r.cause != contract.StopMemory {
+		if a.moves() && r.cause != contract.StopMemory {
 			// What a frozen program saves is its memory now, so its last save
 			// says nothing of this one. It answers by itself: saved or refused.
 			grace = max(grace, contract.FirstSaveGrace)
@@ -303,7 +308,7 @@ func (w *worker) watchOff(ctx context.Context) {
 		w.off = true
 		for _, a := range w.attempts {
 			r := stopReq{cause: contract.StopLeave, kill: !first}
-			if r.save = first && a.launch.Resumable; !r.save {
+			if r.save = first && (a.launch.Resumable || a.moves()); !r.save {
 				r.grace = w.period // time to exit after SIGTERM
 			}
 			w.haltLocked(a, r)

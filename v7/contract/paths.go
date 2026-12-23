@@ -135,12 +135,12 @@ const (
 	CheckpointMarker        = "generation.json"     // written last, atomically
 	CheckpointGenerationDir = "generation-"         // + N, strictly rising
 	CheckpointPortableFile  = "myce-torch.pt"       // the Python helper's PyTorch save
-	CheckpointProgramFile   = "program.zst"         // a whole frozen program (package carry)
+	CheckpointProgramFile   = "program.zst"         // a whole frozen program (package follow)
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
 	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
-	CheckpointPause         = ".myce-pause"         // worker: a guest outside its job's process tree stops while this is here
+	CheckpointWanted        = ".myce-wanted"        // worker: the stop that follows asks for a save, where a signal alone could mean either
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 

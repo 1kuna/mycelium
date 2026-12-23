@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/v7/carry"
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -161,26 +160,14 @@ func (a *attempt) pausedFor(now time.Time) time.Duration {
 	return a.paused + now.Sub(a.pausedAt)
 }
 
-// hold stops or restarts the tree's processors.
-func (a *attempt) hold(on bool) error {
-	if a.carried() && runtime.GOOS == "darwin" {
-		// macOS runs a guest in a process of its own, so stopping the tree leaves it running.
-		note := filepath.Join(a.dirs.Checkpoint, contract.CheckpointPause)
-		if on {
-			return os.WriteFile(note, nil, 0o600)
-		}
-		if err := os.Remove(note); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if on {
-		return a.proc.Freeze()
-	}
-	return a.proc.Thaw(a.background)
+// moves reports a job that runs whole in a guest, which can freeze it.
+func (a *attempt) moves() bool {
+	p, ok := a.proc.(interface{ Moves() bool })
+	return ok && p.Moves()
 }
 
-// carried: the command runs whole in the guest, which can freeze it.
-func (a *attempt) carried() bool { return slices.Equal(a.launch.Command, carry.Job) }
+// keeps reports an attempt that may leave a save behind.
+func (a *attempt) keeps() bool { return a.launch.Resumable || a.launch.SavesWhole }
 
 // leaving says what this attempt can do about giving up its room, and if its work can't
 // leave, why.
@@ -192,7 +179,7 @@ func (a *attempt) leaving() (pause bool, move, why string) {
 	switch {
 	case a.stays != "":
 		return pause, "", a.stays
-	case a.carried():
+	case a.moves():
 		return pause, contract.MoveProgram, ""
 	case a.launch.Resumable:
 		return pause, contract.MoveSaves, ""
@@ -212,9 +199,9 @@ func (w *worker) pauseLocked(a *attempt, on bool) {
 		a.phase = contract.PhaseRunning
 		return
 	}
-	if err := a.hold(true); err != nil {
+	if err := a.proc.Freeze(); err != nil {
 		log.Printf("worker: %v: pause: %v", a.ref, err)
-		if err := a.hold(false); err != nil {
+		if err := a.proc.Thaw(a.background); err != nil {
 			log.Printf("worker: %v: resume: %v", a.ref, err)
 		}
 		return
@@ -226,7 +213,7 @@ func (w *worker) thawLocked(a *attempt) {
 	if a.pausedAt.IsZero() {
 		return
 	}
-	if err := a.hold(false); err != nil {
+	if err := a.proc.Thaw(a.background); err != nil {
 		log.Printf("worker: %v: resume: %v", a.ref, err)
 	}
 	a.paused, a.pausedAt = a.pausedFor(w.clock.Now()), time.Time{}
@@ -688,7 +675,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	var staged uint64
 	var findings []error
-	if l.Resumable {
+	if a.keeps() {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
@@ -789,6 +776,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
+			Lent:           l.Resume != nil && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
 			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
@@ -851,7 +839,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 	}
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
+		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
 		}
 	}
@@ -859,18 +847,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
 	}
-	carried := slices.Equal(command, carry.Job)
-	if carried { // this machine's own release runs it
-		exe, err := os.Executable()
-		if err != nil {
-			return w.refuse(a, &contract.Cause{Operation: "start", Class: "host", Code: "executable_missing"}, err), nil
-		}
-		command = []string{exe, carry.Job[1]}
-	}
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
 		Dirs:            a.dirs,
+		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),
@@ -890,8 +871,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
 		Logs:            a.spool,
 
-		PlainPayload: l.Extension == nil && !carried, // a carried command is shut in its guest
+		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+	}
+	if l.SavesWhole {
+		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
 	// before any payload has had a chance to change its files or environment.
@@ -1416,7 +1400,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 // beside it, and applies the job's own wall time. It returns false at
 // worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
-	if a.launch.Resumable {
+	if a.keeps() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
 			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}
@@ -1742,6 +1726,14 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		cached = cached && adopted
 	}
 	return out, cached, nil, nil
+}
+
+func collects(l *contract.Launch) []string {
+	names := slices.Collect(maps.Keys(l.Outputs))
+	for _, k := range l.KeepOnFailure {
+		names = append(names, filepath.ToSlash(k.Path))
+	}
+	return names
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath

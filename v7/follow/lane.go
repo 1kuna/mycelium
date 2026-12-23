@@ -1,0 +1,534 @@
+//go:build !windows
+
+package follow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/body"
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/procenv"
+	"mycelium/v7/runtime"
+)
+
+// Lane is what makes a worker offer another system beside its own.
+type Lane struct {
+	Machine string
+	Arch    string
+	State   string // what guests start from
+	Cache   string // the donor's files
+	Exe     string
+	Call    func(ctx context.Context, method, path string, in, out any) error
+
+	mu      sync.Mutex
+	donor   *Donor
+	about   about
+	keys    map[string]*Donor // environments held for jobs here
+	signals chan contract.HostSignal
+}
+
+// Start looks for a donor and keeps looking until ctx ends.
+func (l *Lane) Start(ctx context.Context) {
+	l.keys = map[string]*Donor{}
+	l.look(ctx)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * contract.BodyPeriod):
+			}
+			if l.look(ctx) {
+				l.tell()
+			}
+		}
+	}()
+}
+
+// news tells the worker that what this machine can do has changed.
+func (l *Lane) news() chan contract.HostSignal {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.signals == nil {
+		l.signals = make(chan contract.HostSignal, 1)
+	}
+	return l.signals
+}
+
+func (l *Lane) tell() {
+	select {
+	case l.news() <- contract.SignalInventory:
+	default:
+	}
+}
+
+// look reports whether the donor is another one now, or none.
+func (l *Lane) look(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var b contract.Body
+	err := l.Call(ctx, http.MethodPost, "/api/workers/donor", contract.DonorAsk{Machine: l.Machine, OS: "linux", Arch: l.Arch}, &b)
+	var d *Donor
+	var a about
+	if err == nil {
+		l.mu.Lock()
+		if l.donor != nil && l.donor.Body == b {
+			d = l.donor
+		}
+		l.mu.Unlock()
+		if d == nil {
+			d = Open(b)
+		}
+		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
+			err = l.bring(d, a)
+		}
+		if err != nil {
+			d = nil
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	changed := (d == nil) != (l.donor == nil) || d != nil && d.Body.Machine != l.donor.Body.Machine
+	l.donor, l.about = d, a
+	return changed
+}
+
+// bring makes sure guests here start from the donor's kernel, and have what
+// it has to freeze a job with.
+func (l *Lane) bring(d *Donor, a about) error {
+	if a.Kernel == "" {
+		return errors.New("it has no guest kernel")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := os.MkdirAll(l.State, 0o700); err != nil {
+		return err
+	}
+	for _, w := range [][3]string{{body.Kernel, routeKernel, a.Kernel}, {body.Freezer, routeFreezer, a.Freezer}} {
+		var f file
+		at := filepath.Join(l.State, w[0])
+		if f.read(at); f.sha == w[2] {
+			continue
+		}
+		if err := d.bring(ctx, w[1], w[2], at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Own makes this machine its own donor: a job that began in a guest elsewhere
+// with this machine's files can carry on in one here.
+func (l *Lane) Own(ctx context.Context, b contract.Body) error {
+	if d, _ := l.now(); d != nil {
+		return nil
+	}
+	b.URL = net.JoinHostPort("127.0.0.1", strconv.Itoa(b.Port))
+	d := Open(b)
+	a, err := d.about(ctx, env.ToolCheck{})
+	if err == nil {
+		l.mu.Lock()
+		l.donor, l.about = d, a
+		l.mu.Unlock()
+		l.tell()
+	}
+	return err
+}
+
+func (l *Lane) now() (*Donor, about) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.donor, l.about
+}
+
+func here(t contract.ExecutionTarget) bool { return t.OS == "linux" }
+
+// --- what this machine can do ---
+
+// Prober adds the lane to the machine's inventory.
+type Prober struct {
+	contract.Prober
+	Lane   *Lane
+	native env.ToolProbe
+	once   sync.Once
+	out    chan contract.HostSignal
+}
+
+func (p *Prober) Signals() <-chan contract.HostSignal {
+	p.once.Do(func() { p.out = p.Lane.with(p.Prober.Signals()) })
+	return p.out
+}
+
+// with adds the lane's news to what a machine reports of itself.
+func (l *Lane) with(own <-chan contract.HostSignal) chan contract.HostSignal {
+	out := make(chan contract.HostSignal)
+	for _, c := range []<-chan contract.HostSignal{own, l.news()} {
+		go func() {
+			for s := range c {
+				out <- s
+			}
+		}()
+	}
+	return out
+}
+
+// Waker is a Linux machine's prober. It has no other system to offer beside
+// its own, but a job frozen elsewhere can be woken here.
+type Waker struct {
+	contract.Prober
+	Lane *Lane
+	once sync.Once
+	out  chan contract.HostSignal
+}
+
+func (p *Waker) Signals() <-chan contract.HostSignal {
+	p.once.Do(func() { p.out = p.Lane.with(p.Prober.Signals()) })
+	return p.out
+}
+
+func (p *Waker) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	if d, _ := p.Lane.now(); err == nil && d != nil {
+		inv.Sandbox = append(slices.Clone(inv.Sandbox), contract.SandboxGuest)
+	}
+	return inv, err
+}
+
+func (p *Prober) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	if err != nil {
+		return inv, err
+	}
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, Tools: inv.Tools, ToolsAsked: inv.ToolsAsked, ToolVersions: inv.ToolVersions, Sandbox: inv.Sandbox}}
+	if d, _ := p.Lane.now(); d != nil {
+		inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, Sandbox: []string{contract.SandboxGuest},
+			Kind: contract.MachineKind{OS: "linux", Arch: p.Lane.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
+	}
+	return inv, nil
+}
+
+func (p *Prober) LaneTools(ctx context.Context, q env.ToolCheck) map[string]map[string]string {
+	inv, err := p.Prober.Inventory(ctx)
+	out := map[string]map[string]string{}
+	if err == nil {
+		out[inv.Kind.OS] = p.native.Versions(ctx, q)
+	}
+	if d, _ := p.Lane.now(); d != nil {
+		if a, err := d.about(ctx, q); err == nil {
+			out["linux"] = a.Tools
+			if out["linux"] == nil {
+				out["linux"] = map[string]string{}
+			}
+		}
+	}
+	return out
+}
+
+// --- environments ---
+
+// Environments asks the donor for those of the lane.
+type Environments struct {
+	*env.Cache
+	Lane *Lane
+}
+
+func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if !here(r.Target) && (r.Recipe.Target == nil || !here(*r.Recipe.Target)) {
+		return e.Cache.Prepare(ctx, r)
+	}
+	if r.Extension != nil || len(r.SidecarRecipes) != 0 {
+		return contract.Activation{}, cause("needs_unsupported", "extensions and sidecars can't follow a job yet")
+	}
+	d, _ := e.Lane.now()
+	if d == nil {
+		return contract.Activation{}, cause("donor_lost", "no attached machine has the tools of this system now")
+	}
+	if r.BuildPhase != nil {
+		r.BuildPhase("donor")
+	}
+	began := time.Now()
+	var p prepared
+	if err := d.call(ctx, routePrepare, prepareAsk{r.Recipe, r.Target, r.Isolation, r.CacheOnly}, &p); err != nil {
+		return contract.Activation{}, cause("donor_lost", "the machine with this environment stopped answering: "+err.Error())
+	}
+	if r.Logs != nil {
+		_, _ = io.WriteString(r.Logs, p.Log)
+	}
+	if p.Err != "" {
+		if p.Cause != nil {
+			return contract.Activation{}, &contract.CauseError{Cause: *p.Cause}
+		}
+		return contract.Activation{}, errors.New(p.Err)
+	}
+	e.Lane.mu.Lock()
+	e.Lane.keys[p.Key] = d
+	e.Lane.mu.Unlock()
+	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
+}
+
+func (e *Environments) Release(keys ...string) {
+	var own []string
+	for _, k := range keys {
+		e.Lane.mu.Lock()
+		d := e.Lane.keys[k]
+		e.Lane.mu.Unlock()
+		if d == nil {
+			own = append(own, k)
+			continue
+		}
+		go func() { _ = d.call(context.Background(), routeRelease, []string{k}, nil) }()
+	}
+	e.Cache.Release(own...)
+}
+
+// --- running ---
+
+// Runner runs the lane's jobs, each as one local process that keeps a guest.
+type Runner struct {
+	*runtime.Runner
+	Lane *Lane
+}
+
+// beside is a file of an attempt that its job can't see and that goes with it.
+func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d.Root, "follow."+what) }
+
+func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	thaw := ""
+	if s.Save != "" {
+		var err error
+		if thaw, _, err = savedProgram(s.Save); err != nil {
+			return nil, err
+		}
+	}
+	native := goruntime.GOOS == "linux"
+	if !here(s.Target) || native && thaw == "" {
+		return r.Runner.Start(ctx, s)
+	}
+	l := r.Lane
+	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
+		return nil, cause("needs_unsupported", "a job in the guest can't have a GPU or sidecars yet")
+	}
+	d, a := l.now()
+	if d == nil {
+		return nil, cause("donor_lost", "no attached machine has the tools of this system now")
+	}
+	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
+		Env: translate(s.Env, a.Base, s.Dirs), CPUs: max(int(s.Cores+0.999), 1), Limit: s.MemoryLimit, Network: s.Network}
+	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
+	p.Collect, p.Notes, p.Disk = s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk")
+	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
+		p.Save = s.Save
+	}
+	for _, o := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
+		if o == "" {
+			continue
+		}
+		if o == s.Dirs.Checkpoint && s.Env[contract.EnvCheckpointProt] != "" { // outlives the guest, so it can't be inside
+			p.Shares = append(p.Shares, body.Share{Path: o})
+			continue
+		}
+		p.Folders = append(p.Folders, folder{Path: o, Seen: o, Own: true})
+	}
+	for _, in := range s.InputPaths {
+		if st, err := os.Stat(in); err == nil && !st.IsDir() {
+			in = filepath.Dir(in) // only folders can be shared
+		}
+		if !slices.ContainsFunc(p.Folders, func(f folder) bool { return body.Under(in, f.Path) }) {
+			p.Folders = append(p.Folders, folder{Path: in, Seen: in})
+		}
+	}
+	// Everything known to be needed is here before the job counts as begun.
+	if err := fetchAll(ctx, d, a, p); err != nil {
+		return nil, cause("donor_lost", "fetching what the job needs: "+err.Error())
+	}
+	b, err := p.encode()
+	if err != nil {
+		return nil, err
+	}
+	plan := beside(s.Dirs, "plan")
+	if err := os.WriteFile(plan, b, 0o600); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(beside(s.Dirs, "use"))
+	// The guest is the confinement; the process around it is this program.
+	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: l.Arch, Platform: "cpu"}
+	s.Command = []string{l.Exe, Command, plan, beside(s.Dirs, "use")}
+	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
+	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
+	if native {
+		s.Env["TMPDIR"] = "/tmp" // a socket's name has to be short
+	}
+	s.Workdir, s.ReadOnly, s.EnvOverlay, s.SidecarOverlays, s.ImageCopies = s.Dirs.Root, nil, nil, nil, nil
+	proc, err := r.Runner.Start(ctx, s)
+	if err != nil {
+		_ = os.Remove(plan)
+		return proc, err
+	}
+	return follow(proc, beside(s.Dirs, "use")), nil
+}
+
+func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
+	p, err := r.Runner.Adopt(ctx, c, logs, from)
+	if err != nil {
+		return p, err
+	}
+	if _, serr := os.Stat(beside(c.Dirs, "use")); serr != nil {
+		return p, nil
+	}
+	return follow(p, beside(c.Dirs, "use")), nil
+}
+
+// names picks what tells kinds of jobs apart: the program and its script.
+func names(command []string) (out []string) {
+	for _, c := range command[:min(len(command), 3)] {
+		out = append(out, filepath.Base(c))
+	}
+	return
+}
+
+// translate turns an environment made for this machine into one for the
+// donor's: what the job or its environment set stays.
+func translate(job, base map[string]string, d contract.AttemptDirs) map[string]string {
+	out := maps.Clone(job)
+	for k, v := range procenv.Base(os.Environ()) {
+		if job[k] == v {
+			delete(out, k)
+		}
+	}
+	for k, v := range base {
+		if _, set := out[k]; !set {
+			out[k] = v
+		}
+	}
+	if job["HOME"] == os.Getenv("HOME") {
+		out["HOME"] = d.Tmp
+	}
+	if job["TMPDIR"] != "" {
+		out["TMPDIR"] = job["TMPDIR"]
+	}
+	// The attempt's own folder stays outside; the worker looks here too.
+	out[contract.EnvProgressFile] = filepath.Join(d.Tmp, procenv.ProgressName)
+	return out
+}
+
+// use is what the process around a guest says about it.
+type use struct {
+	RAM   uint64 // most of this machine's memory the guest has touched
+	CPU   float64
+	OOM   bool
+	Moves bool // it can be put away whole and carry on elsewhere
+	Cause *contract.Cause
+}
+
+// Beside the use file: the worker wants the guest to stand still, and it does.
+const (
+	pauseWanted = ".pause"
+	pausedNow   = ".paused"
+)
+
+type followed struct {
+	contract.Process
+	file string
+	done chan contract.Exit
+}
+
+func follow(p contract.Process, file string) contract.Process {
+	f := &followed{p, file, make(chan contract.Exit, 1)}
+	go func() {
+		e, ok := <-p.Done()
+		if ok {
+			u := f.read()
+			if u.Cause != nil && e.Cause == nil {
+				e.Cause = u.Cause
+			}
+			if u.OOM {
+				e.OOM, e.RAMPeak = true, max(e.RAMPeak, u.RAM)
+			}
+			f.done <- e
+		}
+		close(f.done)
+	}()
+	return f
+}
+
+func (f *followed) read() (u use) {
+	b, _ := os.ReadFile(f.file)
+	_ = json.Unmarshal(b, &u)
+	return
+}
+
+func (f *followed) Done() <-chan contract.Exit { return f.done }
+
+// Moves reports whether the job can be put away whole.
+func (f *followed) Moves() bool { return f.read().Moves }
+
+// Freeze on a Mac holds the guest, whose processors belong to a process of
+// the system's and not to the job's tree.
+func (f *followed) Freeze() error {
+	if goruntime.GOOS != "darwin" {
+		return f.Process.Freeze()
+	}
+	if err := os.WriteFile(f.file+pauseWanted, nil, 0o600); err != nil {
+		return err
+	}
+	return f.held(true)
+}
+
+func (f *followed) Thaw(background bool) error {
+	if goruntime.GOOS != "darwin" {
+		return f.Process.Thaw(background)
+	}
+	err := os.Remove(f.file + pauseWanted)
+	if err == nil {
+		err = f.held(false)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return errors.Join(err, f.Process.Thaw(background))
+}
+
+func (f *followed) held(want bool) error {
+	for range 100 { // two seconds: the guest looks ten times in one
+		if _, err := os.Stat(f.file + pausedNow); (err == nil) == want {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return errors.New("the guest does not answer")
+}
+
+func (f *followed) LiveTree() bool {
+	p, ok := f.Process.(interface{ LiveTree() bool })
+	return ok && p.LiveTree()
+}
+
+// Reading adds the guest, whose memory and processor time the system books
+// to a helper of its own rather than to the job's process.
+func (f *followed) Reading() (contract.AttemptReading, error) {
+	r, err := f.Process.Reading()
+	u := f.read()
+	r.CPUSeconds += u.CPU
+	r.Footprint, r.HighWater = maps.Clone(r.Footprint), maps.Clone(r.HighWater)
+	if r.Footprint != nil {
+		r.Footprint["ram"] += u.RAM
+	}
+	if r.HighWater != nil {
+		r.HighWater["ram"] += u.RAM
+	}
+	return r, err
+}

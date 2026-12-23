@@ -492,7 +492,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
 			if ctx.Err() == nil {
@@ -1490,7 +1490,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	read := make([]attemptFiles, len(live))
 	for i, a := range live {
 		read[i].progress = readProgress(a.dirs, w.clock.Now())
-		if a.launch.Resumable {
+		if a.keeps() {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}

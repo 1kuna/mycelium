@@ -122,9 +122,15 @@ type Checkpoint struct {
 	Marker      contract.FileRef         `json:"marker"`
 	Target      contract.ExecutionTarget `json:"target"`
 	SaveSeconds float64                  `json:"save_seconds,omitempty"`
+	Program     bool                     `json:"program,omitempty"` // contract.ProgramCheckpoint, kept where Files is not
 	Attempt     int                      `json:"attempt"`
 	Machine     string                   `json:"machine,omitempty"`
 	At          time.Time                `json:"at"`
+}
+
+// Whole reports a save that is the whole program rather than what it kept.
+func (c *Checkpoint) Whole() bool {
+	return c != nil && c.Program
 }
 
 // AppProgress is an attempt's newest application progress report, kept in
@@ -531,6 +537,20 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
 	return err
 }
+
+// DropFiles lets the next retention pass remove refs that nothing holds,
+// however recently they were named.
+func (t *Tx) DropFiles(refs ...contract.FileRef) error {
+	for _, r := range refs {
+		if err := t.Put(Files, r.SHA256, File{FileRef: r, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Dropped is when a file nobody will want again was last seen.
+var Dropped = time.Unix(0, 1).UTC()
 
 // Ledger appends job's entry e. A row keeps only what the queue records;
 // the sequence is the row number, and a reply derives the rest.

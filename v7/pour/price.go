@@ -329,6 +329,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "it cannot protect a read-only npm cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
+	case j.Frozen && !slices.Contains(lane.Sandbox, contract.SandboxGuest):
+		return "it was frozen in a guest, and this machine has none", ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
 	case slices.Contains(j.Excluded, m.ID):

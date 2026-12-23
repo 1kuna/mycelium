@@ -582,6 +582,35 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Run Linux jobs on Macs
+
+A Mac worker runs ARM Linux CPU jobs in a small Linux guest, one per job, with
+the tools, prepared environments and system files of an ARM Linux worker (the
+donor). The Mac needs nothing installed. `myce status` shows these jobs like
+any others.
+
+Give the donor the guest kernel once, then restart its worker. Build it from
+Linux 6.12 with [this configuration](../deploy/guest-kernel.config) and
+`make Image`:
+
+```sh
+install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
+```
+
+Macs fetch the kernel from the donor and find a new donor by themselves. To
+turn this off, move that file away and restart the donor's worker.
+
+- Not run this way: GPU jobs, sidecars, extensions, unsandboxed jobs, Intel
+  Linux jobs and production.
+- The donor lends its system folders, its environments and the folders its
+  policy opens to jobs. Files their owner closed to others and credentials
+  stay there.
+- A job waits while its donor restarts. When the donor stays away longer than
+  the job has run (at least a minute), the attempt ends with `donor_lost` and
+  runs again.
+- The job's folders are on a scratch disk that disappears with the guest. Only
+  declared outputs, `keep_on_failure` files and checkpoints come back.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

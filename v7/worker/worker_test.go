@@ -99,7 +99,7 @@ func TestNPMExternalLockUsesStagedWorkdir(t *testing.T) {
 	if err := os.Mkdir(modules, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache); err != nil {
+	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.Readlink(filepath.Join(work, "project", "node_modules")); err != nil || got != modules {
