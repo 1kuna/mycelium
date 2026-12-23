@@ -561,7 +561,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	if sharer, ok := cfg.Transfer.(interface {
 		Share(context.Context, files.Sharing)
-	}); ok {
+	}); ok && !n.Attached {
 		// Machines that keep data serve it to peers and keep files for the
 		// queue inside what they lend; personal machines and those that
 		// keep none only report what they move. One lent only for now would
@@ -575,13 +575,13 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	if lender, ok := cfg.Transfer.(interface {
 		LendDisk(context.Context, string, string, uint64) error
-	}); ok && n.StorageDisk != "" {
+	}); ok && n.StorageDisk != "" && !n.Attached {
 		if err := lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB)); err != nil {
 			log.Printf("worker: storage disk is not lent: %v", err)
 		}
 	}
 	var images env.ImageShare
-	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
+	if records, ok := cfg.Transfer.(env.ImageRecords); ok && !n.Attached {
 		images = imageShare{records, stager, n.Host}
 	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)

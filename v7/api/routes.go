@@ -51,7 +51,7 @@ func (s *server) routes() {
 
 	// The file store owns every /api/files/ route: its bytes, its floor,
 	// input claims and checkpoint resume reads.
-	m.Handle(filesPrefix, s.blobs)
+	m.HandleFunc(filesPrefix, s.files)
 
 	if s.o.WorkerTransfer != nil {
 		m.HandleFunc(contract.RouteEvidence, s.evidence)
@@ -521,10 +521,17 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 			c.DeliverySession, c.DeliveryNumber = session, number
 		}
 	}
+	attached := r.Header.Get(attachedHeader) != ""
+	if attached { // it gets nothing for a job before the job is its own
+		c.Prewarm = false
+	}
 	out, err := s.q.Checkin(r.Context(), c)
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	if attached {
+		out.Prefetch = ""
 	}
 	out.QueueRelease, out.QueueReplaced = s.o.Release, s.o.Replaced != nil && s.o.Replaced()
 	s.checkTools(c.Machine, &out)
