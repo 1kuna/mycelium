@@ -40,6 +40,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
 	p.relieve()
+	p.forestall()
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
 		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {

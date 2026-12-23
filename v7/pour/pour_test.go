@@ -36,9 +36,11 @@ type world struct {
 	seen     map[string]contract.Estimate // work + variant + machine
 	peaks    map[string][2]uint64         // work + variant: ram, card
 	usage    map[string]float64
-	fills    bool // workers measure whether more work helps
-	bare     bool // workers do not measure how fast work grows
+	fills    bool   // workers measure whether more work helps
+	bare     bool   // workers do not measure how fast work grows
+	median   uint64 // what a job nobody has sized usually takes, once some have finished
 
+	every                time.Duration // between readings
 	steps, stops, trials int
 	thrown               time.Duration // work lost to stops
 	waited               map[string]time.Duration
@@ -57,6 +59,15 @@ type truth struct {
 	leaves time.Time
 	n      int
 	ended  bool
+	climbs time.Duration // how long it takes to reach ram; zero is at once
+}
+
+// foot is the RAM t holds after running for ran.
+func (t *truth) foot(ran time.Duration) uint64 {
+	if ran >= t.climbs {
+		return t.ram
+	}
+	return uint64(float64(t.ram) * max(0, ran.Seconds()) / t.climbs.Seconds())
 }
 
 func box(id string, cores int, ram uint64, os string, cards ...contract.Device) contract.MachineView {
@@ -136,7 +147,8 @@ func (w *world) snapshot() contract.Snapshot {
 			}
 			a := *t.on
 			m.Running = append(m.Running, a)
-			foot := map[string]uint64{"ram": t.ram}
+			ran := w.now.Sub(a.StartedAt)
+			foot := map[string]uint64{"ram": t.foot(ran)}
 			for _, d := range a.Devices {
 				foot[d] = t.card
 			}
@@ -147,7 +159,7 @@ func (w *world) snapshot() contract.Snapshot {
 			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
 			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
 			if !w.bare {
-				reading.Growth = map[string]float64{"ram": 0}
+				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
 			m.Sample.Attempts = append(m.Sample.Attempts, reading)
 		}
@@ -183,6 +195,8 @@ func (w *world) snapshot() contract.Snapshot {
 				}
 				if pk[0] > 0 {
 					e.PeakHost, e.HostSource = pk[0], contract.MemoryLearned
+				} else if x.FirstRunHost == 0 && w.median > 0 {
+					e.PeakHost, e.HostSource = w.median, contract.MemoryMedian
 				} else if x.FirstRunHost == 0 {
 					e.HostSource = contract.MemoryCapacity
 				}
@@ -1611,4 +1625,69 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	if len(pl.Stops) != 0 || len(pl.Starts) != 1 || pl.Starts[0].Job != "prod" {
 		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
 	}
+}
+
+// Ten jobs that each climb to a quarter of the machine say nothing about their
+// size, and what ran before was small or nothing. They must not fill it far
+// past what it has. Small ones must not wait for each other.
+func TestUnknownSizesDoNotOverfill(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name          string
+		history       bool
+		jobs          int
+		ram           uint64 // in tenths of a GiB
+		run, climb    time.Duration
+		alike         bool
+		within, stops int // seconds and stops at most
+	}{
+		{"large, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, true, 100, 0},
+		{"large and all different, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, false, 100, 0},
+		{"large, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, true, 150, 12},
+		{"large and all different, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, false, 150, 20},
+		{"small, nothing has run", false, 40, 3, 10 * time.Second, 2 * time.Second, false, 70, 0},
+		{"small, small ones ran before", true, 40, 3, 10 * time.Second, 2 * time.Second, false, 50, 0},
+	} {
+		w := newWorld(box("a", 10, 16, "darwin"))
+		w.every = 2 * time.Second
+		w.machines[0].Allowance = w.every
+		w.machines[0].Sample.Pools[0].FreeBytes = 13 * gb
+		for i := range c.jobs {
+			j := work(fmt.Sprintf("j%02d", i), c.run, 1, 1, "darwin")
+			j.ram, j.climbs = c.ram*gb/10, c.climb
+			if c.alike {
+				j.v.Work, j.v.MemoryWork = "same", "same"
+			}
+			w.submit(j)
+		}
+		took, most := time.Duration(0), uint64(0)
+		for w.busy() && took < 10*time.Minute {
+			w.median = 0
+			if c.history {
+				w.median = 3 * gb / 10
+			}
+			for _, j := range w.jobs {
+				if j.ended { // the first to finish says what others may need
+					w.median = max(w.median, j.ram)
+				}
+			}
+			w.step(t, w.every)
+			took += w.every
+			all := uint64(0)
+			for _, j := range w.jobs {
+				if j.on != nil {
+					all += j.foot(w.now.Sub(j.on.StartedAt))
+				}
+			}
+			most = max(most, all)
+		}
+		t.Logf("%s: %v, %d stops, at most %.1f GiB of 13", c.name, took, w.stops, float64(most)/float64(gb))
+		if most > 14*gb || took > time.Duration(c.within)*time.Second || w.stops > c.stops {
+			t.Errorf("%s: took %v with %d stops and %.1f GiB at most", c.name, took, w.stops, float64(most)/float64(gb))
+		}
+	}
+}
+
+func (w *world) busy() bool {
+	return slices.ContainsFunc(w.order, func(id string) bool { return !w.jobs[id].ended })
 }
