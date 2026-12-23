@@ -236,6 +236,7 @@ type releaseMachine struct {
 	ID        string
 	Fresh     bool
 	Release   struct{ Version string }
+	Sample    struct{ At time.Time }
 	Inventory contract.Inventory
 }
 
@@ -527,4 +528,56 @@ func main() {
 	f.finish(ctx, recovered)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
+}
+
+// A newer build is put on two machines in turn while the queue runs the older one. The
+// machine without the queue takes it over. The queue's own machine waits for the
+// queue to run it, tells status why, and takes it over once the queue does.
+func TestNewerInstallThanItsQueue(t *testing.T) {
+	const newer = "v7.2.0"
+	f := buildReleaseWorkers(t, newer)
+	ctx := t.Context()
+	f.installQueue(ctx, f.old)
+	running := f.startQueue(ctx)
+	f.start(ctx, "http://"+f.address)
+	started := time.Now()
+	away := f.worker(ctx, "away", false)
+	f.eventually(ctx, "away worker is back", func() bool { return f.machine(ctx, "away").Sample.At.After(started) })
+	next, err := os.ReadFile(f.next)
+	f.check(err)
+	replace := func(name string) {
+		l := install.Layout{Home: filepath.Join(f.root, name), OS: runtime.GOOS, Role: "worker"}
+		f.write(l.Binary()+".new", next, 0700)
+		f.check(os.Rename(l.Binary()+".new", l.Binary()))
+	}
+	replace("away")
+	f.eventually(ctx, "the machine without the queue takes over the newer build", func() bool {
+		m := f.machine(ctx, "away")
+		return m.Fresh && m.Release.Version == newer
+	})
+	replace("busy")
+	f.eventually(ctx, "status says why the queue's machine starts nothing", func() bool {
+		m := f.machine(ctx, "busy")
+		return m.Fresh && m.Release.Version == oldTestRelease &&
+			strings.Contains(m.Inventory.WorkerService, "not starting jobs: the installed myce is "+newer+" and the queue runs "+oldTestRelease)
+	})
+	f.check(running.Process.Signal(os.Interrupt))
+	f.check(running.Wait())
+	running = f.startQueue(ctx)
+	f.eventually(ctx, "the queue's machine follows its queue", func() bool {
+		m := f.machine(ctx, "busy")
+		return m.Fresh && m.Release.Version == newer && m.Inventory.WorkerService == pendingTestUnit
+	})
+	f.write(filepath.Join(f.workDir(), "finish"), nil, 0600)
+	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+	f.check(err)
+	f.eventually(ctx, "the job finishes once", func() bool {
+		job, err := c.Job(ctx, f.job.ID, "")
+		f.check(err)
+		return job.State == contract.StateSucceeded && job.Starts == 1 && job.ReleaseConfirmed
+	})
+	for _, cmd := range []*exec.Cmd{away, f.busy, running} {
+		f.check(cmd.Process.Signal(os.Interrupt))
+		f.check(cmd.Wait())
+	}
 }

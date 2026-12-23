@@ -337,7 +337,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
             self.assertNotEqual((support / "job-helper").read_bytes(), release.read_bytes())
 
     def install_fixture(self, root):
-        source = Path(__file__).resolve().parent.parent / "deploy/macos-job-pool.sh"
+        source = Path(__file__).resolve().parent.parent / "v7/machine/macos-job-pool.sh"
         support = root / "support"
         tools = root / "tools"
         tools.mkdir()

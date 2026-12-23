@@ -79,6 +79,13 @@ Core tests run in parallel with `t.Parallel()`. Leave it out of a test that
 asserts a wall-clock limit, runs real members on the system clock, or starts a
 child process.
 
+Go tests on macOS and Linux keep their temporary files in one locked folder
+per process, `$TMPDIR/myce-test-UID/N`, removed on exit. The next run clears
+folders whose process was killed and detaches any build volume still mounted
+there. On macOS it also clears `go-build` folders left by a killed Go command.
+A new package whose tests write files needs the same `TestMain` as its
+neighbours.
+
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`

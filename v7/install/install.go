@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal":
+	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|upgrade|invite|join|leave|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|upgrade|invite|join|leave|dedicate|release")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd,
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return personalCmd(ctx, args, stdin, out, errOut)

@@ -259,6 +259,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
+	replaced := binaryReplaced(exe)
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
 	q.ConfigureRelease(self)
@@ -277,7 +278,7 @@ func queueRole(args []string) error {
 	}
 	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
-	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
+	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	handler := q.HandlerWith(o)
 
 	errs := make(chan error, 3)

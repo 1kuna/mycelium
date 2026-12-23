@@ -842,26 +842,6 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 	}
 }
 
-func TestPauseResumeRevision(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	j := e.submit(spec("echo"))
-	p, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "hold"})
-	if err != nil || p.State != contract.StatePaused || p.Hold == nil || p.Hold.Kind != contract.ReasonPaused {
-		t.Fatalf("%+v %v", p, err)
-	}
-	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision - 1}); code(err) != "job_pause_revision_conflict" {
-		t.Fatalf("stale revision: %v", err)
-	}
-	r, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision})
-	if err != nil || r.State != contract.StateQueued || r.ID != j.ID || !r.Queued.Equal(j.Queued) {
-		t.Fatalf("%+v %v", r, err)
-	}
-	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err == nil {
-		t.Fatal("delayed resume accepted")
-	}
-}
-
 func TestYieldPausesAfterExactRelease(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -971,41 +951,6 @@ func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
 	}
 }
 
-func TestPlannedStopsChargeNothing(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	s := spec("train")
-	s.Resumable, s.CheckpointPolicy = true, "local_files"
-	j := e.submit(s)
-	for i := 0; i < 4; i++ {
-		r := e.start("m1", "s1")
-		e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, Grace: time.Minute})
-		e.tick()
-		if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || !d.Save || d.Cause != contract.StopRank {
-			t.Fatal("no rank stop")
-		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
-	}
-	got := e.job(j.ID)
-	if got.Losses != 0 || got.InfrastructureRetries != 0 || got.State == contract.StateFailed {
-		t.Fatalf("%+v", got)
-	}
-	if e.stored(j.ID).PlannedStops != 4 {
-		t.Fatal("planned stops not counted")
-	}
-	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
-	must(t, err)
-	var stops int
-	for _, entry := range page.Entries {
-		if entry.State == string(contract.StateQueued) && entry.Reason == "planned: stop: rank" {
-			stops++
-		}
-	}
-	if stops != 4 {
-		t.Fatalf("retained %d rank stops, want 4", stops)
-	}
-}
-
 func TestScarceYieldSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -1073,22 +1018,6 @@ func TestProductionStartWindowIsTheCallers(t *testing.T) {
 	e.tick()
 	if got := e.job(open.ID); got.State != contract.StateQueued {
 		t.Fatalf("production without a window: %s %s", got.State, got.DiagnosticCode)
-	}
-}
-
-func TestPausedTimeNeverCountsAgainstStartWindow(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	p := spec("y")
-	p.Class = "production"
-	j := e.submit(p)
-	paused, _ := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "wait"})
-	e.clock.Advance(10 * time.Minute)
-	e.tick()
-	e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
-	e.tick()
-	if got := e.job(j.ID); got.State == contract.StateFailed {
-		t.Fatal("paused time counted against the start window")
 	}
 }
 
@@ -1439,43 +1368,6 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 }
 
-func TestStaleReportsAreRefused(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.submit(spec("x"))
-	r := e.start("m1", "s1")
-	old := contract.AttemptRef{Job: r.Job, Attempt: r.Attempt + 1}
-	if err := e.complete("m1", "s1", old, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("result for another attempt: %v", err)
-	}
-	if err := e.complete("m1", "other", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("result from another session: %v", err)
-	}
-	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: old, Machine: "m1", Session: "s1",
-		Checkpoint: contract.FileCheckpoint{Generation: 1}}); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("checkpoint: %v", err)
-	}
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}, {Ref: old, Text: "no"}}}); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("logs: %v", err)
-	}
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}}}); err != nil {
-		t.Fatal(err)
-	}
-	logs, _ := e.q.Logs(e.ctx, r.Job, 0)
-	if len(logs) != 1 || logs[0].Text != "ok\n" {
-		t.Fatalf("logs %+v", logs)
-	}
-	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.complete("m1", "s1", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
-		t.Fatalf("second result: %v", err)
-	}
-	if reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: contract.AttemptRef{Job: "nope", Attempt: 1}, Phase: contract.PhaseRunning}); len(reply.Stale) != 1 {
-		t.Fatal("unknown attempt not listed stale")
-	}
-}
-
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -1555,117 +1447,6 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 	if o := e.lastObs(); o.Outcome != contract.OutcomeHostFault {
 		t.Fatal("refusal not learned as a host fault")
-	}
-}
-
-// A start whose reply was lost never ran, because the worker's complete
-// ledger omits it. When it can no longer be sent again, the job must be
-// placed afresh.
-func TestLostStartIsPlacedAgain(t *testing.T) {
-	for _, returned := range []bool{false, true} {
-		changes := []string{"worker off"}
-		if !returned { // the paged engine takes its variants from the build, not from cfg
-			changes = append(changes, "upgrade")
-		}
-		for _, change := range changes {
-			t.Run(fmt.Sprintf("returned=%t/%s", returned, change), func(t *testing.T) {
-				ctx := t.Context()
-				e := newEnv(t)
-				e.cfg.Planner = plan.New()
-				upgraded := false
-				e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
-					vs, err := cpuVariants(s, x)
-					if upgraded { // the granted variant's place now holds another
-						gpu := vs[0]
-						gpu.Target.Platform, gpu.Cards = "cuda", 1
-						vs = []contract.Variant{gpu, vs[0]}
-					}
-					return vs, err
-				}
-				e.reopen()
-				var q contract.Queue = e.q
-				tick := func() { must(t, e.q.Tick(ctx)) }
-				restart := func() { e.reopen(); q = e.q }
-				c := workerRound(0)
-				if returned {
-					open, generation := returnedMemberFixture(t, e.cfg)
-					c.TerminalGeneration, c.ControlBytes = generation.Generation, contract.ControlBytes
-					var m *Member
-					var closeMember func()
-					start := func() {
-						m, closeMember = open()
-						must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-						q = m
-					}
-					start()
-					tick = func() { must(t, m.Tick(ctx)) }
-					restart = func() { closeMember(); start() }
-				}
-				send := func() contract.CheckinReply {
-					t.Helper()
-					c.Round++
-					c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
-					reply, err := q.Checkin(ctx, c)
-					must(t, err)
-					return reply
-				}
-				// next is one full exchange: stage what is offered, then
-				// return the start, if any.
-				next := func() *contract.Directive {
-					t.Helper()
-					reply := send()
-					if len(reply.Offers) > 0 {
-						for _, v := range reply.Offers {
-							var body bytes.Buffer
-							must(t, q.(*Member).FetchLaunch(ctx, contract.LaunchRequest{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Version: v}, &body))
-						}
-						c.Staged = reply.Offers
-						reply = send()
-						c.Staged = nil
-					}
-					return find(reply, contract.ActStart)
-				}
-				next()
-				j, err := q.Submit(ctx, contract.SubmitRequest{Spec: spec("x")})
-				must(t, err)
-				tick()
-				lost := next()
-				if lost == nil {
-					t.Fatal("no start")
-				}
-				switch change {
-				case "upgrade":
-					upgraded = true
-					restart()
-				case "worker off":
-					_, err := q.SetHostOff(ctx, contract.HostOff{Machine: c.Machine, Off: true, Reason: "test"})
-					must(t, err)
-				}
-				if d := next(); d != nil {
-					t.Fatalf("sent %v again", d.Ref)
-				}
-				if change == "worker off" {
-					_, err := q.SetHostOff(ctx, contract.HostOff{Machine: c.Machine})
-					must(t, err)
-				}
-				var again *contract.Directive
-				for range 3 {
-					e.clock.Advance(time.Second)
-					tick()
-					if again = next(); again != nil {
-						break
-					}
-				}
-				if again == nil || again.Ref.Job != j.ID || again.Ref.Attempt != lost.Ref.Attempt+1 {
-					t.Fatalf("after losing %v, got %+v", lost.Ref, again)
-				}
-				got, err := q.Job(ctx, j.ID)
-				must(t, err)
-				if got.Losses != 0 || got.InfrastructureRetries != 0 {
-					t.Fatalf("charged losses=%d retries=%d", got.Losses, got.InfrastructureRetries)
-				}
-			})
-		}
 	}
 }
 
@@ -4097,23 +3878,6 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 		}
 	}
 	return out
-}
-
-// A leaving machine is told so on every check-in, so its worker can exit
-// once it holds nothing; a new worker session rejoins (the menu-bar On).
-func TestLeaveIsToldUntilANewSession(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.checkin("m1", "s1")
-	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
-		t.Fatal(err)
-	}
-	if r := e.checkin("m1", "s1"); !r.Leaving {
-		t.Fatal("a leaving machine was not told")
-	}
-	if r := custodyCheckin(e, "m1", "s2", "s1"); r.Leaving {
-		t.Fatal("a new worker session is still leaving")
-	}
 }
 
 // B4: a restarted worker's rebind committed, and it died before custody

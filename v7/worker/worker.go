@@ -33,6 +33,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/machine"
 )
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
@@ -82,9 +83,10 @@ type Config struct {
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
 	// Replaced reports that another role or the CLI put a different binary at
-	// this worker's path. Launches stop, and Run restarts into it once a
-	// queue running OnDisk's version answers: a release that can't run the
-	// queue must not take this worker down too.
+	// this worker's path. Launches stop and Run restarts into it. When the
+	// queue shares that file, Run first waits for it to answer from OnDisk's
+	// version: a release that can't run the queue must not take this worker
+	// down too.
 	Replaced func() bool
 	OnDisk   func(context.Context) (version string, err error)
 	// Restart replaces this process while it still owns the custody lock.
@@ -822,6 +824,8 @@ func (w *worker) cycle(ctx context.Context) {
 		c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
 	}
 	started := w.clock.Now()
+	// Read first: a queue sharing this file then knows of the change too.
+	replaced := w.replaced()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
@@ -1040,7 +1044,7 @@ func (w *worker) cycle(ctx context.Context) {
 	case w.logWake <- struct{}{}:
 	default:
 	}
-	w.upgrade(ctx, reply.Release, reply.QueueRelease)
+	w.upgrade(ctx, reply, replaced)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
 	w.mu.Unlock()
@@ -1210,34 +1214,56 @@ func (w *worker) rebindRecordsLocked() bool {
 }
 
 // upgrade applies a release the queue names, or takes over the binary another
-// role installed here once the queue runs it. Running work keeps running: the
-// restarted worker adopts it.
-func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget, queue string) {
+// role or an install put here. Running work keeps running: the restarted
+// worker adopts it. replaced was read before the check-in reply answers.
+func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, replaced bool) {
+	t := reply.Release
 	if t == nil {
 		w.refusedRelease = contract.ReleaseTarget{}
 	}
 	if w.upgraded || w.isOff() {
 		return
 	}
-	replaced := w.replaced()
+	var disk string
+	var unusable error
 	if replaced {
-		if v, err := w.cfg.OnDisk(ctx); err == nil && v == queue {
+		if disk, unusable = w.cfg.OnDisk(ctx); unusable == nil && disk == reply.QueueRelease {
 			w.restartInto()
 			return
 		}
 	}
-	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version && !replaced || *t == w.refusedRelease {
-		return
-	}
-	w.refusedRelease = contract.ReleaseTarget{}
-	if err := w.cfg.Upgrade(ctx, *t); err != nil {
-		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		if errors.Is(err, ErrReleaseRefused) {
-			w.refusedRelease = *t
+	if t != nil && w.cfg.Upgrade != nil && (t.Version != w.cfg.Version || replaced) && *t != w.refusedRelease {
+		w.refusedRelease = contract.ReleaseTarget{}
+		err := w.cfg.Upgrade(ctx, *t)
+		if err == nil {
+			w.restartInto()
+			return
 		}
+		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		if !errors.Is(err, ErrReleaseRefused) {
+			return
+		}
+		w.refusedRelease = *t
+	}
+	if !replaced {
 		return
 	}
-	w.restartInto()
+	// A queue whose own file is unchanged does not share this one: somebody
+	// installed it for this machine. Otherwise the queue must run it first. A
+	// replicated queue's members each have a file, and only its leader answers.
+	if unusable == nil && !reply.QueueReplaced && w.cfg.Cluster == "" {
+		w.restartInto()
+		return
+	}
+	state := fmt.Sprintf("not starting jobs: the installed myce is %s and the queue runs %s; run myce install queue again on the queue's machine", disk, reply.QueueRelease)
+	if unusable != nil {
+		state = "not starting jobs: the installed myce does not run; install it again"
+	}
+	w.mu.Lock()
+	if w.inventory.WorkerService != state {
+		w.inventory.WorkerService, w.sentInv = state, false
+	}
+	w.mu.Unlock()
 }
 
 // restartInto ends launches, and the loop once restarting allows it, so that a
@@ -1636,8 +1662,12 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
 	}
+	care := machine.Care()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.inventory.MachineCare != care {
+		w.inventory.MachineCare, w.sentInv = care, false
+	}
 	if !retain {
 		ready = w.cfg.Envs.AttemptFailures(w.inventory)
 	} else if w.sample.HasVolumeLedger() {

@@ -45,8 +45,9 @@ type Options struct {
 	Fleet           http.Handler // /api/fleet/* (package install)
 	Dev             http.Handler // /api/dev/* in myce dev only
 	Local           *contract.CompactLocal
-	Release         string   // queue release, shown as queue_release in status
-	NotifyAllow     []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	Release         string      // queue release, shown as queue_release in status
+	Replaced        func() bool // the queue's executable changed since it started
+	NotifyAllow     []string    // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
 	QueueBackup     func() contract.QueueBackupHealth
 }

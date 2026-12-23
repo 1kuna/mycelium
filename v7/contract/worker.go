@@ -468,8 +468,10 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	// QueueRelease is the release the answering queue runs.
-	QueueRelease string `json:"queue_release,omitempty"`
+	// QueueRelease is the release the answering queue runs. QueueReplaced: its
+	// file has changed since it started, so it has yet to prove the new one.
+	QueueRelease  string `json:"queue_release,omitempty"`
+	QueueReplaced bool   `json:"queue_replaced,omitempty"`
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`

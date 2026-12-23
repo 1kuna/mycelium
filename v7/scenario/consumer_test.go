@@ -454,12 +454,43 @@ func TestCancel(t *testing.T) {
 		f := newFleet(t)
 		j := f.submit(command("p"))
 		p, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "later"})
-		if err != nil || p.State != contract.StatePaused {
+		if err != nil || p.State != contract.StatePaused || p.Hold == nil || p.Hold.Kind != contract.ReasonPaused {
 			t.Fatalf("pause %+v %v", p, err)
 		}
+		if _, err := f.resume(j.ID, p.PauseRevision-1); code(err) != "job_pause_revision_conflict" {
+			t.Fatalf("resume from an older pause: %v", err)
+		}
 		r, err := f.resume(j.ID, p.PauseRevision)
-		if err != nil || r.ID != j.ID || r.State != contract.StateQueued {
+		if err != nil || r.ID != j.ID || r.State != contract.StateQueued || !r.Queued.Equal(j.Queued) {
 			t.Fatalf("resume %+v %v", r, err)
+		}
+		if _, err := f.resume(j.ID, p.PauseRevision); err == nil {
+			t.Fatal("a delayed repeat of the resume was accepted")
+		}
+	})
+	t.Run("paused time never counts against a start window", func(t *testing.T) {
+		f := newFleet(t)
+		s := command("windowed")
+		s.Class, s.StartWindow = "production", "150s"
+		j := f.submit(s)
+		p, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "later"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Advance(10 * time.Minute)
+		f.tick()
+		if _, err := f.resume(j.ID, p.PauseRevision); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Advance(2 * time.Minute)
+		f.tick()
+		if got := f.job(j.ID); got.State != contract.StateQueued {
+			t.Fatalf("two minutes into its window: %s %s", got.State, got.DiagnosticCode)
+		}
+		f.clock.Advance(time.Minute)
+		f.tick()
+		if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+			t.Fatalf("after its window: %s %s", got.State, got.DiagnosticCode)
 		}
 	})
 }
