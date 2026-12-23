@@ -680,6 +680,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		w.tools.Activate(job, l.Variant.Tools)
+		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
+			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
+		}
 		return job
 	}
 	// A check that runs before an ordinary job's command keeps that job's
@@ -786,6 +789,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Sidecars:        sidecars,
 		Devices:         devices,
 		Cores:           l.Cores,
+		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
@@ -1683,7 +1687,11 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
-	return ref, adopted.SHA256 != "" && adopted == ref, err
+	cached := adopted.SHA256 != "" && adopted == ref
+	if info, statErr := f.Stat(); statErr == nil {
+		ref.Executable = info.Mode()&0o100 != 0
+	}
+	return ref, cached, err
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the

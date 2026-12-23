@@ -114,7 +114,6 @@ type Inventory struct {
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
-	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
@@ -1138,6 +1137,7 @@ type RunningAttempt struct {
 	Devices            []string
 	Whole              bool // holds its devices whole (SharesDevice)
 	Cores              float64
+	Threads            int               `json:",omitempty"` // told to its command, which may borrow spare cores beyond Cores
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time         // grant time while launching, then the observed start
 	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only

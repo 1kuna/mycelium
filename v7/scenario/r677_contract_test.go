@@ -235,9 +235,9 @@ func TestR677ExampleReplies(t *testing.T) {
 	}
 	errReply("error-submission-conflict", 409, "POST", "/api/jobs", keyed(command("other"), "run-1"))
 	errReply("error-submission-invalid", 400, "POST", "/api/jobs", keyed(command("x"), "bad key!"))
-	noMac := command("mac-only")
-	noMac.Needs.Platform.Required = []string{"metal"}
-	errReply("error-no-qualified-target", 400, "POST", "/api/jobs", noMac)
+	nowhere := command("nowhere")
+	nowhere.AllowedMachines, nowhere.ExcludedMachines = []string{"cpu-a"}, []string{"cpu-a"}
+	errReply("error-no-qualified-target", 400, "POST", "/api/jobs", nowhere)
 	ext := fixtureExtension()
 	f.raw("POST", "/api/extensions", ext)
 	ext.Files["check.sh"] = []byte("true")
