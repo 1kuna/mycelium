@@ -222,7 +222,7 @@ func TestTranslate(t *testing.T) {
 
 // The job's folders appear among the donor's, owned by the job's user.
 func TestOwnFoldersAreSeen(t *testing.T) {
-	work := t.TempDir()
+	work := filepath.Clean(t.TempDir()) // the temporary folder may be given with a doubled slash
 	write(t, work+"/sub/in.txt", "x")
 	p := Plan{Folders: []folder{{work, true}}, About: about{UID: 1000, GID: 1000}}
 	l := &body.Listing{Err: 2}
