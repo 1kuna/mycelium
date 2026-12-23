@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestLinkedEnvironmentCacheIsReadOnly(t *testing.T) {
@@ -43,7 +42,7 @@ test "$(cat node_modules/package)" = locked
 				var logs logBuf
 				s.Isolation, s.Logs, s.Env["CACHE"] = isolation, &logs, cache
 				s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache}
-				if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 					t.Fatalf("linked environment was not readable and immutable: %+v\n%s", exit, logs.String())
 				}
 			})
@@ -79,11 +78,14 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 				proc := start(t, r, s).(*process)
 				// A runtime process that took the job's loader settings may never
 				// start the job at all (dyld refuses a missing insert library).
-				for deadline := time.Now().Add(10 * time.Second); !strings.Contains(logs.String(), "inside=/myce-job-libs"); time.Sleep(20 * time.Millisecond) {
-					if time.Now().After(deadline) {
-						t.Fatalf("the job never ran inside its confinement; log %q", logs.String())
+				waitFor(t, "the job to run inside its confinement", func() bool {
+					select {
+					case <-proc.gone:
+						t.Fatalf("the job exited first; log %q", logs.String())
+					default:
 					}
-				}
+					return strings.Contains(logs.String(), "inside=/myce-job-libs")
+				})
 				pids, err := proc.g.members()
 				if err != nil {
 					t.Fatal(err)
@@ -116,7 +118,7 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 				if err := proc.Kill(); err != nil {
 					t.Fatalf("stop confined job: %v", err)
 				}
-				waitExitOf(t, proc, 10*time.Second)
+				waitExitOf(t, proc)
 			})
 		}
 	}
