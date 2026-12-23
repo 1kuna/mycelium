@@ -375,7 +375,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 			m.Sample.Disk[0].RoomBytes = 10 * gb
 		case 5, 6:
 			m.Sample.Pools[0].ReserveBytes = 4 * gb
-			m.Sample.Pools[0].OwnersPeakBytes = 6 * gb
+			m.Sample.Pools[0].FreeBytes -= 6 * gb
 		}
 		if len(m.Inventory.Devices) > 1 && r.IntN(5) == 0 {
 			m.DevicesOff = map[string]string{m.Inventory.Devices[0].ID: "off-limits"}

@@ -191,6 +191,32 @@ func TestUnifiedGPUQueue(t *testing.T) {
 			t.Fatalf("memory hold: %+v", h)
 		}
 	})
+	t.Run("sharing beside a service waits for RAM that is free at once", func(t *testing.T) {
+		f := newFleet(t, unified)
+		f.planner = "pour"
+		f.restart()
+		m := f.machine("unified-a")
+		m.reserve = 4 * gib
+		f.step()
+		a := f.submit(class(sized(gpu("service", 23), 24), "interactive"))
+		f.until("the service runs", m.runsAny(a.ID))
+		m.attempt(a.ID).foot = 47 * gib
+		m.othersCache = 61 * gib
+		f.step()
+		b := f.submit(sized(gpu("second", 28), 20))
+		f.step()
+		h := f.job(b.ID).Hold
+		if h == nil || h.Kind != contract.ReasonWaitingForRoom || h.By != nil {
+			t.Fatalf("hold: %+v", h)
+		}
+		for _, text := range []string{"48.0 GiB of RAM free at once", "9.0 GiB is free", "61.0 GiB more is file cache", a.ID} {
+			if !strings.Contains(h.Detail, text) {
+				t.Errorf("%q does not say %q", h.Detail, text)
+			}
+		}
+		m.othersCache = 0
+		f.until("it shares the card once the cache is gone", m.runsAny(b.ID))
+	})
 	t.Run("idle accelerator advice precedes CPU advice", func(t *testing.T) {
 		f := newFleet(t, unified, xpuHost, macGPU)
 		m := f.machine("unified-a")

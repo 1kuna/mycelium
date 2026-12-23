@@ -37,6 +37,14 @@ func (p *pass) place(j *job) {
 			at = later(at, u.on.end)
 		}
 		p.out.Reasons[v.ID] = p.reason(contract.ReasonUpstream, "", &at, v.Upstream)
+		if p.next(v) && v.Reason == nil && p.limit(v) == "" {
+			// Its turn comes in a moment. Nothing behind it takes the room first.
+			if c := p.best(slices.DeleteFunc(p.roomy(j), worse), nil); c.r != nil {
+				h := c.r.m.add(c.r, c.devs, p.now.Add(c.r.ready))
+				h.end, h.sure = p.endOf(h), p.hardEnd(h)
+				p.count(v, 1)
+			}
+		}
 		return
 	}
 	if limit := p.limit(v); limit != "" {
@@ -342,7 +350,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.stalls(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)

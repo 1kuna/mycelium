@@ -244,6 +244,42 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	}
 }
 
+// A worker that freed its file cache and still lacked room gets the job back
+// after a while, and the job loses nothing.
+func TestCacheNotFreedWaits(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	offer := func() *contract.Directive {
+		e.checkin("m1", "s1")
+		e.tick()
+		return find(e.checkin("m1", "s1"), contract.ActStart)
+	}
+	cause := contract.ErrLaunchRAM.Cause
+	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed its own file cache"
+	for _, wait := range []time.Duration{time.Minute, 2 * time.Minute} {
+		first := offer()
+		if first == nil {
+			t.Fatal("the route was not tried")
+		}
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &cause})
+		e.clock.Advance(wait - time.Second)
+		if early := offer(); early != nil {
+			t.Fatalf("tried again before %s", wait)
+		}
+		if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.Starts != 0 || got.InfrastructureRetries != 0 || got.Hold == nil ||
+			got.Hold.Code != contract.ReasonRetrying || !strings.Contains(got.Hold.Detail, cause.Reason) {
+			t.Fatalf("job %+v, hold %+v", got, got.Hold)
+		}
+		e.clock.Advance(time.Second)
+	}
+	if offer() == nil {
+		t.Fatal("the route stayed closed")
+	}
+}
+
 // A refused launch closes its route for a while, longer each time in a row.
 // A restarted worker is tried at once, and a launch that works starts afresh.
 func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
@@ -381,7 +417,7 @@ func TestRoomHoldLogsItsReadingOnce(t *testing.T) {
 		}
 		e.tick()
 	}
-	want := fmt.Sprintf("queue: job %s held for room on m1: RAM is short; free_bytes=%d reclaimable_bytes=0 reserve_bytes=%d room_bytes=%d pressure=true", j.ID, 30<<30, 4<<30, 26<<30)
+	want := fmt.Sprintf("queue: job %s held for room on m1: RAM is short; free_bytes=%d reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=%d room_bytes=%d pressure=true", j.ID, 30<<30, 4<<30, 26<<30)
 	if got := logged.String(); strings.Count(got, "held for room") != 1 || !strings.Contains(got, want) {
 		t.Fatalf("want one line %q, got:\n%s", want, got)
 	}
