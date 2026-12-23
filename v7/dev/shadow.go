@@ -116,6 +116,10 @@ func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDi
 func (s *shadow) write(line []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Days of differences fit in this, and it must never fill the queue's disk.
+	if at, err := os.Stat(s.path); err == nil && at.Size() > 64<<20 {
+		_ = os.Rename(s.path, s.path+".1")
+	}
 	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err == nil {
 		_, err = f.Write(line)

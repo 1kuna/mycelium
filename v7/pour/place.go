@@ -53,7 +53,7 @@ func (p *pass) place(j *job) {
 		}
 		return
 	}
-	routes := slices.DeleteFunc(p.routes(j), worse)
+	routes := slices.DeleteFunc(p.roomy(j), worse)
 	j.hope = contract.Unknown
 	best := p.best(routes, nil)
 	// Work that outranks everything also asks what it would get by making
@@ -89,16 +89,43 @@ func (p *pass) place(j *job) {
 	p.stuck[shape] = s
 }
 
-// makeDo starts waiting work in a form that is slower than its own, where
-// that still beats the wait. It comes after everything of the same tier that
-// runs as written, so a slow form never keeps a machine from work made for it.
+// roomy asks for the size j is said to need wherever some machine could hold
+// it, even if j has to wait for that room.
+func (p *pass) roomy(j *job) []*route {
+	routes := p.routes(j)
+	if !slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds }) {
+		return routes
+	}
+	routes = slices.DeleteFunc(routes, func(r *route) bool { return r.squeezed && !r.holds })
+	for i, r := range routes {
+		if r.squeezed {
+			full := *r
+			full.ram, full.card, full.squeezed = r.stated[0], r.stated[1], false
+			routes[i] = &full
+		}
+	}
+	return routes
+}
+
+// long says whether j's wait costs more than a failed try would: it has
+// waited, or still will, for longer than it runs.
+func (p *pass) long(j *job) bool {
+	run := p.lasts(j)
+	return p.now.Sub(j.v.Queued) > run || j.hope != contract.Unknown && j.hope-run > run
+}
+
+// makeDo starts waiting work in a form that is slower than its own, or after
+// a long wait in less room than it is said to need, where that still beats
+// the wait. It comes after everything of the same tier that runs as written,
+// so making do never keeps a machine from work made for it.
 func (p *pass) makeDo(tier []*job) {
 	tried := map[string]bool{}
 	for _, j := range tier {
 		if j.start != nil || !j.placed || !j.v.Ready || j.v.Reason != nil || p.limit(j.v) != "" || tried[j.shape()] || p.out.Reasons[j.v.ID].Code == contract.ReasonReleasing {
 			continue
 		}
-		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse }), nil)
+		long := p.long(j)
+		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
 			tried[j.shape()] = true
 			continue
@@ -198,8 +225,11 @@ func urgent(j *job) bool {
 // wants. But low work that starts over does so once: if every arrival could
 // send it back again it would never finish, and all of its time is lost.
 func (p *pass) atOnce(j *job, h *hold) bool {
-	if urgent(j) || h.a == nil || j.tier >= h.tier || j.v.Spare {
-		return urgent(j)
+	switch {
+	case urgent(j) || h.a != nil && h.a.Trial: // the trial's own job may have finished and gone
+		return true
+	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
+		return false
 	}
 	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Ref.Attempt <= 1 || h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
 }
@@ -298,6 +328,9 @@ func (c *choice) crowd() int {
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
 	m := r.m
+	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
+		return choice{}, false // it would still be draining when that work's room comes back
+	}
 	if m.tight || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
@@ -643,7 +676,7 @@ func carrying(h *hold, to choice) time.Duration {
 
 // elsewhere is the best place other than its own cards for h to run now.
 func (p *pass) elsewhere(h *hold) choice {
-	routes := p.routes(h.j)
+	routes := p.roomy(h.j)
 	if h.a != nil {
 		if h.a.CanMove == contract.MoveProgram { // a frozen program only carries on as what it was
 			routes = slices.DeleteFunc(routes, func(r *route) bool { return r.vi != h.a.Variant })
@@ -780,6 +813,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var best *claim
 	soonest := contract.Unknown
 	var near *contract.Reason
+	var there *route
 	var never []string
 	for _, r := range routes {
 		if r.never != "" {
@@ -802,12 +836,13 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		}
 		why := p.whyNot(r)
 		if near == nil || nearer(why, *near) {
-			near = &why
+			near, there = &why, r
 		}
 	}
 	p.prepare(j, routes, best)
 	if best == nil {
 		if near != nil {
+			there.m.wanted[there.width > 0] = true
 			return *near, nil
 		}
 		slices.Sort(never)

@@ -227,6 +227,9 @@ func newQueue(cfg Config) (*Queue, error) {
 }
 
 func queueImage(cfg Config) *Queue {
+	if cfg.Planner == nil {
+		cfg.Planner = plan.New()
+	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},

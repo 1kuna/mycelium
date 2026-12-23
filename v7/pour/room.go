@@ -27,6 +27,7 @@ type machine struct {
 	holds  []*hold
 	claims []*claim
 	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted map[bool]bool          // work waits for it that nobody can say when it fits
 	block  *contract.Reason       // nothing new may start here now
 	build  build
 	empty  int64 // RAM there would be with none of this work there
@@ -86,10 +87,23 @@ func by(t time.Time) gone {
 
 func leaving(h *hold) bool { return h.leaves }
 
+// serves says whether someone is waiting on h's work now. A job tried in less
+// room than it is said to need never runs beside it.
+func (h *hold) serves() bool {
+	class := ""
+	switch {
+	case h.a != nil:
+		class = h.a.Class
+	case h.j != nil:
+		class = h.j.v.Class
+	}
+	return class == "production" || class == "interactive"
+}
+
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, cores: float64(v.Inventory.LogicalCPUs)}
+	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: float64(v.Inventory.LogicalCPUs)}
 	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
 		m.cores = min(m.cores, v.Inventory.SliceCores)
 	}
@@ -351,7 +365,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			}
 			continue
 		}
-		if h.host || r.host {
+		if h.host || r.host || r.squeezed && h.serves() {
 			return nil, false
 		}
 		crowd++
@@ -453,6 +467,9 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		}
 	}
 	if peers > 0 {
+		if c.d.Platform == "xpu" && r.guessed {
+			return false // one that runs out of memory there can take the card down for all
+		}
 		ram := m.pools["ram"]
 		// A fault takes everything on the card with it, so sharing has to
 		// gain more than that loses. Production shares until a shared run has
@@ -482,15 +499,14 @@ func (r *route) sharesWell() bool {
 	return d.Solo == 0 || d.Shared == 0 || d.Shared < 2*d.Solo
 }
 
-// chooseCards prefers a pinned card, then one no bigger job is waiting for,
-// then the first to be free, then the least busy, then the tightest that fits.
+// chooseCards prefers a card no bigger job is waiting for, then the first to be free, then the least busy, then the tightest that fits.
 func (m *machine) chooseCards(r *route, g gone) []string {
 	type choice struct {
-		id          string
-		off, wanted bool
-		at          time.Time // when what is there now has gone
-		peers       int
-		free        int64
+		id     string
+		wanted bool
+		at     time.Time // when what is there now has gone
+		peers  int
+		free   int64
 	}
 	var fits []choice
 	for _, c := range r.cards {
@@ -502,14 +518,14 @@ func (m *machine) chooseCards(r *route, g gone) []string {
 					at = later(at, h.end)
 				}
 			}
-			fits = append(fits, choice{c.d.ID, r.j.v.PinDevice != "" && r.j.v.PinDevice != c.d.ID, wanted, at, m.peers(c, g), m.free(c.d.ID, g)})
+			fits = append(fits, choice{c.d.ID, wanted, at, m.peers(c, g), m.free(c.d.ID, g)})
 		}
 	}
 	if len(fits) < r.width {
 		return nil
 	}
 	slices.SortStableFunc(fits, func(a, b choice) int {
-		return cmp.Or(falseFirst(a.off, b.off), falseFirst(a.wanted, b.wanted), a.at.Compare(b.at), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
+		return cmp.Or(falseFirst(a.wanted, b.wanted), a.at.Compare(b.at), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
 	})
 	set := make([]string, 0, r.width)
 	var walk func(int) []string

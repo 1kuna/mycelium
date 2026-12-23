@@ -50,7 +50,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		return limit, false
 	}
 	// The grant's own sizes count, not what would be guessed for it now.
-	r.ram, r.cores, r.width, r.whole, r.rest, r.guessed = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole, false, false
+	r.ram, r.cores, r.width, r.whole, r.rest, r.guessed, r.squeezed = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole, false, false, false
 	r.cards = slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool { return !slices.Contains(st.Devices, c.d.ID) })
 	if len(r.cards) != r.width {
 		return "its GPU is gone", false
