@@ -2,6 +2,10 @@ package install
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -141,5 +146,40 @@ func TestLineForAnotherKindOfComputer(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) {
 			t.Errorf("%s: %v\n%s", kind, err, out)
 		}
+	}
+}
+
+// A hub that runs a signed release also hands out the kinds it isn't itself.
+func TestLineServesEveryKindInTheRelease(t *testing.T) {
+	q, srv, _, pin := lineServer(t)
+	program := []byte("the program for the other kind")
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(program) }))
+	t.Cleanup(publisher.Close)
+	other := map[bool]string{true: "arm64", false: "amd64"}[runtime.GOARCH == "amd64"]
+	sum := sha256.Sum256(program)
+	r := Release{Origin: publisher.URL,
+		CACert:   string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw})),
+		Manifest: Manifest{Artifacts: []Artifact{{OS: "linux", Arch: other, File: "f", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(program))}}}}
+	r.EnableTargets()
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.SetSetting(t.Context(), contract.SettingRelease, raw)
+	hc := &http.Client{Transport: contract.PinnedTransport(pin)}
+	get := func(path string) string {
+		resp, err := hc.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if script := get(RouteLine); !strings.Contains(script, "linux/"+other+") sum="+hex.EncodeToString(sum[:])) {
+		t.Fatalf("the script doesn't offer it:\n%s", script)
+	}
+	if got := get(RouteProgram + "?os=linux&arch=" + other); got != string(program) {
+		t.Fatalf("got %q", got)
 	}
 }

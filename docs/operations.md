@@ -94,13 +94,12 @@ On the hub, from a checkout of this repository:
 go build -o myce ./v7/cmd
 ```
 
-Find the hub's local network address (HUB_IP, for example from `ip -4 addr` or
-`ipconfig getifaddr en0`). Install the hub service on that address, so other
-machines can reach it. Add `--nas NAS_PATH` if there is a shared drive:
+Add `--nas NAS_PATH` if there is a shared drive. Other machines reach the hub on
+TCP port 7332, over TLS:
 
 ```sh
-./myce install queue --listen HUB_IP:7331 --dry-run
-./myce install queue --listen HUB_IP:7331
+./myce install queue --dry-run
+./myce install queue
 ```
 
 A new hub creates its own secret token and keeps it in
@@ -111,8 +110,8 @@ Both install commands act on the local machine. The dry run checks prerequisites
 and prints the installation plan. The worker measures its hardware, chassis and
 mounted NAS by itself. Afterwards,
 `myce status` lists anything wrong with this machine's services as `health:`
-lines. On Linux, run `sudo loginctl enable-linger USER` once, so
-the services keep running when that user is logged out.
+lines. On Linux, install keeps the services running when that user is logged
+out. Where that needs an administrator, it prints the command.
 
 Install takes only what it can't measure:
 
@@ -120,7 +119,7 @@ Install takes only what it can't measure:
 | --- | --- |
 | `--queue URL` | The queue's address, when it moved or can't be discovered. |
 | `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
-| `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
+| `--listen ADDR` (queue) | Where commands on the hub reach the queue, over plain HTTP. Default `127.0.0.1:7331`, which no other machine can reach. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
@@ -141,20 +140,29 @@ It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
 
-**Attach with a code.** With `myce` on the new Mac or Linux machine, run this there:
+**Attach it.** On the hub, or any machine that has joined, run:
 
 ```sh
 ./myce attach
 ```
 
-It finds the queue on the local network (elsewhere, pass
-`--queue HTTPS_JOINING_ORIGIN`), prints `myce attach CODE`, and waits. Run that
-line on the hub or a machine that has joined, and answer yes. The approval is the
-trust decision: an attached machine is a full member with its own credential, and
-the fleet token never leaves the hub. Neither side needs a signed release.
-`--storage-gb` sets how much disk it lends, and `--here` lends it only while the
-command runs. On Linux, jobs that bring Python packages need
-[bubblewrap](native-isolation.md).
+It prints one line. Paste that into a terminal on the new Mac or Linux machine.
+The line downloads `myce` from the hub over a connection that accepts only the
+hub's key, and checks its SHA-256. The first terminal then shows which computer is
+asking; answer yes. The approval is the trust decision: an attached machine is a
+full member with its own credential, and the fleet token never leaves the hub.
+Someone else who gets the line can only ask.
+
+The hub hands out its own program, and every kind in the approved signed release if
+it has one. For a kind it doesn't have, the line prints how to build `myce` there.
+With `myce` already on the new machine, `./myce attach` there finds the hub on the
+local network and prints a code to approve with `myce attach CODE`.
+
+Options go at the end of the line: `--storage-gb` sets how much disk the machine
+lends, and `--here` lends it only while the command runs. On Linux, jobs that bring
+Python packages need [bubblewrap](native-isolation.md). The hub must be reachable
+on TCP port 7332. If its address changes, attached machines on the same network
+find it again by its key.
 
 To take it back, run `./myce uninstall --role worker` on it. It finishes or moves
 its jobs and hands over any file that only it holds. For a machine that is gone or
@@ -162,7 +170,8 @@ that you no longer trust, run `myce detach NAME` on the hub: its credential stop
 working and its jobs run elsewhere. Without `--now`, both wait until files
 only that machine holds have been copied.
 
-**Option A: one pasted line.** On the hub, or any machine that has joined, run:
+**For a script: a ticket.** To add a machine without anyone answering, a hub with
+a signed release can print a line with a one-time ticket:
 
 ```sh
 ./myce invite
@@ -190,7 +199,7 @@ and has the switch.
 
 | | Mac (Apple silicon) | Windows 11 (x64) |
 | --- | --- | --- |
-| 1. Download | [Mycelium-macOS-arm64.zip](https://github.com/1kuna/mycelium/releases/latest/download/Mycelium-macOS-arm64.zip) | [Mycelium-Windows-amd64.msi](https://github.com/1kuna/mycelium/releases/latest/download/Mycelium-Windows-amd64.msi) |
+| 1. Download | `Mycelium-macOS-arm64.zip` from the newest "personal Mac app" on the [releases page](https://github.com/1kuna/mycelium/releases) | `Mycelium-Windows-amd64.msi` from the newest "Mycelium for Windows" on the [releases page](https://github.com/1kuna/mycelium/releases) |
 | 2. Install | Unzip, move Mycelium to Applications, open it | Run it. The MSI is unsigned, so SmartScreen asks: **More info**, **Run anyway**. Then **Finish** opens Mycelium |
 | 3. Get a code | `myce invite --app` on any fleet machine | The same |
 | 4. Join | Type the code, click **Join**, allow Local Network access | Type the code, click **Join fleet**. A PC without WSL2 also asks for approval and one restart, then carries on by itself |
@@ -210,7 +219,7 @@ the fixed NTFS drive with the most free space.
 
 After deploying a fleet release that changes the apps, publish both with
 `python3 scripts/release-personal-apps.py --version RELEASE --notary-profile PROFILE`.
-The links above always give the latest pair.
+They appear on the releases page as pre-releases.
 
 The code never carries the fleet token, pin or ticket. The app proves the code
 to the queue over the TLS connection it reaches, and the queue proves it back
@@ -218,7 +227,7 @@ before the app trusts that identity. A relay or lookalike queue can't
 complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
-**Option B: without a signed release.** Copy a `myce` binary for the new
+**By hand.** Copy a `myce` binary for the new
 machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
 private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o

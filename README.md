@@ -3,6 +3,15 @@
 **Turn the computers you already own into one big computer.** Hand Mycelium a
 job and it runs on whichever of your machines is free and has the right hardware.
 
+- **What it is:** one program, `myce`, that runs on your own Linux computers and
+  Apple Silicon Macs. One of them is the hub and keeps the list of jobs. There is
+  no account and no cloud service.
+- **Adding a computer:** run `myce attach` on one you have, paste the line it
+  prints on the new one, and say yes. It then takes jobs by itself.
+- **What it isn't:** it doesn't make one program use several computers at once
+  unless you split the work into jobs. Jobs run as your user, so run only code
+  you trust.
+
 ## Quick start
 
 Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
@@ -78,15 +87,48 @@ with one computer that stays on, in the folder where you built `myce`:
 The first two commands install the queue and a worker as background services
 that start by themselves. Once the worker has checked in, usually within
 seconds, `status` says `1 of 1 hyphae available` (a hypha is a machine that
-runs jobs), and the job prints `hello`. If macOS asks to let `myce` find devices on your local network, allow
-it. On Linux, run `sudo loginctl enable-linger $USER` once so the services keep
-running after you log out. To remove everything, run `./myce uninstall`, then
+runs jobs), and the job prints `hello`. On Linux they keep running after you log
+out; if this computer doesn't allow that, install prints the one command that
+does. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+### Add a computer
+
+On the hub, or any computer that is already in, run:
+
+```sh
+./myce attach
+```
+
+It prints one line. Paste it into a terminal on the new computer, on the same
+network:
+
+```text
+Paste this line into a terminal on the new computer:
+
+  curl -fsSk --pinnedpubkey 'sha256//…' https://192.0.2.10:7332/attach | sh -s 42318907
+
+Waiting for it. Ctrl-C stops.
+
+kestrel (linux/arm64, 8 CPUs, 16 GB)
+Attach it? [Y/n]
+```
+
+Say yes, and the new computer starts taking work. The line gets `myce` from your
+hub, not from the internet, and works only with your hub's key. The new computer
+needs `curl`, which Macs and most Linux systems have, and nothing else.
+
+Your hub hands out the program it runs itself, so this works between computers of
+the same kind (two Macs, or two Linux computers with the same type of processor).
+For another kind, the line prints how to build it there. A hub that runs a
+[signed release](docs/operations.md#deploy-a-v7-hotfix) hands out every kind in
+that release.
+
+To take a computer out, run `~/.local/bin/myce uninstall` on it, or
+`./myce detach NAME` on the hub if it is gone.
 
 Run `./myce watch` to see it live in a browser: every computer as one body, the
 work moving through it, and what happens when a computer joins or goes.
-
-To add more computers, follow [run it on two machines](docs/START-HERE.md#2-run-it-on-two-machines).
 
 ### Or let your coding agent do it
 

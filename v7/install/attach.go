@@ -765,7 +765,8 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	stayOn(ctx, stderr)
 	for _, d := range inv.Devices {
 		if d.Fault == "driver_unavailable" {
-			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", strings.ToUpper(d.Platform))
+			maker := map[string]string{"cuda": "Nvidia", "xpu": "Intel"}[d.Platform]
+			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", maker)
 			break
 		}
 	}
