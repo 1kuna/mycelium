@@ -264,6 +264,9 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		k.Frozen, k.Dirs, k.Features = *end.Frozen, v.Dirs(), features()
 		last.Free, err = putAway(v, dir, k)
 	case q.Typed:
+		if end.Why == "" && oomKills() > 0 { // whatever its program made of that, this guest was too small
+			end.Why = "ran out of memory on the machine it ran on"
+		}
 		var reads []body.Read
 		reads, opened, _, _ = v.Seen()
 		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, opened, sigsOf(reads), func(each func(body.Write, string) error) error {
