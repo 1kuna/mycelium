@@ -382,6 +382,8 @@ type Staged struct {
 	Bytes uint64            // fetched to this machine for it (cache misses)
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
+	// Models an ephemeral attempt read from the machine's cache, as REPO@REVISION.
+	SharedModels []string
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the

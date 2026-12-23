@@ -609,6 +609,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		findings = append(findings, err)
 	}
 	staged += st.Bytes
+	if len(st.SharedModels) > 0 {
+		w.lockRecord(a)
+		a.rec.SharedModels = st.SharedModels
+		err := w.writeRecordLocked(a, a.rec)
+		w.mu.Unlock()
+		if err != nil {
+			findings = append(findings, err)
+		}
+	}
 	staging := w.clock.Now().Sub(a.rec.Granted)
 	wd, ok := workdir(a.dirs.Work, l.Workdir)
 	if !ok {

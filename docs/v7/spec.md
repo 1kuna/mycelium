@@ -214,10 +214,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
-  source, shared inputs, model snapshots, outputs, checkpoints, scratch,
+  source, shared inputs, private or gated model snapshots, outputs, checkpoints, scratch,
   logs and any attempt-private environment or downloads.
   The worker may reuse a content-addressed environment and package downloads
-  when it verifies a pinned uv lock uses public PyPI or PyTorch packages.
+  when it verifies a pinned uv lock uses public PyPI or PyTorch packages,
+  and a model snapshot the hub offers to anyone.
   The command sees the shared cache read-only. Local dependencies, sources
   whose provenance the worker cannot verify, and extension environments
   that can run setup or checks stay private. The per-attempt
