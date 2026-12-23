@@ -82,7 +82,8 @@ func storedRow(j *Job) *Job {
 	return &row
 }
 
-func (t *Tx) decodeJob(data []byte) (*Job, error) {
+// DecodeJob reads a stored job, with the inputs it shares.
+func (t *Tx) DecodeJob(data []byte) (*Job, error) {
 	j := new(Job)
 	if err := json.Unmarshal(data, j); err != nil || j.Inputs == "" {
 		return j, err

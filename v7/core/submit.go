@@ -643,6 +643,13 @@ func splitFiles(files contract.FileManifest) (common contract.FileManifest, own 
 	return common, own
 }
 
+// inputsHeld reports whether j's live parent holds the files they share. It
+// also keeps them for retention when it finishes, so a fan-out names them
+// once and not once per piece.
+func inputsHeld(j, parent *store.Job) bool {
+	return j.Inputs != "" && parent != nil && !parent.State.Terminal() && parent.Inputs == j.Inputs
+}
+
 // stored is every file a spec names in the queue's store: its uploaded
 // files and each shared input kept there (no NAS path, a digest). All are
 // held, verified and indexed alike.
