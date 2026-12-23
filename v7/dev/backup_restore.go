@@ -35,6 +35,9 @@ func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Write
 	if err != nil {
 		return err
 	}
+	if err := checkNotMoved(member); err != nil {
+		return err
+	}
 	lock, err := os.OpenFile(filepath.Join(member, "restore.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -90,6 +93,17 @@ func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Write
 		return err
 	}
 	fmt.Fprintf(out, "Restored queue projection at sequence %d.\n", head.Sequence)
+	return nil
+}
+
+// checkNotMoved refuses to bring back a queue that moved to a plain database,
+// from its own folder or from beside the folder the move left.
+func checkNotMoved(member string) error {
+	for _, dir := range []string{member, filepath.Join(filepath.Dir(filepath.Clean(member)), moveEnded)} {
+		if _, err := os.Lstat(filepath.Join(dir, "moved.json")); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(fmt.Errorf("this queue moved to a plain database, as %s says: use that database, or restore its own backup", filepath.Join(dir, "moved.json")), err)
+		}
+	}
 	return nil
 }
 

@@ -679,36 +679,10 @@ func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **s
 			if err := read(v, key, &spec); err != nil {
 				return nil, err
 			}
-			for name, shared := range spec.SharedInputs {
-				if len(shared.Manifest) == 0 || pipelineResident(&j.Job) {
-					continue
-				}
-				var group uint64
-				for k := range shared.Manifest {
-					if _, err := fmt.Sscanf(k, "\x00%d", &group); err != nil {
-						return nil, paged.ErrCorrupt
-					}
-				}
-				var raw bytes.Buffer
-				key := paged.Key{Space: paged.SharedInput, Owner: j.SpecRef, Seq: group}
-				for {
-					r, err := v.Next(key)
-					if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
-						break
-					}
-					if err != nil {
-						return nil, err
-					}
-					if err := v.Copy(r.Key, &raw); err != nil {
-						return nil, err
-					}
-					key = r.Key
-				}
-				shared.Manifest = nil
-				if err := json.Unmarshal(raw.Bytes(), &shared.Manifest); err != nil {
+			if !pipelineResident(&j.Job) {
+				if err := expandShared(v, j.SpecRef, spec.SharedInputs); err != nil {
 					return nil, err
 				}
-				spec.SharedInputs[name] = shared
 			}
 		}
 		if j.PieceNumber != 0 && j.SpecRef < 1<<63 {
@@ -724,6 +698,42 @@ func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **s
 		j.Spec = spec
 	}
 	return j, nil
+}
+
+// expandShared replaces each marker with the shared manifest it names.
+func expandShared(v *paged.View, owner uint64, inputs map[string]contract.SharedInput) error {
+	for name, shared := range inputs {
+		if len(shared.Manifest) == 0 {
+			continue
+		}
+		var group uint64
+		for k := range shared.Manifest {
+			if _, err := fmt.Sscanf(k, "\x00%d", &group); err != nil {
+				return paged.ErrCorrupt
+			}
+		}
+		var raw bytes.Buffer
+		key := paged.Key{Space: paged.SharedInput, Owner: owner, Seq: group}
+		for {
+			r, err := v.Next(key)
+			if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if err := v.Copy(r.Key, &raw); err != nil {
+				return err
+			}
+			key = r.Key
+		}
+		shared.Manifest = nil
+		if err := json.Unmarshal(raw.Bytes(), &shared.Manifest); err != nil {
+			return err
+		}
+		inputs[name] = shared
+	}
+	return nil
 }
 
 type readManifest func(paged.Key) (contract.FileManifest, error)

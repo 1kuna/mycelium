@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/quietsql"
@@ -301,6 +302,51 @@ func OpenWriter(dir string, limits Limits, seal Root) (*Store, error) {
 		return nil, errors.Join(ErrBase, s.Close())
 	}
 	return s, nil
+}
+
+// EndWriter closes this projection to every queue binary, older releases
+// included, and records the queue that continues it. Its records stay
+// readable. It refuses if anything was committed after the root at.
+func (s *Store) EndWriter(ctx context.Context, at Root, next string) error {
+	return s.Freeze(ctx, func(v *View, check func() error) error {
+		if v.Root() != at {
+			return ErrBase
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		done, err := s.db.ExecContext(ctx, "UPDATE writer SET custody=? WHERE id=1", endedWriter+next)
+		if err != nil {
+			return err
+		}
+		if n, err := done.RowsAffected(); err != nil || n != 1 || next == "" {
+			return errors.Join(ErrBase, err)
+		}
+		return nil
+	})
+}
+
+const endedWriter = "ended:" // never the custody of a file
+
+// WriterEnded names the queue that continues an ended projection, or
+// nothing while it can still be served.
+func WriterEnded(dir string) (string, error) {
+	path, err := filepath.Abs(filepath.Join(dir, "projection.db"))
+	if err != nil {
+		return "", err
+	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)"}
+	db := quietsql.Open(dsn.String())
+	defer db.Close()
+	var custody string
+	if err := db.QueryRow("SELECT custody FROM writer WHERE id=1").Scan(&custody); err != nil {
+		return "", err
+	}
+	next, ended := strings.CutPrefix(custody, endedWriter)
+	if !ended {
+		return "", nil
+	}
+	return next, nil
 }
 
 // FollowsWriterSeal checks the position rules of a retired single writer.
