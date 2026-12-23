@@ -690,7 +690,7 @@ func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 
 func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]uint64) uint64 {
 	if r.IsolatedImage() {
-		// The verified copy and the preallocated volume coexist at publication.
+		// The verified copy and the build volume coexist at publication.
 		staged := r.IsolatedStagingBytes(staging[r.Key])
 		return max(scratch, AddBytes(staged, staged))
 	}

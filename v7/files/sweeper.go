@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -246,15 +247,6 @@ func Refused(sweep contract.Sweeper) uint64 {
 	return 0
 }
 
-// AdmissionRoom is the space available to this write when admitted, including
-// its own reservation. A retry must still obtain a new hold.
-func AdmissionRoom(hold contract.DiskReservation, fallback uint64) uint64 {
-	if h, ok := hold.(*heldDiskReservation); ok {
-		return h.reservation.admissionRoom
-	}
-	return fallback
-}
-
 type heldDiskReservation struct {
 	sweep       *sweeper
 	volume      string
@@ -310,6 +302,37 @@ func Grow(ctx context.Context, hold contract.DiskReservation, more map[string]ui
 	h.reservation.receipt.Remaining += extra.receipt.Remaining
 	h.reservation.receipt.Peak += extra.receipt.Remaining
 	return nil
+}
+
+// Attainable is about the largest reservation hold's volume could give once
+// hold is released and every entry that no work is using or waiting for is
+// evicted.
+func Attainable(hold contract.DiskReservation) uint64 {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return math.MaxUint64
+	}
+	s := h.sweep
+	s.mu.RLock()
+	owners, needed := s.owners, s.needed
+	s.mu.RUnlock()
+	var idle uint64
+	for _, c := range s.count(owners) {
+		if c.entry.InUse || protectedEntry(needed, c.entry) {
+			continue
+		}
+		if dev, err := device(c.entry.Volume); err == nil && dev == h.device {
+			idle = contract.AddBytes(idle, c.entry.Bytes)
+		}
+	}
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	free, total, err := s.disk(existing(h.volume))
+	if err != nil {
+		return 0
+	}
+	room, _, _ := s.roomLocked(h.device, free, total)
+	return room - min(room, s.pendingLocked(h.device)) + h.reservation.receipt.Peak + idle
 }
 
 func (h *heldDiskReservation) Finish() {
@@ -440,7 +463,6 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 				s.reserved[dev] = make(map[*diskReservation]struct{})
 			}
 			s.nextWrite++
-			reserve.admissionRoom = refusal.room
 			reserve.receipt.ID = s.nextWrite
 			s.reserved[dev][reserve] = struct{}{}
 		}
@@ -533,11 +555,11 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 			permit = guard(ctx, pairs)
 		}
 		ok, err := evict(c, func(c candidate) (bool, error) {
+			s.mu.RLock()
+			protected := protectedEntry(s.needed, c.entry)
+			first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
+			s.mu.RUnlock()
 			if guard == nil {
-				s.mu.RLock()
-				protected := protectedEntry(s.needed, c.entry)
-				first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
-				s.mu.RUnlock()
 				if first {
 					production = append(production, c)
 					return false, nil
@@ -556,7 +578,11 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 					return removeUnchanged(c)
 				})
 			}
-			if !removed {
+			switch {
+			case removed:
+			case first:
+				production = append(production, c)
+			default:
 				held = append(held, c)
 			}
 			return removed, err
@@ -566,7 +592,10 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		}
 	}
 	if mode == sweepWrite {
-		for _, c := range append(held, production...) {
+		if spare, _ := ctx.Value(spareKey{}).(bool); !spare {
+			held = append(held, production...)
+		}
+		for _, c := range held {
 			if err := ctx.Err(); err != nil {
 				return dev, err
 			}
