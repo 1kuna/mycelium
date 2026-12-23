@@ -257,7 +257,7 @@ func (d *attachDesk) release(ctx context.Context, id string) error {
 		if m.ID != id {
 			continue
 		}
-		if err := d.q.Sleep(ctx, contract.SleepNotice{Machine: id, Session: m.Session}); err != nil && !errors.Is(err, contract.ErrStale) {
+		if err := d.q.Sleep(ctx, contract.SleepNotice{Machine: id, Session: m.Session, Gone: true}); err != nil && !errors.Is(err, contract.ErrStale) {
 			return err
 		}
 		if _, err := d.q.Leave(ctx, id, true); err != nil {

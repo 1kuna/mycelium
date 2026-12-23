@@ -1564,6 +1564,9 @@ func (q decision) sleep(n contract.SleepNotice) error {
 				}
 				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil, nil)
 			}
+			if n.Gone && a.Machine == n.Machine {
+				q.releaseAttempt(w, w.attempt(id), nil)
+			}
 		}
 		return nil
 	})

@@ -411,6 +411,27 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("a cancel does not wait for a machine that is gone", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("cancelled"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1", Gone: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateQueued || custodyHeld(e, original) {
+			t.Fatalf("its job is %s, reservation held: %t", got.State, custodyHeld(e, original))
+		}
+		if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateCancelled {
+			t.Fatalf("cancelled job is %s", got.State)
+		}
+	})
+
 	t.Run("a machine returns at once for work its first reading opens", func(t *testing.T) {
 		e := newEnv(t)
 		send := func(cpus float64) time.Duration {
