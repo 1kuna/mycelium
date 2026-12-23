@@ -475,6 +475,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "it asks for a platform this form does not use", ""
 	case lane.From != "" && j.Class == "production":
 		return "production needs its tools on the machine itself", ""
+	case lane.From != "" && j.NoGuest != "":
+		return "a guest can't run it: " + j.NoGuest, ""
 	case v.Form != nil && v.Form.Check && j.Class == "production":
 		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):

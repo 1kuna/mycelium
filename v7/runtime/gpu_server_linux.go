@@ -208,7 +208,9 @@ func (r *Runner) takeGPUServer(ctx context.Context) (*gpuServer, error) {
 		var without, trying bool
 		g.set(func() {
 			s, g.spare = g.spare, nil
-			g.trying = g.trying || s != nil // the next one starts at once
+			if s != nil { // the next one starts at once
+				g.trying, g.since = true, time.Time{}
+			}
 			without, trying = broken(), g.trying
 		})
 		switch {
@@ -232,6 +234,7 @@ func (r *Runner) giveBackGPUServer(s *gpuServer) {
 	g.set(func() {
 		if g.kept && g.spare == nil {
 			g.spare, s = s, nil
+			g.failed, g.since = nil, time.Time{}
 		}
 	})
 	s.end()

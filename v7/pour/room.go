@@ -749,6 +749,11 @@ func (m *machine) noServer(r *route) bool {
 	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
+// fails says whether that has lasted.
+func (m *machine) fails(now time.Time, r *route) bool {
+	return m.noSpare && now.Sub(m.failing) >= serverTries && m.noServer(r)
+}
+
 // bare is the RAM that is free without freeing any cache.
 func (m *machine) bare() int64 {
 	ram := m.pools["ram"]
