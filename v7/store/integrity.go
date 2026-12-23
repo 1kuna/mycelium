@@ -195,9 +195,9 @@ func (d *DB) checkOpened(ctx context.Context) (suspect bool, err error) {
 func (d *DB) verify(ctx context.Context) {
 	defer d.background.Done()
 	defer localfs.BackgroundIO()()
-	start := time.Now()
+	start := d.clock.Now()
 	if err := d.Verify(ctx); err == nil {
-		log.Printf("queue: checked the whole database in %s", time.Since(start).Round(time.Millisecond))
+		log.Printf("queue: checked the whole database in %s", d.clock.Now().Sub(start).Round(time.Millisecond))
 	} else if ctx.Err() == nil {
 		log.Printf("queue: checking the whole database: %v", err)
 	}
