@@ -329,8 +329,10 @@ Running attempts keep running. The command performs these steps in order.
    check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
-   to 30 minutes for both. A failed or missing job, or a change of checkout,
-   stops publication. Rerun a failed job on GitHub, then rerun the deploy.
+   to 30 minutes for the run to appear, then until it ends. A failed or missing
+   job, or a change of checkout, stops publication. Rerun a failed job on
+   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
+   that commit.
 5. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned

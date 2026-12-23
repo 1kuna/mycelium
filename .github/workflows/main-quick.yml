@@ -27,8 +27,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Each main commit keeps its own run: deploys read that commit's evidence.
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # A newer pull request commit replaces its running checks. Main finishes the
+  # run it started and keeps only the newest commit waiting, so a commit in
+  # between gets no run and can't be deployed.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -123,7 +125,8 @@ jobs:
             'v7/cmd/*windows*' .github/workflows/main-quick.yml ':!*_test.go' ':!*_darwin.go')
           msi=', "msi"'
           if [[ $GITHUB_EVENT_NAME == push ]]; then git fetch --quiet --depth=1 origin "$BASE" || :; fi
-          # A base that can't be read counts as a change.
+          # A base that can't be read counts as a change. If main skips the run
+          # of an installer change, that change's pull request tested it.
           if [[ -n $BASE ]] && git diff --quiet "$BASE" HEAD -- "${installer[@]}"; then msi=; fi
           echo "checks=[\"runtime\", \"commands\", \"storage\"$msi]" | tee -a "$GITHUB_OUTPUT"
       - if: github.event_name == 'pull_request'
@@ -246,10 +249,10 @@ jobs:
           bash scripts/gate-checks.sh release $packages
 
   # The largest supported jobs. Their limits are the same on every platform.
+  # Main runs them before every deploy, so pull requests don't.
   release-envelope:
     name: release-envelope-${{ matrix.name }}
-    needs: affected
-    if: github.event_name != 'pull_request' || contains(needs.affected.outputs.shards, 'v7/core')
+    if: github.repository == '1kuna/mycelium' && github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
