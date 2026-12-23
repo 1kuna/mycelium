@@ -209,10 +209,10 @@ type worker struct {
 	reportFreshMemory bool   // the last check-in needs a newer memory reading
 	reportFreshHost   bool   // the last check-in went out during a full sample
 	probeGeneration   uint64 // changes invalidate a probe in flight
+	setupsSampled     int    // launches in setup when the last full sample was taken
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
-	setupsSampled     int // launches in setup when the last full sample was taken
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -1604,8 +1604,9 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
-		w.sample, w.setupsSampled = s, w.setupUsedLocked()
+		w.sample = s
 		w.diskFailed = false
+		w.setupsSampled = w.setupUsedLocked()
 		if w.awaitingHost || w.reportFreshHost {
 			w.awaitingHost, w.reportFreshHost = false, false
 			w.poke()
