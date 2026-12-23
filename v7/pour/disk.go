@@ -80,9 +80,9 @@ func newDisk(m *contract.MachineView) disk {
 // there, and private is what that attempt has reserved so far.
 func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) writes {
 	d := j.PrivateDisk
-	growth := contract.AddBytes(max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch), contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	growth := d.Writes(*v)
 	if a != nil && !a.Launching {
-		return writes{state: growth}
+		return writes{state: growth - min(private, growth)}
 	}
 	alone := isPrivate(j, v)
 	w := writes{shared: map[string]uint64{}}
@@ -116,7 +116,8 @@ func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView,
 	for i := range v.SidecarEnvironments {
 		recipe(&v.SidecarEnvironments[i])
 	}
-	w.state = contract.AddBytes(w.state-min(private, w.state), growth)
+	w.state = contract.AddBytes(w.state, growth)
+	w.state -= min(private, w.state)
 	return w
 }
 

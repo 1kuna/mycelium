@@ -520,6 +520,7 @@ type CheckinReply struct {
 	NeededVersion string            `json:"needed_version,omitempty"` // names Needed, which is left out when the worker already has it
 	Prefetch      string            `json:"prefetch,omitempty"`       // a waiting job expected here: stage its inputs now (#3378)
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"`      // volume ID -> room wanted in the storage reservation
+	KeepDisk      map[string]uint64 `json:"keep_disk,omitempty"`      // volume ID -> room that other writes leave for waiting production once there is as much
 	Tools         []string          `json:"tools,omitempty"`          // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// QueueRelease is the release the answering queue runs. QueueReplaced: its
@@ -548,6 +549,7 @@ type WorkerDetails struct {
 	Session             string             `json:"session"`
 	Ledger              string             `json:"ledger"`
 	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
+	KeepDisk            map[string]uint64  `json:"keep_disk,omitempty"`
 	Tools               []string           `json:"tools,omitempty"`
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
@@ -869,8 +871,9 @@ type Launch struct {
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
-	Threads          int                      `json:"threads,omitempty"` // what its command is told to run; 0: its cores
-	Expected         map[string]uint64        `json:"expected"`          // pool -> E; the worker's own stop rule uses it
+	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
+	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
+	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`

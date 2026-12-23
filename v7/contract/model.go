@@ -1421,6 +1421,12 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 	return r.StagingEstimate
 }
 
+// Writes is what an attempt's own command may put on disk beside its inputs and
+// environment. Its worker holds that much until the command ends.
+func (d DiskNeeds) Writes(v Variant) uint64 {
+	return AddBytes(max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes), AddBytes(d.OutputBytes, d.CheckpointBytes))
+}
+
 // DiskDemand includes the cold build and staging peak on hosts that own
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
@@ -1432,10 +1438,8 @@ func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool)
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
-	need := max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes)
+	need := d.Writes(v)
 	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
-	add(d.OutputBytes)
-	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
 		target := v.isolatedBuildTarget(m.Inventory, legacy)
@@ -1658,6 +1662,7 @@ type Plan struct {
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
+	KeepDisk   map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> what waiting production adds there, beside all other writes
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 	Yields     map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
@@ -1904,4 +1909,15 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// KeepRoom records what a waiting production job adds to a worker's volume.
+func (p *Plan) KeepRoom(machine, volume string, bytes uint64) {
+	if p.KeepDisk == nil {
+		p.KeepDisk = map[string]map[string]uint64{}
+	}
+	if p.KeepDisk[machine] == nil {
+		p.KeepDisk[machine] = map[string]uint64{}
+	}
+	p.KeepDisk[machine][volume] = max(p.KeepDisk[machine][volume], bytes)
 }

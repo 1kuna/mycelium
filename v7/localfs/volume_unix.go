@@ -87,3 +87,8 @@ func Writable(dir string) error {
 	}
 	return nil
 }
+
+// Allocated is the disk a file occupies, which can be less than its length.
+func Allocated(info os.FileInfo) uint64 {
+	return uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
+}

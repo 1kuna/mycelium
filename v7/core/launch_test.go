@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -779,33 +780,10 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 	const gib = 1 << 30
 	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
-			e := newEnv(t)
-			e.cfg.Planner = planner
-			e.reopen()
-			root := t.TempDir()
-			id, err := localfs.Volume(root)
-			must(t, err)
-			store, sweep := &storeEntries{}, files.NewSweeper(8*gib)
+			e, sweep, root, start := ledgerQueue(t, planner)
+			store := &storeEntries{}
 			sweep.Register(store)
-			must(t, sweep.Trim(e.ctx, root, false))
 			reserve := func() error { return files.CheckHeadroom(e.ctx, sweep, root, 3*gib) }
-			sample := func() contract.Sample {
-				now := e.clock.Now()
-				return contract.Sample{At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
-					Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}
-			}
-			start := func(reports ...contract.AttemptReport) *contract.Directive {
-				t.Helper()
-				e.clock.Advance(time.Minute)
-				inv := inventory
-				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Sample: sample(), Attempts: reports})
-				must(t, err)
-				for _, need := range r.DiskNeed {
-					_ = files.CheckHeadroom(e.ctx, sweep, root, need) // the worker's maintenance pass
-				}
-				e.tick()
-				return find(r, contract.ActStart)
-			}
 			start()
 			s := spec("x")
 			s.Disk = &contract.DiskNeeds{MinScratchBytes: 2 * gib}
@@ -823,8 +801,7 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 			if !errors.Is(refusal, files.ErrNoRoom) {
 				t.Fatal(refusal)
 			}
-			retry := sample().DiskRetry("")
-			retry.Need = files.RefusedNeed(refusal)
+			retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
 			reports := []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
 				Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
 			for minute := range 60 {
@@ -843,6 +820,118 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 				}
 			}
 			t.Fatal("still waiting for room its worker could free")
+		})
+	}
+}
+
+// ledgerQueue is a queue whose one worker, m1, lends 8 GiB from a real disk
+// ledger. checkin reports a minute later and does what the reply asks of it.
+func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract.Sweeper, root string, checkin func(...contract.AttemptReport) *contract.Directive) {
+	const gib = 1 << 30
+	e = newEnv(t)
+	e.cfg.Planner = planner
+	e.reopen()
+	root = t.TempDir()
+	id, err := localfs.Volume(root)
+	must(t, err)
+	sweep = files.NewSweeper(8 * gib)
+	must(t, sweep.Trim(e.ctx, root, false))
+	return e, sweep, root, func(reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		e.clock.Advance(time.Minute)
+		now, inv := e.clock.Now(), inventory
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Sample: contract.Sample{
+			At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
+			Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}})
+		must(t, err)
+		for _, need := range r.DiskNeed {
+			_ = files.CheckHeadroom(e.ctx, sweep, root, need) // the worker's maintenance pass
+		}
+		files.Keep(sweep, map[string]uint64{root: r.KeepDisk[id]})
+		e.tick()
+		return find(r, contract.ActStart)
+	}
+}
+
+// A running job's hold and its declaration are the same disk.
+func TestHeldDiskCountsOnce(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			submit := func(size uint64) {
+				s := spec("x")
+				s.Disk = &contract.DiskNeeds{MinScratchBytes: size}
+				e.submit(s)
+				e.tick()
+			}
+			submit(5 * gib)
+			first := checkin()
+			if first == nil {
+				t.Fatal("no first launch")
+			}
+			hold, err := sweep.Need(files.WithWriteOwner(e.ctx, first.Ref), root, first.Launch.DiskBytes)
+			must(t, err)
+			defer hold.Release()
+			at := e.clock.Now()
+			running := contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &at}
+			checkin(running)
+			submit(3 * gib)
+			for range 3 {
+				if checkin(running) != nil {
+					return
+				}
+			}
+			t.Fatal("the first job's disk counts twice against the second")
+		})
+	}
+}
+
+// A job's disk goes to the production job that waits for it, not to a build
+// that is growing there (#3966).
+func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			running, err := sweep.Need(e.ctx, root, 5*gib)
+			must(t, err)
+			path := filepath.Join(root, "build")
+			build, err := sweep.Reserve(files.WithSpare(e.ctx), contract.DiskWrite{Path: path, Bytes: gib})
+			must(t, err)
+			grow := func(bytes uint64) error {
+				return files.Grow(files.WithSpare(e.ctx), build, map[string]uint64{path: bytes})
+			}
+			checkin()
+			s := spec("x")
+			s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: 6 * gib}
+			e.submit(s)
+			e.tick()
+			for range 2 {
+				if checkin() != nil {
+					t.Fatal("started without its disk")
+				}
+			}
+			running.Release()
+			for range 5 {
+				if err := grow(2 * gib); !errors.Is(err, files.ErrNoRoom) {
+					t.Fatalf("the build took production's disk: %v", err)
+				}
+				if start := checkin(); start != nil {
+					if start.Launch.DiskBytes != 6*gib {
+						t.Fatalf("launch holds %d bytes", start.Launch.DiskBytes)
+					}
+					hold, err := sweep.Need(e.ctx, root, start.Launch.DiskBytes)
+					must(t, err)
+					hold.Release()
+					must(t, grow(2*gib)) // nobody waits any more
+					return
+				}
+			}
+			t.Fatal("production never started")
 		})
 	}
 }

@@ -38,6 +38,8 @@ type sweeper struct {
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
 
+	keep map[uint64]uint64 // device -> room for waiting production, protected by spaceMu
+
 	demandBytes uint64 // non-evictable worker demand index and verified prefix, protected by spaceMu
 
 	learnMu sync.Mutex
@@ -339,6 +341,61 @@ func Charge(hold contract.DiskReservation, bytes uint64) {
 	}
 }
 
+// Keep names the room waiting production needs on the volumes of these paths.
+// Once a volume has that much, production is about to start there, and writes
+// it doesn't wait for leave it alone.
+func Keep(sweep contract.Sweeper, room map[string]uint64) {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return
+	}
+	keep := make(map[uint64]uint64, len(room))
+	for path, bytes := range room {
+		if dev, err := device(path); err == nil {
+			keep[dev] = max(keep[dev], bytes)
+		}
+	}
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	s.keep = keep
+}
+
+// Resume restores the hold of a writer that outlived the worker, whether or not
+// its volume still has the room: it was promised before.
+func Resume(ctx context.Context, sweep contract.Sweeper, path string, bytes uint64) (contract.DiskReservation, error) {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return sweep.Need(ctx, path, bytes)
+	}
+	dev, err := device(path)
+	if err != nil {
+		return nil, err
+	}
+	reservation := &diskReservation{receipt: contract.PendingWrite{Peak: bytes, Remaining: bytes}}
+	reservation.receipt.Owner, _ = ctx.Value(attemptKey{}).(contract.AttemptRef)
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	s.nextWrite++
+	reservation.receipt.ID = s.nextWrite
+	if s.reserved[dev] == nil {
+		s.reserved[dev] = make(map[*diskReservation]struct{})
+	}
+	s.reserved[dev][reservation] = struct{}{}
+	return &heldDiskReservation{sweep: s, volume: path, device: dev, reservation: reservation}, nil
+}
+
+// Settle records how much of a hold is on disk now. A writer that deletes what
+// it wrote gets that room back.
+func Settle(hold contract.DiskReservation, written uint64) {
+	if h, ok := hold.(*heldDiskReservation); ok {
+		h.sweep.spaceMu.Lock()
+		defer h.sweep.spaceMu.Unlock()
+		if !h.reservation.finished {
+			h.reservation.receipt.Remaining = h.reservation.receipt.Peak - min(h.reservation.receipt.Peak, written)
+		}
+	}
+}
+
 // Carve turns pending bytes of a hold into a reservation of their own, for the
 // cache entry ctx names. Nothing else can take the room in between. It returns
 // nil for a hold that answers to no reservation.
@@ -499,6 +556,8 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		bytes = reserve.receipt.Remaining
 	}
 	refusal := noWriteRoom{path: path, need: bytes}
+	spare, _ := ctx.Value(spareKey{}).(bool)
+	spare = spare || mode == sweepAhead
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {
@@ -521,6 +580,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		room, _, over := s.roomLocked(dev, free, total)
 		pending := s.pendingLocked(dev)
 		refusal.room = room - min(room, pending)
+		if keep := s.keep[dev]; spare && refusal.room >= keep {
+			refusal.room -= keep
+		}
 		if mode == sweepAll || over || pending > room || bytes > refusal.room ||
 			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
 			return false, s.shortOfBudgetLocked(dev, bytes), nil
@@ -662,7 +724,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		}
 	}
 	if mode == sweepWrite {
-		if spare, _ := ctx.Value(spareKey{}).(bool); !spare {
+		if !spare {
 			held = append(held, production...)
 		}
 		for _, c := range held {

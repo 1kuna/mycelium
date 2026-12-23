@@ -40,6 +40,7 @@ type record struct {
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
 	Staged                uint64                    `json:"staged_bytes"`
+	DiskBase              uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
 	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
 	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
 	DeleteTree            bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
@@ -675,6 +676,7 @@ func (w *worker) recover(ctx context.Context) error {
 					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
 				}
 			}
+			w.resumePromise(a)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.

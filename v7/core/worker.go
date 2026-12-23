@@ -562,6 +562,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	if reply.PrepareKey != "" || building {
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}
+	reply.KeepDisk = q.plan.KeepDisk[c.Machine]
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
 	for _, vol := range c.Sample.Disk {
 		want, wanted := scratch, waiting
@@ -1745,7 +1746,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000,
+		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil

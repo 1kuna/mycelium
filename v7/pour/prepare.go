@@ -150,9 +150,13 @@ func (p *pass) replaces(j *job, r *route) string {
 func (p *pass) wantDisk(r *route) {
 	id := r.m.v.ID
 	for name, v := range r.m.disk.vols {
-		need := contract.AddBytes(v.spent, r.m.disk.added(r.writes, name))
+		adds := r.m.disk.added(r.writes, name)
+		need := contract.AddBytes(v.spent, adds)
 		if need <= v.free && !v.unsettled {
 			continue
+		}
+		if r.j.v.Class == "production" {
+			p.out.KeepRoom(id, name, adds)
 		}
 		if p.out.VolumeNeed == nil {
 			p.out.VolumeNeed = map[string]map[string]uint64{}
