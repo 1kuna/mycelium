@@ -271,7 +271,9 @@ func TestPlacement(t *testing.T) {
 		holder := f.join(cpuBox, "holder")
 		holder.cached = []string{contract.SharedInputKey(corpus)}
 		f.step()
-		first, second := f.submit(spec()), f.submit(spec())
+		first := f.submit(spec())
+		f.clock.Advance(time.Millisecond) // jobs from one instant have no first
+		second := f.submit(spec())
 		f.until("the first starts", func() bool { return holder.runs(first.ID) || far.runs(first.ID) })
 		if !holder.runs(first.ID) {
 			t.Fatal("the first job fetched 600 GiB while the holder was free")
