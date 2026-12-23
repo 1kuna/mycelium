@@ -166,29 +166,35 @@ func pagedCell(v *paged.View, table string, row int64, col int) (any, error) {
 	return nil, nil
 }
 
-// finish carries the counters and checks that every row arrived.
-func (m *Import) finish(v *paged.View) error {
-	seq := int64(v.Root().Sequence)
+// pagedCounters reads the sequence a queue continues from, and the last row
+// number each append-only table gave out.
+func pagedCounters(v *paged.View) (seq int64, last map[string]int64, err error) {
+	seq, last = int64(v.Root().Sequence), map[string]int64{}
 	if err := eachRow(v, "meta", func(row int64) error {
-		cells, err := m.cells(v, "meta", row)
+		cells, err := pagedCells(v, "meta", row)
 		if err == nil && cells[1] == "seq" {
 			seq = max(seq, cells[2].(int64))
 		}
 		return err
 	}); err != nil {
-		return err
+		return 0, nil, err
 	}
-	if _, err := m.tx.Exec("INSERT INTO meta(key,value) VALUES('seq',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", seq); err != nil {
-		return err
-	}
-	last := map[string]int64{}
-	if err := eachRow(v, "sqlite_sequence", func(row int64) error {
-		cells, err := m.cells(v, "sqlite_sequence", row)
+	return seq, last, eachRow(v, "sqlite_sequence", func(row int64) error {
+		cells, err := pagedCells(v, "sqlite_sequence", row)
 		if err == nil {
 			last[cells[1].(string)] = cells[2].(int64)
 		}
 		return err
-	}); err != nil {
+	})
+}
+
+// finish carries the counters and checks that every row arrived.
+func (m *Import) finish(v *paged.View) error {
+	seq, last, err := pagedCounters(v)
+	if err != nil {
+		return err
+	}
+	if _, err := m.tx.Exec("INSERT INTO meta(key,value) VALUES('seq',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", seq); err != nil {
 		return err
 	}
 	for table := range appended {
@@ -218,7 +224,7 @@ func (m *Import) finish(v *paged.View) error {
 	return nil
 }
 
-func (m *Import) cells(v *paged.View, table string, row int64) (out []any, err error) {
+func pagedCells(v *paged.View, table string, row int64) (out []any, err error) {
 	for i := range sourceColumns(table) {
 		value, err := pagedCell(v, table, row, i)
 		if err != nil {

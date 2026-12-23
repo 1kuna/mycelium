@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
 )
 
@@ -41,14 +42,15 @@ func (d *DB) identify() error {
 	return err
 }
 
-// ReadID reads the number of the closed queue database at path.
-func ReadID(path string) (id uint64, err error) {
+// ReadMoved reads the number of the closed queue database at path, and the
+// move recorded in it, if any.
+func ReadMoved(path string) (id uint64, move []byte, err error) {
 	path, err = sqlitePath(path)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	db := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
 	defer db.Close()
-	err = db.QueryRow("SELECT value FROM meta WHERE key='queue'").Scan(&id)
-	return id, err
+	err = db.QueryRow("SELECT value,(SELECT data FROM "+Settings+" WHERE id=?) FROM meta WHERE key='queue'", contract.SettingQueueMove).Scan(&id, &move)
+	return id, move, err
 }

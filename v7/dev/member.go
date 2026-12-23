@@ -80,6 +80,11 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, err
 	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), moveEnded)); err == nil {
+		if err := checkNotMoved(dir); err != nil {
+			return nil, err
+		}
+	}
 	n.cluster = &contract.QueueCluster{Cluster: file.Identity.Cluster, SealKey: file.SealKey}
 	if !n.cluster.Valid() {
 		return nil, shared.ErrInvalidBootstrap

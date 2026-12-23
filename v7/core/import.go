@@ -19,9 +19,14 @@ import (
 // opens only once a signed move is stored in it.
 func ImportPaged(ctx context.Context, path string, clock contract.Clock, v *paged.View) error {
 	return store.ImportPaged(ctx, path, clock, v, func(to *store.Import) error {
-		m := pagedImport{v: v, to: to, jobs: map[string]bool{}, ends: map[int64]int64{}, seen: map[string]store.File{}}
+		m := newPagedImport(v)
+		m.to = to
 		return m.run(ctx)
 	})
+}
+
+func newPagedImport(v *paged.View) *pagedImport {
+	return &pagedImport{v: v, jobs: map[string]bool{}, ends: map[int64]int64{}, seen: map[string]store.File{}}
 }
 
 type pagedImport struct {
@@ -88,18 +93,7 @@ func (m *pagedImport) run(ctx context.Context) error {
 // keeps skips what is left of an expired job, and refuses a row whose job
 // is missing for any other reason.
 func (m *pagedImport) keeps(table string, row int64) (bool, error) {
-	var job string
-	var err error
-	switch table {
-	case store.Attempts, store.Ledger, store.Logs:
-		job, err = deliveryColumn(m.v, table, row, "job")
-	case store.CompletionDeliveries:
-		job, err = deliveryColumn(m.v, table, row, "id")
-	case store.Submissions:
-		var s store.Submission
-		err = readJSON(m.v, store.Column(table, row, "data"), &s)
-		job = s.Job
-	case store.Files:
+	if table == store.Files {
 		// A later time replaces this row; settings writes it.
 		var f store.File
 		if err := readJSON(m.v, store.Column(table, row, "data"), &f); err != nil {
@@ -112,6 +106,7 @@ func (m *pagedImport) keeps(table string, row int64) (bool, error) {
 		}
 		return !ok, nil
 	}
+	job, err := rowJob(m.v, table, row)
 	if err != nil || job == "" || m.jobs[job] {
 		return true, err
 	}
@@ -119,6 +114,21 @@ func (m *pagedImport) keeps(table string, row int64) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("import %s row %d: job %s is missing", table, row, job)
+}
+
+// rowJob names the job a row belongs to, in tables where rows leave with it.
+func rowJob(v *paged.View, table string, row int64) (string, error) {
+	switch table {
+	case store.Attempts, store.Ledger, store.Logs:
+		return deliveryColumn(v, table, row, "job")
+	case store.CompletionDeliveries:
+		return deliveryColumn(v, table, row, "id")
+	case store.Submissions:
+		var s store.Submission
+		err := readJSON(v, store.Column(table, row, "data"), &s)
+		return s.Job, err
+	}
+	return "", nil
 }
 
 func (m *pagedImport) job(row int64) ([]byte, error) {
@@ -378,25 +388,31 @@ func (m *pagedImport) settings() error {
 	} else if !ok || !current {
 		return errors.New("import: the queue still infers which attempts were released")
 	}
+	health, err := pagedHealth(m.v)
+	if err != nil || health == nil {
+		return err
+	}
+	return m.to.PutSetting(contract.HealthDeliveries, health)
+}
+
+// pagedHealth is the health deliveries setting: the paged queue kept each
+// delivery in a record of its own.
+func pagedHealth(v *paged.View) ([]byte, error) {
 	health := map[string]contract.HealthDelivery{}
-	if err := eachMaintenance(m.v, healthRows, func(key paged.Key) error {
+	if err := eachMaintenance(v, healthRows, func(key paged.Key) error {
 		if !healthRowKey(key) {
 			return nil
 		}
-		row, err := readHealthRow(m.v, key)
+		row, err := readHealthRow(v, key)
 		if errors.Is(err, errWitnessKey) {
 			return nil
 		}
 		health[row.Key] = row.HealthDelivery
 		return err
 	}); err != nil || len(health) == 0 {
-		return err
+		return nil, err
 	}
-	data, err := json.Marshal(health)
-	if err != nil {
-		return err
-	}
-	return m.to.PutSetting(contract.HealthDeliveries, data)
+	return json.Marshal(health)
 }
 
 // detachedJobs names the expired jobs whose rows are still being removed.

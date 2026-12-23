@@ -34,15 +34,179 @@ func CheckMovable(v *paged.View, version string) error {
 	return errors.Join(err, errors.Join(errs...))
 }
 
-// SameAnswers reads the new queue's whole database back, then asks both
-// queues for everything they say about every job and machine, and names the
-// first difference. It returns the number of jobs.
+// SameRows reads the new queue's whole database back and compares every row
+// of every table with v, the view it was imported from. It starts from both
+// sides, so a row that only one of them has counts as a difference too. It
+// returns how many rows it compared, and the only differences it allows:
+//
+//   - A file's time is later. The old queue still had to record it.
+//   - An expired job's rows are gone. The old queue was still removing them
+//     and no longer answers for that job.
+//   - The health deliveries are a setting. The old queue kept them elsewhere.
+func SameRows(ctx context.Context, v *paged.View, is *Queue) (rows int, allowed map[string]int, err error) {
+	if err := is.db.Verify(ctx); err != nil {
+		return 0, nil, err
+	}
+	m := newPagedImport(v)
+	if m.detached, err = detachedJobs(v); err != nil {
+		return 0, nil, err
+	}
+	if err := m.pendingFiles(); err != nil {
+		return 0, nil, err
+	}
+	health, err := pagedHealth(v)
+	if err != nil {
+		return 0, nil, err
+	}
+	allowed = map[string]int{}
+	err = is.db.Read(func(tx *store.Tx) error {
+		// Attempts say where their logs end.
+		tables := append([]string{store.Jobs, store.Attempts}, store.PagedTables()...)
+		done := map[string]bool{}
+		for _, table := range tables {
+			if done[table] {
+				continue
+			}
+			done[table] = true
+			if err := store.CompareRows(v, tx, table, func(row int64, was, now store.Cells) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				rows++
+				why, err := m.sameRow(tx, table, row, was, now, health)
+				if err != nil {
+					// The records are private, so say only which one.
+					return fmt.Errorf("the new queue differs in %s, row %d: %w", table, row, err)
+				}
+				if why != "" {
+					allowed[why]++
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		for id := range m.seen {
+			return fmt.Errorf("the new queue lacks file %s", id)
+		}
+		if health != nil && allowed[healthMoved] != 1 {
+			return errors.New("the new queue lacks the health deliveries")
+		}
+		return store.CompareRest(v, tx)
+	})
+	return rows, allowed, err
+}
+
+const (
+	laterFile   = "file times the old queue still had to record"
+	expiredRow  = "rows of expired jobs the old queue was still removing"
+	healthMoved = "health deliveries, now a setting"
+)
+
+// sameRow compares one row. It returns the reason when it allows a difference.
+func (m *pagedImport) sameRow(tx *store.Tx, table string, row int64, was, is store.Cells, health []byte) (string, error) {
+	switch {
+	case was == nil && table == store.Settings && is.Text("id") == contract.HealthDeliveries && health != nil:
+		if is.Text("data") != string(health) {
+			return "", errors.New("the health deliveries differ")
+		}
+		return healthMoved, nil
+	case was == nil && table == store.Files:
+		late, ok := m.seen[is.Text("id")]
+		if !ok {
+			return "", errors.New("the old queue has no such row")
+		}
+		delete(m.seen, late.SHA256)
+		data, err := json.Marshal(late)
+		if err != nil {
+			return "", err
+		}
+		if is.Text("data") != string(data) || is["seen"] != late.Seen.UnixNano() {
+			return "", errors.New("it is not what the old queue still had to record")
+		}
+		return laterFile, nil
+	case was == nil:
+		return "", errors.New("the old queue has no such row")
+	}
+	job, err := rowJob(m.v, table, row)
+	if err != nil {
+		return "", err
+	}
+	if table == store.Jobs {
+		job = was.Text("id")
+	}
+	if table == store.Files {
+		var f store.File
+		if err := json.Unmarshal([]byte(was.Text("data")), &f); err != nil {
+			return "", err
+		}
+		late, ok := m.seen[f.SHA256]
+		if ok && late.Seen.After(f.Seen) {
+			if is != nil {
+				return "", errors.New("it lacks the time the old queue still had to record")
+			}
+			return "", nil // its later row is still to come
+		}
+		delete(m.seen, f.SHA256)
+	}
+	if m.detached[job] {
+		if is != nil {
+			return "", errors.New("the old queue was removing it")
+		}
+		return expiredRow, nil
+	}
+	if is == nil {
+		return "", errors.New("it is missing")
+	}
+	var data []byte
+	switch table {
+	case store.Jobs:
+		// Compare whole jobs: the new queue keeps a fan-out's input list once.
+		j, err := m.loadJob(job)
+		if err != nil {
+			return "", err
+		}
+		now, err := tx.DecodeJob([]byte(is.Text("data")))
+		if err != nil {
+			return "", err
+		}
+		if stored, err := json.Marshal(store.JobRow(now)); err != nil || string(stored) != is.Text("data") {
+			return "", errors.Join(errors.New("its data is not as a queue writes it"), err)
+		}
+		now.Inputs = ""
+		if data, err = json.Marshal(j); err != nil {
+			return "", err
+		}
+		if is["data"], err = json.Marshal(now); err != nil {
+			return "", err
+		}
+	case store.Attempts:
+		data, err = m.attempt(row)
+	case store.Ledger:
+		data, err = m.ledger(row)
+	case store.Logs:
+		data, err = m.log(row)
+	case store.Observations:
+		data, err = m.observation(row)
+	}
+	if err != nil {
+		return "", err
+	}
+	if data != nil {
+		was["data"] = data
+	}
+	if column := was.Differs(is); column != "" {
+		return "", fmt.Errorf("its %s is not the same", column)
+	}
+	return "", nil
+}
+
+// SameAnswers asks both queues for everything they say about every job and
+// machine, and names the first difference. SameRows has proved that both have
+// the same ones. It returns the number of jobs.
 func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error) {
 	var jobs, machines []string
 	settings := []string{}
-	if err := is.db.Verify(ctx); err != nil {
-		return 0, err
-	}
 	if err := is.db.Read(func(tx *store.Tx) error {
 		for table, ids := range map[string]*[]string{store.Jobs: &jobs, store.Machines: &machines, store.Settings: &settings} {
 			if err := tx.Scan(table, "1 ORDER BY id", nil, func(id string, _ []byte) error {
@@ -85,7 +249,7 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 				}
 				return j, err
 			}),
-			check("the log of job "+id, func(q contract.Queue) (any, error) { return q.Logs(ctx, id, 0) }),
+			check("the log of job "+id, func(q contract.Queue) (any, error) { return wholeLog(ctx, q, id) }),
 			check("the ledger of job "+id, func(q contract.Queue) (any, error) { return wholeLedger(ctx, q, id) }),
 		)
 	}
@@ -176,6 +340,16 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 			return rows, err
 		}),
 	)
+}
+
+func wholeLog(ctx context.Context, q contract.Queue, id string) (out []contract.Log, err error) {
+	for after := int64(0); ; after = out[len(out)-1].Seq {
+		page, err := q.Logs(ctx, id, after)
+		if err != nil || len(page) == 0 {
+			return out, err
+		}
+		out = append(out, page...)
+	}
 }
 
 func wholeLedger(ctx context.Context, q contract.Queue, id string) (out []contract.LedgerEntry, err error) {

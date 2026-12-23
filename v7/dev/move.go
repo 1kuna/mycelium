@@ -3,11 +3,14 @@ package dev
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"mycelium/v7/api"
@@ -86,6 +89,9 @@ func moveQueue(ctx context.Context, db, version string, apply bool, out io.Write
 		return err
 	}
 	if queue == "" {
+		if apply {
+			fmt.Fprintln(out, "If every check passes, this ends the old queue for good. It can't be undone.")
+		}
 		queue, err = prepareMove(ctx, file, record, member, next, version, apply, out)
 		if !apply {
 			return errors.Join(err, store.RemoveDatabase(next))
@@ -112,6 +118,9 @@ func moveQueue(ctx context.Context, db, version string, apply bool, out io.Write
 		if err := recordMove(next, move); err != nil {
 			return err
 		}
+		if err := folded(next); err != nil {
+			return err
+		}
 		if err := reached("recorded"); err != nil {
 			return err
 		}
@@ -134,10 +143,15 @@ func moveQueue(ctx context.Context, db, version string, apply bool, out io.Write
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if id, err := store.ReadID(db); err != nil {
+	id, recorded, err := store.ReadMoved(db)
+	if err != nil {
 		return err
-	} else if contract.QueueID(id) != queue {
+	}
+	if contract.QueueID(id) != queue {
 		return fmt.Errorf("queue move: %s is queue %s, not %s", db, contract.QueueID(id), queue)
+	}
+	if want, err := json.Marshal(move); err != nil || string(recorded) != string(want) {
+		return errors.Join(fmt.Errorf("queue move: %s does not record the move", db), err)
 	}
 	if err := localfs.RenameDurable(member, filepath.Join(root, moveEnded)); err != nil {
 		return err
@@ -168,35 +182,61 @@ func prepareMove(ctx context.Context, file memberConfig, record returnRecord, me
 	}
 	defer data.Close()
 	defer was.Close()
-	stage("opened the old queue at sequence %d", data.Current().Sequence)
+	from := data.Current()
+	stage("opened the old queue at sequence %d", from.Sequence)
+	var is *core.Queue
 	if err := data.Freeze(ctx, func(v *paged.View, _ func() error) error {
+		if v.Root() != from {
+			return paged.ErrBase
+		}
 		if err := core.CheckMovable(v, version); err != nil {
 			return err
 		}
-		return core.ImportPaged(ctx, next, config.Clock, v)
+		if err := core.ImportPaged(ctx, next, config.Clock, v); err != nil {
+			return err
+		}
+		info, err := os.Stat(next)
+		if err != nil {
+			return err
+		}
+		stage("wrote the new queue: %d bytes", info.Size())
+		if is, err = core.Open(config); err != nil {
+			return err
+		}
+		stage("opened it as queue %s", contract.QueueID(is.ID()))
+		rows, allowed, err := core.SameRows(ctx, v, is)
+		if err != nil {
+			return errors.Join(err, is.Close())
+		}
+		stage("compared all %d rows of both queues", rows)
+		for _, why := range slices.Sorted(maps.Keys(allowed)) {
+			stage("allowed %d %s", allowed[why], why)
+		}
+		return nil
 	}); err != nil {
 		return "", err
 	}
-	info, err := os.Stat(next)
-	if err != nil {
-		return "", err
-	}
-	stage("wrote the new queue: %d bytes", info.Size())
-	is, err := core.Open(config)
-	if err != nil {
-		return "", err
-	}
 	queue := contract.QueueID(is.ID())
-	stage("opened it as queue %s", queue)
 	jobs, err := core.SameAnswers(ctx, was, is)
 	if err := errors.Join(err, is.Close()); err != nil {
 		return "", err
 	}
 	stage("both queues give the same answers about %d jobs", jobs)
-	if !apply {
-		return queue, nil
+	if err := folded(next); err != nil || !apply {
+		return queue, err
 	}
-	return queue, data.EndWriter(ctx, queue)
+	return queue, data.EndWriter(ctx, from, queue)
+}
+
+// folded makes sure the closed database at path is one whole file. SQLite
+// keeps its log while another process reads it, and a rename leaves that log
+// behind with whatever only it holds.
+func folded(path string) error {
+	info, err := os.Lstat(path + "-wal")
+	if errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("queue move: another process has %s open: stop it and run this again", path), err)
 }
 
 func recordMove(path string, move contract.QueueMoveRecord) error {

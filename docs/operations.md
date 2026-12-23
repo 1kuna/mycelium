@@ -826,8 +826,17 @@ before the first backlog is copied.
 
 #### Restore after losing the queue's disk
 
-Have these ready before you start. Everything except the backup image comes
-from your private configuration inventory:
+A queue that has [moved to a plain database](#move-the-queue-to-a-plain-database)
+restores only from its own `queue-backup.db`, with
+[these steps](#schedule-backups-of-a-plain-queue), plus `file-store.json` and
+`queue-backup.json` as below. Never restore the old queue's `queue-backup.bin`,
+`member.json` or `retired.json` after the move: workers refuse that queue, and
+its jobs may have run since. On an empty disk nothing else stops you, so remove
+those files from the backup directory and the inventory once the new queue has
+a verified backup.
+
+For a queue that hasn't moved, have these ready before you start. Everything
+except the backup image comes from your private configuration inventory:
 
 - `queue-backup.bin`, from the backup directory on the independent mount;
 - `member.json` and `retired.json`, which `restore-backup` needs in the member
@@ -839,8 +848,8 @@ from your private configuration inventory:
 - `queue.db` and `seed.db`, only for an image published before converted
   history was verified.
 
-[Restore the database](#schedule-backups-of-a-terminal-queue) onto an empty
-local store, install the configuration, mount the share, then start the queue.
+Restore the database, [returned](#schedule-backups-of-a-terminal-queue) or
+[plain](#schedule-backups-of-a-plain-queue), onto an empty local store, install the configuration, mount the share, then start the queue.
 Files are served from the share at once. Every copy is read back once, because
 the record of earlier checks was on the lost disk, so `unchecked` starts high
 and falls. Jobs resume from the checkpoint the backup knows, which can be up
@@ -1397,23 +1406,67 @@ file store stay as they are, and running jobs keep running.
    text a plain queue can't read.
 2. Rehearse on a [restored backup](#queue-backup-restore-and-relocation), on a host that no
    worker can reach. The rehearsal needs the copy's own `return.key`.
-   `myce queue move --check QUEUE_DB` builds the new database, compares what
-   both queues say about every job and machine, reports the time it took, and
-   removes it again.
-3. Stop the queue service and run `myce queue move --apply QUEUE_DB`.
+   `myce queue move --check QUEUE_DB` builds the new database, opens it,
+   compares every row of every table and what both queues say about every job
+   and machine, reports the time it took, and removes it again.
+3. Stop the queue service and keep a [sealed copy](#return-to-the-old-queue).
+   Then run `myce queue move --apply QUEUE_DB`. It repeats every check before
+   it ends the old queue, which it can't undo.
 4. Start the service. `myce status --sections alerts` names each machine that
    was told to move and has not: install the release there, or switch its
    worker On.
 
 Until the command says that the old queue has ended, nothing has changed:
-start the service again to carry on with the old queue. After that there is no
-way back. If the command is interrupted, the service refuses to start; run it
-again and it finishes the same move. No release can open the old queue
-afterwards. If a copy of it comes back at the address, workers treat it as an
-outage and keep their jobs, results and logs.
+start the service again to carry on with the old queue. If the command is
+interrupted after that, the service refuses to start; run it again and it
+finishes the same move. No release can open the old queue afterwards, and
+`myce queue restore-backup` refuses to restore it beside the new one. If a copy
+of it comes back at the address, workers treat it as an outage and keep their
+jobs, results and logs.
 
 The old records, with the cluster's private keys, stay in `member-ended`.
-Delete that folder once the new queue has a verified backup.
+Once the new queue has a verified backup, delete that folder, the sealed copy
+and the old queue's `queue-backup.bin`.
+
+### Return to the old queue
+
+This works only before step 4, while the new queue has never served. Its first
+answer tells a worker to follow, and that worker never accepts the old queue
+again. The old queue would also know nothing the new one decided.
+
+Before the move, with the service stopped, copy the old queue's database from
+the folder of `queue.db` to a private folder with room for it:
+
+```sh seal
+cp member/projection/projection.db* "$SEALED/"
+```
+
+To return, keep the service stopped. If it has started since the move, stay on
+the new queue, even if this prints nothing but `settings`. Anything else it
+prints means that the new queue has accepted work:
+
+```sh
+sqlite3 'file:queue.db?mode=ro' 'SELECT DISTINCT tbl FROM changes'
+```
+
+Then put the old queue back, in this order, and start the service. Copy over
+the existing file, because the queue refuses a database that is another file:
+
+```sh return
+set -e
+mv member-ended member
+rm -f member/projection/projection.db-wal member/projection/projection.db-shm
+cp "$SEALED"/projection.db* member/projection/
+rm member/moved.json
+mkdir member/moved-back
+for end in '' -wal -shm; do
+  if [ -e "queue.db$end" ]; then mv "queue.db$end" member/moved-back/; fi
+  if [ -e "member/queue-before.db$end" ]; then mv "member/queue-before.db$end" "queue.db$end"; fi
+done
+sync
+```
+
+Delete `member/moved-back` when the old queue serves again.
 
 ### No release rollback
 

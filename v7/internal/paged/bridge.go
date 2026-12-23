@@ -306,9 +306,12 @@ func OpenWriter(dir string, limits Limits, seal Root) (*Store, error) {
 
 // EndWriter closes this projection to every queue binary, older releases
 // included, and records the queue that continues it. Its records stay
-// readable, and nothing can undo it.
-func (s *Store) EndWriter(ctx context.Context, next string) error {
-	return s.Freeze(ctx, func(_ *View, check func() error) error {
+// readable. It refuses if anything was committed after the root at.
+func (s *Store) EndWriter(ctx context.Context, at Root, next string) error {
+	return s.Freeze(ctx, func(v *View, check func() error) error {
+		if v.Root() != at {
+			return ErrBase
+		}
 		if err := check(); err != nil {
 			return err
 		}
