@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -616,7 +617,12 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
 		c.Cancel = func() error { return c.Process.Signal(os.Interrupt) }
 		c.WaitDelay = 20 * time.Second
-		c.Stdout, c.Stderr = io.Discard, io.Discard
+		log, err := os.Create(filepath.Join(filepath.Dir(s.Config()), "service.log")) // where the service would write
+		if err != nil {
+			return err
+		}
+		defer log.Close()
+		c.Stdout, c.Stderr = log, log
 		if err := c.Start(); err != nil {
 			return err
 		}

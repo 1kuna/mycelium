@@ -36,6 +36,7 @@ func TestAttachedMachineReach(t *testing.T) {
 		{"POST", "/api/workers/checkin", `{"machine":"m1"}`, open},
 		{"POST", "/api/workers/m1/leave", `{"now":true}`, open},
 		{"GET", "/api/files/blobs/" + sha, "", open},
+		{"POST", "/api/files/holdings", `{"machine":"m1"}`, open},
 
 		{"POST", "/api/workers/checkin", `{"machine":"m2"}`, shut},
 		{"POST", "/api/workers/sleep", `{"machine":"m2"}`, shut},
@@ -45,6 +46,8 @@ func TestAttachedMachineReach(t *testing.T) {
 		{"POST", "/api/jobs", `{"machine":"m1"}`, shut},
 		{"GET", "/api/jobs/x", "", shut},
 		{"POST", "/api/jobs/x/cancel", "", shut},
+		{"POST", "/api/files/holdings", `{"machine":"m2"}`, shut},
+		{"GET", "/api/files/holdings", "", shut},
 		{"GET", "/api/bodies", "", shut},
 		{"POST", "/api/bodies", `{"machine":"m2"}`, shut},
 		{"DELETE", "/api/bodies", `{"machine":"m2"}`, shut},

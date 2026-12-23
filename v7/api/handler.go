@@ -212,7 +212,7 @@ func (s *server) attachedMachine(w http.ResponseWriter, r *http.Request) (ok, re
 	if strings.HasSuffix(r.URL.Path, "/leave") { // the path names the machine
 		return r.URL.Path == "/api/workers/"+machine+"/leave", false
 	}
-	if !strings.HasPrefix(r.URL.Path, "/api/workers/") && r.URL.Path != "/api/bodies" {
+	if !strings.HasPrefix(r.URL.Path, "/api/workers/") && r.URL.Path != "/api/bodies" && r.URL.Path != "/api/files/holdings" {
 		return true, false
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -232,7 +232,7 @@ func workerRoute(method, path string) bool {
 		return method == http.MethodGet
 	case "/api/bodies": // what it lends; reading who lends is for homes
 		return method == http.MethodPost || method == http.MethodDelete
-	case "/api/files/preflight", "/api/files/input-claims":
+	case "/api/files/preflight", "/api/files/input-claims", "/api/files/holdings":
 		return method == http.MethodPost
 	}
 	if strings.HasPrefix(path, "/api/workers/") {

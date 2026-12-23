@@ -555,9 +555,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}); ok {
 		// Machines that keep data serve it to peers and keep files for the
 		// queue inside what they lend; personal machines and those that
-		// keep none only report what they move.
+		// keep none only report what they move. One lent only for now would
+		// take the queue's copy away with it.
 		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
-			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
+			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal && !n.Here}
 		if share.Serve {
 			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
 		}
