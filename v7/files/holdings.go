@@ -39,6 +39,7 @@ type index struct {
 type holding struct {
 	session, version string
 	seq              uint64 // the session's latest report applied
+	kind             string // machines of one kind run each other's environment images
 	host, pin        string // host "" serves no peers
 	port             int
 	files            map[string]int64
@@ -93,7 +94,7 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		return reply
 	}
 	h.seq = r.Seq
-	h.moved, h.reported = r.Moved, x.now()
+	h.moved, h.reported, h.kind = r.Moved, x.now(), r.Kind
 	h.host, h.port, h.pin = "", 0, ""
 	if r.Peer != nil {
 		h.host, h.port, h.pin = host, r.Peer.Port, r.Peer.Pin
@@ -117,6 +118,21 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		reply.Check = h.checks()
 	}
 	return reply
+}
+
+// alike lists the machines reporting now that can run what machine builds.
+func (x *index) alike(machine string) []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var out []string
+	if h := x.machines[machine]; h != nil && h.kind != "" {
+		for name, peer := range x.machines {
+			if name != machine && peer.kind == h.kind && peer.current(x.now()) {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
 }
 
 func (x *index) replace(machine string, h *holding, files map[string]int64) {

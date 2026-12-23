@@ -140,6 +140,7 @@ func sessionCertificate() (tls.Certificate, string, error) {
 // Sharing is how one machine takes part in the content location index.
 type Sharing struct {
 	Machine   string
+	Kind      string  // machines of one kind can run each other's environment images
 	CacheRoot string  // the stager's cache; files/ and kept/ are reported
 	Serve     bool    // serve them to other machines
 	Storage   bool    // the operator marked this machine as storage
@@ -159,7 +160,7 @@ func ReportHoldings(ctx context.Context, base, token string, hc *http.Client, sh
 	}
 	r := reporter{base: strings.TrimRight(base, "/"), token: token, hc: hc, dir: filepath.Join(share.CacheRoot, "files"),
 		moved: moved, keeper: share.Keeper, marker: share.marker,
-		report: contract.Holdings{Machine: share.Machine, Session: randomName(), Storage: share.Storage, Via: share.Via}}
+		report: contract.Holdings{Machine: share.Machine, Kind: share.Kind, Session: randomName(), Storage: share.Storage, Via: share.Via}}
 	if peers != nil {
 		r.report.Peer = peers.Endpoint()
 	}

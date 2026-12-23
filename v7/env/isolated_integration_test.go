@@ -111,9 +111,32 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatalf("expected reuse of %s, got %s (%v)", built.Key, warm.Key, err)
 			}
 			c.Release(warm.Key)
+			// Another machine of this kind starts from the published copy,
+			// with every installer step refused.
+			share := queueImageShare(t)
+			marker, err := readMarker(c.project.envDir(r.Key))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.project.images = share
+			_, _, err = c.project.publishImage(t.Context(), r, marker)
+			c.project.images = nil // the next case has its own queue
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := sharingCache(t, filepath.Join(t.TempDir(), "peer"), share, &stepRunner{fail: true})
+			started := time.Now()
+			if _, ok := peer.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: r}, os.Stderr); !ok {
+				t.Fatal("the second machine would build")
+			}
+			t.Logf("second machine ready in %s", time.Since(started))
 			python := filepath.Join(c.project.envDir(r.Key), "venv", "bin", "python")
 			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
+			}
+			python = filepath.Join(peer.public.envDir(r.Key), "venv", "bin", "python")
+			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
+				t.Fatalf("fetched interpreter: %v\n%s", err, out)
 			}
 		})
 	}

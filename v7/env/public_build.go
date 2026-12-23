@@ -303,6 +303,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, err
 		}
 		c.hold(m.Key)
+		c.offerImage(req.Recipe, m)
 		return m, false, nil
 	}
 	// Peer images reserve their archive and destination in installImage.
@@ -321,6 +322,8 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			c.Release(m.Key)
 			return marker{}, false, publicStep("could not record selected wheels", err, ctx)
 		}
+	} else if err == nil {
+		c.offerImage(req.Recipe, m)
 	}
 	return m, reused, err
 }
