@@ -263,7 +263,8 @@ the loss in its history. A command failure still ends the job.
     `cause`, and `readings` (the pool sample behind the stop).
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
-in `advanced.disk`.
+in `advanced.disk`. The machine keeps the declared disk for the job until its
+command ends.
 
 ## Failed jobs
 

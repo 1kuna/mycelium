@@ -398,7 +398,10 @@ maintenance:
   changeable later (#3372). Everything the worker stores lives inside it,
   and no machine goes below about 40 GiB free (MY-58). Without a
   reservation the hourly pass keeps MY-58's headroom instead. Only entries
-  a live attempt holds and reserved writes are pinned. One sweep per machine
+  a live attempt holds and reserved writes are pinned. A job's declared disk
+  is reserved until its command ends, less what the command has on disk.
+  Builds and prefetches also leave the room a waiting production job needs,
+  once there is that much (#3966). One sweep per machine
   evicts on demand: unneeded entries, then retained failure files, then
   entries only queued work reads, each lowest learned value first (reuse
   decayed per attempt times seconds to produce again, per byte; #3373).
