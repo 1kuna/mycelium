@@ -206,7 +206,8 @@ func (t *typed) run() (int, error) {
 			if !t.caller.Over() {
 				continue // it runs here, whatever became of its job
 			}
-			return t.alone("its job ended without it", errors.New(why))
+			t.cancel(job)
+			return t.alone("its job brought no result", errors.New(why))
 		}
 	}
 }
@@ -288,6 +289,10 @@ func (t *typed) watch(ctx context.Context, job string) <-chan string {
 				case <-time.After(3 * time.Second): // its result may still be on its way
 					ended <- why
 				}
+				return
+			}
+			if h := j.Hold; h != nil && h.Code == contract.ReasonMachineSilent && h.Scope == t.host && !t.caller.Begun() {
+				ended <- "the worker on this machine does not answer"
 				return
 			}
 			if t.loud && !said && !t.caller.Begun() && j.Hold != nil && j.Hold.Reason != "" {
