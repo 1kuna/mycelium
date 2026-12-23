@@ -33,7 +33,26 @@ import (
 const childArg = "__myce_runtime"
 
 // goAhead is what Start writes to the supervisor once custody is recorded.
+// A worker from before start deadlines sends it bare.
 const goAhead = "go\n"
+
+// goLine is goAhead with the reading of contract.SinceBoot from which the
+// job may no longer begin. 0 sets no limit.
+func goLine(before time.Duration) string {
+	if before == 0 {
+		return goAhead
+	}
+	return fmt.Sprintf("go %d\n", before)
+}
+
+func parseGo(line string) (before time.Duration, ok bool) {
+	if line == goAhead {
+		return 0, true
+	}
+	text, found := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "go ")
+	n, err := strconv.ParseInt(text, 10, 64)
+	return time.Duration(n), found && err == nil
+}
 
 // Environment mounts attach in confinement before the worker records custody.
 // The launcher still waits for goAhead before starting any payload.
@@ -69,11 +88,17 @@ func RunChild() {
 	case "dev-command":
 		code, err = runDevCommand(os.Args[3:])
 	case "launch":
-		code, err = launch(os.Args[3], false, false)
+		var before int64
+		if len(os.Args) > 4 { // absent from an older supervisor
+			before, err = strconv.ParseInt(os.Args[4], 10, 64)
+		}
+		if err == nil {
+			code, err = launch(os.Args[3], false, false, time.Duration(before))
+		}
 	case "launch-isolated-build":
-		code, err = launch(os.Args[3], false, true)
+		code, err = launch(os.Args[3], false, true, 0)
 	case "launch-under-job-uid":
-		code, err = launch(os.Args[3], true, true)
+		code, err = launch(os.Args[3], true, true, 0)
 	case "darwin-job-processes":
 		if len(os.Args) != 5 {
 			err = errors.New("job process action and UID required")
@@ -236,7 +261,8 @@ func supervise(path string, disposable bool) int {
 	// custody: without it a restarted worker could not adopt or end it.
 	worker := bufio.NewReader(os.Stdin)
 	line, _ := worker.ReadString('\n')
-	if line != goAhead && line != attachAhead {
+	before, authorized := parseGo(line)
+	if !authorized && line != attachAhead {
 		return fault(errors.New("the worker ended before it recorded the attempt"))
 	}
 	p, err := readPlan(path)
@@ -295,7 +321,12 @@ func supervise(path string, disposable bool) int {
 	if p.Policy.IsolatedBuild {
 		launchCommand = "launch-isolated-build"
 	}
-	argv, err := confineArgv(p, []string{p.Exe, childArg, launchCommand, path})
+	launcher := []string{p.Exe, childArg, launchCommand, path}
+	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
+	if ready && before != 0 { // the other launchers wait for a line that carries it
+		launcher = append(launcher, strconv.FormatInt(int64(before), 10))
+	}
+	argv, err := confineArgv(p, launcher)
 	if err != nil {
 		return fault(err)
 	}
@@ -420,16 +451,18 @@ func supervise(path string, disposable bool) int {
 		// Losing the control pipe before the handoff ends this launch.
 		go func() {
 			line, _ := worker.ReadString('\n')
-			if line != goAhead {
+			limit, ok := parseGo(line)
+			if ok {
+				before = limit // read only after the permit
+			} else {
 				ctl.Close()
 				_ = cmd.Process.Kill()
 			}
-			permit <- line == goAhead
+			permit <- ok
 		}()
 	} else {
 		watchHarness()
 	}
-	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
@@ -449,7 +482,7 @@ func supervise(path string, disposable bool) int {
 				watchHarness()
 			}
 			// The launcher has finished confinement. No payload has run.
-			io.WriteString(ctl, goAhead)
+			io.WriteString(ctl, goLine(before))
 		case line.Started != nil:
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
@@ -633,7 +666,8 @@ func (r *launchMember) confirmSignals() error {
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
 // attempt ends now.
-func launch(path string, jobUID, handshake bool) (int, error) {
+// The job may not begin once contract.SinceBoot reaches before, unless it is 0.
+func launch(path string, jobUID, handshake bool, before time.Duration) (int, error) {
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err
@@ -657,7 +691,8 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			return 125, err
 		}
 		line, _ := input.ReadString('\n')
-		if line != goAhead {
+		var ok bool
+		if before, ok = parseGo(line); !ok {
 			return 125, errors.New("the supervisor ended before launch")
 		}
 	}
@@ -707,6 +742,10 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			}
 		}
 		r := &launchMember{name: m.Name, cmd: cmd}
+		// Members after the first belong to a job that has begun.
+		if len(started) == 0 && !mayBegin(before) {
+			return nil, errContactLost
+		}
 		if err := r.start(); err != nil {
 			return nil, err
 		}

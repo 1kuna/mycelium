@@ -8,6 +8,33 @@ import (
 	"mycelium/v7/contract"
 )
 
+// The guest's clock differs from the worker's, and the deadline must not grow
+// when it is translated.
+func TestGuestStartDeadline(t *testing.T) {
+	const left, guest = 30 * time.Second, 7 * time.Hour
+	for _, older := range []bool{false, true} {
+		var got time.Duration
+		call := func(_ context.Context, method string, args, reply any) error {
+			switch method {
+			case "Begin":
+				if !older {
+					reply.(*Prepared).Now = guest
+				}
+			case "Confirm":
+				got = args.(Confirm).Before
+			}
+			return nil
+		}
+		before := contract.SinceBoot(contract.SystemClock{}) + left
+		if _, err := startGuest(t.Context(), call, Begin{ID: "attempt"}, contract.ProcessSpec{StartBefore: func() time.Duration { return before }}); err != nil {
+			t.Fatal(err)
+		}
+		if older && got != 0 || !older && (got > guest+left || got < guest+left-5*time.Second) {
+			t.Errorf("older guest %t: deadline %s, want at most %s", older, got, guest+left)
+		}
+	}
+}
+
 func TestGuestConfirmUsesLaunchContextOutsideAuthorization(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()

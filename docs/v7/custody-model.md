@@ -54,7 +54,9 @@ last answered check-in. The queue counts from the arrival, which is later, so
 it can't yet have given the job to a peer. A worker that finishes setup out
 of contact holds the command. The reply that restores contact cancels the
 start if the grant expired. If contact lapses during the final custody write,
-the worker hands the start back and the job is placed again uncharged. It
+the worker hands the start back and the job is placed again uncharged. The
+launcher checks the same deadline right before the job's first process, since
+a paused supervisor can resume long after the worker's last check. The worker
 never waits for contact while holding the lock that an upgrade takes. An
 extension check job's setup and check follow the same rule. Both limits count time
 asleep, and setting the wall clock doesn't move the worker's.

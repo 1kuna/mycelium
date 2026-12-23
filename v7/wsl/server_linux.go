@@ -131,6 +131,8 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	b.mu.Unlock()
 	ready := make(chan contract.Custody, 1)
 	retainFailure := false
+	var before time.Duration // written by Record, then read by the release after it
+	s.StartBefore = func() time.Duration { return before }
 	s.Observe = func(p contract.Process) {
 		b.mu.Lock()
 		d.supervisor = p
@@ -155,7 +157,7 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 				return &contract.CauseError{Cause: *answer.Refused}
 			}
 			if answer.Commit {
-				retainFailure = true
+				retainFailure, before = true, answer.Before
 				for _, deadline := range []*time.Time{req.StartBy, answer.StartBy} {
 					if deadline != nil && !time.Now().Before(*deadline) {
 						return guestStartDeadline()
@@ -204,7 +206,7 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	}()
 	select {
 	case c := <-ready:
-		reply.Custody = c
+		reply.Custody, reply.Now = c, contract.SinceBoot(contract.SystemClock{})
 		return nil
 	case <-d.done:
 		if refusal, ok := d.err.(*contract.CauseError); ok && req.ReportCause {

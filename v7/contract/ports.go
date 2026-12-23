@@ -493,6 +493,10 @@ type ProcessSpec struct {
 	// AuthorizeStart, when set, guards recording and releasing the suspended
 	// supervisor as one handoff. Preparation and teardown run outside it.
 	AuthorizeStart func(func() error) error `json:"-"`
+	// StartBefore, when set, is read as the supervisor is released. It gives
+	// the reading of SinceBoot from which the command may no longer begin, and
+	// the launcher checks it right before the first process of the job.
+	StartBefore func() time.Duration `json:"-"`
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
@@ -518,6 +522,14 @@ func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
 		return s.AuthorizeStart(handoff)
 	}
 	return handoff()
+}
+
+// StartDeadline is StartBefore's reading, or 0 without a limit.
+func (s ProcessSpec) StartDeadline() time.Duration {
+	if s.StartBefore == nil {
+		return 0
+	}
+	return s.StartBefore()
 }
 
 // OverlayStage selects a one-use attachment of the attempt's environment view.

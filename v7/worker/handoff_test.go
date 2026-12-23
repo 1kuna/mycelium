@@ -593,6 +593,7 @@ type admissionRunner struct {
 	pressureAt         string
 	silentAt           string
 	silentIn           string // contact lapses inside the handoff
+	lateAt             string // contact lapses before the released launcher begins it
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -630,6 +631,8 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	}
 	if r.holdCheck && cmd == "check" {
 		r.check = p
+	} else if r.lateAt == cmd {
+		p.exit(contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}})
 	} else {
 		p.exit(contract.Exit{})
 	}
@@ -787,16 +790,22 @@ func TestCheckJobOutOfContact(t *testing.T) {
 }
 
 func TestCheckJobLosesContactInHandoff(t *testing.T) {
+	t.Run("recording", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{silentIn: "check"}, "setup") })
+	t.Run("launching", func(t *testing.T) { testCheckJobLosesContact(t, admissionRunner{lateAt: "check"}, "setup,check") })
+}
+
+func testCheckJobLosesContact(t *testing.T, runner admissionRunner, released string) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
-		runner := &admissionRunner{h: h, silentIn: "check"}
-		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		runner := runner
+		runner.h = h
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, &runner)
 		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
 		if _, verdict := h.api.result(); verdict || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
-			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != "setup" {
+			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != released {
 			t.Fatalf("verdict=%t, began %v, %+v", verdict, runner.released, r)
 		}
 	})

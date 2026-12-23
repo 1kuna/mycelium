@@ -671,6 +671,51 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 	}
 }
 
+// The worker's last contact check can be long past when a paused supervisor
+// resumes, so the launcher checks again right before the command.
+func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			s := spec(t, "touch ran")
+			limit := 10 * time.Second
+			if late {
+				limit = 200 * time.Millisecond
+			}
+			before := contract.SinceBoot(contract.SystemClock{}) + limit
+			s.StartBefore = func() time.Duration { return before }
+			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
+			proc := start(t, New(Config{}), s)
+			if late {
+				time.Sleep(limit)
+			}
+			if err := syscall.Kill(proc.Custody().Leader, syscall.SIGCONT); err != nil {
+				t.Fatal(err)
+			}
+			e := waitExitOf(t, proc, 10*time.Second)
+			_, err := os.Stat(filepath.Join(s.Dirs.Work, "ran"))
+			if ran := err == nil; ran == late {
+				t.Errorf("ran %t: %+v", ran, e)
+			}
+			if lost := e.Cause != nil && e.Cause.Code == contract.CauseContactLost && e.Cause.Class == "host"; lost != late {
+				t.Errorf("exit %+v, cause %+v", e, e.Cause)
+			}
+		})
+	}
+}
+
+func TestStartLine(t *testing.T) {
+	for line, want := range map[string]time.Duration{goAhead: 0, goLine(0): 0, goLine(5): 5, goLine(-5): -5} {
+		if got, ok := parseGo(line); !ok || got != want {
+			t.Errorf("%q gave %d, %t", line, got, ok)
+		}
+	}
+	for _, line := range []string{"", "go", "go \n", "go x\n", attachAhead} {
+		if _, ok := parseGo(line); ok {
+			t.Errorf("%q authorized a start", line)
+		}
+	}
+}
+
 func TestHostPressureWhileRecordingCustody(t *testing.T) {
 	for _, tc := range []struct {
 		err  error

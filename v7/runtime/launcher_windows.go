@@ -41,6 +41,9 @@ type windowsLaunch struct {
 	Argv, Env []string
 	Dir       string
 	Status    windows.Handle // non-inheritable writer in the suspended launcher
+	Before    time.Duration  // the reading of contract.SinceBoot from which it may not begin; 0 sets no limit
+
+	startDeadline func() time.Duration // read once the start is recorded
 }
 
 // Keep launch failures off the job's stdout/stderr pipe. Only the trusted
@@ -171,6 +174,9 @@ func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net
 			return nil, err
 		}
 	}
+	if launch.startDeadline != nil {
+		launch.Before = launch.startDeadline()
+	}
 	if err := confirmWindowsLaunch(ctx, conn, launch); err != nil {
 		conn.Close()
 		return nil, err
@@ -252,7 +258,12 @@ func runWindowsChild(pipe string) int {
 	if _, err := conn.Write([]byte{windowsLaunchAccepted}); err != nil {
 		return 1
 	}
-	return runWindowsCommand(cmd, launch.Status, (*exec.Cmd).Start)
+	return runWindowsCommand(cmd, launch.Status, func(cmd *exec.Cmd) error {
+		if !mayBegin(launch.Before) {
+			return errContactLost
+		}
+		return cmd.Start()
+	})
 }
 
 func runWindowsCommand(cmd *exec.Cmd, status windows.Handle, start func(*exec.Cmd) error) int {

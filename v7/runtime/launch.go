@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"syscall"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -77,7 +78,16 @@ func supervisorDescriptorError(err error) error {
 	}, Err: err}
 }
 
+var errContactLost = errors.New("the worker's contact with the queue ran out before the command could begin")
+
+func mayBegin(before time.Duration) bool {
+	return before == 0 || contract.SinceBoot(contract.SystemClock{}) < before
+}
+
 func launchResource(err error) string {
+	if errors.Is(err, errContactLost) {
+		return contract.CauseContactLost
+	}
 	if code := contract.HeadroomCode(err); code != "" {
 		return code
 	}
@@ -98,6 +108,8 @@ func launchCause(code string) *contract.Cause {
 		c.Reason = "the worker ran out of memory during launch"
 	case contract.CauseLaunchBusy:
 		c.Reason = "the worker could not acquire a file or process resource during launch"
+	case contract.CauseContactLost:
+		c.Reason = "the worker lost contact with the queue before the command could begin"
 	case launchUnavailable:
 		c.Reason = "the worker's required launch or isolation facility is unavailable"
 	default:

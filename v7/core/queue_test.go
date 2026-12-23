@@ -1812,6 +1812,16 @@ func TestPlannedLaunchRefusalDoesNotChargeTheJob(t *testing.T) {
 			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
 		}
 	}
+	// The launcher found contact lost after the start was reported.
+	r := e.start("m1", "s1")
+	code := 125
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: r, Machine: "m1", Session: "s1", ExitCode: &code, Released: true,
+		Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 || e.lastObs().Outcome != contract.OutcomePlanned {
+		t.Fatalf("%s losses=%d retries=%d, learned %s", got.State, got.Losses, got.InfrastructureRetries, e.lastObs().Outcome)
+	}
 }
 
 type waitCompletion struct {
