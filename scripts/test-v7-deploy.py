@@ -87,8 +87,7 @@ class ReleaseTests(unittest.TestCase):
             mac = Mock()
             mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                running_release=lambda _: 'old', check_release=Mock(return_value=[]),
-                                publish=fake_publish, status=DEFAULT, run=DEFAULT,
+                                check_ci=DEFAULT, check_real_mac=DEFAULT, publish=fake_publish, status=DEFAULT, run=DEFAULT,
                                 prepare_environments=Mock(side_effect=ValueError('not built'))) as calls, \
                     contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, 'not built'):

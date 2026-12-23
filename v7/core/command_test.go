@@ -5068,9 +5068,10 @@ func TestCommandLaunchCacheLoss(t *testing.T) {
 	c := workerRound(1)
 	c.ControlBytes = contract.ControlBytes
 	c.Inventory.Kind.Platforms = []string{"cpu", "fake"}
+	c.Inventory.IsolatedEnvironmentBuilds = "ready"
 	c.Inventory.Devices = []contract.Device{{ID: "fake:0", Platform: "fake", Selector: "0", MemoryBytes: 16 << 30}}
 	c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "fake:0", CapacityBytes: 16 << 30, FreeBytes: 16 << 30})
-	c.Ready = []string{variants[0].Environment.Key}
+	c.Ready = []string{variants[0].Environment.ImageKey}
 	_, err = e.q.Checkin(t.Context(), c)
 	must(t, err)
 	j := e.submit(s)

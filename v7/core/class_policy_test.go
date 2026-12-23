@@ -203,6 +203,7 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 	report.ControlBytes, report.TerminalGeneration = contract.ControlBytes, generation.Generation
 	report.SetupPermits = 1
 	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	report.Inventory.IsolatedEnvironmentBuilds = "ready"
 	report.Inventory.Kind.MemoryLayout = "discrete"
 	report.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
 	report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})

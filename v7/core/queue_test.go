@@ -2896,11 +2896,12 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
-			Environment: &contract.EnvironmentRecipe{Key: "lock", Backend: "uv", LockFile: "uv.lock"},
+			Environment: &contract.EnvironmentRecipe{Key: "lock", ImageKey: "lock", Backend: "uv", LockFile: "uv.lock"},
 		}}, nil
 	}
 	e.reopen()
 	inv := inventory
+	inv.IsolatedEnvironmentBuilds = "ready"
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
 	c := contract.Checkin{Machine: "worker", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,

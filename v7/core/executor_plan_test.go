@@ -1483,7 +1483,10 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
 		_, err := e.q.AddExtension(t.Context(), bundle)
 		must(t, err)
-		key := e.q.exts[e.q.latestExt["shared"]].Variants[0].Environments["one"].Key
+		x := e.q.exts[e.q.latestExt["shared"]]
+		variants, err := e.q.cfg.Variants(contract.Spec{Extension: "shared@1"}, &x)
+		must(t, err)
+		key := variants[0].Environment.ImageKey
 		var jobs []string
 		for i := range n {
 			s := spec(fmt.Sprintf("waiting-%d", i))
@@ -1498,6 +1501,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		c := workerRound(1)
 		c.Prewarm, c.PrewarmReceipts, c.SupportsSharedHost = true, true, true
 		c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+		c.Inventory.IsolatedEnvironmentBuilds = "ready"
 		c.Inventory.Kind.MemoryLayout = "discrete"
 		c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
 		c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})

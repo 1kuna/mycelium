@@ -329,10 +329,12 @@ func TestNeverStuck(t *testing.T) {
 		m.ready = nil // the sweep evicted it
 		f.step()
 		second := f.submit(keyed(s, "second"))
-		if st, ok := f.planned(second.ID); ok && !st.Prepare {
-			t.Fatalf("an evicted environment started without preparation: %+v", st)
+		f.step()
+		if m.reply.PrepareKey != key || f.job(second.ID).Attempt != 0 {
+			t.Fatalf("an evicted environment must be prepared before its job starts: prepare %q, attempt %d", m.reply.PrepareKey, f.job(second.ID).Attempt)
 		}
-		f.until("second starts, preparing", m.runsAny(second.ID))
+		m.ready = []string{key}
+		f.until("second starts", m.runsAny(second.ID))
 	})
 	t.Run("a prewarmed job uses an idle card beside work on its sibling", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
