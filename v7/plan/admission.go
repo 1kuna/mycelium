@@ -27,7 +27,7 @@ func ResourceWait(view *contract.View, mv contract.MachineView, j contract.JobVi
 	}
 	// Preparation checks (notably a new command's PATH probe) are
 	// independent of capacity. They still gate every actual grant.
-	r := d.p.routeTemplate(&job{v: &j}, 0, d.m, &v, e, true)
+	r := d.p.admit(*d.p.routeTemplate(&job{v: &j}, 0, d.m, &v, e))
 	switch {
 	case r.ruled != "":
 		return r.ruled
