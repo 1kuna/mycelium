@@ -350,8 +350,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
+	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
 	if want <= idle+1e-9 {
-		return r.width > 0 || !m.sated("cpu")
+		return r.width > 0 || !sated
 	}
 	if outranked {
 		return false
@@ -360,7 +361,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return true
 	}
 	busy := m.cores - idle
-	return idle > 0 && !m.sated("cpu") && idle >= busy*(want-idle)/(busy+want)
+	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
 }
 
 // spare is how many cores are unused once the work g marks is gone.
@@ -411,17 +412,25 @@ func (m *machine) peers(c *card, g gone) int {
 
 // cardFits says whether r can use c beside what stays on it.
 func (m *machine) cardFits(c *card, r *route, g gone) bool {
-	peers := 0
+	peers, risk, customers := 0, r.run, r.j.v.Class == "production"
 	for _, h := range m.holds {
 		if !slices.Contains(h.devs, c.d.ID) || g != nil && g(h) {
 			continue
 		}
+		risk += max(0, h.end.Sub(h.start))
+		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
 		if peers++; !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
 			return false
 		}
 	}
 	if peers > 0 {
 		ram := m.pools["ram"]
+		// A fault takes everything on the card with it, so sharing has to
+		// gain more than that loses. Production waits for proof.
+		s := r.est.Sharing
+		if customers && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
+			return false
+		}
 		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.free("ram", g)-ram.reclaim < r.ram {
 			return false
 		}

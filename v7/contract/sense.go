@@ -37,3 +37,26 @@ const (
 	MovableSave    = "save"
 	MovableRestart = "restart"
 )
+
+// Sharing is how runs on one kind of GPU ended, alone on their card and
+// beside another process. A device fault there takes every process with it.
+type Sharing struct {
+	Alone        float64 `json:"alone,omitempty"`
+	AloneFaults  float64 `json:"alone_faults,omitempty"`
+	Shared       float64 `json:"shared,omitempty"`
+	SharedFaults float64 `json:"shared_faults,omitempty"`
+}
+
+// Loss is how much more often a run is lost to a device fault when shared.
+func (s Sharing) Loss() float64 {
+	if s.Shared == 0 {
+		return 0
+	}
+	return max(0, s.SharedFaults/s.Shared-s.AloneFaults/max(1, s.Alone))
+}
+
+// Safe says shared runs have shown they fault no more than runs alone do.
+// One fault is added to both, so a few clean runs prove nothing.
+func (s Sharing) Safe() bool {
+	return s.Shared > 0 && (s.SharedFaults+1)/(s.Shared+1) <= 2*(s.AloneFaults+1)/(s.Alone+1)
+}

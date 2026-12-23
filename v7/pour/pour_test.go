@@ -26,6 +26,7 @@ type world struct {
 	seen     map[string]contract.Estimate // work + variant + machine
 	peaks    map[string][2]uint64         // work + variant: ram, card
 	usage    map[string]float64
+	fills    bool // workers measure whether more work helps
 
 	stops, trials int
 	thrown        time.Duration // work lost to stops
@@ -135,6 +136,12 @@ func (w *world) snapshot() contract.Snapshot {
 			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
 			m.Sample.Attempts = append(m.Sample.Attempts, contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true,
 				Growth: map[string]float64{"ram": 0}, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()})
+		}
+		if w.fills {
+			m.Sample.Fill = contract.Fill{Verdict: contract.FillMore, Room: map[string]uint64{"ram": m.Sample.Pools[0].FreeBytes}}
+			if m.Sample.FreeCPUs == 0 {
+				m.Sample.Fill.Verdict, m.Sample.Fill.Limit = contract.FillHold, "cpu"
+			}
 		}
 		s.Machines = append(s.Machines, m)
 	}
@@ -377,6 +384,7 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 
 func randomWorld(r *rand.Rand) *world {
 	w := newWorld()
+	w.fills = r.IntN(2) == 0
 	systems := []string{"linux", "darwin"}
 	for i := range 1 + r.IntN(6) {
 		var cards []contract.Device
@@ -520,6 +528,11 @@ func TestNoRoomIsLeftBesideWaitingWork(t *testing.T) {
 			for _, x := range pl.Stops {
 				busy[x.Ref.Job], busy[w.jobs[x.Ref.Job].on.Machine], busy[x.To] = true, true, true
 			}
+			for _, j := range w.jobs {
+				if j.on != nil && j.on.Stopping {
+					busy[j.on.StopTo] = true // kept for work on its way
+				}
+			}
 			for _, m := range w.snapshot().Machines {
 				if busy[m.ID] || len(m.Sample.Attempts) == 0 && m.Sample.Pools[0].AtReserve() {
 					continue
@@ -537,7 +550,7 @@ func TestNoRoomIsLeftBesideWaitingWork(t *testing.T) {
 					for vi, v := range j.v.Variants {
 						_, ok := m.Inventory.Lane(v.Target)
 						pk := w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(v))]
-						if ok && v.Cards == 0 && vi == 0 && float64(v.CPUCores) <= cores && pk[0] < ram && pk[0] > 0 {
+						if ok && v.Cards == 0 && vi == 0 && max(float64(v.CPUCores), w.seen[w.key(j, vi, m.ID)].Cores) <= cores && pk[0] < ram && pk[0] > 0 {
 							t.Fatalf("seed %d: %s waits (%s %s) though %s has %.1f cores and %s free", seed, id, pl.Reasons[id].Code, pl.Reasons[id].Detail, m.ID, cores, gib(int64(ram)))
 						}
 					}
@@ -672,6 +685,37 @@ func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
 		}
 		if w.stops != c.moves {
 			t.Fatalf("%gx faster: %d moves, want %d", c.faster, w.stops, c.moves)
+		}
+	}
+}
+
+// Work shares a card unless device faults there cost more than sharing gains.
+// Production shares one only once sharing has proved as safe as not.
+func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		class  string
+		record contract.Sharing
+		shares bool
+	}{
+		{"nothing known", "experiment", contract.Sharing{Alone: 1000}, true},
+		{"rare faults", "experiment", contract.Sharing{Alone: 1000, Shared: 1000, SharedFaults: 5}, true},
+		{"frequent faults", "experiment", contract.Sharing{Alone: 1000, Shared: 10, SharedFaults: 6}, false},
+		{"production, nothing known", "production", contract.Sharing{Alone: 1000}, false},
+		{"production, one fault", "production", contract.Sharing{Alone: 1000, Shared: 100, SharedFaults: 1}, false},
+		{"production, proven", "production", contract.Sharing{Alone: 1000, AloneFaults: 2, Shared: 1000, SharedFaults: 2}, true},
+	} {
+		w := newWorld(box("a", 32, 64, "linux", gpu("xpu:0", "xpu", 24)))
+		for _, id := range []string{"first", "second"} {
+			j := onGPU(work(id, time.Hour, 2, 4, "linux"), "xpu", 4)
+			j.v.Class = c.class
+			w.submit(j)
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 2, SaveTime: contract.Unknown, Sharing: c.record}
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, j.card}
+		}
+		if pl := w.step(t, time.Second); (len(pl.Starts) == 2) != c.shares {
+			t.Errorf("%s: started %d on one card, want sharing %t", c.name, len(pl.Starts), c.shares)
 		}
 	}
 }

@@ -445,7 +445,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	case j.v.Class == "production" && j.tier < h.tier:
 	case !restart:
 		return l, false
-	case j.tier < h.tier || h.back && compareRank(j, h.j) < 0:
+	case j.tier < h.tier || h.back && compareRank(j, h.j) < 0 && j.v.Opening != nil && j.v.Opening.Machine == h.a.Machine: // it borrowed that room from j
 	default: // an equal only makes way if it can carry on somewhere else now
 		if h.a.Class == "interactive" {
 			return l, false
@@ -467,7 +467,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
 	if h.a.Launching {
-		return 0
+		return p.typical.beat
 	}
 	if h.a.CanMove != "" || h.a.Resumable {
 		if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {

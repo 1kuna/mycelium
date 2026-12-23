@@ -453,14 +453,10 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 			}
 		}
 	}
-	idle := r.m.idle
-	if g != nil {
-		for _, h := range r.m.holds {
-			if g(h) {
-				idle += h.cores
-			}
-		}
+	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
+		run /= max(0.001, 1-loss)
 	}
+	idle := r.m.spare(g)
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}

@@ -937,6 +937,7 @@ type Estimate struct {
 	// answer during a first trial must not create a second submission.
 	Superseded   Comparisons   `json:"-"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
+	Sharing      Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
