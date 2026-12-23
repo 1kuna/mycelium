@@ -124,7 +124,8 @@ type marker struct {
 	Public              bool              `json:"public,omitempty"`
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
-	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
+	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
+	RecipeKey           string            `json:"recipe_key,omitempty"`    // unscoped recipe for registered image protection
 }
 
 // check records one passed qualification and what it ran against.

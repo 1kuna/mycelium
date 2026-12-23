@@ -452,6 +452,26 @@ func TestPipCompileRequirements(t *testing.T) {
 	}
 }
 
+func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
+	for _, lines := range []string{
+		"example==1",
+		"--extra-index-url https://download.pytorch.org/whl/xpu\nexample[extra]==1+xpu ; sys_platform == 'linux'",
+		"example @ https://download.pytorch.org/whl/example-1-py3-none-any.whl",
+	} {
+		r := pythonRequirements(lines + "\n")
+		a, b := imageKey(r, "project-a"), imageKey(r, "project-b")
+		if a == "" || a == b {
+			t.Errorf("exact pins from a public registry need one image per project: %q, %q", a, b)
+		}
+	}
+	for _, line := range []string{"example>=1", "--index-url https://registry.invalid/simple\nexample==1",
+		"example @ https://example.invalid/example-1-py3-none-any.whl", "example @ https://files.pythonhosted.org/example-1.tar.gz", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
+		if key := imageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
+			t.Errorf("%q selected retained image %s", line, key)
+		}
+	}
+}
+
 func pythonRequirements(lock string) contract.EnvironmentRecipe {
 	return contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
 		Files: map[string][]byte{"requirements.txt": []byte(lock)}}
@@ -563,12 +583,6 @@ func TestIsolatedImageKeyUsesProjectAndFrozenRecipe(t *testing.T) {
 	key := imageKey(r, "project-a")
 	if key == "" || key == RecipeKey(r) || key == imageKey(r, "project-b") {
 		t.Fatal("isolated key must be distinct from the legacy key and from another project's key")
-	}
-	for _, line := range []string{"example>=1", "example==1", "example @ git+https://example.invalid/example@main"} {
-		loose := pythonRequirements(line + "\n")
-		if a := imageKey(loose, "project-a"); a == "" || a == imageKey(loose, "project-b") {
-			t.Fatalf("%q must have an image of its own project", line)
-		}
 	}
 	r.Files["requirements.txt"] = []byte("example @ https://example.invalid/example-2.tar.gz#sha256=" + digest + "\n")
 	if next := imageKey(r, "project-a"); next == "" || next == key {

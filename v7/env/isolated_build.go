@@ -32,6 +32,11 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+var (
+	fullCommit         = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
+	requirementsDirect = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?\s*@\s*)?(\S+?)(?:\s*;[^@/\\]*?)?((?:\s+--hash=sha256:[a-fA-F0-9]{64})*)$`)
+)
+
 // PrivateInstallReason says why an attempt installs this recipe into its
 // own folder instead of using a reusable image. It is empty when the recipe
 // has an image.
@@ -39,16 +44,19 @@ func PrivateInstallReason(r *contract.EnvironmentRecipe) string {
 	switch {
 	case r == nil || r.IsolatedImage():
 		return ""
+	case r.PythonLock() && r.ImageKey == "":
+		return "installing the environment for this attempt only: a reusable image needs every package at an exact version, with a SHA-256 hash if it comes from outside PyPI and PyTorch"
 	case r.PythonLock():
 		return "installing the environment for this attempt only: this worker cannot build environment images"
 	}
 	return "installing the environment for this attempt only: environment images need a Python lock"
 }
 
-// imageKey names a Python recipe's image. Only a lock whose every package is
+// imageKey names a Python recipe's image. A version range or a branch means
+// whatever it resolves to today, so each attempt installs it. Only a lock whose every package is
 // a hashed wheel from a public registry is shared between projects.
 func imageKey(r contract.EnvironmentRecipe, project string) string {
-	if !r.PythonLock() {
+	if !r.PythonLock() || path.Base(r.LockFile) == "requirements.txt" && !frozenRequirements(string(r.Files["requirements.txt"])) {
 		return ""
 	}
 	if publicPythonRecipe(r) {
@@ -257,6 +265,59 @@ func localLockSource(r contract.EnvironmentRecipe) bool {
 	return false
 }
 
+// frozenRequirements reports whether the text alone fixes what it installs.
+// PyPI and PyTorch name one release per version, so an exact pin or wheel
+// URL there needs no hash. The first build then decides the bytes. Any other
+// source needs one.
+func frozenRequirements(requirements string) bool {
+	unhashed, otherIndex := false, false
+	for line := range requirementLines(requirements) {
+		if line[0] == '-' {
+			at := strings.IndexAny(line, " =\t")
+			if at < 0 {
+				return false
+			}
+			switch line[:at] {
+			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
+				index := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))
+				if networkArtifact(index) != nil {
+					otherIndex = otherIndex || !publicRegistryURL(index)
+					continue
+				}
+			}
+			return false
+		}
+		if pinnedRequirement.MatchString(line) {
+			unhashed = unhashed || !strings.Contains(line, "--hash=sha256:")
+			continue
+		}
+		m := requirementsDirect.FindStringSubmatch(line)
+		if len(m) == 0 {
+			return false
+		}
+		if raw, git := strings.CutPrefix(m[1], "git+"); git {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+				return false
+			}
+			at := strings.LastIndex(u.Path, "@")
+			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
+				return false
+			}
+			continue
+		}
+		u := networkArtifact(m[1])
+		if u == nil {
+			return false
+		}
+		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
+		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) && !(publicRegistryURL(m[1]) && strings.HasSuffix(u.Path, ".whl")) {
+			return false
+		}
+	}
+	return !unhashed || !otherIndex
+}
+
 func networkArtifact(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -400,7 +461,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return err
 	}
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
-	err = c.installPython(ctx, req, pythonInstall{dir: work, scratch: stage, env: environ, unsized: staging, logs: logs, run: run})
+	err = c.installPython(ctx, req, pythonInstall{dir: work, scratch: stage, env: environ, unsized: staging, logs: logs, run: run, wheels: &m.WheelDigests})
 	if err != nil {
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
@@ -426,6 +487,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	// Attempts run from private views that are thrown away, so an image
+	// without bytecode is compiled again at every start. The recorded path is
+	// neutral: Python replaces it on import, and the files can be shared and
+	// moved. A checked hash still notices a source file the attempt edits.
+	// Packages ship templates that do not compile, and an image works without
+	// bytecode, so only a build that has to stop returns here.
+	phase("compile")
+	python := filepath.Join(image, "venv", "bin", "python")
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-m", "compileall", "-qq", "-j", "0",
+		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || buildResourceRefusal(err) {
+			return marker{}, err
+		}
+		fmt.Fprintf(logs, "environment %s: some files have no bytecode\n", short(r.Key))
+	}
 	phase("verify")
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
@@ -449,6 +525,16 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	copyBytes, imageBytes, err := isolatedPublishBytes(ctx, image)
 	if err != nil {
 		return marker{}, err
+	}
+	needed := copyBytes
+	if copyBytes > staging {
+		// Bytecode is not worth another build. The next one has room for it.
+		if err := dropBytecode(image); err != nil {
+			return marker{}, err
+		}
+		if copyBytes, imageBytes, err = isolatedPublishBytes(ctx, image); err != nil {
+			return marker{}, err
+		}
 	}
 	m.Bytes = imageBytes
 	if copyBytes > staging {
@@ -496,7 +582,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	// Keep learned headroom for transient installer files on future rebuilds.
-	c.recordBytes(r.Key, max(measured, copyBytes, used+used/8))
+	c.recordBytes(r.Key, max(measured, needed, used+used/8))
 	return m, nil
 }
 
@@ -715,6 +801,16 @@ func isolatedPublishBytes(ctx context.Context, image string) (reservation, paylo
 		return nil
 	})
 	return reservation, payload, err
+}
+
+// dropBytecode removes compiled files, which Python remakes in memory.
+func dropBytecode(image string) error {
+	return filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() && strings.HasSuffix(name, ".pyc") && filepath.Base(filepath.Dir(name)) == "__pycache__" {
+			err = os.Remove(name)
+		}
+		return err
+	})
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

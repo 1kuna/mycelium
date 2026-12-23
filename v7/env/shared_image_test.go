@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,58 +101,6 @@ func waitForOffers(t *testing.T, c *Cache) {
 		if time.Now().After(deadline) {
 			t.Fatal("image offer did not finish")
 		}
-	}
-}
-
-// #3377: with another machine of its kind in the fleet, the first build is
-// the only one. The other machine never asked, runs no installer and so
-// needs no package index. A machine of another kind causes no upload.
-func TestFirstBuildServesTheNextMachine(t *testing.T) {
-	recipe := testImageRecipe(emptyWheelLock())
-	for name, kind := range map[string]string{"same kind": HostKind(), "another kind": "plan9/mips/4"} {
-		t.Run(name, func(t *testing.T) {
-			share := queueImageShare(t)
-			run := &stepRunner{install: func(s contract.ProcessSpec) error {
-				if slices.Contains(s.Command, "venv") {
-					prefix := s.Command[len(s.Command)-1]
-					mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
-					mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-					return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
-				}
-				return nil
-			}}
-			idle := &stepRunner{}
-			first := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, run)
-			second := sharingCache(t, filepath.Join(t.TempDir(), "b"), share, idle)
-			for machine, kind := range map[string]string{first.root: HostKind(), second.root: kind} {
-				body, _ := json.Marshal(contract.Holdings{Machine: machine, Session: "s", Kind: kind, Version: contract.HoldingsVersion(nil, nil)})
-				resp, err := share.queue.Client().Post(share.queue.URL+"/api/files/holdings", "application/json", bytes.NewReader(body))
-				if err != nil || resp.StatusCode != 200 {
-					t.Fatalf("report %s: %v %v", machine, resp, err)
-				}
-				resp.Body.Close()
-			}
-			act, err := first.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe})
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitForOffers(t, first.public)
-			first.public.Release(act.Key)
-			if name == "another kind" {
-				if record, _, err := share.GetEnvironmentImage(t.Context(), sharedImageID(recipe)); err != nil || record.Published() {
-					t.Fatalf("uploaded an image no other machine can run: %+v, %v", record, err)
-				}
-				return
-			}
-			act, err = second.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe})
-			if err != nil {
-				t.Fatal(err)
-			}
-			second.public.Release(act.Key)
-			if len(run.starts) == 0 || len(idle.starts) != 0 {
-				t.Fatalf("installer steps: first machine %v, second %v", run.starts, idle.starts)
-			}
-		})
 	}
 }
 

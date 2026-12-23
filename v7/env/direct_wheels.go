@@ -217,6 +217,18 @@ func (w *wheelServer) completed() map[string]*servedWheel {
 	return out
 }
 
+// installed lists the digests of the archives served to the installer.
+func (w *wheelServer) installed() []string {
+	var digests []string
+	for _, entry := range w.completed() {
+		if entry.file != nil {
+			digests = append(digests, entry.wheel.digest)
+		}
+	}
+	slices.Sort(digests)
+	return slices.Compact(digests)
+}
+
 func (w *wheelServer) downloadFailures() error {
 	var failures error
 	for _, entry := range w.completed() {

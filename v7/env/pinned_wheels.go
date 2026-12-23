@@ -28,6 +28,7 @@ type pythonInstall struct {
 	unsized uint64 // bytes to reserve for a wheel of unknown length; 0 when already reserved
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
+	wheels  *[]string // receives the digests of the installed archives
 }
 
 // installPython runs the frozen install for every kind of Python lock. The
@@ -105,6 +106,9 @@ func (c *Cache) syncWheels(ctx context.Context, req contract.EnvRequest, in pyth
 	env["UV_HTTP_TIMEOUT"] = "86400"
 	fmt.Fprintf(in.logs, "environment %s: installing verified wheels\n", short(r.Key))
 	err = in.run(env, "pip", "sync", "--python", python, "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
+	if err == nil && in.wheels != nil {
+		*in.wheels = server.installed()
+	}
 	if err != nil && ctx.Err() == nil && IsInstallerExit(err) {
 		wheelErr = server.close()
 	}

@@ -50,13 +50,21 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform"} {
+	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform", "unhashed source pin", "unhashed wheel pin"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
 			if kind == "bad hash" || kind == "multi-platform" {
 				fixture = "registry"
 			}
-			r := sourceLockFixture(t, fixture)
+			var r contract.EnvironmentRecipe
+			switch kind {
+			case "unhashed source pin": // PyPI has no wheel for it
+				r = pythonRequirements("docopt==0.6.2\n")
+			case "unhashed wheel pin":
+				r = pythonRequirements("docopt-ng==0.9.0\n")
+			default:
+				r = sourceLockFixture(t, fixture)
+			}
 			c.project.fixedStaging = 768 << 20
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
@@ -136,6 +144,34 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
 			}
 			python = filepath.Join(peer.public.envDir(r.Key), "venv", "bin", "python")
+			// The fetched image starts from the builder's bytecode, and a
+			// job's edit to a package still takes effect.
+			python3 := func(script string) string {
+				out, err := exec.CommandContext(t.Context(), python, "-B", "-v", "-c", "import docopt; "+script).CombinedOutput()
+				if err != nil {
+					t.Fatalf("fetched interpreter: %v\n%s", err, out)
+				}
+				return string(out)
+			}
+			module := peer.public.envDir(r.Key)
+			if out := python3("print('ran ' + docopt.docopt.__code__.co_filename)"); !strings.Contains(out, ".pyc matches "+module) || !strings.Contains(out, "ran "+module) {
+				t.Fatalf("fetched image compiled its sources or names another path:\n%s", out)
+			}
+			sources, err := filepath.Glob(filepath.Join(module, "venv", "lib", "python*", "site-packages", "docopt*", "__init__.py"))
+			if single, _ := filepath.Glob(filepath.Join(module, "venv", "lib", "python*", "site-packages", "docopt.py")); err == nil {
+				sources = append(sources, single...)
+			}
+			if len(sources) != 1 {
+				t.Fatalf("docopt sources: %v, %v", sources, err)
+			}
+			source, err := os.ReadFile(sources[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sources[0], append(source, "\nedited = True\n"...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			python3("assert docopt.edited")
 			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
 				t.Fatalf("fetched interpreter: %v\n%s", err, out)
 			}
@@ -549,6 +585,36 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	}
 }
 
+// Bytecode is optional: an image that fits without it is published, and the
+// next build reserves room for both.
+func TestBytecodeNeverForcesAnotherBuild(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	c := newCacheAt(t.TempDir(), nil, &stepRunner{install: func(spec contract.ProcessSpec) error {
+		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+		site := filepath.Join(venv, "lib", "python3.12", "site-packages")
+		if !slices.Contains(spec.Command, "compileall") {
+			mustWrite(t, filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			mustWrite(t, filepath.Join(venv, "bin", "python"), nil, 0700)
+			return os.MkdirAll(site, 0700)
+		}
+		for i := range 8000 { // a block each, more than the volume in all
+			mustWrite(t, filepath.Join(site, "__pycache__", fmt.Sprint(i, ".pyc")), nil, 0600)
+		}
+		return nil
+	}}, nil)
+	c.fixedStaging = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	r.Key = imageKey(r, "fixture")
+	if _, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(filepath.Join(c.envDir(r.Key), "venv", "lib", "python3.12", "site-packages", "__pycache__"))
+	if err != nil || len(left) != 0 || c.measuredBytes(r.Key) <= c.fixedStaging {
+		t.Fatalf("published %d compiled files, learned %d bytes, %v", len(left), c.measuredBytes(r.Key), err)
+	}
+}
+
 func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
@@ -698,6 +764,9 @@ const (
 func stagingFillRunner(scratch int64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
+		if slices.Contains(spec.Command, "compileall") {
+			return nil
+		}
 		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
 		if err != nil {
 			return err
@@ -986,5 +1055,59 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	cancel()
 	if err := <-result; err != context.Canceled {
 		t.Fatalf("probe cancellation was reported as a setup failure: %v", err)
+	}
+}
+
+// #3377: with another machine of its kind in the fleet, the first build is
+// the only one. The other machine never asked, runs no installer and so
+// needs no package index. A machine of another kind causes no upload.
+func TestFirstBuildServesTheNextMachine(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	recipe := testImageRecipe(emptyWheelLock())
+	for name, kind := range map[string]string{"same kind": HostKind(), "another kind": "plan9/mips/4"} {
+		t.Run(name, func(t *testing.T) {
+			share := queueImageShare(t)
+			run := &stepRunner{install: func(s contract.ProcessSpec) error {
+				if slices.Contains(s.Command, "sync") {
+					prefix := s.Env["UV_PROJECT_ENVIRONMENT"]
+					mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+					mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+					return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
+				}
+				return nil
+			}}
+			idle := &stepRunner{}
+			first := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, run)
+			second := sharingCache(t, filepath.Join(t.TempDir(), "b"), share, idle)
+			for machine, kind := range map[string]string{first.root: HostKind(), second.root: kind} {
+				body, _ := json.Marshal(contract.Holdings{Machine: machine, Session: "s", Kind: kind, Version: contract.HoldingsVersion(nil, nil)})
+				resp, err := share.queue.Client().Post(share.queue.URL+"/api/files/holdings", "application/json", bytes.NewReader(body))
+				if err != nil || resp.StatusCode != 200 {
+					t.Fatalf("report %s: %v %v", machine, resp, err)
+				}
+				resp.Body.Close()
+			}
+			act, err := first.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForOffers(t, first.public)
+			first.public.Release(act.Key)
+			if name == "another kind" {
+				if record, _, err := share.GetEnvironmentImage(t.Context(), sharedImageID(recipe)); err != nil || record.Published() {
+					t.Fatalf("uploaded an image no other machine can run: %+v, %v", record, err)
+				}
+				return
+			}
+			act, err = second.public.prepareImage(t.Context(), contract.EnvRequest{Recipe: recipe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			second.public.Release(act.Key)
+			if len(run.starts) == 0 || len(idle.starts) != 0 {
+				t.Fatalf("installer steps: first machine %v, second %v", run.starts, idle.starts)
+			}
+		})
 	}
 }
