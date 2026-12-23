@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -57,6 +58,11 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 			PRAGMA query_only=ON`, nil)
 		return err
 	})
+	// This record makes the queue check every row before it opens, not beside
+	// the reads counted here.
+	if err := os.WriteFile(e.cfg.DB+".damaged", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	e.reopen()
 	armed.Store(true)
 	q := e.q

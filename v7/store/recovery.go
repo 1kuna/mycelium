@@ -52,7 +52,7 @@ const checkpointPages = 1000
 // crosses the interval, so one decision would pay for a thousand pages and
 // two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
-	defer close(d.checkpointed)
+	defer d.background.Done()
 	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous(FULL)"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)

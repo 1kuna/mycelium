@@ -1322,6 +1322,17 @@ isolated queue and compare job, attempt and ledger records. Fence the old
 authority and reconcile worker custody and external files before exposing a
 disaster recovery queue to workers.
 
+### When a plain queue finds damage
+
+A queue kept in plain SQLite rows checks the structure of its database when it
+opens, and each row when it reads it. After it starts serving, it checks every
+index and row once in the background, at low disk priority on Linux. If any
+check fails, the queue stops, logs what is damaged and records it in
+`queue.db.damaged`. While that file exists, each start checks the whole
+database before serving and refuses to serve if it is still damaged. Restore a
+backup as described below. The next start removes the record once the database
+passes.
+
 ### Schedule backups of a plain queue
 
 A queue kept in plain SQLite rows uses the same `queue-backup.json`, NAS copy
