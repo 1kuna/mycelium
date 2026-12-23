@@ -100,18 +100,19 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
-	shadowRoom    map[*machine]*shadowRoom
 }
 
 type job struct {
-	quote    *contract.ReplicaQuote
-	v        *contract.JobView
-	rank     rankKey
-	yield    *fence // room owed to the named waiter while choosing this job's route
-	started  *route
-	active   *holder  // current attempt supplying downstream forecasts
-	shadow   []*route // qualified routes, independent of provisional charges
-	position int
+	quote      *contract.ReplicaQuote
+	v          *contract.JobView
+	rank       rankKey
+	yield      *fence // room owed to the named waiter while choosing this job's route
+	started    *route
+	active     *holder  // current attempt supplying downstream forecasts
+	candidates []*route // routes with room when last checked, once listed
+	listed     bool
+	templates  []*route // by machine, then variant
+	position   int
 }
 
 func newPass(s *contract.Snapshot) *pass {
@@ -144,7 +145,8 @@ func newPass(s *contract.Snapshot) *pass {
 		p.machines = append(p.machines, p.newMachine(&s.Machines[i]))
 	}
 	slices.SortFunc(p.machines, func(a, b *machine) int { return compareStrings(a.v.ID, b.v.ID) })
-	for _, m := range p.machines {
+	for i, m := range p.machines {
+		m.index = i
 		p.byID[m.v.ID] = m
 	}
 	p.scarcities()

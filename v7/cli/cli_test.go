@@ -822,11 +822,11 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 
 func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: Delegate=memory cpu -> Delegate=memory cpu io"}]}`)
+		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: local unit differs from generated unit"}]}`)
 	}))
 	defer srv.Close()
 	out, stderr, code := runCLI(t, srv.URL, "", "status")
-	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: Delegate=memory cpu -> Delegate=memory cpu io") {
+	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: local unit differs from generated unit") {
 		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
 	}
 	if !strings.Contains(out, "worker-a/xpu:1 is off: maintenance") || !strings.Contains(out, "next: myce host status worker-a\n") {

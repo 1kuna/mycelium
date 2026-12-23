@@ -14,9 +14,6 @@ import (
 // route is one way a job can run: one variant on one machine.
 type route struct {
 	peers         int // predicted co-runners for a measured single-device route
-	fill          []uint8
-	greedy        *bool
-	available     []uint8
 	residentBlock bool
 	failedSets    map[string]bool // exact collective checks at the selected width
 	verifiedSets  [][]string      // only these sets may start a verified multi-card job
@@ -222,8 +219,22 @@ func (p *pass) startOptions(r *route) []*route {
 	return out
 }
 
+// template is the plan's one answer to what variant vi needs on m and
+// whether the job may run there. Callers must not change it. A what-if about
+// another machine state, variant or job builds its own with variantNow.
+func (p *pass) template(j *job, vi int, m *machine) *route {
+	if j.templates == nil {
+		j.templates = make([]*route, len(p.machines)*len(j.v.Variants))
+	}
+	r := &j.templates[m.index*len(j.v.Variants)+vi]
+	if *r == nil {
+		*r = p.routeTemplate(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+	}
+	return *r
+}
+
 func (p *pass) routeNow(j *job, vi int, m *machine) *route {
-	return p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+	return p.fitRoute(p.admit(*p.template(j, vi, m)))
 }
 
 // Both minimums constrain the same pool on a unified host, including
@@ -257,7 +268,7 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	return p.fitRoute(p.eligibleRoute(j, vi, m, v, e))
+	return p.fitRoute(p.admit(*p.routeTemplate(j, vi, m, v, e)))
 }
 
 // Keep physical fit available even at a project or group limit. A
@@ -274,42 +285,45 @@ func (p *pass) fitRoute(r *route) *route {
 }
 
 // Retry a failed route after new worker evidence, not on another report of
-// the same session, software and execution environment.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant) string {
+// the same session, software and execution environment. A failure with a
+// retry time also clears then.
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
 	failure := j.LaunchFailures[m.ID][key]
-	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint {
+	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint &&
+		(failure.Until == nil || now.Before(*failure.Until)) {
 		return failure.Detail
 	}
 	return ""
 }
 
-func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	r := p.routeTemplate(j, vi, m, v, e, true)
+// admit applies the checks that change as this pass places work.
+func (p *pass) admit(template route) *route {
+	r, m := &template, template.m
+	if r.ruled == "" && !r.diskPossible() {
+		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
+	}
 	if !r.open() {
 		return r
 	}
-	r.cands = m.uncontestedFirst(j, r.cands)
+	r.cands = m.uncontestedFirst(r.j, r.cands)
 	if deficit := r.startDeficit(); deficit != "" {
 		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
 		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, deficit)
 		r.block = &b
-		return r
 	}
-	r.prepare = !r.v.Prepared(j.v.PrivateSetup(), m.v)
 	return r
 }
 
-// routeTemplate resolves worker-specific needs and eligibility. Shadow
-// placements share this template and check actual disk headroom at
-// admission. The ceiling explanation depends on live shared reservations.
-func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
+// routeTemplate resolves worker-specific needs and eligibility.
+func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	if v.HasEnvironment() {
 		selected := j.v.VariantForInventory(*v, m.v.Inventory)
 		v = &selected
 	}
-	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
+	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v),
+		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
 	if r.ruled == "" && v.Cards == 0 {
@@ -330,8 +344,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.ruled = "too little guest memory for its expected peak"
 	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
-	case checkDiskCeiling && !r.diskPossible():
-		r.ruled = "storage reservation too small"
 	}
 	if r.ruled != "" {
 		r.staticShortage = true
@@ -354,8 +366,12 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if detail := launchFailure(j.v, m.v, *v); detail != "" {
+	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
 		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
+		if j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))].Until != nil {
+			reason.Clears = "the retry delay passes, or the worker restarts"
+			reason.Next = "restore the storage this input comes from"
+		}
 		r.block = &reason
 		return r
 	}
@@ -850,6 +866,7 @@ func (m *machine) uncontestedFirst(j *job, cands []*device) []*device {
 		}
 		return n
 	}
+	cands = slices.Clone(cands)
 	slices.SortStableFunc(cands, func(a, b *device) int { return cmp.Compare(heads(a), heads(b)) })
 	return cands
 }
@@ -1178,108 +1195,94 @@ func clearlyBetter(a, b cost) bool {
 	return false
 }
 
-// best takes the routes no other route is clearly better than, and breaks
-// the tie by today's order. why says what decided it.
+// best takes the pick of the routes, unless another route no worse for this
+// job lets more waiting work start in rank order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
-	// Preserve ranked starts before comparing measured contention costs.
-	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
-		return r.startable() && r.est.DeviceTiming.Shared > 0
-	}) {
-		least := math.MaxInt
-		for _, r := range rs {
-			least = min(least, r.j.v.Refused[r.m.v.ID])
-		}
-		if p.shadowRoom == nil {
-			p.indexShadow()
-		}
-		best := map[bool][]uint8{}
-		for _, r := range rs {
-			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
-				continue
-			}
-			if !p.greedyFillsPrefix(r) {
-				r.fill = p.assignedFill(r)
-			}
-			if fill := r.fill; slices.Compare(fill, best[r.backfill]) > 0 {
-				best[r.backfill] = fill
-			}
-		}
-		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
-			return r.startable() && r.j.v.Refused[r.m.v.ID] == least &&
-				slices.Compare(r.fill, best[r.backfill]) < 0
-		})
-		if len(kept) == 1 {
-			return kept[0], "starts more work in rank order"
-		}
-		rs = kept
+	b, why := p.pick(rs)
+	if b == nil || !b.startable() || len(rs) == 1 {
+		return b, why
 	}
-	return p.pick(rs, p.tieKey)
+	rivals := slices.DeleteFunc(p.choices(rs), func(r *route) bool {
+		return r == b || !r.startable() || r.backfill != b.backfill
+	})
+	if len(rivals) == 0 {
+		return b, why
+	}
+	later := p.startable(b.j)
+	most, full := p.fill(b, later, nil)
+	if full {
+		return b, why
+	}
+	kept := []*route{b}
+	for _, r := range rivals {
+		bits, _ := p.fill(r, later, most)
+		switch slices.Compare(bits, most) {
+		case 1:
+			most, kept = bits, []*route{r}
+		case 0:
+			kept = append(kept, r)
+		}
+	}
+	if kept[0] == b {
+		return b, why
+	}
+	b, _ = p.pick(kept)
+	return b, "starts more work in rank order"
 }
 
-func (p *pass) pick(rs []*route, tie func(a, b *route) (int, string)) (*route, string) {
-	if len(rs) == 0 {
-		return nil, ""
-	}
-	if len(rs) == 1 {
-		return rs[0], "only route"
-	}
+// choices are the routes a job may take to let more ranked work start.
+// That comes before a measured sharing cost, but not before a faster route.
+func (p *pass) choices(rs []*route) []*route {
+	return p.contenders(rs, slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.est.DeviceTiming.Shared > 0 }))
+}
+
+// contenders drops routes that refused this job more often than another did.
+// Unless slower is set, it also drops those another route clearly beats.
+func (p *pass) contenders(rs []*route, slower bool) []*route {
 	costs := make([]cost, len(rs))
-	leastRefusals := math.MaxInt
+	least := math.MaxInt
 	for i, r := range rs {
 		costs[i] = p.cost(r)
-		leastRefusals = min(leastRefusals, r.j.v.Refused[r.m.v.ID])
+		least = min(least, r.j.v.Refused[r.m.v.ID])
 	}
-	var b *route
-	dominated := 0
+	out := make([]*route, 0, len(rs))
 	for i, r := range rs {
-		if r.j.v.Refused[r.m.v.ID] > leastRefusals {
-			continue
+		beaten := r.j.v.Refused[r.m.v.ID] > least
+		for k, o := range rs {
+			beaten = beaten || !slower && k != i && o.j.v.Refused[o.m.v.ID] == least && clearlyBetter(costs[k], costs[i])
 		}
-		beaten := false
-		for k := range rs {
-			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
-				beaten = true
-				break
-			}
-		}
-		if beaten {
-			dominated++
-			continue
-		}
-		if b == nil {
-			b = r
-		} else if c, _ := tie(r, b); c < 0 {
-			b = r
+		if !beaten {
+			out = append(out, r)
 		}
 	}
-	switch {
-	case dominated == len(rs)-1:
+	return out
+}
+
+func (p *pass) pick(rs []*route) (*route, string) {
+	switch len(rs) {
+	case 0:
+		return nil, ""
+	case 1:
+		return rs[0], "only route"
+	}
+	left := p.contenders(rs, false)
+	b := slices.MinFunc(left, p.tie)
+	if len(left) == 1 && len(p.contenders(rs, true)) > 1 {
 		return b, "expected first to an accepted result"
 	}
-	why := "tie"
-	for _, r := range rs {
-		if r != b && r.j.v.Refused[r.m.v.ID] == leastRefusals {
-			if c, name := tie(b, r); c < 0 && name != "" {
-				why = "tie: " + name
-				break
+	for _, r := range left {
+		if r != b {
+			if c, name := p.placementTie(b, r); c < 0 && name != "" {
+				return b, "tie: " + name
 			}
 		}
 	}
-	return b, why
+	return b, "tie"
 }
 
 func (p *pass) tie(a, b *route) int {
-	c, _ := p.tieKey(a, b)
+	c, _ := p.placementTie(a, b)
 	return c
-}
-
-func (p *pass) tieKey(a, b *route) (int, string) {
-	if a.startable() && b.startable() && a.backfill == b.backfill {
-		if c := p.compareFill(a, b); c != 0 {
-			return c, "starts more work in rank order"
-		}
-	}
-	return p.placementTie(a, b)
 }
 
 // Preserve scarce machines, prefer warm routes, and use an idle card before

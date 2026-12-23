@@ -99,6 +99,8 @@ access to attempt files. The `retained` scopes include
 `project_package_environment` for a project-scoped image,
 `public_package_environment` for a shared public image and
 `public_package_downloads` for any verified public wheel downloads still cached.
+`shared_model_snapshots` means the job read a model from the worker's shared
+cache; public hub models stay there, private and gated ones are deleted.
 Uploaded wheel archives stay in the queue's project wheel store. The receipt arrives at the next
 successful worker check-in. Accepted queue files and logs follow their usual
 retention.

@@ -162,3 +162,10 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
 	}
 }
+
+func TestOSWarningHoldsStartsOnlyWhereItMeansNoRoom(t *testing.T) {
+	linux := goruntime.GOOS == "linux"
+	if noStartRoom(false, true) || !noStartRoom(true, true) || noStartRoom(true, false) == linux {
+		t.Fatal("a Linux stall must hold starts only on unified CUDA; other warnings hold everywhere")
+	}
+}
