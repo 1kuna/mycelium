@@ -12,6 +12,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // During a rolling upgrade an older stager reports only the storage class.
@@ -245,17 +246,27 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 }
 
 // A worker that freed its file cache and still lacked room gets the job back
-// after a while, and the job loses nothing.
+// after a while, or once a reading shows room that needs no cache freed. The
+// job loses nothing.
 func TestCacheNotFreedWaits(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	j := e.submit(spec("x"))
+	cache := uint64(30 << 30)
+	checkin := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory, Attempts: reports, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30, ReclaimableBytes: cache}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
 	offer := func() *contract.Directive {
-		e.checkin("m1", "s1")
+		checkin()
 		e.tick()
-		return find(e.checkin("m1", "s1"), contract.ActStart)
+		return find(checkin(), contract.ActStart)
 	}
 	cause := contract.ErrLaunchRAM.Cause
 	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed its own file cache"
@@ -264,7 +275,7 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		if first == nil {
 			t.Fatal("the route was not tried")
 		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &cause})
+		checkin(contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &cause})
 		e.clock.Advance(wait - time.Second)
 		if early := offer(); early != nil {
 			t.Fatalf("tried again before %s", wait)
@@ -275,8 +286,19 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		}
 		e.clock.Advance(time.Second)
 	}
-	if offer() == nil {
+	last := offer()
+	if last == nil {
 		t.Fatal("the route stayed closed")
+	}
+	checkin(contract.AttemptReport{Ref: last.Ref, Phase: contract.PhaseRefused, Cause: &cause})
+	e.clock.Advance(time.Second)
+	if offer() != nil {
+		t.Fatal("tried again while cache still holds the room")
+	}
+	cache = 0
+	e.clock.Advance(time.Second)
+	if offer() == nil {
+		t.Fatal("room that needs no cache freed did not end the wait")
 	}
 }
 
@@ -664,5 +686,74 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 	defer e.q.mu.Unlock()
 	if got := e.q.jobs[j.ID].RAMRetries["m1"]; got.Needs != 11<<30 || got.Waiting(contract.Sample{}) {
 		t.Fatalf("retry %+v, want it to need 11 GiB there", got)
+	}
+}
+
+// A sidecar that isn't ready in time is a launch that failed: the command
+// never started, so the job tries again, elsewhere first.
+func TestSidecarNotReadyTriesAgain(t *testing.T) {
+	t.Parallel()
+	for _, detail := range []string{"sidecar_readiness_timeout", "sidecar_exited_before_ready"} {
+		t.Run(detail, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			s := spec("x")
+			s.Class = "production"
+			j := e.submit(s)
+			offer := func(machine string) *contract.Directive {
+				e.checkin(machine, "s-"+machine)
+				e.tick()
+				return find(e.checkin(machine, "s-"+machine), contract.ActStart)
+			}
+			fail := func(machine, detail string) {
+				t.Helper()
+				start := offer(machine)
+				if start == nil {
+					t.Fatalf("not tried on %s", machine)
+				}
+				code := 125
+				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: start.Ref, Machine: machine, Session: "s-" + machine, ExitCode: &code,
+					Released: true, Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed", DetailCode: detail}}))
+			}
+			fail("m1", detail)
+			if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 1 {
+				t.Fatalf("after one slow sidecar: %s, %d losses", got.State, got.Losses)
+			}
+			if offer("m1") != nil {
+				t.Fatal("tried again at once where it just failed")
+			}
+			// The other machine takes it now. A command that starts ends the row.
+			ref := e.start("m2", "s-m2")
+			if ref.Job != j.ID {
+				t.Fatalf("m2 started %+v", ref)
+			}
+			must(t, e.complete("m2", "s-m2", ref, false, contract.OutcomeHostFault, nil))
+			// It may go straight back to m2, so the new row starts there.
+			fail("m2", detail)
+			for try := 2; try <= maxSidecarTries; try++ {
+				if got := e.job(j.ID); got.State != contract.StateQueued {
+					t.Fatalf("before try %d: %s %s", try, got.State, got.Reason)
+				}
+				e.clock.Advance(time.Hour)
+				e.reopen()
+				fail("m1", detail)
+			}
+			got := e.job(j.ID)
+			if got.State != contract.StateFailed || e.stored(j.ID).Diagnostic != "sidecar_failed" || !strings.Contains(got.Reason, "3 times in a row") {
+				t.Fatalf("after its last try: %s %s %q", got.State, e.stored(j.ID).Diagnostic, got.Reason)
+			}
+		})
+	}
+	// A sidecar that can't be executed won't be on the next try either.
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	start := find(e.checkin("m1", "s1"), contract.ActStart)
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: start.Ref, Machine: "m1", Session: "s1", Released: true,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed", DetailCode: "sidecar_start_failed"}}))
+	if got := e.job(j.ID); got.State != contract.StateFailed {
+		t.Fatalf("a sidecar that can't be executed: %s", got.State)
 	}
 }

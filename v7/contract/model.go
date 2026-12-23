@@ -1134,6 +1134,10 @@ type MachineView struct {
 	Running          []RunningAttempt
 	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
+	// Jobs of unknown size that ended here one after the other without
+	// trouble over memory, and when the last did.
+	Unsized     int       `json:"-"`
+	UnsizedLast time.Time `json:"-"`
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -1204,6 +1208,8 @@ type LaunchFailure struct {
 	Failures int        `json:"failures,omitempty"`
 	// Unsupported marks an environment that can't be installed on this platform.
 	Unsupported bool `json:"unsupported,omitempty"`
+	// Cache marks a launch that lacked RAM only because file cache held it.
+	Cache bool `json:"cache,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.

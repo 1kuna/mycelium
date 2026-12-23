@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -378,9 +379,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
-	for _, source := range a.MemorySources {
-		v.Guessed = v.Guessed || source == contract.MemoryGuess
-	}
+	v.Guessed = guessed(a)
 	if a.Stop != nil {
 		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
@@ -450,6 +449,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
+		Unsized: m.unsized, UnsizedLast: m.unsizedLast,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
 		PreparationHeld:   m.preparing,
@@ -937,7 +937,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
 			// a confirmed start or loss of eligibility ends it.
-			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && j.Opening != p.Openings[id] {
+			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && !reflect.DeepEqual(j.Opening, p.Openings[id]) {
 				w.job(id).Opening = p.Openings[id]
 			}
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {

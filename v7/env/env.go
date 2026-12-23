@@ -77,8 +77,9 @@ type Cache struct {
 	usersChanged chan struct{}
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
-	buildTools   *Cache // worker-owned pinned tools for scoped builds
-	measurements *Cache // attempt-only builds keep size estimates outside the attempt
+	leftovers    map[string]*Leftover // build folders an unfinished installer still owns
+	buildTools   *Cache               // worker-owned pinned tools for scoped builds
+	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -1413,6 +1414,22 @@ type BuildCleanupPending struct {
 	Exited       <-chan contract.Exit
 	stopErr      error // published by KillReturned
 	cleanup      func(context.Context) error
+}
+
+// Stuck reports that the kernel took the kill and every thread left is inside
+// a system call it can't leave yet. The installer runs no more of its code and
+// asks for no more memory. It still owns its folder and volume.
+func (p *BuildCleanupPending) Stuck() bool {
+	_, err := p.StopResult()
+	return stuckReason(err) != ""
+}
+
+func stuckReason(err error) string {
+	var failure *contract.CauseError
+	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" {
+		return failure.Cause.Reason
+	}
+	return ""
 }
 
 // FinishStage binds cleanup to the worker lifetime, before the pending

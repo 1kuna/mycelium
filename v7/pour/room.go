@@ -487,7 +487,8 @@ func (m *machine) bears(r *route, g gone) bool {
 // widens says whether one more job of unknown size may start where nothing
 // yet says how large such jobs get. The first starts alone. It climbs before
 // those that start after it, so it is the warning: each time it has stayed
-// level for as long as news of it may take, one more joins. While they climb,
+// level for as long as news of it may take, one more joins. So does one for
+// each that ended without trouble since the first of them. While they climb,
 // another joins only after as long again as it took to add the last, and only
 // if all of them fit once they get as large as the largest is on its way to.
 // Work is never stopped to hurry this along: what g marks still counts.
@@ -513,13 +514,21 @@ func (m *machine) widens(r *route, g gone) bool {
 			}
 		}
 	}
+	allowance, ended := max(m.v.Allowance, time.Second), 0
+	if m.v.Unsized > 0 && oldest.Sub(m.v.UnsizedLast) <= allowance {
+		ended = m.v.Unsized
+	}
 	switch {
 	case there == 0:
 		return true
+	case left < 0 && !first.IsZero():
+		return false
+	case there <= ended:
+		return true
 	case !first.IsZero():
-		return left >= 0 && now.Sub(last) >= last.Sub(first)
+		return now.Sub(last) >= last.Sub(first)
 	}
-	return now.Sub(oldest) >= time.Duration(there)*max(m.v.Allowance, time.Second)
+	return now.Sub(oldest) >= time.Duration(there-ended)*allowance
 }
 
 // climbs says whether h, whose size nobody knew, still grows: at its present
@@ -659,6 +668,17 @@ func (m *machine) bare() int64 {
 		return 0
 	}
 	return ram.free - ram.cache
+}
+
+// ungrown is the RAM running work was granted beyond what it is counted for
+// here. The worker still sets it aside when it checks a launch.
+func (m *machine) ungrown() (n int64) {
+	for _, h := range m.holds {
+		if h.a != nil {
+			n += max(0, clamp(h.a.Expected["ram"])-h.need["ram"])
+		}
+	}
+	return n
 }
 
 // atOnce is the RAM that is free or that the worker can free before a launch.

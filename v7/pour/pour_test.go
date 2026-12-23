@@ -2129,6 +2129,9 @@ func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
 			t.Errorf("%q does not say %q", why.Detail, text)
 		}
 	}
+	if strings.Contains(why.Next, "gathering") {
+		t.Errorf("nothing is being gathered, but it says %q", why.Next)
+	}
 	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
 		ram.ReleasableBytes = own * gb
 		s := w.snapshot()
@@ -2331,6 +2334,106 @@ func TestARefusalNeedsALargerOpening(t *testing.T) {
 		w.submit(j)
 		if pl := New().Plan(w.snapshot()); len(pl.Starts) != c.starts {
 			t.Errorf("%s: %d starts, want %d (%+v)", name, len(pl.Starts), c.starts, pl.Reasons["big"])
+		}
+	}
+}
+
+// Work that ends before anyone can tell its size, or fails and teaches none,
+// still shows that more of it may run. Large work that follows a pause does
+// not profit from what small work showed before.
+func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
+	t.Parallel()
+	for _, run := range []time.Duration{2 * time.Second, 4 * time.Second} {
+		w := newWorld(box("a", 20, 64, "linux"))
+		w.every = time.Second
+		m := &w.machines[0]
+		m.Allowance = 3 * time.Second
+		small := func(i int) *truth {
+			j := work(fmt.Sprintf("j%03d", i), run, 1, 1, "linux")
+			j.ram, j.climbs = gb/5, run
+			return j
+		}
+		for i := range 300 {
+			w.submit(small(i))
+		}
+		// As the queue does: a job that ended counts, and teaches no size.
+		step := func() {
+			ended := map[string]bool{}
+			for id, j := range w.jobs {
+				ended[id] = j.ended
+			}
+			began := map[string]time.Time{}
+			for id, j := range w.jobs {
+				if j.on != nil {
+					began[id] = j.on.StartedAt
+				}
+			}
+			w.step(t, w.every)
+			clear(w.peaks)
+			for id, j := range w.jobs {
+				if j.ended && !ended[id] {
+					if began[id].Sub(m.UnsizedLast) > m.Allowance {
+						m.Unsized = 0
+					}
+					m.Unsized, m.UnsizedLast = m.Unsized+1, w.now
+				}
+			}
+		}
+		took := time.Duration(0)
+		for w.busy() && took < 20*time.Minute {
+			step()
+			took += w.every
+		}
+		if took > 100*time.Second {
+			t.Errorf("300 jobs of %v took %v on 20 cores", run, took)
+		}
+		w.now = w.now.Add(time.Minute)
+		for i := range 10 {
+			j := work(fmt.Sprintf("large%d", i), time.Minute, 1, 16, "linux")
+			j.climbs = 30 * time.Second
+			w.submit(j)
+		}
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 {
+			t.Errorf("%d large jobs start at once after a pause, want 1", len(pl.Starts))
+		}
+	}
+}
+
+// A launch the worker refused because freeing its cache wasn't enough waits
+// while the worker would refuse it again. The worker sets aside all that
+// running work was granted, not what it uses so far.
+func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
+	t.Parallel()
+	for reclaimable, starts := range map[uint64]int{25: 0, 0: 1} {
+		card := gpu("cuda:0", "cuda", 121)
+		card.Unified = true
+		m := box("a", 20, 121, "linux", card)
+		m.Inventory.Kind.MemoryLayout = "unified"
+		ram := &m.Sample.Pools[0]
+		ram.ReserveBytes, ram.ReclaimableBytes = 4*gb, reclaimable*gb
+		w := newWorld(m)
+		w.every = 5 * time.Second
+		first := onGPU(work("first", time.Hour, 1, 10, "linux"), "cuda", 0)
+		next := onGPU(work("next", time.Hour, 1, 40, "linux"), "cuda", 0)
+		w.peaks[fmt.Sprint(next.v.Work, "/", contract.VariantKey(next.v.Variants[0]))] = [2]uint64{40 * gb, 0}
+		w.submit(first, next)
+		first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
+			Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
+		until := t0.Add(32 * time.Minute)
+		key := contract.VariantKeyOn(next.v.Variants[0], m.Inventory.KindFor(next.v.Variants[0].Target))
+		next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}
+		s := w.snapshot()
+		pl := New().Plan(s)
+		if len(pl.Starts) != starts {
+			t.Errorf("%d GiB in cache: %d starts, want %d: %+v", reclaimable, len(pl.Starts), starts, pl.Reasons["next"])
+			continue
+		}
+		if starts == 1 {
+			mv := s.Machines[0]
+			mv.Running = append(slices.Clone(mv.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: "next", Attempt: 7}, Expected: pl.Starts[0].Expected, Devices: pl.Starts[0].Devices})
+			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
+				t.Errorf("the worker refuses what was started: %s", why)
+			}
 		}
 	}
 }

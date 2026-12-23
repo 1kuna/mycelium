@@ -51,8 +51,10 @@ type Job struct {
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
 	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
-	RAMRetries     map[string]contract.RAMRetry                 `json:"ram_retries,omitempty"`
-	DiskRetries    map[string]contract.DiskRetry                `json:"disk_retries,omitempty"`
+	// SidecarFailures counts attempts in a row whose sidecar never got ready.
+	SidecarFailures int                           `json:"sidecar_failures,omitempty"`
+	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
+	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

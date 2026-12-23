@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	goruntime "runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -193,6 +195,10 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)
 		p.mu.Unlock()
+		if unifiedCUDA && ram.OSWarning {
+			blocks, _ := os.ReadFile("/proc/buddyinfo")
+			unifiedCUDA = !contextFits(blocks)
+		}
 		ram.Pressure = noStartRoom(ram.OSWarning, unifiedCUDA)
 		s.Pools = append(s.Pools, ram)
 	}
@@ -213,12 +219,38 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 
 // noStartRoom is the one place an OS memory warning can hold new starts.
 // A Linux stall means a task waited for memory, often to reclaim file cache
-// while most RAM stays available, so it says nothing about room. The
-// exception is a host whose CUDA device shares RAM: its driver has failed to
-// allocate during stalls with tens of GiB free, for a reason not yet known
-// (#3812). A macOS warning is a sustained level and counts everywhere.
-func noStartRoom(warning, unifiedCUDA bool) bool {
-	return warning && (goruntime.GOOS != "linux" || unifiedCUDA)
+// while most RAM stays available, or that one cgroup is at its own limit, so
+// it says nothing about room. The exception is a host whose CUDA device shares
+// RAM that has no block left for a new context (contextFits). A macOS warning
+// is a sustained level and counts everywhere.
+func noStartRoom(warning, noContext bool) bool {
+	return warning && (goruntime.GOOS != "linux" || noContext)
+}
+
+// contextBlock is the free block a new CUDA context needs where the GPU has no
+// memory of its own. The driver asks the kernel for the context's main buffer
+// in one piece, and fails with tens of GiB free in smaller ones (#3812). Each
+// context measured took one 4 MiB block, and none started without one of 2 MiB
+// or more.
+const contextBlock = 4 << 20
+
+// contextFits reads /proc/buddyinfo, which counts each zone's free blocks of
+// one page, two pages, four and so on. The driver can use the Normal zone.
+// It is false where nothing says.
+func contextFits(buddyinfo []byte) bool {
+	for line := range strings.Lines(string(buddyinfo)) {
+		_, zone, _ := strings.Cut(line, "zone")
+		counts := strings.Fields(zone)
+		if len(counts) == 0 || counts[0] != "Normal" {
+			continue
+		}
+		for order, n := range counts[1:] {
+			if n != "0" && os.Getpagesize()<<order >= contextBlock {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // presence is the machine's kind and the owner's switch (MY-65, MY-72). A
