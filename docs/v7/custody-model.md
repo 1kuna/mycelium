@@ -35,7 +35,8 @@ In-service binary upgrades use the existing custody handoff.
 The [shared queue](../design-queue-consensus.md#fence-every-check-in-round)
 commits a round before every start, including resends. Equal rounds cannot
 repeat reconciliation. Older rounds and retired predecessor sessions
-cannot prove release or refresh contact. An older worker ledger must never
+cannot prove release or refresh contact. A standalone queue numbers each
+delivery instead and refuses one that a newer delivery overtook. An older worker ledger must never
 be restored under the same identity.
 
 The loss deadline is 75 seconds after the last fresh bound or successor
@@ -47,6 +48,17 @@ machines fall silent, allow one more window for a queue-side outage. Loss
 then proceeds within 150 seconds plus the queue tick. Placement freshness
 uses the shorter measured report allowance. Task leases can use the same
 loss transition.
+
+A worker begins a command only within the same 75 seconds of sending its
+last answered check-in. The queue counts from the arrival, which is later, so
+it can't yet have given the job to a peer. A worker that finishes setup out
+of contact holds the command. The reply that restores contact cancels the
+start if the grant expired. If contact lapses during the final custody write,
+the worker hands the start back and the job is placed again uncharged. It
+never waits for contact while holding the lock that an upgrade takes. A command that was already running when contact
+broke keeps running, because a queue outage must not end work. If a peer then
+retries the job, both copies can run, and only the current attempt's result
+counts.
 
 A live proof is a held runtime handle whose process identity was checked.
 A worker includes that proof on its first check-in after adoption whenever

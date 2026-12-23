@@ -847,6 +847,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if l.StartBy != nil && !w.clock.Now().Before(*l.StartBy) {
 			return startDeadlineExceeded
 		}
+		// The write can outlast contact. Waiting here would hold startMu, which
+		// the check-in loop takes to upgrade, so hand the start back instead.
+		if ok, _ := w.inContact(); !ok {
+			return &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost,
+				Reason: "the worker lost contact with the queue while recording the start, so the command did not begin"}}
+		}
 		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
@@ -865,6 +871,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// An upgrade can proceed while a supervisor prepares. Hold the launch
 	// lock only while recording custody and giving the supervisor authority.
 	spec.AuthorizeStart = func(handoff func() error) error {
+		if err := w.awaitContact(startCtx, a.ref); err != nil {
+			return err
+		}
 		w.startMu.Lock()
 		defer w.startMu.Unlock()
 		if w.reexec {

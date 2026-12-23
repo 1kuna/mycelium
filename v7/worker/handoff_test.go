@@ -870,6 +870,50 @@ func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	})
 }
 
+// A custody write can outlast the queue's patience after the first contact
+// check. The command must not begin, and the check-in loop must stay free to
+// upgrade: it takes the lock that write holds.
+func TestContactLostDuringCustodySync(t *testing.T) {
+	for _, upgrading := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrading=%t", upgrading), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				stalled, resume := make(chan struct{}), make(chan struct{})
+				writes := 0
+				h.w.syncFile = func(f *os.File) error {
+					if f.Name() == recordPath(h.root, ref1)+".tmp" {
+						if writes++; writes == 2 {
+							close(stalled)
+							<-resume
+						}
+					}
+					return f.Sync()
+				}
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				<-stalled
+				lapse := func() {
+					h.clock.Advance(contract.MachineLossGrace)
+					close(resume)
+				}
+				if upgrading {
+					h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { lapse(); return nil }
+					api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "next"}})
+					h.cycle()
+				} else {
+					lapse()
+				}
+				synctest.Wait()
+				h.cycle()
+				r, ok := h.report(ref1)
+				if h.w.upgraded != upgrading || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+					r.Cause.Code != contract.CauseContactLost || h.runner.count() != 0 {
+					t.Fatalf("upgraded=%t, %+v", h.w.upgraded, r)
+				}
+			})
+		})
+	}
+}
+
 func TestConcurrentReservations(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		// The first tree holds a GiB even without a measured footprint.

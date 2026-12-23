@@ -1975,16 +1975,16 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 }
 
-func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
+func TestPlannedLaunchRefusalDoesNotChargeTheJob(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
-	for i := 0; i < 2; i++ {
+	for _, code := range []string{contract.CauseDarwinJobAccountUnavailable, contract.CauseDarwinJobAccountUnavailable, contract.CauseContactLost, contract.CauseContactLost} {
 		r := e.start("m1", "s1")
 		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobAccountUnavailable}})
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
 		if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
-			t.Fatalf("account refusal learned as %s", o.Outcome)
+			t.Fatalf("refusal learned as %s", o.Outcome)
 		}
 		if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)

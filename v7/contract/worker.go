@@ -247,6 +247,10 @@ func SetupLimit(configured int) int {
 }
 
 const CauseSetupBusy = "setup_busy"
+
+// CauseContactLost hands back a start whose custody write outlasted the
+// worker's contact with the queue. The command never began.
+const CauseContactLost = "contact_lost"
 const CauseImplementationChanged = "implementation_changed"
 
 type AttemptReport struct {

@@ -124,6 +124,14 @@ func (q *Queue) noteContact(c contract.Checkin) {
 	q.contacts[c.Machine] = bound
 }
 
+// overtaken reports a check-in that arrives after a newer one from the same
+// worker process. It can't know about a start the newer one was given, so
+// reading its omission as "never arrived" would run the job a second time.
+func (q *Queue) overtaken(c contract.Checkin) bool {
+	m := q.machines[c.Machine]
+	return m != nil && c.DeliveryNumber != 0 && c.DeliverySession == m.sender && c.DeliveryNumber <= m.delivery
+}
+
 // Checkin records a machine's state, reconciles the attempts it reports and
 // returns every directive for it.
 func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -135,6 +143,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	q.noteContact(c)
 	q.mu.state.Lock()
+	if q.overtaken(c) {
+		q.mu.state.Unlock()
+		return contract.CheckinReply{}, contract.ErrStale
+	}
 	if q.mu.reserved {
 		if err := ctx.Err(); err != nil {
 			q.mu.state.Unlock()
@@ -151,6 +163,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
+	}
+	if q.overtaken(c) { // while it waited
+		return contract.CheckinReply{}, contract.ErrStale
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
@@ -440,6 +455,9 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	q.publishContact(c, now, changed, reply)
+	if m := q.machines[c.Machine]; m != nil && c.DeliveryNumber != 0 {
+		m.sender, m.delivery = c.DeliverySession, c.DeliveryNumber
+	}
 	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
 
@@ -1678,6 +1696,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
 	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true, contract.CauseImplementationChanged: true,
+	contract.CauseContactLost: true,
 }
 
 // retainProgress keeps an attempt's newest application progress report

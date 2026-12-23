@@ -190,6 +190,8 @@ type machine struct {
 	ready    []string
 	cached   []string
 	round    uint64 // committed worker receipt
+	sender   string // the worker process whose check-in was applied last
+	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
 	lost     bool
 

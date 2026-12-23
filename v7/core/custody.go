@@ -7,9 +7,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// A deploy has taken 50 seconds. Leave five of the longest check-in
-// periods for the worker to report once the queue is reachable again.
-const machineLossGrace = 50*time.Second + 5*idlePeriod
+const machineLossGrace = contract.MachineLossGrace
 
 var contactExpired = &contract.Cause{Operation: "machine", Class: "lost", Code: "contact_expired"}
 

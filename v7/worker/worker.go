@@ -154,6 +154,10 @@ type worker struct {
 	// launchReady is closed after an accepted complete check-in. A lost
 	// ledger replaces it with an open channel until contact verifies it.
 	launchReady chan struct{} // guarded by mu
+	// contact is when the newest answered check-in was sent, set once its
+	// directives are applied. contacted closes at the next one. Guarded by mu.
+	contact   time.Time
+	contacted chan struct{}
 
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
@@ -248,6 +252,7 @@ func newWorker(cfg Config) (*worker, error) {
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
 		syncFile:    (*os.File).Sync,
+		contacted:   make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
 		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
@@ -742,6 +747,37 @@ func (w *worker) awaitLaunch(ctx context.Context) bool {
 	return false
 }
 
+// inContact reports whether the queue must still hold this machine's grants.
+// It counts from when it received a check-in, so counting from when that was
+// sent is safe. The wall clock covers sleep, which stops the monotonic one.
+func (w *worker) inContact() (bool, <-chan struct{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.clock.Now()
+	silent := max(now.Sub(w.contact), now.Round(0).Sub(w.contact.Round(0)))
+	return silent < contract.MachineLossGrace, w.contacted
+}
+
+// awaitContact holds a command that is ready to begin until the queue can't
+// have given its job to another machine. The check-in that restores contact
+// cancels ctx if it has.
+func (w *worker) awaitContact(ctx context.Context, ref contract.AttemptRef) error {
+	for waiting := false; ; waiting = true {
+		ok, next := w.inContact()
+		if ok {
+			return nil
+		}
+		if !waiting {
+			log.Printf("worker: %v: out of contact with the queue; the command waits for the next answered check-in", ref)
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-next:
+		}
+	}
+}
+
 func (w *worker) setLaunchReady(complete bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -811,10 +847,8 @@ func (w *worker) cycle(ctx context.Context) {
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
-	if c.Round != 0 {
-		w.rounds.delivery++
-		c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
-	}
+	w.rounds.delivery++
+	c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
 	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
@@ -1022,6 +1056,13 @@ func (w *worker) cycle(ctx context.Context) {
 		w.applyPreparation(reply)
 	}
 	w.setLaunchReady(ready)
+	if w.cfg.Cluster == "" || !c.Retry { // the queue may have counted a retried round when it first arrived
+		w.mu.Lock()
+		w.contact = started
+		close(w.contacted)
+		w.contacted = make(chan struct{})
+		w.mu.Unlock()
+	}
 	select {
 	case <-w.bound:
 	default:
