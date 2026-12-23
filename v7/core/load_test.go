@@ -249,7 +249,7 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 		}
 		return e.q.FinishFileSweep(e.ctx, got)
 	})
-	checkinsDuring(e, "prune", e.q.prune)
+	checkinsDuring(e, "prune", func() error { return e.q.PruneRecords(e.ctx) })
 }
 
 // checkinsDuring checks machines in while work runs, by turns with an idle
