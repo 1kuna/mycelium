@@ -1269,6 +1269,8 @@ func TestCommandPrewarmPriority(t *testing.T) {
 	for _, class := range []string{"", "experiment", "production"} {
 		t.Run("active="+class, func(t *testing.T) {
 			e := demandOracle(t)
+			// The replicated plan it is compared with never applies approvals.
+			e.q.legacyPlacement = true
 			e.q.cfg.Planner = plan.New()
 			e.q.cfg.Learn = learn.Build
 			register := func(n int) string {
@@ -1280,7 +1282,6 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			}
 			target := register(2)
 			active := register(1)
-			must(t, e.q.SetParity(t.Context(), contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}, false))
 			s := spec()
 			s.Extension = "shared@2"
 			s.Class, s.JobPriority = "production", "urgent"
