@@ -46,6 +46,7 @@ type begin struct {
 	Bare   bool // no folder is shared: everything goes over this connection
 	Freeze bool // it may be put away
 	Thaw   bool // it is on the disk, and goes on from there
+	Intel  bool
 }
 
 // said is one thing a guest reports.
@@ -317,7 +318,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if p.Limit != 0 {
 		memory = min(max(p.Limit, 512<<20), total*3/4)
 	}
-	q := begin{Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Freeze: p.Save != "", Thaw: thaw != "",
+	q := begin{Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Freeze: p.Save != "", Thaw: thaw != "", Intel: p.Intel,
 		Child: body.Child{Whole: true, Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
 			UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}}
 	var shares []body.Share
@@ -334,7 +335,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if q.Bare {
 		shares = nil
 	}
-	g, err := body.Boot(p.Dir, program, p.CPUs, memory&^(1<<21-1), shares, p.Disk, p.Network)
+	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network, Intel: p.Intel})
 	if err != nil {
 		return 0, false, err
 	}
@@ -358,6 +359,11 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	}
 	srv := rpc.NewServer()
 	shelf := newShelf(ctx, d, p)
+	if p.Known != "" {
+		if err := shelf.remember(p.Known); err != nil {
+			return 0, false, err
+		}
+	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
 	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}}); err != nil {
 		return 0, false, err
@@ -419,10 +425,13 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 			}
 			return Moved, up, keep(p.Save, disk, about, m.Free, asked)
 		case m.End != nil:
-			k.tell(func(u *use) { u.OOM = m.OOM && m.End.Signal == int(syscall.SIGKILL) })
+			shelf.mu.Lock()
+			late := shelf.late
+			shelf.mu.Unlock()
+			k.tell(func(u *use) { u.OOM, u.Late = m.OOM && m.End.Signal == int(syscall.SIGKILL), late })
 			if m.End.Code == 0 {
 				short, stop := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = d.call(short, routeUsed, usedAsk{p.Kind, m.Opened}, nil)
+				_ = d.call(short, routeUsed, shelf.missed(m.Opened), nil)
 				stop()
 			}
 			return m.End.Code, up, nil

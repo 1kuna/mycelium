@@ -42,8 +42,8 @@ func (m *Meta) Sig() string {
 	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
 }
 
-func (m *Meta) Dir() bool     { return m.Mode&syscall.S_IFMT == syscall.S_IFDIR }
-func (m *Meta) Regular() bool { return m.Mode&syscall.S_IFMT == syscall.S_IFREG }
+func (m *Meta) Dir() bool     { return m != nil && m.Mode&syscall.S_IFMT == syscall.S_IFDIR }
+func (m *Meta) Regular() bool { return m != nil && m.Mode&syscall.S_IFMT == syscall.S_IFREG }
 
 // Listing is a folder's entries, or with Since set only what changed after
 // that version of it. An entry that is gone is nil in Gone, not in Ents.

@@ -16,6 +16,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Intel reports whether guests here can run Intel programs.
+func Intel() bool { return false }
+
 // GuestOS is what processes from elsewhere find here.
 const GuestOS = "linux"
 
@@ -26,25 +29,25 @@ type vm struct {
 	stop sync.Once
 }
 
-func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, disk string, network bool, console *os.File) (guest, error) {
-	if len(shares) != 0 || network {
-		return nil, errors.New("guest: this machine can't share folders or its network with one")
+func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, error) {
+	if len(m.Shares) != 0 || m.Network || m.Intel {
+		return nil, errors.New("guest: this machine can't share folders or its network with one, or translate for it")
 	}
 	dir, err := os.MkdirTemp("", "g") // short: a socket's name has to be
 	if err != nil {
 		return nil, err
 	}
 	g := &vm{dir: dir, over: make(chan bool)}
-	type m = map[string]any
-	drives := []m{}
-	if disk != "" {
-		drives = append(drives, m{"drive_id": "d", "path_on_host": disk, "is_root_device": false, "is_read_only": false, "cache_type": "Unsafe"})
+	type obj = map[string]any
+	drives := []obj{}
+	if m.Disk != "" {
+		drives = append(drives, obj{"drive_id": "d", "path_on_host": m.Disk, "is_root_device": false, "is_read_only": false, "cache_type": "Unsafe"})
 	}
-	b, err := json.Marshal(m{
-		"boot-source":    m{"kernel_image_path": kernel, "initrd_path": initrd, "boot_args": "reboot=k console=ttyS0 rdinit=/init quiet panic=1 " + sameProcessor},
+	b, err := json.Marshal(obj{
+		"boot-source":    obj{"kernel_image_path": kernel, "initrd_path": initrd, "boot_args": "reboot=k console=ttyS0 rdinit=/init quiet panic=1 " + sameProcessor},
 		"drives":         drives,
-		"machine-config": m{"vcpu_count": min(cpus, 32), "mem_size_mib": memory >> 21 << 1}, // it takes at most 32, and even numbers of MiB
-		"vsock":          m{"guest_cid": 3, "uds_path": filepath.Join(dir, "v")},
+		"machine-config": obj{"vcpu_count": min(m.CPUs, 32), "mem_size_mib": m.Memory >> 21 << 1}, // it takes at most 32, and even numbers of MiB
+		"vsock":          obj{"guest_cid": 3, "uds_path": filepath.Join(dir, "v")},
 	})
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, "vm.json"), b, 0o600)

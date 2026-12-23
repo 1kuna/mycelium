@@ -25,7 +25,7 @@ static char *myce_text(NSError *e) { return strdup(e.localizedDescription.UTF8St
 // program. It gets no network card and no disk.
 // Folders in shares, one path a line with r or w before it, appear in the
 // guest under the names 0, 1, 2 and so on.
-static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, const char *shares, const char *disk, int network, const char *options, char **err) {
+static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, const char *shares, const char *disk, int network, int intel, const char *options, char **err) {
 	@autoreleasepool {
 		VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@(kernel)]];
 		boot.initialRamdiskURL = [NSURL fileURLWithPath:@(initrd)];
@@ -46,12 +46,21 @@ static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, 
 			dirs[[NSString stringWithFormat:@"%lu", (unsigned long)dirs.count]] = [[VZSharedDirectory alloc]
 				initWithURL:[NSURL fileURLWithPath:[line substringFromIndex:1]] readOnly:[line characterAtIndex:0] == 'r'];
 		}
+		NSMutableArray *fs = [NSMutableArray new];
 		if (dirs.count) {
 			VZVirtioFileSystemDeviceConfiguration *d = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"myce"];
 			d.share = [[VZMultipleDirectoryShare alloc] initWithDirectories:dirs];
-			c.directorySharingDevices = @[d];
+			[fs addObject:d];
 		}
 		NSError *e = nil;
+		if (intel) {
+			VZLinuxRosettaDirectoryShare *r = [[VZLinuxRosettaDirectoryShare alloc] initWithError:&e];
+			if (!r) { *err = myce_text(e); return NULL; }
+			VZVirtioFileSystemDeviceConfiguration *d = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"intel"];
+			d.share = r;
+			[fs addObject:d];
+		}
+		c.directorySharingDevices = fs;
 		if (network) {
 			VZVirtioNetworkDeviceConfiguration *n = [[VZVirtioNetworkDeviceConfiguration alloc] init];
 			n.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
@@ -82,6 +91,8 @@ static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, 
 		return (void *)CFBridgingRetain(g);
 	}
 }
+
+static int myce_guest_intel(void) { return [VZLinuxRosettaDirectoryShare availability] == VZLinuxRosettaAvailabilityInstalled; }
 
 static int myce_guest_dial(void *p, unsigned int port, char **err) {
 	@autoreleasepool {
@@ -167,11 +178,22 @@ func cError(e *C.char) error {
 	return errors.New("guest: " + C.GoString(e))
 }
 
-// startGuest boots kernel with initrd in its own virtual machine. A disk it is
-// given is for this one life: nothing in it survives a crash of the machine.
-func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, disk string, network bool, console *os.File) (guest, error) {
+// Intel reports whether guests here can run Intel programs: Apple's
+// translator is on this machine.
+func Intel() bool { return C.myce_guest_intel() != 0 }
+
+func flag(b bool) C.int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// startGuest boots kernel with initrd in its own virtual machine. Nothing on
+// its disk survives a crash of this one.
+func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, error) {
 	var list strings.Builder
-	for _, s := range shares {
+	for _, s := range m.Shares {
 		if strings.Contains(s.Path, "\n") {
 			return nil, errors.New("guest: a folder name with a line break can't be shared")
 		}
@@ -179,7 +201,7 @@ func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, 
 	}
 	l := C.CString(list.String())
 	defer C.free(unsafe.Pointer(l))
-	k, i, dk := C.CString(kernel), C.CString(initrd), C.CString(disk)
+	k, i, dk := C.CString(kernel), C.CString(initrd), C.CString(m.Disk)
 	defer C.free(unsafe.Pointer(dk))
 	defer C.free(unsafe.Pointer(k))
 	defer C.free(unsafe.Pointer(i))
@@ -188,15 +210,13 @@ func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, 
 		return nil, err
 	}
 	var e *C.char
-	var n C.int
 	options := sameProcessor
-	if network {
-		n = 1
+	if m.Network {
 		options += " ip=dhcp"
 	}
 	o := C.CString(options)
 	defer C.free(unsafe.Pointer(o))
-	p := C.myce_guest_start(k, i, C.int(cpus), C.ulonglong(memory), C.int(fd), l, dk, n, o, &e)
+	p := C.myce_guest_start(k, i, C.int(m.CPUs), C.ulonglong(m.Memory), C.int(fd), l, dk, flag(m.Network), flag(m.Intel), o, &e)
 	if p == nil {
 		return nil, cError(e)
 	}

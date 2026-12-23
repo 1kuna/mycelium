@@ -1915,7 +1915,7 @@ func (w *worker) answerTools(names []string) {
 }
 
 type laneToolProbe interface {
-	// A lane may be absent if the guest did not answer.
+	// Keys are "os/arch". A lane may be absent if the guest did not answer.
 	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
 }
 
@@ -1950,7 +1950,7 @@ func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req e
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		tools, checked := found[l.Kind.OS]
+		tools, checked := found[l.Kind.OS+"/"+l.Kind.Arch]
 		if l.ToolProbeFailed == checked {
 			l.ToolProbeFailed = !checked
 			changed = true

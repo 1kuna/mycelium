@@ -82,6 +82,8 @@ func (w *world) say(e Ending) {
 	_ = w.out.Encode(e)
 }
 
+// pivot makes root the real one: programs in a chroot can't make sandboxes of
+// their own, nor be frozen.
 func pivot(root string) error {
 	return errors.Join(unix.Mount(root, root, "", unix.MS_BIND|unix.MS_REC, ""), os.Chdir(root), unix.PivotRoot(".", "."), unix.Unmount(".", unix.MNT_DETACH), os.Chdir("/"))
 }

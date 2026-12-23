@@ -3,10 +3,13 @@
 package follow
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"maps"
 	"net"
 	"net/http"
@@ -28,6 +31,9 @@ import (
 
 // Lane is what makes a worker offer another system beside its own.
 type Lane struct {
+	// Base is the lane for this machine's own processor, set when Arch is
+	// another one: guests start from what that donor has and translate.
+	Base    *Lane
 	Machine string
 	Arch    string
 	State   string // what guests start from
@@ -37,14 +43,17 @@ type Lane struct {
 
 	mu      sync.Mutex
 	donor   *Donor
+	boot    *Donor // has the guests' program and kernel
 	about   about
+	intel   string            // the last kernel found able to translate
 	keys    map[string]*Donor // environments held for jobs here
+	dirs    map[string]bool   // where those are
 	signals chan contract.HostSignal
 }
 
 // Start looks for a donor and keeps looking until ctx ends.
 func (l *Lane) Start(ctx context.Context) {
-	l.keys = map[string]*Donor{}
+	l.keys, l.dirs = map[string]*Donor{}, map[string]bool{}
 	l.look(ctx)
 	go func() {
 		for {
@@ -83,7 +92,7 @@ func (l *Lane) look(ctx context.Context) bool {
 	defer cancel()
 	var b contract.Body
 	err := l.Call(ctx, http.MethodPost, "/api/workers/donor", contract.DonorAsk{Machine: l.Machine, OS: "linux", Arch: l.Arch}, &b)
-	var d *Donor
+	var d, boot *Donor
 	var a about
 	if err == nil {
 		l.mu.Lock()
@@ -95,7 +104,14 @@ func (l *Lane) look(ctx context.Context) bool {
 			d = Open(b)
 		}
 		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
-			err = l.bring(d, a)
+			if boot = d; l.Base == nil {
+				err = l.bring(d, a)
+			} else {
+				var own about
+				boot, own = l.Base.starts()
+				a.Program, a.Kernel = own.Program, own.Kernel
+				err = l.translates(boot, own.Kernel)
+			}
 		}
 		if err != nil {
 			d = nil
@@ -104,7 +120,7 @@ func (l *Lane) look(ctx context.Context) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	changed := (d == nil) != (l.donor == nil) || d != nil && d.Body.Machine != l.donor.Body.Machine
-	l.donor, l.about = d, a
+	l.donor, l.boot, l.about = d, boot, a
 	return changed
 }
 
@@ -143,11 +159,39 @@ func (l *Lane) Own(ctx context.Context, b contract.Body) error {
 	a, err := d.about(ctx, env.ToolCheck{})
 	if err == nil {
 		l.mu.Lock()
-		l.donor, l.about = d, a
+		l.donor, l.boot, l.about = d, d, a
 		l.mu.Unlock()
 		l.tell()
 	}
 	return err
+}
+
+// translates reports why guests here can't run the other processor's programs.
+func (l *Lane) translates(boot *Donor, kernel string) error {
+	if boot == nil {
+		return errors.New("nothing for a guest to start from")
+	}
+	if !body.Intel() {
+		return errors.New("this machine has no translator")
+	}
+	if l.intel == kernel {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(l.State, body.Kernel))
+	if err == nil && !bytes.Contains(b, []byte("binfmt_misc")) {
+		err = errors.New("its guest kernel can't hand programs to a translator")
+	}
+	if err == nil {
+		l.intel = kernel
+	}
+	return err
+}
+
+// starts is what guests here start from.
+func (l *Lane) starts() (*Donor, about) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.boot, l.about
 }
 
 func (l *Lane) now() (*Donor, about) {
@@ -156,28 +200,43 @@ func (l *Lane) now() (*Donor, about) {
 	return l.donor, l.about
 }
 
-func here(t contract.ExecutionTarget) bool { return t.OS == "linux" }
+// Lanes are the systems a machine offers beside its own.
+type Lanes []*Lane
+
+// of finds the lane for a target, nil when that is this machine itself.
+func (ls Lanes) of(t contract.ExecutionTarget) *Lane {
+	for _, l := range ls {
+		if t.OS == "linux" && (t.Arch == "" || t.Arch == l.Arch) {
+			return l
+		}
+	}
+	return nil
+}
 
 // --- what this machine can do ---
 
 // Prober adds the lane to the machine's inventory.
 type Prober struct {
 	contract.Prober
-	Lane   *Lane
+	Lanes  Lanes
 	native env.ToolProbe
 	once   sync.Once
 	out    chan contract.HostSignal
 }
 
 func (p *Prober) Signals() <-chan contract.HostSignal {
-	p.once.Do(func() { p.out = p.Lane.with(p.Prober.Signals()) })
+	p.once.Do(func() { p.out = p.Lanes.with(p.Prober.Signals()) })
 	return p.out
 }
 
-// with adds the lane's news to what a machine reports of itself.
-func (l *Lane) with(own <-chan contract.HostSignal) chan contract.HostSignal {
+// with adds the lanes' news to what a machine reports of itself.
+func (ls Lanes) with(own <-chan contract.HostSignal) chan contract.HostSignal {
 	out := make(chan contract.HostSignal)
-	for _, c := range []<-chan contract.HostSignal{own, l.news()} {
+	all := []<-chan contract.HostSignal{own}
+	for _, l := range ls {
+		all = append(all, l.news())
+	}
+	for _, c := range all {
 		go func() {
 			for s := range c {
 				out <- s
@@ -197,7 +256,7 @@ type Waker struct {
 }
 
 func (p *Waker) Signals() <-chan contract.HostSignal {
-	p.once.Do(func() { p.out = p.Lane.with(p.Prober.Signals()) })
+	p.once.Do(func() { p.out = Lanes{p.Lane}.with(p.Prober.Signals()) })
 	return p.out
 }
 
@@ -215,9 +274,11 @@ func (p *Prober) Inventory(ctx context.Context) (contract.Inventory, error) {
 		return inv, err
 	}
 	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, Tools: inv.Tools, ToolsAsked: inv.ToolsAsked, ToolVersions: inv.ToolVersions, Sandbox: inv.Sandbox}}
-	if d, _ := p.Lane.now(); d != nil {
-		inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, Sandbox: []string{contract.SandboxGuest},
-			Kind: contract.MachineKind{OS: "linux", Arch: p.Lane.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
+	for _, l := range p.Lanes {
+		if d, _ := l.now(); d != nil {
+			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, Sandbox: []string{contract.SandboxGuest},
+				Kind: contract.MachineKind{OS: "linux", Arch: l.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
+		}
 	}
 	return inv, nil
 }
@@ -226,16 +287,29 @@ func (p *Prober) LaneTools(ctx context.Context, q env.ToolCheck) map[string]map[
 	inv, err := p.Prober.Inventory(ctx)
 	out := map[string]map[string]string{}
 	if err == nil {
-		out[inv.Kind.OS] = p.native.Versions(ctx, q)
+		out[inv.Kind.OS+"/"+inv.Kind.Arch] = p.native.Versions(ctx, q)
 	}
-	if d, _ := p.Lane.now(); d != nil {
-		if a, err := d.about(ctx, q); err == nil {
-			out["linux"] = a.Tools
-			if out["linux"] == nil {
-				out["linux"] = map[string]string{}
-			}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, l := range p.Lanes {
+		d, _ := l.now()
+		if d == nil {
+			continue
 		}
+		wg.Go(func() {
+			a, err := d.about(ctx, q)
+			if err != nil {
+				return
+			}
+			if a.Tools == nil {
+				a.Tools = map[string]string{}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			out["linux/"+l.Arch] = a.Tools
+		})
 	}
+	wg.Wait()
 	return out
 }
 
@@ -244,17 +318,21 @@ func (p *Prober) LaneTools(ctx context.Context, q env.ToolCheck) map[string]map[
 // Environments asks the donor for those of the lane.
 type Environments struct {
 	*env.Cache
-	Lane *Lane
+	Lanes Lanes
 }
 
 func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
-	if !here(r.Target) && (r.Recipe.Target == nil || !here(*r.Recipe.Target)) {
+	l := e.Lanes.of(r.Target)
+	if l == nil && r.Recipe.Target != nil {
+		l = e.Lanes.of(*r.Recipe.Target)
+	}
+	if l == nil {
 		return e.Cache.Prepare(ctx, r)
 	}
 	if r.Extension != nil || len(r.SidecarRecipes) != 0 {
 		return contract.Activation{}, cause("needs_unsupported", "extensions and sidecars can't follow a job yet")
 	}
-	d, _ := e.Lane.now()
+	d, _ := l.now()
 	if d == nil {
 		return contract.Activation{}, cause("donor_lost", "no attached machine has the tools of this system now")
 	}
@@ -275,18 +353,21 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		}
 		return contract.Activation{}, errors.New(p.Err)
 	}
-	e.Lane.mu.Lock()
-	e.Lane.keys[p.Key] = d
-	e.Lane.mu.Unlock()
+	l.mu.Lock()
+	l.keys[p.Key], l.dirs[p.Dir] = d, p.Dir != ""
+	l.mu.Unlock()
 	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
 }
 
 func (e *Environments) Release(keys ...string) {
 	var own []string
 	for _, k := range keys {
-		e.Lane.mu.Lock()
-		d := e.Lane.keys[k]
-		e.Lane.mu.Unlock()
+		var d *Donor
+		for _, l := range e.Lanes {
+			l.mu.Lock()
+			d = cmp.Or(d, l.keys[k])
+			l.mu.Unlock()
+		}
 		if d == nil {
 			own = append(own, k)
 			continue
@@ -301,7 +382,7 @@ func (e *Environments) Release(keys ...string) {
 // Runner runs the lane's jobs, each as one local process that keeps a guest.
 type Runner struct {
 	*runtime.Runner
-	Lane *Lane
+	Lanes Lanes
 }
 
 // beside is a file of an attempt that its job can't see and that goes with it.
@@ -316,10 +397,10 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 	}
 	native := goruntime.GOOS == "linux"
-	if !here(s.Target) || native && thaw == "" {
+	l := r.Lanes.of(s.Target)
+	if l == nil || native && thaw == "" {
 		return r.Runner.Start(ctx, s)
 	}
-	l := r.Lane
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
 		return nil, cause("needs_unsupported", "a job in the guest can't have a GPU or sidecars yet")
 	}
@@ -327,13 +408,34 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if d == nil {
 		return nil, cause("donor_lost", "no attached machine has the tools of this system now")
 	}
+	boot, _ := l.starts()
+	// The planner counts the cores its kind uses on average. Like any other job
+	// here it may use more for a while.
 	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
-		Env: translate(s.Env, a.Base, s.Dirs), CPUs: max(int(s.Cores+0.999), 1), Limit: s.MemoryLimit, Network: s.Network}
+		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network, Intel: l.Base != nil}
+	if p.Intel && p.Env["OPENBLAS_CORETYPE"] == "" {
+		// The translator computes what an Intel processor does, to the last
+		// bit, but calls itself another make. NumPy's and SciPy's library then
+		// takes its oldest routines, whose rounding differs.
+		p.Env["OPENBLAS_CORETYPE"] = "Haswell"
+	}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
 	p.Collect, p.Notes, p.Disk = s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk")
-	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
+	if a.Freezer != "" && !s.Network && !p.Intel {
+		// Where it is woken it would have another address, or none, and a
+		// translator stays with its machine.
 		p.Save = s.Save
 	}
+	if !native {
+		p.Known = beside(s.Dirs, "known")
+	}
+	l.mu.Lock()
+	for _, r := range s.ReadRoots {
+		if l.dirs[r] {
+			p.Roots = append(p.Roots, r)
+		}
+	}
+	l.mu.Unlock()
 	for _, o := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if o == "" {
 			continue
@@ -352,8 +454,12 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			p.Folders = append(p.Folders, folder{Path: in, Seen: in})
 		}
 	}
-	// Everything known to be needed is here before the job counts as begun.
-	if err := fetchAll(ctx, d, a, p); err != nil {
+	// Everything it needs is here before the job counts as begun.
+	if err := fetchAll(ctx, d, boot, a, p); err != nil {
+		var known *contract.CauseError
+		if errors.As(err, &known) {
+			return nil, err
+		}
 		return nil, cause("donor_lost", "fetching what the job needs: "+err.Error())
 	}
 	b, err := p.encode()
@@ -366,7 +472,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	_ = os.Remove(beside(s.Dirs, "use"))
 	// The guest is the confinement; the process around it is this program.
-	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: l.Arch, Platform: "cpu"}
+	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
 	s.Command = []string{l.Exe, Command, plan, beside(s.Dirs, "use")}
 	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
@@ -432,6 +538,7 @@ type use struct {
 	CPU   float64
 	OOM   bool
 	Moves bool // it can be put away whole and carry on elsewhere
+	Late  late // what it had to wait for
 	Cause *contract.Cause
 }
 
@@ -453,6 +560,9 @@ func follow(p contract.Process, file string) contract.Process {
 		e, ok := <-p.Done()
 		if ok {
 			u := f.read()
+			if u.Late != (late{}) {
+				log.Printf("follow: a job waited for %d folders and %d files, %d bytes", u.Late.Folders, u.Late.Files, u.Late.Bytes)
+			}
 			if u.Cause != nil && e.Cause == nil {
 				e.Cause = u.Cause
 			}

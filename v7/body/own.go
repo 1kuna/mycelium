@@ -21,9 +21,18 @@ type Share struct {
 // started it.
 type Own struct{ g guest }
 
-// Boot starts a guest of its own from the program home sent. disk, if any, is
-// the file behind its /dev/vda. With network it reaches what this machine does.
-func Boot(dir string, program []byte, cpus int, memory uint64, shares []Share, disk string, network bool) (*Own, error) {
+// Machine is what a guest gets of the machine it runs on.
+type Machine struct {
+	CPUs    int
+	Memory  uint64
+	Shares  []Share
+	Disk    string // the file behind its /dev/vda, for this one life
+	Network bool   // it reaches what this machine does
+	Intel   bool   // it can run Intel programs, translated
+}
+
+// Boot starts a guest of its own from the program home sent.
+func Boot(dir string, program []byte, m Machine) (*Own, error) {
 	sum := sha256.Sum256(program)
 	id := hex.EncodeToString(sum[:])
 	freezer, err := os.ReadFile(filepath.Join(dir, Freezer))
@@ -56,7 +65,7 @@ func Boot(dir string, program []byte, cpus int, memory uint64, shares []Share, d
 			}
 		}
 	}()
-	g, err := startGuest(filepath.Join(dir, Kernel), initrd, cpus, memory, shares, disk, network, console)
+	g, err := startGuest(filepath.Join(dir, Kernel), initrd, m, console)
 	console.Close()
 	if err != nil {
 		return nil, err

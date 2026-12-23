@@ -54,7 +54,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		}()
 		if native, ok := r.(*runtime.Runner); ok && body.CanGuest(state) == "" {
 			l.Exe = exe
-			return &follow.Runner{Runner: native, Lane: l}, cache, &follow.Waker{Prober: p, Lane: l}
+			return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, &follow.Waker{Prober: p, Lane: l}
 		}
 	case "darwin":
 		native, ok := r.(*runtime.Runner)
@@ -64,7 +64,11 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		}
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
 		l.Start(ctx)
-		return &follow.Runner{Runner: native, Lane: l}, &follow.Environments{Cache: environments, Lane: l}, &follow.Prober{Prober: p, Lane: l}
+		// The same machine runs Intel programs too, translated.
+		intel := &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Exe: exe, Call: api.Call}
+		intel.Start(ctx)
+		lanes := follow.Lanes{l, intel}
+		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
 	}
 	return r, cache, p
 }

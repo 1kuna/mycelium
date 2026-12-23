@@ -625,14 +625,27 @@ install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
 Macs fetch the kernel from the donor and find a new donor by themselves. To
 turn this off, move that file away and restart the donor's worker.
 
-- Not run this way: GPU jobs, sidecars, extensions, unsandboxed jobs, Intel
-  Linux jobs and production.
+A Mac also runs Intel Linux CPU jobs when an Intel Linux worker is attached to
+lend its files. Guests still start from the ARM donor's kernel, and Apple's
+Rosetta, which must be installed on the Mac, translates the programs.
+
+- Before a job starts, its whole environment is on the Mac, and so is whatever
+  jobs of its kind used elsewhere. A first job of a new kind may still fetch a
+  few system files while it runs.
+- Translated programs have AVX2 but not AVX-512. Rounding in NumPy and SciPy
+  matches an Intel Haswell because the lane sets `OPENBLAS_CORETYPE=Haswell`
+  unless the job sets it. Results still differ where they depend on the
+  processor model, as they do between two Intel machines.
+- A translated program ends at once if it asks for an impossible amount of
+  memory, and may end when signals arrive inside signal handlers.
+- Not run this way: GPU jobs, sidecars, extensions, unsandboxed jobs and
+  production.
 - The donor lends its system folders, its environments and the folders its
   policy opens to jobs. Files their owner closed to others and credentials
   stay there.
-- A job waits while its donor restarts. When the donor stays away longer than
-  the job has run (at least a minute), the attempt ends with `donor_lost` and
-  runs again.
+- A job that still needs a file waits while its donor restarts. When the donor
+  stays away longer than the job has run (at least a minute), the attempt ends
+  with `donor_lost` and runs again.
 - The job's folders are on a scratch disk that disappears with the guest. Only
   declared outputs, `keep_on_failure` files and checkpoints come back.
 
@@ -655,8 +668,8 @@ install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
 install -m 755 firecracker STATE_ROOT/follow/firecracker
 ```
 
-- A job stays where it is when it uses the network, `io_uring` or a GPU, or
-  leaves processes running in the background. If a freeze fails, the job runs
+- A job stays where it is when it uses the network, `io_uring` or a GPU, is an
+  Intel program on a Mac, or leaves processes running in the background. If a freeze fails, the job runs
   on and the queue doesn't ask again.
 - A save holds the program's memory, its environment variables and the files it
   opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are never

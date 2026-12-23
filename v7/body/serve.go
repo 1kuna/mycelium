@@ -250,7 +250,7 @@ func (h *host) boot(initrd string) (guest, error) {
 		return nil, err
 	}
 	defer console.Close()
-	g, err := startGuest(filepath.Join(h.Dir, Kernel), initrd, runtime.NumCPU(), memory, nil, "", false, console)
+	g, err := startGuest(filepath.Join(h.Dir, Kernel), initrd, Machine{CPUs: runtime.NumCPU(), Memory: memory}, console)
 	if err != nil {
 		return nil, err
 	}

@@ -25,6 +25,82 @@ func write(t *testing.T, p, s string) {
 	}
 }
 
+func serve(t *testing.T, l Lend) *Donor {
+	t.Helper()
+	told := make(chan contract.Body, 1)
+	l.Report = func(_ context.Context, b contract.Body) error {
+		select {
+		case told <- b:
+		default:
+		}
+		return nil
+	}
+	go func() { _ = Serve(t.Context(), l) }()
+	b := <-told
+	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
+	return Open(b)
+}
+
+// Before a job starts, all of its environment is here and so is what its kind
+// opened elsewhere, however much of that has gone or changed since.
+func TestEverythingIsHereFirst(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := strings.Repeat("large", body.Chunk/4) // more than one chunk
+	for p, s := range map[string]string{"/envs/a/lib/big": large, "/envs/a/lib/empty": "", "/envs/py/bin/python": "python", "/envs/py/lib/std": "std", "/envs/b/other": "other", "/envs/tool": "tool", "/envs/gone": "gone"} {
+		write(t, root+p, s)
+	}
+	if err := os.Mkdir(root+"/envs/a/bin", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root+"/envs/py/bin/python", root+"/envs/a/bin/python"); err != nil {
+		t.Fatal(err)
+	}
+	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/envs"}})
+	p := Plan{Kind: "k", Roots: []string{root + "/envs/a"}, Cache: t.TempDir(), Known: t.TempDir() + "/known"}
+	if err := d.call(t.Context(), routeUsed, usedAsk{p.Kind, used{Files: []string{root + "/envs/tool", root + "/envs/gone"}, Dirs: []string{root + "/envs/absent"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(root + "/envs/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := foresee(t.Context(), d, p); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the donor can't be asked any more
+	s := newShelf(ctx, d, p)
+	if err := s.remember(p.Known); err != nil {
+		t.Fatal(err)
+	}
+	for f, want := range map[string]string{"/envs/a/lib/big": large, "/envs/a/lib/empty": "", "/envs/py/bin/python": "python", "/envs/py/lib/std": "std", "/envs/tool": "tool"} {
+		l, err := s.list(filepath.Dir(root + f))
+		if err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		n, err := s.place(root+f, l.Ents[filepath.Base(f)].Sig())
+		got, _ := os.ReadFile(filepath.Join(p.Cache, n))
+		if err != nil || string(got) != want {
+			t.Errorf("%s: %d of %d bytes, %v", f, len(got), len(want), err)
+		}
+	}
+	if es, _ := os.ReadDir(p.Cache); len(es) != 5 {
+		t.Errorf("%d files came, not just the 5 it needs", len(es))
+	}
+	// What was removed or replaced while the files were on their way holds up nothing else.
+	write(t, root+"/envs/b/last", "last")
+	s = newShelf(t.Context(), d, Plan{Cache: t.TempDir()})
+	last := body.Lstat(root + "/envs/b/last").Sig()
+	if err := s.stream([]wanted{{path: root + "/envs/b/none"}, {path: root + "/envs/b/other", sig: "older"}, {path: root + "/envs/b/last", sig: last}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, s.name(root+"/envs/b/last", last))); err != nil {
+		t.Error(err)
+	}
+}
+
 // A donor's files go only to who has its key, and only the ones it lends.
 func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -39,22 +115,8 @@ func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	told := make(chan contract.Body, 1)
-	go func() {
-		_ = Serve(ctx, Lend{Machine: "donor", State: root + "/state", Open: []string{root + "/open"}, Hidden: []string{root + "/open/hidden"},
-			Report: func(_ context.Context, b contract.Body) error {
-				select {
-				case told <- b:
-				default:
-				}
-				return nil
-			}})
-	}()
-	b := <-told
-	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
-	d := Open(b)
+	d := serve(t, Lend{Machine: "donor", State: root + "/state", Open: []string{root + "/open"}, Hidden: []string{root + "/open/hidden"}})
+	ctx, b := t.Context(), d.Body
 	fetch := func(p string) (r body.Blob) {
 		if err := d.call(ctx, routeFetch, FetchAsk{root + p, 0}, &r); err != nil {
 			t.Fatal(err)
