@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,15 +82,59 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 // machine's free disk instead of the build.
 func TestBuildCapacityFollowsTheBuild(t *testing.T) {
 	c := &Cache{root: t.TempDir()}
-	free, total, err := localfs.Usage(c.root)
-	if err != nil {
-		t.Fatal(err)
+	least := uint64(math.MaxUint64)
+	if runtime.GOOS == "darwin" {
+		free, total, err := localfs.Usage(c.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		least = (free - min(free, files.Floor(total))) / 4
 	}
-	room := (free - min(free, files.Floor(total))) / 2
-	for staging, want := range map[uint64]uint64{1 << 30: smallCapacity, 12 << 30: 24 << 30} {
-		if got, err := c.buildCapacity(staging); err != nil || got > want || got < min(want, room/2) {
+	for staging, want := range map[uint64]uint64{1 << 30: smallCapacity, 12 << 30: 24 << 30, 1 << 50: 2 << 50} {
+		if got, err := c.buildCapacity(staging); err != nil || got > want || got < min(want, least) {
 			t.Errorf("a %d-byte build gets a %d-byte volume: %v", staging, got, err)
 		}
+	}
+}
+
+// A volume that was too small, on a machine with room, must not creep up to
+// the size its build needs one failed install at a time.
+func TestBuildThatFilledItsVolumeRetriesMuchLarger(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
+		f, err := os.Create(filepath.Join(spec.Workdir, "unpacked"))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		for err == nil {
+			_, err = f.Write(make([]byte, 1<<20))
+		}
+		_, err = fmt.Fprintln(spec.Logs, err)
+		return err
+	}}
+	const staging, lent = 96 << 20, 400 << 20
+	for name, tc := range map[string]struct{ lent, least, most uint64 }{
+		"roomy": {0, 4 * staging, 5 * staging},
+		// A larger next size would never fit, and the build would wait for good.
+		"small machine": {lent, staging * 5 / 4, lent / 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCacheAt(t.TempDir(), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			c.fixedStaging = staging
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+				t.Fatal(err)
+			}
+			if next := c.measuredBytes(r.Key); next < tc.least || next > tc.most {
+				t.Errorf("the next try starts at %d MiB", next>>20)
+			}
+		})
 	}
 }
 
