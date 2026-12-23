@@ -148,7 +148,10 @@ func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
-		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds,
+		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall,
+	}
+	if j.Batch != nil {
+		c.Parent = j.Batch.Parent
 	}
 	switch {
 	case j.State.Terminal():
@@ -165,6 +168,8 @@ func compactJob(j contract.Job) contract.CompactJob {
 	}
 	if j.Hold != nil {
 		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
+	} else if j.Stall != nil {
+		c.Reason, c.Next = j.Stall.String(), j.Stall.Action(j.ID)
 	} else if j.State != contract.StateRunning {
 		c.Reason = j.Reason
 	}

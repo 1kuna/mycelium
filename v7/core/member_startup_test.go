@@ -23,6 +23,7 @@ import (
 )
 
 func TestReturnedMemberPlacementWake(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
@@ -92,6 +93,7 @@ func TestReturnedMemberPlacementWake(t *testing.T) {
 }
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal", "policy changes before retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -292,6 +294,7 @@ func returnedMemberFixture(t *testing.T, cfg Config) (func() (*Member, func()), 
 }
 
 func TestReturnedMemberListenerRecoveryGrace(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"adoption", "silent worker"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -411,6 +414,7 @@ func TestReturnedMemberListenerRecoveryGrace(t *testing.T) {
 }
 
 func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
+	t.Parallel()
 	for _, retained := range []int{1, latencyRetainedJobs} {
 		t.Run(fmt.Sprint(retained), func(t *testing.T) {
 			ctx := t.Context()
@@ -501,6 +505,7 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 // Device observations must survive the compact custody write and restart.
 // The same work can then use the second card instead of packing the first.
 func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	ctx := t.Context()
 	open, generation := returnedMemberFixture(t, e.cfg)
@@ -588,6 +593,7 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 // Price the producer's accepted cache receipt before either worker sends
 // another inventory. A cold tie would select the alphabetically first peer.
 func TestReturnedMemberProducerLocality(t *testing.T) {
+	t.Parallel()
 	t.Run("scalar", func(t *testing.T) { testReturnedProducer(t, false) })
 	t.Run("gather", func(t *testing.T) { testReturnedProducer(t, true) })
 }

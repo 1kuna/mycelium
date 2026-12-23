@@ -471,6 +471,14 @@ type AttemptReading struct {
 	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
 	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
 	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
+
+	// Quiet is how long the running command has shown no sign of work: no
+	// disk or device activity, output, progress report or save, and under a
+	// twentieth of the CPU it used while working. 0 also means a signal the
+	// worker could not read, so silence is never assumed.
+	Quiet      time.Duration `json:"quiet,omitempty"`
+	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
+	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 }
 
 // ---- Learning ----------------------------------------------------------
@@ -540,6 +548,8 @@ type Observation struct {
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
+	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
+	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
 }
 
 // A failed command consumes a trial key but gives no output verdict.

@@ -25,7 +25,8 @@ import (
 	"mycelium/v7/store"
 )
 
-const latencyRetainedJobs = 2000
+// Both work budgets sit below the cost of walking this retained history.
+const latencyRetainedJobs = 256
 
 func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
@@ -276,6 +277,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 }
 
 func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
+	t.Parallel()
 	var id string
 	giveUp := t0.Add(time.Millisecond)
 	m := latencyMember(t, latencyRetainedJobs, 0, func(e *env) {
@@ -297,13 +299,14 @@ func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 		t.Fatalf("timer left job in %s with diagnostic %q", job.State, job.DiagnosticCode)
 	}
 	// The full row walk spends at least one logical step per retained job.
-	if timing.timerSteps == 0 || timing.timerSteps >= 2000 {
-		t.Fatalf("timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	if timing.timerSteps == 0 || timing.timerSteps >= latencyRetainedJobs {
+		t.Fatalf("timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 	}
-	t.Logf("due timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	t.Logf("due timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 }
 
 func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	ctx := t.Context()
 	producer := spec("produce")
@@ -374,6 +377,7 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 }
 
 func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	resumedSpec := spec("python", "urgent.py")
 	resumedSpec.JobPriority = "urgent"
@@ -406,6 +410,7 @@ func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
 }
 
 func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("python", "run.py"))
 	x, _, _ := migrateCommands(t, e)
@@ -438,6 +443,7 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 }
 
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
+	t.Parallel()
 	// The snapshots contend with the check-in regardless of job history.
 	m := latencyMember(t, 0, 0)
 	t.Run("external WAL snapshot", func(t *testing.T) {
@@ -494,6 +500,7 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 }
 
 func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
+	t.Parallel()
 	var steps uint64
 	for _, inputs := range []int{9, 900} {
 		t.Run(fmt.Sprintf("%d inputs", inputs), func(t *testing.T) {

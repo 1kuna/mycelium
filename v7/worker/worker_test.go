@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
@@ -1371,6 +1375,61 @@ func TestOffWithoutTheQueue(t *testing.T) {
 	}
 }
 
+// Two answered check-ins can carry the same clock reading: Windows' clock
+// moves in half-millisecond steps. Off once took that for an unreachable queue
+// and exited with the finished attempt still in custody. Here the clock stands
+// still while the queue answers, so Off must wait for the release.
+func TestOffSettlesWhileTheQueueAnswers(t *testing.T) {
+	h := makeHarness(t)
+	off := make(chan os.Signal, 2)
+	cfg := h.config()
+	cfg.Off = off
+	h.api.custodyProofs = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), cfg) }()
+	h.wait(func() bool { return h.runner.count() == 1 }, false, func() {})
+	off <- os.Interrupt
+	proc := h.runner.proc(0)
+	h.wait(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false, func() {})
+	proc.exit(contract.Exit{Code: 143})
+	exited := func() int {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		n := 0
+		for _, c := range h.api.checkins {
+			for _, r := range c.Attempts {
+				if r.Phase == contract.PhaseExited {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	h.wait(func() bool { return exited() > 0 }, false, func() {})
+	select {
+	case err := <-done:
+		t.Fatalf("Off ended before the queue released the attempt: %v, custody: %v", err, CheckStorageIdle(h.root))
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+	h.clock.Advance(firstPeriod)
+	h.wait(func() bool {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		last := h.api.checkins[len(h.api.checkins)-1]
+		return len(last.Attempts) == 0 || last.Attempts[0].Phase == contract.PhaseReleased
+	}, true, func() {})
+	h.api.push(contract.CheckinReply{Leaving: true})
+	h.wait(func() bool { return len(done) == 1 }, true, func() {})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStorageIdle(h.root); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A restarted worker adopts a live tree and reports it with
 // previous_session; a tree that cannot be adopted is preserved.
 func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
@@ -2694,10 +2753,25 @@ func TestStartWindowAtLaunch(t *testing.T) {
 	}
 }
 
+// logQueue serves only the log route of the real handler.
+type logQueue struct {
+	contract.Queue
+	logs *fakeAPI
+}
+
+func (q logQueue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	return q.logs.AppendLogs(ctx, b)
+}
+
+type noBlobs struct{ contract.Blobs }
+
+func (noBlobs) Handler() http.Handler { return http.NotFoundHandler() }
+
 // A local log bookkeeping failure (the sent offset can't be written:
 // scratch is full) never costs a finished attempt its result: the logs the
 // queue accepted count as sent, and the result with its uploaded outputs
-// is delivered, logs first.
+// is delivered, logs first. After a lost reply the queue's refusal names
+// the byte it stands at, and the worker carries on from there.
 func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 	t.Run("replicated lost append across restart", func(t *testing.T) {
 		root := t.TempDir()
@@ -2707,22 +2781,28 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := record{Dirs: contract.AttemptDirs{Root: root}, LogBase: int64(len(prefix)), Custody: &contract.Custody{}}
-		api := &fakeAPI{session: "first", loseLogReply: true}
+		logs := &fakeAPI{session: "first", loseLogReply: true}
 		open := func() (*worker, *attempt) {
 			spool, err := openAttemptSpool(rec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(spool.close)
-			w := &worker{cfg: Config{Cluster: "cluster", API: api}, session: api.session}
+			server := httptest.NewServer(api.Handler(logQueue{logs: logs}, noBlobs{}, api.Options{Token: "test"}))
+			t.Cleanup(server.Close)
+			c, err := client.New(client.Config{Queue: server.URL, Token: "test", HTTP: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &worker{cfg: Config{Cluster: "cluster", API: c}, session: logs.session}
 			return w, &attempt{ref: ref1, spool: spool}
 		}
 		w, a := open()
-		if err := w.flushAttempt(t.Context(), a, false); !errors.Is(err, errOffline) {
+		if err := w.flushAttempt(t.Context(), a, false); !retryable(err) {
 			t.Fatalf("expected lost reply, got %v", err)
 		}
 		a.spool.close()
-		api.session = "next"
+		logs.session = "next"
 		w, a = open()
 		more := strings.Repeat("x", contract.LogSpanLimit+1)
 		if _, err := a.spool.Write([]byte(more)); err != nil {
@@ -2731,7 +2811,7 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 		if err := w.flushAttempt(t.Context(), a, true); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Join(api.logs, "") != first+more || a.spool.sent != a.spool.length() {
+		if strings.Join(logs.logs, "") != first+more || a.spool.sent != a.spool.length() {
 			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
 		}
 	})

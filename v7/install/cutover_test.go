@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -128,6 +129,61 @@ func TestReinstallKeepsQueueDatabaseAndIdentity(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(db), ".myce-format")); !os.IsNotExist(err) {
 		t.Fatalf("installer claimed queue state: %v", err)
+	}
+}
+
+// A new hub and its own worker install with nothing but the binary, and a
+// repeated hub install keeps the token its workers already hold.
+func TestFirstInstallNeedsNoToken(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(contract.EnvToken, "")
+	t.Setenv(contract.EnvQueue, "")
+	run := func(args ...string) error {
+		var out, stderr bytes.Buffer
+		if Main(append([]string{"install"}, args...), &out, &stderr) != 0 {
+			return errors.New(stderr.String())
+		}
+		return nil
+	}
+	installed := func(role string) (token, queue string) {
+		l, _ := localLayout(root, role)
+		cfg, err := client.ReadInstalled(l.Config())
+		if err == nil {
+			token, _, err = client.Authority(cfg)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token, cfg.Queue
+	}
+	if err := run("worker", "--root", root, "--queue", "http://hub.example:7331"); err == nil {
+		t.Fatal("a worker with no hub and no token installed")
+	}
+	if err := run("queue", "--root", root, "--listen", "127.0.0.1:0", "--joining-listen", ":0"); err != nil {
+		t.Fatal(err)
+	}
+	token, queue := installed("queue")
+	if len(token) < 26 {
+		t.Fatal("the new hub has no strong token")
+	}
+	if err := run("worker", "--root", root); err != nil {
+		t.Fatal(err)
+	}
+	if gotToken, gotQueue := installed("worker"); gotToken != token || gotQueue != queue {
+		t.Fatalf("the hub's worker reaches %s with a matching token: %v", gotQueue, gotToken == token)
+	}
+	if err := run("queue", "--root", root); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := installed("queue"); again != token {
+		t.Fatal("a repeated install replaced the hub's token")
+	}
+	l, _ := localLayout(root, "queue")
+	if err := os.Remove(l.Credentials()); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("queue", "--root", root); err == nil {
+		t.Fatal("an installed hub with a missing token got a new one")
 	}
 }
 

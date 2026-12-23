@@ -1,7 +1,9 @@
 package core
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"io"
 	"math"
 	"slices"
@@ -31,6 +33,9 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 			return err
 		}
 		if err := m.exec.extensions.read(v, q.Queue); err != nil {
+			return err
+		}
+		if q.obs, err = m.exec.finishedRuns(v); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -237,6 +242,7 @@ func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
+	j.Spec.Name = cmp.Or(j.Spec.Name, report.Spec.Name)
 	j.Spec.Deadline, j.Spec.ExpectedMinutes, j.Spec.Logs = report.Spec.Deadline, report.Spec.ExpectedMinutes, report.Spec.Logs
 	if j.Pause != nil && report.Pause != nil && j.PauseRevision == report.PauseRevision {
 		j.Pause.Reason = report.Pause.Reason
@@ -268,64 +274,77 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 	ids := slices.Clone(r.IDs)
 	var havePlan bool
 	var retained []int
+	// load adds a job with what its wait state depends on: the attempt it
+	// runs, its unfinished pieces and the job it waits for.
+	var load func(id string) (*pagedJob, *store.PagedAttempt, error)
+	load = func(id string) (*pagedJob, *store.PagedAttempt, error) {
+		j, err := m.exec.deliveries.waitJob(v, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		q.jobs[id] = &j.Job
+		if !j.State.Terminal() && len(j.Children) > 0 {
+			tally, err := m.exec.waitPlan.finishedPieces(v, j)
+			if err != nil {
+				return nil, nil, err
+			}
+			q.pieces[id] = tally
+			for _, child := range j.Children {
+				if tally.done[child] {
+					continue
+				}
+				if _, _, err := load(child); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if waitingForDependency(&j.Job) && q.jobs[j.Spec.After.Job] == nil {
+			if _, _, err := load(j.Spec.After.Job); err != nil && !errors.Is(err, paged.ErrMissing) {
+				return nil, nil, err
+			}
+		}
+		if j.Attempt == 0 {
+			return j, nil, nil
+		}
+		a, ok, err := readAttemptControl(v, contract.AttemptRef{Job: id, Attempt: j.Attempt})
+		if err != nil || !ok {
+			return j, nil, err
+		}
+		if a.Live() {
+			q.attempts[store.AttemptID(a.Ref)] = &a.Attempt
+			if err := q.loadMachine(a.Machine); err != nil {
+				return nil, nil, err
+			}
+		}
+		return j, &a, nil
+	}
 	for i, id := range ids {
 		full, err := resolveJob(v, id)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
 		ids[i] = full
-		j, err := m.exec.deliveries.waitJob(v, full)
+		j, a, err := load(full)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
-		q.jobs[full] = &j.Job
-		if !j.State.Terminal() {
-			if !havePlan {
-				q.plan, err = m.exec.waitPlan.read(v)
-				if err != nil {
-					return contract.WaitReply{}, false, err
-				}
-				havePlan = true
-			}
-			if len(j.Children) > 0 {
-				tally, err := m.exec.waitPlan.finishedPieces(v, j)
-				if err != nil {
-					return contract.WaitReply{}, false, err
-				}
-				q.pieces[full] = tally
-			}
-			for _, child := range j.Children {
-				if q.pieces[full].done[child] {
-					continue
-				}
-				c, err := m.exec.deliveries.waitJob(v, child)
-				if err != nil {
-					return contract.WaitReply{}, false, err
-				}
-				q.jobs[child] = &c.Job
-			}
-		}
-		if j.Attempt > 0 {
-			ref := contract.AttemptRef{Job: full, Attempt: j.Attempt}
-			a, ok, err := readAttemptControl(v, ref)
+		if !j.State.Terminal() && !havePlan {
+			q.plan, err = m.exec.waitPlan.read(v)
 			if err != nil {
 				return contract.WaitReply{}, false, err
 			}
-			if ok && q.checkDiagnostics(&j.Job) && (a.KeptFiles != 0 || len(a.Kept) > 0) {
-				retained = append(retained, i)
+			q.obs, err = m.exec.finishedRuns(v)
+			if err != nil {
+				return contract.WaitReply{}, false, err
 			}
-			if ok && a.Live() {
-				q.attempts[store.AttemptID(ref)] = &a.Attempt
-			}
+			havePlan = true
+		}
+		if a != nil && q.checkDiagnostics(&j.Job) && (a.KeptFiles != 0 || len(a.Kept) > 0) {
+			retained = append(retained, i)
 		}
 		if build := j.StartBuildWait; build != nil {
-			worker := new(machine)
-			ok, err := readWorkerRow(v, store.Machines, build.Machine, &worker.rec)
-			if err != nil {
+			if err := q.loadMachine(build.Machine); err != nil {
 				return contract.WaitReply{}, false, err
-			}
-			if ok {
-				q.machines[build.Machine] = worker
 			}
 		}
 	}
@@ -353,6 +372,23 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 		}
 	}
 	return reply.WaitReply, moved, nil
+}
+
+// loadMachine adds a worker and its latest check-in to a pinned view.
+func (q queueView) loadMachine(id string) error {
+	if q.machines[id] != nil {
+		return nil
+	}
+	w := new(machine)
+	ok, err := readWorkerRow(q.pin, store.Machines, id, &w.rec)
+	if err != nil || !ok {
+		return err
+	}
+	if err := w.restoreSample(q.pin, q.pin.Root().Term, false); err != nil {
+		return err
+	}
+	q.machines[id] = w
+	return nil
 }
 
 func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {

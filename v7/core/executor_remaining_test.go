@@ -78,6 +78,7 @@ func applyExpiry(t *testing.T, r *executor, cutoff time.Time, f command.Facts) {
 }
 
 func TestCommandMachineControls(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{1, 5} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			seed := newEnv(t)
@@ -177,6 +178,7 @@ func firstSweepItem(t *testing.T, e *executor) (target SweepTarget) {
 }
 
 func TestCommandSweepCrash(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	file := ref(1)
 	must(t, e.q.FileStored(e.ctx, file))
@@ -216,6 +218,7 @@ func TestCommandSweepCrash(t *testing.T) {
 }
 
 func TestCommandEpochRetirement(t *testing.T) {
+	t.Parallel()
 	r := testExecutor(t, t.TempDir())
 	choices := func(at int64) command.Facts { f := testChoices(r); f.Clock = at; return f }
 	applyEvent(t, r, command.Event{Op: command.IssueEpoch, Cutoff: 100}, choices(10))
@@ -325,6 +328,7 @@ func comparePrunePass(t *testing.T, first, want int64) {
 }
 
 func TestCommandHealthDifferential(t *testing.T) {
+	t.Parallel()
 	hook := filepath.Join(t.TempDir(), "fail")
 	must(t, os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0700))
 	var decisionSize int
@@ -398,6 +402,7 @@ func TestCommandHealthDifferential(t *testing.T) {
 }
 
 func TestCommandRemainingRoutes(t *testing.T) {
+	t.Parallel()
 	for _, growth := range []int{0, 6} {
 		t.Run(fmt.Sprint(growth), func(t *testing.T) {
 			e := newEnv(t)
@@ -495,6 +500,7 @@ func TestCommandRemainingRoutes(t *testing.T) {
 // Check the decision envelope of every queue command. Raft-only records use
 // a separate path.
 func TestCommandWriterInventory(t *testing.T) {
+	t.Parallel()
 	for op := command.Op(1); op <= command.SettleLegacyReplacement; op++ {
 		if op > command.Reprioritize && op < command.Tick {
 			continue
@@ -517,6 +523,7 @@ func TestCommandWriterInventory(t *testing.T) {
 }
 
 func TestCommandDelayedUnlink(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	file := ref(3)
 	must(t, e.q.FileStored(e.ctx, file))
@@ -573,6 +580,7 @@ func TestCommandDelayedUnlink(t *testing.T) {
 }
 
 func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		cause contract.StopCause
@@ -664,6 +672,7 @@ func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
 }
 
 func TestCommandClockedJobs(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	deadline := t0.Add(time.Minute)
 	s := spec("expire")
@@ -733,6 +742,7 @@ func compareCustodyStartup(t *testing.T, e *env, r *executor, original contract.
 }
 
 func TestCommandHealthReopen(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.checkin("m", "session")
 	e.reopen()

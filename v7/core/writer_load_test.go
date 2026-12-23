@@ -158,6 +158,7 @@ func TestMemberWriterUnderWriteback(t *testing.T) {
 // A slow response must read the receipt and its planner image from the same
 // generation after a later decision has already committed.
 func TestMemberSubmitReplySurvivesFollowingCheckin(t *testing.T) {
+	t.Parallel()
 	m := latencyMember(t, 0, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -194,6 +195,7 @@ func TestMemberSubmitReplySurvivesFollowingCheckin(t *testing.T) {
 }
 
 func TestDecisionWriterHandsTurnToOlderForeground(t *testing.T) {
+	t.Parallel()
 	var writer decisionWriter
 	ctx := t.Context()
 	must(t, writer.acquire(ctx, false))
