@@ -46,7 +46,7 @@ type Caller struct {
 	Before *Caller          // the same command, whose result could not be used
 	Away   func()           // it begins on another machine for the first time
 	// Run starts it here and tells use and end.
-	Run func(at func(ram uint64, cpu float64)) (signal func(syscall.Signal), done <-chan Ended, err error)
+	Run func(at func(ram uint64, cpu float64, card uint64)) (signal func(syscall.Signal), done <-chan Ended, err error)
 
 	mu      sync.Mutex
 	changed *sync.Cond
@@ -232,9 +232,9 @@ func (c *Caller) begin(w http.ResponseWriter, r *http.Request) {
 	b.Child.Fed = c.Input
 	if q.Native {
 		c.here = true
-		signal, done, err := c.Run(func(ram uint64, cpu float64) {
+		signal, done, err := c.Run(func(ram uint64, cpu float64, card uint64) {
 			c.mu.Lock()
-			c.last = use{RAM: max(c.last.RAM, ram), CPU: cpu}
+			c.last = use{RAM: max(c.last.RAM, ram), CPU: cpu, Card: max(c.last.Card, card)}
 			c.mu.Unlock()
 			c.changed.Broadcast()
 		})
@@ -588,6 +588,12 @@ func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[
 	}
 	return send(Part{Last: true, Opened: opened})
 }
+
+// Card is the most GPU memory it used here.
+func (c *Caller) Card() uint64 { c.mu.Lock(); defer c.mu.Unlock(); return c.last.Card }
+
+// Kind names what uses the same things: the command in its folder.
+func Kind(c body.Child) string { return kindOf(c) }
 
 // kindOf names what opens the same files: the command in its folder.
 func kindOf(c body.Child) string {

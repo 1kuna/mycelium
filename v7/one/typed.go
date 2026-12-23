@@ -5,6 +5,7 @@ package one
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -184,6 +186,7 @@ func (t *typed) run() (int, error) {
 				case runtime.GOOS == "darwin":
 					t.say("ran here: no other computer can show it this Mac's files yet")
 				}
+				t.learn()
 				t.caller.Told()
 				return e.Code, nil
 			}
@@ -235,6 +238,9 @@ func (t *typed) submit(ctx context.Context, id string) (string, error) {
 		Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}},
 		Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
 		Typed:   &contract.Typed{Call: id, Machine: t.host}}
+	if n := cards()[follow.Kind(t.caller.Child)]; n > 0 { // it used a GPU before, so it waits for room on one
+		spec.Needs.Platform.Required, spec.Needs.MemoryGB, spec.Targets[0].Platform = []string{"cuda"}, float64(n)/(1<<30), "cuda"
+	}
 	if t.on != "" {
 		spec.AllowedMachines = []string{t.on}
 	}
@@ -359,7 +365,7 @@ func (t *typed) away() {
 }
 
 // here runs the command on this machine, as if typed without myce.
-func (t *typed) here(at func(ram uint64, cpu float64)) (func(syscall.Signal), <-chan follow.Ended, error) {
+func (t *typed) here(at func(ram uint64, cpu float64, card uint64)) (func(syscall.Signal), <-chan follow.Ended, error) {
 	cmd := &exec.Cmd{Path: t.path, Args: t.args, Env: os.Environ(), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
 	if t.caller.Printed() {
 		cmd.Stdout, cmd.Stderr = shown{t.caller, 1}, shown{t.caller, 2}
@@ -402,8 +408,36 @@ func (s shown) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// uses is the memory and processor time of a process and all it started.
-func uses(root int) (ram uint64, cpu float64) {
+// cards is how much GPU memory commands typed here have used, by kind.
+func cards() map[string]uint64 {
+	out := map[string]uint64{}
+	b, _ := os.ReadFile(cardsFile())
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func cardsFile() string {
+	cache, _ := os.UserCacheDir()
+	return filepath.Join(cache, "mycelium", "typed", "cards")
+}
+
+func (t *typed) learn() {
+	n := t.caller.Card()
+	kind, known := follow.Kind(t.caller.Child), cards()
+	if n <= known[kind] {
+		return
+	}
+	known[kind] = n
+	b, _ := json.Marshal(known)
+	tmp := cardsFile() + "." + strconv.Itoa(os.Getpid())
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, cardsFile())
+	}
+}
+
+// uses is what a process and all it started use: memory, processor time and
+// the memory of an NVIDIA GPU.
+func uses(root int) (ram uint64, cpu float64, card uint64) {
 	all := follow.Processes()
 	kids := map[int][]int{}
 	for p, x := range all {
@@ -411,7 +445,7 @@ func uses(root int) (ram uint64, cpu float64) {
 	}
 	var add func(int)
 	add = func(p int) {
-		ram, cpu = ram+all[p].RAM, cpu+all[p].CPU
+		ram, cpu, card = ram+all[p].RAM, cpu+all[p].CPU, card+all[p].Card
 		for _, k := range kids[p] {
 			add(k)
 		}

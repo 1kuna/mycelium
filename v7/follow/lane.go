@@ -586,6 +586,7 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 type use struct {
 	RAM   uint64 // most of this machine's memory the guest has touched
 	CPU   float64
+	Card  uint64 // most of this machine's GPU memory, for a command that runs where it was typed
 	OOM   bool
 	Moves bool // it can be put away whole and carry on elsewhere
 	Late  late // what it had to wait for
@@ -689,6 +690,15 @@ func (f *followed) Reading() (contract.AttemptReading, error) {
 	}
 	if r.HighWater != nil {
 		r.HighWater["ram"] += u.RAM
+	}
+	for _, m := range []map[string]uint64{r.Footprint, r.HighWater} {
+		on := slices.DeleteFunc(slices.Collect(maps.Keys(m)), func(pool string) bool { return pool == "ram" })
+		if len(on) == 0 && m != nil { // the GPU has the machine's own memory, or nobody knew it would use one
+			on = []string{"ram"}
+		}
+		for _, pool := range on {
+			m[pool] += u.Card / uint64(len(on))
+		}
 	}
 	return r, err
 }

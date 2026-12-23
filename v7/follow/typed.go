@@ -157,7 +157,7 @@ func (k *keeper) here() (int, error) {
 			fmt.Fprintln(os.Stderr, "myce: the terminal it was typed in is gone")
 			return 128 + int(syscall.SIGHUP), nil
 		}
-		k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, w.Use.RAM), w.Use.CPU })
+		k.tell(func(u *use) { u.RAM, u.CPU, u.Card = max(u.RAM, w.Use.RAM), w.Use.CPU, max(u.Card, w.Use.Card) })
 		if e := w.End; e != nil {
 			return e.Code, nil
 		}
