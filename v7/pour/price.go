@@ -70,9 +70,33 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	}
 	r := &j.routes[m.i*len(j.v.Variants)+vi]
 	if *r == nil {
-		*r = p.price(j, vi, m)
+		if *r = p.unproven(j, vi, m); *r == nil {
+			*r = p.price(j, vi, m)
+		}
 	}
 	return *r
+}
+
+// unproven is the route of a rebuilt form that no job may take now, or nil
+// for any other. Only a trial, or the reason a job waits, has a use for its
+// price: they ask price.
+func (p *pass) unproven(j *job, vi int, m *machine) *route {
+	v := &j.v.Variants[vi]
+	if !rebuilt(v) {
+		return nil
+	}
+	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
+	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
+	case !ok:
+		r.never, _ = p.never(r)
+		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
+		return r
+	case e.Refused == "" && e.FormLeft <= 0:
+		r.trial = true
+		r.never, _ = p.never(r)
+		return r
+	}
+	return nil
 }
 
 func (p *pass) price(j *job, vi int, m *machine) *route {
@@ -88,7 +112,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	v := r.v
-	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
+	r.trial = v.Form != nil && v.Form.Check && est.FormLeft <= 0 // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
@@ -96,6 +120,10 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
 	}
 	if r.never = p.size(r, lane); r.never != "" {
+		return r
+	}
+	if w := j.v.WallTime; v.Form != nil && v.Form.Check && w > 0 && !j.v.Resumable && est.Duration != contract.Unknown && est.Duration > w {
+		r.never = "its rebuilt form takes longer here than its time limit"
 		return r
 	}
 	if v.Cards == 0 && !r.allows(nil) {
@@ -115,6 +143,11 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
 			r.block = &x
 		}
+	}
+	if r.block == nil && p.now.Before(est.TryAfter) {
+		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
+		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
+		r.block = &x
 	}
 	return r
 }
@@ -175,7 +208,7 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
-	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
+	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	r.stays = r.run
 	if !r.known && r.j.usual == 0 {
 		r.stays = p.typical.stays
@@ -196,6 +229,9 @@ func (p *pass) takes(r *route) {
 // a limit. A declaration, or nothing at all, only decides how much to try.
 func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	v, m := r.v, r.m
+	if r.j.v.Class == "production" {
+		r.est.KindHost, r.est.KindCard = 0, 0 // other jobs never decide what production gets
+	}
 	tried := func(s contract.MemorySource) bool {
 		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}
@@ -210,17 +246,29 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
 	}
+	// What others of its kind needed in this very form: a job new to it learns
+	// from them, however much less it uses as written.
+	var kindHost, kindCard int64
 	if v.Form != nil && tried(r.est.HostSource) {
+		if kindHost = clamp(r.est.KindHost); tried(r.est.CardSource) && !v.Exclusive {
+			kindCard = clamp(r.est.KindCard)
+		}
 		p.sizeLike(r, lane)
 	}
 	r.ram = clamp(r.est.PeakHost)
-	if r.est.HostSource == contract.MemoryCapacity || r.ram == 0 {
+	written := r.ram
+	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; r.est.KindHost > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && clamp(r.est.KindHost) > r.ram) {
+		r.guessed, r.ram = true, clamp(r.est.KindHost) // others of its kind have needed this much
+	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
 		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
 		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
+	}
+	if kindHost > r.ram {
+		r.guessed, r.ram = true, kindHost
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
@@ -234,6 +282,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:
+	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
+		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
+	case rebuilt(v):
+		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
 	case r.ram > could:
@@ -273,9 +325,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		total = 0 // it is part of RAM
 	case r.est.CardSource == contract.MemoryCapacity || total == 0:
 		r.guessed = true
-		if total = uint64(p.typical.card[v.Target.Platform]); total == 0 || r.whole {
+		if total = cmp.Or(r.est.KindCard, uint64(p.typical.card[v.Target.Platform])); total == 0 || r.whole {
 			r.rest, total = true, 0
 		}
+	}
+	if !unified && kindCard > clamp(total) {
+		r.guessed, total = true, max(total, min(uint64(kindCard), slices.Max(caps)))
 	}
 	total = max(total, uint64(leastCard))
 	width, share := contract.DeviceWidth(caps, total, v.Shardable && !unified)
@@ -285,6 +340,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if width == 0 {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
+		}
+		if rebuilt(v) {
+			return fmt.Sprintf("rebuilt it needs about %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
 		if leastCard > clamp(share) { // one card is less than it can work with
@@ -339,7 +397,7 @@ func (p *pass) sizeLike(r *route, lane contract.ExecutionLane) {
 	measured := func(s contract.MemorySource) bool {
 		return s == contract.MemoryLearned || s == contract.MemorySibling || s == contract.MemoryDoubled
 	}
-	var host, card uint64
+	var host, card, kindHost, kindCard uint64
 	for k, e := range r.j.v.Estimates {
 		if k.Variant >= len(r.j.v.Variants) || r.j.v.Variants[k.Variant].Form != nil {
 			continue
@@ -350,11 +408,13 @@ func (p *pass) sizeLike(r *route, lane contract.ExecutionLane) {
 		if measured(e.CardSource) {
 			card = max(card, e.PeakCard)
 		}
+		kindHost, kindCard = max(kindHost, e.KindHost), max(kindCard, e.KindCard)
 	}
 	unified := lane.Kind.MemoryLayout == "unified"
 	if unified {
-		host = contract.AddBytes(host, card)
+		host, kindHost = contract.AddBytes(host, card), contract.AddBytes(kindHost, kindCard)
 	}
+	r.est.KindHost, r.est.KindCard = max(r.est.KindHost, kindHost), max(r.est.KindCard, kindCard)
 	if host > 0 {
 		r.est.PeakHost, r.est.HostSource = host, contract.MemorySibling
 	}
@@ -415,6 +475,10 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "it asks for a platform this form does not use", ""
 	case lane.From != "" && j.Class == "production":
 		return "production needs its tools on the machine itself", ""
+	case lane.From != "" && j.NoGuest != "":
+		return "a guest can't run it: " + j.NoGuest, ""
+	case v.Form != nil && v.Form.Check && j.Class == "production":
+		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
 		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
@@ -449,7 +513,7 @@ func (p *pass) never(r *route) (why, pending string) {
 			return "its measured machine or GPU changed", ""
 		}
 	}
-	if j.ResumeTargets != nil && !slices.ContainsFunc(j.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+	if !j.Resumes(v, lane.Kind) {
 		return "its checkpoint cannot resume on this system", ""
 	}
 	for _, t := range v.Tools {

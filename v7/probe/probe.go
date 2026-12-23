@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
@@ -81,6 +82,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
+	if len(devices) > 0 {
+		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
+	}
 	inv.Fingerprint = fingerprint(inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint

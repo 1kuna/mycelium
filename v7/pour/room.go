@@ -255,7 +255,7 @@ func (p *pass) account(m *machine) {
 	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
 		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
 	}) {
-		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: trialTier, leaves: true, end: p.soon(m)}
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: contract.TrialTier, leaves: true, end: p.soon(m)}
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
@@ -354,7 +354,7 @@ func (p *pass) describe(m *machine, h *hold) {
 		}
 	}
 	if a.Trial {
-		h.tier = trialTier
+		h.tier = contract.TrialTier
 	}
 	h.slot = !a.Exited && (h.r == nil || h.r.slot) && m.v.Inventory.DarwinJobSlots > 0 && !slices.Contains(m.v.Sample.DarwinJobsUnavailable, a.Ref)
 	if h.slot {
@@ -381,6 +381,11 @@ func (p *pass) describe(m *machine, h *hold) {
 	}
 }
 
+// serves reports work that runs until it is told to stop.
+func serves(v *contract.JobView) bool {
+	return v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0
+}
+
 // endOf guesses when work ends. With no history, or once it has outlasted
 // its history, the best guess is that it runs as long again as it has.
 func (p *pass) endOf(h *hold) time.Time {
@@ -388,8 +393,8 @@ func (p *pass) endOf(h *hold) time.Time {
 	left := max(ran, p.typical.run-ran)
 	if h.j != nil {
 		v := h.j.v
-		if v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0 {
-			return time.Time{} // it serves until told to stop
+		if serves(v) {
+			return time.Time{}
 		}
 		if h.r != nil && h.r.known && h.r.run > ran {
 			left = h.r.run - ran

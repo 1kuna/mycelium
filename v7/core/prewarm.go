@@ -123,6 +123,9 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	updated := *p
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
+	if p.Form != nil {
+		w.rebuildFailed(m.ID, p.Form, failure) // before the next plan, or it asks again
+	}
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded
@@ -155,7 +158,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			BuildRecipe: p.Key, Setup: p.BuildElapsed})
 	}
 	build := q.plan.Build(id, p.Key)
-	if p.Fault == nil || build == nil {
+	if p.Fault == nil || p.Form != nil || build == nil {
 		return
 	}
 	failure := p.Fault.Cause
@@ -237,6 +240,25 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 	}
 }
 
+// keepRebuilds lets an environment being rebuilt for another GPU finish while
+// the plan asks for it or no waiting job could use the machine, though the
+// job it began for may have ended. Any other claim on the machine ends it.
+func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
+	for _, p := range m.rec.Preparations {
+		if p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
+			continue
+		}
+		if q.plan.Build(m.rec.ID, p.Key) != nil || slices.Contains(q.plan.Quiet, m.rec.ID) {
+			delete(reply.ReleasePreparations, p.Key)
+			continue
+		}
+		if reply.ReleasePreparations == nil {
+			reply.ReleasePreparations = map[string]string{}
+		}
+		reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
+	}
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
@@ -296,7 +318,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 		} else {
 			id = newID()
 		}
-		p = &store.Preparation{ID: id, Key: r.Key}
+		p = &store.Preparation{ID: id, Key: r.Key, Form: b.Form}
 		if !q.legacyPlacement {
 			p.Fingerprint = m.Inventory.Fingerprint
 		}

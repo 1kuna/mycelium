@@ -698,6 +698,7 @@ type EnvRequest struct {
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
 	Recipe                  EnvironmentRecipe
 	Target                  ExecutionTarget
+	Form                    *Form // Extension's variant for Form.From, rebuilt for Target
 	Extension               *Extension
 	Check                   bool                      // run the variant's check (qualification) after building
 	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
