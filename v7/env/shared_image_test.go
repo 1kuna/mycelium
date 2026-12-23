@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -26,15 +27,15 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 	t.Helper()
 	dir := c.envDir(r.Key)
 	site := filepath.Join(dir, "venv", "lib", "python3.12", "site-packages")
-	// uv's launcher form for any path length: the shell runs the interpreter.
-	launcher := []byte("#!/bin/sh\n'''exec' '" + filepath.Join(dir, "venv", "bin", "python") + "' \"$0\" \"$@\"\n' '''\nimport pkg\n")
+	// uv's launcher form in a relocatable environment.
+	launcher := []byte("#!/bin/sh\n'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")\"/'python' \"$0\" \"$@\"\n' '''\nimport pkg\n")
 	module := []byte("value = 1\n")
 	record := func(name string, b []byte) string {
 		sum := sha256.Sum256(b)
 		return fmt.Sprintf("%s,sha256=%s,%d\n", name, base64.RawURLEncoding.EncodeToString(sum[:]), len(b))
 	}
 	mustWrite(t, filepath.Join(dir, "python", "bin", "python3.12"), []byte("interpreter"), 0755)
-	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+filepath.Join(dir, "python", "bin")+"\n"), 0644)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+imageRoot+"/python/bin\n"), 0644)
 	mustWrite(t, filepath.Join(dir, "venv", "bin", "tool"), launcher, 0755)
 	if err := os.Symlink("../../python/bin/python3.12", filepath.Join(dir, "venv", "bin", "python")); err != nil {
 		t.Fatal(err)
@@ -90,8 +91,8 @@ func sharingCache(t *testing.T, root string, share adoptingShare, run contract.R
 // #3377: a machine that needs an image asks for it; the machine that built
 // it, after asking for it too, publishes it on its next use; the asker
 // then starts from it without running an installer, and keeps it only once
-// its relocated copy packs to the published tree digest. Nobody uploads an
-// image no other machine asked for.
+// its copy packs to the published tree digest. Nobody uploads an image no
+// other machine asked for.
 func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	share := queueImageShare(t)
 	recipe := contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
@@ -161,15 +162,10 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	if err != nil || got.Key != recipe.Key || got.Build != time.Minute {
 		t.Fatalf("installed marker = %+v, %v", got, err)
 	}
-	cfg, _ := os.ReadFile(filepath.Join(dir, "venv", "pyvenv.cfg"))
-	tool, _ := os.ReadFile(filepath.Join(dir, "venv", "bin", "tool"))
-	if !bytes.Contains(cfg, []byte(dir)) || !bytes.Contains(tool, []byte("'"+filepath.Join(dir, "venv", "bin", "python")+"'")) {
-		t.Fatalf("not relocated: %q %q", cfg, tool)
-	}
 	if err := checkWheelRecords(t.Context(), dir, got); err != nil {
 		t.Fatal(err)
 	}
-	again, err := packImage(t.Context(), dir, dir, io.Discard)
+	again, err := packImage(t.Context(), dir, io.Discard)
 	if err != nil || again != published.Tree {
 		t.Fatalf("installed image packs to %s, %v; published %s", again, err, published.Tree)
 	}
@@ -207,26 +203,17 @@ func TestUnverifiedImageIsAMiss(t *testing.T) {
 	}
 }
 
-func TestPackRefusesImagesThatAreNotRelocatable(t *testing.T) {
-	for name, damage := range map[string]func(dir string){
-		"absolute link": func(dir string) {
-			os.Remove(filepath.Join(dir, "venv", "bin", "python"))
-			os.Symlink("/usr/bin/python3", filepath.Join(dir, "venv", "bin", "python"))
-		},
-		"own path in data": func(dir string) {
-			mustWrite(t, filepath.Join(dir, "venv", "share", "paths.txt"), []byte("prefix="+dir+"\n"), 0644)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
-			recipe := contract.EnvironmentRecipe{Key: strings.Repeat("e", 64)}
-			writeFixtureImage(t, c.public, recipe)
-			dir := c.public.envDir(recipe.Key)
-			damage(dir)
-			if _, err := packImage(t.Context(), dir, dir, io.Discard); err == nil {
-				t.Fatal("packed an image that names a path outside itself")
-			}
-		})
+func TestPackRefusesLinksOutsideTheImage(t *testing.T) {
+	c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+	recipe := contract.EnvironmentRecipe{Key: strings.Repeat("e", 64)}
+	writeFixtureImage(t, c.public, recipe)
+	dir := c.public.envDir(recipe.Key)
+	python := filepath.Join(dir, "venv", "bin", "python")
+	if err := errors.Join(os.Remove(python), os.Symlink("/usr/bin/python3", python)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packImage(t.Context(), dir, io.Discard); err == nil {
+		t.Fatal("packed an image that links outside itself")
 	}
 }
 
@@ -260,13 +247,13 @@ func TestUnpackStaysInsideTheImage(t *testing.T) {
 
 // Identical package files are stored once per host: a newly published
 // image links to the copies another image holds, and keeps them when
-// that image is evicted. Files naming the image's own path stay its own.
+// that image is evicted.
 func TestImagesStoreSharedFilesOnce(t *testing.T) {
 	c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
 	first := contract.EnvironmentRecipe{Key: strings.Repeat("1", 64)}
 	second := contract.EnvironmentRecipe{Key: strings.Repeat("2", 64)}
 	writeFixtureImage(t, c.public, first)
-	writeFixtureImage(t, c.public, second)
+	size := writeFixtureImage(t, c.public, second).Bytes
 	stage := filepath.Join(c.public.root, publicBuilds, second.Key)
 	if err := os.MkdirAll(filepath.Dir(stage), 0700); err != nil {
 		t.Fatal(err)
@@ -275,8 +262,8 @@ func TestImagesStoreSharedFilesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := c.public.linkSharedFiles(t.Context(), stage)
-	if err != nil || saved != uint64(len("interpreter")+len("value = 1\n")) {
-		t.Fatalf("saved %d bytes, %v", saved, err)
+	if err != nil || saved != size {
+		t.Fatalf("saved %d of %d bytes, %v", saved, size, err)
 	}
 	inode := func(path string) os.FileInfo {
 		info, err := os.Stat(path)
@@ -288,10 +275,6 @@ func TestImagesStoreSharedFilesOnce(t *testing.T) {
 	module := filepath.Join("venv", "lib", "python3.12", "site-packages", "pkg", "__init__.py")
 	if !os.SameFile(inode(filepath.Join(stage, module)), inode(filepath.Join(c.public.envDir(first.Key), module))) {
 		t.Fatal("identical package file stored twice")
-	}
-	cfg := filepath.Join("venv", "pyvenv.cfg")
-	if os.SameFile(inode(filepath.Join(stage, cfg)), inode(filepath.Join(c.public.envDir(first.Key), cfg))) {
-		t.Fatal("linked a file that names its image's path")
 	}
 	if err := os.RemoveAll(c.public.envDir(first.Key)); err != nil {
 		t.Fatal(err)

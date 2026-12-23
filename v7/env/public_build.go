@@ -412,7 +412,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
-	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
+	if err := forgetBuildPath(image, image); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
 	m.measure(req, start)
@@ -565,7 +565,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, err
 	}
-	if err := run(true, "venv", "--no-project", "--python", r.Python, prefix); err != nil {
+	if err := run(true, "venv", "--relocatable", "--no-project", "--python", r.Python, prefix); err != nil {
 		return marker{}, fmt.Errorf("create wheel image Python virtual environment: %w", err)
 	}
 	authored := r.LockedWheels()

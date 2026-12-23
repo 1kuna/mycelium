@@ -70,7 +70,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 		project = ""
 	}
 	r.PublicPackages = false
-	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
+	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v3:" + RecipeKey(r)})
 }
 
 // The queue compiles every live job's recipes on each plan; parsing the same
@@ -438,7 +438,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := lock.preflight(pinnedUVVersion); err != nil {
 		return marker{}, err
 	}
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	// uv replaces an environment whose path goes through a link.
+	if err := os.MkdirAll(c.root, 0700); err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	}
+	root, err := filepath.EvalSymlinks(c.root)
+	if err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	}
+	stage := filepath.Join(root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
@@ -541,12 +549,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	run := func(args ...string) error { return runWith(environ, args...) }
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
-	switch path.Base(r.LockFile) {
-	case "uv.lock", "pyproject.toml":
-		err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
-	case "requirements.txt":
-		err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
-		if err == nil {
+	// uv sync keeps an environment that already matches, so both kinds of
+	// lock install into one whose launchers work from any directory.
+	err = run("venv", "--relocatable", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
+	if err == nil {
+		switch path.Base(r.LockFile) {
+		case "uv.lock", "pyproject.toml":
+			err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
+		case "requirements.txt":
 			python := filepath.Join(image, "venv", "bin", "python")
 			var installed bool
 			if public {
@@ -607,31 +617,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
-	phase("relocate")
-	dst := c.envDir(r.Key)
-	// Calculate the relocated contents before allocating the publication
-	// tree. Each file is copied directly to its final size.
-	relocated := make(map[string][]byte)
-	resolvedImage, err := filepath.EvalSymlinks(image)
-	if err != nil {
-		return marker{}, err
-	}
-	err = relocatePython(ctx, image, image, dst, func(name string, contents []byte) error {
-		resolved, err := filepath.EvalSymlinks(name)
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(resolvedImage, resolved)
-		if err != nil {
-			return err
-		}
-		relocated[filepath.ToSlash(relative)] = contents
-		return nil
-	})
-	if err != nil {
-		return marker{}, err
-	}
-	copyBytes, imageBytes, err := isolatedPublishBytes(ctx, image, relocated)
+	copyBytes, imageBytes, err := isolatedPublishBytes(ctx, image)
 	if err != nil {
 		return marker{}, err
 	}
@@ -665,8 +651,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return hold.Allocate(publish, uint64(size), allocate)
 		}
 	}
-	if err := c.copyBuildPublication(ctx, req.DiskWeight, publish, image, relocated, allocatePublication); err != nil {
+	if err := c.copyBuildPublication(ctx, req.DiskWeight, publish, image, allocatePublication); err != nil {
 		return marker{}, err
+	}
+	if err := forgetBuildPath(publish, image); err != nil {
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		if canceled := ctx.Err(); canceled != nil {
@@ -682,11 +671,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
-func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, replacements map[string][]byte, reserve func(int64, func() (bool, error)) (bool, error)) error {
+func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, reserve func(int64, func() (bool, error)) (bool, error)) error {
 	if r, ok := c.run.(interface {
-		CopyBuildPublication(context.Context, int, string, string, map[string][]byte, func(int64, func() (bool, error)) (bool, error)) error
+		CopyBuildPublication(context.Context, int, string, string, func(int64, func() (bool, error)) (bool, error)) error
 	}); ok {
-		return r.CopyBuildPublication(ctx, weight, dest, source, replacements, reserve)
+		return r.CopyBuildPublication(ctx, weight, dest, source, reserve)
 	}
 	var allocate func(*os.File, int64) (bool, error)
 	if reserve != nil {
@@ -694,7 +683,7 @@ func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, sour
 			return reserve(size, func() (bool, error) { return localfs.Preallocate(f, size) })
 		}
 	}
-	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
+	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), allocate)
 }
 
 func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
@@ -777,7 +766,7 @@ var errIsolatedImageBudget = errors.New("environment image exceeds its staging v
 // logical size much greater than the backing volume, and the copy writes
 // every byte, so disk admission charges the logical size with allocation
 // and metadata overhead.
-func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (reservation, payload uint64, err error) {
+func isolatedPublishBytes(ctx context.Context, image string) (reservation, payload uint64, err error) {
 	const block = 16 << 10
 	reservation = block // ready marker
 	err = filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
@@ -792,15 +781,6 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 			return err
 		}
 		size := info.Size()
-		if len(relocated) != 0 {
-			relative, err := filepath.Rel(image, name)
-			if err != nil {
-				return err
-			}
-			if contents, ok := relocated[filepath.ToSlash(relative)]; ok {
-				size = int64(len(contents))
-			}
-		}
 		if entry.Type().IsRegular() {
 			payload = contract.AddBytes(payload, uint64(size))
 		}

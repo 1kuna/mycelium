@@ -22,12 +22,12 @@ func TestCopyDiskTreePreallocatesFinalContents(t *testing.T) {
 		t.Fatal(allocateErr)
 	}
 
-	source := fstest.MapFS{"launcher": {Data: []byte("original")}}
+	contents := bytes.Repeat([]byte{1}, 1<<20)
+	source := fstest.MapFS{"launcher": {Data: contents}}
 	dest := filepath.Join(root, "publish")
 	path := filepath.Join(dest, "launcher")
-	replacement := bytes.Repeat([]byte{1}, 1<<20)
 	allocated := false
-	err = CopyDiskTree(t.Context(), dest, source, map[string][]byte{"launcher": replacement}, func(file *os.File, size int64) (bool, error) {
+	err = CopyDiskTree(t.Context(), dest, source, func(file *os.File, size int64) (bool, error) {
 		var err error
 		allocated, err = Preallocate(file, size)
 		if err != nil || !allocated {
@@ -37,7 +37,7 @@ func TestCopyDiskTreePreallocatesFinalContents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(data) != len(replacement) || !bytes.Equal(data, make([]byte, len(replacement))) {
+		if len(data) != len(contents) || !bytes.Equal(data, make([]byte, len(contents))) {
 			t.Fatal("publication was not preallocated at the final file size")
 		}
 		return true, nil
@@ -49,7 +49,7 @@ func TestCopyDiskTreePreallocatesFinalContents(t *testing.T) {
 		t.Fatalf("allocated = %v, filesystem preallocation supported = %v", allocated, supported)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(data, replacement) {
-		t.Fatalf("publication did not copy the relocated contents: %v", err)
+	if err != nil || !bytes.Equal(data, contents) {
+		t.Fatalf("publication did not copy the contents: %v", err)
 	}
 }

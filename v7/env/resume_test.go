@@ -64,6 +64,12 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 			return nil, err
 		}
 	}
+	if s.IsolatedBuild && slices.Contains(s.Command, "--relocatable") {
+		// The install step lays out the whole environment.
+		p := &scriptedProc{done: make(chan contract.Exit, 1)}
+		p.end(contract.Exit{})
+		return p, nil
+	}
 	var on contract.Custody
 	if b, err := os.ReadFile(filepath.Join(s.Workdir, stepFile)); err != nil || json.Unmarshal(b, &on) != nil || on.Ref != s.Ref {
 		r.mu.Lock()

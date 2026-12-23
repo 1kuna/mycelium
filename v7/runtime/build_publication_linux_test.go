@@ -18,7 +18,7 @@ import (
 func TestBuildPublicationCopierExitsWhenWorkerDies(t *testing.T) {
 	if source := os.Getenv("MYCE_TEST_PUBLICATION_SOURCE"); source != "" {
 		r := &Runner{}
-		err := r.CopyBuildPublication(t.Context(), 1, filepath.Join(filepath.Dir(source), "staging"), source, nil, func(_ int64, _ func() (bool, error)) (bool, error) {
+		err := r.CopyBuildPublication(t.Context(), 1, filepath.Join(filepath.Dir(source), "staging"), source, func(_ int64, _ func() (bool, error)) (bool, error) {
 			children, err := os.ReadFile(fmt.Sprintf("/proc/self/task/%d/children", unix.Gettid()))
 			if err != nil {
 				return false, err
@@ -82,9 +82,6 @@ func TestBuildPublicationCopierExitsWhenWorkerDies(t *testing.T) {
 
 func TestBuildPublicationCopy(t *testing.T) {
 	source := t.TempDir()
-	if err := os.WriteFile(filepath.Join(source, "python.cfg"), []byte("old"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(source, "payload"), []byte("payload"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -95,8 +92,6 @@ func TestBuildPublicationCopy(t *testing.T) {
 	if err := r.init(); err != nil {
 		t.Fatal(err)
 	}
-	const newConfig = "relocated"
-	replacements := map[string][]byte{"python.cfg": []byte(newConfig)}
 	dst := filepath.Join(t.TempDir(), "published")
 	slice := r.host.(linuxHost).slice
 	weighted := false
@@ -108,7 +103,7 @@ func TestBuildPublicationCopy(t *testing.T) {
 		weighted = err == nil
 	}
 	var charged int64
-	err := r.CopyBuildPublication(t.Context(), 2, dst, source, replacements, func(size int64, allocate func() (bool, error)) (bool, error) {
+	err := r.CopyBuildPublication(t.Context(), 2, dst, source, func(size int64, allocate func() (bool, error)) (bool, error) {
 		if weighted {
 			group := filepath.Join(slice, "env-volume-io-2")
 			weight, err := os.ReadFile(filepath.Join(group, "io.weight"))
@@ -129,7 +124,7 @@ func TestBuildPublicationCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"python.cfg": newConfig, "payload": "payload", "link": "payload"} {
+	for name, want := range map[string]string{"payload": "payload", "link": "payload"} {
 		got, err := os.ReadFile(filepath.Join(dst, name))
 		if err != nil || string(got) != want {
 			t.Errorf("published %s = %q, %v", name, got, err)
@@ -145,12 +140,12 @@ func TestBuildPublicationCopy(t *testing.T) {
 	defer probe.Close()
 	if supported, err := localfs.Preallocate(probe, 4096); err != nil {
 		t.Fatal(err)
-	} else if supported && charged != int64(len(newConfig)+len("payload")) {
-		t.Errorf("charged %d bytes instead of the copied payload sizes", charged)
+	} else if supported && charged != int64(len("payload")) {
+		t.Errorf("charged %d bytes instead of the copied payload size", charged)
 	}
 
 	refused := filepath.Join(t.TempDir(), "refused")
-	err = r.CopyBuildPublication(t.Context(), 2, refused, source, replacements, func(int64, func() (bool, error)) (bool, error) {
+	err = r.CopyBuildPublication(t.Context(), 2, refused, source, func(int64, func() (bool, error)) (bool, error) {
 		return false, syscall.ENOSPC
 	})
 	if !errors.Is(err, syscall.ENOSPC) {

@@ -2,7 +2,6 @@ package env
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -24,14 +23,12 @@ import (
 )
 
 // Shared images. A verified image (a public wheel image or an isolated
-// build) names its own path only in the files relocatePython rewrites, so
-// one machine builds it and others of the same OS, architecture and
-// platform fetch it instead of running the installer. It moves only after
-// a machine of that kind asked for it. The canonical form
-// is a tar of the image with its path replaced by imageRoot; its SHA-256,
-// the tree digest, identifies the built result. A fetcher relocates the
-// extracted tree to its own path and keeps it only if it packs back to the
-// same digest, bit for bit.
+// build) runs from any directory, so one machine builds it and others of the
+// same OS, architecture and platform fetch it instead of running the
+// installer. It moves only after a machine of that kind asked for it. The
+// canonical form is a tar of the image; its SHA-256, the tree digest,
+// identifies the built result. A fetcher keeps the extracted tree only if it
+// packs back to the same digest, bit for bit.
 
 const (
 	imageFormat = "environment-image-v1"
@@ -64,21 +61,11 @@ func sharedImageID(r contract.EnvironmentRecipe) string {
 	return hash(struct{ Format, OS, Arch, Platform, Key string }{imageFormat, runtime.GOOS, runtime.GOARCH, r.Platform, r.Key})
 }
 
-// packImage writes the canonical tar of the image published at root (read
-// from dir) to w and returns its SHA-256. An image that names root anywhere
-// relocation does not rewrite is refused: a copy elsewhere would still
-// point here.
-func packImage(ctx context.Context, dir, root string, w io.Writer) (string, error) {
-	rebased := map[string][]byte{}
-	if err := relocatePython(ctx, dir, root, imageRoot, func(path string, b []byte) error {
-		rebased[path] = b
-		return nil
-	}); err != nil {
-		return "", err
-	}
+// packImage writes the canonical tar of the image at dir to w and returns
+// its SHA-256.
+func packImage(ctx context.Context, dir string, w io.Writer) (string, error) {
 	sum := sha256.New()
 	tw := tar.NewWriter(io.MultiWriter(sum, w))
-	scan := rootScan{needle: []byte(root)}
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -113,14 +100,6 @@ func packImage(ctx context.Context, dir, root string, w io.Writer) (string, erro
 			return fmt.Errorf("%w: %s is a special file", errNotRelocatable, rel)
 		}
 		h.Typeflag = tar.TypeReg
-		if b, ok := rebased[path]; ok {
-			h.Size = int64(len(b))
-			if err := tw.WriteHeader(h); err != nil {
-				return err
-			}
-			_, err := tw.Write(b)
-			return err
-		}
 		f, err := os.Open(path)
 		if err != nil {
 			return err
@@ -130,14 +109,8 @@ func packImage(ctx context.Context, dir, root string, w io.Writer) (string, erro
 		if err := tw.WriteHeader(h); err != nil {
 			return err
 		}
-		scan.tail = scan.tail[:0]
-		if _, err := io.Copy(io.MultiWriter(tw, &scan), f); err != nil {
-			return err
-		}
-		if scan.found {
-			return fmt.Errorf("%w: %s names the image's own path", errNotRelocatable, rel)
-		}
-		return nil
+		_, err = io.Copy(tw, f)
+		return err
 	})
 	if err != nil {
 		return "", err
@@ -146,22 +119,6 @@ func packImage(ctx context.Context, dir, root string, w io.Writer) (string, erro
 		return "", err
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil
-}
-
-// rootScan finds needle in a stream written in pieces.
-type rootScan struct {
-	needle, tail []byte
-	found        bool
-}
-
-func (s *rootScan) Write(p []byte) (int, error) {
-	if !s.found {
-		buf := append(s.tail, p...)
-		s.found = bytes.Contains(buf, s.needle)
-		keep := min(len(buf), len(s.needle)-1)
-		s.tail = append(make([]byte, 0, keep), buf[len(buf)-keep:]...)
-	}
-	return len(p), nil
 }
 
 // unpackImage extracts a canonical tar into the new directory dir. Only
@@ -244,34 +201,6 @@ func unpackArchive(ctx context.Context, archive, dir string) error {
 	return unpackImage(ctx, z, dir)
 }
 
-// The kernel reads at most this much of a script's first line. Relocation
-// can lengthen a launcher's interpreter path past it.
-const shebangLimit = 255
-
-func shebangsFit(image string) error {
-	entries, err := os.ReadDir(filepath.Join(image, "venv", "bin"))
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		f, err := os.Open(filepath.Join(image, "venv", "bin", entry.Name()))
-		if err != nil {
-			return err
-		}
-		head := make([]byte, shebangLimit+1)
-		n, _ := io.ReadFull(f, head)
-		f.Close()
-		head = head[:n]
-		if bytes.HasPrefix(head, []byte("#!")) && !bytes.Contains(head, []byte("\n")) {
-			return fmt.Errorf("%w: launcher %s needs a longer first line than the kernel reads", errNotRelocatable, entry.Name())
-		}
-	}
-	return nil
-}
-
 // fetchImage installs a published image of this recipe, if one exists,
 // at its final path. Otherwise it records that this machine wants it, so
 // another machine that has it publishes it on its next use. A missing,
@@ -336,20 +265,14 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if err := c.images.Get(ctx, published.Archive, archive); err != nil {
 		return marker{}, err
 	}
-	image, dst := filepath.Join(stage, "image"), c.envDir(r.Key)
+	image := filepath.Join(stage, "image")
 	if err := unpackArchive(ctx, archive, image); err != nil {
 		return marker{}, err
 	}
 	if err := os.Remove(archive); err != nil {
 		return marker{}, err
 	}
-	if err := relocatePython(ctx, image, imageRoot, dst, overwrite); err != nil {
-		return marker{}, err
-	}
-	if err := shebangsFit(image); err != nil {
-		return marker{}, err
-	}
-	tree, err := packImage(ctx, image, dst, io.Discard)
+	tree, err := packImage(ctx, image, io.Discard)
 	if err != nil {
 		return marker{}, err
 	}
@@ -426,7 +349,7 @@ func (c *Cache) publishImage(ctx context.Context, r contract.EnvironmentRecipe, 
 	if err != nil {
 		return contract.FileRef{}, "", err
 	}
-	tree, err := packImage(ctx, dir, dir, z)
+	tree, err := packImage(ctx, dir, z)
 	if err == nil {
 		err = z.Close()
 	}

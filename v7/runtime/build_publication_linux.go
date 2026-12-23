@@ -29,7 +29,6 @@ func runBuildPublicationChild() {
 
 type buildPublication struct {
 	Dest, Source string
-	Replacements map[string][]byte
 	Reserve      bool
 }
 
@@ -62,7 +61,7 @@ func (e publicationEvent) err() error {
 // CopyBuildPublication shares the install's class with its filesystem
 // helpers. The worker keeps the reservation and authorizes each conversion
 // to physical blocks, while the child performs all allocations and writes.
-func (r *Runner) CopyBuildPublication(ctx context.Context, weight int, dest, source string, replacements map[string][]byte, reserve func(int64, func() (bool, error)) (bool, error)) error {
+func (r *Runner) CopyBuildPublication(ctx context.Context, weight int, dest, source string, reserve func(int64, func() (bool, error)) (bool, error)) error {
 	if err := r.init(); err != nil {
 		return err
 	}
@@ -93,7 +92,7 @@ func (r *Runner) CopyBuildPublication(ctx context.Context, weight int, dest, sou
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	plan := buildPublication{Dest: dest, Source: source, Replacements: replacements, Reserve: reserve != nil}
+	plan := buildPublication{Dest: dest, Source: source, Reserve: reserve != nil}
 	err = supervisePublication(json.NewEncoder(in), json.NewDecoder(out), plan, reserve)
 	in.Close()
 	_, _ = io.Copy(io.Discard, out)
@@ -159,6 +158,6 @@ func runBuildPublication() error {
 			return ok, errors.Join(err, send.Encode(result))
 		}
 	}
-	err := localfs.CopyDiskTree(context.Background(), plan.Dest, os.DirFS(plan.Source), plan.Replacements, allocate)
+	err := localfs.CopyDiskTree(context.Background(), plan.Dest, os.DirFS(plan.Source), allocate)
 	return send.Encode(publicationError(err))
 }
