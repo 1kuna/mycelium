@@ -197,35 +197,9 @@ work into CPU work. A job whose platforms don't overlap its environment's
 recipes is refused with `job_environment_platform_mismatch`. Pixi locks can
 supply tools such as ffmpeg.
 
-## Queue-visible environment library
-
-An operator can publish named environments in a catalog that the queue reads at
-startup (`myce queue --environment-config library/catalog.yaml`); relative
-inputs resolve beside it, and a restart reloads it:
-
-```yaml
-environments:
-  torch-cuda:
-    cuda: {python: '3.12', lock_file: torch-cuda/requirements.txt}
-  torch-xpu:
-    xpu: {python: '3.12', lock_file: torch-xpu/uv.lock}
-  cpu-tools:
-    cpu: {backend: pixi, lock_file: cpu-tools/pixi.lock}
-  llama-cpp:
-    cuda: {binary: binaries/cuda/llama-cli}
-    metal: {binary: binaries/metal/llama-cli}
-  custom-gpu-tool:
-    cuda: {build: ["/shared/build-gpu-tool", "--output", "{root}/bin"]}
-```
-
-Jobs select one by name (`environment: torch-cuda`). Each name maps platforms
-to a recipe: Python (`python` and `lock_file`), Pixi, a `binary`, or a `build`
-command that writes executables under `{root}/bin`. Submitted jobs keep the recipe they were frozen with.
-
 ## Cache, placement and failures
 
-Workers keep environments in `--environment-cache` (default
-`STATE_DIR/environment-cache`). The cache has no size of its own: it uses the
+Workers keep environments in their own cache folder. The cache has no size of its own: it uses the
 disk down to the floor, and a build that needs room evicts environments no
 attempt is using right now, those nobody needs first and those production
 needs last. A production-qualified extension (a registered version whose work
@@ -262,7 +236,10 @@ A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.
 The reason includes the installer exit code when available. If the worker
-recognizes only the exit, it reports `installer_exit`. The worker logs the
+recognizes only the exit, it reports `installer_exit`. When a package has no
+build for the machine's platform, it reports `package_platform_unsupported`.
+That machine isn't offered the job again. The job runs on a machine that can
+install the packages, or fails with that code when there is none. The worker logs the
 last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to

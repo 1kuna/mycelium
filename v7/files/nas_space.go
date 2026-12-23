@@ -3,8 +3,6 @@ package files
 import (
 	"fmt"
 	"sync"
-
-	"mycelium/v7/contract"
 )
 
 // nasSpace accounts for writes competing for the cold volume's headroom.
@@ -15,15 +13,14 @@ type nasSpace struct {
 }
 
 type nasFloorError struct {
-	space    contract.VolumeFloor
-	required uint64
+	free, floor uint64
 }
 
 func (e *nasFloorError) Error() string {
-	return fmt.Sprintf("NAS space hold (%d free bytes, %d floor bytes)", e.space.FreeBytes, e.space.FloorBytes)
+	return fmt.Sprintf("NAS space hold (%d free bytes, %d floor bytes)", e.free, e.floor)
 }
 
-func (e *nasFloorError) atFloor() bool { return e.space.FreeBytes <= e.space.FloorBytes }
+func (e *nasFloorError) atFloor() bool { return e.free <= e.floor }
 
 func (e *nasFloorError) Unwrap() error { return ErrNoRoom }
 
@@ -51,7 +48,7 @@ func (s *nasSpace) reserve(size, floor uint64, disk func() (uint64, uint64, erro
 		}
 		if free < need || s.reserved > free-need || size > free-need-s.reserved {
 			s.mu.Unlock()
-			return nil, &nasFloorError{space: contract.VolumeFloor{FreeBytes: free, FloorBytes: need}, required: size}
+			return nil, &nasFloorError{free: free, floor: need}
 		}
 		s.reserved += size
 		s.mu.Unlock()

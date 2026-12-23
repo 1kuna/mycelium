@@ -216,7 +216,7 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   accepted attempt's outputs become the result. `myce result` verifies size
   and SHA-256 as it downloads. A failed attempt can publish `keep_on_failure`
   files, fetched with `--attempt N`.
-- Finished jobs' files are kept 72 hours (queue `--file-retention`), then
+- Finished jobs' files are kept 72 hours, then
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
@@ -238,8 +238,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   the queue accepts it for the current attempt only, and the next attempt
   resumes from the newest accepted generation, on any machine whose target
   its `resume_compatibility` allows (§3.5).
-- A worker can join without a NAS mount. Where configured, the worker's
-  NAS root mirrors accepted checkpoints and serves shared inputs. In shared
+- A worker can join without a NAS mount. Where configured, the NAS root
+  serves shared inputs, and the queue keeps a second copy of its files on its
+  [own NAS directory](../operations.md#keep-a-second-copy-on-a-nas). In shared
   mode every accepted portable generation needs verified shared backing.
 - Every file in the queue's store is also kept by a worker that lends
   storage, on a different host, and copied again from the survivor when a
@@ -765,7 +766,7 @@ v7/store      <- contract                  SQLite facts, replay batches and dura
 v7/core       <- contract, store           queue authority; implements contract.Queue
 v7/learn      <- contract                  estimates (pure)
 v7/plan       <- contract                  planner (pure)
-v7/files      <- contract                  blob store, tus, transfer, stager, sweep, mirror
+v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
 v7/api        <- contract                  HTTP handler, status, page, health, delivery
 v7/env        <- contract                  environments, extensions, variants, resolve, portability
 v7/author     <- contract                  adapter and batch YAML, source freeze, receipts, init, smoke
@@ -1129,7 +1130,7 @@ fixture views with no external fetches.
 **Functionality.** §2.3 and §3.4, both sides. Standalone storage uses
 `blobs/AB/SHA256` under the configured root, resumable tus uploads,
 verification on finish, GET/HEAD with Range, ETag and exact length, the
-507 floor check, retention and checkpoint mirroring.
+507 floor check, retention and second copies on a NAS.
 
 In [shared mode](../design-queue-consensus.md#files-stay-outside-raft)
 use immutable names relative to independent shared storage. Route bytes

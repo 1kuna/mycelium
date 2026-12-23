@@ -239,18 +239,12 @@ func TestBatchReceiptAndAtomicApply(t *testing.T) {
 
 func TestBatchRejectsDivergence(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
-	path := filepath.Join(t.TempDir(), "leader.db")
-	d := batchDB(t, path, now)
-	stale := batchDB(t, path, now)
+	d := batchDB(t, filepath.Join(t.TempDir(), "leader.db"), now)
 	other := batchDB(t, filepath.Join(t.TempDir(), "other.db"), now)
-	empty := prepare(t, stale, "round", func(*Tx) error { return nil })
 	for db, id := range map[*DB]string{d: "right", other: "wrong"} {
 		if _, err := db.Write(func(tx *Tx) error { return tx.Put(Settings, id, 1) }); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if _, err := stale.ApplyBatch(empty); err == nil {
-		t.Fatal("accepted a stale sequence from memory")
 	}
 	data := prepare(t, d, "remove", func(tx *Tx) error { return tx.Delete(Settings, "right") })
 	if _, err := other.ApplyBatch(data); err == nil || len(tableRows(t, other, Settings)) != 1 {

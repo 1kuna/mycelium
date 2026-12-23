@@ -504,6 +504,9 @@ func (d decision) settlePipeline(r contract.PipelineSettlement) error {
 func (d decision) checkPipelineSettlement(r contract.PipelineSettlement) error {
 	q := d.Queue
 	j := q.jobs[r.Ref.Job]
+	if j == nil && q.db != nil {
+		j = q.lookup(r.Ref.Job) // finished: a repeat after a lost reply
+	}
 	if !pipelineTask(j) || r.Ref.Attempt < 1 || r.Ref.Attempt > len(j.Pipeline.Attempts) {
 		return contract.ErrStale
 	}

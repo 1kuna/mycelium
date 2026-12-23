@@ -57,6 +57,56 @@ func (m *Member) OldestFiles() ([]contract.FileRef, error) {
 	return refs, nil
 }
 
+// LiveCheckpoints reads the files unfinished jobs would resume from.
+func (m *Member) LiveCheckpoints() ([]contract.FileRef, error) {
+	var out []contract.FileRef
+	err := m.bulkRead(context.Background(), func(v *paged.View) error {
+		for after := (paged.Key{}); ; {
+			next, data, err := store.NextLiveJob(v, after)
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			after = next
+			if data == (paged.Key{}) {
+				continue
+			}
+			var j pagedJob
+			if err := readJSON(v, data, &j); err != nil {
+				return err
+			}
+			if j.Checkpoint == nil {
+				continue
+			}
+			files := j.Checkpoint.Files
+			if j.CheckpointRef != 0 {
+				if files, err = readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}); err != nil {
+					return err
+				}
+			}
+			out = append(append(out, refs(files)...), j.Checkpoint.Marker)
+		}
+	})
+	return out, err
+}
+
+// ReclaimPending reports whether sha expired and its removal is still owed.
+func (m *Member) ReclaimPending(sha string) (bool, error) {
+	var pending bool
+	err := m.read(context.Background(), func(v *paged.View) error {
+		var target SweepTarget
+		err := readJSON(v, fileKey(fileCleanup, sha), &target)
+		if errors.Is(err, paged.ErrMissing) {
+			return nil
+		}
+		pending = err == nil
+		return err
+	})
+	return pending, err
+}
+
 func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error {
 	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
 }

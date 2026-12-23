@@ -57,8 +57,8 @@ address and TLS pin.
    Apple Silicon Mac. It keeps the job list and can also run jobs.
 2. Which other computers should join, and how can you reach each one (a terminal
    on it, SSH, or the user pasting commands)?
-3. Where is the shared network drive (NAS) mounted on the hub for the queue
-   installation below?
+3. Is there a shared network drive (NAS) to use, and where is it mounted? It is
+   optional.
 
 ### Shared orchestration hosts
 
@@ -71,9 +71,9 @@ holds before enabling lending.
 
 - **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
 - **Network:** the same local network, with the hub reachable from the others.
-- **Shared drive:** mount the NAS on the hub if using the installed queue below.
-  Workers automatically use a matching mount when available. A worker without
-  one can still join and take jobs that can run without it. For a worker that
+- **Shared drive (optional):** mount the NAS on the hub and pass `--nas PATH`
+  below. Workers automatically use a matching mount when available. A worker
+  without one can still join and take jobs that can run without it. For a worker that
   needs direct access to the drive, mount it through the OS and use `--nas PATH`
   if automatic discovery cannot select it.
 - **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
@@ -95,29 +95,24 @@ go build -o myce ./v7/cmd
 ```
 
 Find the hub's local network address (HUB_IP, for example from `ip -4 addr` or
-`ipconfig getifaddr en0`). Then create the private fleet credential without
-displaying it:
+`ipconfig getifaddr en0`). Install the hub service on that address, so other
+machines can reach it. Add `--nas NAS_PATH` if there is a shared drive:
 
 ```sh
-mkdir -p ~/.config/myce && umask 077
-printf 'MYCE_TOKEN=%s\nMYCE_QUEUE=http://HUB_IP:7331\n' "$(openssl rand -hex 32)" \
-  > ~/.config/myce/fleet.env
-chmod 600 ~/.config/myce/fleet.env
+./myce install queue --listen HUB_IP:7331 --dry-run
+./myce install queue --listen HUB_IP:7331
 ```
 
-Install the hub service, which listens on the local network, so other machines can reach it:
-
-```sh
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH --dry-run
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH
-```
+A new hub creates its own secret token and keeps it in
+`~/.local/share/mycelium/queue/credentials.json`, mode `0600`. Set `MYCE_TOKEN`
+first to use a token you already have. Installing again keeps the token.
 
 Both install commands act on the local machine. The dry run checks prerequisites
-and prints the installation plan. Install measures the rest: hardware, chassis,
-the mounted NAS, and the credential in `~/.config/myce/fleet.env`. Afterwards,
+and prints the installation plan. The worker measures its hardware, chassis and
+mounted NAS by itself. Afterwards,
 `myce status` lists anything wrong with this machine's services as `health:`
-lines. On Linux, if the installer reports `lingering_permission_required`, ask
-the user to run `sudo loginctl enable-linger USER` once, then repeat the install.
+lines. On Linux, run `sudo loginctl enable-linger USER` once, so
+the services keep running when that user is logged out.
 
 Install takes only what it can't measure:
 
@@ -126,15 +121,10 @@ Install takes only what it can't measure:
 | `--queue URL` | The queue's address, when it moved or can't be discovered. |
 | `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
 | `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
-| `--file-store`, `--checkpoints` (queue) | The queue's file store and checkpoint locations. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
-| `--environment-config` | Where you keep the environment catalog the queue and workers share. |
-| `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
-| `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
-| `--config PATH` | An existing installation outside the default place. |
 
 Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
 binaries while jobs run. If an initial install fails partway, fix the cause
@@ -147,7 +137,7 @@ and rerun it. Existing installations keep their saved settings.
 ./myce install worker
 ```
 
-It uses the same fleet credential file, so there is nothing to pass.
+It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
 
@@ -208,25 +198,25 @@ complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
-machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
-`0600`) to it by private means such as `scp`. Build the binary on that machine,
+machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
+private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
---dry-run` and `./myce install worker` there. For later releases use
+myce ./v7/cmd`; build a Mac binary on a Mac). Load the copy there with
+`set -a; . ./credentials.json; set +a`, run `./myce install worker --dry-run`
+and `./myce install worker`, then delete the copy. For later releases use
 [rolling fleet upgrades](#rolling-fleet-upgrades).
 
 ### 5. Verify
 
-On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set +a`):
+On the hub:
 
 ```sh
 ./myce status
 ```
 
-Every machine should appear with its GPUs, CPU and memory. A machine reporting
-`ready` takes work now. `polite_waiting` means it's waiting for its user to step
-away, which is also a success. `disabled` or `drained` means someone paused it
-(`myce host on HOST` turns it back on). See [status fields](status.md).
+The first line counts the machines that joined and how many are available. A
+personal machine becomes available when its user steps away. If someone turned
+a machine off, `myce host on HOST` turns it back on. See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -323,7 +313,16 @@ Running attempts keep running. The command performs these steps in order.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Requires the `main-quick` results for the main push of this exact commit.
+3. Proves the release on the Macs in `spare_macs`, beside their workers. The
+   signed binary runs there as its own small fleet, with its own queue, state
+   and disk image. That fleet starts on the installed release and upgrades with
+   a job running. It then loses its connection, has both processes killed and
+   runs out of disk space, each with work in flight. Every job must finish and
+   run once. This takes about two minutes, during the checks below. A failure
+   stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
+   that is away is passed over if another one passes. `--outage` skips this
+   step to restore service.
+4. Requires the `main-quick` results for the main push of this exact commit.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
@@ -332,13 +331,13 @@ Running attempts keep running. The command performs these steps in order.
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
    to 30 minutes for both. A failed or missing job, or a change of checkout,
    stops publication. Rerun a failed job on GitHub, then rerun the deploy.
-4. Publishes the qualified binaries under the recorded version. The
+5. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned
    artifact hashes against the original build. Use `--prepare-only` to stop
    here, even while the queue is down. Keep the private deploy ledger and rerun
    the same commit without `--prepare-only` to approve the published target.
-5. Approves one signed target on a single-writer queue. A queue returned from
+6. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
    upgrade path is available. In particular, every voter must read placement
@@ -349,7 +348,7 @@ Running attempts keep running. The command performs these steps in order.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
    already received.
-6. Reads `myce status --sections machines` every 0.5 s. A fresh report must
+7. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
    machine's binary and service separately. Offline machines retain their
@@ -419,7 +418,8 @@ release approval and restarts the queue after interruption.
   "publisher_url": "https://PUBLISHER_ADDRESS:PORT",
   "signing_key": "~/PATH/ON/PUBLISHER/signing-key.pem",
   "public_key": "~/PATH/ON/PUBLISHER/signing-public.pem",
-  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem"
+  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem",
+  "spare_macs": ["SPARE_MAC_SSH_HOST"]
 }
 ```
 
@@ -433,7 +433,50 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
+### Dedicate a Mac
+
+`myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
+then run with no display, keyboard or typed password. On the new Mac, sign in,
+join its Wi-Fi, leave FileVault off, install the Command Line Tools and run:
+
+```sh
+myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
+```
+
+A Mac that has already joined needs only `myce dedicate`. It asks for the
+computer's name, then the login password, once. It opens the right settings
+page for anything only a person can do and moves on when macOS reports it
+done. Run it again at any time; it changes only what differs.
+
+After that the root helper checks the Mac at every start, every five minutes
+and after each worker update. It keeps:
+
+- automatic login on and the screen lock off;
+- the Mac awake, and starting again after a power cut or a freeze;
+- Remote Login, Screen Sharing and Wi-Fi on;
+- the private networks exempt from the Local Network prompt;
+- macOS from installing updates by itself during a job;
+- Spotlight indexing off;
+- the job accounts, the worker service and the helper's own release.
+
+`myce dedicate --status` lists each item. `myce status` shows a machine that
+needs a person, with what to do. When a repair needs a restart, the helper
+stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
+restarts and lends again. It never replaces a hold somebody else placed.
+
+The login password is stored once, in the root-only file macOS itself uses for
+automatic login. Jobs run under other accounts, or under Seatbelt, which can't
+start `sudo`, so they can't read it or use the helper. Anyone who can touch the
+Mac can use it, and its disk isn't encrypted.
+
+The command refuses laptops, personal machines and shared or services hosts,
+and the record it writes works only on that Mac's hardware. To go back, run
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it.
+
 ### Enable plain macOS jobs
+
+`myce dedicate` does this for a dedicated Mac and refreshes the helper after
+each update. The steps below are for a Mac that is also used for other things.
 
 On an installed worker with noninteractive administrative access, provision
 a fixed pool of locked standard accounts using the verified release binary.
@@ -443,7 +486,7 @@ account for each concurrent plain attempt in addition to its measured CPU,
 memory and device requirements.
 
 ```sh
-sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
+sudo -n v7/machine/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 ```
 
 Before first-time provisioning, install the pool-capable worker release and
@@ -458,7 +501,7 @@ On an already provisioned worker, drain offers, then refresh the root helper
 from an administrator session with access to the macOS scheduler policy files:
 
 ```sh
-sudo -n deploy/macos-job-pool.sh --refresh-helper RELEASE_BINARY
+sudo -n v7/machine/macos-job-pool.sh --refresh-helper RELEASE_BINARY
 ```
 
 The installer denies scheduling for two alternating account names per slot
@@ -704,12 +747,13 @@ The offline command below checks operator evidence. It grants no live role.
    Keep the report and traces together privately. Independently review
    before activation. Never wake a worker or inhibit sleep for storage.
 
-### Configure a v7 queue cold tier
+### Keep a second copy on a NAS
 
-The queue keeps its database, uploads and newly published blobs on its local
-disk. A Linux queue can use a dedicated mounted directory for cold immutable
-blobs. Create the directory on the share and write `file-store.json` beside
-the queue database with the private paths:
+The queue keeps its database, uploads and newly published files on its local
+disk. A Linux queue can also keep a copy of every file in a dedicated
+directory on a mounted share. The same copies let it free its local disk when
+that runs short. Create the directory on the share and write `file-store.json`
+beside the queue database with the private paths:
 
 ```json
 {
@@ -719,26 +763,102 @@ the queue database with the private paths:
 }
 ```
 
-Without a mount, the queue uses local storage only, in `root` when specified
-or beside the database. A zero `min_free_bytes` uses the configured volume's
-normal floor. For a cold tier this setting applies to the share. Local
-admission still uses the queue host's volume floor. On the same mount, the
-checkpoint mirror and cold tier share this floor. The mirror reserves space
-for a generation's remaining files and marker before copying. An oversized
-generation waits while smaller ones can still publish. The mirror uses the
-verified directory handle and clears expired and unpublished copies through
-the current generation before checking space. At the floor it waits for its
-minute retry. Health and status report the sampled free and floor bytes
-alongside any outstanding mirror failure. The queue serves resumes from its
-accepted store. Other NAS writers can still consume free space.
+Setting `mount` turns the second copy on. Without it the queue uses local
+storage only, in `root` when specified or beside the database. A zero
+`min_free_bytes` uses the volume's normal floor. With a mount this setting
+applies to the share, and local admission still uses the queue host's volume
+floor. A file that would take the share below its floor waits for a later
+minute while smaller ones are still copied. Other NAS writers can still
+consume free space.
 
-Set `nas_copy_bytes_per_second` in the same file to pace background NAS
-copies. One budget covers cold-tier preparation, checkpoint mirroring and
-legacy upload recovery together. The queue reads it at startup. An omitted
-or zero value leaves copying unpaced. The limit is on application bytes
-issued in small chunks. Use the
-[shared disk gates](#share-a-queue-hosts-disk-with-a-worker)
-to choose it.
+Files are copied in this order: the newest checkpoints of unfinished jobs,
+then files as they land, then older files. Project wheels are copied the same
+way. Once an hour the queue compares its index with the names and sizes on
+both disks, so a copy that disappears is made again.
+
+A file the queue finds on the share counts as a copy only after the queue has
+read it back once and its SHA-256 matched. A damaged one is made again from
+the local file, and the new one is read back too before it counts. This
+reading comes after all copying, and new files are copied in between. The
+results are kept in `file-store.checked` beside the database, so a restart
+doesn't read everything again. A copy that fails any later reading loses its
+place there before the queue does anything else.
+
+A file that can't be read or written is tried again a minute later, then set
+aside until the next hourly comparison or until it is uploaded again. A folder that can't be listed, a record that can't be saved or a
+queue disk gone read-only doesn't hold up the other files either. Copying
+stops only while the share is gone, `file-store.pause` exists or the queue is
+stopping. `myce health` shows `waiting` with a reason until nothing is left
+over.
+
+`myce health` reports the state on its `File copies` line, and
+`myce health --json` under `file_copies`:
+
+- `one_copy` counts files with at most one copy known to be good. It is the sum of the
+  next four. A file kept by two machines without a NAS isn't counted.
+- `queue_disk_only` counts files still waiting for their copy. It reaches
+  zero when the backlog is done and rises briefly as new files land.
+- `nas_only` counts files whose local copy was removed because the queue's
+  disk needed the room. They stay at one copy until they expire.
+- `unchecked` counts files whose copy on the share was found there and hasn't
+  been read back yet, with or without a local copy.
+- `worker_only` counts files kept only by one worker.
+- `no_copy` counts files the index names that have no good copy anywhere.
+- `unreadable` counts files the queue's disk couldn't read back. They are
+  skipped, logged and tried again every hour.
+- `unindexed` counts files on the share that the index doesn't name yet. A
+  file whose row the queue refused is tried again every minute.
+
+Copying runs at idle I/O priority on Linux and rests after each MiB for as
+long as that MiB took to reach the share's storage, so it slows down when the
+disk or share is busy. Only copies that make room for waiting uploads skip the
+rests. Set
+`nas_copy_bytes_per_second` in the same file for a fixed ceiling as well. One
+budget covers these copies, the queue backup and legacy upload recovery. The
+queue reads it at startup, and an omitted or zero value sets no ceiling. Use
+the [shared disk gates](#share-a-queue-hosts-disk-with-a-worker) to choose it
+before the first backlog is copied.
+
+#### Restore after losing the queue's disk
+
+Have these ready before you start. Everything except the backup image comes
+from your private configuration inventory:
+
+- `queue-backup.bin`, from the backup directory on the independent mount;
+- `member.json` and `retired.json`, which `restore-backup` needs in the member
+  directory;
+- `file-store.json`, without `"migrate": true`. That setting belongs to a
+  finished cutover and would import old upload sessions and expiry markers
+  again;
+- `queue-backup.json`, so backups continue;
+- `queue.db` and `seed.db`, only for an image published before converted
+  history was verified.
+
+[Restore the database](#schedule-backups-of-a-terminal-queue) onto an empty
+local store, install the configuration, mount the share, then start the queue.
+Files are served from the share at once. Every copy is read back once, because
+the record of earlier checks was on the lost disk, so `unchecked` starts high
+and falls. Jobs resume from the checkpoint the backup knows, which can be up
+to one backup interval old.
+
+Files stored after the backup are on the share without an index row. The queue
+verifies each one, logs it and gives it a row, so it can be read or named again
+and ordinary retention removes it after 72 hours. A file whose expiry was
+already ordered is left to that removal, and a damaged one is removed and
+logged. A file that hadn't been copied when the disk was lost is gone:
+if the backup names it, health counts it under `no_copy`.
+
+#### Remove an earlier checkpoint mirror
+
+Earlier versions wrote accepted checkpoints a second time into a
+`mycelium-checkpoint-mirror` folder under the worker's `nas_root`. Nothing
+reads or cleans that folder any more. Each file in it is a duplicate of one in
+the store. After the first `myce health` that shows `queue_disk_only` at zero,
+delete the folder by hand. Delete mirrored checkpoints that older versions
+left directly under the checkpoint root only after checking they aren't a
+project's own data. `nas_root` still serves shared inputs. If
+`tmp/cold-tier.partial` is left in the store's folder on the share, delete it
+too: unfinished copies are now kept beside the file they become.
 
 Stage a candidate separately and validate it with the release binary
 before installing it and before any queue restart or release approval:
@@ -758,14 +878,14 @@ flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
-When the queue's local disk needs headroom, maintenance prepares copies in
-oldest index order. It keeps the local bytes for at least 30 minutes after
-preparing each copy. In a later pass it flushes the cold file by its final
+When the queue's local disk needs headroom, maintenance removes the local
+bytes of the oldest files that have a copy. It keeps them for at least 30
+minutes after making or first finding each copy. In a later pass it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
 queue index before unlinking the local name. A queue restart or a lost cold copy restarts the waiting
-period. A missing or read-only share defers demotion. Hot reads and
-uploads use the local store, while cold-only reads retry when the share is
-unavailable. Both tiers follow the same default 72-hour retention. Protect
+period. A missing or read-only share defers copying and local removal. Hot reads and
+uploads use the local store, while reads of files kept only on the share
+retry when it is unavailable. Both copies follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
@@ -773,8 +893,8 @@ When setting up or moving the cold store, check the server's recycle policy
 for the managed job-file directory. If the server matches individual
 directory names, use a dedicated store name unique across the share.
 Check that everything beneath it belongs to the job store, including
-temporary files and upload staging. Keep backups, checkpoint mirrors and
-recovery databases outside it. A rule matching every directory named
+temporary files and upload staging. Keep backups and recovery databases
+outside it. A rule matching every directory named
 `blobs` can affect other projects. Test through the queue's mounted share
 with disposable files.
 Verify that a nested test file under the exclusion bypasses recycling and
@@ -786,8 +906,8 @@ bytes on the cold-tier loop, including while demotion is paused. Already
 absent blobs contribute zero. A share's recycle bin can keep the removed
 bytes allocated. A restart can lose unreported counts.
 
-Create `file-store.pause` beside the database to defer new demotions,
-interrupt a preparing copy at its next read, and fence local reclamation.
+Create `file-store.pause` beside the database to stop copying at its next
+read, defer local removal, and fence local reclamation.
 The pause can't interrupt an outstanding kernel I/O request. Keep it
 present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local
@@ -796,7 +916,7 @@ space needs headroom, and fetch an affected blob by SHA-256.
 ### v7 worker storage reservation
 
 Each worker lends Mycelium one storage reservation, `storage_gb` in its
-config (`myce join --storage-gb N` or `myce install worker --storage-gb N`).
+config (`myce install worker --storage-gb N`).
 Its caches, environments, inputs, models and attempt writes all count
 against it, and it never takes the volume below the MY-58 floor. Without
 `storage_gb`, writes may use the room above the floor and the hourly pass
@@ -1039,7 +1159,6 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 ## Recover
 
 - [Worker restart and queue reconnect](#foreground-and-service-control)
-- [Missing worker runtime proof](#recover-a-worker-missing-fleet-runtime-proof)
 - [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
 
 ## Foreground and service control
@@ -1057,47 +1176,27 @@ connection failures. It keeps its running attempts and verifies the invitation's
 certificate pin and credential before switching to a reachable member. The last
 successful check-in address stays available alongside discovery at startup and
 during reconnects. The original joining address still identifies local attempt
-state. An explicit `myce join --queue` selects a fixed endpoint for that run.
+state.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
-installation. `--dry-run` previews the local removal without contacting the
-queue. For a temporary departure, use `myce leave` and rejoin later. Leave closes
-admission before prompting about any running job that cannot save.
+Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
+and rejoin later.
 
-Uninstall closes admission and uses the ordinary leave rules. Resumable work
-requeues through the checkpoint and release fences. Non-resumable work finishes
-on the worker by default. Add `--now` to stop it and requeue it from scratch.
-Once the queue confirms release, uninstall stops and disables the service,
-retires the worker, removes its installed credential copy, and moves its service
-definition and role directory to recoverable Trash. The final worker on a host
-also clears its host maintenance status. Shared credential files, external
-data directories and NAS data stay in place.
+Uninstall stops new work and waits for the queue to hold nothing from this
+machine. Resumable work saves and moves. Other work finishes on the worker, or
+`--now` stops it and restarts it elsewhere. Then uninstall stops the service and
+deletes the binary, configuration, credential copy, log and worker state.
+External data directories and NAS data stay in place. Keep the queue reachable
+until it finishes. If it stops partway through, run it again.
+
+`myce uninstall --role queue` stops the local queue and deletes its state,
+including its jobs and database. Follow the queue backup procedures first.
 
 Run `myce leave --name MACHINE --now` from any authorized machine to forget
 a retired machine. The queue can forget a silent machine with no holds, or
 one past the custody deadline whose expired work has all been offered to
 peers. If its worker returns, it introduces itself with its inventory.
-
-Keep the queue reachable during removal. If the command stops partway through,
-rerun it with the same installation config to finish. `myce uninstall --config
-CONFIG` for a queue installation still stops its local service and archives its
-role files. Follow the queue maintenance procedures before removing a queue.
-
-## Recover a worker missing fleet runtime proof
-
-A worker that sends no runtime proof can't take a live replacement. On that
-worker, run the approved release's binary with its saved config:
-
-```sh
-NEW_MYCE install worker --config WORKER_CONFIG --dry-run
-NEW_MYCE install worker --config WORKER_CONFIG
-```
-
-The install takes the local update lock, replaces the binary and restarts the
-service, as the fleet updater does. Check its fresh session and release in
-`myce status`.
 
 ## Queue backup, restore and relocation
 
@@ -1317,16 +1416,12 @@ distinct; `--queue` is not a TLS listener flag. Preserve the certificate identit
 the pin is SHA-256 of certificate DER, not an SPKI pin. Discovery supplies
 candidate addresses; the existing pin and credential authenticate them.
 
-Point a worker at the moved queue with its saved config:
+Point an installed worker at the moved queue. It keeps its other settings:
 
 ```sh
-myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN --dry-run
-myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN
+myce install worker --queue NEW_QUEUE_ORIGIN --dry-run
+myce install worker --queue NEW_QUEUE_ORIGIN
 ```
-
-If the installer reports `worker_unit_argv`, keep the incumbent unit and
-reconcile the named settings with the saved worker configuration before
-retrying. The installer refuses the rewrite before it publishes the new unit.
 
 A pinned worker repairs its saved joining address with the saved certificate
 pin, so pass the new HTTPS joining origin. Discovery can also locate the
@@ -1480,11 +1575,8 @@ advanced:
 It starts on that card once nothing else holds it, and nothing joins it while
 it runs; the host's other cards and CPU keep working. A check that needs the
 whole host uses `myce extension check --reserve` until whole-host exclusivity
-arrives with the placement rewrite (single-path item 4). `myce reserve` and
-the reservation routes were removed and now receive the generic unknown-route error. A reservation opened
-before the upgrade, or by `myce extension check --reserve`, shows as a
-`reservation_active` hold in `myce status` and ends with its job; cancel the
-job to end it early.
+arrives with the placement rewrite (single-path item 4). It ends with its job;
+cancel the job to end it early.
 
 ### Project policy
 
@@ -1533,9 +1625,7 @@ attempt pins. Queued and paused jobs fetch their snapshots again when placed.
 When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
-Model snapshots stage against live disk headroom, like every other cache;
-`--model-cache-bytes` is retired and ignored. Installers no longer
-write it; already installed services may still pass it for one release. A
+Model snapshots stage against live disk headroom, like every other cache. A
 storage refusal records the bytes that admission still needed. The queue charges them on that
 host's cache volume and offers the job there again only on a newer disk
 reading with room, so the job holds on `disk_headroom` instead of retrying on
@@ -1594,7 +1684,7 @@ Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
 authenticate it by the certificate pin in their invitation; the advertisement
 carries no names or token. Discovery needs no other software. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
-`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. The
+`myce invite --queue HTTPS_ORIGIN`. The
 queue serves joining machines on a fixed port (`myce install queue
 --joining-listen`, default `:7332`), so a saved address survives restarts. Workers save the last working address. Don't disable
 firewalls to fix discovery.
@@ -1608,6 +1698,12 @@ the new binary, finds that approval and re-reads the binary from the path,
 with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under
 launchd.
+
+A [dedicated Mac](#dedicate-a-mac) needs no approval. Its private networks are
+listed in Apple's `com.apple.network.local-network` settings, which exempt
+every program from the prompt after the next restart
+([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
+The rest of this section is for other Macs.
 
 That refresh happens only while no Local Network alert for the identifier
 is waiting on the Mac's screen. Never start a copy signed

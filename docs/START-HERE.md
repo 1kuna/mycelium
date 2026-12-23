@@ -19,71 +19,51 @@ follow the [six-step project journey](../skills/mycelium/setup-project.md#try-a-
 
 ## 2. Run it on two machines
 
-You need two Linux or Apple Silicon Mac computers on the same local network, and
-you need to know the hub's local address (HUB_IP, for example from
-`ipconfig getifaddr en0` on a Mac or `hostname -I` on Linux). Pick one of two
-routes:
+You need two Linux or Apple Silicon Mac computers on the same trusted home or
+office network. This way of joining sends the hub's secret token over plain
+HTTP, and anyone who has the token can run commands on your machines.
 
-- **Try it in terminals** (below): no installation and no shared drive. Jobs run
-  while the terminals stay open.
-- **Install it for good:** the queue and workers run as background services,
-  start automatically and recover on their own. Workers can join without a
-  shared drive. The README's
-  [setup prompt](../README.md#set-it-up-on-your-computers) has your coding agent
-  follow [operations](operations.md) steps 0 to 7. Use
-  [`myce invite`](operations.md#4-add-each-other-machine) to join more machines.
-
-### Try it in terminals
-
-Use this on a trusted home or office network only: clients reach the queue over
-plain HTTP, and the fleet token is the only lock.
-
-**On the hub**, in the `mycelium` checkout from step 1, create a private
-settings file holding a new random token and the hub's address, then start the
-queue on that address:
+**On the hub**, the computer that stays on, find its local address (HUB_IP, for
+example from `ipconfig getifaddr en0` on a Mac or `hostname -I` on Linux).
+Install the queue on that address and a worker beside it, from the checkout in
+step 1:
 
 ```sh
-umask 077
-printf 'MYCE_TOKEN=%s\nMYCE_QUEUE=http://HUB_IP:7331\n' "$(openssl rand -hex 32)" > mycelium.env
-set -a; . ./mycelium.env; set +a
-./myce queue --listen HUB_IP:7331
+./myce install queue --listen HUB_IP:7331
+./myce install worker
 ```
 
-Leave it running. The queue keeps its state in `myce-state/` in this folder. If
-macOS asks whether `myce` may accept incoming connections, allow it; on Linux,
-open TCP port 7331 in your firewall if you run one.
+If you already installed both for one computer, run `./myce uninstall` first. It
+removes only the worker, and the queue keeps its jobs. If the hub has a
+firewall, open TCP port 7331.
 
-**On the second machine**, get a `myce` binary built for it. Either clone and
-build there as in step 1, or cross-build on the hub and copy it over, for example
+**On the second machine**, get a `myce` built for it. Either clone and build
+there as in step 1, or build on the hub and copy it over, for example
 `GOOS=linux GOARCH=amd64 go build -o myce-linux ./v7/cmd` (build a Mac binary
-on a Mac). Copy `mycelium.env` over privately, for example with `scp`, and keep
-it out of Git and chat. Then, in that folder:
+on a Mac). In that folder, fetch the hub's address and token, then install:
 
 ```sh
-set -a; . ./mycelium.env; set +a
-./myce join
+scp HUB_IP:.local/share/mycelium/queue/credentials.json hub.env
+set -a; . ./hub.env; set +a
+./myce install worker
+rm hub.env
 ```
 
-`join` connects to the queue named in `MYCE_QUEUE` and waits for work.
-Mycelium detects laptops automatically and lends them when idle, plugged in
-and cool. To have the hub run jobs too, start another
-`./myce join --name hub` there, in a second terminal and its own folder, after
-loading `mycelium.env` the same way.
-
-From any machine with `mycelium.env` loaded, check that the worker joined:
+From either machine, check that both workers joined:
 
 ```sh
 ./myce status
 ```
 
-Each worker appears as a `hypha` line with its CPUs, memory and GPUs, and
-`available for work` when it can take a job. Press Ctrl-C in a terminal to stop
-that process. Delete `mycelium.env` from each machine when you're done; anyone
-who has it can run commands on your machines.
+Each one is listed as a hypha, the name for a machine that runs jobs. Mycelium
+detects laptops by itself and lends them only when idle, plugged in and cool.
+
+A fleet that publishes signed releases can add a machine by pasting one line,
+over an encrypted connection. See [`myce invite`](operations.md#4-add-each-other-machine).
 
 ## 3. Run a first real job
 
-From an installed client or a terminal with the private settings loaded:
+From either machine:
 
 ```sh
 ./myce run --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
@@ -117,7 +97,7 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
-| v7 architecture and contracts | [v7 spec](v7/spec.md) |
+| Architecture and contracts | [v7 spec](v7/spec.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+
 environment. The optional `[yaml]` extra adds YAML job files; submitting a

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
@@ -2075,7 +2079,7 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	}
 	h.prober.set(func(s *contract.Sample) {
 		s.FreeCPUs = 1
-		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
 	})
 	h.restart()
@@ -2556,6 +2560,22 @@ func TestCommandExitGuidance(t *testing.T) {
 	}
 }
 
+// A job that crashed twice in production left no exit code, signal or log to
+// say how it ended.
+func TestCommandSignalIsReported(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 139, Signaled: true})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	r, _ := h.api.result()
+	if r.Outcome != contract.OutcomeJobFault || r.ExitCode != nil || r.Cause == nil || r.Cause.Class != "command_exit" ||
+		!strings.Contains(r.Cause.Reason, "signal 11 (segmentation fault)") {
+		t.Fatalf("signal lost from the result: %+v cause %+v", r, r.Cause)
+	}
+}
+
 func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -2749,10 +2769,25 @@ func TestStartWindowAtLaunch(t *testing.T) {
 	}
 }
 
+// logQueue serves only the log route of the real handler.
+type logQueue struct {
+	contract.Queue
+	logs *fakeAPI
+}
+
+func (q logQueue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	return q.logs.AppendLogs(ctx, b)
+}
+
+type noBlobs struct{ contract.Blobs }
+
+func (noBlobs) Handler() http.Handler { return http.NotFoundHandler() }
+
 // A local log bookkeeping failure (the sent offset can't be written:
 // scratch is full) never costs a finished attempt its result: the logs the
 // queue accepted count as sent, and the result with its uploaded outputs
-// is delivered, logs first.
+// is delivered, logs first. After a lost reply the queue's refusal names
+// the byte it stands at, and the worker carries on from there.
 func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 	t.Run("replicated lost append across restart", func(t *testing.T) {
 		root := t.TempDir()
@@ -2762,22 +2797,28 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := record{Dirs: contract.AttemptDirs{Root: root}, LogBase: int64(len(prefix)), Custody: &contract.Custody{}}
-		api := &fakeAPI{session: "first", loseLogReply: true}
+		logs := &fakeAPI{session: "first", loseLogReply: true}
 		open := func() (*worker, *attempt) {
 			spool, err := openAttemptSpool(rec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(spool.close)
-			w := &worker{cfg: Config{Cluster: "cluster", API: api}, session: api.session}
+			server := httptest.NewServer(api.Handler(logQueue{logs: logs}, noBlobs{}, api.Options{Token: "test"}))
+			t.Cleanup(server.Close)
+			c, err := client.New(client.Config{Queue: server.URL, Token: "test", HTTP: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &worker{cfg: Config{Cluster: "cluster", API: c}, session: logs.session}
 			return w, &attempt{ref: ref1, spool: spool}
 		}
 		w, a := open()
-		if err := w.flushAttempt(t.Context(), a, false); !errors.Is(err, errOffline) {
+		if err := w.flushAttempt(t.Context(), a, false); !retryable(err) {
 			t.Fatalf("expected lost reply, got %v", err)
 		}
 		a.spool.close()
-		api.session = "next"
+		logs.session = "next"
 		w, a = open()
 		more := strings.Repeat("x", contract.LogSpanLimit+1)
 		if _, err := a.spool.Write([]byte(more)); err != nil {
@@ -2786,7 +2827,7 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 		if err := w.flushAttempt(t.Context(), a, true); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Join(api.logs, "") != first+more || a.spool.sent != a.spool.length() {
+		if strings.Join(logs.logs, "") != first+more || a.spool.sent != a.spool.length() {
 			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
 		}
 	})
@@ -4250,6 +4291,7 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 				req.PrivateRoot = privateEnvironmentRoot(dirs)
 			}
 			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
+			h.w.attempts[ref1] = a
 			act, err := h.w.prepareEnvironment(a, req)
 			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
 				act.Key != "env" || len(envs.requests) != 2 {
