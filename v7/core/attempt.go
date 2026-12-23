@@ -253,17 +253,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
-		j.LaunchFailures = maps.Clone(j.LaunchFailures)
-		if j.LaunchFailures == nil {
-			j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
-		}
-		routes := maps.Clone(j.LaunchFailures[a.Machine])
-		if routes == nil {
-			routes = make(map[string]contract.LaunchFailure)
-		}
-		routes[a.VariantKey] = hold
-		j.LaunchFailures[a.Machine] = routes
+		holdRoute(j, a.Machine, a.VariantKey, hold)
 		q.requeue(w, j, hold.Detail)
+	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
+		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case qualificationRefusal:
@@ -332,6 +325,61 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 	}
 	recordLoss(j)
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
+}
+
+// refuseEnvironment keeps a job off a machine whose platform its packages
+// don't support. Repeating the install there can't help, so the job waits for
+// a machine that hasn't refused it, and fails once every machine has (MY-75).
+func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
+	m := w.machine(machine)
+	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
+	for _, key := range variants {
+		holdRoute(j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
+			Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
+	}
+	j.Cause = cause
+	if q.unsupportedEverywhere(w, j) {
+		q.finish(w, j, contract.StateFailed, cause.DetailCode, finding+
+			", and no other machine can run this job; use a version that supports one of them and resubmit")
+		return
+	}
+	q.requeue(w, j, "environment can't be installed on "+machine+cause.BuildTiming()+": "+finding)
+}
+
+// unsupportedEverywhere reports whether every machine large enough for the
+// job has already refused its packages.
+func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
+	jv := q.staticJob(j.Spec)
+	for id, m := range q.machines {
+		mv := q.staticMachine(m)
+		rec := &m.rec
+		if updated := w.machines[id]; updated != nil {
+			rec = updated
+		}
+		for _, v := range q.variants[j.ID] {
+			if _, why := plan.StaticFit(&jv, &v, &mv); why != "" {
+				continue
+			}
+			f := j.LaunchFailures[id][contract.VariantKeyOn(v, rec.Inventory.KindFor(v.Target))]
+			if !f.Unsupported || !f.Holds(rec.Session, rec.Version, rec.Inventory.Fingerprint, w.now) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func holdRoute(j *store.Job, machine, variant string, hold contract.LaunchFailure) {
+	j.LaunchFailures = maps.Clone(j.LaunchFailures)
+	if j.LaunchFailures == nil {
+		j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
+	}
+	routes := maps.Clone(j.LaunchFailures[machine])
+	if routes == nil {
+		routes = make(map[string]contract.LaunchFailure)
+	}
+	routes[variant] = hold
+	j.LaunchFailures[machine] = routes
 }
 
 func launchFailureStep(cause *contract.Cause) string {
