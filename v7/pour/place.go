@@ -381,7 +381,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
-		grown.ram, grown.rest = max(r.ram, m.reach(g)), r.width > 0
+		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.width > 0
 	}
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
@@ -439,6 +439,7 @@ func (p *pass) bearable(c *claim) time.Duration {
 func (m *machine) honors(n *hold, g gone) bool {
 	var kept []*hold
 	defer func() {
+		m.asOf = time.Time{}
 		for _, h := range kept {
 			m.drop(h)
 		}
@@ -449,6 +450,7 @@ func (m *machine) honors(n *hold, g gone) bool {
 		out := func(h *hold) bool {
 			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.back && c.outranks(h))
 		}
+		m.asOf = c.at
 		devs, ok := m.fit(&at, out)
 		others := func(h *hold) bool { return h == n || out(h) }
 		if !ok || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
@@ -867,11 +869,13 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		}
 	}
 	slices.SortFunc(ends, time.Time.Compare)
+	defer func() { m.asOf = time.Time{} }()
 	for i, t := range ends {
 		if i > 0 && t.Equal(ends[i-1]) {
 			continue
 		}
 		g := by(t)
+		m.asOf = t
 		if devs, ok := m.fit(r, func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }); ok {
 			return t, devs, true
 		}

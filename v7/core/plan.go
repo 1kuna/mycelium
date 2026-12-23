@@ -448,7 +448,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
-		Unsized: m.unsized, UnsizedLast: m.unsizedLast,
+		Unsized:           m.unsized,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
 		Preparing:         m.rec.Receipts(m.environments, m.offered),

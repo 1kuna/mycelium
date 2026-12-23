@@ -242,23 +242,27 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
 		}
 		r.queue(t, s)
-		r.plan(t)
 		var live []contract.AttemptRef
-		for _, d := range w.exchange(t).Directives {
-			if d.Action == contract.ActStart {
-				live = append(live, d.Ref)
-			}
-		}
-		if len(live) != 2 {
-			t.Fatalf("%d unsized pieces run on 8 cores, want 2", len(live))
-		}
-		// Each was given half the machine. One ends having used a gigabyte.
 		reports := func() (rs []contract.AttemptReport) {
 			for _, ref := range live {
 				rs = append(rs, running(ref))
 			}
 			return rs
 		}
+		for i := 0; i < 8 && len(live) < 2; i++ { // the second starts once the first has stayed level
+			r.plan(t)
+			for _, d := range w.exchange(t, reports()...).Directives {
+				if d.Action == contract.ActStart {
+					live = append(live, d.Ref)
+				}
+			}
+			r.clock.Advance(5 * time.Second)
+			w.report(t, reports()...)
+		}
+		if len(live) != 2 {
+			t.Fatalf("%d unsized pieces run on 8 cores, want 2", len(live))
+		}
+		// Each was given half the machine. One ends having used a gigabyte.
 		w.report(t, reports()...)
 		w.finish(t, contract.AttemptResult{Ref: live[0], Released: true, Success: true, ExitCode: &exit, Run: 60e9,
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
@@ -421,7 +425,9 @@ func TestPourPreviewsWhatItWouldPlace(t *testing.T) {
 }
 
 // Jobs that fail teach no size. That they ended without trouble over memory
-// lets as many run beside each other next; one that memory killed does not.
+// lets as many run beside each other next; one that memory killed does not. The
+// queue keeps which work each was and how much it took, so that small jobs of
+// one kind say nothing about another.
 func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -462,7 +468,7 @@ func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 		for _, ref := range live {
 			at := r.clock.Now()
 			w.finish(t, contract.AttemptResult{Ref: ref, Released: true, Outcome: contract.OutcomeJobFault, StartedAt: &at, ExitCode: &exit, Run: time.Second,
-				Cause: &contract.Cause{Operation: "run", Class: "job", Code: code}})
+				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 2 << 30, Clean: true}}, Cause: &contract.Cause{Operation: "run", Class: "job", Code: code}})
 		}
 		w.report(t)
 	}
@@ -473,6 +479,15 @@ func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 	next(4)
 	end("memory_killed")
 	next(1)
+	past := r.q.machines["worker"].unsized
+	for i, x := range past {
+		if killed := i >= 3; x.Work == "" || x.Work != past[0].Work || x.RAM != 2<<30 || x.Well == killed || x.Over != killed || !x.End.After(x.Start.Add(-1)) {
+			t.Errorf("job %d of unknown size is kept as %+v", i, x)
+		}
+	}
+	if len(past) != 7 {
+		t.Errorf("%d jobs of unknown size are kept, want 7", len(past))
+	}
 }
 
 // A plan that says what the last one said changes nothing, so it asks for no

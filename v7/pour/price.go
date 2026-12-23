@@ -45,10 +45,11 @@ type route struct {
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
 	spread time.Duration
-	works  float64 // chance that one try succeeds
-	known  bool    // run was measured, not assumed
-	away   bool    // not where its author pinned it
-	worse  bool    // a rebuilt form that takes longer than the job's own
+	works  float64       // chance that one try succeeds
+	known  bool          // run was measured, not assumed
+	stays  time.Duration // nearly any job there would be done by then
+	away   bool          // not where its author pinned it
+	worse  bool          // a rebuilt form that takes longer than the job's own
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.
@@ -200,8 +201,12 @@ func (p *pass) takes(r *route) {
 		}
 	}
 	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
+	r.stays = r.run
+	if !r.known && r.j.usual == 0 {
+		r.stays = p.typical.stays
+	}
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
-		r.run = min(r.run, v.WallTime)
+		r.run, r.stays = min(r.run, v.WallTime), min(r.stays, v.WallTime)
 	}
 	if r.ready = e.Setup; r.ready == contract.Unknown {
 		if r.ready = 0; !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v) || e.MissingBytes > 0 {
@@ -243,18 +248,19 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
 		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
-		if r.blind {
-			r.ram = max(r.ram, min(most, m.seen)) // or what those running there are on their way to
-		} else {
+		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
+	}
+	if r.guessed || r.est.HostSource == contract.MemoryMedian {
+		r.guessed = true
+		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
 	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
-	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:

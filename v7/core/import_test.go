@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,6 +67,8 @@ func (r *rig) move(t *testing.T) {
 	_, err = db.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, contract.SettingQueueMove, record) })
 	must(t, err)
 	must(t, db.Close())
+	// The background check of a database just opened may have finished by now.
+	must(t, os.WriteFile(path+".checked", nil, 0o600))
 	r.env.cfg.DB, r.returned = path, false
 	r.open(t)
 }
