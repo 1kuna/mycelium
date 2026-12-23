@@ -18,7 +18,7 @@ import (
 const hdiutil = "/usr/bin/hdiutil"
 const buildVolumeBacking = "staging.dmg"
 
-// runHdiutil keeps the tool's own message, because its exit status is almost always 1.
+// runHdiutil keeps the tool's own message, because unrelated failures all exit 1.
 func runHdiutil(ctx context.Context, args ...string) error {
 	out, err := procenv.CommandContext(ctx, hdiutil, args...).CombinedOutput()
 	if text := strings.TrimSpace(string(out)); err != nil && text != "" {
