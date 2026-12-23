@@ -1147,6 +1147,68 @@ func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 	}
 }
 
+// While repeated refusals delay production, other work starts only beside the
+// room kept for it, never into a refusal, and production isn't kept waiting.
+func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			submit := func(class string, size uint64) string {
+				s := spec(class)
+				s.Class, s.Disk = class, &contract.DiskNeeds{MinScratchBytes: size}
+				defer e.tick()
+				return e.submit(s).ID
+			}
+			production := submit("production", 5*gib)
+			var reports []contract.AttemptReport
+			for refusals := 0; refusals < 6; {
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				refusals++
+				need := map[string]uint64{}
+				for _, v := range files.SampleWrites(sweep, nil) {
+					need[v.ID] = 5 * gib
+				}
+				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+			}
+			large, small := submit("experiment", 4*gib), submit("experiment", 3*gib)
+			sizes := map[string]uint64{production: 5 * gib, large: 4 * gib, small: 3 * gib}
+			started, running := map[string]int{}, []contract.AttemptRef{}
+			for minute := 1; minute <= 6; minute++ {
+				for _, ref := range running {
+					at := e.clock.Now()
+					reports = append(reports, contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &at})
+				}
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				ctx := files.WithWriteOwner(e.ctx, got.Ref)
+				if got.Ref.Job != production {
+					ctx = files.WithSpare(ctx)
+				}
+				if _, err := sweep.Need(ctx, root, sizes[got.Ref.Job]); err != nil {
+					t.Fatalf("minute %d: launched into room it can't have: %v", minute, err)
+				}
+				started[got.Ref.Job], running = minute, append(running, got.Ref)
+			}
+			if at := started[small]; at == 0 || at > 2 {
+				t.Errorf("work that fits beside the kept room started in minute %d", at)
+			}
+			if started[production] == 0 || started[large] != 0 {
+				t.Errorf("started in minute: production %d, the large experiment %d", started[production], started[large])
+			}
+		})
+	}
+}
+
 // A shared input that another job brought in is no longer part of the room a
 // refused job needs, and is not evicted to make that room.
 func TestRefusedInputArrives(t *testing.T) {

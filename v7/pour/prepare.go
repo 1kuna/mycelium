@@ -164,18 +164,38 @@ func (p *pass) replaces(j *job, r *route) string {
 	return contract.ReplaceableBuild(j.tier, p.s.BuildTiers, contract.ActiveBuilds(r.m.v.Environments))
 }
 
+// keep leaves bytes on a volume to waiting production for the rest of the pass.
+func (m *machine) keep(on contract.DiskVolume, bytes uint64) {
+	reach := on.RoomBytes
+	if on.Idle != nil {
+		reach = on.Reach(true)
+	}
+	all := maps.Clone(m.disk.kept)
+	if all == nil {
+		all = map[string]kept{}
+	}
+	all[on.ID] = kept{bytes, reach}
+	m.disk.kept, m.base.kept = all, all
+}
+
 // wantDisk tells the machine's sweep how much room a waiting job needs.
 func (p *pass) wantDisk(r *route) {
 	id, production := r.m.v.ID, r.j.v.Class == "production"
-	kept := production && r.j.v.DiskRetries[id].OnlyDelayed(r.m.v)
+	delayed := production && r.j.v.DiskRetries[id].OnlyDelayed(r.m.v)
 	for _, on := range r.m.v.Sample.Disk {
 		v := r.m.disk.vols[on.ID]
 		added := r.m.disk.added(r.writes, on.ID)
 		need := contract.AddBytes(v.spent, added)
-		if need <= v.free && !v.unsettled && !(kept && added > 0) {
+		if !r.m.disk.lacks(on.ID, added, !production) && !(delayed && added > 0) {
 			continue
 		}
+		if production {
+			need -= v.landing // the worker would keep that room from the work it was granted to
+		}
 		p.out.WantDisk(id, on, need, production)
+		if production {
+			r.m.keep(on, p.out.ProductionNeed[id][on.ID])
+		}
 	}
 }
 

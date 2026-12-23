@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"syscall"
@@ -124,23 +125,33 @@ type DiskRetry struct {
 
 	// After is how long to leave the machine alone once refusals there repeat:
 	// a reading that says the write fits was wrong last time. Clearly more
-	// room than the refused launch had (Tried) ends it.
+	// room than Tried, what was free at the refusal and what the launch gave
+	// back after it, ends it.
 	After time.Duration     `json:"after,omitempty"`
 	Tried map[string]uint64 `json:"tried,omitempty"`
 }
 
-const maxDiskDelay = 32 * time.Minute
+// The delay only has to prevent a tight loop. Production's room is kept from
+// other work meanwhile, so a long one would leave the machine idle.
+const (
+	maxDiskDelay           = 32 * time.Minute
+	maxProductionDiskDelay = 2 * time.Minute
+)
 
 // Following spaces out r, a refusal on the machine that already gave last.
 // The delay halves for each maxDiskDelay without a refusal since it ended.
-func (r DiskRetry) Following(last DiskRetry) DiskRetry {
+func (r DiskRetry) Following(last DiskRetry, production bool) DiskRetry {
+	most := maxDiskDelay
+	if production {
+		most = maxProductionDiskDelay
+	}
 	if r.At.Equal(last.At) {
 		r.After, r.Tried = last.After, last.Tried // the same one, reported again
 		return r
 	}
 	quiet := max(0, r.At.Sub(last.At)-last.After) / maxDiskDelay
 	if faded := last.After >> min(quiet, 63); quiet == 0 || faded >= time.Minute {
-		r.After = min(max(2*faded, time.Minute), maxDiskDelay)
+		r.After = min(max(2*faded, time.Minute), most)
 	}
 	return r
 }
@@ -163,11 +174,11 @@ func (v DiskVolume) free() uint64 {
 }
 
 func (s Sample) DiskRetry(reason string) DiskRetry {
-	retry := DiskRetry{At: cmp.Or(s.DiskAt, s.At), Room: make(map[string]uint64, len(s.Disk)), Reason: reason}
+	retry := DiskRetry{At: cmp.Or(s.DiskAt, s.At), Room: make(map[string]uint64, len(s.Disk)), Tried: make(map[string]uint64, len(s.Disk)), Reason: reason}
 	legacy := !s.HasVolumeLedger()
 	for _, v := range s.Disk {
 		if v.StateRoot || v.CacheRoot || legacy {
-			retry.Room[v.ID] = v.RoomBytes
+			retry.Room[v.ID], retry.Tried[v.ID] = v.RoomBytes, v.free()
 		}
 	}
 	return retry
@@ -213,13 +224,21 @@ func (r DiskRetry) Early(m *MachineView) bool {
 }
 
 func (r DiskRetry) delayed(m *MachineView) bool {
-	if r.After == 0 || r.arrived(m) || m.Sample.diskAt().After(r.At.Add(r.After)) {
+	at := m.Sample.diskAt()
+	if r.After == 0 || r.arrived(m) || at.After(r.At.Add(r.After)) {
 		return false
+	}
+	if !at.After(r.At.Add(time.Minute)) {
+		return true
+	}
+	fullest := uint64(math.MaxUint64) // the likely one when nothing says which was short
+	for _, tried := range r.Tried {
+		fullest = min(fullest, tried)
 	}
 	return !slices.ContainsFunc(m.Sample.Disk, func(v DiskVolume) bool {
 		_, refused := r.Need[v.ID]
 		tried, known := r.Tried[v.ID]
-		return known && (refused || len(r.Need) == 0) && v.free() > AddBytes(tried, max(tried/8, 1<<30))
+		return known && (refused || len(r.Need) == 0 && tried == fullest) && v.free() > AddBytes(tried, max(tried/8, 1<<30))
 	})
 }
 
