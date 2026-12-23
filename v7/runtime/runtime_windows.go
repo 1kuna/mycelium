@@ -492,3 +492,6 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 	}
 	return out
 }
+
+// FastCores is 0: every job already runs below the owner's programs.
+func FastCores() float64 { return 0 }

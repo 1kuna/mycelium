@@ -534,7 +534,7 @@ type CheckinReply struct {
 	PrepareInstead      string             `json:"prepare_instead,omitempty"`     // the build that gives up its room to PrepareKey
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
-	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Linux I/O share
+	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
 

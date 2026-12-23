@@ -1263,7 +1263,28 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func noWait() time.Duration { return 0 }
+
+// A sidecar that outranked work kept from a processor gets its time all the
+// same; one that had the processors does not.
+func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
+	began := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if time.Since(began) < 400*time.Millisecond {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
+	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+		t.Fatalf("not ready in time, but got %q", detail)
+	}
+	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1279,7 +1300,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started

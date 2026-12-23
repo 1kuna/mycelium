@@ -298,8 +298,8 @@ func (p *fakeProc) Custody() contract.Custody {
 	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
 }
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
-func (p *fakeProc) SetDiskWeight(weight int) error {
-	p.ev.add(fmt.Sprintf("disk weight %d", weight))
+func (p *fakeProc) SetShare(share int) error {
+	p.ev.add(fmt.Sprintf("share %d", share))
 	return nil
 }
 func (p *fakeProc) Terminate() error {

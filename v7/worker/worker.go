@@ -104,6 +104,9 @@ type Config struct {
 	// computer was lent only while the command runs, or it is being taken
 	// out. Its attempts end even when the queue can't be told.
 	Final func() bool
+	// FastCores is how many cores of a Mac outranked jobs leave to the jobs
+	// ahead of them, see backgroundRule; 0 where each job has its share.
+	FastCores float64
 	// Disposable workers have no successor to adopt their attempts.
 	Disposable bool
 }
@@ -223,6 +226,7 @@ type worker struct {
 	reportFreshHost   bool   // the last check-in went out during a full sample
 	probeGeneration   uint64 // changes invalidate a probe in flight
 	unpaired          int    // launches awaiting a measurable supervisor
+	ownerHere         bool   // at the last host reading
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
@@ -1641,6 +1645,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 			}
 			if !incomplete {
 				r.Quiet = a.observeQuiet(s.At, r)
+				a.observeCores(s.At, r.CPUSeconds)
 			}
 			a.reading = r
 			if incomplete {
@@ -1651,6 +1656,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 			s.Attempts[i] = r
 		}
 	}
+	w.backgroundRule()
 	if paired {
 		w.memoryGeneration = w.probeGeneration
 		w.sample.Sequence++
@@ -1696,7 +1702,8 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 		}
 	}
 	before := w.phasesLocked()
-	w.ownerRule(s)
+	w.ownerHere = s.Owner.Personal && s.Owner.OwnerHere
+	w.backgroundRule()
 	if !maps.Equal(before, w.phasesLocked()) {
 		w.poke() // report a stop now, not at the next period
 	}

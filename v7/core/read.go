@@ -358,7 +358,8 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
 		if j.State == contract.StateRunning {
-			out.QuietSeconds = q.quiet(cur).Seconds()
+			r := q.reading(cur)
+			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}
 	return out

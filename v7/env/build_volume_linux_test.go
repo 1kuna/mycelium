@@ -123,7 +123,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.DiskWeight("experiment", "normal"))
+	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.Share("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
 	}

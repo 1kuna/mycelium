@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"slices"
@@ -34,6 +35,9 @@ type usage struct {
 	ram  uint64            // footprint by the counting rule
 	cpu  float64           // seconds
 	disk *contract.DiskUse // nil without a kernel counter
+
+	waited   time.Duration // it stood still because others had the processors
+	runnable float64       // seconds its threads ran or could have, where only that is known
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -107,6 +111,10 @@ type process struct {
 	clean      bool
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
+	readAt     time.Time
+	read       usage         // the last reading, taken then
+	waited     time.Duration // for a processor, up to then
+	gaveWay    bool          // it is in the background for others
 	started    time.Time
 }
 
@@ -163,6 +171,11 @@ func (p *process) Terminate() error {
 		return nil
 	default:
 	}
+	if g, ok := p.g.(interface{ hurry(float64) error }); ok {
+		if err := g.hurry(p.plan.Cores); err != nil {
+			log.Printf("worker: %v: share while it leaves: %v", p.plan.Ref, err)
+		}
+	}
 	if p.g.contained() {
 		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
 	}
@@ -198,6 +211,9 @@ func (p *process) Kill() error {
 func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
 
 func (p *process) Thaw(background bool) error {
+	p.mu.Lock()
+	p.gaveWay = background
+	p.mu.Unlock()
 	return custodyError(p.g.thaw(background || p.plan.Background))
 }
 
@@ -273,6 +289,10 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	if p.cleanupErr != nil {
 		err = p.cleanupErr
 	}
+	if err == nil && use.runnable > 0 {
+		p.wait(use, time.Now())
+		use.waited = p.waited
+	}
 	complete := err == nil && perr == nil && derr == nil
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
@@ -282,7 +302,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean,
+	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr
@@ -291,6 +311,22 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		err = derr
 	}
 	return r, err
+}
+
+// wait adds the time since the last reading in which the tree stood still for
+// want of a processor. Of n threads that could run at once, each one's wait
+// holds up only its own part. In the background it gets what others leave on
+// the slowest cores, so none of that time counts as its own.
+func (p *process) wait(use usage, now time.Time) {
+	if took := now.Sub(p.readAt).Seconds(); !p.readAt.IsZero() && took > 0 {
+		ready := max(0, use.runnable-p.read.runnable)
+		short := max(0, ready-(use.cpu-p.read.cpu)) / max(1, ready/took)
+		if p.gaveWay {
+			short = ready
+		}
+		p.waited += time.Duration(min(short, took) * float64(time.Second))
+	}
+	p.readAt, p.read = now, use
 }
 
 // tail follows the supervisor's log file into logs from offset from, for an

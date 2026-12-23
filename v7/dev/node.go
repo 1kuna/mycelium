@@ -612,9 +612,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Disposable: cfg.disposable,
-		Envs:     cache,
-		Stager:   stager,
-		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		FastCores: runtime.FastCores(),
+		Envs:      cache,
+		Stager:    stager,
+		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},

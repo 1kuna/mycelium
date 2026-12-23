@@ -318,6 +318,11 @@ func pollExit(fd int) error {
 	}
 }
 
+func inBackground(pid int) (bool, error) {
+	priority, err := unix.Getpriority(unix.PRIO_PROCESS, pid)
+	return priority == 1, err // the kernel's 20 - nice
+}
+
 // setBackground uses the lowest nice level. Raising it back needs
 // CAP_SYS_NICE, which a worker without a cgroup may not have; that error is
 // reported, not hidden. Cgroup attempts use cpu.weight instead.
@@ -433,3 +438,17 @@ func taskRSS(path string) (uint64, error) {
 // clockTicks is USER_HZ, fixed at 100 by the kernel ABI on every
 // architecture Linux reports through /proc.
 const clockTicks = 100
+
+// processWaited is how long the process's first thread has been ready to run
+// while other work had the processors; 0 where that can't be read.
+func processWaited(pid int) time.Duration {
+	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", pid)) // nanoseconds run, waited, and turns
+	if f := strings.Fields(string(data)); len(f) == 3 {
+		n, _ := strconv.ParseInt(f[1], 10, 64)
+		return time.Duration(n)
+	}
+	return 0
+}
+
+// FastCores is 0: each job has its share of the processors for good.
+func FastCores() float64 { return 0 }

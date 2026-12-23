@@ -1121,7 +1121,7 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		})
 		h.cycle()
 		offer := func(key, class string) {
-			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key, PrepareDiskWeight: contract.DiskWeight(class, "normal")})
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key, PrepareDiskWeight: contract.Share(class, "normal")})
 			h.clock.Advance(time.Millisecond)
 		}
 		offer("older", tc.older)

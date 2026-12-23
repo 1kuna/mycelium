@@ -675,7 +675,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 				return marker{}, err
 			}
 		}
-		mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.DiskWeight)
+		mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share)
 		if err != nil {
 			if errors.Is(err, syscall.ENOSPC) {
 				return marker{}, err
@@ -806,7 +806,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return hold.Allocate(publish, uint64(size), allocate)
 		}
 	}
-	if err := c.copyBuildPublication(ctx, req.DiskWeight, publish, image, relocated, allocatePublication); err != nil {
+	if err := c.copyBuildPublication(ctx, req.Share, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
@@ -942,7 +942,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 			Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 			Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
 			IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
-			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, DiskWeight: req.DiskWeight,
+			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, Share: req.Share,
 		}
 		if req.PrepareStep != nil {
 			defer req.PrepareStep(&spec)()

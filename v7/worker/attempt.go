@@ -72,7 +72,11 @@ type attempt struct {
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
 	killing         bool // a stop has an outstanding drain
-	background      bool // the owner is at this machine: the tree yields to them
+	background      bool // the tree yields to the owner, or to what outranks it: see backgroundRule
+	changing        bool // it is on its way there, or back
+	cores           float64
+	coresAt, cpuAt  time.Time
+	cpu             float64
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -712,7 +716,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
+			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -803,7 +807,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
-		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
+		Share:           contract.Share(l.Class, l.Priority),
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,
@@ -936,6 +940,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
 	w.beginDeviceUse(a, true)
+	w.backgroundRule()
 	defer untrack()
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
@@ -1429,7 +1434,13 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
-			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			// The limit is for its own run, not for the time that work ahead
+			// of it had the processors.
+			if left := a.launch.WallTime + a.reading.Waited - w.clock.Now().Sub(a.rec.StartedAt); left > 0 {
+				a.wall = w.clock.After(left)
+			} else {
+				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			}
 			w.mu.Unlock()
 		case <-w.ctx.Done():
 			if w.cfg.Disposable {
@@ -1476,6 +1487,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
+	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
 	stop := a.rec.Stopped

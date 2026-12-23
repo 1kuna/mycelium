@@ -525,7 +525,7 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	return g
 }
 
-func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
+func TestSharesStayOnTheirCgroup(t *testing.T) {
 	slice := t.TempDir()
 	queue := filepath.Join(slice, "myce-queue.service")
 	worker := filepath.Join(slice, workerLeaf)
@@ -540,6 +540,9 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(group, "io.weight"), []byte(initial), 0600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(group, "cpu.weight"), []byte("100"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := setQueueDiskWeight(queue, filepath.Base(queue)); err != nil {
 		t.Fatal(err)
@@ -547,24 +550,33 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 	if err := setQueueDiskWeight(slice, filepath.Base(queue)); err != nil {
 		t.Fatal(err)
 	}
-	setWorkerDiskWeight(slice, worker)
-	setWorkerDiskWeight(slice, install)
-	if err := (&cgroupGroup{path: leaf}).setDiskWeight(contract.DiskWeight("production", "urgent")); err != nil {
+	preferWorker(slice, worker)
+	preferWorker(slice, install)
+	p := &process{g: &cgroupGroup{path: leaf}, plan: &plan{Cores: 2}}
+	if err := p.SetShare(contract.Share("production", "urgent")); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&cgroupGroup{path: install}).setDiskWeight(contract.DiskWeight("experiment", "normal")); err != nil {
+	if err := setShare(install, contract.Share("experiment", "normal"), 0); err != nil {
 		t.Fatal(err)
 	}
 	for group, want := range map[string]string{
-		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 120", leaf: initial, install: "default 2",
+		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 250", leaf: initial, install: "default 2",
 	} {
 		path := filepath.Join(group, "io.weight")
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
 			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
 		}
 	}
+	for group, want := range map[string]int{
+		slice: 100, queue: 100, worker: mostWeight, production: 500, leaf: 100, install: 2,
+	} {
+		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
+		if n, _ := strconv.Atoi(string(got)); n != want {
+			t.Errorf("cpu.weight of %s = %q, want %d", group, got, want)
+		}
+	}
 	withoutIO := t.TempDir()
-	if err := (&cgroupGroup{path: withoutIO}).setDiskWeight(2); err != nil {
+	if err := setDiskWeight(withoutIO, 2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(withoutIO, "io.weight")); !errors.Is(err, fs.ErrNotExist) {
@@ -590,7 +602,7 @@ func TestBuildVolumeCommandStartsInWeightedGroup(t *testing.T) {
 	var out bytes.Buffer
 	cmd := exec.CommandContext(t.Context(), "cat", "/proc/self/cgroup")
 	cmd.Stdout = &out
-	if err := r.RunBuildVolumeCommand(cmd, contract.DiskWeight("experiment", "normal")); err != nil {
+	if err := r.RunBuildVolumeCommand(cmd, contract.Share("experiment", "normal")); err != nil {
 		t.Fatal(err)
 	}
 	group := filepath.Join(slice, "env-volume-io-2")
@@ -616,11 +628,11 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 		t.Fatalf("custody group %q", c.Group)
 	}
 	urgent := spec(t, "sleep 30")
-	urgent.DiskWeight = contract.DiskWeight("test", "urgent")
+	urgent.Share = contract.Share("test", "urgent")
 	prod := spec(t, "sleep 30")
-	prod.DiskWeight, prod.Background = contract.DiskWeight("production", "low"), true
+	prod.Share, prod.Background = contract.Share("production", "low"), true
 	for p, want := range map[contract.Process]string{
-		sibling: "default 1", start(t, r, urgent): "default 3", start(t, r, prod): "default 100",
+		sibling: "default 1", start(t, r, urgent): "default 50", start(t, r, prod): "default 300",
 	} {
 		weight, err := os.ReadFile(filepath.Join(strings.TrimPrefix(p.Custody().Group, "cgroup:"), "io.weight"))
 		if errors.Is(err, fs.ErrNotExist) {

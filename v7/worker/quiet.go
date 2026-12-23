@@ -19,6 +19,7 @@ type quiet struct {
 type signs struct {
 	at       time.Time
 	cpu      float64
+	waited   time.Duration // for a processor that other work had
 	disk     uint64
 	devices  uint64
 	output   int64
@@ -28,20 +29,23 @@ type signs struct {
 
 // observe returns how long the command has been silent at n. A hung process
 // often still polls, so CPU counts as work only at a twentieth of the
-// command's own pace while it worked. Every other signal counts if it moves.
+// command's own pace while it worked. Time it waited for a processor doesn't
+// count: it could show nothing. Every other signal counts if it moves.
 func (q *quiet) observe(n signs) time.Duration {
 	if q.last.at.IsZero() {
 		q.first, q.last, q.since = n, n, n.at
 		return 0
 	}
-	took := n.at.Sub(q.last.at).Seconds()
+	took, waited := n.at.Sub(q.last.at).Seconds(), n.waited-q.last.waited
 	if took <= 0 {
 		return n.at.Sub(q.since)
 	}
+	q.since = q.since.Add(waited)
+	took = max(took-waited.Seconds(), 0.001)
 	cpu := (n.cpu - q.last.cpu) / took
 	moved := n.disk != q.last.disk || n.devices != q.last.devices || n.output != q.last.output || !n.progress.Equal(q.last.progress) || n.save != q.last.save
 	if moved || cpu > 0 && cpu*20 >= q.pace {
-		q.since, q.pace = n.at, (n.cpu-q.first.cpu)/n.at.Sub(q.first.at).Seconds()
+		q.since, q.pace = n.at, (n.cpu-q.first.cpu)/max(0.001, (n.at.Sub(q.first.at)-n.waited+q.first.waited).Seconds())
 	}
 	q.last = n
 	q.longest = max(q.longest, n.at.Sub(q.since))
@@ -55,7 +59,7 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 		a.quiet = quiet{longest: a.quiet.longest}
 		return 0
 	}
-	n := signs{at: now, cpu: r.CPUSeconds, disk: r.Disk.Bytes(), devices: r.DeviceWork, save: a.saveProgress}
+	n := signs{at: now, cpu: r.CPUSeconds, waited: r.Waited, disk: r.Disk.Bytes(), devices: r.DeviceWork, save: a.saveProgress}
 	if a.spool != nil {
 		n.output = a.spool.length()
 	}

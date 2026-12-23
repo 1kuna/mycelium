@@ -217,17 +217,46 @@ func (g *sessionGroup) freeze() error {
 func (g *sessionGroup) thaw(background bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	pids, err := g.scan()
-	if err != nil {
-		return err
-	}
+	return setTreeBackground(background, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
+}
+
+// setTreeBackground moves a tree into the background or out of it, and resumes
+// it. A process forked meanwhile starts with what its parent had before the
+// change. It would keep that for good, so this looks until two scans in a row
+// find none; a fork may be missing from the first.
+func setTreeBackground(background bool, scan func() ([]int, error), resume func(int) error) error {
 	var first error
-	for _, pid := range pids {
-		if err := setBackground(pid, background); err != nil && err != syscall.ESRCH && first == nil {
-			first = err
+	seen := map[int]bool{} // and whether it can't be changed
+	for clean := 0; clean < 2; clean++ {
+		pids, err := scan()
+		if err != nil {
+			return errors.Join(first, err)
+		}
+		for _, pid := range pids {
+			failed, known := seen[pid]
+			is, err := inBackground(pid)
+			if known && (failed || err != nil || is == background) {
+				continue
+			}
+			if !known {
+				if err := resume(pid); err != nil && err != syscall.ESRCH && first == nil {
+					first = err
+				}
+			}
+			seen[pid] = false
+			if err == nil && is == background {
+				continue
+			}
+			clean = -1
+			if err := setBackground(pid, background); err != nil {
+				seen[pid] = true
+				if err != syscall.ESRCH && first == nil {
+					first = err
+				}
+			}
 		}
 	}
-	return errors.Join(first, g.signal(syscall.SIGCONT, pids))
+	return first
 }
 
 type sessionDrain struct {
@@ -350,7 +379,7 @@ type usageLedger struct {
 func (l *usageLedger) total(now map[int]usage) usage {
 	out := usage{}
 	for pid, u := range now {
-		u.cpu = max(u.cpu, l.live[pid].cpu)
+		u.cpu, u.runnable = max(u.cpu, l.live[pid].cpu), max(u.runnable, l.live[pid].runnable)
 		now[pid] = u
 		out.ram += u.ram
 		out.spend(u)
@@ -368,6 +397,7 @@ func (l *usageLedger) total(now map[int]usage) usage {
 // spend adds what u has used up. RAM is held, not used up.
 func (total *usage) spend(u usage) {
 	total.cpu += u.cpu
+	total.runnable += u.runnable
 	if u.disk != nil {
 		if total.disk == nil {
 			total.disk = &contract.DiskUse{}

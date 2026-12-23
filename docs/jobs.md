@@ -113,7 +113,7 @@ advanced:
 |---|---|---|
 | `resumable` | `false` | The command implements the [checkpoint contract](files.md#resumable-jobs) |
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
-| `wall_time` | Unlimited | Per-attempt limit (Go duration) |
+| `wall_time` | Unlimited | Per-attempt limit (Go duration), without the time other work kept it from a processor |
 | `allow_cpu_fallback` | `false` | GPU work may run on CPU with `MYCE_DEVICE=cpu` when no GPU fits. Incompatible with a device pin or device memory minimum. |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |

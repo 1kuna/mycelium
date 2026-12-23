@@ -1428,3 +1428,26 @@ func TestSharedHostThaw(t *testing.T) {
 		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}
 }
+
+// A process forked while its job was in the background keeps that for good if
+// the change back misses it. This job forks all the time.
+func TestNoProcessStaysInTheBackground(t *testing.T) {
+	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
+	p := start(t, New(Config{}), s).(*process)
+	for i := range 20 {
+		background := i%2 == 0
+		if err := p.Thaw(background); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			if is, err := inBackground(pid); err == nil && is != background {
+				t.Fatalf("change %d: process %d in the background: %t, want %t", i, pid, is, background)
+			}
+		}
+	}
+}
