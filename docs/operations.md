@@ -84,7 +84,7 @@ holds before enabling lending.
   matching development headers (on Ubuntu and Debian, `python3-dev` for the
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
-- **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
+- **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
 
 ### 2. Install the hub
 
@@ -140,6 +140,27 @@ and rerun it. Existing installations keep their saved settings.
 It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
+
+**Attach with a code.** With `myce` on the new Mac or Linux machine, run this there:
+
+```sh
+./myce attach
+```
+
+It finds the queue on the local network (elsewhere, pass
+`--queue HTTPS_JOINING_ORIGIN`), prints `myce attach CODE`, and waits. Run that
+line on the hub or a machine that has joined, and answer yes. The approval is the
+trust decision: an attached machine is a full member with its own credential, and
+the fleet token never leaves the hub. Neither side needs a signed release.
+`--storage-gb` sets how much disk it lends, and `--here` lends it only while the
+command runs. On Linux, jobs that bring Python packages need
+[bubblewrap](native-isolation.md).
+
+To take it back, run `./myce uninstall --role worker` on it. It finishes or moves
+its jobs and hands over any file that only it holds. For a machine that is gone or
+that you no longer trust, run `myce detach NAME` on the hub: its credential stops
+working and its jobs run elsewhere. Without `--now`, both wait until files
+only that machine holds have been copied.
 
 **Option A: one pasted line.** On the hub, or any machine that has joined, run:
 
@@ -374,7 +395,8 @@ Running attempts keep running. The command performs these steps in order.
    queue enables worker downloads.
    Workers verify the signature, version and artifact digest, re-execute and
    adopt running attempts. An interrupted transfer resumes from the bytes
-   already received.
+   already received. While the publisher is down, a worker keeps its jobs and
+   takes new ones on the release it has, then updates once the download works.
 7. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
@@ -1230,7 +1252,8 @@ and rejoin later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
-`--now` stops it and restarts it elsewhere. Then uninstall stops the service and
+`--now` stops it and restarts it elsewhere. `--now` also deletes files that only
+this machine holds without waiting for copies. Then uninstall stops the service and
 deletes the binary, configuration, credential copy, log and worker state.
 External data directories and NAS data stay in place. Keep the queue reachable
 until it finishes. If it stops partway through, run it again.

@@ -130,6 +130,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
+		if v := q.variants[a.Ref.Job]; float64(a.Threads) > math.Ceil(max(1, a.Cores)) && a.Variant < len(v) && o.CPUCores < float64(a.Threads+1) {
+			// Cores it only used because it was lent them are not what it needs.
+			o.CPUCores = min(o.CPUCores, max(a.Cores, float64(max(v[a.Variant].CPUCores, v[a.Variant].MinCPUCores))))
+		}
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
@@ -190,10 +194,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
 	}
-	// Staging refuses before launch.
-	stagingRefused := !q.legacyPlacement && outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
-		cause != nil && cause.Operation == "input_staging"
-	if stagingRefused {
+	// Every other host fault before the command starts keeps the route too.
+	// Races with the machine's own readings were set aside as planned above,
+	// and a worker that lost isolated builds has already withdrawn them.
+	if !q.legacyPlacement && lastLaunchStep == "" && !buildRefusal && outcome == contract.OutcomeHostFault &&
+		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
 	switch {
@@ -256,30 +261,18 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: contract.CauseLaunchBusy, Refusal: detail})
 		q.requeue(w, j, detail)
 	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
-		m := w.machine(a.Machine)
-		hold := contract.LaunchFailure{
-			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
-			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
-		}
-		if !q.legacyPlacement {
-			// Nothing the worker reports shows whether the fault has cleared.
-			last := j.LaunchFailures[a.Machine][a.VariantKey]
-			if replicaEngine(j) {
-				last = m.LoadFailures[q.work(j)][a.VariantKey]
-			}
-			hold.RetryAfter(last, w.now)
-		}
+		detail := cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
-		q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
-		q.requeue(w, j, hold.Detail)
+		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, detail)
+		q.requeue(w, j, detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
-		q.retryEnvironmentBuild(w, j, a.Machine, cause)
+		q.retryEnvironmentBuild(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case qualificationRefusal:
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
@@ -341,7 +334,22 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 }
 
-func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
+// retryRoute keeps a job off a machine it could not start on, longer each
+// time in a row. Nothing the worker reports shows whether the fault cleared.
+func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string) {
+	m := w.machine(machine)
+	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail}
+	if !q.legacyPlacement {
+		last := j.LaunchFailures[machine][variant]
+		if replicaEngine(j) {
+			last = m.LoadFailures[q.work(j)][variant]
+		}
+		hold.RetryAfter(last, w.now)
+	}
+	q.holdRoute(w, j, machine, variant, hold)
+}
+
+func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	j.Cause = cause
 	recordRefusal(j, machine)
 	finding := cmp.Or(cause.Reason, causeText(cause))
@@ -349,6 +357,11 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 		finding = cause.DetailCode + ": " + finding
 	}
 	recordLoss(j)
+	if !q.legacyPlacement {
+		for _, key := range variants {
+			q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding)
+		}
+	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
 

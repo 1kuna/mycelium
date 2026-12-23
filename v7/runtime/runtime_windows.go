@@ -145,7 +145,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores)
+	job, err := newJob(jobPrefix+mark, s.MemoryLimit, max(s.Cores, float64(s.Threads)))
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}

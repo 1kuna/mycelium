@@ -270,7 +270,11 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 		return n, err
 	}
 	defer release()
-	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)))
+	mode := os.FileMode(0o644)
+	if ref.Executable {
+		mode = 0o755
+	}
+	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
 }
 
 // nameInput attaches only submitted identifiers. The underlying error can

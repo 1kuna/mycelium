@@ -17,7 +17,7 @@ func (f *fleet) lend(via, root string) *fleetWorker {
 	f.t.Helper()
 	tr := f.workers[via].stager.t.(*transfer)
 	moved := &meter{}
-	peers, err := ServePeers(root, "secret-token", moved)
+	peers, err := ServePeers(root, moved)
 	if err != nil {
 		f.t.Fatal(err)
 	}

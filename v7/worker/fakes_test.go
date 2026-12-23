@@ -47,12 +47,14 @@ type fakeAPI struct {
 	custodyProofs bool
 	offline       bool
 	replies       []contract.CheckinReply // consumed in order; empty => an empty reply
+	approved      *contract.ReleaseTarget // named in every reply, as a queue does
 	drop          int                     // the next n replies are lost after the queue saw the check-in
 	checkins      []contract.Checkin
 	results       []contract.AttemptResult
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	slept         int
 	loseSleep     bool // the queue applied a sleep notice but its reply is lost
 	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
@@ -90,6 +92,9 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		func(d contract.Directive) bool { return d.Action == contract.ActStart })
 	if len(f.replies) > 0 && !held {
 		r, f.replies = f.replies[0], f.replies[1:]
+	}
+	if f.approved != nil {
+		r.Release = f.approved
 	}
 	r.CustodyProofs = r.CustodyProofs || f.custodyProofs
 	if r.CustodyProofs {
@@ -205,6 +210,9 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 }
 
 func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error {
+	f.mu.Lock()
+	f.slept++
+	f.mu.Unlock()
 	if f.loseSleep {
 		return errOffline
 	}

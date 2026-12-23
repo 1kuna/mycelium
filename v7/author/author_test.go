@@ -169,7 +169,7 @@ entries:
 	}
 	view := contract.View{Machines: []contract.MachineView{{Ready: []string{key}, Fresh: true,
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
-			LogicalCPUs: 4, ProjectNPM: true, Sandbox: []string{"bwrap"}}}}}
+			LogicalCPUs: 4, Tools: []string{"node", "npm"}, Sandbox: []string{"bwrap"}}}}}
 	out, err := env.Portability(t.Context(), body, view)
 	if err != nil {
 		t.Fatal(err)

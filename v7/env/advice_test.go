@@ -2,6 +2,8 @@ package env
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -892,8 +894,8 @@ func TestPortabilityByMachineKind(t *testing.T) {
 
 func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	v := fleet()
-	v.Machines[0].Inventory.Sandbox, v.Machines[0].Inventory.ProjectNPM = []string{"bwrap"}, true
-	v.Machines[1].Inventory.Sandbox, v.Machines[1].Inventory.ProjectNPM = []string{"seatbelt"}, true
+	v.Machines[0].Inventory.Sandbox = []string{"bwrap"}
+	v.Machines[1].Inventory.Sandbox = []string{"seatbelt"}
 	body, _ := json.Marshal(resolveRequest{Spec: contract.Spec{Environment: contract.Environment{
 		Backend: "npm", LockFile: "package-lock.json",
 		Files: map[string][]byte{
@@ -925,6 +927,16 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if tools := variants[0].Tools; len(tools) != 0 {
+		t.Fatalf("a Pixi layer that brings Node still needs the machine's %v", tools)
+	}
+	plain := spec
+	plain.Environment.Files = maps.Clone(spec.Environment.Files)
+	delete(plain.Environment.Files, "pixi.lock")
+	delete(plain.Environment.Files, "pixi.toml")
+	if vs, err := Variants(plain, nil); err != nil || !slices.Equal(vs[0].Tools, []string{"node", "npm"}) {
+		t.Fatalf("an npm lock without its own Node must ask machines for one: %+v, %v", vs, err)
+	}
 	view := fleet()
 	linux, mac := view.Machines[0], view.Machines[1]
 	linux.ID, linux.Inventory.Sandbox = "z-linux", []string{"bwrap"}
@@ -934,7 +946,7 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	s := contract.Snapshot{Now: view.At, Machines: []contract.MachineView{mac, linux}, Jobs: []contract.JobView{j}}
 	for i := range s.Machines {
 		m := &s.Machines[i]
-		m.Inventory.ProjectNPM, m.Lending, m.Role = true, true, "node"
+		m.Lending, m.Role = true, "node"
 		m.Sample = contract.Sample{At: view.At, FreeCPUs: float64(m.Inventory.LogicalCPUs),
 			Pools: []contract.Pool{{Name: "ram", FreeBytes: m.Inventory.RAMBytes, CapacityBytes: m.Inventory.RAMBytes}},
 			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}

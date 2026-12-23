@@ -271,6 +271,8 @@ type guestAdmission struct {
 	refusal contract.AttemptReport
 }
 
+func (*guestAdmission) Sleep(context.Context, contract.SleepNotice) error { return nil }
+
 func (a *guestAdmission) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	r := contract.CheckinReply{CustodyProofs: true, Period: 100 * time.Millisecond, Binding: &contract.CheckinBinding{
 		Cluster: "test", Term: 1, Machine: c.Machine, Session: c.Session, Round: c.Round, Ledger: c.Ledger,

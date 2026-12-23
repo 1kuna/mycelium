@@ -454,7 +454,7 @@ func (q *Queue) departed(machine string) bool {
 		return false
 	}
 	for _, a := range q.attempts {
-		if a.Machine == machine && (!m.lost || !a.PeerOffered) {
+		if a.Machine == machine && a.EndedAt == nil && (!m.lost || !a.PeerOffered) {
 			return false
 		}
 	}

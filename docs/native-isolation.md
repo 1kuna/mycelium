@@ -73,7 +73,7 @@ or namespace policy change.
   with a read-only host view and Landlock content grants; only reserved
   sidecar loopback ports. Linux does not yet offer outbound network to
   sandboxed jobs, so declare `needs.network: true` only where a host qualifies
-  it; otherwise submission is refused with `no_qualified_target`.
+  it; otherwise the job waits as `cant_run_anywhere`.
 - **Linux fallback (Landlock and seccomp):** content limited to granted paths,
   but file metadata (`stat`, `chmod`) is not isolated, and reserved sidecar
   ports are reachable on any address.
@@ -142,6 +142,10 @@ Declare downloads or external APIs the payload makes at run time. Environment
 and input preparation happen outside the payload and keep network access.
 
 ## Optional administrator action: per-host AppArmor user namespaces
+
+Install bubblewrap with the system's package manager first (`sudo apt-get
+install bubblewrap` on Debian and Ubuntu). Restart the worker service after
+any change here, since it checks once when it starts.
 
 On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, v7 can
 use bubblewrap when the installed `bwrap` binary has a scoped AppArmor

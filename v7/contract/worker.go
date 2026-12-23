@@ -872,6 +872,7 @@ type Launch struct {
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
+	Threads          int                      `json:"threads,omitempty"`        // what its command is told to run; 0: its cores
 	Expected         map[string]uint64        `json:"expected"`                 // pool -> E; the worker's own stop rule uses it
 	MemorySources    map[string]MemorySource  `json:"memory_sources,omitempty"` // where each Expected came from
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
@@ -1005,6 +1006,9 @@ type SleepNotice struct {
 	// the machine has woken since. Workers before these fields send neither.
 	Delivery uint64 `json:"delivery,omitempty"`
 	Round    uint64 `json:"round,omitempty"`
+	// Gone says the machine's access has ended for good. It can never confirm
+	// that its processes stopped, so nothing waits for it to.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.

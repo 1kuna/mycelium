@@ -64,7 +64,7 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return inv.ProjectNPM && ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
+	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparation records a failure report on its own receipt once, or
@@ -181,26 +181,31 @@ func (q *Queue) settleBuilds(w *txn) {
 				w.job(jid).Cause = failure
 				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
 			case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
-				var refused []string
-				inv := q.machines[id].rec.Inventory
-				for _, v := range q.variants[jid] {
-					needs := v.ForInventory(inv)
-					if needs.Environment != nil && needs.Environment.Key == p.Key ||
-						slices.ContainsFunc(needs.SidecarEnvironments, func(r contract.EnvironmentRecipe) bool { return r.Key == p.Key }) {
-						refused = append(refused, contract.VariantKeyOn(v, inv.KindFor(v.Target)))
-					}
-				}
-				q.refuseEnvironment(w, w.job(jid), id, refused, failure)
+				q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 			case failure.Code == contract.CauseEnvironmentBuildFailed:
 				if detail := failure.BuildRepairDetail(); detail != "" {
 					w.job(jid).Cause = failure
 					w.note(jid, detail+failure.BuildTiming())
 				} else {
-					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
+					q.retryEnvironmentBuild(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 				}
 			}
 		}
 	}
+}
+
+// variantsUsing lists the job's variants that need the recipe on a machine.
+func (q *Queue) variantsUsing(job, machine, recipe string) []string {
+	var keys []string
+	inv := q.machines[machine].rec.Inventory
+	for _, v := range q.variants[job] {
+		needs := v.ForInventory(inv)
+		if needs.Environment != nil && needs.Environment.Key == recipe ||
+			slices.ContainsFunc(needs.SidecarEnvironments, func(r contract.EnvironmentRecipe) bool { return r.Key == recipe }) {
+			keys = append(keys, contract.VariantKeyOn(v, inv.KindFor(v.Target)))
+		}
+	}
+	return keys
 }
 
 // Report the exact receipts whose last live claimant has gone away.

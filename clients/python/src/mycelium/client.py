@@ -1441,6 +1441,8 @@ class Client:
                     raise ValueError("artifact identity mismatch")
                 stream.flush()
                 os.fsync(stream.fileno())
+            if ref.get("executable"):
+                temporary.chmod(0o700)
             os.replace(temporary, destination)
             return destination
         finally:
