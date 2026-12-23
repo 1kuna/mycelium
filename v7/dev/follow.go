@@ -24,7 +24,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 	api, ok := cfg.API.(interface {
 		Call(ctx context.Context, method, path string, in, out any) error
 	})
-	if !ok || n.Personal {
+	if !ok || n.Personal || n.Attached { // an attached computer gets and gives nothing but its own jobs
 		return r, cache, p
 	}
 	state := filepath.Join(n.StateRoot, "follow")
