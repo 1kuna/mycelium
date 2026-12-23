@@ -20,7 +20,7 @@ func ready() string {
 func start(g guestConfig, console io.Writer) (*exec.Cmd, error) {
 	type m = map[string]any
 	b, err := json.Marshal(m{
-		"boot-source":    m{"kernel_image_path": g.kernel, "initrd_path": g.initrd, "boot_args": g.cmdline("ttyS0") + " reboot=k"},
+		"boot-source":    m{"kernel_image_path": g.kernel, "initrd_path": g.initrd, "boot_args": "reboot=k " + g.cmdline("ttyS0")},
 		"drives":         []m{{"drive_id": "c", "path_on_host": g.disk, "is_root_device": false, "is_read_only": false, "cache_type": "Writeback"}},
 		"machine-config": m{"vcpu_count": g.cpus, "mem_size_mib": g.memory},
 		"vsock":          m{"guest_cid": 3, "uds_path": g.sock},

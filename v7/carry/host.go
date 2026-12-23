@@ -387,7 +387,7 @@ type guestConfig struct {
 }
 
 func (g guestConfig) cmdline(console string) string {
-	return "console=" + console + " quiet panic=1 rdinit=/init arm64.nopauth random.trust_cpu=on ipv6.disable=1"
+	return "console=" + console + " quiet panic=1 rdinit=/init arm64.nopauth random.trust_cpu=on ipv6.disable=1 -- carry" // what follows -- is /init's
 }
 
 // guestMemory is a ceiling, not a claim: the guest takes what the command uses.

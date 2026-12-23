@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ const (
 // Guest runs the guest and never returns, if this process is one.
 func Guest() {
 	switch {
-	case os.Getpid() == 1 && os.Args[0] == "/init":
+	case os.Getpid() == 1 && slices.Equal(os.Args, []string{"/init", "carry"}):
 		if err := guest(); err != nil {
 			fmt.Println("guest:", err)
 		}

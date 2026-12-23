@@ -133,6 +133,7 @@ func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
 	if j := e.stored(id); j.Attempt != 2 || j.CarryTo != "" {
 		t.Fatalf("not granted: %+v", j)
 	}
+	e.planner.rest(true)
 	full := func(free uint64) *contract.Directive {
 		e.clock.Advance(time.Second)
 		c, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
@@ -161,6 +162,7 @@ func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {
 		t.Fatalf("after a restart, going to %q", v.CarryTo)
 	}
 	e.checkin("a", "s1")
+	e.planner.rest(false)
 	e.tick()
 	if d := full(30 << 30); d == nil {
 		t.Fatal("never carried on")
