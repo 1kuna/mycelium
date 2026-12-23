@@ -109,40 +109,55 @@ func serveChunks(w http.ResponseWriter, r *http.Request, f *os.File) {
 	}
 }
 
-// cutter cuts a download as its bytes arrive, so the list costs no second
-// read and no wait. The list counts only once the whole file's digest does.
+// cutter cuts a download beside it as its bytes arrive, so the list costs no
+// second read and no wait. It counts only once the whole file's digest does.
 type cutter struct {
-	w    *io.PipeWriter
-	done chan struct{}
+	in   chan []byte
+	rest []byte
 	n    int64
-	list []byte
-	err  error
+	done chan []byte // the list, or nil if the cut failed
 }
 
 func newCutter() *cutter {
-	r, w := io.Pipe()
-	c := &cutter{w: w, done: make(chan struct{})}
+	c := &cutter{in: make(chan []byte, 64), done: make(chan []byte, 1)}
 	go func() {
-		defer close(c.done)
-		c.err = cutChunks(r, func(record []byte) error { c.list = append(c.list, record...); return nil })
-		r.CloseWithError(io.ErrClosedPipe)
+		var list []byte
+		if cutChunks(c, func(record []byte) error { list = append(list, record...); return nil }) != nil {
+			list = nil
+			for range c.in { // keep the download moving
+			}
+		}
+		c.done <- list
 	}()
 	return c
 }
 
 func (c *cutter) add(b []byte) {
-	n, _ := c.w.Write(b) // a failed cut only costs the list
-	c.n += int64(n)
+	c.in <- bytes.Clone(b)
+	c.n += int64(len(b))
 }
 
-// finish returns the list of a file of size bytes, or nil if c missed any.
-func (c *cutter) finish(size int64) []byte {
-	c.w.Close()
-	<-c.done
-	if c.err != nil || c.n != size {
-		return nil
+// Read feeds cutChunks.
+func (c *cutter) Read(b []byte) (int, error) {
+	for len(c.rest) == 0 {
+		var ok bool
+		if c.rest, ok = <-c.in; !ok {
+			return 0, io.EOF
+		}
 	}
-	return c.list
+	n := copy(b, c.rest)
+	c.rest = c.rest[n:]
+	return n, nil
+}
+
+// finish ends the cut and returns the list of a file of size bytes, or nil
+// if c missed any.
+func (c *cutter) finish(size int64) []byte {
+	close(c.in)
+	if list := <-c.done; c.n == size {
+		return list
+	}
+	return nil
 }
 
 // chunkIndex finds chunks in the files this machine downloaded and still

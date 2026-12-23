@@ -481,7 +481,11 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	var cut *cutter
 	if keep {
 		cut = newCutter()
-		defer func() { cut.w.Close() }()
+		defer func() {
+			if cut != nil {
+				close(cut.in)
+			}
+		}()
 	}
 	from := sources{excluded: map[string]bool{}, used: map[string]string{}}
 	for {
@@ -510,6 +514,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			if err == nil {
 				if keep {
 					cache.add(ref.SHA256, cut.finish(ref.SizeBytes))
+					cut = nil
 				}
 				return os.Rename(part, dest)
 			}
@@ -536,7 +541,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			}
 			restarted, reuse = true, nil // the second try reads every byte
 			if keep {
-				cut.w.Close()
+				close(cut.in)
 				cut = newCutter()
 			}
 			continue
