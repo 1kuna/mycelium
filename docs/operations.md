@@ -737,12 +737,13 @@ The offline command below checks operator evidence. It grants no live role.
    Keep the report and traces together privately. Independently review
    before activation. Never wake a worker or inhibit sleep for storage.
 
-### Configure a v7 queue cold tier
+### Keep a second copy on a NAS
 
-The queue keeps its database, uploads and newly published blobs on its local
-disk. A Linux queue can use a dedicated mounted directory for cold immutable
-blobs. Create the directory on the share and write `file-store.json` beside
-the queue database with the private paths:
+The queue keeps its database, uploads and newly published files on its local
+disk. A Linux queue can also keep a copy of every file in a dedicated
+directory on a mounted share. The same copies let it free its local disk when
+that runs short. Create the directory on the share and write `file-store.json`
+beside the queue database with the private paths:
 
 ```json
 {
@@ -752,26 +753,102 @@ the queue database with the private paths:
 }
 ```
 
-Without a mount, the queue uses local storage only, in `root` when specified
-or beside the database. A zero `min_free_bytes` uses the configured volume's
-normal floor. For a cold tier this setting applies to the share. Local
-admission still uses the queue host's volume floor. On the same mount, the
-checkpoint mirror and cold tier share this floor. The mirror reserves space
-for a generation's remaining files and marker before copying. An oversized
-generation waits while smaller ones can still publish. The mirror uses the
-verified directory handle and clears expired and unpublished copies through
-the current generation before checking space. At the floor it waits for its
-minute retry. Health and status report the sampled free and floor bytes
-alongside any outstanding mirror failure. The queue serves resumes from its
-accepted store. Other NAS writers can still consume free space.
+Setting `mount` turns the second copy on. Without it the queue uses local
+storage only, in `root` when specified or beside the database. A zero
+`min_free_bytes` uses the volume's normal floor. With a mount this setting
+applies to the share, and local admission still uses the queue host's volume
+floor. A file that would take the share below its floor waits for a later
+minute while smaller ones are still copied. Other NAS writers can still
+consume free space.
 
-Set `nas_copy_bytes_per_second` in the same file to pace background NAS
-copies. One budget covers cold-tier preparation, checkpoint mirroring and
-legacy upload recovery together. The queue reads it at startup. An omitted
-or zero value leaves copying unpaced. The limit is on application bytes
-issued in small chunks. Use the
-[shared disk gates](#share-a-queue-hosts-disk-with-a-worker)
-to choose it.
+Files are copied in this order: the newest checkpoints of unfinished jobs,
+then files as they land, then older files. Project wheels are copied the same
+way. Once an hour the queue compares its index with the names and sizes on
+both disks, so a copy that disappears is made again.
+
+A file the queue finds on the share counts as a copy only after the queue has
+read it back once and its SHA-256 matched. A damaged one is made again from
+the local file, and the new one is read back too before it counts. This
+reading comes after all copying, and new files are copied in between. The
+results are kept in `file-store.checked` beside the database, so a restart
+doesn't read everything again. A copy that fails any later reading loses its
+place there before the queue does anything else.
+
+A file that can't be read or written is tried again a minute later, then set
+aside until the next hourly comparison or until it is uploaded again. A folder that can't be listed, a record that can't be saved or a
+queue disk gone read-only doesn't hold up the other files either. Copying
+stops only while the share is gone, `file-store.pause` exists or the queue is
+stopping. `myce health` shows `waiting` with a reason until nothing is left
+over.
+
+`myce health` reports the state on its `File copies` line, and
+`myce health --json` under `file_copies`:
+
+- `one_copy` counts files with at most one copy known to be good. It is the sum of the
+  next four. A file kept by two machines without a NAS isn't counted.
+- `queue_disk_only` counts files still waiting for their copy. It reaches
+  zero when the backlog is done and rises briefly as new files land.
+- `nas_only` counts files whose local copy was removed because the queue's
+  disk needed the room. They stay at one copy until they expire.
+- `unchecked` counts files whose copy on the share was found there and hasn't
+  been read back yet, with or without a local copy.
+- `worker_only` counts files kept only by one worker.
+- `no_copy` counts files the index names that have no good copy anywhere.
+- `unreadable` counts files the queue's disk couldn't read back. They are
+  skipped, logged and tried again every hour.
+- `unindexed` counts files on the share that the index doesn't name yet. A
+  file whose row the queue refused is tried again every minute.
+
+Copying runs at idle I/O priority on Linux and rests after each MiB for as
+long as that MiB took to reach the share's storage, so it slows down when the
+disk or share is busy. Only copies that make room for waiting uploads skip the
+rests. Set
+`nas_copy_bytes_per_second` in the same file for a fixed ceiling as well. One
+budget covers these copies, the queue backup and legacy upload recovery. The
+queue reads it at startup, and an omitted or zero value sets no ceiling. Use
+the [shared disk gates](#share-a-queue-hosts-disk-with-a-worker) to choose it
+before the first backlog is copied.
+
+#### Restore after losing the queue's disk
+
+Have these ready before you start. Everything except the backup image comes
+from your private configuration inventory:
+
+- `queue-backup.bin`, from the backup directory on the independent mount;
+- `member.json` and `retired.json`, which `restore-backup` needs in the member
+  directory;
+- `file-store.json`, without `"migrate": true`. That setting belongs to a
+  finished cutover and would import old upload sessions and expiry markers
+  again;
+- `queue-backup.json`, so backups continue;
+- `queue.db` and `seed.db`, only for an image published before converted
+  history was verified.
+
+[Restore the database](#schedule-backups-of-a-terminal-queue) onto an empty
+local store, install the configuration, mount the share, then start the queue.
+Files are served from the share at once. Every copy is read back once, because
+the record of earlier checks was on the lost disk, so `unchecked` starts high
+and falls. Jobs resume from the checkpoint the backup knows, which can be up
+to one backup interval old.
+
+Files stored after the backup are on the share without an index row. The queue
+verifies each one, logs it and gives it a row, so it can be read or named again
+and ordinary retention removes it after 72 hours. A file whose expiry was
+already ordered is left to that removal, and a damaged one is removed and
+logged. A file that hadn't been copied when the disk was lost is gone:
+if the backup names it, health counts it under `no_copy`.
+
+#### Remove an earlier checkpoint mirror
+
+Earlier versions wrote accepted checkpoints a second time into a
+`mycelium-checkpoint-mirror` folder under the worker's `nas_root`. Nothing
+reads or cleans that folder any more. Each file in it is a duplicate of one in
+the store. After the first `myce health` that shows `queue_disk_only` at zero,
+delete the folder by hand. Delete mirrored checkpoints that older versions
+left directly under the checkpoint root only after checking they aren't a
+project's own data. `nas_root` still serves shared inputs. If
+`tmp/cold-tier.partial` is left in the store's folder on the share, delete it
+too: unfinished copies are now kept beside the file they become.
 
 Stage a candidate separately and validate it with the release binary
 before installing it and before any queue restart or release approval:
@@ -791,14 +868,14 @@ flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
-When the queue's local disk needs headroom, maintenance prepares copies in
-oldest index order. It keeps the local bytes for at least 30 minutes after
-preparing each copy. In a later pass it flushes the cold file by its final
+When the queue's local disk needs headroom, maintenance removes the local
+bytes of the oldest files that have a copy. It keeps them for at least 30
+minutes after making or first finding each copy. In a later pass it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
 queue index before unlinking the local name. A queue restart or a lost cold copy restarts the waiting
-period. A missing or read-only share defers demotion. Hot reads and
-uploads use the local store, while cold-only reads retry when the share is
-unavailable. Both tiers follow the same default 72-hour retention. Protect
+period. A missing or read-only share defers copying and local removal. Hot reads and
+uploads use the local store, while reads of files kept only on the share
+retry when it is unavailable. Both copies follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
@@ -806,8 +883,8 @@ When setting up or moving the cold store, check the server's recycle policy
 for the managed job-file directory. If the server matches individual
 directory names, use a dedicated store name unique across the share.
 Check that everything beneath it belongs to the job store, including
-temporary files and upload staging. Keep backups, checkpoint mirrors and
-recovery databases outside it. A rule matching every directory named
+temporary files and upload staging. Keep backups and recovery databases
+outside it. A rule matching every directory named
 `blobs` can affect other projects. Test through the queue's mounted share
 with disposable files.
 Verify that a nested test file under the exclusion bypasses recycling and
@@ -819,8 +896,8 @@ bytes on the cold-tier loop, including while demotion is paused. Already
 absent blobs contribute zero. A share's recycle bin can keep the removed
 bytes allocated. A restart can lose unreported counts.
 
-Create `file-store.pause` beside the database to defer new demotions,
-interrupt a preparing copy at its next read, and fence local reclamation.
+Create `file-store.pause` beside the database to stop copying at its next
+read, defer local removal, and fence local reclamation.
 The pause can't interrupt an outstanding kernel I/O request. Keep it
 present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local

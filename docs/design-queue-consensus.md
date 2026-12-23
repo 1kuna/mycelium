@@ -857,7 +857,7 @@ so a voter, mount or gateway loss cannot strand files. Route file traffic
 directly to healthy endpoints with separate capacity and timeouts. Keep
 share scans out of admission by tracking reservations against measured space.
 Other members and workers need no mount. The
-[current cold tier](operations.md#configure-a-v7-queue-cold-tier)
+[current cold tier](operations.md#keep-a-second-copy-on-a-nas)
 can leave the only hot copy beside one database. That is insufficient for
 an acknowledged shared upload.
 

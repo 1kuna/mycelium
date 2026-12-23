@@ -79,3 +79,11 @@ func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 	id = fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
 	return id, uint64(st.Bavail) * uint64(st.Bsize), uint64(st.Blocks) * uint64(st.Bsize), nil
 }
+
+// Writable reports why names in dir can't be added or removed, if they can't.
+func Writable(dir string) error {
+	if err := unix.Access(dir, unix.W_OK|unix.X_OK); err != nil {
+		return &os.PathError{Op: "write", Path: dir, Err: err}
+	}
+	return nil
+}

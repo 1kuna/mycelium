@@ -43,6 +43,10 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		state := s.o.QueueBackup()
 		report.QueueBackup = &state
 	}
+	if s.o.FileCopies != nil && project == "" {
+		state := s.o.FileCopies()
+		report.FileCopies = &state
+	}
 	_ = json.NewEncoder(w).Encode(report)
 }
 
@@ -136,12 +140,6 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	projects := map[string]string{}
 	if project == "" {
 		out.IdleHoursScope = contract.IdleHoursCurrentPlan
-		for _, alert := range v.Alerts {
-			switch alert.Code {
-			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
-				out.CheckpointMirror = append(out.CheckpointMirror, alert)
-			}
-		}
 		for _, m := range v.Machines {
 			machine(m.ID)
 		}
