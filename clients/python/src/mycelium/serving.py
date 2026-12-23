@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import ssl
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -30,6 +31,7 @@ ACTIVE_SECONDS = 10 * 60
 # Legacy request budget and worker stop grace. Qualified turns use measured timings.
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
+TUNING_SECONDS = 30  # how often to look for a finished trial
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
 COMPLETION_TOKENS = web.ResponseKey("completion_tokens", int) if hasattr(web, "ResponseKey") else "completion_tokens"
@@ -79,6 +81,7 @@ class PoolState:
         self.workflow_only = set()
         self.workflow_leases = {}
         self.reload_ms = {}
+        self.usage = {}  # day -> [turns, request bytes], kept only while tuning needs it
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
         self.pending_releases = set()
@@ -100,6 +103,7 @@ class PoolState:
                     lease.setdefault("child", saved["workflow_child"])
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
+            self.usage = saved.get("usage", {})
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
             self.pending_releases = set(saved.get("pending_releases", ()))
@@ -130,7 +134,7 @@ class PoolState:
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
             "retiring": self.retiring, "pending_releases": self.pending_releases, "holds": self.holds,
             "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
-            "slots": self.slots, "chatting": self.chatting,
+            "slots": self.slots, "chatting": self.chatting, "usage": self.usage,
         }
         record.update(changes)
         for name in ("workflow_only", "retiring", "pending_releases"):
@@ -725,6 +729,7 @@ class Gateway:
         self.job = job
         self.model = model
         self.engine_model = None
+        self.tuner = None
         self.token = token
         self.state = state
         self.slots = slots
@@ -989,6 +994,8 @@ class Gateway:
 
     async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
+        if self.tuner:
+            job = await asyncio.to_thread(self.tuner.configure, self.job, job)
         spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
         self.submit_intent(spec, count, queue)
         self.submitted.clear()
@@ -1570,6 +1577,9 @@ async def serve(request, body, pools, lock, load=None):
 
 async def answer_turn(request, body, pool, child, replica, workflow, *, context=None):
     demand = pool.workflows
+    if pool.tuner:
+        # The next journal write saves it. Losing a few counts is harmless.
+        pool.tuner.observe(pool.state.usage, request.content_length or 0)
     if workflow is not None:
         demand.bind(workflow, child)
     else:
@@ -1591,6 +1601,57 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
                 pool.wake.set()
         else:
             pool.end_chat(child)
+
+
+def tune(app, gateway, args, client, token):
+    """Queue background trials for the pools this gateway serves, and report them."""
+    from .tuning import Tuner
+
+    def pools():
+        return [p for group in gateway.aliases.values() for p in group.pools] if hasattr(gateway, "aliases") else [gateway]
+
+    tuner = gateway.tuner = Tuner(client, pools, Path(str(args.state_file) + ".tuning"))
+    for pool in pools():
+        pool.tuner = tuner
+
+    async def run():
+        while True:
+            try:
+                await asyncio.to_thread(tuner.step)
+            except Exception as exc:
+                # Chat never depends on this. The next pass starts from the same journal.
+                print(f"tuning: {type(exc).__name__}: {exc}", file=sys.stderr)
+            await asyncio.sleep(TUNING_SECONDS)
+
+    async def background(app):
+        task = asyncio.create_task(run())
+        yield
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def status(request):
+        authorize(request, token)
+        return web.json_response({"data": await asyncio.to_thread(tuner.status)})
+
+    async def undo(request):
+        authorize(request, token)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or not isinstance(body.get("model"), str) or body.keys() - {"model", "machine"}
+                or not isinstance(body.get("machine", ""), str)):
+            return error(400, "supply a model and optionally a machine", code="invalid_tuning")
+        undone = await asyncio.to_thread(tuner.undo, body["model"], body.get("machine"))
+        if not undone:
+            return error(404, "no tuned settings to undo", code="not_tuned")
+        return web.json_response({"undone": undone, "applies": "next_load"})
+
+    app.cleanup_ctx.append(background)
+    app.router.add_get("/v1/tuning", status)
+    app.router.add_post("/v1/tuning/undo", undo)
+    return tuner
 
 
 def prepare(client, path, origin, cert, relay_key):
@@ -1733,12 +1794,16 @@ def main():
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--state-file", type=Path, help="private local engine recovery file")
+    parser.add_argument("--tune", action="store_true",
+                        help="benchmark and apply faster engine settings with low-priority jobs")
     parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
     if args.job and not args.model:
         parser.error("use --model with --job")
     if args.qualified_config and (args.model or args.deploy_context or args.extra_job or args.engine_model):
         parser.error("qualified serving uses its own configuration and requires no static model options")
+    if args.tune and args.qualified_config:
+        parser.error("--tune needs --job; qualified serving already chooses among measured recipes")
     if args.engine_model and not args.deploy_context:
         parser.error("use --engine-model with --deploy-context")
     if args.extra_job and not args.deploy_context:
@@ -1776,7 +1841,10 @@ def main():
                 gateway = asyncio.run(restore_deployments(client, args, token))
             else:
                 gateway = asyncio.run(restore(client, args, token))
-        web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
+        app = gateway.app()
+        if args.tune:
+            tune(app, gateway, args, client, token)
+        web.run_app(app, host=url.hostname, port=url.port or 443, ssl_context=tls,
                     access_log=None, handler_cancellation=True)
 
 
