@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/probe"
 )
 
 // Host is `myce carry`, the job that runs a command for home. It is the save helper for a
@@ -44,6 +45,7 @@ type hostAPI struct {
 }
 
 func host(stderr io.Writer) (int, error) {
+	began := time.Now()
 	stops := make(chan os.Signal, 8)
 	signal.Notify(stops, syscall.SIGTERM)
 	var at Address
@@ -84,6 +86,7 @@ func host(stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	a.boot.Resume = resumed
+	unpacked := time.Since(began)
 	if err := a.home.Call("Home.Command", 0, &a.boot.Command); err != nil {
 		return 0, err
 	}
@@ -115,10 +118,14 @@ func host(stderr io.Writer) (int, error) {
 			go s.ServeConn(c)
 		}
 	}()
+	memory, err := guestMemory()
+	if err != nil {
+		return 0, err
+	}
 	close(started)
 	var console bytes.Buffer
 	vm, err := start(guestConfig{dir: dir, kernel: filepath.Join(Kit(), "Image"), initrd: initrd, disk: disk, sock: sock,
-		memory: guestMemory(), cpus: min(runtime.NumCPU(), 32)}, &console)
+		memory: memory, cpus: min(runtime.NumCPU(), 32)}, &console)
 	if err != nil {
 		return 0, fmt.Errorf("start the guest: %w", err)
 	}
@@ -140,7 +147,7 @@ func host(stderr io.Writer) (int, error) {
 			switch s.Kind {
 			case "up":
 				if resumed {
-					fmt.Fprintf(stderr, "myce: carried on here from save %d\n", last)
+					fmt.Fprintf(stderr, "myce: carried on here from save %d in %.1fs (unpacking %.1fs)\n", last, time.Since(began).Seconds(), unpacked.Seconds())
 				}
 			case "say":
 				fmt.Fprintln(stderr, "myce:", s.Text)
@@ -384,11 +391,13 @@ func (g guestConfig) cmdline(console string) string {
 }
 
 // guestMemory is a ceiling, not a claim: the guest takes what the command uses.
-func guestMemory() int64 {
+// What is free now is the most it may take, or files it has read could fill the machine.
+func guestMemory() (int64, error) {
 	if n, err := strconv.ParseInt(os.Getenv("MYCE_GUEST_MB"), 10, 64); err == nil {
-		return n
+		return n, nil
 	}
-	return totalMemory() >> 20 * 3 / 4
+	free, total, err := probe.FreeRAM()
+	return int64(max(min(free, total*3/4), 1<<30) >> 21 << 1), err
 }
 
 // Ready says why this computer can't hold a movable command, or "".

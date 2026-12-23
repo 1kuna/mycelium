@@ -62,8 +62,9 @@ func (m *Meta) Sig() string {
 }
 
 type Listing struct {
-	Err  int // errno
-	Ents map[string]*Meta
+	Err   int      // errno
+	Names []string // in the folder's own order, which tar and find follow
+	Ents  map[string]*Meta
 }
 
 type ReadReq struct {

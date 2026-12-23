@@ -17,12 +17,6 @@ func ready() string {
 	return ""
 }
 
-func totalMemory() int64 {
-	var s unix.Sysinfo_t
-	unix.Sysinfo(&s)
-	return int64(s.Totalram) * int64(s.Unit)
-}
-
 func start(g guestConfig, console io.Writer) (*exec.Cmd, error) {
 	type m = map[string]any
 	b, err := json.Marshal(m{

@@ -77,6 +77,7 @@ done
 echo "warn" >&2
 cat "$2/given" >copied; rm gone; mkdir -p made/deep; ln -s ../copied made/link
 sha256sum "$2/outside.log" | cut -d' ' -f1
+ls -U /usr/bin # what tar and find follow
 exit 7`
 
 // A command that knows nothing of moving is moved twice while it holds a file outside its

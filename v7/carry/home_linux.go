@@ -142,7 +142,12 @@ func (h *Home) meta(p string) (*Meta, error) {
 
 func (a *homeAPI) List(d string, l *Listing) error {
 	l.Ents = map[string]*Meta{}
-	es, err := os.ReadDir(d)
+	var ns []string
+	f, err := os.Open(d)
+	if err == nil {
+		ns, err = f.Readdirnames(-1)
+		f.Close()
+	}
 	if err != nil {
 		var no syscall.Errno
 		if !errors.As(err, &no) {
@@ -151,9 +156,9 @@ func (a *homeAPI) List(d string, l *Listing) error {
 		l.Err = int(no)
 		return nil
 	}
-	for _, e := range es {
-		if m, err := a.h.meta(filepath.Join(d, e.Name())); err == nil {
-			l.Ents[e.Name()] = m
+	for _, n := range ns {
+		if m, err := a.h.meta(filepath.Join(d, n)); err == nil {
+			l.Names, l.Ents[n] = append(l.Names, n), m
 		}
 	}
 	return nil

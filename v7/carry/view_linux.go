@@ -153,8 +153,9 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	if l.Err != 0 {
 		return nil, syscall.Errno(l.Err)
 	}
-	es := make([]fuse.DirEntry, 0, len(l.Ents))
-	for k, m := range l.Ents {
+	es := make([]fuse.DirEntry, 0, len(l.Names))
+	for _, k := range l.Names {
+		m := l.Ents[k]
 		es = append(es, fuse.DirEntry{Name: k, Mode: m.Mode & syscall.S_IFMT, Ino: m.Ino})
 	}
 	return fs.NewListDirStream(es), 0
