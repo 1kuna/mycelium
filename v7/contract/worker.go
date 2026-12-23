@@ -269,6 +269,9 @@ type AttemptReport struct {
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping        bool               `json:"stopping,omitempty"`          // the worker already initiated a stop
+	CanPause        bool               `json:"can_pause,omitempty"`         // its processors can stop and restart in place
+	CanMove         string             `json:"can_move,omitempty"`          // MoveProgram, MoveSaves, or "" when stopping it loses its work
+	StaysWhy        string             `json:"stays_why,omitempty"`         // why CanMove is ""
 	RunBeforeReport time.Duration      `json:"run_before_report,omitempty"` // elapsed on the worker clock at check-in
 	Started         bool               `json:"started"`                     // the command itself began; the queue reads StartedAt
 	StartedAt       *time.Time         `json:"started_at,omitempty"`        // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
@@ -802,8 +805,10 @@ type DirectiveAction string
 
 const (
 	ActStart   DirectiveAction = "start"
-	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate with Grace
-	ActKill    DirectiveAction = "kill"    // now, any tier (memory R4 or cancel after grace)
+	ActStop    DirectiveAction = "stop"  // save and exit when Save, else terminate with Grace
+	ActKill    DirectiveAction = "kill"  // now, any tier (memory R4 or cancel after grace)
+	ActPause   DirectiveAction = "pause" // stop its processors in place; repeated until the worker reports it frozen
+	ActResume  DirectiveAction = "resume"
 	ActRelease DirectiveAction = "release" // queue accepted the result; clean up and forget
 )
 
@@ -882,6 +887,7 @@ type Launch struct {
 	Outputs          map[string]string        `json:"outputs,omitempty"`
 	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
 	Resumable        bool                     `json:"resumable"`
+	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine may save it whole (Spec.SavesWhole)
 	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
 	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
 	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet

@@ -70,8 +70,11 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
-	killing         bool // a stop has an outstanding drain
-	background      bool // the owner is at this machine: the tree yields to them
+	stays           string        // why its last save failed for good: it can't leave this machine
+	pausedAt        time.Time     // zero while it runs
+	paused          time.Duration // before pausedAt
+	killing         bool          // a stop has an outstanding drain
+	background      bool          // the owner is at this machine: the tree yields to them
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
@@ -109,6 +112,7 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r.CanPause, r.CanMove, r.StaysWhy = a.leaving()
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -147,6 +151,72 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+func (a *attempt) pausedFor(now time.Time) time.Duration {
+	if a.pausedAt.IsZero() {
+		return a.paused
+	}
+	return a.paused + now.Sub(a.pausedAt)
+}
+
+// moves reports a job that runs whole in a guest, which can freeze it.
+func (a *attempt) moves() bool {
+	p, ok := a.proc.(interface{ Moves() bool })
+	return ok && p.Moves()
+}
+
+// keeps reports an attempt that may leave a save behind.
+func (a *attempt) keeps() bool { return a.launch.Resumable || a.launch.SavesWhole }
+
+// leaving says what this attempt can do about giving up its room, and if its work can't
+// leave, why.
+func (a *attempt) leaving() (pause bool, move, why string) {
+	if !a.live() {
+		return false, "", ""
+	}
+	pause = a.stop == nil && !a.xpu && canPause
+	switch {
+	case a.stays != "":
+		return pause, "", a.stays
+	case a.moves():
+		return pause, contract.MoveProgram, ""
+	case a.launch.Resumable:
+		return pause, contract.MoveSaves, ""
+	case len(a.launch.Devices) != 0:
+		return pause, "", "a program on a GPU can't be frozen whole, and it keeps no saves"
+	}
+	return pause, "", "it runs directly on this machine and keeps no saves"
+}
+
+// pauseLocked stops or restarts an attempt's processors where it is.
+func (w *worker) pauseLocked(a *attempt, on bool) {
+	if can, _, _ := a.leaving(); !can || on == (a.phase == contract.PhaseFrozen) || on && a.phase != contract.PhaseRunning {
+		return
+	}
+	if !on {
+		w.thawLocked(a)
+		a.phase = contract.PhaseRunning
+		return
+	}
+	if err := a.proc.Freeze(); err != nil {
+		log.Printf("worker: %v: pause: %v", a.ref, err)
+		if err := a.proc.Thaw(a.background); err != nil {
+			log.Printf("worker: %v: resume: %v", a.ref, err)
+		}
+		return
+	}
+	a.phase, a.pausedAt = contract.PhaseFrozen, w.clock.Now()
+}
+
+func (w *worker) thawLocked(a *attempt) {
+	if a.pausedAt.IsZero() {
+		return
+	}
+	if err := a.proc.Thaw(a.background); err != nil {
+		log.Printf("worker: %v: resume: %v", a.ref, err)
+	}
+	a.paused, a.pausedAt = a.pausedFor(w.clock.Now()), time.Time{}
 }
 
 // tree is the process tree whose memory a probe charges to the attempt: its
@@ -605,7 +675,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	var staged uint64
 	var findings []error
-	if l.Resumable {
+	if a.keeps() {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
@@ -706,6 +776,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
+			Lent:           l.Resume != nil && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
 			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
@@ -768,7 +839,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 	}
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
+		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
 		}
 	}
@@ -780,6 +851,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
 		Dirs:            a.dirs,
+		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
 		Env:             attemptEnv(act, st.Env),
@@ -801,6 +873,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+	}
+	if l.SavesWhole {
+		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
 	// before any payload has had a chance to change its files or environment.
@@ -1325,7 +1400,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 // beside it, and applies the job's own wall time. It returns false at
 // worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
-	if a.launch.Resumable {
+	if a.keeps() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
 			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}
@@ -1350,6 +1425,14 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
+			if still := a.pausedFor(w.clock.Now()); still > 0 { // a pause isn't the job's own time
+				a.wall, a.paused = w.clock.After(still), 0
+				if !a.pausedAt.IsZero() {
+					a.pausedAt = w.clock.Now()
+				}
+				w.mu.Unlock()
+				continue
+			}
 			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
 			w.mu.Unlock()
 		case <-w.ctx.Done():
@@ -1643,6 +1726,14 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		cached = cached && adopted
 	}
 	return out, cached, nil, nil
+}
+
+func collects(l *contract.Launch) []string {
+	names := slices.Collect(maps.Keys(l.Outputs))
+	for _, k := range l.KeepOnFailure {
+		names = append(names, filepath.ToSlash(k.Path))
+	}
+	return names
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath

@@ -1,0 +1,85 @@
+//go:build !windows
+
+package dev
+
+import (
+	"context"
+	"log"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+
+	"mycelium/v7/body"
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/follow"
+	"mycelium/v7/runtime"
+)
+
+// lend makes this worker part of package follow: a Linux machine serves its
+// tools and environments, and a Mac runs Linux jobs with
+// another machine's.
+func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober) (contract.Runner, contract.Environments, contract.Prober) {
+	n := cfg.Node
+	api, ok := cfg.API.(interface {
+		Call(ctx context.Context, method, path string, in, out any) error
+	})
+	if !ok || n.Personal {
+		return r, cache, p
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return r, cache, p
+	}
+	state := filepath.Join(n.StateRoot, "follow")
+	switch goruntime.GOOS {
+	case "linux":
+		home, _ := os.UserHomeDir()
+		hidden, credentials := hiddenPaths(home, n)
+		environments := filepath.Join(n.CacheRoot, "environments")
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow")}
+		open := append(append([]string{environments}, n.ReadRoots...), n.ExecRoots...)
+		go func() {
+			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: cache, Version: cfg.Version,
+				Hidden: append(append(credentials, env.ProjectWheelCache(environments)), outside(hidden, environments)...),
+				Report: func(ctx context.Context, b contract.Body) error {
+					if err := l.Own(ctx, b); err != nil {
+						log.Printf("worker: jobs frozen elsewhere can't be woken here: %v", err)
+					}
+					return api.Call(ctx, "POST", "/api/bodies", b, nil)
+				}})
+			if err != nil && ctx.Err() == nil {
+				log.Printf("worker: its tools are not lent: %v", err)
+			}
+		}()
+		if native, ok := r.(*runtime.Runner); ok && body.CanGuest(state) == "" {
+			l.Exe = exe
+			return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, &follow.Waker{Prober: p, Lane: l}
+		}
+	case "darwin":
+		native, ok := r.(*runtime.Runner)
+		environments, ok2 := cache.(*env.Cache)
+		if !ok || !ok2 {
+			return r, cache, p
+		}
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
+		l.Start(ctx)
+		// The same machine runs Intel programs too, translated.
+		intel := &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Exe: exe, Call: api.Call}
+		intel.Start(ctx)
+		lanes := follow.Lanes{l, intel}
+		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
+	}
+	return r, cache, p
+}
+
+// outside drops hidden folders that hold open: what is lent on purpose
+// stays lent.
+func outside(hidden []string, open string) (out []string) {
+	for _, h := range hidden {
+		if !body.Under(open, h) {
+			out = append(out, h)
+		}
+	}
+	return
+}

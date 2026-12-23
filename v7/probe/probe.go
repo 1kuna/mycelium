@@ -337,3 +337,12 @@ func (p *pauses) usual() time.Duration {
 	slices.Sort(s)
 	return s[len(s)*9/10]
 }
+
+// CPUTicks is the machine's CPU time so far, busy and in all, in its own unit.
+func CPUTicks() (busy, total uint64, err error) { return readCPU() }
+
+// FreeRAM is memory no program holds, and the machine's memory in all.
+func FreeRAM() (free, total uint64, err error) {
+	p, err := hostMemory()
+	return p.FreeBytes, p.CapacityBytes, err
+}

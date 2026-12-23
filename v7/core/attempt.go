@@ -35,10 +35,15 @@ func yieldedTo(a *store.Attempt) string {
 	return ""
 }
 
-// carriesTo is where an attempt that was moved away meant its work to carry on.
+// carriesTo is where an attempt that was moved away meant its work to carry on. A grant
+// taken back before it was delivered never got there, so that is still where it is going.
 func carriesTo(a *store.Attempt) string {
-	if a.Outcome == contract.OutcomePlanned && a.Stop != nil {
+	switch {
+	case a.Outcome != contract.OutcomePlanned:
+	case a.Stop != nil:
 		return a.Stop.To
+	case a.Unsent && a.Carried:
+		return a.Machine
 	}
 	return ""
 }
@@ -279,6 +284,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
+		if m := w.machine(a.Machine); laneFrom(m, a.Target) {
+			// Nothing built it ahead of the grant, where failures are paced.
+			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
+				Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case qualificationRefusal:
 		j.Cause = cause
@@ -315,6 +325,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		recordLoss(j)
+		if cause != nil && cause.Operation == "follow" {
+			// Its guest failed, not the machine. Nothing reports that mended,
+			// so without a pause the only route would fail again every second.
+			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
+				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
@@ -339,6 +355,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+detail)
 	}
+}
+
+func laneFrom(m *store.Machine, t contract.ExecutionTarget) bool {
+	lane, ok := m.Inventory.Lane(t)
+	return ok && lane.From != ""
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
@@ -565,6 +586,10 @@ func causeText(c *contract.Cause) string {
 	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
 }
 
+func (w *txn) dropSave(c *store.Checkpoint) {
+	w.drop = append(w.drop, append(refs(c.Files), c.Marker)...)
+}
+
 // requeue returns a job to the queue. A piece of a paused fan-out returns
 // paused under its parent's pause, so no piece runs until the parent
 // resumes.
@@ -590,7 +615,9 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)
 	}
-	if j.Checkpoint != nil {
+	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
+		w.dropSave(j.Checkpoint)
+	} else if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {

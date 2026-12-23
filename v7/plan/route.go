@@ -1068,6 +1068,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "too little memory"
 	case v.MinCPUCores > inv.LogicalCPUs:
 		return "too few cores"
+	case jv.Frozen && !slices.Contains(lane.Sandbox, contract.SandboxGuest):
+		return "it was frozen in a guest, and this machine has none"
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox"
 	}

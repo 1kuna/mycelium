@@ -628,6 +628,78 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Run Linux jobs on Macs
+
+A Mac worker runs ARM Linux CPU jobs in a small Linux guest, one per job, with
+the tools, prepared environments and system files of an ARM Linux worker (the
+donor). The Mac needs nothing installed. `myce status` shows these jobs like
+any others.
+
+Give the donor the guest kernel once, then restart its worker. Build it from
+Linux 6.12 with [this configuration](../deploy/guest-kernel.config) and
+`make Image`:
+
+```sh
+install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
+```
+
+Macs fetch the kernel from the donor and find a new donor by themselves. To
+turn this off, move that file away and restart the donor's worker.
+
+A Mac also runs Intel Linux CPU jobs when an Intel Linux worker is attached to
+lend its files. Guests still start from the ARM donor's kernel, and Apple's
+Rosetta, which must be installed on the Mac, translates the programs.
+
+- Before a job starts, its whole environment is on the Mac, and so is whatever
+  jobs of its kind used elsewhere. A first job of a new kind may still fetch a
+  few system files while it runs.
+- Translated programs have AVX2 but not AVX-512. Rounding in NumPy and SciPy
+  matches an Intel Haswell because the lane sets `OPENBLAS_CORETYPE=Haswell`
+  unless the job sets it. Results still differ where they depend on the
+  processor model, as they do between two Intel machines.
+- A translated program ends at once if it asks for an impossible amount of
+  memory, and may end when signals arrive inside signal handlers.
+- Not run this way: GPU jobs, sidecars, extensions, unsandboxed jobs and
+  production.
+- The donor lends its system folders, its environments and the folders its
+  policy opens to jobs. Files their owner closed to others and credentials
+  stay there.
+- A job that still needs a file waits while its donor restarts. When the donor
+  stays away longer than the job has run (at least a minute), the attempt ends
+  with `donor_lost` and runs again.
+- The job's folders are on a scratch disk that disappears with the guest. Only
+  declared outputs, `keep_on_failure` files and checkpoints come back.
+
+#### Move jobs while they run
+
+With two more files on the donor, a job can leave a Mac without starting over.
+The queue freezes the whole program, with its memory and files, and it carries
+on in the same kind of guest on another Mac or on the donor. This happens when
+the machine is turned off with `--stop`, or when the planner needs its room for
+work that can't run elsewhere. The program needs no change. The planner can
+also pause a job in its guest and let it run on in place.
+
+Build `criu.cpio` with [this script](../deploy/guest-freezer.sh). Take
+`firecracker` 1.19 for ARM Linux from its
+[releases](https://github.com/firecracker-microvm/firecracker/releases). The
+donor's worker account needs access to `/dev/kvm`. Then restart the worker:
+
+```sh
+install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
+install -m 755 firecracker STATE_ROOT/follow/firecracker
+```
+
+- A job stays where it is when it uses the network, `io_uring` or a GPU, is an
+  Intel program on a Mac, or leaves processes running in the background. If a freeze fails, the job runs
+  on and the queue doesn't ask again.
+- A save holds the program's memory, its environment variables and the files it
+  opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are never
+  saved this way. Mark private work with one of those.
+- The queue keeps only the newest save. The next hourly sweep deletes it after
+  the job ends.
+- If a save can't be used, the job starts from the beginning. If no machine can
+  run it, `myce status` names what it waits for.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

@@ -87,7 +87,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	lane, _ := m.v.Inventory.Lane(v.Target)
-	r.trial = (v.Form != nil && v.Form.Check || lane.From != "") && !est.Shown
+	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
 	r.host = v.Exclusive && v.Cards == 0
@@ -362,6 +362,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "it cannot protect a read-only npm cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
+	case j.Frozen && !slices.Contains(lane.Sandbox, contract.SandboxGuest):
+		return "it was frozen in a guest, and this machine has none", ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
 	case slices.Contains(j.Excluded, m.ID):

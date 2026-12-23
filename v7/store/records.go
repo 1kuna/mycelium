@@ -39,7 +39,7 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	CarryTo         string    `json:"-"` // where its last attempt meant it to carry on, until the next grant
+	CarryTo         string    `json:"-"` // where its last attempt meant it to carry on, until a grant is delivered
 	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
@@ -122,9 +122,15 @@ type Checkpoint struct {
 	Marker      contract.FileRef         `json:"marker"`
 	Target      contract.ExecutionTarget `json:"target"`
 	SaveSeconds float64                  `json:"save_seconds,omitempty"`
+	Program     bool                     `json:"program,omitempty"` // contract.ProgramCheckpoint, kept where Files is not
 	Attempt     int                      `json:"attempt"`
 	Machine     string                   `json:"machine,omitempty"`
 	At          time.Time                `json:"at"`
+}
+
+// Whole reports a save that is the whole program rather than what it kept.
+func (c *Checkpoint) Whole() bool {
+	return c != nil && c.Program
 }
 
 // AppProgress is an attempt's newest application progress report, kept in
@@ -189,6 +195,11 @@ type Attempt struct {
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
 	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
 	Stop              *StopOrder                   `json:"stop,omitempty"`
+	Pause             *string                      `json:"pause,omitempty"` // the job it is paused for, "" for pressure; nil: it runs
+	CanPause          bool                         `json:"can_pause,omitempty"`
+	CanMove           string                       `json:"can_move,omitempty"`
+	StaysWhy          string                       `json:"stays_why,omitempty"`
+	Carried           bool                         `json:"carried,omitempty"`   // granted where the last stop meant the work to carry on
 	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
@@ -227,8 +238,8 @@ type StopOrder struct {
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
 	For          string             `json:"for,omitempty"`
-	To           string             `json:"to,omitempty"` // the machine it is meant to carry on at
 	Kill         bool               `json:"kill,omitempty"`
+	To           string             `json:"to,omitempty"`             // the machine it is meant to carry on at
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }
 
@@ -528,6 +539,20 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
 	return err
 }
+
+// DropFiles lets the next retention pass remove refs that nothing holds,
+// however recently they were named.
+func (t *Tx) DropFiles(refs ...contract.FileRef) error {
+	for _, r := range refs {
+		if err := t.Put(Files, r.SHA256, File{FileRef: r, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Dropped is when a file nobody will want again was last seen.
+var Dropped = time.Unix(0, 1).UTC()
 
 // Ledger appends job's entry e. A row keeps only what the queue records;
 // the sequence is the row number, and a reply derives the rest.

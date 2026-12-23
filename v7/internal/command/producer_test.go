@@ -57,6 +57,8 @@ func TestCommandProducers(t *testing.T) {
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
 		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects, contract.RouteLeaving,
+		// Which computers are attached is soft state in memory too.
+		contract.RouteBody, contract.RouteBodies, contract.RouteBodyGone, contract.RouteDonor,
 		// Chunk lists are cut from stored bytes, by the store and by peers.
 		contract.RouteBlobChunks, contract.RouteBlobChunks,
 		// Attaching stores keys as settings and detaching leaves for the

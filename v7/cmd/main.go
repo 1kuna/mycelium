@@ -23,13 +23,16 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/body"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
+	"mycelium/v7/follow"
 	"mycelium/v7/install"
+	"mycelium/v7/one"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -39,6 +42,12 @@ import (
 var version = "dev"
 
 func main() {
+	one.Reexec()
+	body.Reexec()
+	if body.IsGuest() {
+		one.Guest()
+		return
+	}
 	cli.Version, dev.Version, install.Version = version, version, version
 	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -109,6 +118,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == follow.Command:
+			return follow.Main(args[1:])
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):

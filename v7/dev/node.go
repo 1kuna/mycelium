@@ -608,9 +608,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			}
 		}
 	}
+	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober)
 	wc := worker.Config{
-		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Disposable: cfg.disposable,
-		Envs:     cache,
+		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
+		Envs:     environ,
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {

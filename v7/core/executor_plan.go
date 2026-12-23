@@ -753,6 +753,10 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		step := jobStep{tx: t, v: t.Batch().View(), now: w.now, f: f}
 		return false, step.see(w.see[n])
 	}
+	n -= len(w.see)
+	if n < len(w.drop) {
+		return false, dropFile(t, w.drop[n], f.Clock)
+	}
 	c.After = paged.Key{}
 	return true, nil
 }

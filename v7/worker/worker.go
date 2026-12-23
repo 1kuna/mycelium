@@ -514,7 +514,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
 			if ctx.Err() == nil {
@@ -1518,7 +1518,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	read := make([]attemptFiles, len(live))
 	for i, a := range live {
 		read[i].progress = readProgress(a.dirs, w.clock.Now())
-		if a.launch.Resumable {
+		if a.keeps() {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}
@@ -1943,7 +1943,7 @@ func (w *worker) answerTools(names []string) {
 }
 
 type laneToolProbe interface {
-	// A lane may be absent if the guest did not answer.
+	// Keys are "os/arch". A lane may be absent if the guest did not answer.
 	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
 }
 
@@ -1978,7 +1978,7 @@ func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req e
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		tools, checked := found[l.Kind.OS]
+		tools, checked := found[l.Kind.OS+"/"+l.Kind.Arch]
 		if l.ToolProbeFailed == checked {
 			l.ToolProbeFailed = !checked
 			changed = true
@@ -2042,6 +2042,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		case contract.ActStop:
 			if a != nil {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
+			}
+		case contract.ActPause, contract.ActResume:
+			if a != nil {
+				w.pauseLocked(a, d.Action == contract.ActPause)
 			}
 		case contract.ActKill:
 			if a == nil {

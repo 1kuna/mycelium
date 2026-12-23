@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -97,6 +99,17 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		w.killTreeLocked(a)
 		return
 	}
+	w.thawLocked(a) // a paused tree can't act on a signal
+	mine := a.stop
+	if r.save {
+		a.stays = ""
+		os.Remove(filepath.Join(a.dirs.Checkpoint, contract.CheckpointRefused))
+		if a.moves() {
+			if err := os.WriteFile(filepath.Join(a.dirs.Checkpoint, contract.CheckpointWanted), nil, 0o600); err != nil {
+				log.Printf("worker: %v: ask for a save: %v", a.ref, err)
+			}
+		}
+	}
 	if err := a.proc.Terminate(); err != nil {
 		log.Printf("worker: %v: terminate: %v", a.ref, err)
 	}
@@ -112,6 +125,11 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 			if a.launch.SaveTime > 0 {
 				grace = 2 * a.launch.SaveTime
 			}
+		}
+		if a.moves() && r.cause != contract.StopMemory {
+			// What a frozen program saves is its memory now, so its last save
+			// says nothing of this one. It answers by itself: saved or refused.
+			grace = max(grace, contract.FirstSaveGrace)
 		}
 		if a.launch.CheckpointGrace > 0 {
 			saveCap = now.Add(a.launch.CheckpointGrace)
@@ -134,7 +152,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 			select {
 			case <-due:
 				w.mu.Lock()
-				if !a.live() || a.killing {
+				if !a.live() || a.killing || a.stop != mine {
 					w.mu.Unlock()
 					return
 				}
@@ -176,6 +194,23 @@ func (w *worker) watchSaving(a *attempt) {
 		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
 		w.mu.Lock()
 		if !a.live() || a.killing || a.phase != contract.PhaseSaving {
+			w.mu.Unlock()
+			return
+		}
+		if why, refused := saveRefused(a.dirs.Checkpoint); refused {
+			a.stays = why
+			switch a.stop.cause {
+			case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+				w.killTreeLocked(a)
+			default:
+				if a.stop.wall {
+					w.killTreeLocked(a)
+					break
+				}
+				log.Printf("worker: %v: stays here: %s", a.ref, why)
+				a.stop, a.phase, a.saveAdvancedAt = nil, contract.PhaseRunning, time.Time{}
+				w.poke()
+			}
 			w.mu.Unlock()
 			return
 		}
@@ -252,6 +287,9 @@ func (w *worker) ownerRule(s contract.Sample) {
 			continue
 		}
 		a.background = here
+		if !a.pausedAt.IsZero() {
+			continue
+		}
 		if err := a.proc.Thaw(here); err != nil {
 			log.Printf("worker: %v: priority: %v", a.ref, err)
 		}
@@ -270,7 +308,7 @@ func (w *worker) watchOff(ctx context.Context) {
 		w.off = true
 		for _, a := range w.attempts {
 			r := stopReq{cause: contract.StopLeave, kill: !first}
-			if r.save = first && a.launch.Resumable; !r.save {
+			if r.save = first && (a.launch.Resumable || a.moves()); !r.save {
 				r.grace = w.period // time to exit after SIGTERM
 			}
 			w.haltLocked(a, r)
