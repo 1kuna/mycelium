@@ -236,7 +236,7 @@ func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64,
 	var cuda bool
 	var readErr error
 	for _, d := range devs {
-		cuda = cuda || d.Platform == "cuda" && !d.Unified
+		cuda = cuda || d.Platform == "cuda" && !d.Unified && d.Fault == ""
 		if d.Platform == "xpu" && d.Fault == "" {
 			total, used, err := xeMemory(d.Identity)
 			if err != nil {

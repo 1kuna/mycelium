@@ -341,7 +341,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			for _, key := range entry.staging {
 				keys[key] = true
 				if needsInputs(j.State) {
-					recordRecipeTier(next.tiers, key, contract.JobTier(j.Spec.Class, j.Priority))
+					recordRecipeTier(next.tiers, key, contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority))
 				}
 			}
 		}
@@ -536,7 +536,8 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	}, nil
 }
 
-// A released attempt can still fence the scarce host for the job it yielded to.
+// A released attempt can still fence the scarce host for the job it yielded to,
+// and knows where it meant its work to carry on.
 func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
 	j := entry.job
 	if j.PlannedStops == 0 || j.Attempt == 0 {
@@ -546,15 +547,15 @@ func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	var target string
+	var target, carry string
 	if ok {
-		target = yieldedTo(&a.Attempt)
+		target, carry = yieldedTo(&a.Attempt), carriesTo(&a.Attempt)
 	}
-	if target == j.YieldTo {
+	if target == j.YieldTo && carry == j.CarryTo {
 		return entry, nil
 	}
 	job, clone := *j, *entry
-	job.YieldTo, clone.job = target, &job
+	job.YieldTo, job.CarryTo, clone.job = target, carry, &job
 	return &clone, nil
 }
 

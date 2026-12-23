@@ -21,6 +21,8 @@ func TestPourRunsTheQueue(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
 			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+			watched := 0
+			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) { watched += len(p.Starts) }
 			r := newRig(t, e, returned)
 			w := r.station("worker")
 			w.report(t)
@@ -86,6 +88,9 @@ func TestPourRunsTheQueue(t *testing.T) {
 			round()
 			if live[out].Attempt != 2 {
 				t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
+			}
+			if watched < 5 {
+				t.Fatalf("a watcher saw %d starts, want all 5", watched)
 			}
 			for _, id := range small {
 				finish(id, contract.OutcomeAccepted)

@@ -32,13 +32,17 @@ type IdleRelease struct {
 // Each set is an alternative on the same snapshot. Pieces within one
 // set compete for room, just as they do on admission.
 type ReplicaPreviewRequest struct {
-	Sets   []Spec `json:"sets"`
-	Queued bool   `json:"queued,omitempty"`
+	Sets     []Spec   `json:"sets"`
+	Queued   bool     `json:"queued,omitempty"`
+	LoadMS   []int64  `json:"load_ms,omitempty"`  // how long each set takes from its start to serving
+	Replaces []string `json:"replaces,omitempty"` // replicas not serving yet, which leave if Best is set
 }
 
 type ReplicaPreview struct {
 	Sequence uint64           `json:"sequence"`
 	Sets     [][]ReplicaQuote `json:"sets"`
+	Best     *int             `json:"best"`              // the set to submit; null when none is better than waiting
+	Blocked  string           `json:"blocked,omitempty"` // why the nearest set can't start yet
 }
 
 type ReplicaQuote struct {
@@ -1095,8 +1099,9 @@ type MachineView struct {
 	PreparationKey   string `json:",omitempty"`
 	PreparationBytes uint64 `json:",omitempty"`
 	ID               string
-	Session          string `json:"-"`
-	Version          string // the release the machine's worker last checked in with
+	Session          string                               `json:"-"`
+	Version          string                               // the release the machine's worker last checked in with
+	LoadFailures     map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
 	Inventory        Inventory
 	Sample           Sample
 	Role             string            // node | services | interactive (MY-45, MY-62)
@@ -1173,8 +1178,9 @@ type LaunchFailure struct {
 	Version     string `json:"version,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Detail      string `json:"detail"`
-	// Until retries a fault the worker's evidence can't show as repaired.
-	Until *time.Time `json:"until,omitempty"`
+	// Until is when to try again. Failures counts the launches refused in a row.
+	Until    *time.Time `json:"until,omitempty"`
+	Failures int        `json:"failures,omitempty"`
 	// Unsupported marks an environment that can't be installed on this platform.
 	Unsupported bool `json:"unsupported,omitempty"`
 }
@@ -1183,6 +1189,23 @@ type LaunchFailure struct {
 func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
 	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
 		(f.Until == nil || now.Before(*f.Until))
+}
+
+const maxLaunchRetryDelay = 32 * EnvironmentRetryDelay
+
+// RetryAfter schedules the next try, later each time in a row it fails.
+func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
+	if !last.Recent(f.Session, f.Version, f.Fingerprint, now) {
+		last.Failures = 0
+	}
+	f.Failures = last.Failures + 1
+	until := now.Add(min(EnvironmentRetryDelay<<min(f.Failures-1, 10), maxLaunchRetryDelay))
+	f.Until = &until
+}
+
+// Recent reports whether another failure would follow this one in a row.
+func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
+	return f.Holds(session, version, fingerprint, now.Add(-maxLaunchRetryDelay))
 }
 
 type JobView struct {
@@ -1218,6 +1241,7 @@ type JobView struct {
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
 	ReplicaDrain  time.Duration `json:",omitempty"`
 	Replica       bool          // replica placement may displace only resumable work
+	Spare         bool          `json:",omitempty"` // placed after all other waiting jobs, displacing nothing
 	Allowed       []string      // project and job allow-lists, intersected; nil = any
 	Excluded      []string
 	PinHost       string
@@ -1509,6 +1533,14 @@ func JobTier(class, priority string) int {
 	default:
 		return band + 1
 	}
+}
+
+// BuildTier puts work for an added engine behind every other job's.
+func BuildTier(spare bool, class, priority string) int {
+	if spare {
+		return JobTier("experiment", "low") + 1
+	}
+	return JobTier(class, priority)
 }
 
 // A builder without live demand is released independently. A build with

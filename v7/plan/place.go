@@ -143,7 +143,7 @@ func (p *pass) place(j *job) {
 		p.start(j, b, why)
 		return
 	}
-	if p.makeRoom(j, routes, wait, only) {
+	if !j.v.Spare && p.makeRoom(j, routes, wait, only) {
 		return
 	}
 	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canChoosePreparation(preparing) {
@@ -159,7 +159,7 @@ func (p *pass) place(j *job) {
 			}
 		}
 	}
-	if p.drain != nil {
+	if p.drain != nil && !j.v.Spare {
 		p.withOpenings(func() { p.considerDrain(j, routes) })
 	}
 	if len(wait) > 0 {

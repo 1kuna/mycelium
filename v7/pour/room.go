@@ -25,7 +25,8 @@ type machine struct {
 	base   disk // before this pass's starts
 	holds  []*hold
 	claims []*claim
-	block  *contract.Reason // nothing new may start here now
+	queued map[bool]time.Duration // work waiting for it, on its GPUs or not
+	block  *contract.Reason       // nothing new may start here now
 	build  build
 	empty  int64 // RAM there would be with none of this work there
 	short  bool  // memory is at the reserve
@@ -84,7 +85,7 @@ func leaving(h *hold) bool { return h.leaves }
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, pools: map[string]*pool{}, cores: float64(v.Inventory.LogicalCPUs)}
+	m := &machine{v: v, i: i, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, cores: float64(v.Inventory.LogicalCPUs)}
 	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
 		m.cores = min(m.cores, v.Inventory.SliceCores)
 	}
@@ -195,6 +196,9 @@ func (p *pass) account(m *machine) {
 		pl.reclaim = max(0, pl.free-now)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs-unread)
+	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
+		m.idle = 1 // one core is never measured wholly free
+	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
 		for i := range o.Running {
@@ -229,6 +233,7 @@ func (p *pass) describe(m *machine, h *hold) {
 	}
 	if h.j != nil {
 		h.tier = h.j.tier
+		h.back = h.back || h.j.v.Spare // an added engine only ever borrows room
 		if r := h.j.v.Running; r != nil && r.Ref == a.Ref {
 			h.j.on = h
 		}
