@@ -3,16 +3,19 @@ package env
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 var authoredHash = regexp.MustCompile(`--hash=sha256:([a-fA-F0-9]{64})`)
@@ -28,6 +31,7 @@ type pinnedInstall struct {
 	unsized uint64 // bytes to reserve for a wheel of unknown length
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
+	expect  func(bytes uint64) error // makes room for an install of this size; nil when nothing bounds it
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -68,6 +72,12 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
 	}
+	if in.expect != nil {
+		// uv's plan names the size of each wheel, which the pins did not.
+		if err := in.expect(plan.installBytes()); err != nil && !errors.Is(err, files.ErrNoRoom) {
+			return false, err
+		}
+	}
 	wheels := cmp.Or(c.public, c)
 	wheels.mu.Lock()
 	wheels.inUse[r.Key]++ // keeps the record of which wheels this recipe used
@@ -100,6 +110,28 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 		return false, err
 	}
 	return direct("the worker could not keep a wheel this install needs")
+}
+
+// installBytes estimates the room installing p takes on this machine: for each
+// package, its largest wheel that could run here.
+func (p wheelPlan) installBytes() uint64 {
+	var archives uint64
+	for _, pkg := range p.packages {
+		var largest int64
+		for _, candidate := range wheelCandidates(pkg) {
+			artifact, _ := candidate.(map[string]any)
+			address, _ := artifact["url"].(string)
+			size, _ := artifact["size"].(int64)
+			platforms := wheelPlatforms(address)
+			if len(platforms) == 0 || slices.ContainsFunc(platforms, func(t contract.ExecutionTarget) bool {
+				return t.OS == runtime.GOOS && (t.Arch == "" || t.Arch == runtime.GOARCH)
+			}) {
+				largest = max(largest, size)
+			}
+		}
+		archives = contract.AddBytes(archives, uint64(largest))
+	}
+	return stagingForArchives(archives)
 }
 
 // readPinnedPlan parses uv's plan and drops every candidate the author's

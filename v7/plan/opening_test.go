@@ -239,7 +239,7 @@ func TestPreparedOpeningsShareOneResidualAllocation(t *testing.T) {
 	p := planChecked(t, s)
 	a, b := p.Openings[first.ID], p.Openings[second.ID]
 	if a == nil || b == nil || len(a.Devices) != 1 || len(b.Devices) != 1 || a.Devices[0] == b.Devices[0] ||
-		len(p.Starts) != 0 || len(p.Prewarm) != 0 {
+		len(p.Starts) != 0 || len(p.Builds) != 0 {
 		t.Fatalf("double promised the device or RAM: %+v", p)
 	}
 	s.Jobs[1].Opening = a
@@ -423,8 +423,8 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		if early {
 			before = nil
 		}
-		built := d.AdmitPreparation(before, "image", 2*gb)
-		if built != (pl.Prewarm[local.ID] != nil) {
+		built := d.AdmitPreparation(before, "image", 2*gb, "")
+		if built != (buildOn(pl, local.ID) != nil) {
 			t.Fatalf("case %d early=%v: builder delivery %v, plan %+v", i, early, built, pl)
 		}
 		if built {
@@ -459,7 +459,7 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 			next := NewDelivery(t0, s.Policy, local, s.Jobs)
 			next.IncludePeer(remote)
 			if built {
-				next.AdmitPreparation(before, "image", 2*gb)
+				next.AdmitPreparation(before, "image", 2*gb, "")
 			}
 			if why, _ := next.Check(st); (why == "") != (startOf(fresh, probe.ID) != nil) {
 				t.Fatalf("case %d after slot reduction: %q, fresh %+v", i, why, fresh)

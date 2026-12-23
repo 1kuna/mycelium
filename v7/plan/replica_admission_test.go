@@ -177,10 +177,10 @@ func TestReplicaPricesPreparationBeforeStarting(t *testing.T) {
 		pl := planChecked(t, s)
 		if setup == 5*time.Second {
 			if q.Ready || q.Machine != cold.ID || q.SetupUS == nil || *q.SetupUS != 5e6 ||
-				len(pl.Starts) != 0 || pl.Prewarm[cold.ID] == nil {
+				len(pl.Starts) != 0 || buildOn(pl, cold.ID) == nil {
 				t.Fatalf("15s with preparation beats 100s: %+v, starts %+v", q, pl.Starts)
 			}
-		} else if !q.Ready || q.Machine != warm.ID || len(pl.Starts) != 1 || len(pl.Prewarm) != 0 {
+		} else if !q.Ready || q.Machine != warm.ID || len(pl.Starts) != 1 || len(pl.Builds) != 0 {
 			t.Fatalf("waited without evidence at setup %v: %+v", setup, q)
 		}
 	}

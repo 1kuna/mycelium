@@ -77,9 +77,11 @@ func newDiskRoom(m *contract.MachineView) diskRoom {
 	for _, key := range m.Ready {
 		d.cached["env/"+key] = true
 	}
-	if m.PreparationKey != "" && m.PreparationBytes > 0 {
-		pending := diskDemand{}
-		pending.share("env/"+m.PreparationKey, m.PreparationBytes)
+	pending := diskDemand{}
+	for key, bytes := range m.Preparing {
+		pending.share("env/"+key, bytes)
+	}
+	if pending.shared != nil {
 		d = d.charge(pending)
 	}
 	return d
@@ -225,6 +227,37 @@ func (p *pass) reclaim(r *route) {
 		p.out.VolumeNeed[id][volume] = max(p.out.VolumeNeed[id][volume], need)
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 	}
+}
+
+// yieldDisk has less urgent builds on r's machine give up their disk when it
+// is all r's job lacks there.
+func (p *pass) yieldDisk(r *route) bool {
+	m, id := r.m, r.m.v.ID
+	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked {
+		return false
+	}
+	roomy := *r
+	roomy.block = nil
+	if p.fitRoute(&roomy); !roomy.fits || roomy.fence != nil {
+		return false
+	}
+	key, ok := m.v.YieldForDisk(r.j.rank.tier, p.s.BuildTiers, func(freed map[string]uint64) bool {
+		on := m.volumes
+		on.space = maps.Clone(on.space)
+		for volume, bytes := range freed {
+			v := on.space[volume]
+			v.committed -= min(v.committed, bytes)
+			on.space[volume] = v
+		}
+		return on.fits(r.writes, false)
+	})
+	if ok {
+		if p.out.Yields == nil {
+			p.out.Yields = map[string]string{}
+		}
+		p.out.Yields[id] = key
+	}
+	return ok
 }
 
 // withDiskRoom prices a disk-only change using the same incremental

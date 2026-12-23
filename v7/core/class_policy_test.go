@@ -193,7 +193,7 @@ func testStagingWithdrawal(t *testing.T, r *rig, parity bool) {
 	s.Files = contract.FileManifest{"source": ref(1)}
 	r.blobs.add(ref(1))
 	job := r.queue(t, s)
-	if p := replan(); p.Prewarm[w.Machine] == nil || p.Prefetch[w.Machine] != job.ID {
+	if p := replan(); buildOn(p, w.Machine) == nil || p.Prefetch[w.Machine] != job.ID {
 		t.Fatalf("missing preparation and prefetch in the original plan: %+v", p)
 	}
 
@@ -241,7 +241,7 @@ func testStagingWithdrawal(t *testing.T, r *rig, parity bool) {
 			if got := check(); got.Recipe != nil || got.Details != nil || got.PrepareKey != "" || got.Prefetch != "" || len(got.Offers) != 0 {
 				t.Fatalf("staging on a withdrawn route: %+v", got)
 			}
-			if p := replan(); p.Prewarm[w.Machine] != nil || p.Prefetch[w.Machine] != "" {
+			if p := replan(); buildOn(p, w.Machine) != nil || p.Prefetch[w.Machine] != "" {
 				t.Fatalf("new plan stages on a withdrawn route: %+v", p)
 			}
 		}
