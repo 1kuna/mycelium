@@ -5,7 +5,7 @@ job and it runs on whichever of your machines is free and has the right hardware
 
 ## Quick start
 
-Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.25.6+ on macOS or
+Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
 Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
 
 ```sh

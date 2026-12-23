@@ -127,7 +127,7 @@ esac
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
-                '#!/bin/sh\nif [ "$1" = env ]; then echo go1.25.6; '
+                '#!/bin/sh\nif [ "$1" = env ]; then echo go1.26.7; '
                 'else printf "%s\\n" "$*" > go-args; fi\n')
             (root / 'go').chmod(0o755)
             (root / 'scripts').mkdir()

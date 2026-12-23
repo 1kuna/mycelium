@@ -1,6 +1,6 @@
 module mycelium
 
-go 1.26.12
+go 1.26.7
 
 require (
 	github.com/Microsoft/go-winio v0.6.2

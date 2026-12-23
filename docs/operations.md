@@ -84,7 +84,7 @@ holds before enabling lending.
   matching development headers (on Ubuntu and Debian, `python3-dev` for the
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
-- **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
+- **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
 
 ### 2. Install the hub
 
@@ -140,6 +140,27 @@ and rerun it. Existing installations keep their saved settings.
 It reads the hub's address and token from the queue installed beside it.
 
 ### 4. Add each other machine
+
+**Attach with a code.** With `myce` on the new Mac or Linux machine, run this there:
+
+```sh
+./myce attach
+```
+
+It finds the queue on the local network (elsewhere, pass
+`--queue HTTPS_JOINING_ORIGIN`), prints `myce attach CODE`, and waits. Run that
+line on the hub or a machine that has joined, and answer yes. The approval is the
+trust decision: an attached machine is a full member with its own credential, and
+the fleet token never leaves the hub. Neither side needs a signed release.
+`--storage-gb` sets how much disk it lends, and `--here` lends it only while the
+command runs. On Linux, jobs that bring Python packages need
+[bubblewrap](native-isolation.md).
+
+To take it back, run `./myce uninstall --role worker` on it. It finishes or moves
+its jobs and hands over any file that only it holds. For a machine that is gone or
+that you no longer trust, run `myce detach NAME` on the hub: its credential stops
+working and its jobs run elsewhere. Without `--now`, detach waits until
+files only that machine holds have been copied.
 
 **Option A: one pasted line.** On the hub, or any machine that has joined, run:
 

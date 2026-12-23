@@ -38,7 +38,7 @@ Before merging, run the [quick gate and merge checks](#local-merge-proof).
 
 ## Laptop test gates
 
-With Go 1.25.6+, a C compiler, Python 3 and Python 3.11 for client checks:
+With Go 1.26.7+, a C compiler, Python 3 and Python 3.11 for client checks:
 
 ```sh
 ./scripts/gate.sh quick
