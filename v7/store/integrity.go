@@ -218,7 +218,7 @@ func addChecksums(tx *sql.Tx) error {
 // lockDatabase makes this process the queue's only owner until it exits.
 // The lock is a file of its own: closing any descriptor of the database
 // would drop SQLite's own locks on it.
-func lockDatabase(path string) (*os.File, error) {
+func lockDatabase(path string) (*databaseLock, error) {
 	real, err := filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
 		real = path
@@ -236,5 +236,9 @@ func lockDatabase(path string) (*os.File, error) {
 		}
 		return nil, err
 	}
-	return lock, nil
+	return &databaseLock{lock}, nil
 }
+
+type databaseLock struct{ f *os.File }
+
+func (l *databaseLock) Close() error { return errors.Join(localfs.Unlock(l.f), l.f.Close()) }

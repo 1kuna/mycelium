@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -136,7 +135,7 @@ type DB struct {
 	clock contract.Clock
 	role  databaseRole
 	seed  *seedFile
-	lock  *os.File // held until Close: one process owns a standalone queue
+	lock  *databaseLock // held until Close: one process owns a standalone queue
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
