@@ -21,7 +21,7 @@ const slotName = "mycelium-test-slot"
 // owns the exclusive slot and supplies its own Go parallelism.
 func Main(m *testing.M) int {
 	if os.Getenv("GATE_DARWIN_TEST_SLOT") == "held" || os.Getenv("CI") == "true" {
-		return m.Run()
+		return Run(m)
 	}
 	runtime.GOMAXPROCS(1)
 	flag.Parse()
@@ -34,7 +34,7 @@ func Main(m *testing.M) int {
 	}
 	defer closeSlots(files)
 	suiteSlots = files
-	return m.Run()
+	return Run(m)
 }
 
 func openSlots(focused bool) ([]*os.File, error) {
@@ -118,15 +118,6 @@ func lockSlot(path string, mode int, nonblocking bool) (*os.File, error) {
 		}
 	}
 	return file, nil
-}
-
-func flock(fd, mode int) error {
-	for {
-		err := unix.Flock(fd, mode)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
 }
 
 func inheritedSlots(path, value string) ([]*os.File, error) {

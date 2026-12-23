@@ -76,6 +76,13 @@ The release gate uses its own Go parallelism. Replay and crash fixtures
 inherit their parent's locks. A dedicated CI runner with `CI=true` uses the
 regular Go scheduler and package parallelism.
 
+Go tests on macOS and Linux keep their temporary files in one locked folder
+per process, `$TMPDIR/myce-test-UID/N`, removed on exit. The next run clears
+folders whose process was killed and detaches any build volume still mounted
+there. On macOS it also clears `go-build` folders left by a killed Go command.
+A new package whose tests write files needs the same `TestMain` as its
+neighbours.
+
 ### Lima gates VM disk
 
 For a native Linux gate in a checkout inside a running Lima VZ guest:
