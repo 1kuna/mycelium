@@ -50,6 +50,7 @@ type Options struct {
 	NotifyAllow     []string    // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
 	QueueBackup     func() contract.QueueBackupHealth
+	FileCopies      func() contract.FileCopiesHealth
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It

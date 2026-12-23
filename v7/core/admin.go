@@ -424,6 +424,23 @@ func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	return refs, err
 }
 
+// LiveCheckpoints are the files unfinished jobs would resume from.
+func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []contract.FileRef
+	for _, j := range q.jobs {
+		if c := j.Checkpoint; c != nil && !j.State.Terminal() {
+			out = append(append(out, refs(c.Files)...), c.Marker)
+		}
+	}
+	return out, nil
+}
+
+// ReclaimPending is always false here: a condemned file keeps its index row
+// until its bytes are gone.
+func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
+
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
 // A submit, result or checkpoint that saw a condemned file retries.

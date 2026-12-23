@@ -1136,6 +1136,14 @@ type LaunchFailure struct {
 	Detail      string `json:"detail"`
 	// Until retries a fault the worker's evidence can't show as repaired.
 	Until *time.Time `json:"until,omitempty"`
+	// Unsupported marks an environment that can't be installed on this platform.
+	Unsupported bool `json:"unsupported,omitempty"`
+}
+
+// Holds reports whether a machine still shows the evidence the launch failed against.
+func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
+	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
+		(f.Until == nil || now.Before(*f.Until))
 }
 
 type JobView struct {

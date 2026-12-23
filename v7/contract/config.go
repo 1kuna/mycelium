@@ -16,7 +16,7 @@ type NodeConfig struct {
 	Hidden        []string      `json:"hidden_credentials,omitempty"` // credential paths an earlier installation used, hidden from jobs
 	StateRoot     string        `json:"state_root"`                   // the queue claims its root with .myce-format = "v7"
 	CacheRoot     string        `json:"cache_root"`
-	NASRoot       string        `json:"nas_root,omitempty"`     // checkpoint mirror and shared inputs
+	NASRoot       string        `json:"nas_root,omitempty"`     // shared inputs
 	Role          string        `json:"role,omitempty"`         // node | services | interactive
 	StorageRole   string        `json:"storage_role,omitempty"` // storage eligibility and worker file lifetime
 	Personal      bool          `json:"personal,omitempty"`
