@@ -1879,7 +1879,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				case "ram-first":
 					want = "RAM is short"
 				case "ineligible-first":
-					want = "no variant"
+					want = "can't run linux/amd64/cpu"
 				}
 				if last.Attempt != 1 || !strings.Contains(last.Reason, want) {
 					t.Fatalf("withdrawal lost %q: %+v", want, last)
@@ -3083,7 +3083,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	}
 }
 
-func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
+func TestIsolatedModelLoadUsesWorkerDiskEvidence(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
 	e := newEnv(t)
@@ -3106,17 +3106,21 @@ func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	loadable := func() error {
+		variants, _ := e.cfg.Variants(contract.Spec{}, nil)
+		return e.q.checkLoadable(spec("model"), variants)
+	}
 	report()
-	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("cold")}); err == nil || !strings.Contains(err.Error(), "storage reservation too small") {
+	if err := loadable(); err == nil || !strings.Contains(err.Error(), "storage reservation too small") {
 		t.Fatalf("cold image requires 12 GiB: %v", err)
 	}
 	c.Ready = []string{"isolated"}
 	report()
-	e.submit(spec("cached"))
+	must(t, loadable())
 	c.Ready = nil
 	c.BuildStaging = map[string]uint64{"isolated": 4 * gib}
 	report()
-	e.submit(spec("measured"))
+	must(t, loadable())
 }
 
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
@@ -4807,25 +4811,19 @@ func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "pylock.toml", Files: map[string][]byte{
 		"pylock.toml": []byte("lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\narchive = {url = 'https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl', hashes = {sha256 = '" + strings.Repeat("a", 64) + "'}}\n"),
 	}}
-	refuses := func() {
-		t.Helper()
-		if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeNoQualifiedTarget ||
-			!strings.Contains(err.Error(), "verified wheel image support") {
-			t.Fatalf("submit without wheel image support: %v", err)
-		}
-	}
-	refuses()
+	early := e.submit(s)
 	e.checkin("m1", "s1")
-	refuses()
+	e.tick()
+	if job := e.job(early.ID); job.Hold == nil || job.Hold.Kind != contract.ReasonCantRunAnywhere ||
+		!strings.Contains(job.Hold.Detail, "verified wheel image support") {
+		t.Fatalf("job without wheel image support: %+v", job.Hold)
+	}
 	inv := inventory
 	inv.WheelImages = true
 	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inv,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8}}); err != nil {
 		t.Fatal(err)
 	}
-	s.ExcludedMachines = []string{"m2"}
-	refuses()
-	s.ExcludedMachines = nil
 	got := e.submit(s)
 	if got.State != contract.StateQueued {
 		t.Fatalf("job with a capable worker: %+v", got)

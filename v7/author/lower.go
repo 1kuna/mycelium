@@ -131,7 +131,7 @@ func (m manifest) contract() contract.FileManifest {
 	}
 	out := contract.FileManifest{}
 	for k, v := range m {
-		out[k] = contract.FileRef(v)
+		out[k] = contract.FileRef{SHA256: v.SHA256, SizeBytes: v.SizeBytes}
 	}
 	return out
 }

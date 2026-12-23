@@ -364,9 +364,6 @@ func TestNeverStuck(t *testing.T) {
 		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere || h.Scope != "" {
 			t.Fatalf("hold %+v", h)
 		}
-		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
-			t.Fatalf("submit on non-empty fleet: %v, want %s", err, contract.CodeNoQualifiedTarget)
-		}
 	})
 }
 

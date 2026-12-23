@@ -101,7 +101,7 @@ observed by the planner.
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
 | `parity_required` | consumer | The project hasn't approved this kind of machine. Compare outputs with the reference, then [record approval](portability.md). |
-| `cant_run_anywhere` | consumer | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
+| `cant_run_anywhere` | consumer | No computer attached now can run it, and the reason names what is missing. It starts by itself when one that can joins. To run it sooner, use `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `darwin_job_repair` | mycelium | Plain macOS accounts are withheld. Wait for the worker’s next automatic repair. |
 | `darwin_job_cleanup` | operator | The same repair step failed again. Give the operator the job ID and hold. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
