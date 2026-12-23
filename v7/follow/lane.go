@@ -234,16 +234,18 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
 		Env: translate(s.Env, a.Base, s.Dirs), CPUs: max(int(s.Cores+0.999), 1), Limit: s.MemoryLimit}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
-	for _, dir := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch} {
-		if dir != "" {
-			p.Shares = append(p.Shares, body.Share{Path: dir})
-		}
+	p.Own, p.Collect, p.Notes, p.Disk = []string{s.Dirs.Work, s.Dirs.Tmp}, s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk")
+	if s.Dirs.Scratch != "" {
+		p.Own = append(p.Own, s.Dirs.Scratch)
+	}
+	if s.Dirs.Checkpoint != "" { // outlives the guest, so it can't be inside
+		p.Shares = append(p.Shares, body.Share{Path: s.Dirs.Checkpoint})
 	}
 	for _, in := range s.InputPaths {
 		if st, err := os.Stat(in); err == nil && !st.IsDir() {
 			in = filepath.Dir(in) // only folders can be shared
 		}
-		if !slices.ContainsFunc(p.Shares, func(s body.Share) bool { return body.Under(in, s.Path) }) {
+		if !slices.ContainsFunc(p.Own, func(o string) bool { return body.Under(in, o) }) && !slices.ContainsFunc(p.Shares, func(s body.Share) bool { return body.Under(in, s.Path) }) {
 			p.Shares = append(p.Shares, body.Share{Path: in, ReadOnly: true})
 		}
 	}

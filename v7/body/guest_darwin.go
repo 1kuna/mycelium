@@ -25,7 +25,7 @@ static char *myce_text(NSError *e) { return strdup(e.localizedDescription.UTF8St
 // program. It gets no network card and no disk.
 // Folders in shares, one path a line with r or w before it, appear in the
 // guest under the names 0, 1, 2 and so on.
-static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, const char *shares, char **err) {
+static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, unsigned long long memory, int console, const char *shares, const char *disk, char **err) {
 	@autoreleasepool {
 		VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@(kernel)]];
 		boot.initialRamdiskURL = [NSURL fileURLWithPath:@(initrd)];
@@ -52,6 +52,12 @@ static void *myce_guest_start(const char *kernel, const char *initrd, int cpus, 
 			c.directorySharingDevices = @[d];
 		}
 		NSError *e = nil;
+		if (disk[0]) {
+			VZDiskImageStorageDeviceAttachment *a = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:[NSURL fileURLWithPath:@(disk)]
+				readOnly:NO cachingMode:VZDiskImageCachingModeCached synchronizationMode:VZDiskImageSynchronizationModeNone error:&e];
+			if (!a) { *err = myce_text(e); return NULL; }
+			c.storageDevices = @[[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:a]];
+		}
 		if (![c validateWithError:&e]) { *err = myce_text(e); return NULL; }
 		MyceGuest *g = [MyceGuest new];
 		g.q = dispatch_queue_create("myce.guest", DISPATCH_QUEUE_SERIAL);
@@ -137,8 +143,9 @@ func cError(e *C.char) error {
 	return errors.New("guest: " + C.GoString(e))
 }
 
-// startGuest boots kernel with initrd in its own virtual machine.
-func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, console *os.File) (guest, error) {
+// startGuest boots kernel with initrd in its own virtual machine. A disk it is
+// given is for this one life: nothing in it survives a crash of the machine.
+func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, disk string, console *os.File) (guest, error) {
 	var list strings.Builder
 	for _, s := range shares {
 		if strings.Contains(s.Path, "\n") {
@@ -148,7 +155,8 @@ func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, 
 	}
 	l := C.CString(list.String())
 	defer C.free(unsafe.Pointer(l))
-	k, i := C.CString(kernel), C.CString(initrd)
+	k, i, dk := C.CString(kernel), C.CString(initrd), C.CString(disk)
+	defer C.free(unsafe.Pointer(dk))
 	defer C.free(unsafe.Pointer(k))
 	defer C.free(unsafe.Pointer(i))
 	fd, err := syscall.Dup(int(console.Fd()))
@@ -156,7 +164,7 @@ func startGuest(kernel, initrd string, cpus int, memory uint64, shares []Share, 
 		return nil, err
 	}
 	var e *C.char
-	p := C.myce_guest_start(k, i, C.int(cpus), C.ulonglong(memory), C.int(fd), l, &e)
+	p := C.myce_guest_start(k, i, C.int(cpus), C.ulonglong(memory), C.int(fd), l, dk, &e)
 	if p == nil {
 		return nil, cError(e)
 	}

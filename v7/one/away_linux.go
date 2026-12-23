@@ -82,7 +82,7 @@ func serve(c io.ReadWriteCloser, gate *body.Gate) {
 	if err := a.run(); err != nil {
 		fmt.Println("run over:", err)
 	}
-	os.RemoveAll(dir)
+	os.Remove(dir) // its views clear themselves
 }
 
 // oneByte keeps the decoder from reading past the first message.
@@ -226,10 +226,7 @@ func (a *away) work(t *Task) (*Result, func(Applied)) {
 		return fail(err)
 	}
 	defer func() { // the answer goes home first; tidying waits
-		go func() {
-			v.Close(dir)
-			os.RemoveAll(dir)
-		}()
+		go v.Close(dir)
 	}()
 	r.SetupNS = time.Since(t0).Nanoseconds()
 	c := t.Child

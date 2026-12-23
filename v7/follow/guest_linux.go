@@ -1,11 +1,16 @@
 package follow
 
 import (
+	"bytes"
+	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/rpc"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -89,18 +94,31 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 	if err := unix.Mount("myce", shared, "virtiofs", 0, ""); err != nil {
 		return fail(fmt.Errorf("shared folders: %w", err))
 	}
-	home.shelf = filepath.Join(shared, strconv.Itoa(len(q.Binds)))
+	disk := body.Room + "/disk"
+	if err := os.MkdirAll(disk, 0o755); err != nil {
+		return fail(err)
+	}
+	if err := unix.Mount("/dev/vda", disk, "ext4", unix.MS_NOATIME, "nobarrier"); err != nil {
+		return fail(fmt.Errorf("its disk: %w", err))
+	}
 	store, err := body.NewStore(body.Room + "/store")
 	if err != nil {
 		return fail(err)
 	}
-	dir := body.Room + "/job"
+	dir := disk + "/job"
 	v, err := body.Mount(dir, dir+"/u", dir+"/w", body.NewCache(home, "donor", store))
 	if err != nil {
 		return fail(err)
 	}
 	c := q.Child
-	c.Hold = []string{"/tmp", "/var/tmp", "/run"}
+	c.Hold = []string{"/run"}
+	for i, d := range []string{"/tmp", "/var/tmp"} {
+		at := fmt.Sprintf("%s/tmp%d", disk, i)
+		if err := errors.Join(os.Mkdir(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
+			return fail(err)
+		}
+		c.Bind = append(c.Bind, [2]string{at, d})
+	}
 	for _, b := range q.Binds {
 		c.Bind = append(c.Bind, [2]string{filepath.Join(shared, b[0]), b[1]})
 	}
@@ -116,15 +134,202 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 			}
 		}()
 	}
+	over := make(chan struct{})
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		var last []byte
+		for on := true; on; {
+			select {
+			case <-over:
+				on = false
+			case <-time.After(500 * time.Millisecond):
+			}
+			if b := small(dir+"/m", q.Notes); b != nil && !bytes.Equal(b, last) {
+				say(said{Notes: b})
+				last = b
+			}
+		}
+	}()
 	end := v.Run(dir, c)
+	close(over)
+	<-told
+	if end.Why == "" {
+		if err := bring(dir+"/m"+q.Work, dir+"/u"+q.Work, shared+"/0", q.Bring); err != nil {
+			return fail(fmt.Errorf("bringing its outputs back: %w", err))
+		}
+	}
 	_, opened, _, _ := v.Seen()
 	return end, opened
 }
 
+// small reads a short regular file below root, nil if there is none.
+func small(root, p string) []byte {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	p = strings.TrimPrefix(p, "/")
+	if st, err := r.Lstat(p); err != nil || !st.Mode().IsRegular() || st.Size() > 64<<10 {
+		return nil
+	}
+	b, _ := r.ReadFile(p)
+	return b
+}
+
+// bring makes the names that will be collected look in the shared work
+// folder as they do here, whatever they are: the worker decides whether that
+// keeps the job's promise. What the job never changed is there already.
+func bring(work, changed, back string, names []string) error {
+	from, err := os.OpenRoot(work)
+	if err != nil {
+		return err
+	}
+	defer from.Close()
+	to, err := os.OpenRoot(back)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
+	brought := map[string]string{}
+	for _, name := range names {
+		name = strings.TrimSuffix(name, "/")
+		here, err := fs.Glob(from.FS(), name)
+		if err != nil {
+			continue // the worker says so
+		}
+		there, _ := fs.Glob(to.FS(), name)
+		for _, p := range there {
+			if _, err := from.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+				if err := to.RemoveAll(p); err != nil {
+					return err
+				}
+			}
+		}
+		for _, p := range here {
+			if err := bringOne(from, to, changed, p, brought); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func bringOne(from, to *os.Root, changed, p string, brought map[string]string) error {
+	fold := strings.ToLower(p) // the disk underneath may not tell these apart
+	if o, ok := brought[fold]; ok && o != p {
+		return fmt.Errorf("%s and %s differ only in case, which this machine can't keep", o, p)
+	}
+	brought[fold] = p
+	if _, err := os.Lstat(filepath.Join(changed, p)); err != nil {
+		return nil
+	}
+	st, err := from.Lstat(p)
+	if err != nil {
+		return err
+	}
+	if old, err := to.Lstat(p); err == nil && !(old.IsDir() && st.IsDir()) {
+		if err := to.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	if d := filepath.Dir(p); d != "." {
+		if err := to.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	switch {
+	case st.IsDir():
+		if err := to.MkdirAll(p, 0o755); err != nil {
+			return err
+		}
+		here, err := fs.ReadDir(from.FS(), p)
+		if err != nil {
+			return err
+		}
+		there, _ := fs.ReadDir(to.FS(), p)
+		for _, e := range there {
+			if _, err := from.Lstat(filepath.Join(p, e.Name())); errors.Is(err, fs.ErrNotExist) {
+				if err := to.RemoveAll(filepath.Join(p, e.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		for _, e := range here {
+			if err := bringOne(from, to, changed, filepath.Join(p, e.Name()), brought); err != nil {
+				return err
+			}
+		}
+		return nil
+	case st.Mode().IsRegular():
+		r, err := from.Open(p)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		w, err := to.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600|st.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(w, r)
+		return errors.Join(err, w.Close())
+	case st.Mode()&fs.ModeSymlink != 0:
+		l, err := from.Readlink(p)
+		if err != nil {
+			return err
+		}
+		return to.Symlink(l, p)
+	default: // stands for something that isn't a file, which is all that matters
+		return to.Symlink("not a file", p)
+	}
+}
+
+// newDisk makes an empty file system for guests in a folder of its own.
+func newDisk(ctx context.Context, state string) ([]extent, error) {
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(state, ".disk-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := f.Truncate(diskSize); err != nil {
+		return nil, err
+	}
+	// No journal, spare copies or reserved room: it never outlives one job.
+	mk := exec.CommandContext(ctx, "mkfs.ext4", "-q", "-F", "-m", "0", "-O", "^has_journal,sparse_super2", "-E", "lazy_itable_init=1,nodiscard,num_backup_sb=0,root_owner=0:0", f.Name())
+	mk.Env = []string{"PATH=/usr/sbin:/sbin:/usr/bin:/bin"}
+	if out, err := mk.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("mkfs.ext4: %w: %s", err, out)
+	}
+	var es []extent
+	for off := int64(0); ; {
+		a, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			return es, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if off, err = unix.Seek(int(f.Fd()), a, unix.SEEK_HOLE); err != nil {
+			return nil, err
+		}
+		b := make([]byte, off-a)
+		if _, err := f.ReadAt(b, a); err != nil {
+			return nil, err
+		}
+		es = append(es, extent{a, b})
+	}
+}
+
+func clone(string, string) error { return errors.New("a guest here has no disk yet") }
+
 // donorFiles asks the machine underneath, which has or fetches them.
 type donorFiles struct {
-	c     *rpc.Client
-	shelf string
+	c *rpc.Client
 }
 
 func (d *donorFiles) List(p string) (*body.Listing, error) {
@@ -139,7 +344,7 @@ func (d *donorFiles) Fetch(string, int64) (body.Blob, error) {
 func (d *donorFiles) Place(p, sig string) (string, error) {
 	var n string
 	err := d.c.Call("Files.Place", [2]string{p, sig}, &n)
-	return filepath.Join(d.shelf, n), err
+	return filepath.Join(shared, n), err
 }
 
 // measure is what the guest costs the machine underneath: memory it has

@@ -12,7 +12,10 @@ import (
 	"net/rpc"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +37,9 @@ type hello struct {
 type begin struct {
 	Child body.Child
 	Binds [][2]string // share number, path
+	Work  string
+	Bring []string // what to put back in share 0, the work folder
+	Notes string
 	Now   int64
 }
 
@@ -42,6 +48,7 @@ type said struct {
 	Out    *body.Out
 	Use    *use
 	End    *body.Ending
+	Notes  []byte // the progress file
 	Opened []string
 	OOM    bool
 }
@@ -58,7 +65,12 @@ func (f *files) List(p string, l *body.Listing) error {
 }
 
 func (f *files) Place(q [2]string, name *string) (err error) {
-	*name, err = f.s.place(q[0], q[1])
+	if i := f.s.own(q[0]); i >= 0 {
+		*name = strconv.Itoa(i) + strings.TrimPrefix(q[0], f.s.job.Own[i])
+		return nil
+	}
+	n, err := f.s.place(q[0], q[1])
+	*name = filepath.Join(strconv.Itoa(len(f.s.job.Own)+len(f.s.job.Shares)), n)
 	return err
 }
 
@@ -108,8 +120,17 @@ func Main(args []string) int {
 	if p.Limit != 0 {
 		memory = min(max(p.Limit, 512<<20), total*3/4)
 	}
-	shares := append(slices.Clone(p.Shares), body.Share{Path: p.Cache, ReadOnly: true})
-	g, err := body.Boot(p.Dir, program, p.CPUs, memory&^(1<<21-1), shares)
+	var shares []body.Share
+	for i, o := range p.Own {
+		shares = append(shares, body.Share{Path: o, ReadOnly: i > 0})
+	}
+	shares = append(append(shares, p.Shares...), body.Share{Path: p.Cache, ReadOnly: true})
+	_ = os.Remove(p.Disk)
+	if err := clone(filepath.Join(p.Dir, blank), p.Disk); err != nil {
+		return fail("guest_failed", err)
+	}
+	g, err := body.Boot(p.Dir, program, p.CPUs, memory&^(1<<21-1), shares, p.Disk)
+	_ = os.Remove(p.Disk) // the guest has it open; its room is free again when it ends
 	if err != nil {
 		return fail("guest_failed", err)
 	}
@@ -123,7 +144,7 @@ func Main(args []string) int {
 		return fail("guest_failed", err)
 	}
 	srv := rpc.NewServer()
-	shelf := newShelf(ctx, d, p.Cache)
+	shelf := newShelf(ctx, d, p)
 	shelf.lost = func(err error) { cancel(err); g.Close() }
 	if err := srv.RegisterName("Files", &files{shelf}); err != nil {
 		return fail("guest_failed", err)
@@ -133,14 +154,14 @@ func Main(args []string) int {
 	if err != nil {
 		return fail("guest_failed", err)
 	}
-	q := begin{Now: time.Now().UnixNano(), Child: body.Child{Whole: true, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
+	q := begin{Now: time.Now().UnixNano(), Work: p.Own[0], Bring: p.Collect, Notes: p.Notes, Child: body.Child{Whole: true, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
 		UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Uname: p.About.Uname}}
 	for k, v := range p.Env {
 		q.Child.Env = append(q.Child.Env, k+"="+v)
 	}
 	slices.Sort(q.Child.Env)
 	for i, s := range p.Shares {
-		q.Binds = append(q.Binds, [2]string{fmt.Sprint(i), s.Path})
+		q.Binds = append(q.Binds, [2]string{strconv.Itoa(len(p.Own) + i), s.Path})
 	}
 	out := gob.NewEncoder(c)
 	if err := out.Encode(q); err != nil {
@@ -172,6 +193,10 @@ func Main(args []string) int {
 		case m.Use != nil:
 			last.RAM, last.CPU = max(last.RAM, m.Use.RAM), m.Use.CPU
 			tell()
+		case m.Notes != nil:
+			if os.WriteFile(p.Notes+".new", m.Notes, 0o600) == nil {
+				_ = os.Rename(p.Notes+".new", p.Notes)
+			}
 		case m.End != nil:
 			if m.End.Why != "" {
 				return fail("guest_failed", errors.New(m.End.Why))

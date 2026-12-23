@@ -21,6 +21,7 @@ import (
 type View struct {
 	c      *Cache
 	fuse   *fuse.Server
+	work   string
 	upper  string
 	mu     sync.Mutex
 	dirs   map[string]*Listing
@@ -39,7 +40,7 @@ const Special = ".myce-here"
 // folder names use dir). upper and work must be on one filesystem that
 // supports overlay's attributes.
 func Mount(dir, upper, work string, c *Cache) (*View, error) {
-	v := &View{c: c, dirs: map[string]*Listing{}, reads: map[string]string{}, upper: upper}
+	v := &View{c: c, dirs: map[string]*Listing{}, reads: map[string]string{}, upper: upper, work: work}
 	c.mu.Lock()
 	for d, l := range c.dirs {
 		v.dirs[d] = l
@@ -69,10 +70,16 @@ func Mount(dir, upper, work string, c *Cache) (*View, error) {
 	return v, nil
 }
 
-// Close takes the view down.
+// Close takes the view down and clears what it kept. If something is still
+// mounted, that folder stays: nothing may ever delete its way into home.
 func (v *View) Close(dir string) {
 	_ = unix.Unmount(dir+"/m", unix.MNT_DETACH)
 	_ = v.fuse.Unmount()
+	_ = os.RemoveAll(v.upper)
+	_ = os.RemoveAll(v.work)
+	for _, d := range []string{dir + "/m", dir + "/f", dir} {
+		_ = os.Remove(d)
+	}
 }
 
 // OnDistrust sets what ends the process when its view can no longer be

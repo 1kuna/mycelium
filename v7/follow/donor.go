@@ -82,6 +82,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeHot, d.hot)
 	m.HandleFunc(routeUsed, d.used)
 	m.HandleFunc(routeProgram, d.send)
+	m.HandleFunc(routeDisk, d.disk)
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		given, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if subtle.ConstantTimeCompare([]byte(given), []byte(d.key)) != 1 {
@@ -179,6 +180,24 @@ func (d *donor) send(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	_, _ = w.Write(d.program.data)
+}
+
+// extent is a part of a new disk that isn't zero.
+type extent struct {
+	Off  int64
+	Data []byte
+}
+
+// disk answers with an empty file system. It is as large as anyone could need
+// and takes only the room that is written to.
+func (d *donor) disk(w http.ResponseWriter, r *http.Request) {
+	es, err := newDisk(r.Context(), d.State)
+	if err != nil {
+		log.Printf("follow: no disk for a guest: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	answer(w, es)
 }
 
 func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {

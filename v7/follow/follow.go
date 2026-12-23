@@ -38,6 +38,7 @@ const (
 	routeHot     = "/follow/hot"
 	routeUsed    = "/follow/used"
 	routeProgram = "/follow/program"
+	routeDisk    = "/follow/disk"
 )
 
 type prepareAsk struct {
@@ -170,7 +171,11 @@ type Plan struct {
 	Command []string
 	Env     map[string]string
 	Workdir string
+	Own     []string // the job's folders: seen from here, written on the guest's disk
+	Collect []string // what comes back from the first of them
+	Notes   string   // the file it reports progress in
 	Shares  []body.Share
+	Disk    string
 	CPUs    int
 	Memory  uint64 // the least it needs
 	Limit   uint64 // the most it may have, 0 for what is free

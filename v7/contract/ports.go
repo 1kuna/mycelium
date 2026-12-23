@@ -485,6 +485,7 @@ type ProcessSpec struct {
 	Logs            io.Writer
 
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
+	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once

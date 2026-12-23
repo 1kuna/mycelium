@@ -20,8 +20,9 @@ type Share struct {
 // started it.
 type Own struct{ g guest }
 
-// Boot starts a guest of its own from the program home sent.
-func Boot(dir string, program []byte, cpus int, memory uint64, shares []Share) (*Own, error) {
+// Boot starts a guest of its own from the program home sent. disk, if any, is
+// the file behind its /dev/vda.
+func Boot(dir string, program []byte, cpus int, memory uint64, shares []Share, disk string) (*Own, error) {
 	sum := sha256.Sum256(program)
 	id := hex.EncodeToString(sum[:])
 	initrd := filepath.Join(dir, id+".initrd")
@@ -49,7 +50,7 @@ func Boot(dir string, program []byte, cpus int, memory uint64, shares []Share) (
 			}
 		}
 	}()
-	g, err := startGuest(filepath.Join(dir, Kernel), initrd, cpus, memory, shares, console)
+	g, err := startGuest(filepath.Join(dir, Kernel), initrd, cpus, memory, shares, disk, console)
 	console.Close()
 	if err != nil {
 		return nil, err

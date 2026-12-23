@@ -5,6 +5,7 @@ package follow
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ type shelf struct {
 	dir  string
 	ctx  context.Context
 	born time.Time
+	job  Plan
 	lost func(error) // ends the job, which must not see a missing file instead
 
 	mu     sync.Mutex
@@ -39,8 +41,8 @@ type flight struct {
 	err  error
 }
 
-func newShelf(ctx context.Context, d *Donor, dir string) *shelf {
-	return &shelf{d: d, dir: dir, ctx: ctx, born: time.Now(), dirs: map[string]*body.Listing{}, flight: map[string]*flight{}}
+func newShelf(ctx context.Context, d *Donor, p Plan) *shelf {
+	return &shelf{d: d, dir: p.Cache, job: p, ctx: ctx, born: time.Now(), dirs: map[string]*body.Listing{}, flight: map[string]*flight{}}
 }
 
 // ask waits out a donor that is restarting. Once it has waited as long as the
@@ -55,6 +57,54 @@ func (s *shelf) ask(route string, in, out any) error {
 	return err
 }
 
+// own is which of the job's folders p is in, or -1.
+func (s *shelf) own(p string) int {
+	return slices.IndexFunc(s.job.Own, func(o string) bool { return body.Under(p, o) })
+}
+
+// listing shows a folder of the job's here as the job's user would have it.
+func (p Plan) listing(dir string) *body.Listing {
+	l := &body.Listing{Seq: 1, Ents: map[string]*body.Meta{}}
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		l.Err = 5
+		return l
+	}
+	for _, e := range es {
+		if m := body.Lstat(filepath.Join(dir, e.Name())); m != nil {
+			m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
+			m.Ino ^= 1 << 62 // the donor may use the same number
+			l.Ents[e.Name()] = m
+		}
+	}
+	return l
+}
+
+// lead adds the way to the job's folders, which the donor doesn't have.
+func (p Plan) lead(dir string, l *body.Listing) {
+	for _, o := range p.Own {
+		if !body.Under(o, dir) {
+			continue
+		}
+		rest := strings.TrimPrefix(strings.TrimPrefix(o, dir), "/")
+		name, _, _ := strings.Cut(rest, "/")
+		if l.Err != 0 {
+			*l = body.Listing{Seq: 1}
+		}
+		if l.Ents == nil {
+			l.Ents = map[string]*body.Meta{}
+		}
+		if l.Ents[name] == nil {
+			sum := sha256.Sum256([]byte(filepath.Join(dir, name)))
+			m := &body.Meta{Mode: 0o40755, Nlink: 2, Ino: binary.LittleEndian.Uint64(sum[:]) | 1<<63}
+			if name == rest {
+				m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
+			}
+			l.Ents[name] = m
+		}
+	}
+}
+
 func (s *shelf) name(p, sig string) string {
 	sum := sha256.Sum256([]byte(s.d.Body.Machine + "\x00" + p + "\x00" + sig))
 	return hex.EncodeToString(sum[:])
@@ -67,9 +117,14 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	if l != nil {
 		return l, nil
 	}
-	l = &body.Listing{}
-	if err := s.ask(routeList, p, l); err != nil {
-		return nil, err
+	if s.own(p) >= 0 {
+		l = s.job.listing(p)
+	} else {
+		l = &body.Listing{}
+		if err := s.ask(routeList, p, l); err != nil {
+			return nil, err
+		}
+		s.job.lead(p, l)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,11 +235,14 @@ func fetchAll(ctx context.Context, d *Donor, a about, p Plan) error {
 			_ = os.Remove(strings.TrimSuffix(o, ".program") + ".initrd")
 		}
 	}
+	if err := firstDisk(ctx, d, p.Dir); err != nil {
+		return err
+	}
 	var h hot
 	if err := d.call(ctx, routeHot, p.Kind, &h); err != nil {
 		return err
 	}
-	s := newShelf(ctx, d, p.Cache)
+	s := newShelf(ctx, d, p)
 	gate := make(chan bool, 16)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -206,6 +264,37 @@ func fetchAll(ctx context.Context, d *Donor, a about, p Plan) error {
 	}
 	wg.Wait()
 	return failed
+}
+
+const (
+	blank    = "scratch.disk"
+	diskSize = 1 << 40
+)
+
+// firstDisk keeps the empty disk that every guest starts from a copy of.
+func firstDisk(ctx context.Context, d *Donor, dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, blank)); err == nil {
+		return nil
+	}
+	var es []extent
+	if err := d.call(ctx, routeDisk, true, &es); err != nil {
+		return err
+	}
+	w, err := os.CreateTemp(dir, ".new-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(w.Name())
+	defer w.Close()
+	if err := w.Truncate(diskSize); err != nil {
+		return err
+	}
+	for _, e := range es {
+		if _, err := w.WriteAt(e.Data, e.Off); err != nil {
+			return err
+		}
+	}
+	return errors.Join(w.Close(), os.Rename(w.Name(), filepath.Join(dir, blank)))
 }
 
 // prune keeps the shelf from filling the disk: it may use up to half of what
