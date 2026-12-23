@@ -140,63 +140,6 @@ Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
 binaries while jobs run. If an initial install fails partway, fix the cause
 and rerun it. Existing installations keep their saved settings.
 
-### Retire shared-wait registrations
-
-The current CLI uses `myce wait JOB_ID` and queue webhooks for completion.
-When upgrading a client that used the retired shared-wait observer, let its
-old waits finish or resume them with `myce wait` using the job IDs from their
-receipts. After the old observer exits and the account has stopped using the
-old CLI, run this once as that account, with the same cache location it used
-before the upgrade. Linux uses an absolute `XDG_CACHE_HOME` when set and
-`$HOME/.cache` otherwise. macOS uses `$HOME/Library/Caches`. The command
-removes only old registrations and interrupted writes in the observer cache,
-without opening them. Project receipts stay in place.
-
-```sh
-python3 - <<'PY'
-from contextlib import ExitStack
-import fcntl
-import os
-from pathlib import Path
-import re
-import sys
-
-xdg_cache = os.environ.get("XDG_CACHE_HOME") if sys.platform != "darwin" else None
-if xdg_cache:
-    cache = Path(xdg_cache)
-    if not cache.is_absolute():
-        raise SystemExit("XDG_CACHE_HOME must be an absolute path.")
-else:
-    home = os.environ.get("HOME")
-    if not home:
-        raise SystemExit("HOME is required to locate the legacy observer cache.")
-    cache = Path(home) / ("Library/Caches" if sys.platform == "darwin" else ".cache")
-with ExitStack() as cleanup:
-    try:
-        # Clean lexically, as the retired Go filepath.Join did, before the OS resolves symlinks.
-        root = os.open(os.path.normpath(cache / "myce/observers"), os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        raise SystemExit(0)
-    cleanup.callback(os.close, root)
-    info = os.fstat(root)
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise SystemExit("The legacy observer cache must be private and owned by this account.")
-
-    for name in ("startup.lock", "observer.lock"):
-        lock = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root)
-        cleanup.callback(os.close, lock)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("The old shared-wait observer or CLI is still active.") from None
-
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if re.fullmatch(r"[0-9a-f]{64}\.json|\.receipt-[0-9]+", entry.name) and entry.is_file(follow_symlinks=False):
-                os.unlink(entry.name, dir_fd=root)
-PY
-```
-
 ### 3. Make the hub a worker too
 
 ```sh
@@ -380,22 +323,15 @@ Running attempts keep running. The command performs these steps in order.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Qualifies the release without contacting the queue, so a fix can ship
-   while the queue is down. The base is the newest queue release recorded in
-   a deploy receipt; with none, every package is selected. It runs
-   `go vet ./...` and tests the Go packages affected since that base,
-   including embedded skills and schemas. A module change or unknown base
-   selects every package. The signing Mac runs native tests. Linux and
-   Windows evidence comes from the `main-quick` workflow on the main push of
-   this exact commit: its `linux-release` job runs every package's
-   Linux-only tests and must pass for any selected package with them, and
-   its `windows-commands` job must pass when the Windows-only command tests
-   are selected. The deploy waits up to 30 minutes for those jobs to finish.
-   The test log lists packages with no test files. Each selected package
-   with tests must pass with at least one passing test on each selected
-   platform. Missing results, an all-skipped package, a failed check or a
-   change of checkout stops publication. Before approval the queue must
-   run a release whose changes the tests covered.
+3. Requires the `main-quick` results for the main push of this exact commit.
+   It doesn't contact the queue, so a fix can ship while the queue is down.
+   The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
+   macOS runners lack Metal and System Integrity Protection, which their tests
+   check. The `release` job passes only after every other package's
+   native macOS tests, every Linux-only test and the largest supported jobs
+   pass. `windows-commands` runs the Windows command tests. The deploy waits up
+   to 30 minutes for both. A failed or missing job, or a change of checkout,
+   stops publication. Rerun a failed job on GitHub, then rerun the deploy.
 4. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned
@@ -603,9 +539,9 @@ Outstanding grants, staging, foreground installs and prewarm share the
 window. A command frees its setup permit when it starts.
 
 If a grant returns with `reservation_superseded`, check the refusal reason
-in the attempt or worker log. It distinguishes a missing or late memory
-reading, operating system pressure, the RAM reserve, and reservations that
-no longer fit. Shared CUDA launches also need enough immediately free RAM.
+in the attempt or worker log. It distinguishes a missing memory reading,
+the RAM reserve, and reservations that no longer fit, and the worker log
+records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
@@ -622,8 +558,7 @@ weight of 1000. Attempts and environment builds get their own weights before
 their processes start. A build uses the priority of the job that requested it.
 The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
-The worker unit delegates `io` (`Delegate=memory cpu io`). Earlier managed
-worker units acquire delegation during [binary takeover](#apply-worker-io-delegation).
+The worker unit delegates `io` (`Delegate=memory cpu io`).
 Other platforms do not set Linux disk weights.
 
 | Work | Urgent | Normal | Low |
@@ -858,27 +793,6 @@ present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local
 space needs headroom, and fetch an affected blob by SHA-256.
 
-#### Switch from the earlier mounted store
-
-Keep the existing `root`, `mount` and share floor in `file-store.json`.
-For this cutover, also keep `"migrate": true`. Existing NAS blobs remain
-readable through the cold tier. The queue imports the old upload sessions
-into its local spool once and returns a retryable error for each legacy
-upload it has discovered until it can safely report that session’s offset.
-Unrelated uploads and normal upload expiry continue. It checks the saved prefix
-hashes, commits local data and state before clearing each old session, and
-imports the old expiry markers. The local `file-store.uploads-restored`
-marker records completion. The queue can then drop the `migrate` setting at
-the next restart.
-
-Leave `file-store.pause` in place through this cutover. If the pre-cutover
-unlink fence made the local directories read-only, restore the queue
-account's write access only after verifying the new release is serving,
-with the pause file present. Confirm that a local upload, stage and fetch
-succeed before allowing demotion. If restoration is deferred for hot disk
-capacity, remove the pause file after these checks so verified demotion
-can make room. Check that the upload-restoration marker is written.
-
 ### v7 worker storage reservation
 
 Each worker lends Mycelium one storage reservation, `storage_gb` in its
@@ -970,14 +884,13 @@ reports `release_publisher_key_unavailable`, provision trust first.
 
 ## Check queue activation
 
-After restarting the installed queue or activating a queue configuration
-change, run `myce status --json` against that queue. Confirm
-`queue_runtime.state` is `fresh` and `queue_runtime.failure` is absent.
-If you captured the session before a restart, verify the current
-`queue_runtime.session` differs. For a config change without a restart, wait
-for a proof whose `observed_at` follows activation. This read works outside
-fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
-activation unverified. See [queue runtime status](status.md#queue-runtime).
+A deploy proves its own restart: the [receipt](#deploy-a-v7-hotfix) needs a
+status snapshot in which the queue and every online worker report the
+release. After any other restart, check that the service manager shows a new
+start (`systemctl --user show myce-queue.service -p MainPID,InvocationID`,
+or a new PID in `launchctl list`), then run
+`myce status --sections machines --json`. Confirm `queue_release` is the
+expected release and every online worker is `fresh`.
 
 ### Enroll three queue members
 
@@ -1013,11 +926,12 @@ Interrupted issuance can spend a vote even if the destination never
 starts. Keep the source fenced and follow recovery below.
 
 On the file owner use the ordinary queue service. Start each additional
-voter with its own binary and service manager under the existing installation
-account. Use `myce queue -member-dir /absolute/path/to/member` with the
+voter with its own service under the existing installation account. Use `myce queue -member-dir /absolute/path/to/member` with the
 installed worker's joining profile. This starts only mutually authenticated
-peer listeners. Keep the executable separate so a queue upgrade can replace
-it independently of the worker.
+peer listeners. Run the voter from the worker's installed executable, never
+from a copy: on a headless Mac a second copy
+[blocks the worker's network](#network-and-discovery). Remove the voter's
+service when you return to a single writer.
 
 To return to a single writer run `python3 scripts/v7-queue-return.py CONFIG`.
 The private JSON file contains a `members` array, file owner first. Give each
@@ -1108,38 +1022,6 @@ Then run `myce install worker --service-only` to apply the generated unit
 and load it. If the command reports `worker_install_busy`, the unit stays
 pending. Binary convergence continues independently.
 
-### Apply worker I/O delegation
-
-On the worker host, as the worker account, check that its user manager
-has the `io` controller.
-
-```sh
-manager="user@$(id -u).service"
-group=$(systemctl show -p ControlGroup --value "$manager")
-cat "/sys/fs/cgroup$group/cgroup.controllers"
-```
-
-If `io` is absent, enable accounting on that manager from the system
-scope, then re-execute the user manager so it discovers the controller.
-Running services on that manager, including a colocated queue and worker,
-and their attempts keep their PIDs and cgroups.
-
-```sh
-sudo systemctl set-property "$manager" IOAccounting=yes
-systemctl --user daemon-reexec
-```
-
-Deploy the signed release with [the hotfix driver](#deploy-a-v7-hotfix).
-On binary takeover, the worker applies the pending
-`Delegate=memory cpu -> Delegate=memory cpu io` change to the generated
-unit, reloads systemd and enables the controller for its existing cgroups.
-It restores each adopted attempt's disk weight from the launch it already
-holds in custody. Check the fresh machine's `worker_service` for `current`
-and inspect its live attempt cgroup's `io.weight` on a kernel with
-proportional I/O support. For a local override, compare the unit with the
-[generated configuration](../v7/install/install.go) and reconcile it during
-authorized maintenance. Verify the installed consumer skill if it changed.
-
 ### Verify the installed consumer skill
 
 Read the queue's signed release version from `myce status --json`
@@ -1159,12 +1041,11 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Worker restart and queue reconnect](#foreground-and-service-control)
 - [Missing worker runtime proof](#recover-a-worker-missing-fleet-runtime-proof)
 - [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
-- [Attempt cleanup custody](#native-cleanup-custody)
 
 ## Foreground and service control
 
-`myce join` runs a worker against the configured queue. `myce service --config
-CONFIG` uses the installed settings. Stop through the owning service manager or
+`myce join` runs a worker with the installed settings, or those in
+`--config CONFIG`. Stop through the owning service manager or
 foreground interrupt. Ctrl-C drains through a responsive queue. If queue
 contact times out during that drain, the foreground worker stops locally and
 keeps unpublished attempt custody in its spool for the next worker start.
@@ -1517,39 +1398,6 @@ installer or ambiguous kernel evidence defers recovery. Normal queue
 reconciliation controls replay and release. Verify both the attempt
 outcome and cleanup receipts before removing the evidence file.
 
-## Native cleanup custody
-
-If an installed worker retains a finished native attempt after a transient process
-inspection failure, its custody can prevent upgrading to the cleanup retry fix.
-During an authorized maintenance window, stop its existing worker service through
-the owning service manager. As the ordinary worker account, run a staged new binary
-without replacing the installed binary:
-
-```sh
-NEW_MYCE resolve-native --state-dir WORKER_SPOOL --attempt-id ATTEMPT_ID
-```
-
-Use the exact local execution identity from the attempt custody record, not the job
-ID. The command exclusively locks the offline spool and requires a matching saved
-finished result. It independently checks every recorded process group, PID,
-native sidecar and cgroup, then checks open handles under the exact
-`job-files/JOB/ATTEMPT` scratch folder using a descriptor inventory, including
-unlinked files, from `lsof` (included on macOS; install it separately on Linux).
-A live or reused PID, unknown identity, missing custody,
-failed inspection, open handle or unavailable inspector retains custody. It never
-signals processes or accepts an operator assertion. The default 30-second
-inspection budget bounds a stuck inspector; expiry retains custody. Increase
-`--timeout` for a busy account after inspecting the failure. An incomplete
-inventory, including warnings about unavailable mounts, must be repaired before
-retrying; it cannot serve as proof of release.
-
-Success only clears the exact result's pending release locally, preserving its
-failure outcome, scratch, process evidence and other attempts. It does not contact
-the queue, change maintenance or rerun the payload. Restart the unchanged installed
-worker and require fresh queue maintenance status confirming release before
-checking convergence. Preserve existing drain/disable ownership throughout.
-No manual spool or database edits are needed.
-
 ## Other recovery procedures
 
 - **Reimaged v7 host with lost custody:** Use a fresh invite to join the
@@ -1744,12 +1592,11 @@ tree finish. Confirm quiescence before changing the profile or resuming.
 
 Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
 authenticate it by the certificate pin in their invitation; the advertisement
-carries no names or token. On Linux, discovery uses a running Avahi daemon's
-tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
+carries no names or token. Discovery needs no other software. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
-`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. Start
-the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved address
-survives restarts. Workers save the last working address. Don't disable
+`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. The
+queue serves joining machines on a fixed port (`myce install queue
+--joining-listen`, default `:7332`), so a saved address survives restarts. Workers save the last working address. Don't disable
 firewalls to fix discovery.
 
 On macOS, a launch agent needs Mycelium allowed once under System Settings >
@@ -1771,10 +1618,20 @@ another identifier. A launch daemon doesn't avoid this: on macOS 27 a daemon
 running as the user is blocked the same way, and only root is exempt.
 
 To recover a Mac whose worker gets "no route to host" under launchd while
-SSH reaches the queue, look at its screen for a waiting Local Network alert
-and answer it, or restart the Mac so the alert is dropped unanswered. The
-worker gets through when it next starts. The Mac's unified log shows the
-refresh as `nehelper` "Local network allowed by preference for myce".
+SSH reaches the queue, first find and remove any second copy with this
+identifier, or it will raise the alert again. Then answer the alert on the
+Mac's screen, or on a headless Mac drop it by ending the process that shows
+it, which macOS starts again when needed:
+
+```sh
+killall UserNotificationCenter
+```
+
+If check-ins still fail, restart only the worker with
+`launchctl kickstart -k gui/$(id -u)/local.mycelium.worker`. It adopts its
+running attempts. The Mac doesn't need a restart. The Mac's unified log shows
+the refresh as `nehelper` "Local network allowed by preference for myce".
+Read it with `/usr/bin/log show`; zsh has its own `log`.
 
 ### NAS mounts
 

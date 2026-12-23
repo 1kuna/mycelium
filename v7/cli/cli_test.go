@@ -121,6 +121,10 @@ func TestCLIGolden(t *testing.T) {
 		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},
 		{name: "status json adds local", args: []string{"status", "--json"}, stdout: `~"local":{"queue":"http://`},
 		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. running now\n"},
+		{name: "status job quiet", args: []string{"status", "job2"}, setup: func(f *fakeAPI) {
+			started := time.Now().Add(-time.Hour)
+			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].QuietSeconds = &started, 2460
+		}, stdout: "job2aaaa running · attempt 2 on m1. running now. No CPU, disk, GPU or output for 41m0s, which earlier runs do not show to be a stall\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
 			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
@@ -761,6 +765,49 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	}
 }
 
+// One wait covers a batch: it ends once only stalled jobs are left, names
+// each cause once, and the same facts are one lookup away afterwards.
+func TestWaitReportsBatchWithStall(t *testing.T) {
+	f, url := newFake(t)
+	stall := &contract.Stall{QuietSeconds: 577, LongestRunSeconds: 87, Runs: 3, Machine: "m1"}
+	f.add(contract.Job{ID: "good", State: contract.StateSucceeded})
+	for _, id := range []string{"bad1", "bad2"} {
+		f.add(contract.Job{ID: id, State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs " + id})
+	}
+	f.add(contract.Job{ID: "hung", State: contract.StateRunning, Stall: stall})
+	f.add(contract.Job{ID: "slow", State: contract.StateRunning})
+	if _, diagnostic, code := runCLI(t, url, "", "wait", "good", "bad1", "bad2", "hung", "slow", "--timeout", "1s"); code != 3 {
+		t.Fatalf("a working job must keep the wait open: exit %d: %q", code, diagnostic)
+	}
+	f.mu.Lock()
+	f.jobs["slow"].State = contract.StateSucceeded
+	f.mu.Unlock()
+	out, diagnostic, code := runCLI(t, url, "", "wait", "good", "bad1", "bad2", "hung", "slow")
+	want := `2 succeeded, 2 failed or cancelled, 1 stalled so far. Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.
+hung stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
+`
+	if code != 5 || out != "" || diagnostic != want {
+		t.Fatalf("exit %d: %q\n%s", code, out, diagnostic)
+	}
+	f.mu.Lock()
+	f.status = contract.CompactStatus{Jobs: []contract.CompactJob{
+		{ID: "good", Name: "a", State: contract.StateSucceeded}, {ID: "slow", Name: "a", State: contract.StateSucceeded},
+		{ID: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad1"},
+		{ID: "bad2", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad2"},
+		{ID: "piece", Parent: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2"},
+		{ID: "hung", Name: "gate", State: contract.StateRunning, Stall: stall}}}
+	f.mu.Unlock()
+	out, diagnostic, code = runCLI(t, url, "", "status", "--project", "p", "--since", "24h")
+	want = `p: 2 succeeded, 2 failed, 1 stalled
+bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
+hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+`
+	if code != 0 || diagnostic != "" || out != want {
+		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)
+	}
+}
+
 func TestHealthSummaryKeepsActionableWaits(t *testing.T) {
 	f, url := newFake(t)
 	upstream := func(id string) *contract.Hold {
@@ -822,11 +869,11 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 
 func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: Delegate=memory cpu -> Delegate=memory cpu io"}]}`)
+		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: local unit differs from generated unit"}]}`)
 	}))
 	defer srv.Close()
 	out, stderr, code := runCLI(t, srv.URL, "", "status")
-	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: Delegate=memory cpu -> Delegate=memory cpu io") {
+	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: local unit differs from generated unit") {
 		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
 	}
 	if !strings.Contains(out, "worker-a/xpu:1 is off: maintenance") || !strings.Contains(out, "next: myce host status worker-a\n") {

@@ -601,64 +601,6 @@
       ],
       "type": "object"
     },
-    "AttemptStall": {
-      "properties": {
-        "application_progress": {
-          "type": "string"
-        },
-        "attempt": {
-          "type": "integer"
-        },
-        "basis": {
-          "type": "string"
-        },
-        "bound_seconds": {
-          "type": "number"
-        },
-        "checkins": {
-          "type": "integer"
-        },
-        "cpu": {
-          "type": "string"
-        },
-        "duration_samples": {
-          "type": "integer"
-        },
-        "elapsed_seconds": {
-          "type": "number"
-        },
-        "idle_seconds": {
-          "type": "number"
-        },
-        "io": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "log_output": {
-          "type": "string"
-        },
-        "work_dir": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "basis",
-        "attempt",
-        "elapsed_seconds",
-        "idle_seconds",
-        "bound_seconds",
-        "checkins",
-        "cpu",
-        "io",
-        "work_dir",
-        "application_progress",
-        "log_output"
-      ],
-      "type": "object"
-    },
     "AttemptStopObservation": {
       "properties": {
         "at": {
@@ -3495,8 +3437,14 @@
           "$ref": "#/$defs/StagingTimings",
           "x-contract": "diagnostic"
         },
+        "quiet_seconds": {
+          "description": "How long the running command has shown no CPU, disk, GPU or output. Alone it proves nothing; stall is the judgment.",
+          "minimum": 0,
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "stall": {
-          "$ref": "#/$defs/AttemptStall",
+          "$ref": "#/$defs/JobStall",
           "x-contract": "diagnostic"
         },
         "start_by_explicit": {
@@ -3825,6 +3773,47 @@
         "limitation",
         "remaining_work_unknown",
         "samples"
+      ],
+      "type": "object"
+    },
+    "JobStall": {
+      "description": "A running job silent for far longer than finished runs of the same project and name took. It keeps running.",
+      "properties": {
+        "longest_run_seconds": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "piece": {
+          "description": "The first stalled piece's job ID.",
+          "type": "string"
+        },
+        "pieces": {
+          "description": "Stalled pieces of a fan-out.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "quiet_seconds": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "runs": {
+          "description": "Finished runs compared.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "upstream": {
+          "description": "The stalled job this one waits for.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "quiet_seconds",
+        "longest_run_seconds",
+        "runs",
+        "machine"
       ],
       "type": "object"
     },

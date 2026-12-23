@@ -382,6 +382,26 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	}
 }
 
+// A production environment is minutes of building that the next production
+// job would wait for, so an experiment's inputs make room before it does.
+func TestProductionEntriesAreEvictedLast(t *testing.T) {
+	vol := t.TempDir()
+	var freed uint64
+	gb := uint64(gib)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "image", ProtectionKey: "registered", Volume: vol, Bytes: gb},
+		{Key: "production-input", Volume: vol, Bytes: gb},
+		{Key: "queued-input", Volume: vol, Bytes: gb, LastUsed: time.Unix(1, 0)},
+	}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"registered": "production", "production-input": "production", "queued-input": "experiment"})
+	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, 1000 * gb, nil }
+	if err := CheckHeadroom(t.Context(), s, vol, gb); err != nil || !reflect.DeepEqual(cache.removed, []string{"queued-input"}) {
+		t.Fatalf("removed %v, %v", cache.removed, err)
+	}
+}
+
 func TestWriteTakesWaitingWorksEntriesOnlyAfterIdleOnes(t *testing.T) {
 	vol := t.TempDir()
 	var freed uint64

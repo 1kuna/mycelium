@@ -205,7 +205,7 @@ func (d *Delivery) restoreOpenings(ids []string) {
 			continue
 		}
 		estimate := contract.Estimate{PeakHost: o.Expected["ram"], Cores: o.Cores, PeakCard: o.PeakCard, CardSource: o.CardSource}
-		r := d.p.eligibleRoute(j, o.Variant, m, &j.v.Variants[o.Variant], estimate)
+		r := d.p.admit(*d.p.routeTemplate(j, o.Variant, m, &j.v.Variants[o.Variant], estimate))
 		if !r.open() || r.prepare || r.missing != nil || r.width != len(o.Devices) || r.wholeDev != o.Whole ||
 			r.cores != o.Cores || uint64(r.scratch) != o.Scratch || !maps.Equal(o.Expected, openingDemand(r, o.Devices)) {
 			continue

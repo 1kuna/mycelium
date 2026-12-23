@@ -66,12 +66,7 @@ func (p *pass) startable(j *job) []*job {
 			o.listed = true
 			for _, m := range p.machines {
 				for vi := range o.v.Variants {
-					if m.block != nil {
-						continue
-					}
-					r := p.routeTemplate(o, vi, m, &o.v.Variants[vi], p.estimate(o, vi, m), false)
-					if r.open() && r.missing == nil {
-						r.prepare = !r.v.Prepared(o.v.PrivateSetup(), m.v)
+					if r := p.template(o, vi, m); r.open() && r.missing == nil {
 						o.candidates = append(o.candidates, r)
 					}
 				}
@@ -204,9 +199,7 @@ func (p *pass) immediateRoutes(j *job) []*route {
 			continue
 		}
 		probe := *base
-		if len(probe.cands) > 1 && len(probe.m.fences) > 0 {
-			probe.cands = probe.m.uncontestedFirst(j, slices.Clone(probe.cands))
-		}
+		probe.cands = probe.m.uncontestedFirst(j, probe.cands)
 		if r := p.fitRoute(&probe); r.startable() {
 			routes = append(routes, p.startOptions(r)...)
 		}

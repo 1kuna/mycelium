@@ -114,14 +114,15 @@ func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 		if fd == 2 {
 			pci = "b"
 		}
-		data := "drm-pdev: " + pci + "\ndrm-client-id: 1\ndrm-resident-vram0: 2 KiB\n"
+		data := "drm-pdev: " + pci + "\ndrm-client-id: 1\ndrm-resident-vram0: 2 KiB\ndrm-cycles-ccs:\t5\ndrm-total-cycles-ccs:\t900\ndrm-engine-capacity-ccs:\t2\n"
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	out := map[string]uint64{}
-	if err := drmMemory(proc, map[string]string{"a": "first", "b": "second"}, out); err != nil || out["first"] != 2048 || out["second"] != 2048 {
-		t.Fatal(out, err)
+	work, err := drmUse(proc, map[string]string{"a": "first", "b": "second"}, out)
+	if err != nil || out["first"] != 2048 || out["second"] != 2048 || work != 10 {
+		t.Fatal(out, work, err)
 	}
 }
 

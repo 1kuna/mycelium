@@ -91,8 +91,11 @@ example a blocked Local Network permission) even when the queue is down.
 a `reason` it is unknown). Mycelium doesn't predict completion (MY-49).
 `application_progress` echoes what the job wrote to `MYCE_PROGRESS_FILE`
 (stage, counts, `stale`). Checkpoint `progress` counts saved generations, not
-percent. `stall.kind: stalled` means the job's signals went quiet; the job
-keeps running.
+percent. `stall` means a running job has shown no sign of work for far longer
+than finished runs of the same project and name took. The job
+keeps running ([how it is judged](../skills/mycelium/references/waiting.md#stalled-or-slow)).
+`myce status --project PROJECT --since 24h` counts a project's jobs and lists
+what failed or stalled.
 
 ## Host status
 
@@ -102,13 +105,6 @@ configured, maintenance holds, known attempts and quiescence. Add `--wait`
 to wait for fresh evidence that all attempts and cleanup have finished.
 Use `myce status --sections machines` for the effective role, inventory,
 current pool readings and release.
-
-## Queue runtime
-
-`queue_runtime` reports the installed queue's latest self-check: `state` is
-`pending`, `fresh`, `late`, `failed` or `unmanaged` (a foreground queue such
-as `myce dev`); `session` changes on restart; `failure` is a fixed code. See
-the [activation check](operations.md#check-queue-activation).
 
 ## Queue restart grace
 

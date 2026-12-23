@@ -99,7 +99,7 @@ var ErrReleaseRefused = errors.New("release refused")
 // in-place upgrade keeps the approval only while no Local Network alert for
 // the binary's signing identifier is waiting unanswered on the Mac's screen
 // (docs/operations.md#network-and-discovery, #2904).
-const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it or restart the Mac; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
+const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it, or on a headless Mac run killall UserNotificationCenter; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
@@ -127,6 +127,7 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
+	heard             bool            // the latest check-in was confirmed, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
 	launches          launchCache
@@ -142,7 +143,6 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
-	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
 	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
@@ -199,10 +199,9 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
-	custodyProofs     bool      // learned from a successful queue check-in
-	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool      // this session is on disk for the next worker process
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -301,7 +300,8 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	signals := w.cfg.Prober.Signals()
 	for {
-		idle, confirmed := w.offIdle(), w.lastCheckin
+		idle := w.offIdle()
+		w.heard = false
 		w.cycle(ctx)
 		if w.upgraded {
 			w.stopPreparation()
@@ -320,7 +320,7 @@ func (w *worker) run(ctx context.Context) error {
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
 			return nil
 		}
-		if idle && w.lastCheckin.Equal(confirmed) {
+		if idle && !w.heard {
 			// Off, nothing running, and the queue doesn't answer. Custody and
 			// results stay on disk for the next On, as after any restart.
 			log.Printf("worker: %s is off; the queue will hear the rest when it is next on", w.cfg.Node.Host)
@@ -879,7 +879,7 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
 		}
-		w.lastCheckin = w.clock.Now()
+		w.lastCheckin, w.heard = w.clock.Now(), true
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -897,7 +897,7 @@ func (w *worker) cycle(ctx context.Context) {
 			}
 		}
 	} else {
-		w.lastCheckin = w.clock.Now()
+		w.lastCheckin, w.heard = w.clock.Now(), true
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
@@ -1250,8 +1250,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
-	setupRead := w.setupRead
-	began := w.clock.Now()
 	w.memoryProbes++
 	if full {
 		w.hostProbes++
@@ -1306,14 +1304,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
-			w.setupPSIUntil = time.Time{}
-		}
 		w.applyLocked(s, idle && generation == w.owners.generation)
-		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
-			close(setupRead)
-			w.setupRead = nil
-		}
 	}
 	var s contract.Sample
 	var err error
@@ -1403,9 +1394,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
-			if p.Pressure && w.inventory.Kind.OS == "linux" {
-				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
-			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
@@ -1413,14 +1401,6 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s)
-	// Hold launches and new builds until a paired probe clears the event.
-	if !w.setupPSIUntil.IsZero() {
-		for i := range s.Pools {
-			if s.Pools[i].Name == "ram" {
-				s.Pools[i].Pressure = true
-			}
-		}
-	}
 	if w.memoryRule(s) {
 		w.poke()
 	}
@@ -1446,6 +1426,9 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 				if a.deviceUse.peers > 0 {
 					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
 				}
+			}
+			if !incomplete {
+				r.Quiet = a.observeQuiet(s.At, r)
 			}
 			a.reading = r
 			if incomplete {
@@ -1917,13 +1900,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.releaseLocked(a)
 			}
 		default:
-			if d.FallbackAction != contract.ActStop {
-				log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
-				continue
-			}
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
-			}
+			log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
 		}
 	}
 }
