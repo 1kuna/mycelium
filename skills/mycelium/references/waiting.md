@@ -95,8 +95,8 @@ observed by the planner.
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
 | `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
-| `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
-| `launch_failure` | operator | A launch prerequisite or isolation facility failed on this route. The hold names the last completed step. An eligible peer can take the job. After repair, the affected worker can take it again when it reports a new session, release, or inventory fingerprint. |
+| `retrying` | mycelium | Requeued after an attempt ended, or a machine refused the launch. Mycelium tries that machine again after a minute, then waits twice as long each time in a row it fails, up to 32 minutes. A launch that works or a restarted worker clears the delay. Other eligible machines can take the job sooner. |
+| `launch_failure` | operator | This machine can't install the job's packages, or its environment build needs repair. `hold.next` names the fix. An eligible peer can take the job. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |

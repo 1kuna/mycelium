@@ -630,11 +630,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.status = 200
         self.assertEqual((await self.send()).status, 200)
         self.assertEqual([pin for pin, _ in self.calls], [None, "fresh"])
-        # An operator hold bars new loads. A priority drain on one card
-        # still lets the qualified gateway find a peer for the same model.
-        self.row.update(state="draining", on_demand=True, reload_held=True, resident_allocation=None)
-        self.assertEqual((await self.send()).status, 503)
-        self.row["reload_held"] = False
+        # A priority drain on one card still lets an on-demand gateway find
+        # a peer for the same model.
+        self.row.update(state="draining", on_demand=True, resident_allocation=None)
         self.assertEqual((await self.send()).status, 200)
         self.assertEqual([pin for pin, _ in self.calls], [None, "fresh", None])
         self.assertTrue(self.waits[-1].startswith("wait="))

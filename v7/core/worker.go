@@ -1656,6 +1656,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		j.RAMRetries = maps.Clone(j.RAMRetries)
 		delete(j.RAMRetries, a.Machine)
 	}
+	q.launched(w, j, a)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
 		q.finish(w, j, contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
