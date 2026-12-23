@@ -401,7 +401,7 @@ func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 	if err := errors.Join(os.MkdirAll(p.Dir, 0o700), os.MkdirAll(p.Cache, 0o700)); err != nil {
 		return err
 	}
-	prune(p.Cache)
+	go prune(p.Cache) // nobody waits for it: it looks at every file there
 	at := programPath(p.Dir, a.Program)
 	if _, err := os.Stat(at); err != nil {
 		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
@@ -559,9 +559,15 @@ func firstDisk(ctx context.Context, d *Donor, dir string) error {
 	return errors.Join(w.Close(), os.Rename(w.Name(), filepath.Join(dir, blank)))
 }
 
+var pruning sync.Mutex
+
 // prune keeps the shelf from filling the disk: it may use up to half of what
 // is free without it, and what was wanted longest ago goes first.
 func prune(dir string) {
+	if !pruning.TryLock() {
+		return
+	}
+	defer pruning.Unlock()
 	var fs unix.Statfs_t
 	es, err := os.ReadDir(dir)
 	if err != nil || unix.Statfs(dir, &fs) != nil {
