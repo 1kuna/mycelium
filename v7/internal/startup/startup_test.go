@@ -15,6 +15,11 @@ type sqliteError int
 func (e sqliteError) Error() string { return "sqlite" }
 func (e sqliteError) Code() int     { return int(e) }
 
+type lastingError struct{}
+
+func (lastingError) Error() string { return "damaged" }
+func (lastingError) Lasting() bool { return true }
+
 func TestWaitRetriesOnlyWhatPasses(t *testing.T) {
 	for _, tc := range []struct {
 		err     error
@@ -26,6 +31,8 @@ func TestWaitRetriesOnlyWhatPasses(t *testing.T) {
 		{syscall.EADDRINUSE, true},
 		{sqliteError(5 | 1<<8), true}, // SQLITE_BUSY_RECOVERY
 		{sqliteError(11), false},      // corrupt
+		{fmt.Errorf("%w: %w", lastingError{}, sqliteError(10)), false},
+		{errors.Join(syscall.ENOSPC, lastingError{}), false},
 		{os.ErrNotExist, false},
 		{os.ErrPermission, false},
 		{errors.New("read installed configuration: unexpected end of JSON input"), false},

@@ -20,6 +20,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/localfs"
+	"mycelium/v7/store"
 )
 
 const backupConfigName = "queue-backup.json"
@@ -117,6 +118,23 @@ func (b *queueBackup) run(ctx context.Context) {
 		log.Printf("queue backup: %v", err)
 		return
 	}
+	if p, ok := b.backupSource.(plainBackup); ok { // left by a killed pass
+		if err := store.RemoveCopy(p.stage); err != nil {
+			log.Printf("queue backup: %v", err)
+		}
+	}
+	interval := time.Duration(cfg.IntervalSeconds) * time.Second
+	var wait time.Duration
+	if dir, _, err := files.OpenMountedRoot(cfg.Directory, cfg.Mount); err == nil {
+		wait = b.recent(dir, interval)
+		dir.Close()
+	}
+	if wait > 0 { // a restart does not repeat it
+		select {
+		case <-ctx.Done():
+		case <-b.clock.After(wait):
+		}
+	}
 	for ctx.Err() == nil {
 		if err := b.pass(ctx, cfg); err != nil && ctx.Err() == nil {
 			state := b.health()
@@ -128,9 +146,26 @@ func (b *queueBackup) run(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
-		case <-b.clock.After(time.Duration(cfg.IntervalSeconds) * time.Second):
+		case <-b.clock.After(interval):
 		}
 	}
+}
+
+// recent reports how long the published backup is still younger than the
+// interval. Any doubt about it leaves the decision to a full pass.
+func (b *queueBackup) recent(dir *os.Root, interval time.Duration) time.Duration {
+	f, err := dir.Open(b.name())
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	at, seq, _, err := b.prior(f)
+	age := b.clock.Now().Sub(at)
+	if err != nil || age < 0 || age >= interval {
+		return 0
+	}
+	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: at, Sequence: seq})
+	return interval - age
 }
 
 func (b *queueBackup) pass(ctx context.Context, cfg backupConfig) error {

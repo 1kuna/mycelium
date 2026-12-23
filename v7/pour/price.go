@@ -514,7 +514,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			x := say(contract.ReasonLaunchFailure, nil, f.Detail)
 			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
 			return x
-		case f.Cache && r.ram+m.ungrown() <= m.bare(): // it needs no cache freed now
+		case f.Cache && m.uncached(r): // it needs no cache freed now
 		case f.Until != nil:
 			if f.Failures > 1 {
 				f.Detail = fmt.Sprintf("failed %d times in a row. %s", f.Failures, f.Detail)
