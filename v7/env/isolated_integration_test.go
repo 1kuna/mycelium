@@ -17,6 +17,8 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -479,6 +481,14 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stage, stepFile)); err != nil {
 		t.Error(err)
 	}
+	late, err := os.Create(filepath.Join(stage, "work", "late"))
+	if err != nil && !errors.Is(err, syscall.ENOSPC) {
+		t.Fatal(err)
+	}
+	if n, _ := late.Write(make([]byte, 32<<20)); n > 2*volumeUnit {
+		t.Errorf("the running installer could still write %d unreserved bytes", n)
+	}
+	late.Close()
 	if unlock, ok := c.tryLockKey(r.Key); !ok {
 		t.Error("an installer that has not exited holds every build of its recipe")
 	} else {
@@ -505,7 +515,7 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	}
 	// The next build of the recipe gets the same folder, before the canceled
 	// one would have given up on its disk.
-	volume, err := c.mountBuildVolume(t.Context(), stage, c.fixedStaging, nil, 0)
+	volume, err := c.mountBuildVolume(t.Context(), stage, c.fixedStaging, 0, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -689,11 +699,12 @@ func stagingFillRunner(scratch uint64) *stepRunner {
 	return runner
 }
 
-// Two production builds on 2026-12-18 ran out of staging twice in a row, and
-// each started again from nothing. A build grows its volume while the machine
-// has room, keeps what it installed, and repeats only the step that failed.
-// Without room, the next build starts larger than the size that failed.
-func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
+// Every new large environment on one worker failed its first build on
+// 2026-12-23: its lock had no size for the largest wheels, so the installer
+// filled a volume made for the others and started again from nothing. The
+// volume must grow under the running installer, in one step, while the machine
+// has room. A full machine ends the build, and the next one waits for more.
+func TestIsolatedBuildGrowsUnderRunningInstaller(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	r := sourceLockFixture(t, "registry")
@@ -701,68 +712,171 @@ func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 	r = r.SelectImage()
 	first := r.IsolatedStagingBytes(0)
 	for _, tc := range []struct {
-		name  string
-		sweep contract.Sweeper
-		next  uint64 // what the next build reserves, or 0 when this one finishes
+		name string
+		lent uint64
+		fits bool
 	}{
-		{"fits", files.NewSweeper(4 * first), 0},
-		{"no room to grow", files.NewSweeper(2 * first), 4 * first},
-		{"disk fills during the resize", &filledSweeper{Sweeper: files.NewSweeper(4 * first)}, 2 * first},
+		{"room to grow", 6 * first, true},
+		{"full machine", 2*first + 2<<20, false},
 	} {
-		var steps int
-		fill := stagingFillRunner(first * 3 / 2)
-		runner := &stepRunner{}
-		runner.install = func(spec contract.ProcessSpec) error {
-			steps++
-			kept := filepath.Join(spec.Workdir, "kept")
-			if _, err := os.Stat(kept); (err == nil) != (steps > 1) {
-				t.Errorf("step %d: earlier work kept: %v", steps, err)
+		t.Run(tc.name, func(t *testing.T) {
+			var steps int
+			runner := &stepRunner{}
+			runner.install = func(spec contract.ProcessSpec) error {
+				steps++
+				unpacked, err := os.Create(filepath.Join(spec.Workdir, "unpacked"))
+				if err != nil {
+					return err
+				}
+				defer unpacked.Close()
+				block := make([]byte, 4<<20)
+				for range first * 3 / 2 >> 22 {
+					if _, err := unpacked.Write(block); errors.Is(err, syscall.ENOSPC) {
+						runner.fail = true
+						_, err := fmt.Fprintln(spec.Logs, "No space left on device")
+						return err
+					} else if err != nil {
+						return err
+					}
+					time.Sleep(20 * time.Millisecond) // a fast download
+				}
+				venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+				if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 			}
-			if err := os.WriteFile(kept, nil, 0600); err != nil {
-				return err
+			c := newCacheAt(t.TempDir(), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			var output bytes.Buffer
+			act, _, err := c.acquirePublic(t.Context(), contract.EnvRequest{Recipe: r}, &output)
+			if steps != 1 {
+				t.Errorf("the installer ran %d times: %s", steps, output.String())
 			}
-			err := fill.install(spec)
-			runner.fail = fill.fail
+			if tc.fits {
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Release(act.Key)
+				return
+			}
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+				t.Fatalf("a full machine did not ask for more room: %v", err)
+			}
+			if next := c.measuredBytes(r.Key); next <= first || next > 2*first {
+				t.Fatalf("the next build reserves %d bytes after %d", next, first)
+			}
+		})
+	}
+}
+
+type cachedInput struct {
+	entries atomic.Pointer[[]contract.CacheEntry]
+}
+
+func (c *cachedInput) Entries() []contract.CacheEntry { return *c.entries.Load() }
+func (c *cachedInput) Remove(context.Context, string) error {
+	c.entries.Store(new([]contract.CacheEntry))
+	return nil
+}
+
+// A growing experiment's build evicted what a waiting production job was about
+// to read, even when the growth was then refused.
+func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	first := r.IsolatedStagingBytes(0)
+	for _, class := range []string{"experiment", "production"} {
+		t.Run(class, func(t *testing.T) {
+			root := t.TempDir()
+			input := &cachedInput{}
+			input.entries.Store(&[]contract.CacheEntry{{Key: "input", Bytes: 2 << 30, Volume: root}})
+			sweep := files.NewSweeper(2*first + 2<<30 + 64<<20)
+			sweep.Register(input)
+			sweep.SetNeeded(map[string]string{"input": "production"})
+			var tries int
+			evicted := func() bool { return len(input.Entries()) == 0 }
+			runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
+				if tries++; tries == 1 && evicted() {
+					t.Error("the first reservation evicted the input")
+				}
+				if err := os.WriteFile(filepath.Join(spec.Workdir, "unpacked"), make([]byte, first*3/4), 0600); err != nil {
+					return err
+				}
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && !evicted(); {
+					time.Sleep(50 * time.Millisecond)
+				}
+				return nil
+			}}
+			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
+			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			if evicted() != (class == "production") {
+				t.Errorf("evicted=%t", evicted())
+			}
+			// The next try reserves more from the start.
+			c.recordBytes(r.Key, 2*first)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 1 << 30, DiskWeight: contract.DiskWeight(class, "")}, io.Discard)
+			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
+				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
+			}
+		})
+	}
+}
+
+// Builds growing at once share one reservation. Whichever finds it full has to
+// stop there, and together they never write past it.
+func TestIsolatedBuildsGrowWithinOneReservation(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	const lent = 3 << 30
+	root := t.TempDir()
+	used := func() (sum uint64) {
+		images, _ := filepath.Glob(filepath.Join(root, publicBuilds, "*", buildVolumeBacking))
+		for _, image := range images {
+			n, _ := allocatedBytes(image)
+			sum += n
+		}
+		return sum
+	}
+	runner := &stepRunner{fail: true, install: func(spec contract.ProcessSpec) error {
+		unpacked, err := os.Create(filepath.Join(spec.Workdir, "unpacked"))
+		if err != nil {
 			return err
 		}
-		c := newCacheAt(t.TempDir(), tc.sweep, runner, contract.SystemClock{})
-		act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r})
-		if tc.next == 0 {
-			if err != nil || steps != 2 {
-				t.Fatalf("the build did not finish in a larger volume: %d steps, %v", steps, err)
+		defer unpacked.Close()
+		block := make([]byte, 4<<20)
+		for range lent >> 22 {
+			if _, err := unpacked.Write(block); err != nil {
+				_, err := fmt.Fprintln(spec.Logs, "No space left on device")
+				return err
 			}
-			c.Release(act.Key)
-			continue
+			if n := used(); n > lent {
+				t.Errorf("builds wrote %d bytes of a %d-byte reservation", n, lent)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		var failure *contract.CauseError
-		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
-			t.Fatalf("%s: full staging did not request a larger reservation: %v", tc.name, err)
-		}
-		if got := c.measuredBytes(r.Key); steps != 1 || got != tc.next {
-			t.Fatalf("%s: after %d steps the next build reserves %d staging bytes, want %d", tc.name, steps, got, tc.next)
-		}
+		return nil
+	}}
+	c := newCacheAt(root, files.NewSweeper(lent), runner, contract.SystemClock{})
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	var builds sync.WaitGroup
+	for _, key := range []string{r.Key, hash("another recipe")} {
+		builds.Go(func() {
+			r := r
+			r.Key = key
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+				t.Errorf("a full reservation did not ask for more room: %v", err)
+			}
+		})
 	}
-}
-
-// filledSweeper's disk fills up after each volume is made.
-type filledSweeper struct{ contract.Sweeper }
-
-func (s *filledSweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
-	hold, err := s.Sweeper.Reserve(ctx, writes...)
-	return &filledReservation{DiskReservation: hold}, err
-}
-
-type filledReservation struct {
-	contract.DiskReservation
-	made bool
-}
-
-func (r *filledReservation) Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error) {
-	if r.made {
-		return false, syscall.ENOSPC
-	}
-	r.made = true
-	return r.DiskReservation.Allocate(path, bytes, allocate)
+	builds.Wait()
 }
 
 func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
@@ -848,14 +962,14 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 			return
 		}
 		staging := r.IsolatedStagingBytes(0)
-		if free <= files.Floor(total)+3*staging/2 {
+		if free <= files.Floor(total)+3*staging {
 			probeErr = fmt.Errorf("fixture lacks headroom after mount: %d bytes free", free)
 			return
 		}
 		aboveFloor := free - files.Floor(total)
-		// The backing file has already been charged to free space. Leave
-		// enough for the pending copy and confirm another write fits.
-		fitsErr = files.CheckHeadroom(t.Context(), sweep, root, aboveFloor-3*staging/2)
+		// The volume and the pending copy hold their room. Confirm that
+		// another write fits beside them.
+		fitsErr = files.CheckHeadroom(t.Context(), sweep, root, aboveFloor-5*staging/2)
 		competing = aboveFloor - staging/2
 		probeErr = files.CheckHeadroom(t.Context(), sweep, root, competing)
 	}}, io.Discard)

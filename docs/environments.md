@@ -95,31 +95,34 @@ when that worker advertises support for the smaller estimate. Other
 workers count every wheel. The estimate includes wheels with unfamiliar
 platform tags. The factor covers downloading, unpacking and building.
 When `uv.lock` supplies no usable sizes, staging starts with 1 GiB.
+That size is only a start. A lock can leave out the size of its largest
+wheels, as locks from the PyTorch index do.
 Admission reserves room above the disk floor for the build volume and a
-verified copy of the same size. Only the host's room above its floor, or
-its storage reservation, bounds them.
+verified copy of the same size. While the installer runs, the worker
+reserves more for both and gives it to the mounted volume before it fills,
+so the installer continues without a restart. A build that no production job
+waits for never evicts files that production reads. The volume can grow to
+twice its first size, or to 16 GiB if that is more, as far as the host can
+make room. On macOS it can't pass half the room that was free when it was
+made. A build that fills its whole volume records a larger size, and the next
+try gets a volume four times as large, or less if the host could not make
+room for that.
 The worker holds that room until the build and its staging cleanup finish,
-so competing admissions share the same disk budget.
+so builds and other writers share the same disk budget. The volume refuses
+a write past what its build has reserved.
 Status gives the required and available bytes when the build is waiting for
-disk. When a build outgrows its reservation, it reports `build_disk_limit`
-and retries when the worker can increase the reservation. A complete
-image that is too large to publish gives the next build an exact copy
-requirement. If the installer fills the volume before finishing, the
-worker normally grows the staging budget fourfold. For a target-specific
-build it tries the all-platform estimate first if smaller, and allows
-both copies to fit within the room observed at admission. If the full
-volume already used that allowance, the worker waits for more space.
-Each retry reserves both copies again. Older workers keep the last
-learned size or use the all-platform estimate for a cold build. Growth never
-counts against the build retry budget. When the host cannot hold the
-larger build, it waits for disk like any other write and status says the
-worker needs more disk space.
+disk. If an installer fills the volume faster than it grows, the worker
+doubles the volume and repeats that installer step with its finished
+downloads still there. When the host has no more room to give, the build
+reports `build_disk_limit`, the worker records a reservation a quarter
+larger, and the build retries when that fits. This never counts against the
+build retry budget.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
 worker inventory and `myce status`. Install it on the worker's `PATH` and
 restart the worker to rerun the capability probe. macOS uses Seatbelt and a
-preallocated APFS disk image. Workers start reporting custody while the
+sparse APFS disk image. Workers start reporting custody while the
 isolated build probe is pending. The probe runs the same pinned, verified uv
 as real isolated builds, writes its version through the sandbox, and unmounts
 the volume before advertising support. Windows and workers without these

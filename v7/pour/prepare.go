@@ -193,7 +193,7 @@ func (p *pass) yieldDisk(j *job, r *route) bool {
 		on.vols = maps.Clone(on.vols)
 		for name, bytes := range freed {
 			v := on.vols[name]
-			v.spent -= min(v.spent, bytes)
+			v.free = contract.AddBytes(v.free, bytes)
 			on.vols[name] = v
 		}
 		return on.fits(r.writes, false)
