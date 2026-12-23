@@ -816,7 +816,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	// that placement after started clears the previous attempt's holds.
 	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
 		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
-			w.waitForDisk(w.job(j.ID), a.Machine, r.Cause, r.RefusedDisk)
+			w.waitForDisk(w.job(j.ID), a, r.Cause, r.RefusedDisk)
 		}
 	}
 	switch r.Phase {

@@ -39,6 +39,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			continue
 		}
 		if refused {
+			p.wantDisk(r)
 			continue
 		}
 		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {
@@ -148,14 +149,16 @@ func (p *pass) replaces(j *job, r *route) string {
 
 // wantDisk tells the machine's sweep how much room a waiting job needs.
 func (p *pass) wantDisk(r *route) {
-	id := r.m.v.ID
+	id, production := r.m.v.ID, r.j.v.Class == "production"
+	kept := production && r.j.v.DiskRetries[id].OnlyDelayed(r.m.v)
 	for _, on := range r.m.v.Sample.Disk {
 		v := r.m.disk.vols[on.ID]
-		need := contract.AddBytes(v.spent, r.m.disk.added(r.writes, on.ID))
-		if need <= v.free && !v.unsettled {
+		added := r.m.disk.added(r.writes, on.ID)
+		need := contract.AddBytes(v.spent, added)
+		if need <= v.free && !v.unsettled && !(kept && added > 0) {
 			continue
 		}
-		p.out.WantDisk(id, on, need, r.j.v.Class == "production")
+		p.out.WantDisk(id, on, need, production)
 	}
 }
 

@@ -1113,6 +1113,7 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	reading.Need = files.RefusedNeed(err)
+	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	return &reading
 }
 

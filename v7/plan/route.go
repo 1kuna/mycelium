@@ -259,7 +259,7 @@ func (r *route) sizeHost() {
 	}
 	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
-		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.DiskRetries[r.m.v.ID].Need)
+		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.DiskRetries[r.m.v.ID].Missing(r.m.v))
 		r.scratch = clampBytes(r.writes.state)
 	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
@@ -309,7 +309,7 @@ func (p *pass) admit(template route) *route {
 	}
 	retry, refused := r.j.v.DiskRetries[m.v.ID]
 	why := ""
-	if refused && retry.Waiting(m.v.Sample) {
+	if refused && retry.Waiting(m.v) {
 		why = retry.Reason
 	}
 	why = cmp.Or(r.diskShort(), why)
