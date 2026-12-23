@@ -405,6 +405,8 @@ maintenance:
   evicts on demand: unneeded entries, then retained failure files, then
   entries only queued work reads, each lowest learned value first (reuse
   decayed per attempt times seconds to produce again, per byte; #3373).
+  A write that wouldn't fit even then evicts nothing, and only production
+  work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at

@@ -79,6 +79,39 @@ func TestGrowingBuildLeavesPromisedDisk(t *testing.T) {
 	}
 	h.until(func() bool { return remaining() == 16*mib }, true)
 
-	proc.done <- contract.Exit{}
-	h.until(func() bool { return grow(48*mib) == nil }, true)
+	// Its tree may still write when the next worker can't adopt it.
+	delete(h.runner.adopt, ref1)
+	h.stop()
+	h.w.wg.Wait()
+	reserve(boot())
+	if !h.phase(ref1, contract.PhaseRecovering)() {
+		t.Fatal("adopted")
+	}
+	h.until(func() bool { return remaining() == 16*mib }, true)
+	if err := grow(25 * mib); !errors.Is(err, files.ErrNoRoom) {
+		t.Fatalf("the build took promised disk from a job that may still run: %v", err)
+	}
+	if err := grow(20 * mib); err != nil {
+		t.Fatalf("the preserved files count twice: %v", err)
+	}
+	h.runner.exited = func(c contract.Custody) bool { return c.Ref == ref1 }
+	h.until(func() bool { return grow(16*mib) == nil }, true)
+}
+
+func TestAttemptBytesCountsAFileOnce(t *testing.T) {
+	d := attemptDirs(t.TempDir(), "a")
+	if err := makeDirs(d); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(d.Scratch, "shard")
+	if err := os.WriteFile(first, make([]byte, 1<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := attemptBytes(d)
+	if err := os.Link(first, filepath.Join(d.Checkpoint, "save")); err != nil {
+		t.Fatal(err)
+	}
+	if got := attemptBytes(d); got != want {
+		t.Fatalf("a second name for the file made %d bytes into %d", want, got)
+	}
 }

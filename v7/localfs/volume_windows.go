@@ -139,3 +139,6 @@ func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 func Writable(string) error { return nil }
 
 func Allocated(info os.FileInfo) uint64 { return uint64(info.Size()) }
+
+// LinkedInode can't be told from the entry alone on Windows.
+func LinkedInode(os.FileInfo) any { return nil }

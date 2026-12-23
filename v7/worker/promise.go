@@ -35,12 +35,13 @@ func (w *worker) promiseDisk(a *attempt) error {
 	return files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch-min(l.Variant.MinScratch, l.DiskBytes))
 }
 
-// resumePromise takes the hold again for a command that outlived its worker.
-func (w *worker) resumePromise(a *attempt) {
+// resumePromise takes the hold again for a command that outlived its worker, or
+// may have. It is counted on its own time, so check-ins don't wait for it.
+func (w *worker) resumePromise(a *attempt, preserved bool) {
 	if a.launch.DiskBytes == 0 {
 		return
 	}
-	hold, err := files.Resume(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, a.launch.DiskBytes)
+	hold, err := files.Resume(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, a.launch.DiskBytes, preserved)
 	if err != nil {
 		log.Printf("worker: %v: disk hold after restart: %v", a.ref, err)
 		return
@@ -53,12 +54,13 @@ func (w *worker) resumePromise(a *attempt) {
 // into used room. Otherwise every byte would count twice against other work.
 func (w *worker) settlePromise(a *attempt, p *diskPromise) {
 	peak := a.launch.DiskBytes
-	for settled := uint64(0); ; {
+	first := true
+	for settled := uint64(0); ; first = false {
 		began := time.Now()
 		written := attemptBytes(a.dirs)
 		written = min(written-min(written, p.base), peak)
 		// Each change replans the machine's work, so skip the small ones.
-		if step := max(written, settled) - min(written, settled); step > peak/50 || step > 0 && (written == peak || written == 0) {
+		if step := max(written, settled) - min(written, settled); first || step > peak/50 || step > 0 && (written == peak || written == 0) {
 			files.Settle(p.hold, written)
 			settled = written
 		}
@@ -85,6 +87,7 @@ func (a *attempt) endPromise() {
 // environment is mounted or read-only.
 func attemptBytes(d contract.AttemptDirs) uint64 {
 	var n uint64
+	linked := map[any]bool{}
 	for _, root := range []string{d.Work, d.Tmp, d.Checkpoint, d.Scratch} {
 		volume, err := localfs.Device(root)
 		if err != nil {
@@ -104,6 +107,12 @@ func attemptBytes(d contract.AttemptDirs) uint64 {
 				return nil
 			}
 			if info, err := entry.Info(); err == nil && entry.Type().IsRegular() {
+				if id := localfs.LinkedInode(info); id != nil {
+					if linked[id] {
+						return nil
+					}
+					linked[id] = true
+				}
 				n += localfs.Allocated(info)
 			}
 			return nil

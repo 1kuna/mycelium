@@ -844,12 +844,55 @@ func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract
 			At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
 			Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}})
 		must(t, err)
-		for _, need := range r.DiskNeed {
-			_ = files.CheckHeadroom(e.ctx, sweep, root, need) // the worker's maintenance pass
-		}
-		files.Keep(sweep, map[string]uint64{root: r.KeepDisk[id]})
+		// The worker's maintenance pass.
+		_ = files.CheckHeadroom(e.ctx, sweep, root, r.ProductionDisk[id])
+		_ = files.CheckHeadroom(files.WithSpare(e.ctx), sweep, root, r.DiskNeed[id])
+		files.Keep(sweep, map[string]uint64{root: r.ProductionDisk[id]})
 		e.tick()
 		return find(r, contract.ActStart)
+	}
+}
+
+// A job too large for what the machine can free says so and costs no idle
+// file, while a smaller one behind it still gets its room.
+func TestDiskThatCantBeFreed(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			store := &storeEntries{entries: []contract.CacheEntry{
+				{Key: "running", Volume: root, Bytes: 4 * gib, InUse: true},
+				{Key: "model", Volume: root, Bytes: 3 * gib},
+			}}
+			sweep.Register(store)
+			submit := func(size uint64) contract.Job {
+				s := spec("x")
+				s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: size}
+				defer e.tick()
+				return e.submit(s)
+			}
+			checkin()
+			large := submit(6 * gib)
+			for range 30 {
+				if checkin() != nil {
+					t.Fatal("started without its disk")
+				}
+			}
+			if len(store.entries) != 2 {
+				t.Error("evicted an idle file for a request it could not meet")
+			}
+			if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") {
+				t.Errorf("the job waits without saying why: %+v", h)
+			}
+			submit(3 * gib)
+			for range 5 {
+				if checkin() != nil {
+					return
+				}
+			}
+			t.Error("the larger job hides the smaller one's need")
+		})
 	}
 }
 
@@ -933,5 +976,52 @@ func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
 			}
 			t.Fatal("production never started")
 		})
+	}
+}
+
+// A launch whose setup is refused beside its own hold needs room for both. One
+// that is refused again and again, whatever the reading says, is tried less often.
+func TestRepeatedRefusalsSlowDown(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+		for need, most := range map[string]int{"both": 1, "unknown": 8} {
+			t.Run(name+"/"+need, func(t *testing.T) {
+				e, sweep, root, checkin := ledgerQueue(t, planner())
+				checkin()
+				s := spec("x")
+				s.Disk = &contract.DiskNeeds{MinScratchBytes: 5 * gib}
+				e.submit(s)
+				e.tick()
+				launches, reports := 0, []contract.AttemptReport(nil)
+				for range 60 {
+					got := checkin(reports...)
+					reports = nil
+					if got == nil {
+						continue
+					}
+					launches++
+					ctx := files.WithWriteOwner(e.ctx, got.Ref)
+					hold, err := sweep.Need(ctx, root, got.Launch.DiskBytes)
+					must(t, err)
+					refusal := files.CheckHeadroom(ctx, sweep, root, 4*gib)
+					hold.Release()
+					if !errors.Is(refusal, files.ErrNoRoom) {
+						t.Fatal(refusal)
+					}
+					retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+					if need == "unknown" {
+						for id := range retry.Need {
+							retry.Need[id] = 1
+						}
+					}
+					reports = []contract.AttemptReport{{Ref: got.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+						Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
+				}
+				if launches == 0 || launches > most {
+					t.Errorf("launched %d times in an hour into the same refusal, want at most %d", launches, most)
+				}
+			})
+		}
 	}
 }

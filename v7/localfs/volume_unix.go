@@ -88,6 +88,14 @@ func Writable(dir string) error {
 	return nil
 }
 
+// LinkedInode identifies a file that has other names. It is nil for any other.
+func LinkedInode(info os.FileInfo) any {
+	if st := info.Sys().(*syscall.Stat_t); st.Nlink > 1 {
+		return [2]uint64{uint64(st.Dev), st.Ino}
+	}
+	return nil
+}
+
 // Allocated is the disk a file occupies, which can be less than its length.
 func Allocated(info os.FileInfo) uint64 {
 	return uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512

@@ -225,24 +225,28 @@ func (p *pass) reclaim(r *route) {
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 		return
 	}
-	for volume, v := range m.volumes.space {
-		adds := m.volumes.additional(r.writes, volume)
-		need := contract.AddBytes(v.committed, adds)
+	for _, on := range m.v.Sample.Disk {
+		v := m.volumes.space[on.ID]
+		need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, on.ID))
 		if !v.below && v.free >= need {
 			continue
 		}
-		if r.j.v.Class == "production" {
-			p.out.KeepRoom(id, volume, adds)
-		}
-		if p.out.VolumeNeed == nil {
-			p.out.VolumeNeed = map[string]map[string]uint64{}
-		}
-		if p.out.VolumeNeed[id] == nil {
-			p.out.VolumeNeed[id] = map[string]uint64{}
-		}
-		p.out.VolumeNeed[id][volume] = max(p.out.VolumeNeed[id][volume], need)
-		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
+		p.out.WantDisk(id, on, need, r.j.v.Class == "production")
 	}
+}
+
+// diskShort says why r's machine can't free the disk r needs, or "".
+func (r *route) diskShort() string {
+	for i := range r.m.v.Sample.Disk {
+		on := &r.m.v.Sample.Disk[i]
+		if on.Idle == nil || r.m.volumes.space == nil {
+			continue
+		}
+		if why := on.Short(r.m.volumes.additional(r.writes, on.ID), r.j.v.Class == "production"); why != "" {
+			return why
+		}
+	}
+	return ""
 }
 
 // yieldDisk has less urgent builds on r's machine give up their disk when it

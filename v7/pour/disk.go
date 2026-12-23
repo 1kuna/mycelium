@@ -162,6 +162,20 @@ func (d disk) fits(w writes, empty bool) bool {
 	return len(d.vols) > 0
 }
 
+// refuses says why j's disk can't be had on r's machine now, whatever the
+// worker evicts, or "".
+func (r *route) refuses(j *contract.JobView) string {
+	for _, on := range r.m.v.Sample.Disk {
+		if why := on.Short(r.m.disk.added(r.writes, on.ID), j.Class == "production"); why != "" {
+			return why
+		}
+	}
+	if t, ok := j.DiskRetries[r.m.v.ID]; ok && t.Waiting(r.m.v.Sample) {
+		return t.Reason
+	}
+	return ""
+}
+
 // short says what w lacks on the first volume it does not fit.
 func (d disk) short(w writes) string {
 	for _, id := range sortedKeys(d.vols) {
