@@ -2462,6 +2462,12 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	}
 	refuse("m2", "s2", second)
 	e.tick()
+	if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+		t.Fatalf("first machine was offered the failed build again at once: %+v", st)
+	}
+	e.clock.Advance(contract.EnvironmentRetryDelay)
+	e.checkin("m1", "s1")
+	e.tick()
 	third := find(e.checkin("m1", "s1"), contract.ActStart)
 	if third == nil {
 		t.Fatal("first route was not offered again")
@@ -2638,9 +2644,8 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 			if osName == "darwin" {
 				inv.Sandbox = []string{"seatbelt"}
 			}
-			checkin := func(updated bool) contract.CheckinReply {
+			checkin := func() contract.CheckinReply {
 				t.Helper()
-				inv.ProjectNPM = updated
 				reply, err := e.q.Checkin(e.ctx, contract.Checkin{
 					Machine: "worker", Session: "worker-session", Inventory: &inv,
 					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
@@ -2662,7 +2667,7 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 				"pixi.toml":         []byte("[workspace]"),
 				"pixi.lock":         []byte("version: 6\nenvironments:\n  default:\n    channels: []\n    packages: {linux-64: []}\npackages: []"),
 			}}
-			checkin(false)
+			checkin()
 			j := e.submit(s)
 			e.tick()
 			if got := e.job(j.ID); got.Attempt != 1 {
@@ -2670,13 +2675,9 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 			}
 			e.cfg.Variants = buildenv.Variants
 			e.reopen()
-			if st := find(checkin(false), contract.ActStart); st != nil {
-				t.Fatalf("old worker received an npm launch after queue upgrade: %+v", st)
-			}
-			checkin(true)
+			st := find(checkin(), contract.ActStart)
 			e.tick()
 			if osName == "linux" {
-				st := find(checkin(true), contract.ActStart)
 				if st == nil || !st.Launch.Variant.ProjectNPM() || st.Launch.Variant.Target.OS != "linux" {
 					t.Fatalf("updated worker did not receive its locked variant: %+v", st)
 				}
@@ -2728,14 +2729,12 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
-	receipts := false
 	reports := map[string]contract.EnvironmentPreparation{}
 	const tail = "Hash mismatch: private installer output"
 	var staleFor string
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
-		inv.ProjectNPM = receipts
-		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: receipts,
+		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
 				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
@@ -2769,12 +2768,6 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	quiet.Class, quiet.Logs = "production", "none"
 	disabled := e.submit(quiet)
 	e.tick()
-	for _, host := range hosts {
-		if r := check(host); r.PrepareKey != "" {
-			t.Fatalf("previous worker was asked to prepare the new npm cache: %+v", r)
-		}
-	}
-	receipts = true
 	for _, host := range hosts {
 		check(host)
 	}

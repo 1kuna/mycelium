@@ -469,12 +469,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
-		by := p.soon(m)
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
-		r.block = &reason
-		return r
-	}
 	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
 	if r.missing != nil {
 		if detail := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); detail != "" {

@@ -630,7 +630,6 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
-	inv.ProjectNPM = true
 	inv.WheelImages = false
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
@@ -2079,7 +2078,6 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.TargetedIsolatedStaging = w.inventory.TargetedIsolatedStaging
-	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

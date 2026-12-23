@@ -295,13 +295,19 @@ func TestPlacement(t *testing.T) {
 // Never stuck (spec §2.4 items 8-10, §7.2).
 func TestNeverStuck(t *testing.T) {
 	t.Parallel()
-	t.Run("a route that failed reruns on the only machine with no timer", func(t *testing.T) {
+	t.Run("a route that failed reruns on the only machine after its retry delay", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
 		m.refuse = &contract.Cause{Operation: "staging", Class: "host", Code: "staging_failed"}
 		j := f.submit(command("retry-here"))
 		f.until("refused once", func() bool { return m.starts >= 1 })
 		m.refuse = nil
+		f.step()
+		f.step()
+		if m.starts != 1 {
+			t.Fatalf("the failed start was repeated at once: %d starts", m.starts)
+		}
+		f.clock.Advance(contract.EnvironmentRetryDelay)
 		f.until("it reruns on the same machine", m.runsAny(j.ID))
 		if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.State != contract.StateRunning {
 			t.Fatalf("after a refused launch: %+v", got)
