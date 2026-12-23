@@ -63,7 +63,7 @@ func init() {
 }
 
 // summed lists the tables whose rows carry a checksum.
-var summed = slices.DeleteFunc(slices.Clone(sourceTables), func(table string) bool {
+var summed = slices.DeleteFunc(append(slices.Clone(sourceTables), manifests), func(table string) bool {
 	return columns(table, false) == nil
 })
 

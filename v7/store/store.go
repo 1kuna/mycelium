@@ -77,6 +77,7 @@ var appended = map[string][]string{
 func schema() []string {
 	out := []string{
 		tableSchema("meta"),
+		tableSchema(manifests),
 		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
@@ -94,6 +95,7 @@ func schema() []string {
 		out = append(out, tableSchema(table))
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
+	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -556,6 +558,8 @@ type Tx struct {
 	changes []Change
 	batch   *writeBatch
 	stream  *journalCapture
+
+	manifests map[string]contract.FileManifest
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")

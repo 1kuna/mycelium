@@ -288,6 +288,11 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
 				return err
 			}
 		}
+		if root.Inputs != "" {
+			if err := tx.ExpireInputs(root.Inputs); err != nil {
+				return err
+			}
+		}
 		if root.Spec.SubmissionKey == "" {
 			return nil
 		}

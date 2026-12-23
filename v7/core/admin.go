@@ -583,7 +583,11 @@ func (q *Queue) held() map[string]bool {
 		}
 	}
 	for _, j := range q.jobs {
-		hold(refs(stored(j.Spec)))
+		if inputsHeld(j, q.jobs[j.Parent]) {
+			hold(refs(j.OwnInputs))
+		} else {
+			hold(refs(stored(j.Spec)))
+		}
 		hold(refs(j.Outputs))
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))

@@ -83,6 +83,13 @@ type Job struct {
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
 	PiecesRan  bool                      `json:"pieces_ran,omitempty"` // a finished fan-out: some piece ever started
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
+
+	// Inputs names the manifest this job shares with its fan-out:
+	// CommonInputs. OwnInputs holds the files only this job has, which win
+	// when both hold a name. Spec.Files is the result, in memory.
+	Inputs       string                `json:"inputs,omitempty"`
+	CommonInputs contract.FileManifest `json:"-"`
+	OwnInputs    contract.FileManifest `json:"-"`
 }
 
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
@@ -410,29 +417,29 @@ func live(b bool) int {
 }
 
 func (t *Tx) PutJob(j *Job) error {
-	if err := t.Put(Jobs, j.ID, j, j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt)); err != nil {
+	if err := t.Put(Jobs, j.ID, storedRow(j), j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt)); err != nil {
 		return err
 	}
 	return t.updateCompletionJob(j)
 }
 
 func (t *Tx) Job(id string) (*Job, error) {
-	var j Job
-	ok, err := t.Get(Jobs, id, &j)
+	var data json.RawMessage
+	ok, err := t.Get(Jobs, id, &data)
 	if !ok || err != nil {
 		return nil, err
 	}
-	return &j, nil
+	return t.DecodeJob(data)
 }
 
 // Jobs calls fn for each job matching where.
 func (t *Tx) Jobs(where string, args []any, fn func(*Job) error) error {
 	return t.Scan(Jobs, where, args, func(_ string, data []byte) error {
-		var j Job
-		if err := json.Unmarshal(data, &j); err != nil {
+		j, err := t.DecodeJob(data)
+		if err != nil {
 			return err
 		}
-		return fn(&j)
+		return fn(j)
 	})
 }
 
@@ -492,24 +499,28 @@ func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
 // SeeFiles records that a holder named refs at time at.
 func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
+	if !t.write {
+		return errReadOnly
+	}
+	var rows []File
+	named := map[string]bool{"": true}
 	for _, r := range refs {
-		if r.SHA256 == "" {
-			continue
-		}
-		var f File
-		ok, err := t.Get(Files, r.SHA256, &f)
-		if err != nil {
-			return err
-		}
-		if ok && !f.Seen.Before(at) {
-			continue
-		}
-		f = File{FileRef: r, Seen: at}
-		if err := t.Put(Files, r.SHA256, f, at.UnixNano()); err != nil {
-			return err
+		if !named[r.SHA256] {
+			named[r.SHA256] = true
+			rows = append(rows, File{FileRef: r, Seen: at})
 		}
 	}
-	return nil
+	if len(rows) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	_, err = t.affected(Files, false, `INSERT INTO files(id, data, seen)
+		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
+		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
+	return err
 }
 
 // Ledger appends job's entry e. A row keeps only what the queue records;
