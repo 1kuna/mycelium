@@ -1137,6 +1137,7 @@ type RunningAttempt struct {
 	Devices            []string
 	Whole              bool // holds its devices whole (SharesDevice)
 	Cores              float64
+	Threads            int               `json:",omitempty"` // told to its command, which may borrow spare cores beyond Cores
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time         // grant time while launching, then the observed start
 	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
