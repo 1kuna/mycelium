@@ -266,6 +266,13 @@ func Open(cfg Config) (*Queue, error) {
 func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
 func (q *Queue) DamageErr() error         { return q.db.Err() }
 
+// ID names this queue in its backups. Backup copies one committed state to
+// a new local file and checks it.
+func (q *Queue) ID() uint64 { return q.db.ID() }
+func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
+	return q.db.Backup(ctx, path)
+}
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {
@@ -328,7 +335,7 @@ func claimStateRoot(dir, dbName string) error {
 		name := e.Name()
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
 		}
 	}
