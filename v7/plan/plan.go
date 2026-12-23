@@ -100,7 +100,6 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
-	kept          *keep // cached for placing spare replicas
 }
 
 type job struct {

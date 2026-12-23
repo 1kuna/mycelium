@@ -3,9 +3,11 @@ package plan
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +80,115 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 	t.Logf("%d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
 	if starts == 0 || waits == 0 || len(causes) < 4 || len(codes) < 10 {
 		t.Fatalf("generator too narrow: %d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
+	}
+}
+
+// An added engine is never what keeps a waiting job from starting, whichever
+// running work ends first. Replay generated fleets, end their work in random
+// order, and after each end check that nothing more could start without it.
+func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
+	r := rand.New(rand.NewPCG(32, 49))
+	loaded, refused := 0, 0
+	for i := range 4000 {
+		var nodes []contract.MachineView
+		for m := range 1 + r.IntN(3) {
+			var cards []card
+			for k := range r.IntN(4) {
+				cards = append(cards, card{fmt.Sprintf("cuda:%d", k), "cuda", 48})
+			}
+			nodes = append(nodes, node(fmt.Sprintf("m%d", m), 8<<r.IntN(3), 64<<r.IntN(2), cards...))
+		}
+		some := func(id string) contract.JobView {
+			j := cpuJob(id, 1+r.IntN(12), uint64(4+r.IntN(60)))
+			if r.IntN(3) > 0 {
+				j = cardJob(id, "cuda", 1+r.IntN(4)/3, 1+r.IntN(6), uint64(4+r.IntN(40)), uint64(4+r.IntN(44)))
+			}
+			j.Variants[0].Exclusive = r.IntN(4) == 0
+			return j
+		}
+		f := &replay{nodes: nodes, on: map[string]contract.Start{}}
+		for k := range 1 + r.IntN(8) {
+			j := some(fmt.Sprintf("busy%d", k))
+			j.PinHost = nodes[r.IntN(len(nodes))].ID
+			f.jobs = append(f.jobs, j)
+		}
+		f.settle(t)
+		f.jobs = slices.DeleteFunc(f.jobs, func(j contract.JobView) bool { return f.on[j.ID].Job == "" })
+		order := slices.Clone(f.jobs)
+		r.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
+
+		for k := range 1 + r.IntN(3) {
+			j := some(fmt.Sprintf("waiting%d", k))
+			if r.IntN(4) == 0 {
+				j.PinHost = nodes[r.IntN(len(nodes))].ID
+			}
+			f.jobs = append(f.jobs, j)
+		}
+		engine := cardJob("engine", "cuda", 1, 1+r.IntN(4), uint64(1+r.IntN(20)), uint64(4+r.IntN(44)))
+		engine.Class, engine.Preemptible, engine.Replica, engine.Spare = "interactive", true, true, true
+		engine.Variants[0].Exclusive = r.IntN(2) == 0
+		f.jobs = append(f.jobs, engine)
+		for step := range len(order) + 1 {
+			if step > 0 {
+				f.end(order[step-1].ID)
+			}
+			if strings.Contains(f.settle(t)["engine"].Detail, "kept for") {
+				refused++
+			}
+			without := &replay{nodes: nodes, jobs: slices.Clone(f.jobs), on: maps.Clone(f.on)}
+			without.end("engine")
+			without.settle(t)
+			for id := range without.on {
+				if f.on[id].Job == "" {
+					t.Fatalf("fleet %d, after %d ends: the engine on %s keeps %s from starting", i, step, f.on["engine"].Machine, id)
+				}
+			}
+		}
+		if f.on["engine"].Job != "" {
+			loaded++
+		}
+	}
+	t.Logf("the engine loaded in %d fleets and gave way %d times", loaded, refused)
+	if loaded < 500 || refused < 500 {
+		t.Fatal("generator too narrow")
+	}
+}
+
+// replay carries a fleet from plan to plan. Work stays where it started until
+// end removes it.
+type replay struct {
+	nodes []contract.MachineView
+	jobs  []contract.JobView
+	on    map[string]contract.Start
+}
+
+func (f *replay) end(id string) {
+	delete(f.on, id)
+	f.jobs = slices.DeleteFunc(f.jobs, func(j contract.JobView) bool { return j.ID == id })
+}
+
+// settle plans until nothing more starts and returns what still waits.
+func (f *replay) settle(t *testing.T) map[string]contract.Reason {
+	t.Helper()
+	for {
+		s := snapshot(nil, slices.Clone(f.jobs)...)
+		for _, m := range f.nodes {
+			m.Sample.Pools = slices.Clone(m.Sample.Pools)
+			m.Allowance = 5 * time.Second
+			for k := range s.Jobs {
+				if st, ok := f.on[s.Jobs[k].ID]; ok && st.Machine == m.ID {
+					run(&m, &s.Jobs[k], t0.Add(-time.Hour), st.Devices...)
+				}
+			}
+			s.Machines = append(s.Machines, m)
+		}
+		p := planChecked(t, s)
+		if len(p.Starts) == 0 {
+			return p.Reasons
+		}
+		for _, st := range p.Starts {
+			f.on[st.Job] = st
+		}
 	}
 }
 

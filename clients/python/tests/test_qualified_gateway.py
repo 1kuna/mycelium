@@ -1671,8 +1671,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
             pool, = gateway.pools()
-            until = pool.clock() + 120
-            pool.hold_for_queue(dict(head="waiting"), until)
+            pool.fence([], dict(head="waiting"))
             await pool.retire("child-1")
             self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
             sibling = self.additional_recipe("Chat", "worker", device="cuda:1")
@@ -1680,7 +1679,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.fixture.store.approve("team", sibling, self.fixture.store.generation)
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(len(self.submissions), 1)
-            pool.hold_for_queue(dict(head="waiting", device_only=True), until)
+            pool.fence([], dict(head="waiting", device_only=True))
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(self.jobs["child-2"]["allocated_devices"], ["cuda:1"])
             self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)

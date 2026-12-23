@@ -171,7 +171,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 	if request.Sets[0].ReplicaSpare {
 		limit = waiting // an added engine is only worth an opening
 	}
-	held, failures := standing(&base, request.Replaces, request.Sets[0].ReplicaSpare)
+	held := standing(&base, request.Replaces, request.Sets[0].ReplicaSpare)
 	if limit = min(limit, held); limit == starting {
 		return out, nil
 	}
@@ -196,9 +196,6 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 			fillEstimates(&s, est)
 		}
 		n := len(s.Jobs)
-		for i := range s.Jobs {
-			s.Jobs[i].LaunchFailures = failures
-		}
 		s.Jobs = append(slices.Clip(base.Jobs), s.Jobs...)
 		out.Sets = append(out.Sets, plan.PreviewReplicas(s, n))
 	}
@@ -229,12 +226,11 @@ func nearness(q contract.ReplicaQuote) int {
 	return waiting
 }
 
-// standing takes the replaced replicas out of the queue. It returns how near
-// the best of them is, and where they already failed to launch.
-func standing(s *contract.Snapshot, ids []string, spare bool) (int, map[string]map[string]contract.LaunchFailure) {
+// standing takes the replaced replicas out of the queue and returns how near
+// the best of them is.
+func standing(s *contract.Snapshot, ids []string, spare bool) int {
 	best := unplaceable
 	var queued []contract.JobView
-	var failures map[string]map[string]contract.LaunchFailure
 	s.Jobs = slices.DeleteFunc(s.Jobs, func(j contract.JobView) bool {
 		if !slices.Contains(ids, j.ID) {
 			return false
@@ -246,9 +242,6 @@ func standing(s *contract.Snapshot, ids []string, spare bool) (int, map[string]m
 			}
 			best = min(best, near)
 			return false
-		}
-		if j.LaunchFailures != nil {
-			failures = j.LaunchFailures
 		}
 		if spare || !j.Spare { // an added engine is behind all other work
 			queued = append(queued, j)
@@ -262,7 +255,7 @@ func standing(s *contract.Snapshot, ids []string, spare bool) (int, map[string]m
 			best = min(best, nearness(q))
 		}
 	}
-	return best, failures
+	return best
 }
 
 // choose names the set that should serve first, if it is nearer than limit.

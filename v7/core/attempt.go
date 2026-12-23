@@ -260,7 +260,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
-		holdRoute(j, a.Machine, a.VariantKey, hold)
+		q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
 		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
@@ -341,7 +341,7 @@ func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants
 	m := w.machine(machine)
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
 	for _, key := range variants {
-		holdRoute(j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
+		q.holdRoute(w, j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
 			Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
 	}
 	j.Cause = cause
@@ -376,17 +376,35 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 	return true
 }
 
-func holdRoute(j *store.Job, machine, variant string, hold contract.LaunchFailure) {
-	j.LaunchFailures = maps.Clone(j.LaunchFailures)
-	if j.LaunchFailures == nil {
-		j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
+func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold contract.LaunchFailure) {
+	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, hold)
+	// A model engine is replaced by a new job. Its recipe keeps the failure.
+	if !q.legacyPlacement && j.Parent != "" && j.Spec.Class == "interactive" && j.Spec.Preemptible {
+		m := w.machine(machine)
+		m.LoadFailures = withFailure(m.LoadFailures, q.work(j), variant, hold)
+		maps.DeleteFunc(m.LoadFailures, func(_ contract.WorkKey, routes map[string]contract.LaunchFailure) bool {
+			for _, f := range routes {
+				if f.Holds(m.Session, m.Version, m.Inventory.Fingerprint, w.now) {
+					return false
+				}
+			}
+			return true
+		})
 	}
-	routes := maps.Clone(j.LaunchFailures[machine])
+}
+
+func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key K, variant string, hold contract.LaunchFailure) map[K]map[string]contract.LaunchFailure {
+	all = maps.Clone(all)
+	if all == nil {
+		all = map[K]map[string]contract.LaunchFailure{}
+	}
+	routes := maps.Clone(all[key])
 	if routes == nil {
-		routes = make(map[string]contract.LaunchFailure)
+		routes = map[string]contract.LaunchFailure{}
 	}
 	routes[variant] = hold
-	j.LaunchFailures[machine] = routes
+	all[key] = routes
+	return all
 }
 
 func launchFailureStep(cause *contract.Cause) string {

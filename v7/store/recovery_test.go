@@ -151,6 +151,24 @@ func TestUncertainCommitIsReadBack(t *testing.T) {
 	stops(d)
 }
 
+// The checkpoint, the full check and any reader can hold SQLite's writer lock
+// for a moment. A decision waits for it.
+func TestWriteWaitsForWriterLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := openTest(t, path)
+	defer d.Close()
+	other := quietsql.Open(sqliteDSN(path, "mode=rw&_txlock=immediate"))
+	defer other.Close()
+	held, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(100*time.Millisecond, func() { held.Rollback() })
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", 1) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Killed at any moment, the queue keeps every decision it acknowledged and
 // opens again. The child's rows are large, so its checkpoint runs nearly
 // all the time and most kills land inside one.

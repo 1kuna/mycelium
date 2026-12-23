@@ -241,7 +241,7 @@ func TestCandidate(t *testing.T) {
 	ready := func() {
 		t.Helper()
 		since := time.Now()
-		l.eventually("the worker checks in", time.Minute, func() bool {
+		l.eventually("the worker checks in", func() bool {
 			var status struct {
 				Machines []struct {
 					LastSeen time.Time `json:"last_seen"`
@@ -260,7 +260,7 @@ func TestCandidate(t *testing.T) {
 		return ref
 	}
 	queue.start(installed)
-	l.eventually("the queue answers", 30*time.Second, func() bool {
+	l.eventually("the queue answers", func() bool {
 		return l.c.Call(l.ctx, http.MethodGet, "/api/status", nil, nil) == nil
 	})
 	worker.start(installed)
@@ -294,7 +294,7 @@ func TestCandidate(t *testing.T) {
 	// saves waits until the job has saved twice, so it is well under way.
 	saves := func(j contract.Job) {
 		t.Helper()
-		l.eventually("the job saves", 5*time.Minute, func() bool {
+		l.eventually("the job saves", func() bool {
 			now := l.job(j.ID)
 			if now.State.Terminal() || now.Hold != nil && now.Hold.Owner != contract.OwnerMycelium {
 				fail(now)
@@ -306,7 +306,7 @@ func TestCandidate(t *testing.T) {
 	// its command run a second time.
 	once := func(j contract.Job, result string) {
 		t.Helper()
-		l.finishes(j.ID, 5*time.Minute) // the live worker may be using this Mac
+		l.finishes(j.ID)
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.Starts != 1 || strings.TrimSpace(l.result(done)) != result {
 			fail(done)
@@ -342,7 +342,7 @@ func TestCandidate(t *testing.T) {
 
 	step("fill the disk with a job running and another waiting")
 	running = plain("full", "echo ran > result.txt; sleep 8")
-	l.eventually("the job runs", 30*time.Second, func() bool { return l.job(running.ID).State == contract.StateRunning })
+	l.eventually("the job runs", func() bool { return l.job(running.ID).State == contract.StateRunning })
 	filler := filepath.Join(disk, "filler")
 	fill(t, filler)
 	waiting := plain("waited", "echo ran > result.txt")

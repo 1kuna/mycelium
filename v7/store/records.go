@@ -363,6 +363,8 @@ type Machine struct {
 	Preparation    *Preparation       `json:"preparation,omitempty"`
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
+	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
 }
 
 // File is one entry of the file reference index. Seen is the latest time a

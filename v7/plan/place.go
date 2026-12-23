@@ -305,7 +305,6 @@ func (p *pass) backlog(j *job) int {
 func (p *pass) start(j *job, r *route, why string) {
 	p.quote(r)
 	delete(p.out.Environments, j.v.ID)
-	p.kept = nil // this start takes room
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why

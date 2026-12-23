@@ -287,13 +287,18 @@ func (p *pass) fitRoute(r *route) *route {
 // Retry a failed route after new worker evidence, not on another report of
 // the same session, software and execution environment. A failure with a
 // retry time also clears then.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) contract.LaunchFailure {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
-	failure := j.LaunchFailures[m.ID][key]
-	if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
-		return failure.Detail
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.LoadFailures[j.Work][key])
 	}
-	return ""
+	for _, failure := range failures {
+		if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
+			return failure
+		}
+	}
+	return contract.LaunchFailure{}
 }
 
 // admit applies the checks that change as this pass places work.
@@ -323,82 +328,38 @@ func (p *pass) admit(template route) *route {
 	return r
 }
 
-// keep is the room that waiting jobs need, so a spare replica leaves it.
-type keep struct {
-	homes []*route           // where each whole job fits once current releases finish
-	cards map[*device]string // for a job that fits nowhere yet, every open card it could use
-}
-
-func (p *pass) keepRoom() *keep {
-	k := &keep{cards: map[*device]string{}}
-	var spent []placement
-	// Spare replicas come last, so every other start is decided.
-	for _, j := range p.order {
-		if j.v.Spare || j.started != nil || !j.v.Ready || j.v.Reason != nil || p.limit(j) != "" {
-			continue
-		}
-		if home := p.home(j); home != nil {
-			k.homes = append(k.homes, home)
-			spent = append(spent, p.hold(home, home.devices, &holder{}, true))
-			continue
-		}
-		for _, m := range p.machines {
-			for vi := range j.v.Variants {
-				if r := p.template(j, vi, m); r.ruled == "" && (r.block == nil || r.block.Owner == contract.OwnerMycelium) {
-					for _, d := range m.freeCards(r, (*holder).releasing) {
-						k.cards[d] = cmp.Or(k.cards[d], j.v.ID)
-					}
-				}
-			}
-		}
-	}
-	p.restore(spent...)
-	return k
-}
-
-func (p *pass) home(j *job) *route {
-	for _, m := range p.machines {
-		for vi := range j.v.Variants {
-			r := *p.template(j, vi, m)
-			if !r.open() || !r.diskFits() {
-				continue
-			}
-			if cards, ok := m.fit(&r, (*holder).releasing); ok {
-				r.devices = cards
-				return &r
-			}
-		}
-	}
-	return nil
-}
-
-// leaveRoom limits a spare replica to cards that no waiting job needs. If too
-// few are left, it names such a job.
+// leaveRoom keeps a spare replica from delaying a waiting job. The replica may
+// stay for good and nothing says which work ends first, so it must fit beside
+// current work and every waiting job that could run here, each on all the cards
+// it could use. Then whatever ends, those jobs have the room they would have had
+// alone. It names the first job without enough. A job at its project or group
+// limit waits for its turn, not for room.
 func (p *pass) leaveRoom(r *route) string {
-	if _, ok := r.m.fit(r, nil); !ok {
+	m := r.m
+	if _, ok := m.fit(r, nil); !ok {
 		return ""
 	}
-	if p.kept == nil {
-		p.kept = p.keepRoom()
-	}
-	waiter := ""
-	r.cands = slices.DeleteFunc(r.m.freeCards(r, nil), func(d *device) bool {
-		waiter = cmp.Or(p.kept.cards[d], waiter)
-		return p.kept.cards[d] != ""
-	})
-	var spent []placement
-	for _, home := range p.kept.homes {
-		if home.m == r.m {
-			waiter = home.j.v.ID
-			spent = append(spent, p.hold(home, home.devices, &holder{}, true))
+	var waiting []*job
+	for _, j := range p.order {
+		if !j.v.Spare && j.started == nil && j.v.Ready && j.v.Reason == nil && p.limit(j) == "" {
+			waiting = append(waiting, j)
 		}
 	}
-	cards, ok := r.m.fit(r, (*holder).releasing)
-	p.restore(spent...)
-	if !ok {
-		return waiter
+	var spent []placement
+	defer func() { p.restore(spent...) }()
+	for _, j := range waiting {
+		for vi := range j.v.Variants {
+			w := p.template(j, vi, m)
+			if w.ruled != "" || w.block != nil && (w.block.Code == contract.ReasonParityRequired || w.block.Code == contract.ReasonLaunchFailure) {
+				continue // it can't start here until someone acts
+			}
+			spent = append(spent, p.hold(w, cardIDs(w.cands), &holder{}, false))
+		}
+		if _, ok := m.fit(r, nil); !ok || !r.diskFits() {
+			return j.v.ID
+		}
 	}
-	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !slices.Contains(cards, d.d.ID) })
+	r.cands = m.freeCards(r, nil)
 	return ""
 }
 
@@ -452,9 +413,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
-		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
-		switch failure := j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]; {
+	if failure := launchFailure(j.v, m.v, *v, p.now); failure.Detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Detail)
+		switch {
 		case failure.Unsupported:
 			reason.Clears = "another machine that can install the packages has room"
 			reason.Next = "wait for that machine, or resubmit with packages that support this platform"
