@@ -1392,6 +1392,9 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		j := w.job(r.Ref.Job)
 		a.ResultTransferred = true
 		outcome := r.Outcome
+		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt && !q.legacyPlacement {
+			outcome = sidecarOutcome(j, a, &r)
+		}
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
