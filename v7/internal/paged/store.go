@@ -831,6 +831,9 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 	if k.Space == Work && r.Size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
+	// A Work row is not in the directory the collector marks. Once this
+	// link takes its value and the row is gone, only this mark keeps it.
+	b.store.keepObject(id)
 	return b.bind(k, attr, id)
 }
 
