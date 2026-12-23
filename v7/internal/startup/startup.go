@@ -14,8 +14,13 @@ import (
 
 // Passing reports an error that clears without a change to this install: a full
 // disk, a held lock or port, a share or network that isn't there yet. A
-// missing or unreadable file, a refused permission and bad data don't.
+// missing or unreadable file, a refused permission and bad data don't. An error
+// can say so itself with Lasting, whatever caused it.
 func Passing(err error) bool {
+	var known interface{ Lasting() bool }
+	if errors.As(err, &known) && known.Lasting() {
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) || localfs.LockBusy(err) || passingHost(err) {
 		return true
 	}

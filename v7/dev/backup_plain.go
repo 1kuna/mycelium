@@ -101,7 +101,7 @@ func (b plainBackup) write(ctx context.Context, open func(context.Context) *bufi
 	}
 	defer in.Close()
 	h := plainBackupHeader{Magic: plainBackupMagic, Queue: b.queue.ID(), Generation: b.queue.Generation(), Sequence: seq, At: at.UnixNano()}
-	if h.Digest, err = h.digest(in); err != nil {
+	if h.Digest, err = h.digest(bufio.NewReaderSize(pacedReader{ctx, in}, 1<<20)); err != nil {
 		return at, 0, err
 	}
 	if _, err := in.Seek(0, io.SeekStart); err != nil {
@@ -113,6 +113,21 @@ func (b plainBackup) write(ctx context.Context, open func(context.Context) *bufi
 	}
 	_, err = io.Copy(out, in)
 	return at, seq, errors.Join(err, out.Flush())
+}
+
+// pacedReader leaves the disk to others between reads.
+type pacedReader struct {
+	ctx context.Context
+	in  io.Reader
+}
+
+func (r pacedReader) Read(p []byte) (int, error) {
+	start := time.Now()
+	n, err := r.in.Read(p)
+	if err == nil {
+		err = store.Yield(r.ctx, start, int64(n))
+	}
+	return n, err
 }
 
 // restorePlain puts a plain queue's backup into an empty state directory.

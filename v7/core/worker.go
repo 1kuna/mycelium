@@ -446,6 +446,9 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if err := q.admitStarts(w, rec, envMachine.Inventory, c, builds, reply); err != nil {
 				return err
 			}
+			if key := q.plan.Yields[c.Machine]; key != "" && reply.PrepareKey == "" && q.yields(key, c) {
+				reply.PrepareInstead = key
+			}
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil

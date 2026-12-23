@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"sync"
@@ -931,5 +932,86 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	must(t, e.q.planPass())
 	if reply := check(); reply.Recipe == nil {
 		t.Fatal("surplus did not reopen builder admission")
+	}
+}
+
+// Builds that hold the disk an urgent job lacks stop one at a time, only as many
+// as it needs, and don't come back for it before the job starts.
+func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		for _, tc := range []struct {
+			class   string
+			scratch uint64
+			stops   int
+		}{{"production", 30 * gib, 1}, {"production", 60 * gib, 2}, {"production", 95 * gib, 0}, {"experiment", 30 * gib, 0}} {
+			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib), func(t *testing.T) {
+				e := newEnv(t)
+				e.cfg.Planner = planner
+				e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
+					v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1}
+					if key := s.Run.Command[0]; key == "job" {
+						v.MinScratch, v.FirstRunHost = tc.scratch, gib
+					} else {
+						v.Target.Platform, v.Cards, v.MinDeviceBytes = "cuda", 1, gib
+						v.Environment = &contract.EnvironmentRecipe{Key: key, Backend: "uv", StagingEstimate: 30 * gib}
+					}
+					return []contract.Variant{v}, nil
+				}
+				e.reopen()
+				inv := inventory
+				inv.Kind.Platforms = []string{"cpu", "cuda"}
+				inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 * gib}}
+				building := map[string]contract.EnvironmentPreparation{}
+				round := func() contract.CheckinReply {
+					e.clock.Advance(time.Second)
+					disk := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 200 * gib, FreeBytes: 130 * gib, RoomBytes: 90 * gib, LentBytes: 160 * gib}
+					for key := range building {
+						disk.Writes = append(disk.Writes, contract.PendingWrite{ID: uint64(len(disk.Writes) + 1), Content: "env/" + key, Peak: 30 * gib, Remaining: 30 * gib})
+					}
+					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+						ParallelBuilds: true, SetupPermits: 6, Environments: building, LedgerComplete: true,
+						Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Disk: []contract.DiskVolume{disk},
+							Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
+					must(t, err)
+					return r
+				}
+				round()
+				for _, key := range []string{"a", "b", "c"} {
+					e.submit(spec(key))
+				}
+				for range 4 {
+					e.tick()
+					if r := round(); r.Recipe != nil {
+						building[r.PrepareKey] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}
+					}
+				}
+				if len(building) != 3 {
+					t.Fatalf("builds under way: %v", building)
+				}
+				s := spec("job")
+				s.Class = tc.class
+				j := e.submit(s)
+				stops := 0
+				for range 6 {
+					e.tick()
+					r := round()
+					if r.Recipe != nil && e.job(j.ID).Attempt == 0 {
+						t.Fatalf("a build of %s took the disk back", r.PrepareKey)
+					}
+					if r.PrepareInstead != "" {
+						stops++
+						delete(building, r.PrepareInstead)
+						// The plan that stopped it is still in force.
+						if r = round(); r.Recipe != nil {
+							t.Fatalf("a build of %s took the disk back", r.PrepareKey)
+						}
+					}
+				}
+				if started := e.job(j.ID).Attempt != 0; stops != tc.stops || started != (tc.stops > 0) {
+					t.Fatalf("%d builds stopped, started %t: %+v", stops, started, e.job(j.ID).Reason)
+				}
+			})
+		}
 	}
 }

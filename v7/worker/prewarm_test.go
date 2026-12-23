@@ -1161,6 +1161,92 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	}
 }
 
+// Two builds together took the last RAM. A job a byte over its estimate was
+// killed for it by the same reading that asked the first build to stop.
+func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
+	const gib = 1 << 30
+	for _, stuck := range []bool{false, true} {
+		h := newHarness(t)
+		w := h.w
+		entered, release := make(chan struct{}, 2), make(chan struct{})
+		w.cfg.Envs = stalledEnvs{entered: entered}
+		if stuck {
+			w.cfg.Envs = stuckEnvs{entered: entered, release: release}
+		}
+		read := func(builds int) {
+			h.prober.set(func(s *contract.Sample) {
+				s.FreeCPUs = 8
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: uint64(12-4*builds) * gib, ReserveBytes: 4 * gib}}
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 8*gib + 1}}}
+			})
+			h.clock.Advance(contract.MemoryPeriod)
+			w.observe(h.ctx, true)
+		}
+		killed := func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.attempts[ref1].stop != nil
+		}
+		read(0)
+		d := start(ref1)
+		d.Launch.Class, d.Launch.Expected = "production", map[string]uint64{"ram": 8 * gib}
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		read(0)
+		for _, key := range []string{"older", "newer"} {
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatalf("the %s build never started", key)
+			}
+			h.clock.Advance(time.Millisecond)
+		}
+		w.mu.Lock()
+		newer := w.preparations["newer"]
+		w.mu.Unlock()
+		read(2)
+		if newer.ctx.Err() == nil || killed() {
+			t.Fatalf("stuck %t: newer build stopped %t, job killed %t", stuck, newer.ctx.Err() != nil, killed())
+		}
+		if stuck {
+			read(2)
+			if killed() {
+				t.Fatal("the job was killed while a build had yet to exit")
+			}
+			h.clock.Advance(buildWait)
+			read(2)
+			if !killed() {
+				t.Fatal("a build that won't stop switched the memory rule off")
+			}
+		} else {
+			<-newer.done
+			read(1)
+			if killed() || onlyBuild(w) == nil {
+				t.Fatalf("job killed %t, or the older build stopped with room for both", killed())
+			}
+		}
+		close(release)
+		w.stopPreparations()
+		h.stop()
+	}
+}
+
+// During an update an older queue asks a build to give way by naming the one
+// that takes over.
+func TestBuildYieldsToAnOlderQueue(t *testing.T) {
+	w := newHarness(t).w
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	w.preparations = map[string]*preparation{"bulk": {key: "bulk", ctx: ctx, cancel: cancel}}
+	defer func() { w.preparations = nil }()
+	w.applyPreparation(contract.CheckinReply{PrepareKey: "urgent"})
+	if ctx.Err() == nil {
+		t.Fatal("the build kept its room")
+	}
+}
+
 // A queue takes one log per check-in and settles a failure on its first
 // report, so each failure goes out with its own log.
 func TestFailedPreparationsEachReportTheirLog(t *testing.T) {

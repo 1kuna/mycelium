@@ -82,6 +82,10 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 			flip(t, path, c.old, c.new)
 			// Nothing reads the row: the check beside the queue finds it, at
 			// the earliest while the queue is still opening.
+			longAgo := time.Now().Add(-2 * checkEvery)
+			if err := os.Chtimes(path+checkedSuffix, longAgo, longAgo); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
 			d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
 			if err == nil {
 				select {

@@ -2,6 +2,7 @@ package pour
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -17,6 +18,7 @@ type build struct {
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
+	var short []*route
 	for _, r := range routes {
 		if r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
@@ -29,6 +31,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 			p.wantDisk(r)
+			short = append(short, r)
 			if full == nil && r.missing != nil {
 				full = r
 			}
@@ -49,6 +52,11 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		return
 	}
 	if best == nil {
+		for _, r := range short {
+			if p.yieldDisk(j, r) {
+				break
+			}
+		}
 		if full != nil {
 			state := full.m.v.Environments[full.missing.Key]
 			state.State, state.Machine, state.Detail = cmp.Or(state.State, contract.EnvironmentPending), full.m.v.ID, full.m.disk.short(full.writes)
@@ -105,12 +113,13 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return true
 	}
 	state := v.Environments[r.missing.Key]
+	_, yields := p.out.Yields[v.ID]
 	switch {
 	case !v.Prewarm || m.block != nil || state.WaitingToRetry(p.now, v.Sample) || state.Cause.BuildRepairDetail() != "":
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case v.BuildRAM > 0 || m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
+	case yields || v.BuildRAM > 0 || m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
 		return false
 	}
 	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
@@ -150,6 +159,35 @@ func (p *pass) wantDisk(r *route) {
 		p.out.VolumeNeed[id][name] = max(p.out.VolumeNeed[id][name], need)
 		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 	}
+}
+
+// yieldDisk has less urgent builds on r's machine give up their disk when it
+// is all j lacks there.
+func (p *pass) yieldDisk(j *job, r *route) bool {
+	m, id := r.m, r.m.v.ID
+	if _, taken := p.out.Yields[id]; taken || m.tight || m.stalls(r) || len(m.claims) > 0 {
+		return false
+	}
+	if _, fits := m.fit(r, nil); !fits {
+		return false
+	}
+	key, ok := m.v.YieldForDisk(j.tier, p.s.BuildTiers, func(freed map[string]uint64) bool {
+		on := m.disk
+		on.vols = maps.Clone(on.vols)
+		for name, bytes := range freed {
+			v := on.vols[name]
+			v.spent -= min(v.spent, bytes)
+			on.vols[name] = v
+		}
+		return on.fits(r.writes, false)
+	})
+	if ok {
+		if p.out.Yields == nil {
+			p.out.Yields = map[string]string{}
+		}
+		p.out.Yields[id] = key
+	}
+	return ok
 }
 
 // prefetch sends each machine the inputs of the first job expected there, so

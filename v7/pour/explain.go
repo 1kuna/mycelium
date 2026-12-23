@@ -72,6 +72,7 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	}
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
 	x.By = nil // it doesn't fit even once all that will end by itself has ended
+	x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
 	return x
 }
 
@@ -82,11 +83,11 @@ func (p *pass) lacks(r *route) string {
 	case m.tight:
 		return "RAM is short"
 	case m.stalls(r):
-		return fmt.Sprintf("programs there are stalling on memory: until that stops, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
+		return fmt.Sprintf("programs there are stalling on memory, and none is free in a piece large enough for new GPU work: until that changes, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
 	case m.free("ram", nil) < r.ram:
-		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), m.holders("ram"))
+		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.free("ram", nil) < min(r.opening, m.empty):
-		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), m.holders("ram"))
+		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return "needs more disk: the sweep evicts cache nobody is using"
 	case m.setups <= 0:

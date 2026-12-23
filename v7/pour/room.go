@@ -665,6 +665,27 @@ func (m *machine) bare() int64 {
 	return ram.free - ram.cache
 }
 
+// ungrown is the RAM running work was granted beyond what it is counted for
+// here. The worker still sets it aside when it checks a launch.
+func (m *machine) ungrown() (n int64) {
+	for _, h := range m.holds {
+		if h.a != nil {
+			n += max(0, clamp(h.a.Expected["ram"])-h.need["ram"])
+		}
+	}
+	return n
+}
+
+// uncached says whether the worker would let r launch as things stand, with no
+// cache freed. Only on a card that others use too must its RAM be wholly free.
+func (m *machine) uncached(r *route) bool {
+	room := m.bare()
+	if len(r.cards) > 0 && !slices.ContainsFunc(r.cards, func(c *card) bool { return m.peers(c, nil) > 0 }) {
+		room = m.free("ram", nil)
+	}
+	return r.ram+m.ungrown() <= room
+}
+
 // atOnce is the RAM that is free or that the worker can free before a launch.
 func (m *machine) atOnce(g gone) int64 {
 	ram := m.pools["ram"]

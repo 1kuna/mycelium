@@ -12,6 +12,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // During a rolling upgrade an older stager reports only the storage class.
@@ -245,17 +246,27 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 }
 
 // A worker that freed its file cache and still lacked room gets the job back
-// after a while, and the job loses nothing.
+// after a while, or once a reading shows room that needs no cache freed. The
+// job loses nothing.
 func TestCacheNotFreedWaits(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	j := e.submit(spec("x"))
+	cache := uint64(30 << 30)
+	checkin := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory, Attempts: reports, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30, ReclaimableBytes: cache}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
 	offer := func() *contract.Directive {
-		e.checkin("m1", "s1")
+		checkin()
 		e.tick()
-		return find(e.checkin("m1", "s1"), contract.ActStart)
+		return find(checkin(), contract.ActStart)
 	}
 	cause := contract.ErrLaunchRAM.Cause
 	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed its own file cache"
@@ -264,7 +275,7 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		if first == nil {
 			t.Fatal("the route was not tried")
 		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &cause})
+		checkin(contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &cause})
 		e.clock.Advance(wait - time.Second)
 		if early := offer(); early != nil {
 			t.Fatalf("tried again before %s", wait)
@@ -275,8 +286,19 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		}
 		e.clock.Advance(time.Second)
 	}
-	if offer() == nil {
+	last := offer()
+	if last == nil {
 		t.Fatal("the route stayed closed")
+	}
+	checkin(contract.AttemptReport{Ref: last.Ref, Phase: contract.PhaseRefused, Cause: &cause})
+	e.clock.Advance(time.Second)
+	if offer() != nil {
+		t.Fatal("tried again while cache still holds the room")
+	}
+	cache = 0
+	e.clock.Advance(time.Second)
+	if offer() == nil {
+		t.Fatal("room that needs no cache freed did not end the wait")
 	}
 }
 
