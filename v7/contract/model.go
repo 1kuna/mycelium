@@ -1180,6 +1180,7 @@ type JobView struct {
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
 	ReplicaDrain  time.Duration `json:",omitempty"`
 	Replica       bool          // replica placement may displace only resumable work
+	Spare         bool          `json:",omitempty"` // placed after all other waiting jobs, displacing nothing
 	Allowed       []string      // project and job allow-lists, intersected; nil = any
 	Excluded      []string
 	PinHost       string

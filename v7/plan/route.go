@@ -306,6 +306,14 @@ func (p *pass) admit(template route) *route {
 		return r
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
+	if r.j.v.Spare {
+		if waiter := p.leaveOnlyCards(r); waiter != "" {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "kept for "+waiter+", which can use no other card")
+			r.block = &b
+			return r
+		}
+	}
 	if deficit := r.startDeficit(); deficit != "" {
 		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
@@ -313,6 +321,58 @@ func (p *pass) admit(template route) *route {
 		r.block = &b
 	}
 	return r
+}
+
+// leaveOnlyCards drops each card that a waiting job depends on from a spare
+// replica's choices. It names such a job when too few cards remain.
+func (p *pass) leaveOnlyCards(r *route) string {
+	if p.onlyCards == nil {
+		// Spare replicas come last, so every other start is decided.
+		p.onlyCards = map[*device]string{}
+		for _, j := range p.order {
+			if !j.v.Spare && j.started == nil && j.v.Ready && j.v.Reason == nil && p.limit(j) == "" {
+				for _, d := range p.dependsOn(j) {
+					p.onlyCards[d] = j.v.ID
+				}
+			}
+		}
+	}
+	waiter := ""
+	r.cands = slices.DeleteFunc(slices.Clone(r.cands), func(d *device) bool {
+		waiter = cmp.Or(p.onlyCards[d], waiter)
+		return p.onlyCards[d] != ""
+	})
+	if r.hasCardSet(r.cands) {
+		return ""
+	}
+	return waiter
+}
+
+// dependsOn lists the cards a job cannot run without.
+func (p *pass) dependsOn(j *job) []*device {
+	var needed []*device
+	for _, m := range p.machines {
+		for vi := range j.v.Variants {
+			r := p.template(j, vi, m)
+			if r.ruled != "" || r.block != nil && r.block.Owner != contract.OwnerMycelium {
+				continue
+			}
+			var cards []*device
+			for _, d := range r.cands {
+				if d.off == "" {
+					cards = append(cards, d)
+				}
+			}
+			switch {
+			case len(cards) < r.width:
+				continue
+			case r.width == 0 || len(cards) > r.width || needed != nil && !slices.Equal(cards, needed):
+				return nil
+			}
+			needed = cards
+		}
+	}
+	return needed
 }
 
 // routeTemplate resolves worker-specific needs and eligibility.

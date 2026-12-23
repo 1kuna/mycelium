@@ -105,6 +105,7 @@ func (q *Queue) replicaViews(parent, child *store.Job, variants []contract.Varia
 	v.Replica = true // the new parent is not in q.jobs until commit
 	v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 	v.ReplicaDrain = time.Duration(child.Spec.ReplicaDrainSeconds) * time.Second
+	v.Spare = child.Spec.ReplicaSpare
 	views := make([]contract.JobView, len(parent.Children))
 	for i, id := range parent.Children {
 		v.ID = id

@@ -84,6 +84,10 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_drain_seconds",
 			"drain requires non-saving replicas and 1 to 1800 seconds"))
 	}
+	if submitted.ReplicaSpare && !r.Replicas {
+		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_spare",
+			"only replicas asking for immediate admission can be limited to spare room"))
+	}
 	keyErr := submitted.ValidateSubmissionKey()
 	fp := submissionFingerprint(r, store.Fingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}

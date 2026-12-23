@@ -100,6 +100,7 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
+	onlyCards     map[*device]string // the waiting job that can use no other card
 }
 
 type job struct {
@@ -136,7 +137,15 @@ func newPass(s *contract.Snapshot) *pass {
 			p.order = append(p.order, j)
 		}
 	}
-	slices.SortFunc(p.order, func(a, b *job) int { return a.rank.compare(b.rank) })
+	slices.SortFunc(p.order, func(a, b *job) int {
+		if a.v.Spare != b.v.Spare {
+			if a.v.Spare {
+				return 1
+			}
+			return -1
+		}
+		return a.rank.compare(b.rank)
+	})
 	for i, j := range p.order {
 		j.position = i
 		p.out.Ranked = append(p.out.Ranked, j.v.ID)

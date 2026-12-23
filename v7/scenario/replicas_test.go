@@ -242,6 +242,76 @@ func TestReplicaPreviewDuringExclusiveReclaim(t *testing.T) {
 	}
 }
 
+// Chat outranks an experiment, so an ordinary replica takes the one card a
+// waiting experiment can run on. Another copy of a model that is already
+// serving must leave it.
+func TestSpareReplicaLeavesTheOnlyUsableCard(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, largeGPU, largeGPU)
+	short, other := f.machine("large-gpu-a"), f.machine("large-gpu-b")
+	model := func(key string, spare bool) contract.Spec {
+		s := replicaSpec(key)
+		s.FanOut.Pieces = s.FanOut.Pieces[:1]
+		s.Needs.Platform.Required = []string{"cuda"}
+		s.ExclusiveDevice, s.ReplicaDrainSeconds, s.ReplicaSpare = true, 1800, spare
+		return s
+	}
+	load := func(key string, spare bool, on *machine) {
+		t.Helper()
+		var parent contract.Job
+		if status, body := f.call("POST", "/api/jobs/replicas", model(key, spare)); status != 200 || json.Unmarshal(body, &parent) != nil {
+			t.Fatalf("%s: %d %s", key, status, body)
+		}
+		engine := parent.FanOut.Children[0]
+		f.until(key+" serving", on.runsAny(engine))
+		if err := on.exit(engine, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until(key+" gone", func() bool { return f.state(engine).Terminal() && !on.runs(engine) })
+		f.step()
+	}
+	refused := func(key string) {
+		t.Helper()
+		if status, body := f.call("POST", "/api/jobs/replicas", model(key, true)); status != 409 {
+			t.Fatalf("%s: %d %s, want a refusal", key, status, body)
+		}
+		_, body := f.call("POST", "/api/resolve?replica_preview=1", contract.ReplicaPreviewRequest{Sets: []contract.Spec{model("preview", true)}})
+		var q contract.ReplicaPreview
+		if json.Unmarshal(body, &q) != nil || len(q.Sets) != 1 || q.Sets[0][0].Ready {
+			t.Fatalf("%s: preview disagrees with admission: %s", key, body)
+		}
+	}
+	if status, body := f.call("POST", "/api/jobs/replicas/queue", model("queued", true)); status != 400 {
+		t.Fatalf("a queued replica asked for spare room: %d %s", status, body)
+	}
+
+	short.ownerRAM = 200 * gib
+	batch := sized(class(gpu("batch", 8), "experiment"), 100)
+	batch.AllowedMachines = []string{short.id}
+	waiting := f.submit(batch).ID
+	f.step()
+	if f.state(waiting) != contract.StateQueued {
+		t.Fatal("the experiment should wait for host RAM")
+	}
+	load("elsewhere", true, other)
+
+	busy := class(gpu("busy", 60), "experiment")
+	busy.ExclusiveDevice, busy.AllowedMachines = true, []string{other.id}
+	running := f.submit(busy).ID
+	f.until("the other card is busy", other.runsAny(running))
+	f.step()
+	refused("last-card")
+	if other.stopped(running) != nil {
+		t.Fatal("a spare replica stopped running work")
+	}
+	load("ordinary", false, short)
+	if _, err := f.c.Cancel(f.ctx, waiting); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	load("free-again", true, short)
+}
+
 func TestReplicaResizeBeforeRelease(t *testing.T) {
 	t.Parallel()
 	single := xpuHost
