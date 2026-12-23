@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -21,12 +22,14 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/one"
 )
 
 // Version is this binary's release, set by the build.
 var Version = "dev"
 
-const usage = `Usage: myce COMMAND [options]
+const usage = `Usage: myce ANY COMMAND       Run it on all your computers as if they were one
+       myce COMMAND [options]
 
   join     Lend this machine
   leave    Stop lending this machine
@@ -43,7 +46,8 @@ const usage = `Usage: myce COMMAND [options]
   feedback Report private workflow feedback
 
 To add a machine, run myce invite and paste its output there.
-Run myce COMMAND --help for command options.`
+Run myce COMMAND --help for command options.
+If a program has the name of a myce command, put -- before it.`
 
 type stdio struct {
 	in       io.Reader
@@ -82,8 +86,23 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		fmt.Fprintf(stderr, "unknown command %q\n%s\n", name, usage)
-		return 2
+		if name == "--" && len(args) > 1 {
+			args = args[1:]
+		} else if strings.HasPrefix(name, "-") {
+			fmt.Fprintf(stderr, "unknown option %q\n%s\n", name, usage)
+			return 2
+		}
+		code, err := one.Run(args)
+		if errors.Is(err, exec.ErrNotFound) {
+			if name != "--" {
+				fmt.Fprintf(stderr, "unknown command %q, and no program here has that name\n%s\n", name, usage)
+				return 2
+			}
+			fmt.Fprintf(stderr, "myce: %s: command not found\n", args[0])
+		} else if err != nil {
+			fmt.Fprintln(stderr, "myce:", redact(err.Error()))
+		}
+		return code
 	}
 	ctx, stop := signalContext()
 	defer stop()

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/body"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -30,6 +31,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/one"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -39,6 +41,12 @@ import (
 var version = "dev"
 
 func main() {
+	one.Reexec()
+	body.Reexec()
+	if body.IsGuest() {
+		one.Guest()
+		return
+	}
 	cli.Version, dev.Version, install.Version = version, version, version
 	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
