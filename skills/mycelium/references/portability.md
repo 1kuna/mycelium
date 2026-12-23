@@ -102,7 +102,7 @@ compares the output files, and uses the form for real work only when they agree.
 
 To let a form be shown, write the answer to output files as JSON, NumPy,
 safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
-make runs repeatable. A job that draws random numbers on the GPU stays on the GPU it was written for.
+make runs repeatable. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
 Declare your own variant when you have one: it is used instead.
 
 ## A variant per backend

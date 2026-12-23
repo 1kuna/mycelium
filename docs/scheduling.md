@@ -29,8 +29,9 @@ derived variant is never first choice by default: it has to be shown.
    rounding-sized noise, and must stay within three times the movement it causes.
 3. An agreeing form is shown: later jobs of the same project and kind of work
    may run in it on that kind of GPU, priced from its measured setup and run
-   times. A disagreeing one is refused. One whose answer moves by 1% or more
-   from noise alone, or that draws random numbers, stays unproven.
+   times. A disagreeing one is refused, and so is one whose answer
+   can't be judged: noise alone moves it by 1% or more, or it differs and the
+   job draws random numbers.
 
 A trial's output is never delivered. A shown form that later fails is run again
 as written, and is refused if that succeeds. Jobs with a pinned card or
