@@ -103,13 +103,6 @@ to wait for fresh evidence that all attempts and cleanup have finished.
 Use `myce status --sections machines` for the effective role, inventory,
 current pool readings and release.
 
-## Queue runtime
-
-`queue_runtime` reports the installed queue's latest self-check: `state` is
-`pending`, `fresh`, `late`, `failed` or `unmanaged` (a foreground queue such
-as `myce dev`); `session` changes on restart; `failure` is a fixed code. See
-the [activation check](operations.md#check-queue-activation).
-
 ## Queue restart grace
 
 A `queue_stalled` error describes a single client call that went a full

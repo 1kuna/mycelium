@@ -542,15 +542,15 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 		waiting.Estimates = map[contract.RouteKey]contract.Estimate{key: slow}
 		next := cardJob("next", "cuda", 1, 1, 2, 6)
 		next.Estimates = map[contract.RouteKey]contract.Estimate{key: e}
-		s := snapshot([]contract.MachineView{host}, waiting, next)
-		p := newPass(&s)
-		machine := p.byID[host.ID]
-		r := p.routeNow(p.jobs[waiting.ID], 0, machine)
-		p.take(r, r.devices)
 		for _, setup := range []time.Duration{0, 6 * time.Second} {
 			estimate := e
 			estimate.Setup = setup
 			next.Estimates[key] = estimate
+			s := snapshot([]contract.MachineView{host}, waiting, next)
+			p := newPass(&s)
+			machine := p.byID[host.ID]
+			r := p.routeNow(p.jobs[waiting.ID], 0, machine)
+			p.take(r, r.devices)
 			r = p.routeNow(p.jobs[next.ID], 0, machine)
 			want := 8 * time.Second
 			if setup > 0 {

@@ -627,7 +627,7 @@ func TestCommandReferencePlacement(t *testing.T) {
 
 // Arm both queue implementations before the same decision. A disconnected
 // wait might finish after the replacement is already listening.
-func watchPlanHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
+func watchHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
 	t.Helper()
 	id := contract.WorkerSession{Machine: c.Machine, Session: c.Session}
 	_, disconnected := hints.WatchCheckin(id)
@@ -672,10 +672,11 @@ func TestCommandPlanning(t *testing.T) {
 			_, err := e.q.Checkin(e.ctx, c)
 			must(t, err)
 			checkinCommand(t, r, c, 2)
+			must(t, r.primePlanner(t.Context(), 2))
 			f = workerChoices(r, 2)
 			e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
-			standalone := watchPlanHints(t, e.q, c)
-			member := watchPlanHints(t, &Member{exec: r}, c)
+			standalone := watchHints(t, e.q, c)
+			member := watchHints(t, &Member{exec: r}, c)
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
 			standalone(1)
@@ -765,8 +766,9 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	must(t, e.q.prepareSubmission(e.ctx, a))
 	// The planner breaks ties by ID. Freeze the same IDs in both inputs.
 	a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return derivedID(choices.Seed, "job", uint64(i)) })
-	standalone := watchPlanHints(t, e.q, workerRound(1))
-	member := watchPlanHints(t, &Member{exec: r}, workerRound(1))
+	must(t, r.primePlanner(t.Context(), 2))
+	standalone := watchHints(t, e.q, workerRound(1))
+	member := watchHints(t, &Member{exec: r}, workerRound(1))
 	e.q.lockForPlan()
 	_, err := e.q.local().admit(a, nil)
 	e.q.mu.Unlock()
@@ -1360,7 +1362,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				}
 				return nil
 			}))
-			standalone, member := watchPlanHints(t, e.q, c), watchPlanHints(t, r, c)
+			standalone, member := watchHints(t, e.q, c), watchHints(t, r, c)
 			if class == "experiment" {
 				// Offer the higher priority build without a grant. Repeating
 				// its selection on the next pass must not wake the worker again.

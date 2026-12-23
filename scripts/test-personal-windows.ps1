@@ -111,39 +111,12 @@ if ($Phase -in 'All', 'Install') {
 
 if ($Phase -in 'All', 'Upgrade') {
     $fixture = Get-Content -LiteralPath $fixturePath -Raw | ConvertFrom-Json
-    $bridge = Join-Path $env:LOCALAPPDATA 'MyceliumHostBridge'
-    $helper = Join-Path $bridge 'myce-host-bridge.exe'
-    $config = Join-Path $bridge 'bridge.json'
-    $keep = Join-Path $bridge 'user.txt'
-    New-Item -ItemType Directory -Path $bridge | Out-Null
-    Set-Content -LiteralPath $helper -Value 'retired bridge binary'
-    Set-Content -LiteralPath $config -Value 'retired bridge credential'
-    Set-Content -LiteralPath $keep -Value 'user file'
-    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    if (!(Test-Path -LiteralPath $run)) { New-Item -Path $run | Out-Null }
-    Set-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridge' -Value ('"' + $helper + '" serve')
-    Set-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridgeTestUnrelated' -Value 'unrelated startup entry'
-    $taskName = 'MyceliumHostBridge-Setup'
-    $taskArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $env:RUNNER_TEMP +
-        '\Setup.ps1" -Action Install -Receipt "' + $env:RUNNER_TEMP + '\receipt.json" -TaskName ' + $taskName
-    $taskAction = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe') -Argument $taskArgs
-    Register-ScheduledTask -TaskName $taskName -Action $taskAction -User (whoami.exe) | Out-Null
-
     Install-Msi '/i' $Msi 'upgrade'
     Assert-Install $Version
     if ((Get-LocalUser -Name $fixture.User).SID.Value -ne $fixture.Sid) { throw 'Upgrade replaced the native runner account' }
-    foreach ($file in @($helper, $config)) {
-        if (Test-Path -LiteralPath $file) { throw 'Upgrade left a retired host bridge file' }
-    }
-    if (Get-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridge' -ErrorAction SilentlyContinue) {
-        throw 'Upgrade left the retired host bridge startup entry'
-    }
-    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-        throw 'Upgrade left the retired host bridge setup task'
-    }
-    if ((Get-Content -LiteralPath $keep) -ne 'user file' -or
-        (Get-ItemPropertyValue -LiteralPath $run -Name 'MyceliumHostBridgeTestUnrelated') -ne 'unrelated startup entry') {
-        throw 'Upgrade modified an unrelated file or startup entry'
+    $run = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if ((Get-ItemPropertyValue -LiteralPath $run -Name Mycelium) -ne ('"' + (Join-Path $install 'Mycelium.exe') + '" --tray')) {
+        throw 'The tray does not start at sign-in'
     }
     # What Finish launches starts and stays up.
     Write-Host 'Checking installed app launch'
@@ -172,6 +145,9 @@ if ($Phase -in 'All', 'Uninstall') {
     if (Test-Path -LiteralPath $install) { throw 'The uninstall left the installed binaries' }
     if (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Mycelium.lnk')) {
         throw 'The uninstall left a Start menu shortcut'
+    }
+    if (Get-ItemProperty -LiteralPath 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Mycelium -ErrorAction SilentlyContinue) {
+        throw 'The uninstall left the sign-in entry'
     }
     if ((Get-Content -LiteralPath $marker) -ne 'retained worker data') { throw 'Worker data was modified' }
     Write-Host 'Checking the installer signature status'

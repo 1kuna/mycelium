@@ -185,6 +185,12 @@ func (w *worker) finishDeletion(a *attempt) {
 			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
+		if len(rec.SharedModels) > 0 {
+			receipt.Retained = append(receipt.Retained, contract.RetainedSharedModels)
+			for _, model := range rec.SharedModels {
+				receipt.RetainedArtifacts = append(receipt.RetainedArtifacts, "model:"+model)
+			}
+		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}

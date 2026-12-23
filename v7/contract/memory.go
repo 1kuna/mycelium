@@ -33,7 +33,7 @@ func (s Sample) MemoryAtStop(ref AttemptRef) *MemoryStopReading {
 		if p.Name != "ram" && !ok {
 			continue
 		}
-		pool := StopPool{FreeBytes: p.FreeBytes, ReserveBytes: p.ReserveBytes, Pressure: p.Pressure}
+		pool := StopPool{FreeBytes: p.FreeBytes, ReserveBytes: p.ReserveBytes, Pressure: p.Pressure || p.OSWarning}
 		if ok {
 			pool.FootprintBytes = &b
 		}

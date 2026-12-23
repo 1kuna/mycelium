@@ -612,6 +612,11 @@ func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
 				return reply
 			}
 			checkin()
+			must(t, r.prime(t.Context(), e.clock))
+			must(t, r.primePlanner(t.Context(), 2))
+			woken := watchHints(t, r, c)
+			checkin()
+			woken(0)
 			switch tc.cause {
 			case contract.StopPause:
 				jobCommandAt(t, r, command.Request{Op: command.Pause, First: j.ID}, contract.PauseJobRequest{
@@ -629,6 +634,7 @@ func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
 					t.Fatalf("expected cooperative save directive, got %+v", d)
 				}
 			}
+			woken(1)
 			assertSaveStop(checkin())
 			report.Phase, report.Stopping = contract.PhaseSaving, true
 			for minute := uint64(1); minute <= 19; minute++ {
@@ -638,15 +644,18 @@ func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
 			}
 			applyEvent(t, r, command.Event{Op: command.Tick}, facts())
 			assertSaveStop(checkin())
+			woken(0)
 
 			// An explicit cancellation still supersedes a save and can
 			// escalate through the ordinary non-saving stop path.
 			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: j.ID}, nil, facts())
+			woken(1)
 			if d := find(checkin(), contract.ActStop); d == nil || d.Save || d.Cause != contract.StopCancel {
 				t.Fatalf("expected cancellation, got %+v", d)
 			}
 			now = now.Add(5 * time.Minute)
 			applyEvent(t, r, command.Event{Op: command.Tick}, facts())
+			woken(1)
 			if d := find(checkin(), contract.ActKill); d == nil || d.Cause != contract.StopCancel {
 				t.Fatalf("expected cancelled attempt to escalate, got %+v", d)
 			}

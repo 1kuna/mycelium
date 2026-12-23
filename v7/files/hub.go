@@ -65,6 +65,20 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		return "", 0, err
 	}
 	key := contract.ModelKey(m)
+	if s.public != nil {
+		// A model the hub gives anyone is not this attempt's data. One
+		// already in the machine's cache adds nothing to it either.
+		_, err := os.Stat(filepath.Join(s.public.root, key))
+		public := err == nil
+		if !public {
+			if public, err = s.hub.public(ctx, m); err != nil {
+				return "", 0, err
+			}
+		}
+		if public {
+			return s.public.model(ctx, m, dir)
+		}
+	}
 	return s.tree(ctx, key, dir, 0, func(tmp string, reserve func(uint64) error) (uint64, error) {
 		return s.hub.snapshot(ctx, m, tmp, reserve)
 	})
@@ -88,6 +102,24 @@ func validateModel(m contract.ModelSnapshot) error {
 
 func validRepo(repo string) bool {
 	return cleanName(repo) && strings.Count(repo, "/") <= 1 && !strings.ContainsAny(repo, " ?#%")
+}
+
+// public reports whether the hub says anyone can read the model. A hub that
+// doesn't say keeps the model in the attempt.
+func (h hub) public(ctx context.Context, m contract.ModelSnapshot) (bool, error) {
+	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision))
+	if err != nil {
+		return false, err
+	}
+	defer res.Body.Close()
+	var info struct {
+		Private *bool `json:"private"`
+		Gated   any   `json:"gated"` // false, or how access is granted
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64*mib)).Decode(&info); err != nil {
+		return false, fail("input_staging", "invalid_response", "", err)
+	}
+	return info.Private != nil && !*info.Private && info.Gated == false, nil
 }
 
 // sibling is one file of a hub revision listing.
