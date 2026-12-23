@@ -79,7 +79,8 @@ The ranked plan picks a compatible worker. A worker builds as many recipes
 side by side as it has free cores, uncommitted host RAM and disk room for,
 at background priority, so running jobs keep their speed. Jobs that need the
 same recipe share its build. If RAM or disk gets tight, the least
-urgent build stops first, reports why and waits for more room. A job over
+urgent build stops first, reports why and waits for more room. If RAM
+is still short after that, all the others stop together. A job over
 its RAM estimate is stopped only if builds have not given back enough
 within five seconds. When a more urgent job lacks only disk that builds have
 reserved, as many of them stop as it needs. An isolated build that fills its

@@ -907,7 +907,10 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
 		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
 	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
-	if j.StartWait != nil && (!wait || !sameBuild) {
+	// The release before this one can't read a build's receipt, so going back to
+	// it would lose the pause. Move the saved deadline on before much is at stake.
+	save := j.StartWait != nil && build != nil && w.now.Sub(*j.StartWait) >= min(time.Minute, j.StartBy.Sub(*j.StartWait)/2)
+	if j.StartWait != nil && (!wait || !sameBuild || save) {
 		j = w.job(j.ID)
 		q.endStartWait(j, w.now)
 	}
