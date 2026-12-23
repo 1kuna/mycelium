@@ -135,7 +135,7 @@ type worker struct {
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
-	syncFile          func(*os.File) error // replicated journals
+	syncFile          func(*os.File) error // custody journals
 	legacyReleases    []contract.LegacyRelease
 	environ           []string // the worker's own environment, read once; jobs get the filtered part
 	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
@@ -250,12 +250,10 @@ func newWorker(cfg Config) (*worker, error) {
 		logWake:     make(chan struct{}, 1),
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
+		syncFile:    (*os.File).Sync,
 		attempts:    map[contract.AttemptRef]*attempt{},
 		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
-	}
-	if cfg.Cluster != "" {
-		w.syncFile = (*os.File).Sync
 	}
 	return w, nil
 }
@@ -932,10 +930,12 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	// Checking in without a predecessor tells the queue to forget it.
 	// Keep naming it until both the session and custody records are current.
+	// Directives wait for the write. If it fails, a plain queue's worker still
+	// takes them: a release may be what frees a full disk.
 	if c.PreviousSession != "" {
 		if w.rebindLocked() && w.saved {
 			w.prevSession = ""
-		} else if w.cfg.Cluster != "" {
+		} else if w.rebinding != nil || w.cfg.Cluster != "" {
 			w.mu.Unlock()
 			return
 		}
@@ -1012,7 +1012,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
-	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale) {
+	if c.Retry || c.Sample.MemoryStale {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 			return d.Action == contract.ActStart
 		})
@@ -1154,9 +1154,6 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 // the previous one. It reports whether every record now names it. Caller
 // holds w.mu.
 func (w *worker) rebindLocked() bool {
-	if w.cfg.Cluster == "" {
-		return w.rebindRecordsLocked()
-	}
 	if w.rebinding != nil {
 		select {
 		case ok := <-w.rebinding:
@@ -1192,7 +1189,7 @@ func (w *worker) rebindLocked() bool {
 
 func (w *worker) rebindRecordsLocked() bool {
 	ok := true
-	// A replicated write drops w.mu, so don't carry a map iterator across it.
+	// A write drops w.mu, so don't carry a map iterator across it.
 	for _, a := range slices.Collect(maps.Values(w.attempts)) {
 		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
 			continue
@@ -1395,17 +1392,17 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		a.checkpoint = read[i].checkpoint
 	}
 	matched := pairedLocked()
-	if matched || w.cfg.Cluster == "" && probeGeneration == w.probeGeneration {
+	if matched {
 		w.diskReady, w.diskCached = ready, cached
 		w.diskBuilds = builds
 	}
-	w.applyHostLocked(s, matched || w.cfg.Cluster == "")
+	w.applyHostLocked(s, matched)
 }
 
 // applyLocked takes a memory reading's pools and attempts and applies the
 // memory rule. It leaves the last host reading in place.
 func (w *worker) applyLocked(s contract.Sample, idle bool) {
-	paired := w.cfg.Cluster == "" || !s.MemoryStale
+	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
@@ -1460,9 +1457,7 @@ func (w *worker) applyLocked(s contract.Sample, idle bool) {
 	}
 	if paired {
 		w.memoryGeneration = w.probeGeneration
-		if w.cfg.Cluster != "" {
-			w.sample.Sequence++
-		}
+		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		w.sample.MemoryStale = s.MemoryStale
 		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {

@@ -2092,7 +2092,7 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	}
 	h.prober.set(func(s *contract.Sample) {
 		s.FreeCPUs = 1
-		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
 	})
 	h.restart()
@@ -4288,6 +4288,7 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 				req.PrivateRoot = privateEnvironmentRoot(dirs)
 			}
 			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
+			h.w.attempts[ref1] = a
 			act, err := h.w.prepareEnvironment(a, req)
 			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
 				act.Key != "env" || len(envs.requests) != 2 {
