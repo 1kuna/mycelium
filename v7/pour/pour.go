@@ -25,8 +25,8 @@ type planner struct{}
 // New returns the planner.
 func New() contract.Planner { return planner{} }
 
-// trialTier ranks unproven runs behind every real job.
-var trialTier = contract.JobTier("", "low") + 1
+// trialTier ranks unproven runs behind every real job, added engines included.
+var trialTier = contract.BuildTier(true, "", "") + 1
 
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
@@ -100,7 +100,7 @@ func newPass(s *contract.Snapshot) *pass {
 			Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
-		j := &job{v: v, tier: contract.JobTier(v.Class, v.Priority), usage: s.Usage[v.Project]}
+		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project]}
 		p.jobs[v.ID] = j
 		switch {
 		case v.State.Terminal():

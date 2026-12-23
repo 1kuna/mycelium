@@ -107,7 +107,7 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 
 // CanStage says whether the job a build is for could still use it here.
 func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
-	j := &job{v: &v, tier: contract.JobTier(v.Class, v.Priority)}
+	j := &job{v: &v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority)}
 	for vi := range v.Variants {
 		r := d.p.price(j, vi, d.m)
 		if r.never == "" && r.block == nil && r.missing != nil && r.missing.Key == recipe && d.m.disk.fits(r.writes, false) {

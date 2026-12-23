@@ -30,6 +30,7 @@ var says = map[string][2]string{
 	contract.ReasonDarwinJobCleanup:    {"the worker reports a usable plain macOS job account", "check the worker log for account repair errors"},
 	contract.ReasonOwnerBusy:           {"the owner lends the machine", "switch lending on, or wait for the owner"},
 	contract.ReasonLaunchFailure:       {"the worker reports a new session, release, or inventory fingerprint", "inspect the worker logs and restart the worker after repairing the launch fault"},
+	contract.ReasonRetrying:            {"the retry delay passes, or the worker restarts", "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"},
 	contract.ReasonProjectLimit:        {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
 	contract.ReasonDiskHeadroom:        {"a fresh worker sample shows more disk room", "free room on the worker volume or wait for the sweep"},
 	contract.ReasonMemoryHeadroom:      {"a fresh worker sample shows more usable RAM", "free RAM on the worker or wait for its memory pressure to clear"},

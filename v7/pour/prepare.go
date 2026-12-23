@@ -81,6 +81,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			}
 		}
 		d.Lead, d.DiskWeight, d.Stage = j.v.ID, contract.DiskWeight(j.v.Class, j.v.Priority), &stage
+		if j.v.Spare {
+			d.DiskWeight = 1
+		}
 		d.Replaces = contract.OtherPreparation(v.Environments, best.missing.Key)
 	}
 	d.Logs, d.Scratch = d.Logs || j.v.Logs, max(d.Scratch, best.v.MinScratch)

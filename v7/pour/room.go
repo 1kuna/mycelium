@@ -196,6 +196,9 @@ func (p *pass) account(m *machine) {
 		pl.reclaim = max(0, pl.free-now)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs-unread)
+	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
+		m.idle = 1 // one core is never measured wholly free
+	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
 		for i := range o.Running {
@@ -230,6 +233,7 @@ func (p *pass) describe(m *machine, h *hold) {
 	}
 	if h.j != nil {
 		h.tier = h.j.tier
+		h.back = h.back || h.j.v.Spare // an added engine only ever borrows room
 		if r := h.j.v.Running; r != nil && r.Ref == a.Ref {
 			h.j.on = h
 		}

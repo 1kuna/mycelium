@@ -410,9 +410,26 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages || v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
 	}
-	f := j.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))]
-	if f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now) {
-		return say(contract.ReasonLaunchFailure, nil, f.Detail)
+	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.v.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.v.LoadFailures[j.Work][key])
+	}
+	for _, f := range failures {
+		switch {
+		case !f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now):
+		case f.Unsupported:
+			x := say(contract.ReasonLaunchFailure, nil, f.Detail)
+			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
+			return x
+		case f.Until != nil:
+			if f.Failures > 1 {
+				f.Detail = fmt.Sprintf("failed %d times in a row. %s", f.Failures, f.Detail)
+			}
+			return say(contract.ReasonRetrying, f.Until, f.Detail)
+		default:
+			return say(contract.ReasonLaunchFailure, nil, f.Detail)
+		}
 	}
 	if t, ok := j.DiskRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
 		return say(contract.ReasonDiskHeadroom, nil, t.Reason)

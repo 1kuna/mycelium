@@ -57,7 +57,7 @@ func (p *pass) place(j *job) {
 	best := p.best(routes, nil)
 	// Work that outranks everything also asks what it would get by making
 	// room, and takes that when it is clearly sooner.
-	if best.r == nil || urgent(j) {
+	if !v.Spare && (best.r == nil || urgent(j)) {
 		if p.clear(j, routes, best) {
 			return
 		}
@@ -187,7 +187,9 @@ func (j *job) shape() string {
 	return b.String()
 }
 
-func urgent(j *job) bool { return j.v.Class == "production" || j.v.Class == "interactive" }
+func urgent(j *job) bool {
+	return !j.v.Spare && (j.v.Class == "production" || j.v.Class == "interactive")
+}
 
 func (p *pass) limit(v *contract.JobView) string {
 	if n, ok := p.s.Policy.Limits[v.Project]; ok && p.running[v.Project] >= n {
@@ -556,7 +558,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		return l, false
 	case j.tier < h.tier || h.back && compareRank(j, h.j) < 0 && j.v.Opening != nil && j.v.Opening.Machine == h.a.Machine: // it borrowed that room from j
 	default: // an equal only makes way if it can carry on somewhere else now
-		if h.a.Class == "interactive" {
+		if h.a.Class == "interactive" && !h.j.v.Spare {
 			return l, false
 		}
 		if l.to = p.elsewhere(h); l.to.r == nil {
@@ -575,7 +577,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 // loss is the work a stop throws away, or the time saving it takes.
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
-	if h.a.Launching {
+	if h.a.Launching || h.j != nil && h.j.v.Replica { // an engine has no progress to lose, only its load
 		return p.typical.beat
 	}
 	if h.a.CanMove != "" || h.a.Resumable {
@@ -791,8 +793,10 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	if len(m.claims) > 0 {
 		return p.reason(contract.ReasonBehindHigher, m.v.ID, &at, "behind "+m.claims[0].j.v.ID), best
 	}
-	best.due = best.at
-	p.claim(best)
+	if !j.v.Spare { // an added engine takes what is left, and keeps none for later
+		best.due = best.at
+		p.claim(best)
+	}
 	return p.reason(contract.ReasonWaitingForRoom, m.v.ID, &at, p.lacks(best.r)), best
 }
 

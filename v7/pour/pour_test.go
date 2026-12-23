@@ -364,7 +364,7 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 				t.Fatalf("%v cannot be restarted and was stopped for %s", x.Ref, x.Cause)
 			}
 		}
-		if f := jobs[x.For]; f != nil && contract.JobTier(f.Class, f.Priority) > contract.JobTier(a.Class, j.Priority) {
+		if f := jobs[x.For]; f != nil && contract.BuildTier(f.Spare, f.Class, f.Priority) > contract.BuildTier(j.Spare, a.Class, j.Priority) {
 			t.Fatalf("%v stopped for lower-priority %s", x.Ref, x.For)
 		}
 	}
@@ -789,6 +789,48 @@ func TestSlowFormsTakeOnlyWhatIsLeft(t *testing.T) {
 		if strings.Join(got, ", ") != c.starts {
 			t.Errorf("%s: started %q, want %q", c.name, got, c.starts)
 		}
+	}
+}
+
+// An added engine never keeps a job waiting: whatever would start without it
+// starts beside it, or the engine is told to leave. It does get to run.
+func TestAddedEnginesGiveWay(t *testing.T) {
+	t.Parallel()
+	ran := 0
+	for seed := range uint64(150) {
+		r := rand.New(rand.NewPCG(seed, 49))
+		w := randomWorld(r)
+		engine := randomJob(r, "engine")
+		engine.v.Class, engine.v.Preemptible, engine.v.Replica, engine.v.Spare, engine.run = "interactive", true, true, true, []time.Duration{1000 * time.Hour}
+		engine.v.Variants, engine.v.WallTime = engine.v.Variants[:1], 0
+		w.submit(engine)
+		for step := range 40 {
+			if step%4 == 0 {
+				w.submit(randomJob(r, fmt.Sprintf("j%02d", step)))
+			}
+			with := New().Plan(w.snapshot())
+			order := w.order
+			w.order = order[1:]
+			alone := New().Plan(w.snapshot())
+			w.order = order
+			leaves := engine.on != nil && engine.on.Stopping || slices.ContainsFunc(with.Stops, func(s contract.Stop) bool { return s.Ref.Job == "engine" })
+			for _, st := range alone.Starts {
+				// Other work that ends as soon as the engine could leave will do.
+				if by := with.Reasons[st.Job].By; by != nil && !by.After(w.now.Add(2*w.machines[0].Allowance)) {
+					continue
+				}
+				if !leaves && !slices.ContainsFunc(with.Starts, func(o contract.Start) bool { return o.Job == st.Job }) {
+					t.Fatalf("seed %d, step %d: the engine keeps %s from starting on %s: %+v", seed, step, st.Job, st.Machine, with.Reasons[st.Job])
+				}
+			}
+			if engine.on != nil {
+				ran++
+			}
+			w.step(t, 30*time.Second)
+		}
+	}
+	if ran < 1000 {
+		t.Fatalf("the engine ran in only %d steps", ran)
 	}
 }
 
