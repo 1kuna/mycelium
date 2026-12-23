@@ -480,37 +480,41 @@ func (m *machine) bears(r *route, g gone) bool {
 }
 
 // widens says whether one more job of unknown size may start where nothing
-// yet says how large such jobs get. The first shows it: once it has levelled
-// off, as many start as fit at that size. While it still climbs another joins
-// only after as long again as it took to add the last, and only if all of
-// them could get as large as the largest is on its way to. Work is never
-// stopped to hurry this along: what g marks still counts.
+// yet says how large such jobs get. The first starts alone. It climbs before
+// those that start after it, so it is the warning: each time it has stayed
+// level for as long as news of it may take, one more joins. While they climb,
+// another joins only after as long again as it took to add the last, and only
+// if all of them fit once they get as large as the largest is on its way to.
+// Work is never stopped to hurry this along: what g marks still counts.
 func (m *machine) widens(r *route, g gone) bool {
-	if !r.blind {
+	if !r.blind || urgent(r.j) {
 		return true
 	}
-	left, level, climbing, unread := m.free("ram", g)-r.ram, 0, 0, 0
-	var first, last time.Time
+	left, there, now := m.free("ram", g)-r.ram, 0, m.v.Sample.At
+	var oldest, first, last time.Time // first of those that climb
 	for _, h := range m.holds {
-		switch {
-		case !h.guesses() || urgent(r.j) && !h.serves(): // that one gives way
-		case h.a == nil || !h.read && m.v.Sample.At.Sub(h.start) <= m.v.Allowance: // no news yet
-			unread++
-		case h.climbs():
-			climbing++
+		if !h.guesses() {
+			continue
+		}
+		there++
+		last = later(last, h.start)
+		if oldest.IsZero() || h.start.Before(oldest) {
+			oldest = h.start
+		}
+		if h.climbs() {
 			left -= max(0, m.seen-h.need["ram"])
-			last = later(last, h.start)
 			if first.IsZero() || h.start.Before(first) {
 				first = h.start
 			}
-		default:
-			level++
 		}
 	}
-	if climbing == 0 {
-		return level > 0 || unread == 0
+	switch {
+	case there == 0:
+		return true
+	case !first.IsZero():
+		return left >= 0 && now.Sub(last) >= last.Sub(first)
 	}
-	return unread == 0 && left >= 0 && m.v.Sample.At.Sub(last) >= last.Sub(first)
+	return now.Sub(oldest) >= time.Duration(there)*max(m.v.Allowance, time.Second)
 }
 
 // climbs says whether h, whose size nobody knew, still grows: at its present

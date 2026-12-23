@@ -59,11 +59,15 @@ type truth struct {
 	leaves time.Time
 	n      int
 	ended  bool
+	wakes  time.Duration // how long it starts up before it takes any
 	climbs time.Duration // how long it takes to reach ram; zero is at once
 }
 
 // foot is the RAM t holds after running for ran.
 func (t *truth) foot(ran time.Duration) uint64 {
+	if ran -= t.wakes; t.wakes > 0 && ran <= 0 { // it starts up small
+		return t.ram / 100
+	}
 	if ran >= t.climbs {
 		return t.ram
 	}
@@ -1641,8 +1645,8 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 		alike         bool
 		within, stops int // seconds and stops at most
 	}{
-		{"large, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, true, 100, 0},
-		{"large and all different, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, false, 100, 0},
+		{"large, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, true, 100, 3},
+		{"large and all different, nothing has run", false, 10, 35, 20 * time.Second, 12 * time.Second, false, 100, 3},
 		{"large, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, true, 150, 12},
 		{"large and all different, small ones ran before", true, 10, 35, 20 * time.Second, 12 * time.Second, false, 150, 20},
 		{"small, nothing has run", false, 40, 3, 10 * time.Second, 2 * time.Second, false, 70, 0},
@@ -1654,7 +1658,7 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 		w.machines[0].Sample.Pools[0].FreeBytes = 13 * gb
 		for i := range c.jobs {
 			j := work(fmt.Sprintf("j%02d", i), c.run, 1, 1, "darwin")
-			j.ram, j.climbs = c.ram*gb/10, c.climb
+			j.ram, j.wakes, j.climbs = c.ram*gb/10, 3*time.Second, c.climb
 			if c.alike {
 				j.v.Work, j.v.MemoryWork = "same", "same"
 			}
@@ -1685,6 +1689,20 @@ func TestUnknownSizesDoNotOverfill(t *testing.T) {
 		if most > 14*gb || took > time.Duration(c.within)*time.Second || w.stops > c.stops {
 			t.Errorf("%s: took %v with %d stops and %.1f GiB at most", c.name, took, w.stops, float64(most)/float64(gb))
 		}
+	}
+}
+
+// Production starts as it always has, whatever is known of its size.
+func TestProductionOfUnknownSizeStartsAtOnce(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 64, 256, "linux"))
+	for i := range 40 {
+		j := work(fmt.Sprint("j", i), time.Minute, 1, 1, "linux")
+		j.v.Class = "production"
+		w.submit(j)
+	}
+	if pl := New().Plan(w.snapshot()); len(pl.Starts) != 40 {
+		t.Fatalf("%d of 40 start at once", len(pl.Starts))
 	}
 }
 

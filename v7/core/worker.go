@@ -470,8 +470,9 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 }
 
-// withGrowth works out how fast each attempt's memory grew since the reading
-// before, for workers that do not measure it themselves.
+// withGrowth works out how fast the most each attempt has held grew since the
+// reading before, for workers that do not measure it themselves. Memory that
+// goes and comes back is no growth.
 func withGrowth(was, now contract.Sample) contract.Sample {
 	dt := now.At.Sub(was.At).Seconds()
 	before := map[contract.AttemptRef]contract.AttemptReading{}
@@ -488,8 +489,8 @@ func withGrowth(was, now contract.Sample) contract.Sample {
 			r.Growth = old.Growth
 		default:
 			r.Growth = map[string]float64{}
-			for pool, n := range r.Footprint {
-				r.Growth[pool] = (float64(n) - float64(old.Footprint[pool])) / dt
+			for pool, n := range r.HighWater {
+				r.Growth[pool] = (float64(n) - float64(old.HighWater[pool])) / dt
 			}
 		}
 	}
