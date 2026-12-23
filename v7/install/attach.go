@@ -5,7 +5,8 @@ package install
 //	new computer:       myce attach              shows "42 318 907"
 //	any computer in it: myce attach 42318907     the owner approves
 //
-// The new computer finds the queue on the local network and makes its own
+// line.go is the same exchange from one pasted line, with the code in it.
+// Without one, the new computer finds the queue on the local network and makes its own
 // random credential. Only the credential's SHA-256 leaves it before the queue
 // is proven, and the fleet token never reaches it. The first two digits pick
 // the waiting computer; the other six are the passkey (pair.go).
@@ -24,7 +25,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -70,10 +70,11 @@ type Knock struct {
 }
 
 var (
-	plainName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,90}$`)
-	plainWords = regexp.MustCompile(`^[A-Za-z0-9 ._/+()-]{0,80}$`)
-	twoDigits  = regexp.MustCompile(`^[0-9]{2}$`)
-	sixDigits  = regexp.MustCompile(`^[0-9]{6}$`)
+	plainName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,90}$`)
+	plainWords  = regexp.MustCompile(`^[A-Za-z0-9 ._/+()-]{0,80}$`)
+	twoDigits   = regexp.MustCompile(`^[0-9]{2}$`)
+	sixDigits   = regexp.MustCompile(`^[0-9]{6}$`)
+	eightDigits = regexp.MustCompile(`^[0-9]{8}$`)
 )
 
 func (k Knock) valid() bool {
@@ -100,7 +101,10 @@ type pairReply struct {
 	KE3  []byte `json:"ke3,omitempty"`
 }
 
-const codeOnlyCopies = "only_copies"
+const (
+	codeOnlyCopies = "only_copies"
+	codeDeclined   = "attach_declined"
+)
 
 func onlyCopies(n int) string {
 	return fmt.Sprintf("copying files only this computer keeps to another one: %d left", n)
@@ -115,12 +119,14 @@ func pause(ctx context.Context) error {
 	}
 }
 
-// shortName is a machine ID without its random end.
+// shortName is a machine ID without its random end, or the .local or
+// domain that its network adds.
 func shortName(id string) string {
 	if i := strings.LastIndexByte(id, '-'); i > 0 {
-		return id[:i]
+		id = id[:i]
 	}
-	return id
+	name, _, _ := strings.Cut(id, ".")
+	return name
 }
 
 // ---- the queue's side ---------------------------------------------------
@@ -132,6 +138,7 @@ type waiting struct {
 	code          chan struct{} // closed once the owner typed the code
 	pair          *approver
 	done          chan error // buffered: the outcome, for the approver
+	no            bool       // the owner said no
 }
 
 type attachDesk struct {
@@ -234,7 +241,7 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string, n
 			match = []string{id}
 			break
 		}
-		if shortName(id) == name {
+		if short, _, _ := strings.Cut(name, "."); shortName(id) == short {
 			match = append(match, id)
 		}
 	}
@@ -410,8 +417,13 @@ func (d *attachDesk) exchange(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.open[req.Session] != k || k.pair == nil {
+	if d.open[req.Session] != k || k.pair == nil && !k.no {
 		gone()
+		return
+	}
+	if k.no {
+		d.endLocked(req.Session, nil)
+		apiError(w, 403, codeDeclined, "the owner said no")
 		return
 	}
 	if req.KE2 == nil {
@@ -508,7 +520,8 @@ type pendingComputer struct {
 func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Code    string `json:"code"`
-		Session string `json:"session,omitempty"` // the computer whose details the owner said yes to
+		Session string `json:"session,omitempty"` // the computer whose details the owner saw
+		No      bool   `json:"no,omitempty"`      // the owner doesn't want it
 	}
 	if !decode(w, r, &req) {
 		return
@@ -522,7 +535,7 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 	d.pruneLocked()
 	var match []*waiting
 	for _, k := range d.open {
-		if k.Select == code[:2] && k.pair == nil && (req.Session == "" || req.Session == k.session) {
+		if k.Select == code[:2] && k.pair == nil && !k.no && (req.Session == "" || req.Session == k.session) {
 			match = append(match, k)
 		}
 	}
@@ -540,6 +553,13 @@ func (d *attachDesk) approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k := match[0]
+	if req.No {
+		k.no = true
+		close(k.code)
+		d.mu.Unlock()
+		reply(w, map[string]string{})
+		return
+	}
 	p, err := newApprover(d.pin, k.session, code[2:], k.Knock)
 	if err != nil {
 		d.mu.Unlock()
@@ -578,6 +598,7 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	personal := f.Bool("personal", laptop(), "someone uses this computer too, so it never borrows system-wide job accounts")
 	storage := f.Float64("storage-gb", 0, storageUsage)
 	yes := f.Bool("yes", false, "attach it without asking (approving)")
+	code := f.String("code", "", "the code in the line this computer was given")
 	a := authorityFlagsNamed(f)
 	if err := f.Parse(args); err != nil {
 		return err
@@ -587,43 +608,25 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		if err != nil {
 			return err
 		}
-		req := map[string]string{"code": strings.Join(f.Args(), "")}
-		if !*yes {
-			if req["session"], err = confirm(ctx, c, req["code"], stdin, stdout); err != nil {
-				return err
-			}
-		}
-		var out map[string]string
-		if err := c.Call(ctx, http.MethodPost, routeAttachApprove, req, &out); err != nil {
+		var waiting []pendingComputer
+		if err := c.Call(ctx, http.MethodGet, routeAttachPending, nil, &waiting); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(stdout, "attached: %s\n", out["attached"])
-		return err
+		typed := strings.Join(f.Args(), "")
+		waiting = slices.DeleteFunc(waiting, func(w pendingComputer) bool { return !strings.HasPrefix(typed, w.Select) })
+		if len(waiting) != 1 { // the queue says why
+			waiting, *yes = []pendingComputer{{}}, true
+		}
+		return approveOne(ctx, c, typed, waiting[0], *yes, bufio.NewReader(stdin), stdout)
 	}
-	return attachThis(ctx, *at, *here, *personal, *storage, stdout, stderr)
-}
-
-// confirm shows the owner which computer a code belongs to before the queue
-// tries it. No match returns no session, and the queue says why.
-func confirm(ctx context.Context, c *client.Client, code string, stdin io.Reader, stdout io.Writer) (session string, err error) {
-	var waiting []pendingComputer
-	if err := c.Call(ctx, http.MethodGet, routeAttachPending, nil, &waiting); err != nil {
-		return "", err
+	if *at == "" && *code == "" && !*here && isMember(ctx) {
+		c, err := a.client()
+		if err != nil {
+			return err
+		}
+		return attachAnother(ctx, c, *yes, stdin, stdout)
 	}
-	waiting = slices.DeleteFunc(waiting, func(w pendingComputer) bool { return !strings.HasPrefix(strings.TrimSpace(code), w.Select) })
-	if len(waiting) != 1 {
-		return "", nil
-	}
-	fmt.Fprintf(stdout, "%s\nAttach it? [Y/n] ", waiting[0].Computer)
-	answer, err := bufio.NewReader(stdin).ReadString('\n')
-	if err != nil {
-		return "", errors.New("not attached: nobody answered. Use myce attach --yes CODE to attach without asking")
-	}
-	switch strings.ToLower(strings.TrimSpace(answer)) {
-	case "", "y", "yes":
-		return waiting[0].Session, nil
-	}
-	return "", errors.New("not attached")
+	return attachThis(ctx, *at, *code, *here, *personal, *storage, stdout, stderr)
 }
 
 // detachCmd takes a computer's access away, whether or not it still exists.
@@ -669,7 +672,7 @@ func authorityFlagsNamed(f *flag.FlagSet) *authority {
 	return a
 }
 
-func attachThis(ctx context.Context, at string, here, personal bool, storage float64, stdout, stderr io.Writer) error {
+func attachThis(ctx context.Context, at, code string, here, personal bool, storage float64, stdout, stderr io.Writer) error {
 	l, err := localLayout("", "worker")
 	if err != nil {
 		return err
@@ -680,7 +683,7 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 	}
 	if prev.Queue != "" {
 		if !prev.Attached || !detached(ctx, l) {
-			return errors.New("this computer is already attached (myce uninstall removes it)")
+			return errors.New("this computer is already attached. Run the line on the new one (" + commandHere() + " uninstall takes this one out)")
 		}
 		// Its owner detached it. What is left here is only its own.
 		if err := l.end(ctx); err != nil {
@@ -700,6 +703,9 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 	if err != nil {
 		return err
 	}
+	if code != "" && !eightDigits.MatchString(code) {
+		return errors.New("the line was cut short. Copy the whole line again")
+	}
 	if at != "" {
 		if at, err = codeOrigin(at); err != nil {
 			return err
@@ -711,10 +717,10 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 		CPUs: inv.LogicalCPUs, MemoryGB: int(inv.RAMBytes >> 30)}
 	for _, d := range inv.Devices {
 		if d.Fault == "" {
-			k.GPU = strings.ToUpper(d.Platform) + " GPU"
+			k.GPU = gpuMaker(d.Platform) + " GPU"
 		}
 	}
-	addr, pin, err := pairAnywhere(ctx, at, k, stdout, stderr)
+	addr, pin, err := pairAnywhere(ctx, at, code, k, stdout, stderr)
 	if err != nil {
 		return err
 	}
@@ -758,17 +764,23 @@ func attachThis(ctx context.Context, at string, here, personal bool, storage flo
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" {
-		if u, err := user.Current(); err == nil {
-			if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil && Service(ctx, "loginctl", "enable-linger") != nil {
-				fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
-			}
-		}
-		if !slices.Contains(inv.Sandbox, "bwrap") {
-			fmt.Fprintf(stderr, "It can't take jobs that bring their own Python packages until bubblewrap works here. Set that up once: %s\n", bubblewrapHelp)
+	stayOn(ctx, stderr)
+	for _, d := range inv.Devices {
+		if d.Fault == "driver_unavailable" {
+			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
+			break
 		}
 	}
-	return s.firstWork(ctx, stdout)
+	if runtime.GOOS == "linux" {
+		if !slices.Contains(inv.Sandbox, "bwrap") {
+			fmt.Fprintf(stderr, "Jobs that bring their own Python packages go to other computers until you set up bubblewrap here: %s\n", bubblewrapHelp)
+		}
+	}
+	if err := s.firstWork(ctx, stdout); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "To take it out again: %s uninstall\n", commandHere())
+	return err
 }
 
 const bubblewrapHelp = "https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#optional-administrator-action-per-host-apparmor-user-namespaces"
@@ -803,6 +815,25 @@ func (l Layout) takeBack(ctx context.Context) error {
 	return err
 }
 
+func gpuMaker(platform string) string {
+	if maker := map[string]string{"cuda": "Nvidia", "xpu": "Intel", "metal": "Apple"}[platform]; maker != "" {
+		return maker
+	}
+	return strings.ToUpper(platform)
+}
+
+// stayOn keeps a Linux user's services running after they log out.
+func stayOn(ctx context.Context, stderr io.Writer) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if u, err := user.Current(); err == nil {
+		if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil && Service(ctx, "loginctl", "enable-linger") != nil {
+			fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
+		}
+	}
+}
+
 // goodbye bounds how long leaving waits for a queue that doesn't answer:
 // someone is waiting for their prompt.
 const goodbye = 5 * time.Second
@@ -833,6 +864,17 @@ type AttachedSelf struct {
 	Finished int  `json:"finished"`
 }
 
+// unseenHint is several check-in periods: a service that works is seen in one.
+const unseenHint = 10 * time.Second
+
+// unseen says why a computer that was let in may still not be there.
+func (s Setup) unseen() string {
+	if s.OS == "darwin" {
+		return "Approved, but macOS may be keeping myce off your network. If it asks to find devices on your local network, click Allow.\nNo question? Turn on myce in System Settings > Privacy & Security > Local Network. Still waiting..."
+	}
+	return "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u " + filepath.Base(s.Unit()) + "\nStill waiting..."
+}
+
 // firstWork waits until this computer has finished its first piece of work,
 // or the queue has seen it and has nothing for it.
 func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
@@ -841,7 +883,7 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 	said, idle := false, 0
-	for {
+	for started, hinted := time.Now(), false; ; {
 		var me AttachedSelf
 		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); err != nil {
 			return err
@@ -849,6 +891,10 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		if me.Seen && !said {
 			said = true
 			fmt.Fprintln(stdout, "Attached.")
+		}
+		if !me.Seen && !hinted && time.Since(started) > unseenHint {
+			hinted = true
+			fmt.Fprintln(stdout, s.unseen())
 		}
 		if me.Finished > 0 {
 			fmt.Fprintln(stdout, "First piece of work finished. You can walk away.")
@@ -870,7 +916,7 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 // pairAnywhere knocks at every queue the network announces, each with its
 // own code, and returns the first the owner approves. An impostor can show
 // up here, but only learns the code meant for it.
-func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Writer) (addr, pin string, err error) {
+func pairAnywhere(ctx context.Context, at, code string, k Knock, stdout, stderr io.Writer) (addr, pin string, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -896,7 +942,7 @@ func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Wri
 		for ctx.Err() == nil {
 			err := left.refill()
 			if err == nil {
-				err = pairAt(ctx, origin, pin, k, stdout, left)
+				err = pairAt(ctx, origin, pin, code, k, stdout, left)
 				if errors.Is(err, errNoGuesses) {
 					continue
 				}
@@ -909,6 +955,10 @@ func pairAnywhere(ctx context.Context, at string, k Knock, stdout, stderr io.Wri
 				return
 			}
 			var api *contract.APIError
+			if errors.As(err, &api) && api.Code == codeDeclined && at != "" {
+				won <- result{err: errors.New("not attached: the answer on the other computer was no")}
+				return
+			}
 			if !errors.As(err, &api) || api.Status != 410 {
 				time.Sleep(time.Second)
 			}
@@ -952,6 +1002,7 @@ type guesses struct {
 	mu   sync.Mutex
 	left int
 	ask  func() error
+	told sync.Once // where to say yes, for a code this computer was given
 }
 
 // maxGuesses allows a mistyped code or two. All three together find a code
@@ -1044,13 +1095,16 @@ func postJSON(ctx context.Context, hc *http.Client, url string, in, out any) err
 	return d.Decode(out)
 }
 
-// pairAt shows one code and runs one exchange with the queue at origin.
-func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer, left *guesses) error {
-	n, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
-	if err != nil {
-		return err
+// pairAt runs one exchange with the queue at origin, with the code this
+// computer was given or a new one that it shows.
+func pairAt(ctx context.Context, origin, pin, code string, k Knock, stdout io.Writer, left *guesses) error {
+	given := code != ""
+	if !given {
+		var err error
+		if code, err = newCode(); err != nil {
+			return err
+		}
 	}
-	code := fmt.Sprintf("%08d", n)
 	k.Select = code[:2]
 	// Not package client: its stall watch and retries need a credential the
 	// queue already accepts, and a repeated answer would burn the code.
@@ -1069,7 +1123,13 @@ func pairAt(ctx context.Context, origin, pin string, k Knock, stdout io.Writer, 
 		return err
 	}
 	w := bufio.NewWriter(stdout)
-	fmt.Fprintf(w, "\n    %s %s %s\n\nType this on a computer you already have:  myce attach %s\n\n", code[:2], code[2:5], code[5:], code)
+	if given {
+		left.told.Do(func() {
+			fmt.Fprintf(w, "Now say yes on the computer where you ran myce attach.\n(No question there? Type this on it:  myce attach %s)\n", code)
+		})
+	} else {
+		fmt.Fprintf(w, "\n    %s %s %s\n\nType this on a computer you already have:  myce attach %s\n\n", code[:2], code[2:5], code[5:], code)
+	}
 	w.Flush()
 	req := pairRequest{Session: s.Session}
 	for {

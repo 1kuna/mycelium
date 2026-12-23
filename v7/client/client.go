@@ -64,7 +64,25 @@ func New(c Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.HTTP == nil && c.JoiningFile != "" && pin != "" {
+		c.HTTP = &http.Client{Transport: savedAddress(c.Queue, c.JoiningFile, pin)}
+	}
 	return build(c, pin)
+}
+
+// savedAddress reaches the queue where the joining file says it is now: when
+// the queue's address changes, this machine's worker finds it and saves that,
+// and a command already waiting goes on.
+func savedAddress(queue, file, pin string) *http.Transport {
+	t := contract.PinnedTransport(pin)
+	dial := t.DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue && strings.HasPrefix(j.Address, "https://") {
+			addr = strings.TrimPrefix(j.Address, "https://")
+		}
+		return dial(ctx, network, addr)
+	}
+	return t
 }
 
 func joining(c *Config) (pin string, err error) {

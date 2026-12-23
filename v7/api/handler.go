@@ -44,6 +44,7 @@ type Options struct {
 	Join            http.Handler                                                            // /api/invites, /api/invites/redeem (package install)
 	Fleet           http.Handler                                                            // /api/fleet/* (package install)
 	Attach          http.Handler                                                            // /api/attach/* (package install)
+	Line            http.Handler                                                            // /attach, /attach/myce, /api/attach/door (package install)
 	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
 	Bodies          *Bodies                                                                 // who lends, when a caller outside must withdraw one
 	Dev             http.Handler                                                            // /api/dev/* in myce dev only
@@ -92,7 +93,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback, contract.RouteWatch, contract.RouteStatusPage}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteCheckinHint, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteBodies, filesPrefix, contract.RouteFeedback, contract.RouteWatch, contract.RouteStatusPage, "GET /attach/myce"}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
