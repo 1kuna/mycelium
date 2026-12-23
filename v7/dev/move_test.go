@@ -15,6 +15,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
 )
 
 // The move stops at every step in turn, as a crash would, and the next run
@@ -27,9 +28,10 @@ func TestMoveQueueResumesAtEveryStep(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	root := t.TempDir()
+	root, _ := returnedMember(t, "move-fixture", func(*store.PagedStandalone) {})
 	db, member := filepath.Join(root, "queue.db"), filepath.Join(root, "member")
-	owner, record := returnedOwner(t, member, "move-fixture")
+	owner, record, err := readBackupOwner(member)
+	must(err)
 	must(os.WriteFile(filepath.Join(root, ".myce-format"), []byte(contract.StateFormat), 0o644))
 	// What the first conversion left behind.
 	must(os.WriteFile(db, []byte("sealed"), 0o600))

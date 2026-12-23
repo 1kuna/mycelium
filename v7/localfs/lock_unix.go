@@ -19,4 +19,6 @@ func TrySharedLock(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 }
 
+func unlock(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_UN) }
+
 func LockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }
