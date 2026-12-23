@@ -850,6 +850,24 @@ func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	}
 }
 
+func TestHealthSaysAWorkerIsDownOrClearingALeftover(t *testing.T) {
+	var out bytes.Buffer
+	now := time.Date(2026, 12, 23, 15, 42, 0, 0, time.UTC)
+	report := contract.HealthReport{Now: now, Machines: []contract.MachineHealth{
+		{ID: "away", Down: true, LastSeen: now.Add(-200 * time.Second)},
+		{ID: "clearing", Leftover: &contract.BuildCleanupHold{Cause: contract.Cause{Reason: "an installer is waiting for the kernel"}}},
+	}}
+	if err := printHealth(&out, report, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"away\n  DOWN: its worker has not checked in for 3m20s.",
+		"clearing\n  Clearing a stopped environment setup: an installer is waiting for the kernel. It keeps only its own folder and memory"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %q", want, out.String())
+		}
+	}
+}
+
 func TestHealthPrintsReliability(t *testing.T) {
 	var out bytes.Buffer
 	report := contract.HealthReport{Reliability: &contract.Reliability{Ran: 200, Affected: 3, Interrupted: 1,

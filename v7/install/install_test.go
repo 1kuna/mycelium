@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,41 @@ func noService(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { Service = old })
+}
+
+// A role that starts from an older install gives its service the restart rule
+// that never gives up, once.
+func TestRunningInstallGainsTheRestartRule(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("launchd never gives up on a job")
+	}
+	t.Setenv("HOME", t.TempDir())
+	var calls []string
+	old := Service
+	Service = func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	t.Cleanup(func() { Service = old })
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepRunning(t.Context(), "worker", l.Config(), l.Binary()); err != nil || len(calls) != 0 {
+		t.Fatalf("changed a computer with no service: %v %v", calls, err)
+	}
+	if err := writeFile(l.Unit(), []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := KeepRunning(t.Context(), "worker", "", l.Binary()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rule, err := os.ReadFile(l.keepRunningFile())
+	if err != nil || !strings.Contains(string(rule), "StartLimitIntervalSec=0\n") || !slices.Equal(calls, []string{"systemctl --user daemon-reload"}) {
+		t.Fatalf("rule %q, calls %v, %v", rule, calls, err)
+	}
 }
 
 // Install writes binary, 0600 credentials, config and unit under the root

@@ -500,6 +500,9 @@ func (s Setup) applyUnit(ctx context.Context) error {
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}
+	if _, err := s.writeKeepRunning(); err != nil {
+		return err
+	}
 	return s.start(ctx)
 }
 
@@ -759,7 +762,7 @@ func Started(config string) { os.Remove(ending(config)) }
 // unless the other role uses it.
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
-	installed := []string{l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
@@ -777,7 +780,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	for _, dir := range []string{filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
+	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
 	}
 	return nil

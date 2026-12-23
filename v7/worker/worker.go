@@ -33,6 +33,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/startup"
+	"mycelium/v7/localfs"
 	"mycelium/v7/machine"
 )
 
@@ -287,9 +289,13 @@ func newWorker(cfg Config) (*worker, error) {
 func (w *worker) run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	lock, err := lockCustody(w.cfg.Node.StateRoot)
-	if err != nil {
+	var lock *localfs.HeldLock
+	err := startup.Wait(ctx, "the worker's folder, or another worker using it", func() (err error) {
+		lock, err = lockCustody(w.cfg.Node.StateRoot)
 		return err
+	})
+	if err != nil {
+		return startError(ctx, err)
 	}
 	defer lock.Close()
 	defer w.closeDemand()
@@ -298,7 +304,7 @@ func (w *worker) run(ctx context.Context) error {
 	defer endAttempts()
 	w.ctx = attempts
 	if err := w.start(ctx); err != nil {
-		return err
+		return startError(ctx, err)
 	}
 	sampling, stopSampling := context.WithCancel(ctx)
 	defer stopSampling()
@@ -626,6 +632,14 @@ func (w *worker) watchingMemory() bool {
 	return false
 }
 
+// startError is nil for a worker told to stop before it had started.
+func startError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
 // start reads the inventory and recovers attempts a previous worker process
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
@@ -643,30 +657,36 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	w.cfg.Sweeper.Register(preservedAttempts{w.cfg.Node.StateRoot})
 	dir := custodyDir(w.cfg.Node.StateRoot)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	prior, err := readLedger(dir)
+	var prior, predecessor string
+	err := startup.Wait(ctx, "the worker's folder", func() (err error) {
+		if err = os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if prior, err = readLedger(dir); err != nil {
+			return err
+		}
+		w.ledger = prior
+		if predecessor, err = w.initLedger(dir); err != nil {
+			return fmt.Errorf("worker: initialize custody ledger: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	w.ledger = prior
-	predecessor, err := w.initLedger(dir)
-	if err != nil {
-		return fmt.Errorf("worker: initialize custody ledger: %w", err)
 	}
 	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
 		log.Printf("worker: legacy custody: %v", err)
 	}
-	inv, err := w.cfg.Prober.Inventory(ctx)
-	if err != nil {
-		return fmt.Errorf("worker: inventory: %w", err)
+	var inv contract.Inventory
+	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
+		inv, err = w.cfg.Prober.Inventory(ctx)
+		return err
+	}); err != nil {
+		return err
 	}
 	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
 	inv.WheelImages = false
-	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
-		return fmt.Errorf("worker: recover public environment builds: %w", err)
-	}
+	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
@@ -1859,7 +1879,7 @@ func (w *worker) checkin() contract.Checkin {
 		NeededVersion:      w.neededVersion,
 	}
 	c.BuildRAM = w.cleanupRAMLocked()
-	c.BuildCleanup = len(w.buildCleanup) > 0
+	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)
 	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
 		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
@@ -1873,6 +1893,11 @@ func (w *worker) checkin() contract.Checkin {
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
+	}
+	if cache, ok := w.cfg.Envs.(interface{ Leftovers() []env.Leftover }); ok {
+		for _, l := range cache.Leftovers() {
+			c.Environments = putLeftoverReport(c.Environments, l, w.clock.Now())
+		}
 	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
@@ -1931,7 +1956,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
-			c.BuildCleanup = true
+			c.BuildCleanup = c.BuildCleanup || !a.stuck()
 			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
 			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
 				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])

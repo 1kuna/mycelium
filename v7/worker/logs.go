@@ -45,11 +45,11 @@ func openSpool(root string) (*spool, error) {
 	s.f, s.size = f, info.Size()
 	if data, err := os.ReadFile(s.sentPath); err == nil {
 		n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-		if err != nil || n < 0 || n > s.size {
-			f.Close()
-			return nil, errors.New("log spool: sent offset invalid")
+		// Power can fail before this offset or the log's end reaches the
+		// disk. The queue's cursor corrects a resend from the start.
+		if err == nil && n >= 0 && n <= s.size {
+			s.sent = n
 		}
-		s.sent = n
 	}
 	return s, nil
 }

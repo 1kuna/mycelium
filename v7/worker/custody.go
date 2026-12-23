@@ -17,6 +17,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/internal/startup"
 	"mycelium/v7/localfs"
 )
 
@@ -530,14 +531,15 @@ func readRecords(stateRoot string) ([]record, error) {
 // session the queue holds them under until a check-in rebinds them, so a
 // second restart before that still names it.
 func (w *worker) recover(ctx context.Context) error {
-	recs, err := readRecords(w.cfg.Node.StateRoot)
+	var recs []record
+	err := startup.Wait(ctx, "the records of earlier jobs", func() (err error) {
+		if recs, err = readRecords(w.cfg.Node.StateRoot); err == nil && w.cfg.Cluster != "" {
+			err = discardUnownedPins(w.cfg.Node.StateRoot, recs)
+		}
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if w.cfg.Cluster != "" {
-		if err := discardUnownedPins(w.cfg.Node.StateRoot, recs); err != nil {
-			return err
-		}
 	}
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
@@ -650,7 +652,15 @@ func (w *worker) recover(ctx context.Context) error {
 			a.mainAt = rec.Result.StartedAt
 		}
 		if a.spool = sp; sp == nil {
-			if a.spool, err = openAttemptSpool(rec); err != nil {
+			w.mu.Unlock()
+			err = startup.WaitAny(ctx, "the log of finished job "+rec.Ref.Job, func() (err error) {
+				if err = os.MkdirAll(rec.Dirs.Root, 0o700); err == nil {
+					a.spool, err = openAttemptSpool(rec)
+				}
+				return err
+			})
+			w.mu.Lock()
+			if err != nil {
 				return err
 			}
 		}

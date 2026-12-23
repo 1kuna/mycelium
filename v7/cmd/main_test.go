@@ -13,17 +13,20 @@ import (
 	"testing/synctest"
 )
 
-func TestQueueListenerWaitsOnlyForAddressAssignment(t *testing.T) {
+func TestQueueListenerWaitsForItsAddress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := 0
 		bind := func(network, address string) (net.Listener, error) {
 			attempts++
-			if attempts < 8 {
+			switch {
+			case attempts < 4:
 				return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRNOTAVAIL}
+			case attempts < 8:
+				return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRINUSE}
 			}
-			return nil, syscall.EADDRINUSE
+			return nil, syscall.EACCES
 		}
-		if _, err := listenQueue(t.Context(), "192.0.2.1:1", bind); !errors.Is(err, syscall.EADDRINUSE) || attempts != 8 {
+		if _, err := listenQueue(t.Context(), "192.0.2.1:1", bind); !errors.Is(err, syscall.EACCES) || attempts != 8 {
 			t.Fatalf("bind after delayed address assignment: %d attempts, %v", attempts, err)
 		}
 		ctx, stop := context.WithCancel(t.Context())

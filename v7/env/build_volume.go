@@ -71,6 +71,9 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
+	if errors.Is(err, syscall.ENOTCONN) {
+		return true, nil // its FUSE server died; only a detach clears the mount
+	}
 	if err != nil {
 		return false, err
 	}
@@ -136,7 +139,7 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
+	stage := c.project.buildStage(buildVolumeProbeKey)
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
 	}

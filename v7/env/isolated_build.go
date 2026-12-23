@@ -438,7 +438,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := lock.preflight(pinnedUVVersion); err != nil {
 		return marker{}, err
 	}
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	stage := c.buildStage(r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
@@ -463,7 +463,18 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		defer hold.Release()
 	}
 	defer func() {
-		if errors.Is(err, errBuildStepStillRunning) {
+		var pending *BuildCleanupPending
+		if errors.As(err, &pending) {
+			// The late exit owns this folder through detach. The recipe is
+			// free: another build of it works in a folder of its own.
+			done := c.leaveBehind(stage)
+			pending.cleanup = func(ctx context.Context) error {
+				err := removeBuildStage(ctx, stage)
+				if err == nil {
+					done()
+				}
+				return err
+			}
 			return
 		}
 		// A fresh, bounded detach can finish cleanup after cancellation
