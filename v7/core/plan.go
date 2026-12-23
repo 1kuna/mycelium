@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -877,7 +878,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
 			// a confirmed start or loss of eligibility ends it.
-			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && j.Opening != p.Openings[id] {
+			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && !reflect.DeepEqual(j.Opening, p.Openings[id]) {
 				w.job(id).Opening = p.Openings[id]
 			}
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
