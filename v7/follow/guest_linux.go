@@ -270,9 +270,7 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said), last *said)
 		if end.Why == "" && oomKills() > 0 { // whatever its program made of that, this guest was too small
 			end.Why = "ran out of memory on the machine it ran on"
 		}
-		var reads []body.Read
-		reads, opened, _, _ = v.Seen()
-		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, opened, sigsOf(reads), func(each func(body.Write, string) error) error {
+		err = sendBack(func(p Part) error { return home.c.Call("Files.Left", p, new(bool)) }, end, opened, func() []body.Read { reads, _, _, _ := v.Seen(); return reads }, func(each func(body.Write, string) error) error {
 			return v.HarvestWhole(dir, end.Began, end.Ended, func(w body.Write, at string) error {
 				if w.Path == "/etc/resolv.conf" || body.Under(w.Path, "/dev") || body.Under(w.Path, "/run") || body.Under(w.Path, "/proc") || body.Under(w.Path, "/sys") {
 					return nil

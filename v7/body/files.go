@@ -47,15 +47,6 @@ func (m *Meta) Sig() string {
 	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
 }
 
-// Contents is the part of a file's Sig that a new name for it leaves alone.
-func Contents(sig string) string {
-	f := strings.Split(sig, ".")
-	if len(f) == 5 {
-		f[3] = "" // when it last changed in any way
-	}
-	return strings.Join(f, ".")
-}
-
 // identity is who a file in a view is, and the number shown for it. Who it is
 // comes from its path alone. Home's number can't say: folders are listed at
 // different moments, and a number one file gave up in between can be another's

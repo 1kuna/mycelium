@@ -125,7 +125,11 @@ func TestALazyViewSendsHomeOnlyWhatChanged(t *testing.T) {
 	if home.fetched["/cache/a"] || home.fetched["/cache/c"] {
 		t.Error("the contents of a file that is only linked were sent")
 	}
-	if _, err := Apply(ws); err != nil {
+	saw, _, _, _ := v.Seen()
+	for i := range saw {
+		saw[i].Path = home.root + saw[i].Path
+	}
+	if _, err := Apply(ws, saw); err != nil {
 		t.Fatal(err)
 	}
 	for p, want := range map[string]string{

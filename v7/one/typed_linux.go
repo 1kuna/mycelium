@@ -33,9 +33,6 @@ import (
 // spreadName is argument 0 of the process that spreads a command's children.
 const spreadName = "myce-spread"
 
-// onlyOn names a machine that runs the command alone, for measuring.
-const onlyOn = "MYCE_ON"
-
 // typed is one command as its person sees it. It starts here at once, as it
 // would without myce. One that is still going after a moment and has done
 // nothing yet that anyone could notice also becomes a job for other machines,
@@ -49,7 +46,8 @@ type typed struct {
 	kind   string
 	child  body.Child
 	loud   bool
-	pid    int // of the command here, 0 when it only runs elsewhere
+	pid    int   // of the command here
+	began  int64 // when it did, by the clock that dates files
 	spread bool
 	seen   map[int]float64 // processor time its processes had used
 	gone   atomic.Bool     // it gave way to its copy
@@ -83,7 +81,7 @@ func Run(args []string) (int, error) {
 		return 126, err
 	}
 	t.kind = follow.Kind(t.child)
-	return t.run(os.Getenv(onlyOn))
+	return t.run()
 }
 
 func (t *typed) say(f string, a ...any) { fmt.Fprintf(os.Stderr, "myce: "+f+"\n", a...) }
@@ -106,25 +104,19 @@ func terminal(fd int) bool {
 	return err == nil
 }
 
-func (t *typed) run(on string) (int, error) {
+func (t *typed) run() (int, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	sig := make(chan os.Signal, 8)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP)
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) // a write says so too
-	var here <-chan follow.Ended
-	if on == "" || on == t.host {
-		var err error
-		if here, err = t.here(); err != nil {
-			return 126, err
-		}
+	here, err := t.here()
+	if err != nil {
+		return 126, err
 	}
 	// A command that is over sooner than another machine could begin it has no
 	// use for one.
 	look := time.NewTimer(time.Second)
-	if here == nil {
-		look.Reset(0)
-	}
 	var second *other
 	var won <-chan follow.Ended
 	var ended <-chan string
@@ -136,14 +128,9 @@ func (t *typed) run(on string) (int, error) {
 	}
 	defer letGo()
 	// One try elsewhere is enough: what went wrong there would again.
-	only := func(why string) (err error) {
+	only := func() {
 		letGo()
-		if t.plain = true; here == nil {
-			t.say("it runs here: %s", why)
-			here, err = t.here()
-			look.Reset(time.Second)
-		}
-		return err
+		t.plain = true
 	}
 	var before use
 	for {
@@ -165,7 +152,7 @@ func (t *typed) run(on string) (int, error) {
 		case <-look.C:
 			if here != nil {
 				t.learn(true)
-				if t.plain = t.plain || t.spread || on != "" || !untouched(t.pid); t.plain {
+				if t.plain = t.plain || t.spread || !untouched(t.pid); t.plain {
 					letGo()
 					look.Reset(2 * time.Second)
 					continue
@@ -173,7 +160,7 @@ func (t *typed) run(on string) (int, error) {
 			}
 			now := t.uses()
 			if second == nil {
-				second = t.elsewhere(ctx, on, now, before)
+				second = t.elsewhere(ctx, now, before)
 				won, ended = second.caller.Done(), second.ended
 			}
 			before = now
@@ -195,9 +182,7 @@ func (t *typed) run(on string) (int, error) {
 				won = nil
 				continue
 			}
-			if err := only(e.Why); err != nil {
-				return 126, err
-			}
+			only()
 		case why := <-ended:
 			if why == cancelled { // by someone, who meant the command
 				t.say(cancelled)
@@ -206,9 +191,7 @@ func (t *typed) run(on string) (int, error) {
 				}
 				t.signal(syscall.SIGTERM)
 			}
-			if err := only(why); err != nil {
-				return 126, err
-			}
+			only()
 		}
 	}
 }
@@ -225,7 +208,7 @@ const cancelled = "cancelled"
 
 // elsewhere offers the command to the other machines, with what it has shown
 // to use here.
-func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *other {
+func (t *typed) elsewhere(ctx context.Context, now, before use) *other {
 	ctx, stop := context.WithCancel(ctx)
 	id := "typed-" + strings.ToLower(rand.Text()[:16])
 	o := &other{ended: make(chan string, 1)}
@@ -233,6 +216,7 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 		_, err := map[uint32]*os.File{1: os.Stdout, 2: os.Stderr}[p.FD].Write(p.Data)
 		return err
 	})
+	o.caller.Began = t.began
 	quiet, job := make(chan bool), make(chan string, 1)
 	o.cancelled = func(ctx context.Context) bool {
 		id := <-job
@@ -245,14 +229,10 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 	o.end = func(counts bool) {
 		o.caller.Over()
 		stop()
-		select {
-		case id := <-job:
-			if id != "" && !counts {
-				short, stop := context.WithTimeout(context.Background(), time.Second)
-				_, _ = t.c.Cancel(short, id)
-				stop()
-			}
-		case <-time.After(time.Second):
+		if !counts { // by its key, so that one still on its way to the queue is met too
+			short, stop := context.WithTimeout(context.Background(), time.Second)
+			_, _ = t.c.CancelKey(short, contract.TypedProject, id)
+			stop()
 		}
 		<-quiet
 	}
@@ -292,16 +272,13 @@ func (t *typed) elsewhere(ctx context.Context, on string, now, before use) *othe
 			fail("the queue does not answer", err)
 			return
 		}
-		spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: "default", AuthoringOrigin: "command", SubmissionKey: id, JobPriority: "low", Preemptible: true,
+		spec := contract.Spec{Name: filepath.Base(t.args[0]), Project: contract.TypedProject, AuthoringOrigin: "command", SubmissionKey: id, JobPriority: "low", Preemptible: true,
 			Run:     contract.RunSpec{Command: t.args},
 			Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: float64(now.ram) / (1 << 30)},
 			Targets: []contract.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}},
 			Typed:   &contract.Typed{Call: id, Machine: t.host}}
 		if took := now.at.Sub(before.at).Seconds(); !before.at.IsZero() && took > 0 {
 			spec.Needs.CPUCores = max(1, int(math.Round((now.cpu-before.cpu)/took)))
-		}
-		if on != "" {
-			spec.AllowedMachines = []string{on}
 		}
 		j, err := t.c.Submit(context.WithoutCancel(ctx), spec, "")
 		job <- j.ID
@@ -396,6 +373,9 @@ func (t *typed) here() (<-chan follow.Ended, error) {
 		return nil, err
 	}
 	t.pid = cmd.Process.Pid
+	if t.began = startOf(t.pid); t.began == 0 {
+		t.plain = true
+	}
 	done := make(chan follow.Ended, 1)
 	go func() {
 		_ = cmd.Wait()
@@ -476,9 +456,32 @@ func (t *typed) uses() (u use) {
 	return
 }
 
-// untouched says that nothing the command did here so far could be noticed:
-// it wrote nowhere, reached for nothing but files, and no process of it has
-// come and gone. Stopping it then is the same as never having started it.
+// startOf is when a process began, by the clock that dates files, rounded down
+// to a tick. 0 when that is unknown.
+func startOf(pid int) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
+	if err != nil || len(f) < 20 {
+		return 0
+	}
+	ticks, err := strconv.ParseInt(f[19], 10, 64)
+	var now, up unix.Timespec
+	if errors.Join(err, unix.ClockGettime(unix.CLOCK_REALTIME, &now), unix.ClockGettime(unix.CLOCK_BOOTTIME, &up)) != nil {
+		return 0
+	}
+	return now.Nano() - up.Nano() + ticks*int64(time.Second/100)
+}
+
+// turnedBack says that the clock was set back since the command began, so that
+// a new change may look older. Keeping it right moves it far less.
+func (t *typed) turnedBack() bool {
+	return startOf(t.pid) < t.began-int64(10*time.Millisecond)-(time.Now().UnixNano()-t.began)/1000
+}
+
+// untouched says that the command has written nowhere here, reached for
+// nothing but files, and that no process of it has come and gone. The kernel
+// counts no other change to files, such as a new name: Caller looks for those
+// in the files' dates.
 func untouched(root int) bool {
 	var given []string // what whoever typed it gave it
 	for fd := range 3 {
@@ -500,6 +503,15 @@ func untouched(root int) bool {
 		}
 		if ps[p].Lost {
 			return false
+		}
+		maps, err := os.ReadFile(at + "maps") // what it writes in memory it shares is not counted either
+		if err != nil {
+			return false
+		}
+		for l := range bytes.Lines(maps) {
+			if f := bytes.Fields(l); len(f) > 1 && len(f[1]) == 4 && f[1][1] == 'w' && f[1][3] == 's' {
+				return false
+			}
 		}
 		fds, err := os.ReadDir(at + "fd")
 		if err != nil {
@@ -526,9 +538,6 @@ var harmless = []string{"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/
 // hold stops the command here where it is, if it is still untouched, until
 // the caller decides which of the two goes on.
 func (t *typed) hold() (decide func(gone bool), ok bool) {
-	if t.pid == 0 {
-		return func(bool) {}, true
-	}
 	var held map[int]follow.Process
 	all := func(s syscall.Signal) {
 		for p := range held {
@@ -552,7 +561,7 @@ func (t *typed) hold() (decide func(gone bool), ok bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if !untouched(t.pid) {
+	if !untouched(t.pid) || t.turnedBack() {
 		all(syscall.SIGCONT)
 		return nil, false
 	}

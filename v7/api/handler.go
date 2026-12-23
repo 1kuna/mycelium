@@ -46,7 +46,6 @@ type Options struct {
 	Attach          http.Handler                                                            // /api/attach/* (package install)
 	Line            http.Handler                                                            // /attach, /attach/myce, /api/attach/door (package install)
 	Attached        func(ctx context.Context, bearer string) (machine string, removed bool) // whose credential it is
-	Bodies          *Bodies                                                                 // who lends, when a caller outside must withdraw one
 	Dev             http.Handler                                                            // /api/dev/* in myce dev only
 	Watch           *Watch                                                                  // what GET / draws
 	Local           *contract.CompactLocal
@@ -68,16 +67,13 @@ const maxBody = contract.RequestBodyLimit
 
 // Handler serves every route. q is the queue authority, b the file store.
 func Handler(q contract.Queue, b contract.Blobs, o Options) http.Handler {
-	if o.Bodies == nil {
-		o.Bodies = NewBodies()
-	}
-	s := &server{bodies: o.Bodies, q: q, blobs: b.Handler(), o: o, mux: http.NewServeMux(), hub: &hub{q: q}, dest: parseAllow(o.NotifyAllow)}
+	s := &server{bodies: newBodies(), q: q, blobs: b.Handler(), o: o, mux: http.NewServeMux(), hub: &hub{q: q}, dest: parseAllow(o.NotifyAllow)}
 	s.routes()
 	return s
 }
 
 type server struct {
-	bodies *Bodies
+	bodies *bodies
 	q      contract.Queue
 	blobs  http.Handler
 	o      Options

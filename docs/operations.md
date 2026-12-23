@@ -728,10 +728,12 @@ neither runs such commands nor lends its files, and its jobs run as before.
   the guest kernel described above, and sees the files of the first one's
   machine.
 - **The copy counts** when it ends with exit code 0, reached for no network,
-  GPU or service, and the first one still has only computed. Then the first is
-  stopped, and the copy's output and changed files appear where it was typed.
-  Otherwise it is dropped and the first goes on, so a machine that is slow, lost
-  or wrong costs nothing.
+  GPU or service, the first one still has only computed, and every file and
+  folder the copy looked at is as it was before the command began. The dates on
+  disk tell, so this needs a local disk. Then the first is stopped, and the
+  copy's output and changed files appear where it was typed: all of them, or
+  none when one can't be made. Otherwise the copy is dropped and the first goes
+  on, so a machine that is slow, lost or wrong costs nothing.
 - **Most builds and test runs stay** where they are typed, because they write as
   they go. So does everything typed on a Mac or on Windows: no other machine can
   show it those files yet.

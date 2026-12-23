@@ -48,7 +48,8 @@ type home struct {
 	tree    *tree
 	root    string
 	t0      time.Time
-	log     []event
+	all     int            // children that ran
+	on      map[string]int // on each other machine
 	last    time.Time
 	loud    bool // someone is watching: say what joins and leaves
 	name    string
@@ -66,15 +67,6 @@ type kindStat struct {
 	N      int
 	Starts bool // turned out to start others
 	Balks  int  // times in a row it could not be done elsewhere
-}
-
-type event struct {
-	Kind, Where, End   string
-	Queued, Start, Fin float64
-	RunMS              float64 `json:",omitempty"`
-	SetupMS, SaveMS    float64 `json:",omitempty"`
-	KB                 int64   `json:",omitempty"`
-	Opened             int     `json:",omitempty"`
 }
 
 type worker struct {
@@ -119,18 +111,11 @@ func (h *home) fatal(f string, a ...any) {
 	os.Exit(125)
 }
 
-func (h *home) since(t time.Time) float64 { return float64(t.Sub(h.t0).Microseconds()) / 1e6 }
-
-func (h *home) note(c *child, end string, r *Result) {
-	e := event{Kind: c.kind, Where: "home", End: end, Queued: h.since(c.queued), Start: h.since(c.start), Fin: h.since(time.Now())}
-	if c.on != nil {
-		e.Where = c.on.name
+// ran counts a child whose end is known.
+func (h *home) ran(c *child) {
+	if h.all++; c.on != nil {
+		h.on[c.on.name]++
 	}
-	if r != nil {
-		e.SetupMS, e.SaveMS, e.KB, e.Opened = float64(r.SetupNS)/1e6, float64(r.SaveNS)/1e6, r.Moved>>10, len(r.Opened)
-		e.RunMS = float64(r.Ending.Ended-r.Ending.Began) / 1e6
-	}
-	h.log = append(h.log, e)
 }
 
 func (h *home) stat(kind string) *kindStat {
@@ -151,9 +136,6 @@ func (s *kindStat) took(d time.Duration) {
 // first of every kind runs here, so tiny ones never leave; one still running
 // says how long at least.
 func (h *home) worth(c *child) bool {
-	if fixedPlaces == 0 {
-		return !c.stay
-	}
 	s := h.stat(c.kind)
 	if c.stay || s.Starts || s.Balks >= 2 {
 		return false
@@ -258,7 +240,7 @@ func (h *home) ended(c *child) {
 	}
 	h.nhere[c.kind]--
 	h.stat(c.kind).took(time.Since(c.start))
-	h.note(c, "ok", nil)
+	h.ran(c)
 	h.release()
 }
 
@@ -268,7 +250,6 @@ func (h *home) starts(c *child) {
 	defer h.mu.Unlock()
 	h.stat(c.kind).Starts = true
 	h.nhere[c.kind]--
-	h.note(c, "starts others", nil)
 	h.release()
 }
 
@@ -287,9 +268,6 @@ func (h *home) tend() {
 	mine, others, n := h.tr.cpu(), 0.0, 0
 	stuck := mine
 	patience := 2 * time.Second
-	if fixedPlaces == 0 {
-		patience *= 5 // the computers still have to join
-	}
 	for range time.Tick(20 * time.Millisecond) {
 		n++
 		h.mu.Lock()
@@ -324,11 +302,9 @@ func (h *home) tend() {
 		}
 		busy, total, mine = b, t, m
 		h.mu.Lock()
-		if fixedPlaces < 0 {
-			// The rest belongs to whoever else is working here; half is ours
-			// in any case, as it would be without myce.
-			h.places = max(int(float64(len(cpus))-others+0.5), (len(cpus)+1)/2)
-		}
+		// The rest belongs to whoever else is working here; half is ours
+		// in any case, as it would be without myce.
+		h.places = max(int(float64(len(cpus))-others+0.5), (len(cpus)+1)/2)
 		if len(h.queue) > 0 && h.used >= h.places && len(h.running) == 0 && m-stuck < 2 && time.Since(h.last) > patience {
 			c := h.queue[0]
 			h.queue = h.queue[1:]
@@ -356,7 +332,6 @@ func (h *home) recall(c *child) {
 		return
 	}
 	delete(h.running, c.task)
-	h.note(c, "recalled", nil)
 	h.goHome(c)
 }
 
@@ -372,14 +347,12 @@ func (h *home) lose(w *worker) {
 	for id, c := range h.running {
 		if c.on == w {
 			delete(h.running, id)
-			h.note(c, "lost", nil)
 			h.queue = append([]*child{c}, h.queue...)
 		}
 	}
 	if !w.joined {
 		return
 	}
-	h.log = append(h.log, event{Kind: "-" + w.name, Start: h.since(time.Now())})
 	if h.loud && w.joined {
 		h.say("%s left, its work is starting again elsewhere\r", w.name)
 	}
@@ -416,7 +389,6 @@ func (a *api) Join(q Hello, r *Welcome) error {
 	defer a.h.mu.Unlock()
 	a.w.places, a.w.heard, a.w.joined = q.Places, time.Now(), true
 	a.h.bodies[a.w] = true
-	a.h.log = append(a.h.log, event{Kind: "+" + a.w.name, Start: a.h.since(time.Now())})
 	if a.h.loud {
 		a.h.say("%s joined, %d more CPUs\r", a.w.name, q.Places)
 	}
@@ -585,7 +557,7 @@ func (a *api) Done(r Result, ap *Applied) error {
 			return errNotYours
 		}
 		var err error
-		if dates, err = body.Apply(r.Writes); err != nil {
+		if dates, err = body.Apply(r.Writes, r.Reads); err != nil {
 			why = "saving: " + err.Error()
 		}
 	}
@@ -595,7 +567,6 @@ func (a *api) Done(r Result, ap *Applied) error {
 		if balk {
 			s.Balks++
 		}
-		h.note(c, "again: "+why, &r)
 		c.stay, c.on = true, nil
 		if c.over {
 			h.mu.Unlock()
@@ -613,7 +584,7 @@ func (a *api) Done(r Result, ap *Applied) error {
 	if o := time.Since(c.start) - run; r.Moved < 1<<20 { // trips that carried tools say little
 		h.mem.Over += (o - h.mem.Over) / 8
 	}
-	h.note(c, "ok", &r)
+	h.ran(c)
 	h.mu.Unlock()
 	ap.Sigs = map[string]string{}
 	for _, w := range r.Writes {
@@ -676,17 +647,10 @@ func (h *home) seek(ctx context.Context, c *client.Client, self string) {
 			continue
 		}
 		path = fmt.Sprintf("/api/bodies?after=%d", bs.Version) // answers at the next change
-		h.mu.Lock()
-		for w := range h.bodies {
-			if slices.Contains(bs.Removed, w.name) {
-				go h.lose(w)
-			}
-		}
-		h.mu.Unlock()
 		mu.Lock()
 		clear(offered)
 		for _, b := range bs.Bodies {
-			if !takes(b) || only != nil && !slices.Contains(only, b.Machine) {
+			if !takes(b) {
 				continue
 			}
 			offered[id(b)] = b
@@ -696,10 +660,7 @@ func (h *home) seek(ctx context.Context, c *client.Client, self string) {
 			trying[id(b)] = true
 			go func() {
 				for {
-					err := h.attach(ctx, b, self)
-					h.mu.Lock()
-					h.log = append(h.log, event{Kind: "!" + b.Machine, Start: h.since(time.Now()), End: fmt.Sprint(err)})
-					h.mu.Unlock()
+					_ = h.attach(ctx, b, self)
 					select {
 					case <-ctx.Done():
 						return
@@ -754,27 +715,6 @@ func (h *home) attach(ctx context.Context, b contract.Body, self string) error {
 
 // --- the command itself ---
 
-// For measuring: how many children run here at once, and which computers
-// may take part. With no places here, everything that can leave does.
-var (
-	fixedPlaces = places(os.Getenv("MYCE_ONE_PLACES"))
-	only        = names(os.Getenv("MYCE_ONE_ONLY"))
-)
-
-func places(s string) int {
-	if n, err := strconv.Atoi(s); err == nil {
-		return n
-	}
-	return -1
-}
-
-func names(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(s, ",")
-}
-
 // spread runs a command over the attached computers that have room and
 // returns its exit code. Without any it simply runs here. kind is where what
 // it learns about the command belongs.
@@ -791,11 +731,8 @@ func spread(kind, path string, args []string) (int, error) {
 	if err != nil {
 		return 126, err
 	}
-	h := &home{command: kind, bodies: map[*worker]bool{}, running: map[int64]*child{}, here: map[string]time.Time{}, nhere: map[string]int{},
+	h := &home{command: kind, bodies: map[*worker]bool{}, running: map[int64]*child{}, here: map[string]time.Time{}, nhere: map[string]int{}, on: map[string]int{},
 		root: cwd, t0: time.Now(), last: time.Now(), tree: newTree(), places: len(myCPUs())}
-	if fixedPlaces >= 0 {
-		h.places = fixedPlaces
-	}
 	_, err = unix.IoctlGetTermios(2, unix.TCGETS)
 	h.loud = err == nil
 	id, _ := os.ReadFile("/etc/machine-id")
@@ -830,7 +767,7 @@ func spread(kind, path string, args []string) (int, error) {
 	if h.loud {
 		h.where()
 	}
-	h.saveMemory(code)
+	h.saveMemory()
 	return code, err
 }
 
@@ -838,16 +775,8 @@ func spread(kind, path string, args []string) (int, error) {
 func (h *home) where() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	all, on := 0, map[string]int{}
-	for _, e := range h.log {
-		if e.End == "ok" {
-			if all++; e.Where != "home" {
-				on[e.Where]++
-			}
-		}
-	}
-	for _, m := range slices.Sorted(maps.Keys(on)) {
-		h.say("%d of its %d processes ran on %s", on[m], all, m)
+	for _, m := range slices.Sorted(maps.Keys(h.on)) {
+		h.say("%d of its %d processes ran on %s", h.on[m], h.all, m)
 	}
 }
 
@@ -886,7 +815,7 @@ func (h *home) recallMemory() {
 	}
 }
 
-func (h *home) saveMemory(code int) {
+func (h *home) saveMemory() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for p := range h.mem.Hot {
@@ -903,12 +832,6 @@ func (h *home) saveMemory(code int) {
 			}
 		}
 	}
-	at := os.Getenv("MYCE_ONE_LOG")
-	if at == "" {
-		return
-	}
-	b, _ := json.Marshal(map[string]any{"wall": h.since(time.Now()), "code": code, "overhead_ms": h.mem.Over.Milliseconds(), "places": h.places, "events": h.log})
-	_ = os.WriteFile(at, b, 0o600)
 }
 
 // myCPUs are the processors this process may use.

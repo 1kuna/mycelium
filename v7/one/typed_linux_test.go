@@ -1,6 +1,7 @@
 package one
 
 import (
+	"mycelium/v7/body"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,4 +48,31 @@ func TestOnlyAnUntouchedCommandGivesWay(t *testing.T) {
 		_ = cmd.Wait()
 	}
 	_ = os.Remove(filepath.Join(d, "f"))
+}
+
+// What a command does to files is dated after its start, what was done before
+// it is not. Only that tells a renamed file.
+func TestACommandsChangesAreDatedAfterItsStart(t *testing.T) {
+	d := t.TempDir()
+	if err := os.WriteFile(d+"/before", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	was := body.Lstat(d + "/before").Ctime
+	time.Sleep(30 * time.Millisecond)
+	cmd := exec.Command("sh", "-c", "mv before after; sleep 60")
+	cmd.Dir = d
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	at := startOf(cmd.Process.Pid)
+	for i := 0; body.Lstat(d+"/after") == nil && i < 500; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if now := body.Lstat(d).Ctime; at <= was || at > now {
+		t.Errorf("a file from %d, a start at %d, a rename at %d", was, at, now)
+	}
+	if born := body.Born(d); born == 0 || born > was {
+		t.Errorf("the folder was made at %d, before a file in it from %d", born, was)
+	}
 }

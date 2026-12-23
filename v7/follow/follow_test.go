@@ -4,15 +4,20 @@ package follow
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func write(t *testing.T, p, s string) {
@@ -196,4 +201,37 @@ func TestLostDonorEndsTheJob(t *testing.T) {
 	if _, err := s.list("/usr"); err == nil || lost == nil || !strings.Contains(lost.Error(), "donor_lost") {
 		t.Errorf("%v, %v", err, lost)
 	}
+}
+
+// What a worker borrowed is given back as often as it was, by the next one if
+// it stopped before.
+func TestWhatIsBorrowedIsGivenBackAfterARestart(t *testing.T) {
+	var got atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Add(1)
+		answer(w, true)
+	}))
+	defer srv.Close()
+	l := &Lane{State: t.TempDir(), Arch: "arm64"}
+	l.holds(func(held map[string]loan) bool {
+		held["key"] = loan{contract.Body{Machine: "donor", URL: srv.Listener.Addr().String(), Pin: contract.Fingerprint(srv.Certificate().Raw)}, "/env", 3}
+		return true
+	})
+	(&Environments{Cache: &env.Cache{}, Lanes: Lanes{l}}).Release("key")
+	for i := 0; got.Load() < 1 && i < 500; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	next := &Lane{State: l.State, Arch: "arm64", Call: func(context.Context, string, string, any, any) error { return errors.New("no donor") }}
+	ctx, stop := context.WithCancel(t.Context())
+	next.Start(ctx)
+	stop()
+	if got.Load() != 3 {
+		t.Errorf("given back %d times, want 3", got.Load())
+	}
+	next.holds(func(held map[string]loan) bool {
+		if len(held) != 0 {
+			t.Errorf("still held: %v", held)
+		}
+		return false
+	})
 }

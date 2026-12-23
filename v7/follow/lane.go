@@ -4,7 +4,6 @@ package follow
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,15 +46,60 @@ type Lane struct {
 	donor   *Donor
 	boot    *Donor // has the guests' program and kernel
 	about   about
-	intel   string            // the last kernel found able to translate
-	keys    map[string]*Donor // environments held for jobs here
-	dirs    map[string]bool   // where those are
+	intel   string          // the last kernel found able to translate
+	held    map[string]loan // environments held for jobs here, by key; in heldName too
 	signals chan contract.HostSignal
+}
+
+// loan is an environment that its machine keeps for jobs here. It is written
+// down, because that machine would keep it for ever if a worker that stopped
+// left it unsaid.
+type loan struct {
+	Donor contract.Body `json:"donor"`
+	Dir   string        `json:"dir"`
+	Times int           `json:"times"` // it was borrowed and not yet given back
+}
+
+func (l *Lane) loans() string { return filepath.Join(l.State, "held-"+l.Arch+".json") }
+
+// holds shows change what is held, and writes it down if that says it changed it.
+func (l *Lane) holds(change func(held map[string]loan) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held == nil {
+		l.held = map[string]loan{}
+	}
+	if !change(l.held) {
+		return
+	}
+	b, err := json.Marshal(l.held)
+	at := l.loans()
+	if err = errors.Join(err, os.MkdirAll(l.State, 0o700), os.WriteFile(at+".new", b, 0o600), os.Rename(at+".new", at)); err != nil {
+		log.Printf("follow: what is borrowed could not be written down: %v", err)
+	}
+}
+
+// giveBack returns what the last worker here had borrowed. A job of its that
+// still runs has its environment here whole.
+func (l *Lane) giveBack(ctx context.Context) {
+	var old map[string]loan
+	b, err := os.ReadFile(l.loans())
+	if err != nil || json.Unmarshal(b, &old) != nil {
+		return
+	}
+	for k, from := range old {
+		for range from.Times {
+			_ = Open(from.Donor).call(ctx, routeRelease, []string{k}, nil)
+		}
+	}
 }
 
 // Start looks for a donor and keeps looking until ctx ends.
 func (l *Lane) Start(ctx context.Context) {
-	l.keys, l.dirs = map[string]*Donor{}, map[string]bool{}
+	short, cancel := context.WithTimeout(ctx, 10*time.Second)
+	l.giveBack(short)
+	cancel()
+	l.holds(func(map[string]loan) bool { return true })
 	l.look(ctx)
 	go func() {
 		for {
@@ -370,26 +414,37 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		}
 		return contract.Activation{}, errors.New(p.Err)
 	}
-	l.mu.Lock()
-	l.keys[p.Key], l.dirs[p.Dir] = d, p.Dir != ""
-	l.mu.Unlock()
+	l.holds(func(held map[string]loan) bool {
+		held[p.Key] = loan{d.Body, p.Dir, held[p.Key].Times + 1}
+		return true
+	})
 	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
 }
 
 func (e *Environments) Release(keys ...string) {
 	var own []string
 	for _, k := range keys {
-		var d *Donor
+		var from loan
 		for _, l := range e.Lanes {
-			l.mu.Lock()
-			d = cmp.Or(d, l.keys[k])
-			l.mu.Unlock()
+			l.holds(func(held map[string]loan) bool {
+				b, ok := held[k]
+				if !ok || from.Times != 0 {
+					return false
+				}
+				from = b
+				if b.Times--; b.Times > 0 {
+					held[k] = b
+				} else {
+					delete(held, k)
+				}
+				return true
+			})
 		}
-		if d == nil {
+		if from.Times == 0 {
 			own = append(own, k)
 			continue
 		}
-		go func() { _ = d.call(context.Background(), routeRelease, []string{k}, nil) }()
+		go func() { _ = Open(from.Donor).call(context.Background(), routeRelease, []string{k}, nil) }()
 	}
 	e.Cache.Release(own...)
 }
@@ -449,13 +504,14 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if !native {
 		p.Known = beside(s.Dirs, "known")
 	}
-	l.mu.Lock()
-	for _, r := range s.ReadRoots {
-		if l.dirs[r] {
-			p.Roots = append(p.Roots, r)
+	l.holds(func(held map[string]loan) bool {
+		for _, b := range held {
+			if b.Dir != "" && slices.Contains(s.ReadRoots, b.Dir) {
+				p.Roots = append(p.Roots, b.Dir)
+			}
 		}
-	}
-	l.mu.Unlock()
+		return false
+	})
 	for _, o := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if o == "" {
 			continue

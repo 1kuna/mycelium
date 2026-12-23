@@ -227,7 +227,6 @@ type Plan struct {
 	Network bool
 	Intel   bool // its programs are for the other processor
 	CPUs    int
-	Memory  uint64 // the least it needs
 	Limit   uint64 // the most it may have, 0 for what is free
 }
 

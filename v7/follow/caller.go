@@ -3,7 +3,6 @@
 package follow
 
 import (
-	"cmp"
 	"context"
 	"encoding/gob"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -31,9 +29,13 @@ const (
 
 // Caller is a typed command, and the only one who knows its settings. Whoever
 // got its job asks it to begin and reads its files from here. How it ended
-// there counts only if it ended well and hold can still stop the command here
-// as if it had never begun. Then what it changed is made here.
+// there counts only if it ended well, hold can still stop the command here, and
+// nothing it saw has changed since the command here began: then neither that
+// one nor anyone else had a part in what it saw, and stopping the one here is
+// as if it had never begun. Then what it changed is made here, all or nothing.
 type Caller struct {
+	Began int64 // when the command here did, by the clock that dates files
+
 	child body.Child
 	hold  func() (decide func(gone bool), ok bool)
 	print func(body.Out) error // shows output here
@@ -73,7 +75,7 @@ type turnOf struct{ Turn int }
 // more of the last change's contents. The last part says so.
 type Part struct {
 	End    *body.Ending
-	Was    []body.Read // what the changed names were when it began
+	Saw    []body.Read // all it knew of the files here
 	Write  *body.Write
 	Data   []byte
 	Last   bool
@@ -221,19 +223,19 @@ func (c *Caller) finish(w http.ResponseWriter, r *http.Request) {
 		e.Why = "it failed there, which may be because of where it ran"
 	}
 	if e.Why == "" {
-		e.Why = c.accept(first.Was, ws)
+		e.Why = c.accept(first.Saw, ws)
 	}
 	c.end(e)
 	answer(w, e.Why)
 }
 
 // accept puts this end in the place of the command here, or says why it can't.
-func (c *Caller) accept(was []body.Read, ws []body.Write) string {
+func (c *Caller) accept(saw []body.Read, ws []body.Write) string {
 	decide, ok := c.hold()
 	if !ok {
 		return "it has begun to do something where it was typed"
 	}
-	if err := settle(was, ws); err != nil {
+	if err := settle(c.Began, saw, ws); err != nil {
 		decide(false)
 		return err.Error()
 	}
@@ -281,95 +283,53 @@ func receive(in *gob.Decoder, dir string) (ws []body.Write, err error) {
 	}
 }
 
-// settle makes the changes here if nobody else changed the same names since
-// it saw them. Files a program only read may have changed: it might as well
-// have read them before that had it run here.
-func settle(was []body.Read, ws []body.Write) error {
-	changed := map[string]bool{}
-	kept := map[string]bool{} // what others made of a file stays, so a link to it would lead to other contents
-	for _, r := range was {
-		now := body.Lstat(r.Path).Sig()
-		changed[r.Path] = now != r.Sig
-		kept[r.Path] = body.Contents(now) != body.Contents(r.Sig)
-	}
-	for _, w := range ws { // but not to one that is replaced first
-		if w.Kind == 'f' {
-			kept[w.Path] = false
+// settle makes the changes here if all the command saw is as it was at began.
+func settle(began int64, saw []body.Read, ws []body.Write) error {
+	changed := func(p string) error { return errors.New(p + " has changed since it began") }
+	same := func(p string, m *body.Meta) bool { return m.Ctime < began && body.DatedHere(p) }
+	for _, r := range saw {
+		if body.Under(r.Path, "/proc") || body.Under(r.Path, "/sys") || body.Under(r.Path, "/dev") && !body.Under(r.Path, "/dev/shm") {
+			continue // not files, and not what is here
+		}
+		m := body.Lstat(r.Path)
+		listed := strings.HasPrefix(r.Sig, "n")
+		switch {
+		case !listed && m.Sig() != r.Sig || listed && m == nil:
+			return changed(r.Path)
+		case m == nil: // it may have been there: its folder can tell
+			d := filepath.Dir(r.Path)
+			for ; m == nil && d != "/"; d = filepath.Dir(d) {
+				if m = body.Lstat(d); m != nil {
+					break
+				}
+			}
+			if m == nil {
+				m = body.Lstat(d)
+			}
+			if !same(d, m) {
+				return changed(d)
+			}
+		case m.Dir() && !listed: // only passed through, and others may add to it. That dates both alike.
+			if born := body.Born(r.Path); !same(r.Path, m) && (m.Ctime != m.Mtime || born == 0 || born >= began) {
+				return changed(r.Path)
+			}
+		case !same(r.Path, m):
+			return changed(r.Path)
 		}
 	}
-	ws = slices.DeleteFunc(ws, func(w body.Write) bool {
-		if !changed[w.Path] {
-			return false
-		}
-		if same(w) {
-			return true
-		}
-		kept[w.Path] = cached(w.Path)
-		return kept[w.Path]
-	})
-	ws = slices.DeleteFunc(ws, func(w body.Write) bool { return w.Kind == 'h' && kept[w.Link] && cached(w.Path) })
 	for _, w := range ws {
-		if w.Kind != 'd' && changed[w.Path] || w.Kind == 'h' && kept[w.Link] {
-			return errors.New("something else changed " + w.Path + " meanwhile")
+		if m := body.Lstat(w.Path); m != nil && !same(w.Path, m) {
+			return changed(w.Path)
 		}
 	}
-	_, err := body.Apply(ws)
+	_, err := body.Apply(ws, saw)
 	return err
 }
 
-// same says that what is here now is what it would become.
-func same(w body.Write) bool {
-	m := body.Lstat(w.Path)
-	switch w.Kind {
-	case 'x':
-		return m == nil
-	case 'l':
-		return m != nil && m.Link == w.Link
-	case 'f':
-		if st, err := os.Stat(w.Kept); err != nil || !m.Regular() || m.Size != st.Size() {
-			return false
-		}
-		a, err1 := os.Open(w.Kept)
-		b, err2 := os.Open(w.Path)
-		defer a.Close()
-		defer b.Close()
-		return errors.Join(err1, err2) == nil && equal(a, b)
-	}
-	return false
-}
-
-func equal(a, b io.Reader) bool {
-	x, y := make([]byte, 64<<10), make([]byte, 64<<10)
-	for {
-		n, err := io.ReadFull(a, x)
-		m, _ := io.ReadFull(b, y)
-		if n != m || string(x[:n]) != string(y[:m]) {
-			return false
-		}
-		if err != nil {
-			return true
-		}
-	}
-}
-
-// caches are folders whose programs expect others to add to them at any time
-// and can make again what they miss.
-var caches = sync.OnceValue(func() (out []string) {
-	home, _ := os.UserHomeDir()
-	own, _ := os.UserCacheDir()
-	config, _ := os.UserConfigDir()
-	out = append(out, own, filepath.Join(home, ".cache"), filepath.Join(home, ".npm"), filepath.Join(config, "go", "telemetry"), os.Getenv("XDG_CACHE_HOME"), os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"),
-		filepath.Join(cmp.Or(os.Getenv("GOPATH"), filepath.Join(home, "go")), "pkg"), filepath.Join(cmp.Or(os.Getenv("CARGO_HOME"), filepath.Join(home, ".cargo")), "registry"))
-	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
-})
-
-func cached(p string) bool {
-	return slices.ContainsFunc(caches(), func(d string) bool { return body.Under(p, d) })
-}
-
 // sendBack gives the caller how it ended and what it changed. each calls its
-// argument for every change, with where a file's contents are.
-func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[string]string, each func(func(body.Write, string) error) error) error {
+// argument for every change, with where a file's contents are. Then seen gives
+// all it knew of the files here.
+func sendBack(send func(Part) error, end body.Ending, opened []string, seen func() []body.Read, each func(func(body.Write, string) error) error) error {
 	end.Out = nil
 	first := Part{End: &end}
 	if end.Why != "" {
@@ -383,15 +343,11 @@ func sendBack(send func(Part) error, end body.Ending, opened []string, seen map[
 	}); err != nil {
 		return err
 	}
+	first.Saw = seen() // with what looking for its changes showed: what is in a folder it moved whole
+	was := sigsOf(first.Saw)
 	for i, w := range ws {
-		if s, ok := seen[w.Path]; ok {
-			if w.Kind == 'o' && s == (*body.Meta)(nil).Sig() { // new then, so there is nothing it replaces
-				ws[i].Kind = 'd'
-			}
-			first.Was = append(first.Was, body.Read{Path: w.Path, Sig: s})
-		}
-		if s, ok := seen[w.Link]; ok && w.Kind == 'h' {
-			first.Was = append(first.Was, body.Read{Path: w.Link, Sig: s})
+		if w.Kind == 'o' && was[w.Path] == (*body.Meta)(nil).Sig() { // new then, so there is nothing it replaces
+			ws[i].Kind = 'd'
 		}
 	}
 	if err := send(first); err != nil {

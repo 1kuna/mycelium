@@ -34,7 +34,7 @@ This is off unless the machine was installed with `--commands`; `myce` then call
 `myce COMMAND ARGS`, typed in any folder, starts at once on that machine, exactly as it would without `myce`. Use it for a command you wait for. Use `myce run` or `myce submit` for work that must outlive your terminal.
 
 - On Linux, a command that still only computes after a second also becomes a low-priority job for other machines, and the first copy to end well counts. The job is the second copy: `myce status` shows it, and cancelling it stops the command.
-- One that has written a file, printed, opened a connection or used a GPU by then stays where it was typed. So do most builds and test runs, `uv run`, and everything typed on a Mac. To use other machines for those, submit a job with `myce run`.
+- One that has written a file, printed, opened a connection or used a GPU by then stays where it was typed. So does one whose files change while it runs, whoever changes them. So do most builds and test runs, `uv run`, and everything typed on a Mac. To use other machines for those, submit a job with `myce run`.
 - If it filled its machine before, its child processes also use cores elsewhere that no job wants.
 
 ## Submit and get the result
