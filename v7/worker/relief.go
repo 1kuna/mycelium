@@ -126,13 +126,13 @@ func (w *worker) ease(s contract.Sample) bool {
 		return false
 	}
 	// Holding frees nothing by itself: the system still has to move the held
-	// pages out. Give it one period. Linux with nothing left would start
-	// killing before that; macOS compresses and swaps first.
+	// pages out. Give it one period. Linux would start killing before that if
+	// what still runs takes the rest; macOS compresses and swaps first.
 	waited := s.At.Sub(w.easing.at) >= w.period && s.At.Sub(w.easing.since) >= w.period
 	if !p.Short && growth <= 0 {
 		return false // low, but nothing is taking what is left
 	}
-	if !waited && (runtime.GOOS != "linux" || !w.meter.Memory.Gone(p)) {
+	if !waited && (runtime.GOOS != "linux" || growth <= 0 || !w.meter.Memory.Gone(p)) {
 		return false
 	}
 	if len(jobs) == 1 {
