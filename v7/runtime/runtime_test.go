@@ -692,7 +692,7 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 			if err := syscall.Kill(proc.Custody().Leader, syscall.SIGCONT); err != nil {
 				t.Fatal(err)
 			}
-			e := waitExitOf(t, proc, 10*time.Second)
+			e := waitExitOf(t, proc)
 			_, err := os.Stat(filepath.Join(s.Dirs.Work, "ran"))
 			if ran := err == nil; ran == late {
 				t.Errorf("ran %t: %+v", ran, e)
