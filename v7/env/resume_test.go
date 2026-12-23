@@ -52,6 +52,7 @@ func (p *scriptedProc) Kill() error {
 }
 func (p *scriptedProc) Freeze() error              { return nil }
 func (p *scriptedProc) Thaw(bool) error            { return nil }
+func (p *scriptedProc) Background(bool) error      { return nil }
 func (p *scriptedProc) Started() (time.Time, bool) { return time.Time{}, false }
 func (p *scriptedProc) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil

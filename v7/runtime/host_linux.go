@@ -177,7 +177,7 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		if h.slice == "" || !within(h.slice, path) || path == h.slice {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		return &cgroupGroup{path: path, weight: cpuWeight(p.Cores)}, nil
+		return &cgroupGroup{path: path}, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)

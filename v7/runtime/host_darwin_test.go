@@ -1428,3 +1428,62 @@ func TestSharedHostThaw(t *testing.T) {
 		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}
 }
+
+// A process forked while its job was in the background keeps that for good if
+// the change back misses it. This job forks all the time.
+func TestNoProcessStaysInTheBackground(t *testing.T) {
+	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
+	p := start(t, New(Config{}), s).(*process)
+	for i := range 20 {
+		background := i%2 == 0
+		if err := p.Thaw(background); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			if is, err := inBackground(pid); err == nil && is != background {
+				t.Fatalf("change %d: process %d in the background: %t, want %t", i, pid, is, background)
+			}
+		}
+	}
+}
+
+// A job may put a process in the background itself (taskpolicy -b), and nobody
+// else can take that back: the worker once tried for ever, holding the lock
+// that stopping the job needs. A process the job has paused stays paused.
+func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
+	s := spec(t, `taskpolicy -b sleep 33.71 & sleep 33.72 & kill -STOP $!; wait`)
+	p := start(t, New(Config{}), s).(*process)
+	stopped := func() (n int) {
+		pids, _ := p.g.members()
+		for _, pid := range pids {
+			if info, err := shortInfo(pid); err == nil && info.Status == 4 { // SSTOP
+				n++
+			}
+		}
+		return n
+	}
+	for end := time.Now().Add(10 * time.Second); stopped() == 0 && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // taskpolicy has to become the sleep
+	for _, background := range []bool{true, false} {
+		done := make(chan error, 1)
+		go func() { done <- p.Background(background) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("background %v: still at it after 10 s", background)
+		}
+		if n := stopped(); n != 1 {
+			t.Fatalf("background %v: %d processes paused, want the job's own one", background, n)
+		}
+	}
+}

@@ -168,7 +168,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
-	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Need)
+	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Missing(m.v))
 	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
 	return r, lane, pending
 }
@@ -673,7 +673,7 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
 		run /= max(0.001, 1-loss)
 	}
-	idle := r.m.spare(g)
+	idle := r.m.spare(g) + r.m.below(r.j.tier, g) // it goes first on the cores of what it outranks
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}

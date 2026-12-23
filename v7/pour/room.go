@@ -670,11 +670,13 @@ func (m *machine) gains(r *route, g gone) bool {
 	if outranked {
 		return false
 	}
-	if r.width > 0 || want <= idle+m.below(r.j.tier, g)+1e-9 {
+	below := m.below(r.j.tier, g)
+	room := idle + below // stopping what it outranks would add nothing to this
+	if r.width > 0 || want <= room+1e-9 {
 		return true
 	}
-	busy := m.cores - idle
-	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+	busy := m.cores - room
+	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)
 }
 
 // below is how many cores work ranked under tier uses, once the work g marks

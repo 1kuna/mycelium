@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,10 +35,18 @@ const (
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	path   string
-	fd     *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
-	weight int
+	path string
+	fd   *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+
+	mu      sync.Mutex
+	tasks   map[int]taskTime // as last read
+	tasksAt float64          // the group's CPU seconds then
+	pressed time.Duration    // how long any of them had waited then
+	delayed float64          // seconds they waited for a processor, all together
 }
+
+// taskTime is what a task ran, and waited for a processor, in nanoseconds.
+type taskTime struct{ ran, waited int64 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
@@ -78,12 +88,16 @@ func setupSlice(slice string) (string, error) {
 	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
-	setWorkerDiskWeight(slice, self)
+	preferWorker(slice, self)
 	return slice, nil
 }
 
-func setWorkerDiskWeight(slice, self string) {
+// preferWorker keeps the worker answering whatever its jobs ask for.
+func preferWorker(slice, self string) {
 	if self == filepath.Join(slice, workerLeaf) {
+		if err := (&cgroupGroup{path: self}).write("cpu.weight", strconv.Itoa(mostWeight)); err != nil {
+			log.Printf("worker: set its processor share: %v", err)
+		}
 		if err := setDiskWeight(self, contract.ControlDiskWeight); err != nil {
 			log.Printf("worker: set control I/O weight: %v", err)
 		}
@@ -135,19 +149,15 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(h.slice, name), weight: cpuWeight(p.Cores)}
+	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
 	}
-	weight := g.weight
-	if p.Background {
-		weight = 1
-	}
-	if err := g.configure(weight, p.MemoryLimit); err != nil {
+	if err := g.configure(p.MemoryLimit); err != nil {
 		g.close()
 		return nil, err
 	}
-	if err := g.setDiskWeight(max(1, p.DiskWeight)); err != nil {
+	if err := setShare(g.attemptPath(), p.Share, p.Cores); err != nil {
 		g.close()
 		return nil, err
 	}
@@ -166,10 +176,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 // memory.max can select the inner group. Both contain just this attempt.
 const limitLeaf = "limit"
 
-func (g *cgroupGroup) configure(weight int, limit uint64) error {
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
-		return err
-	}
+func (g *cgroupGroup) configure(limit uint64) error {
 	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
@@ -190,12 +197,13 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 	return g.write("memory.swap.max", "0")
 }
 
-// Set the share on the attempt's outer group, a sibling of other attempts.
-// The file is absent where the I/O controller is unavailable.
-func (g *cgroupGroup) setDiskWeight(weight int) error {
-	return setDiskWeight(g.attemptPath(), weight)
+// setShare gives a group, a sibling of the others here, its share of the
+// processors and the disk.
+func setShare(group string, share int, cores float64) error {
+	return errors.Join((&cgroupGroup{path: group}).write("cpu.weight", strconv.Itoa(cpuWeight(share, cores))), setDiskWeight(group, max(1, share)))
 }
 
+// The file is absent where the I/O controller is unavailable.
 func setDiskWeight(group string, weight int) error {
 	path := filepath.Join(group, "io.weight")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
@@ -211,10 +219,10 @@ func setDiskWeight(group string, weight int) error {
 
 // RunBuildVolumeCommand puts the formatter and FUSE server in the build's
 // I/O class before either can touch the backing image. The FUSE server
-// stays there after it daemonizes. Helpers of the same weight share a group
+// stays there after it daemonizes. Helpers of the same share use one group
 // for the lifetime of the delegated worker unit.
-func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
-	fd, err := r.configureBuildIO(cmd, weight)
+func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, share int) error {
+	fd, err := r.configureBuildIO(cmd, share)
 	if err != nil {
 		return err
 	}
@@ -224,7 +232,7 @@ func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
 	return cmd.Run()
 }
 
-func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
+func (r *Runner) configureBuildIO(cmd *exec.Cmd, share int) (*os.File, error) {
 	if err := r.init(); err != nil {
 		return nil, err
 	}
@@ -237,12 +245,12 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	weight = max(1, weight)
-	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(weight))
+	share = max(1, share)
+	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(share))
 	if err := os.MkdirAll(group, 0755); err != nil {
 		return nil, err
 	}
-	if err := setDiskWeight(group, weight); err != nil {
+	if err := setShare(group, share, 1); err != nil {
 		return nil, err
 	}
 	fd, err := os.Open(group)
@@ -257,12 +265,18 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
 	return fd, nil
 }
 
-// SetDiskWeight also covers adopted trees created before io was delegated.
-func (p *process) SetDiskWeight(weight int) error {
+// SetShare also covers adopted trees that an older worker started.
+func (p *process) SetShare(share int) error {
 	if g, ok := p.g.(*cgroupGroup); ok {
-		return g.setDiskWeight(weight)
+		return setShare(g.attemptPath(), share, p.plan.Cores)
 	}
 	return nil
+}
+
+// hurry gives a job that was asked to leave the highest share: whatever its
+// own rank, someone waits for its room.
+func (g *cgroupGroup) hurry(cores float64) error {
+	return setShare(g.attemptPath(), contract.Share("production", "urgent"), cores)
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {
@@ -454,10 +468,16 @@ func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool)
 	return unknown, err
 }
 
-// cpuWeight is proportional to the attempt's measured cores; the cgroup
-// default of 100 is one core.
-func cpuWeight(cores float64) int {
-	return max(1, min(10000, int(cores*100+0.5)))
+const mostWeight = 10000 // the kernel's limit
+
+// cpuWeight is the share, for each core the work uses: one core where nothing
+// says. All work that someone waits on counts the same here: a model that
+// answers a person needs little, but at once.
+func cpuWeight(share int, cores float64) int {
+	if share >= contract.Share("interactive", "low") {
+		share = contract.Share("production", "low")
+	}
+	return max(1, min(mostWeight, int(float64(max(1, share))*cmp.Or(cores, 1)+0.5)))
 }
 
 func (g *cgroupGroup) write(file, value string) error {
@@ -551,16 +571,13 @@ func (g *cgroupGroup) freeze() error {
 	return g.waitEvent("frozen", 1, nil)
 }
 
-func (g *cgroupGroup) thaw(background bool) error {
-	weight := g.weight
-	if background {
-		weight = 1
-	}
-	if err := os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
-		return err
-	}
+// thaw leaves the share as it is: it ranks the job among the worker's own,
+// and the owner's programs run in other groups.
+func (g *cgroupGroup) thaw(bool) error {
 	return g.write("cgroup.freeze", "0")
 }
+
+func (g *cgroupGroup) background(bool) error { return nil }
 
 func (g *cgroupGroup) kill() error {
 	err := g.write("cgroup.kill", "1")
@@ -621,11 +638,50 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path)}
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
+		// The time in which every task that could run waited for a processor.
+		waited: groupPressure(g.path, "cpu", "full")}
+	u.runnable = u.cpu + g.delays(u.cpu)
 	if _, ok := st["kernel"]; !ok {
 		return u, fmt.Errorf("runtime: memory.stat has no kernel counter")
 	}
 	return u, nil
+}
+
+// delays adds up how long the tasks of a group waited for a processor. The
+// kernel keeps that for each task and forgets it when the task ends, so those
+// that ended count like the ones still there. It looks at them only when any
+// has waited since the last time.
+func (g *cgroupGroup) delays(cpu float64) float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	pressed := groupPressure(g.path, "cpu", "some")
+	if g.tasks != nil && pressed == g.pressed {
+		return g.delayed
+	}
+	tids, _ := g.pids("cgroup.threads")
+	now, ran, waited := make(map[int]taskTime, len(tids)), int64(0), int64(0)
+	for _, tid := range tids {
+		t, ok := readTaskTime(tid)
+		if !ok {
+			continue
+		}
+		last := g.tasks[tid]
+		if t.ran < last.ran {
+			last = taskTime{} // another task with its number
+		}
+		now[tid] = t
+		ran, waited = ran+t.ran-last.ran, waited+t.waited-last.waited
+	}
+	if g.tasks != nil {
+		all := float64(waited) / 1e9
+		if ran > 0 {
+			all = max(all, float64(waited)/float64(ran)*(cpu-g.tasksAt))
+		}
+		g.delayed += all
+	}
+	g.tasks, g.tasksAt, g.pressed = now, cpu, pressed
+	return g.delayed
 }
 
 // HostDiskBytes counts every byte moved on the host's physical disks.
@@ -642,14 +698,22 @@ func groupDisk(path string) *contract.DiskUse {
 		_, err := os.Stat("/sys/dev/block/" + dev + "/device")
 		return err == nil
 	})
-	pressure, _ := os.ReadFile(filepath.Join(path, "io.pressure"))
-	if some, _, ok := strings.Cut(string(pressure), "\n"); ok {
-		if _, total, ok := strings.Cut(some, "total="); ok {
-			usec, _ := strconv.ParseUint(total, 10, 64)
-			use.StallSeconds = float64(usec) / 1e6
+	use.StallSeconds = groupPressure(path, "io", "some").Seconds()
+	return use
+}
+
+// groupPressure is how long some, or a full stop of all, of a cgroup's tasks
+// waited for a resource; 0 where the kernel doesn't count that.
+func groupPressure(path, resource, kind string) time.Duration {
+	data, _ := os.ReadFile(filepath.Join(path, resource+".pressure"))
+	for line := range strings.Lines(string(data)) {
+		if total, ok := strings.CutPrefix(line, kind+" "); ok {
+			_, total, _ = strings.Cut(total, "total=")
+			usec, _ := strconv.ParseUint(strings.TrimSpace(total), 10, 64)
+			return time.Duration(usec) * time.Microsecond
 		}
 	}
-	return use
+	return 0
 }
 
 // diskUse adds up physical disks. A write through a loop or mapped device

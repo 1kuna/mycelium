@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"cmp"
 	"errors"
 	"runtime"
 	"strconv"
@@ -217,17 +218,45 @@ func (g *sessionGroup) freeze() error {
 func (g *sessionGroup) thaw(background bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	pids, err := g.scan()
-	if err != nil {
-		return err
-	}
-	var first error
-	for _, pid := range pids {
-		if err := setBackground(pid, background); err != nil && err != syscall.ESRCH && first == nil {
-			first = err
+	return setTreeBackground(background, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
+}
+
+func (g *sessionGroup) background(background bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return setTreeBackground(background, g.scan, func(int) error { return nil })
+}
+
+// setTreeBackground moves a tree into the background or out of it, and resumes
+// it. A process forked meanwhile starts with what its parent had before the
+// change, and one that is becoming another program can lose the change. It
+// would keep that for good, so this looks until two scans in a row find none;
+// a fork may be missing from the first. That takes a few scans. The caller
+// holds the tree's lock, so after twenty it gives up and has to try again.
+func setTreeBackground(background bool, scan func() ([]int, error), resume func(int) error) error {
+	var failed error
+	for clean, scans := 0, 0; clean < 2; clean, scans = clean+1, scans+1 {
+		if scans == 20 {
+			return errors.Join(failed, errors.New("runtime: a process of the job does not keep the priority it is given"))
+		}
+		pids, err := scan()
+		if err != nil {
+			return errors.Join(failed, err)
+		}
+		for _, pid := range pids {
+			err := resume(pid)
+			if is, look := inBackground(pid); look != nil || is != background {
+				change := setBackground(pid, background)
+				if err = cmp.Or(err, change); look == nil && change == nil {
+					clean = -1
+				}
+			}
+			if err != nil && err != syscall.ESRCH && failed == nil {
+				failed = err
+			}
 		}
 	}
-	return errors.Join(first, g.signal(syscall.SIGCONT, pids))
+	return failed
 }
 
 type sessionDrain struct {
@@ -350,7 +379,7 @@ type usageLedger struct {
 func (l *usageLedger) total(now map[int]usage) usage {
 	out := usage{}
 	for pid, u := range now {
-		u.cpu = max(u.cpu, l.live[pid].cpu)
+		u.cpu, u.runnable = max(u.cpu, l.live[pid].cpu), max(u.runnable, l.live[pid].runnable)
 		now[pid] = u
 		out.ram += u.ram
 		out.spend(u)
@@ -368,6 +397,7 @@ func (l *usageLedger) total(now map[int]usage) usage {
 // spend adds what u has used up. RAM is held, not used up.
 func (total *usage) spend(u usage) {
 	total.cpu += u.cpu
+	total.runnable += u.runnable
 	if u.disk != nil {
 		if total.disk == nil {
 			total.disk = &contract.DiskUse{}

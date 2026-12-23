@@ -1,13 +1,17 @@
 package runtime
 
 import (
+	"cmp"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -134,7 +138,7 @@ const (
 	procInfoPIDInfo   = 2   // PROC_INFO_CALL_PIDINFO
 	procInfoPIDRusage = 9   // PROC_INFO_CALL_PIDRUSAGE
 	pidUniqueInfo     = 17  // PROC_PIDUNIQIDENTIFIERINFO
-	rusageInfoV2Flav  = 2
+	rusageInfoV4Flav  = 4
 )
 
 func uniqueIDs(pid int) (uniqueInfo, error) {
@@ -260,6 +264,14 @@ const (
 	prioDarwinBG      = 0x1000 // PRIO_DARWIN_BG: background band for CPU, I/O and GPU
 )
 
+// inBackground says whether setBackground put pid there (it reads
+// PROC_FLAG_EXT_DARWINBG: getpriority only answers about its caller). What a
+// process chose for itself is another flag, and nobody else can undo that.
+func inBackground(pid int) (bool, error) {
+	info, err := shortInfo(pid)
+	return info.Flags&0x10000 != 0, err
+}
+
 func setBackground(pid int, background bool) error {
 	prio := 0
 	if background {
@@ -268,8 +280,8 @@ func setBackground(pid int, background bool) error {
 	return unix.Setpriority(prioDarwinProcess, pid, prio)
 }
 
-// rusageInfoV2 is struct rusage_info_v2 from <sys/resource.h>.
-type rusageInfoV2 struct {
+// rusageInfoV4 is struct rusage_info_v4 from <sys/resource.h>.
+type rusageInfoV4 struct {
 	UUID                      [16]byte
 	UserTime, SystemTime      uint64
 	PkgIdleWkups, InterruptWk uint64
@@ -282,6 +294,8 @@ type rusageInfoV2 struct {
 	ChildPkgIdle, ChildInt    uint64
 	ChildPageins, ChildElapse uint64
 	DiskRead, DiskWrite       uint64
+	_                         [16]uint64 // CPU by class, energy and peaks
+	Runnable                  uint64     // ready to run, or running
 }
 
 // timebase is the mach absolute tick rate rusage times are counted in.
@@ -294,11 +308,35 @@ func procUsage(pid int) (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	var ri rusageInfoV2
-	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDRusage, uintptr(pid), rusageInfoV2Flav, 0, uintptr(unsafe.Pointer(&ri)), 0)
+	var ri rusageInfoV4
+	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDRusage, uintptr(pid), rusageInfoV4Flav, 0, uintptr(unsafe.Pointer(&ri)), 0)
 	if errno != 0 {
 		return usage{}, errno
 	}
-	return usage{ram: ri.PhysFootprint, cpu: float64(ri.UserTime+ri.SystemTime) / float64(hz),
+	return usage{ram: ri.PhysFootprint, cpu: float64(ri.UserTime+ri.SystemTime) / float64(hz), runnable: float64(ri.Runnable) / float64(hz),
 		disk: &contract.DiskUse{ReadBytes: ri.DiskRead, WriteBytes: ri.DiskWrite}}, nil
+}
+
+// processWaited is how long the process's threads have been ready to run while
+// other work had the processors; 0 where that can't be read.
+func processWaited(pid int) time.Duration {
+	u, err := procUsage(pid)
+	if err != nil {
+		return 0
+	}
+	return time.Duration(max(0, u.runnable-u.cpu) * float64(time.Second))
+}
+
+// FastCores is how many cores this Mac has besides its efficiency cores. An M5
+// Pro has two fast kinds and none of those.
+func FastCores() float64 {
+	levels, _ := unix.SysctlUint32("hw.nperflevels")
+	fast := uint32(0)
+	for i := range levels {
+		if name, _ := unix.Sysctl(fmt.Sprintf("hw.perflevel%d.name", i)); name != "Efficiency" {
+			n, _ := unix.SysctlUint32(fmt.Sprintf("hw.perflevel%d.logicalcpu", i))
+			fast += n
+		}
+	}
+	return cmp.Or(float64(fast), float64(runtime.NumCPU()))
 }
