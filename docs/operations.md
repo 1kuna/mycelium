@@ -1332,6 +1332,22 @@ case still fails on the affected planner. Commit the reduced case alone.
 `TestReplayRankPreservingFill` enumerates legal assignments for small cases
 independently of the planner's route scoring.
 
+### Compare or switch the planner
+
+Two planners can decide what runs where. The default is unchanged. The new one,
+`pour`, prices every job on every machine and is off unless the queue host's
+`config.json` names it:
+
+- `"shadow": "pour"` lets it decide beside the default without acting. Where it
+  would have started or stopped something else, it adds a line to `shadow.jsonl`
+  beside the queue database. The file keeps at most two 64 MB parts.
+- `"planner": "pour"` puts it in charge. Remove the line to go back; running
+  work and history are the same for both.
+
+Restart the queue role after either change. An unknown name stops it from
+starting. With `pour` in charge, `myce health` does not yet list idle capacity
+in full, and advice on what else a job could run on is incomplete.
+
 ### Schedule backups of a terminal queue
 
 For a paged queue with a signed retirement receipt, create a private directory

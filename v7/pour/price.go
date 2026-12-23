@@ -24,11 +24,13 @@ type route struct {
 	trial   bool                        // unproven: may only run beside the normal route
 
 	ram      int64
-	guest    string // RAM pool of the guest it runs in
-	card     int64  // on each card
-	rest     bool   // nothing says how much of a card it needs
-	guessed  bool   // its size is a try, not evidence
-	squeezed bool   // its author said it needs more than this machine has
+	guest    string   // RAM pool of the guest it runs in
+	card     int64    // on each card
+	rest     bool     // nothing says how much of a card it needs
+	guessed  bool     // its size is a try, not evidence
+	squeezed bool     // it gets less than its stated size
+	holds    bool     // the machine could hold the stated size, if not now
+	stated   [2]int64 // that size: RAM, and memory on each card
 	width    int
 	cards    []*card
 	whole    bool // its cards
@@ -48,8 +50,10 @@ type route struct {
 
 // isPrivate says whether everything the attempt touches is deleted after it.
 func isPrivate(j *contract.JobView, v *contract.Variant) bool {
-	return j.Ephemeral || v.Form != nil && v.Form.Private
+	return j.Ephemeral || leavesPin(v)
 }
+
+func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Private }
 
 func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
 
@@ -184,6 +188,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		}
 	}
 	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
+	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
 	case r.ram <= most:
 	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
@@ -191,26 +196,17 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram > could:
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
-	if urgent(r.j) && m.empty > 0 && (r.squeezed || r.est.HostSource == contract.MemoryDoubled) {
-		// This much is a guess: more than the machine has, or twice what
-		// failed. Urgent work does not wait for a guess. It takes what there
-		// is once everything it outranks has gone, if that is more than failed.
-		if room := m.free("ram", func(h *hold) bool { return h.leaves || h.tier > r.j.tier }); room > clamp(r.est.HostPast) && room < r.ram {
-			r.ram, r.guessed, r.squeezed = room, true, true
-		}
-	}
 	if v.Cards == 0 {
 		return ""
 	}
 	r.whole = v.Exclusive || lane.ExclusiveGPU
-	hard := r.j.v.CheckIdentity != "" || r.j.v.PlacementCost.HostLimit() > 0
+	pin := r.j.v.PinDevice
+	if leavesPin(v) {
+		pin = ""
+	}
 	var caps []uint64
 	unnamed := false
 	for _, c := range m.cards {
-		pin := ""
-		if hard {
-			pin = r.j.v.PinDevice
-		}
 		if !lane.DeviceFor(*v, *c.d, pin) {
 			continue
 		}
@@ -243,13 +239,14 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
-		width, share, r.squeezed, r.guessed = 1, slices.Max(caps), true, true
+		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
 	}
-	r.width, r.card = width, clamp(share)
+	r.width, r.card, r.stated[1] = width, clamp(share), clamp(share)
 	r.cards = slices.DeleteFunc(r.cards, func(c *card) bool { return clamp(c.d.MemoryBytes) < r.card })
 	if (tried(r.est.CardSource) || r.est.CardSource == contract.MemoryDoubled) && r.card == clamp(slices.Max(caps)) && m.empty > 0 {
-		// The driver keeps part of every card, so a guess that asks for all of
-		// one gets what is there when it is empty.
+		// A driver keeps a few percent of its card, so a job said to need all
+		// of one gets what is there when it is empty. Much less than that is
+		// someone else's use of the card, and a smaller try.
 		var room int64
 		for _, c := range r.cards {
 			if c.pool != nil {
@@ -257,7 +254,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 			}
 		}
 		if room > clamp(r.est.CardPast) && room < r.card {
-			r.card, r.guessed, r.squeezed = room, true, true
+			r.squeezed = r.squeezed || room < r.card/16*15
+			r.card, r.guessed = room, true
 		}
 	}
 	if m.fitsEmpty(r) {
@@ -369,14 +367,14 @@ func (p *pass) never(r *route) (why, pending string) {
 	case slices.Contains(j.Excluded, m.ID):
 		return "its author excluded it", ""
 	}
-	// A pin or an allow-list says where a job's data may live. A private form
-	// keeps nothing, so it may run anywhere.
-	if !isPrivate(j, v) {
+	// A pin or an allow-list holds, also for work that is deleted after it
+	// ran. Only a form made to leave its pin may, and no queue makes one yet.
+	if !leavesPin(v) {
 		if j.PinHost != "" && j.PinHost != m.ID {
-			return "its data stays on " + j.PinHost, ""
+			return "its author pinned it to " + j.PinHost, ""
 		}
 		if j.Allowed != nil && !slices.Contains(j.Allowed, m.ID) {
-			return "its project does not keep data there", ""
+			return "it is not allowed on this machine", ""
 		}
 	}
 	if j.PlacementCost.HostLimit() > 0 {
