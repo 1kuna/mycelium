@@ -1341,12 +1341,18 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"shadow": "pour"` lets it decide beside the default without acting. Where it
   would have started or stopped something else, it adds a line to `shadow.jsonl`
   beside the queue database. The file keeps at most two 64 MB parts.
+  It decides after the queue has moved on, and skips a pass while it still
+  works on the last one.
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
 Restart the queue role after either change. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
 gateway's preview all come from the planner in charge.
+
+If either planner crashes while in charge, nothing new starts, running work goes
+on, and `myce health` shows `planner_failed` with the cause. The queue tries
+again at every pass. The crash itself is in the queue's log.
 
 ### Schedule backups of a terminal queue
 
@@ -1458,7 +1464,10 @@ file store stay as they are, and running jobs keep running.
    and machine, reports the time it took, and removes it again.
 3. Stop the queue service and keep a [sealed copy](#return-to-the-old-queue).
    Then run `myce queue move --apply QUEUE_DB`. It repeats every check before
-   it ends the old queue, which it can't undo.
+   it ends the old queue, which it can't undo. The queue is down from the stop
+   until step 4: allow the time that the rehearsal took, plus the sealed copy.
+   About 5,500 jobs in a 10 GB projection took six and a half minutes and 0.9 GB
+   of extra disk.
 4. Start the service. `myce status --sections alerts` names each machine that
    was told to move and has not: install the release there, or switch its
    worker On.
@@ -1477,7 +1486,7 @@ and the old queue's `queue-backup.bin`.
 
 ### Return to the old queue
 
-This works only before step 4, while the new queue has never served. Its first
+This works only before step 4, while the new queue has never started. Its first
 answer tells a worker to follow, and that worker never accepts the old queue
 again. The old queue would also know nothing the new one decided.
 
@@ -1494,21 +1503,19 @@ cp member/projection/projection.db* "$SEALED/"
 Returning restores exactly this copy. If the old service has run since, seal
 again before the move, or a return loses what the old queue decided meanwhile.
 
-To return, keep the service stopped. If it has started since the move, stay on
-the new queue, even if this prints nothing but `settings`. Anything else it
-prints means that the new queue has accepted work:
-
-```sh
-sqlite3 'file:queue.db?mode=ro' 'SELECT DISTINCT tbl FROM changes'
-```
-
-Then put the old queue back, in this order, and start the service. If this is
-interrupted, run it again. It copies over the existing file, because the queue
-refuses a database that is another file:
+To return, keep the service stopped and put the old queue back with these
+steps, in the folder of `queue.db`. They refuse if the new queue has ever
+started: stay on it. If this is interrupted, run it again. It copies over the
+existing file, because the queue refuses a database that is another file. Then
+start the service:
 
 ```sh return
 set -e
-if [ -d member-ended ]; then mv member-ended member; fi
+if [ -d member-ended ]; then
+  started=$(sqlite3 'file:queue.db?mode=rw' "SELECT 1 FROM settings WHERE id='queue.move.checked'")
+  if [ -n "$started" ]; then echo 'The new queue has started: stay on it.' >&2; exit 1; fi
+  mv member-ended member
+fi
 rm -f member/moved.json
 rm -f member/projection/projection.db-wal member/projection/projection.db-shm
 cp "$SEALED"/projection.db* member/projection/

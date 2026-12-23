@@ -304,7 +304,10 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 	if q.estimator != nil {
 		fillEstimates(&s, q.estimator)
 	}
-	p := q.cfg.Planner.Plan(s)
+	p := q.decide(s)
+	if p.Failed != nil {
+		return apiErr(503, contract.AlertPlannerFailed, "the planner crashed, so nothing can be placed: "+p.Failed.Text)
+	}
 	for order, st := range p.Starts {
 		if child := w.jobs[st.Job]; child != nil && child.Parent == parent.ID {
 			w.grant(st, order, child, variants[st.Variant])

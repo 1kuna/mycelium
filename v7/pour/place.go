@@ -962,18 +962,20 @@ func (p *pass) relieve() {
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
 		}
-		causes := func(h *hold) bool { return m.free("ram", nil) < 0 || h.over > 0 }
+		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
+		causes := func(h *hold) bool { return short || h.over > 0 }
 		if !slices.ContainsFunc(m.holds, causes) {
 			continue
 		}
 		able := func(h *hold) bool { return !h.a.Launching && !h.a.Exited }
 		other := func(h *hold) bool { return h.a.Class != "production" }
-		others := slices.ContainsFunc(m.holds, func(h *hold) bool { return able(h) && other(h) })
-		// Production only when nothing else there can give memory back.
+		others := slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a.Exited || able(h) && other(h) })
+		// Production only when nothing else there can give memory back, and
+		// only past what it was granted: a guess of its growth is no reason.
 		for _, may := range []func(*hold) bool{
 			func(h *hold) bool { return other(h) && causes(h) },
-			func(h *hold) bool { return other(h) && (m.under || m.free("ram", nil) < 0) },
-			func(h *hold) bool { return !others && causes(h) },
+			func(h *hold) bool { return other(h) && (m.under || short) },
+			func(h *hold) bool { return !others && (h.over > 0 || m.overdrawn()) },
 		} {
 			var worst *hold
 			for _, h := range m.holds {

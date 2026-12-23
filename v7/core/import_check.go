@@ -248,8 +248,9 @@ func SameAnswers(ctx context.Context, was contract.Queue, is *Queue) (int, error
 				j, err := q.Job(ctx, id)
 				// These come from the current plan and the workers' latest
 				// reports, not from records.
-				j.Portability, j.EnvironmentPreparation = nil, nil
-				if j.State == contract.StateQueued || j.State == contract.StateRunning {
+				j.Portability, j.EnvironmentPreparation, j.VariantAdvice = nil, nil, nil
+				j.Stall, j.QuietSeconds = nil, 0
+				if !j.State.Terminal() {
 					j.Reason, j.Hold, j.PieceHolds, j.Next = "", nil, nil, ""
 				}
 				return j, err

@@ -211,6 +211,13 @@ func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
 	}
 }
 
+func TestAPlannerCrashIsTheHeadline(t *testing.T) {
+	s := Status(contract.View{At: t0, Plan: contract.Plan{Failed: &contract.PlanFailure{Since: t0, Text: "index out of range"}}}, nil)
+	if !strings.Contains(s.Detail, "attention: the planner crashed, so nothing new starts") || !strings.Contains(s.Detail, "index out of range") {
+		t.Errorf("detail = %q", s.Detail)
+	}
+}
+
 func TestOkHeadline(t *testing.T) {
 	s := Status(contract.View{At: t0}, nil)
 	if s.Detail != "ok 0 running, 0 waiting, 0 paused on 0 available hyphae; next: submit work with myce run" {

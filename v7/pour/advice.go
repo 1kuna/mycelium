@@ -145,6 +145,9 @@ func (p *pass) whyUnused(s *slot, j *job) {
 		}
 		if on.width == 1 {
 			on.cards = slices.DeleteFunc(slices.Clone(on.cards), func(c *card) bool { return c != s.c })
+			if len(on.cards) == 0 && on.never == "" { // another card there may do
+				on.never = cmp.Or(s.c.off, fmt.Sprintf("it needs %s of GPU memory and %s has %s", gib(on.card), id, gib(clamp(s.c.d.MemoryBytes))))
+			}
 		}
 		nearer := func(x *route) int {
 			switch _, ok := p.canStart(x); {

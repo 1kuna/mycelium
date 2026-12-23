@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -1068,12 +1067,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 			}
 		}
 	}
-	var room contract.Delivery
-	if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
-		room = own.Delivery(w.now, q.policy, *mv, jobs)
-	} else {
-		room = plan.NewDelivery(w.now, q.policy, *mv, jobs)
-	}
+	room := q.rechecks(w.now, *mv, jobs)
 	for id := range remote {
 		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
 	}

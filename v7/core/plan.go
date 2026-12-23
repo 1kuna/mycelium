@@ -2,8 +2,10 @@ package core
 
 import (
 	"cmp"
+	"fmt"
 	"log"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -73,12 +75,91 @@ func (q *Queue) planPass() error {
 	return err
 }
 
+// decide asks the planner in charge. One that crashes costs this pass and
+// raises an alert: the last plan stands, with nothing in it left to do.
+func (q *Queue) decide(s contract.Snapshot) (p contract.Plan) {
+	defer func() {
+		if r := recover(); r != nil {
+			since := s.Now
+			if f := q.plan.Failed; f != nil {
+				since = f.Since
+			}
+			log.Printf("queue: ALERT: the planner crashed: %v\n%s", r, debug.Stack())
+			p = q.plan
+			p.At, p.Starts, p.Stops, p.Trials, p.Fences = s.Now, nil, nil, nil, nil
+			p.Failed = &contract.PlanFailure{Since: since, Text: fmt.Sprint(r)}
+		}
+	}()
+	return q.cfg.Planner.Plan(s)
+}
+
+// rechecks is the planner's own check of its grants at delivery. If that
+// crashes, the grants left are withdrawn, and their jobs planned again.
+type rechecks struct{ contract.Delivery }
+
+func (q *Queue) rechecks(now time.Time, m contract.MachineView, jobs []contract.JobView) *rechecks {
+	d := &rechecks{}
+	d.guard(func() {
+		if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
+			d.Delivery = own.Delivery(now, q.policy, m, jobs)
+		} else {
+			d.Delivery = plan.NewDelivery(now, q.policy, m, jobs)
+		}
+	})
+	return d
+}
+
+func (d *rechecks) guard(f func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("queue: ALERT: the planner crashed checking a grant: %v\n%s", r, debug.Stack())
+			d.Delivery = nil
+		}
+	}()
+	f()
+}
+
+func (d *rechecks) ask(f func(contract.Delivery)) {
+	if d.Delivery != nil {
+		d.guard(func() { f(d.Delivery) })
+	}
+}
+
+func (d *rechecks) IncludePeer(m contract.MachineView) {
+	d.ask(func(to contract.Delivery) { to.IncludePeer(m) })
+}
+
+func (d *rechecks) ReservePeer(s contract.Start) {
+	d.ask(func(to contract.Delivery) { to.ReservePeer(s) })
+}
+
+func (d *rechecks) Check(s contract.Start) (lacks string, disk bool) {
+	lacks = "the planner crashed checking it"
+	d.ask(func(to contract.Delivery) { lacks, disk = to.Check(s) })
+	return lacks, disk
+}
+
+func (d *rechecks) ResendFits(expected map[string]uint64, whole bool, devices []string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.ResendFits(expected, whole, devices) })
+	return ok
+}
+
+func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.CanStage(j, recipe) })
+	return ok
+}
+
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk) })
+	return ok
+}
+
 func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
 	}
-	p := q.cfg.Planner.Plan(snap)
+	p := q.decide(snap)
 
 	publish, err := q.apply(p)
 	if err != nil {
