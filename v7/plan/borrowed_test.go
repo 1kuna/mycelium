@@ -42,6 +42,7 @@ func TestLinuxJobsUseMacsThatBorrowTheirTools(t *testing.T) {
 			j.ParityKinds = []string{"linux,arm64,cpu"} // approved on the real thing
 		},
 		"unsandboxed": func(j *contract.JobView) { j.Variants[0].Isolation = "unsandboxed" },
+		"unsuited":    func(j *contract.JobView) { j.NoGuest = "it looks for /mnt/data" },
 		"sidecars":    func(j *contract.JobView) { j.Variants[0].Sidecars = true },
 	} {
 		if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, job("x", change))), "x"); s != nil {

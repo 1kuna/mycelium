@@ -5,6 +5,7 @@ package follow
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"debug/elf"
@@ -52,7 +53,18 @@ type donor struct {
 	program file
 	kernel  file
 	mu      sync.Mutex
+	lends   map[string]lends // by the name of each loan
 }
+
+// lends is one use of an environment by a job elsewhere.
+type lends struct {
+	key string
+	at  time.Time // when that machine last said so
+}
+
+// unsaid is how long a loan lasts without a word. The queue has given up on a
+// machine by then, and its jobs have what they need of the environment.
+const unsaid = 75 * time.Second
 
 type file struct {
 	path, sha string
@@ -91,6 +103,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeTools, d.about)
 	m.HandleFunc(routePrepare, d.prepare)
 	m.HandleFunc(routeRelease, d.release)
+	m.HandleFunc(routeRenew, d.renew)
 	m.HandleFunc(routeList, d.list)
 	m.HandleFunc(routeFetch, d.fetch)
 	m.HandleFunc(routeMany, d.many)
@@ -127,6 +140,7 @@ func Serve(ctx context.Context, l Lend) error {
 				log.Printf("follow: not announced: %v", err)
 			}
 			failing = err != nil
+			d.returned(func(_ string, l lends) bool { return time.Since(l.at) > unsaid })
 			select {
 			case <-ctx.Done():
 				return
@@ -170,12 +184,16 @@ func (d *donor) about(w http.ResponseWriter, r *http.Request) {
 	a.Groups, _ = os.Getgroups()
 	a.Tools = d.tools.Versions(r.Context(), q)
 	for name := range a.Tools {
-		if p := d.where(name); p == "" || !d.open(p) {
-			delete(a.Tools, name) // found here, but not for others to read
+		if p := d.where(name); p == "" || !d.open(p) || slices.Contains(served, name) {
+			delete(a.Tools, name) // found here, but of no use elsewhere
 		}
 	}
 	answer(w, a)
 }
+
+// served are programs that only ask a service of this machine to do things,
+// which no guest can reach.
+var served = []string{"docker", "docker-compose", "podman", "nerdctl"}
 
 func (d *donor) where(name string) string {
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
@@ -251,7 +269,16 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
 		act.CloseViews()
 		d.Envs.Release(act.Key)
-		err = cause("needs_unsupported", "its environment is a layered image, which can't follow a job yet")
+		err = cause(contract.CauseGuestUnsuited, "its environment is a layered image")
+	}
+	if err == nil {
+		p.Loan = rand.Text()
+		d.mu.Lock()
+		if d.lends == nil {
+			d.lends = map[string]lends{}
+		}
+		d.lends[p.Loan] = lends{act.Key, time.Now()}
+		d.mu.Unlock()
 	}
 	if err != nil {
 		p.Err = err.Error()
@@ -264,22 +291,55 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *donor) release(w http.ResponseWriter, r *http.Request) {
-	var keys []string
-	if ask(w, r, &keys) {
-		d.Envs.Release(keys...)
+	var names []string
+	if ask(w, r, &names) {
+		d.returned(func(name string, _ lends) bool { return slices.Contains(names, name) })
 		answer(w, true)
 	}
+}
+
+// returned ends the loans that over picks. One from before this worker started
+// is not among them: another job may hold the same environment now.
+func (d *donor) returned(over func(name string, l lends) bool) {
+	var keys []string
+	d.mu.Lock()
+	for name, l := range d.lends {
+		if over(name, l) {
+			delete(d.lends, name)
+			keys = append(keys, l.key)
+		}
+	}
+	d.mu.Unlock()
+	if len(keys) != 0 {
+		d.Envs.Release(keys...)
+	}
+}
+
+func (d *donor) renew(w http.ResponseWriter, r *http.Request) {
+	var names []string
+	if !ask(w, r, &names) {
+		return
+	}
+	d.mu.Lock()
+	for _, n := range names {
+		if l, ok := d.lends[n]; ok {
+			l.at = time.Now()
+			d.lends[n] = l
+		}
+	}
+	d.mu.Unlock()
+	answer(w, true)
 }
 
 // open reports whether p may be read from elsewhere. Someone on their way to
 // an open folder may pass through the ones above it.
 func (d *donor) open(p string) bool {
-	for _, h := range d.Hidden {
-		if body.Under(p, h) {
-			return false
-		}
-	}
-	return slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }) || d.lent(p)
+	return !d.hidden(p) && (d.lent(p) || slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }))
+}
+
+// hidden reports whether no job sees p on this machine either.
+func (d *donor) hidden(p string) bool {
+	return slices.ContainsFunc(d.Hidden, func(h string) bool { return body.Under(p, h) })
 }
 
 // bare reports whether a folder is shown with nothing in it.
@@ -306,6 +366,12 @@ func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
 	l := &body.Listing{Ents: map[string]*body.Meta{}}
 	if d.bare(p) {
+		es, _ := os.ReadDir(p)
+		for _, e := range es {
+			if !d.hidden(filepath.Join(p, e.Name())) {
+				l.Closed = append(l.Closed, e.Name())
+			}
+		}
 		return l
 	}
 	if !d.open(p) && !d.above(p) {
@@ -320,7 +386,14 @@ func (d *donor) listing(p string) *body.Listing {
 	for _, e := range es {
 		q := filepath.Join(p, e.Name())
 		m := body.Lstat(q)
+		if m != nil && slices.Contains(served, e.Name()) && filepath.Base(p) == "bin" {
+			l.Closed = append(l.Closed, e.Name())
+			continue
+		}
 		if m == nil || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+			if m != nil && !d.hidden(q) {
+				l.Closed = append(l.Closed, e.Name())
+			}
 			continue
 		}
 		l.Ents[e.Name()] = m

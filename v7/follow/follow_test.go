@@ -5,22 +5,21 @@ package follow
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"io"
+	"maps"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
-	"mycelium/v7/env"
 )
 
 func write(t *testing.T, p, s string) {
@@ -168,6 +167,7 @@ func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, root+"/open/tool", "tool")
+	write(t, root+"/open/bin/docker", "talks to a service there")
 	write(t, root+"/open/hidden/token", "secret")
 	write(t, root+"/private/key", "secret")
 	for from, to := range map[string]string{"/open/out": "/private", "/open/in": "/open/hidden"} {
@@ -198,6 +198,12 @@ func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	if m := (&body.Meta{Mode: 0o100600}); (&donor{}).readable("/etc/closed", m) {
 		t.Error("a system file its owner closed was lent")
 	}
+	if err := d.call(ctx, routeList, root, &l); err != nil || !slices.Contains(l.Closed, "private") {
+		t.Errorf("nobody is told that something is kept back: %+v, %v", l, err)
+	}
+	if err := d.call(ctx, routeList, root+"/open/bin", &l); err != nil || !slices.Contains(l.Closed, "docker") {
+		t.Errorf("docker looks usable: %+v, %v", l, err)
+	}
 	b.Key = strings.Repeat("0", len(b.Key))
 	if err := Open(b).call(ctx, routeList, root+"/open", &l); err == nil {
 		t.Error("answered someone without its key")
@@ -224,7 +230,7 @@ func TestTranslate(t *testing.T) {
 func TestOwnFoldersAreSeen(t *testing.T) {
 	work := filepath.Clean(t.TempDir()) // the temporary folder may be given with a doubled slash
 	write(t, work+"/sub/in.txt", "x")
-	p := Plan{Folders: []folder{{work, true}}, About: about{UID: 1000, GID: 1000}}
+	p := Plan{Folders: []folder{{Path: work, Own: true}}, About: about{UID: 1000, GID: 1000}}
 	l := &body.Listing{Err: 2}
 	p.lead(filepath.Dir(work), l)
 	if m := l.Ents[filepath.Base(work)]; l.Err != 0 || m == nil || !m.Dir() || m.UID != 1000 {
@@ -246,6 +252,81 @@ func TestOwnFoldersAreSeen(t *testing.T) {
 	}
 }
 
+// An input that is one file brings none of its neighbours.
+func TestAJobSeesOnlyItsInputs(t *testing.T) {
+	d := filepath.Clean(t.TempDir())
+	for _, f := range []string{"/a", "/b", "/other", "/tree/deep/in", "/tree/aside"} {
+		write(t, d+f, f)
+	}
+	var p Plan
+	for _, in := range []string{"/a", "/b", "/tree/deep"} {
+		p.show(d + in)
+	}
+	s := newShelf(t.Context(), nil, p)
+	for dir, want := range map[string]string{"": "a b tree", "/tree": "deep", "/tree/deep": "in"} {
+		l, err := s.list(d + dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(slices.Sorted(maps.Keys(l.Ents)), " "); got != want {
+			t.Errorf("%s has %q, want %q", dir, got, want)
+		}
+	}
+}
+
+type lent struct {
+	contract.Environments
+	mu   sync.Mutex
+	held map[string]int
+}
+
+func (l *lent) uses() int { l.mu.Lock(); defer l.mu.Unlock(); return l.held["env"] }
+
+func (l *lent) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held["env"]++
+	return contract.Activation{Key: "env"}, nil
+}
+
+func (l *lent) Release(keys ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range keys {
+		l.held[k]--
+	}
+}
+
+// What was lent before the donor restarted, and what was given back already,
+// ends nobody else's use of the same environment.
+func TestALoanEndsOnce(t *testing.T) {
+	was, is := &lent{held: map[string]int{}}, &lent{held: map[string]int{}}
+	before, after := serve(t, Lend{State: t.TempDir(), Envs: was}), serve(t, Lend{State: t.TempDir(), Envs: is})
+	var old, a, b prepared
+	for _, c := range []struct {
+		d *Donor
+		p *prepared
+	}{{before, &old}, {after, &a}, {after, &b}} {
+		if err := c.d.call(t.Context(), routePrepare, prepareAsk{}, c.p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{old.Loan, a.Loan, a.Loan} {
+		if err := after.call(t.Context(), routeRelease, []string{name}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := is.uses(); n != 1 {
+		t.Errorf("%d jobs hold it, want 1", n)
+	}
+	// The other one's Mac says nothing any more, and then says it is still there.
+	silent := &donor{Lend: Lend{Envs: is}, lends: map[string]lends{"gone": {"env", time.Now().Add(-2 * unsaid)}, "there": {"env", time.Now()}}}
+	silent.returned(func(_ string, l lends) bool { return time.Since(l.at) > unsaid })
+	if n := is.uses(); n != 0 || len(silent.lends) != 1 {
+		t.Errorf("%d jobs hold it, %d loans", n, len(silent.lends))
+	}
+}
+
 // A donor that is gone for good ends the job as lost, never as an answer.
 func TestLostDonorEndsTheJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -256,37 +337,4 @@ func TestLostDonorEndsTheJob(t *testing.T) {
 	if _, err := s.list("/usr"); err == nil || lost == nil || !strings.Contains(lost.Error(), "donor_lost") {
 		t.Errorf("%v, %v", err, lost)
 	}
-}
-
-// What a worker borrowed is given back as often as it was, by the next one if
-// it stopped before.
-func TestWhatIsBorrowedIsGivenBackAfterARestart(t *testing.T) {
-	var got atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got.Add(1)
-		answer(w, true)
-	}))
-	defer srv.Close()
-	l := &Lane{State: t.TempDir(), Arch: "arm64"}
-	l.holds(func(held map[string]loan) bool {
-		held["key"] = loan{contract.Body{Machine: "donor", URL: srv.Listener.Addr().String(), Pin: contract.Fingerprint(srv.Certificate().Raw)}, "/env", 3}
-		return true
-	})
-	(&Environments{Cache: &env.Cache{}, Lanes: Lanes{l}}).Release("key")
-	for i := 0; got.Load() < 1 && i < 500; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
-	next := &Lane{State: l.State, Arch: "arm64", Call: func(context.Context, string, string, any, any) error { return errors.New("no donor") }}
-	ctx, stop := context.WithCancel(t.Context())
-	next.Start(ctx)
-	stop()
-	if got.Load() != 3 {
-		t.Errorf("given back %d times, want 3", got.Load())
-	}
-	next.holds(func(held map[string]loan) bool {
-		if len(held) != 0 {
-			t.Errorf("still held: %v", held)
-		}
-		return false
-	})
 }

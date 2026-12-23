@@ -3,6 +3,7 @@
 package follow
 
 import (
+	"cmp"
 	"context"
 	"encoding/gob"
 	"encoding/json"
@@ -292,11 +293,13 @@ func (k *keeper) run() (int, error) {
 			}
 			_, _ = w.Write(m.Out.Data)
 		case m.Use != nil:
-			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, m.Use.RAM), m.Use.CPU })
+			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, cmp.Or(g.Memory(), m.Use.RAM)), m.Use.CPU })
 		case m.Notes != nil:
 			if os.WriteFile(k.p.Notes+".new", m.Notes, 0o600) == nil {
 				_ = os.Rename(k.p.Notes+".new", k.p.Notes)
 			}
+		case m.End != nil && m.End.Closed:
+			return 0, cause(contract.CauseGuestUnsuited, m.End.Why)
 		case m.End != nil && m.End.Why != "":
 			return 0, errors.New(m.End.Why)
 		case m.End != nil:
@@ -311,7 +314,7 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 	s.mu.Lock()
 	late := s.late
 	s.mu.Unlock()
-	k.tell(func(u *use) { u.OOM, u.Late = m.OOM && m.End.Signal == int(syscall.SIGKILL), late })
+	k.tell(func(u *use) { u.OOM, u.Limit, u.Late = m.OOM, k.p.Limit != 0, late })
 	if m.End.Code == 0 {
 		short, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = d.call(short, routeUsed, s.missed(m.Opened), nil)

@@ -37,59 +37,46 @@ type Lane struct {
 	mu      sync.Mutex
 	donor   *Donor
 	about   about
-	held    map[string]loan // environments held for jobs here, by key; in the file loans names too
+	held    map[string]loan // environments held for jobs here, by key
 	signals chan contract.HostSignal
 }
 
-// loan is an environment that its machine keeps for jobs here. It is written
-// down, because that machine would keep it for ever if a worker that stopped
-// left it unsaid.
+// loan is an environment that its machine keeps for jobs here, for as long as
+// it is told now and then that they still need it. A return that is lost, or a
+// Mac that is, holds nothing up for long.
 type loan struct {
-	Donor contract.Body `json:"donor"`
-	Dir   string        `json:"dir"`
-	Times int           `json:"times"` // it was borrowed and not yet given back
+	Donor contract.Body
+	Dir   string
+	Names []string // one for each time it was borrowed and not yet given back
 }
 
-func (l *Lane) loans() string { return filepath.Join(l.State, "held-"+l.Arch+".json") }
-
-// holds shows change what is held, and writes it down if that says it changed it.
-func (l *Lane) holds(change func(held map[string]loan) bool) {
+// holds shows f what is held, which it may change.
+func (l *Lane) holds(f func(held map[string]loan)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.held == nil {
 		l.held = map[string]loan{}
 	}
-	if !change(l.held) {
-		return
-	}
-	b, err := json.Marshal(l.held)
-	at := l.loans()
-	if err = errors.Join(err, os.MkdirAll(l.State, 0o700), os.WriteFile(at+".new", b, 0o600), os.Rename(at+".new", at)); err != nil {
-		log.Printf("follow: what is borrowed could not be written down: %v", err)
-	}
+	f(l.held)
 }
 
-// giveBack returns what the last worker here had borrowed. A job of its that
-// still runs has its environment here whole.
-func (l *Lane) giveBack(ctx context.Context) {
-	var old map[string]loan
-	b, err := os.ReadFile(l.loans())
-	if err != nil || json.Unmarshal(b, &old) != nil {
-		return
-	}
-	for k, from := range old {
-		for range from.Times {
-			_ = Open(from.Donor).call(ctx, routeRelease, []string{k}, nil)
+// renew tells every machine that lent something that it is still in use.
+func (l *Lane) renew(ctx context.Context) {
+	names := map[contract.Body][]string{}
+	l.holds(func(held map[string]loan) {
+		for _, h := range held {
+			names[h.Donor] = append(names[h.Donor], h.Names...)
 		}
+	})
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for d, n := range names {
+		_ = Open(d).call(ctx, routeRenew, n, nil) // the next one is soon
 	}
 }
 
 // Start looks for a donor and keeps looking until ctx ends.
 func (l *Lane) Start(ctx context.Context) {
-	short, cancel := context.WithTimeout(ctx, 10*time.Second)
-	l.giveBack(short)
-	cancel()
-	l.holds(func(map[string]loan) bool { return true })
 	l.look(ctx)
 	go func() {
 		for {
@@ -101,6 +88,7 @@ func (l *Lane) Start(ctx context.Context) {
 			if l.look(ctx) {
 				l.tell()
 			}
+			l.renew(ctx)
 		}
 	}()
 }
@@ -285,7 +273,7 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		return e.Cache.Prepare(ctx, r)
 	}
 	if r.Extension != nil || len(r.SidecarRecipes) != 0 {
-		return contract.Activation{}, cause("needs_unsupported", "extensions and sidecars can't follow a job yet")
+		return contract.Activation{}, cause(contract.CauseGuestUnsuited, "it has an extension or a sidecar")
 	}
 	d, _ := l.now()
 	if d == nil {
@@ -308,9 +296,8 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		}
 		return contract.Activation{}, errors.New(p.Err)
 	}
-	l.holds(func(held map[string]loan) bool {
-		held[p.Key] = loan{d.Body, p.Dir, held[p.Key].Times + 1}
-		return true
+	l.holds(func(held map[string]loan) {
+		held[p.Key] = loan{d.Body, p.Dir, append(held[p.Key].Names, p.Loan)}
 	})
 	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
 }
@@ -319,26 +306,26 @@ func (e *Environments) Release(keys ...string) {
 	var own []string
 	for _, k := range keys {
 		var from loan
+		var name string
 		for _, l := range e.Lanes {
-			l.holds(func(held map[string]loan) bool {
+			l.holds(func(held map[string]loan) {
 				b, ok := held[k]
-				if !ok || from.Times != 0 {
-					return false
+				if !ok || name != "" {
+					return
 				}
-				from = b
-				if b.Times--; b.Times > 0 {
+				from, name = b, b.Names[0]
+				if b.Names = b.Names[1:]; len(b.Names) > 0 {
 					held[k] = b
 				} else {
 					delete(held, k)
 				}
-				return true
 			})
 		}
-		if from.Times == 0 {
+		if name == "" {
 			own = append(own, k)
 			continue
 		}
-		go func() { _ = Open(from.Donor).call(context.Background(), routeRelease, []string{k}, nil) }()
+		go func() { _ = Open(from.Donor).call(context.Background(), routeRelease, []string{name}, nil) }()
 	}
 	e.Cache.Release(own...)
 }
@@ -360,7 +347,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
-		return nil, cause("needs_unsupported", "a job in the guest can't have a GPU or sidecars yet")
+		return nil, cause(contract.CauseGuestUnsuited, "it has a GPU or a sidecar")
 	}
 	d, a := l.now()
 	if d == nil {
@@ -372,13 +359,12 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
 	p.Collect, p.Notes, p.Disk, p.Known = s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk"), beside(s.Dirs, "known")
-	l.holds(func(held map[string]loan) bool {
+	l.holds(func(held map[string]loan) {
 		for _, b := range held {
 			if b.Dir != "" && slices.Contains(s.ReadRoots, b.Dir) {
 				p.Roots = append(p.Roots, b.Dir)
 			}
 		}
-		return false
 	})
 	for _, o := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if o == "" {
@@ -391,12 +377,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		p.Folders = append(p.Folders, folder{Path: o, Own: true})
 	}
 	for _, in := range s.InputPaths {
-		if st, err := os.Stat(in); err == nil && !st.IsDir() {
-			in = filepath.Dir(in) // only folders can be shared
-		}
-		if !slices.ContainsFunc(p.Folders, func(f folder) bool { return body.Under(in, f.Path) }) {
-			p.Folders = append(p.Folders, folder{Path: in})
-		}
+		p.show(in)
 	}
 	// Everything it needs is here before the job counts as begun.
 	if err := fetchAll(ctx, d, p); err != nil {
@@ -407,6 +388,36 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, cause("donor_lost", "fetching what the job needs: "+err.Error())
 	}
 	return r.keep(ctx, s, p, l.Exe)
+}
+
+// show lets the job see one of its inputs. Only folders can be shared, so a
+// file comes with the folder it is in, of which the job sees nothing else.
+func (p *Plan) show(in string) {
+	dir, only := in, []string(nil)
+	if st, err := os.Stat(in); err == nil && !st.IsDir() {
+		dir, only = filepath.Dir(in), []string{in}
+	}
+	for i, f := range p.Folders {
+		switch {
+		case !body.Under(dir, f.Path):
+		case f.Only == nil:
+			return
+		case dir != f.Path:
+			p.Folders[i].Only = append(f.Only, in) // the way to it
+		case only == nil:
+			p.Folders[i].Only = nil
+			return
+		default:
+			p.Folders[i].Only = append(f.Only, in)
+			return
+		}
+	}
+	p.Folders = append(p.Folders, folder{Path: dir, Only: only})
+}
+
+// shows reports whether p, here, is something the job may see.
+func (f folder) shows(p string) bool {
+	return f.Only == nil || slices.ContainsFunc(f.Only, func(o string) bool { return body.Under(p, o) || body.Under(o, p) })
 }
 
 // keep starts the process that stands for the job.
@@ -486,6 +497,7 @@ type use struct {
 	RAM   uint64 // most of this machine's memory the guest has touched
 	CPU   float64
 	OOM   bool
+	Limit bool // what it ran out of was its own limit
 	Late  late // what it had to wait for
 	Cause *contract.Cause
 }
@@ -517,7 +529,7 @@ func follow(p contract.Process, file string) contract.Process {
 				e.Cause = u.Cause
 			}
 			if u.OOM {
-				e.OOM, e.RAMPeak = true, max(e.RAMPeak, u.RAM)
+				e.OOM, e.MemoryLimitHit, e.RAMPeak = true, u.Limit, max(e.RAMPeak, u.RAM)
 			}
 			f.done <- e
 		}

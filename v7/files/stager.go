@@ -127,15 +127,16 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Source != nil && len(l.Inputs) != 0 {
 		out.Eval = &contract.EvalInputs{Source: *l.Source, Files: l.Inputs}
 	}
+	names := namesFor(l.Variant.Target)
 	if l.Pin != nil {
-		n, err := s.stagePin(ctx, dir, l, &out)
+		n, err := s.stagePin(ctx, dir, l, names, &out)
 		out.Bytes += n
 		if err != nil {
 			return out, err
 		}
 	}
 	if l.Source != nil {
-		n, err := s.stageSource(ctx, *l.Source, dir)
+		n, err := s.stageSource(ctx, *l.Source, dir, names)
 		out.Bytes += n
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
@@ -143,7 +144,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	}
 	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
 		ref := l.Inputs[dest]
-		n, err := s.stageFile(ctx, ref, dir, dest)
+		n, err := s.stageFile(ctx, ref, dir, dest, names)
 		out.Bytes += n
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err))
@@ -152,7 +153,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
 		in := l.SharedInputs[name]
-		path, n, err := s.shared(ctx, in, dir)
+		path, n, err := s.shared(ctx, in, dir, names != nil)
 		out.Bytes += n
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("shared input %q (%s)", name, in.SHA256), err))
@@ -180,7 +181,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 // any work file. Only a frozen eval sidecar needs a dictionary for its
 // launcher receipt. Keep that exception within one submission's metadata
 // budget. Larger merged jobs still stream and run without a receipt.
-func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, out *contract.Staged) (uint64, error) {
+func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, names *oneCase, out *contract.Staged) (uint64, error) {
 	if l.Pin.Ref != l.Ref || len(l.Inputs) != 0 || l.Source != nil {
 		return 0, launch.ErrInvalid
 	}
@@ -207,7 +208,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, ou
 	}
 	var total uint64
 	if source != nil {
-		total, err = s.stageSource(ctx, *source, dir)
+		total, err = s.stageSource(ctx, *source, dir, names)
 		if err != nil {
 			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
 		}
@@ -219,7 +220,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, ou
 		if dest == contract.SourceBundle {
 			return nil
 		}
-		n, err := s.stageFile(ctx, ref, dir, dest)
+		n, err := s.stageFile(ctx, ref, dir, dest, names)
 		total += n
 		if err != nil {
 			return nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err)
@@ -229,7 +230,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, ou
 	return total, err
 }
 
-func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string) (uint64, error) {
+func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string, names *oneCase) (uint64, error) {
 	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
 	if err != nil {
 		return n, err
@@ -237,6 +238,9 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	bytes, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
 	if err != nil {
 		return n, fail("input_staging", "invalid", "", err)
+	}
+	if err := names.archive(path, false); err != nil {
+		return n, err
 	}
 	release, err := s.reserve(ctx, dir, bytes)
 	if err != nil {
@@ -253,13 +257,16 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	return n, nil
 }
 
-func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string) (uint64, error) {
+func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string, names *oneCase) (uint64, error) {
 	if workerOwned(dest) {
 		return 0, &contract.CauseError{Cause: contract.Cause{Operation: "input_staging", Class: "invalid",
 			Reason: "top-level .myce-* names are reserved; use an ordinary input name such as inputs.json"}}
 	}
 	if !cleanName(dest) || !validRef(ref) {
 		return 0, fail("input_staging", "invalid", "", errors.New("input names are clean relative paths and need a valid file reference"))
+	}
+	if err := names.add(dest); err != nil {
+		return 0, err
 	}
 	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
 	if err != nil {
@@ -304,7 +311,7 @@ func nameInput(subject string, err error) error {
 // shared stages one shared input and records dir as its reader. Forms: one
 // file (stored in the queue, or on the NAS), an archive unpacked to a tree,
 // a tree named by an inline manifest, or a tree named by a manifest file.
-func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string) (string, uint64, error) {
+func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string, guest bool) (string, uint64, error) {
 	ref := contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes}
 	if in.NAS != "" && !cleanName(in.NAS) || in.ManifestFile != "" && !cleanName(in.ManifestFile) {
 		return "", 0, fail("input_staging", "invalid", "", errors.New("shared input paths are relative to the NAS root"))
@@ -319,12 +326,20 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	switch {
 	case len(in.Manifest) > 0:
 		bytes, err = manifestDiskBytes(s.root, in.Manifest)
-		build = func(tmp string, _ func(uint64) error) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
+		build = func(tmp string, _ func(uint64) error) (uint64, error) {
+			if err := sharedNames(guest).add(slices.Collect(maps.Keys(in.Manifest))...); err != nil {
+				return 0, err
+			}
+			return s.copyTree(in.NAS, in.Manifest, tmp)
+		}
 	case in.ManifestFile != "":
 		bytes, err = fileDiskBytes(s.root, "tmp/manifest", uint64(max(ref.SizeBytes, 0)))
 		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
+				return 0, err
+			}
+			if err := sharedNames(guest).add(slices.Collect(maps.Keys(m))...); err != nil {
 				return 0, err
 			}
 			bytes, err := manifestDiskBytes(tmp, m)
@@ -365,6 +380,9 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 				hold.Finish()
 			}
 			gz := in.Archive == "tar.gz"
+			if err := sharedNames(guest).archive(archive, gz); err != nil {
+				return 0, err
+			}
 			bytes, err = archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
 			if err != nil {
 				return 0, fail("input_staging", "invalid", "", err)
@@ -746,7 +764,7 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 		errs = append(errs, err)
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
-		_, _, err := s.shared(ctx, l.SharedInputs[name], dir)
+		_, _, err := s.shared(ctx, l.SharedInputs[name], dir, false)
 		errs = append(errs, err)
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.Models)) {

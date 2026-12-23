@@ -1044,6 +1044,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	case lane.From != "" && jv.Class == "production":
 		// Approval for this kind of machine was earned on a real one.
 		return "production needs its tools on the machine itself"
+	case lane.From != "" && jv.NoGuest != "":
+		return "a guest can't run it: " + jv.NoGuest
 	case !jv.LegacyPlan && v.PlatformConflict:
 		if v.Cards == 0 {
 			return "CPU cannot satisfy the platform or device requirement"

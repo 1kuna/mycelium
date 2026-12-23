@@ -19,7 +19,7 @@ import (
 // lend makes this worker part of package follow, if its machine was told to:
 // an ARM Linux machine serves its tools and environments, and a Mac runs Linux
 // jobs with them.
-func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober) (contract.Runner, contract.Environments, contract.Prober) {
+func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober, sweep contract.Sweeper) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
 	if !n.LinuxGuests || goruntime.GOARCH != "arm64" {
 		return r, cache, p
@@ -59,6 +59,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			return r, cache, p
 		}
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
+		sweep.Register(follow.Shelf(l.Cache))
 		l.Start(ctx)
 		lanes := follow.Lanes{l}
 		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}

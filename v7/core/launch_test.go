@@ -789,3 +789,34 @@ func TestSidecarNotReadyTriesAgain(t *testing.T) {
 		t.Fatalf("a sidecar that can't be executed: %s", got.State)
 	}
 }
+
+// What a guest can't run goes to a real machine, from the start and as no
+// failure of the job's, and never to a guest again.
+func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
+	for _, started := range []bool{true, false} {
+		e := newEnv(t)
+		id := e.submit(spec("sh", "-c", "work")).ID
+		why := &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "it looks for /mnt/data"}
+		if started {
+			ref := e.start("a", "s1")
+			if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute,
+				Outcome: contract.OutcomeHostFault, Cause: why}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			e.checkin("a", "s1")
+			e.tick()
+			d := find(e.checkin("a", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("not granted")
+			}
+			r := running(d.Ref)
+			r.Phase, r.Cause = contract.PhaseRefused, why
+			e.checkin("a", "s1", r)
+		}
+		j := e.stored(id)
+		if j.State != contract.StateQueued || j.Losses != 0 || j.NoGuest != why.Reason || len(j.LaunchFailures) != 0 || len(j.Refused) != 0 {
+			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.LaunchFailures)
+		}
+	}
+}

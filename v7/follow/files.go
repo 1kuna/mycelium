@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/body"
+	"mycelium/v7/contract"
 )
 
 // shelf is the donor's files on this machine's disk, named by what the donor
@@ -84,7 +85,7 @@ func (s *shelf) own(p string) int {
 
 // here is where a path in folder i really is.
 // listing shows a folder of the job's here as the job's user would have it.
-func (p Plan) listing(dir string) *body.Listing {
+func (p Plan) listing(i int, dir string) *body.Listing {
 	l := &body.Listing{Ents: map[string]*body.Meta{}}
 	es, err := os.ReadDir(dir)
 	if err != nil {
@@ -92,7 +93,9 @@ func (p Plan) listing(dir string) *body.Listing {
 		return l
 	}
 	for _, e := range es {
-		if m := body.Lstat(filepath.Join(dir, e.Name())); m != nil {
+		if at := filepath.Join(dir, e.Name()); !p.Folders[i].shows(at) {
+			continue
+		} else if m := body.Lstat(at); m != nil {
 			m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 			m.Ino ^= 1 << 62 // the donor may use the same number
 			l.Ents[e.Name()] = m
@@ -148,8 +151,8 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	if l != nil {
 		return l, nil
 	}
-	if s.own(p) >= 0 {
-		l = s.job.listing(p)
+	if i := s.own(p); i >= 0 {
+		l = s.job.listing(i, p)
 	} else if only {
 		l = &body.Listing{Err: 2}
 		s.job.lead(p, l)
@@ -367,7 +370,6 @@ func fetch(ctx context.Context, d *Donor, p Plan) error {
 	if err := errors.Join(os.MkdirAll(p.Dir, 0o700), os.MkdirAll(p.Cache, 0o700)); err != nil {
 		return err
 	}
-	go prune(p.Cache) // nobody waits for it: it looks at every file there
 	if err := common(ctx, d, p); err != nil {
 		return err
 	}
@@ -514,36 +516,42 @@ func firstDisk(ctx context.Context, d *Donor, dir string) error {
 	return errors.Join(w.Close(), os.Rename(w.Name(), filepath.Join(dir, blank)))
 }
 
-var pruning sync.Mutex
+// shelved is the shelf as the machine's cleanup sees it: what was last wanted
+// in the same hour goes together, oldest first. Taking files from under a
+// running job is safe: what it opens next is brought again.
+type shelved struct{ dir string }
 
-// prune keeps the shelf from filling the disk: it may use up to half of what
-// is free without it, and what was wanted longest ago goes first.
-func prune(dir string) {
-	if !pruning.TryLock() {
-		return
-	}
-	defer pruning.Unlock()
-	var fs unix.Statfs_t
-	es, err := os.ReadDir(dir)
-	if err != nil || unix.Statfs(dir, &fs) != nil {
-		return
-	}
-	var all []*body.Meta
-	names := map[*body.Meta]string{}
-	var size int64
+// Shelf lets the machine's cleanup take back what jobs elsewhere left in dir.
+func Shelf(dir string) contract.Evictable { return shelved{dir} }
+
+func (s shelved) each(f func(at string, hour int64, m *body.Meta)) {
+	es, _ := os.ReadDir(s.dir)
 	for _, e := range es {
-		if m := body.Lstat(filepath.Join(dir, e.Name())); m != nil && m.Regular() {
-			size += m.Size
-			all, names[m] = append(all, m), e.Name()
+		at := filepath.Join(s.dir, e.Name())
+		if m := body.Lstat(at); m.Regular() {
+			f(at, m.Ctime/int64(time.Hour), m)
 		}
 	}
-	most := (int64(fs.Bavail)*int64(fs.Bsize) + size) / 2
-	slices.SortFunc(all, func(a, b *body.Meta) int { return int(a.Ctime/1e9 - b.Ctime/1e9) })
-	for _, m := range all {
-		if size <= most {
-			return
-		}
-		size -= m.Size
-		_ = os.Remove(filepath.Join(dir, names[m]))
+}
+
+func shelfKey(hour int64) string { return fmt.Sprintf("linux-files-%d", hour) }
+
+func (s shelved) Entries() (out []contract.CacheEntry) {
+	all := map[int64]uint64{}
+	s.each(func(_ string, hour int64, m *body.Meta) { all[hour] += uint64(m.Size) })
+	for hour, size := range all {
+		out = append(out, contract.CacheEntry{Key: shelfKey(hour), Volume: s.dir, Bytes: size, LastUsed: time.Unix(0, hour*int64(time.Hour))})
 	}
+	return out
+}
+
+func (s shelved) Remove(ctx context.Context, key string) (err error) {
+	s.each(func(at string, hour int64, _ *body.Meta) {
+		if shelfKey(hour) == key && ctx.Err() == nil {
+			if rerr := os.Remove(at); !errors.Is(rerr, fs.ErrNotExist) {
+				err = errors.Join(err, rerr)
+			}
+		}
+	})
+	return errors.Join(err, ctx.Err())
 }

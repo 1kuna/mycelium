@@ -33,6 +33,7 @@ type Ending struct {
 	Code   int
 	Signal int // what killed it
 	Why    string
+	Closed bool // Why is something home has and doesn't show
 	Up     bool // not an end: it is running
 	Over   bool // it ended by itself or by a signal
 }

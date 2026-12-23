@@ -666,6 +666,13 @@ any others.
 - The donor lends its system folders, its environments and the folders its
   policy opens to jobs. Files their owner closed to others and credentials
   stay there.
+- A job goes to a real machine instead, without counting a failure, when a
+  guest can't give it what it needs: it looks for something only the donor has
+  (such as a folder under `/mnt`, or `docker`), or has files whose names differ
+  only in case, which a Mac's disk would merge. `myce status` says why. A job
+  that reaches a service through its socket alone, without its program, isn't
+  recognised.
+- Guests give way to every other program on the Mac and use what is left.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), the attempt ends
   with `donor_lost` and runs again.
@@ -673,7 +680,8 @@ any others.
   declared outputs, `keep_on_failure` files and checkpoints come back.
 - A guest takes memory only as its job touches it, and gives it all back at the
   end. It keeps few file contents itself, since macOS caches its disk and can
-  drop that cache when the Mac's owner needs the memory.
+  drop that cache when the Mac's owner needs the memory. Files fetched from the
+  donor count as the worker's cache and are removed with it, oldest first.
 
 Build the Linux `myce` with `CGO_ENABLED=0`: it is the whole system of a guest
 that has just started. The worker logs it and lends nothing if it was built

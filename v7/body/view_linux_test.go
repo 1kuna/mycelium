@@ -32,17 +32,23 @@ func (here) List(d string) (*Listing, error) {
 
 func (here) Place(p, _ string) (string, error) { return p, nil }
 
-func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
-	if os.Getuid() != 0 {
-		if os.Getenv("CI") != "true" {
-			t.Skip("mounting takes root")
-		}
-		out, err := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$").CombinedOutput()
-		if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
-			t.Fatal("as root: ", err)
-		}
+// asRoot runs the test again as root where that is allowed, and only then goes on.
+func asRoot(t *testing.T) {
+	if os.Getuid() == 0 {
 		return
 	}
+	if os.Getenv("CI") != "true" {
+		t.Skip("mounting takes root")
+	}
+	out, err := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$").CombinedOutput()
+	if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatal("as root: ", err)
+	}
+	t.SkipNow()
+}
+
+func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
+	asRoot(t)
 	room, work := t.TempDir(), t.TempDir()
 	if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 		t.Skip(err)
@@ -90,5 +96,56 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	}
 	if _, e := run("cat pipe", 0); e.Why == "" {
 		t.Error("a pipe that nobody here writes to was taken for an answer")
+	}
+}
+
+// A long job may open the same files millions of times. What the view
+// remembers of that must not grow with it.
+func TestOpenedFilesAreRememberedOnce(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v := &View{home: here{}}
+	for range 100 {
+		f, err := v.open(p, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	if n, _ := v.Seen(); len(n) != 1 {
+		t.Errorf("one file is remembered %d times", len(n))
+	}
+}
+
+type keepsBack struct{ here }
+
+func (keepsBack) List(d string) (*Listing, error) {
+	if d == "/mnt" {
+		return &Listing{Closed: []string{"data"}}, nil
+	}
+	return here{}.List(d)
+}
+
+// What home has and doesn't show is never taken for something that isn't there.
+func TestWhatIsKeptBackEndsTheJob(t *testing.T) {
+	asRoot(t)
+	for script, closed := range map[string]bool{"cat /mnt/data || true": true, "ls /mnt": true, "cat /mnt/none || true": false, "ls / >/dev/null": false} {
+		room := t.TempDir()
+		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
+			t.Skip(err)
+		}
+		defer syscall.Unmount(room, syscall.MNT_DETACH)
+		v, err := Mount(room, keepsBack{})
+		if err != nil {
+			t.Skip(err)
+		}
+		defer v.Close(room)
+		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: "/", Umask: 0o022, Host: "there",
+			Emit: func(Out) {}, Started: func(func(syscall.Signal)) {}})
+		if e.Closed != closed || (e.Why != "") != closed {
+			t.Errorf("%s: %+v", script, e)
+		}
 	}
 }

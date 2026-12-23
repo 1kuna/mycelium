@@ -29,6 +29,7 @@ type guest interface {
 	close()
 	pause(on bool) error
 	yield(on bool) error
+	memory() uint64
 }
 
 // port is where a guest's program answers.
@@ -142,6 +143,10 @@ func (o *Own) Pause(on bool) error { return o.g.pause(on) }
 
 // Yield makes the guest's processors give way to all else here, or not.
 func (o *Own) Yield(on bool) error { return o.g.yield(on) }
+
+// Memory is what the guest takes of this machine's, 0 when that is not known
+// apart from what the guest says.
+func (o *Own) Memory() uint64 { return o.g.memory() }
 
 // saveInit wraps a program as a guest's whole system.
 func saveInit(to string, program []byte) error {

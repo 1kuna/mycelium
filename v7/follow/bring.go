@@ -55,10 +55,12 @@ func matches(r *os.Root, name string) []string {
 	return found
 }
 
+var errCase = errors.New("it has files whose names differ only in case, which this machine can't keep")
+
 func bringOne(from, to *os.Root, changed, p string, brought map[string]string) error {
 	fold := strings.ToLower(p) // the disk underneath may not tell these apart
 	if o, ok := brought[fold]; ok && o != p {
-		return fmt.Errorf("%s and %s differ only in case, which this machine can't keep", o, p)
+		return fmt.Errorf("%w: %s and %s", errCase, o, p)
 	}
 	brought[fold] = p
 	if _, err := os.Lstat(filepath.Join(changed, p)); err != nil {

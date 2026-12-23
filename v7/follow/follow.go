@@ -37,6 +37,7 @@ const (
 	routeTools   = "/follow/tools"
 	routePrepare = "/follow/prepare"
 	routeRelease = "/follow/release"
+	routeRenew   = "/follow/renew"
 	routeList    = "/follow/list"
 	routeFetch   = "/follow/fetch"
 	routeMany    = "/follow/many"
@@ -56,6 +57,7 @@ type prepareAsk struct {
 
 type prepared struct {
 	Key, Dir, Log string
+	Loan          string // names this one use of it
 	Env           map[string]string
 	Err           string
 	Cause         *contract.Cause
@@ -269,7 +271,8 @@ type Plan struct {
 // from here, written on the guest's disk.
 type folder struct {
 	Path string
-	Own  bool // the job's to write in
+	Own  bool     // the job's to write in
+	Only []string // what of it the job may see, everything when empty
 }
 
 func (p Plan) encode() ([]byte, error) { return json.Marshal(p) }

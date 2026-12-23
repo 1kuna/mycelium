@@ -33,6 +33,17 @@ static int myce_guest_pid(const char *disk) {
 	return 0;
 }
 
+// A guest gives way to every program that runs here for itself: its processors
+// take what is left at the "utility" level. macOS doesn't pass the level of the
+// program that starts a guest on to it, and this role does the same.
+static void myce_low(int pid) { (void)setpriority(6, pid, 5); } // PRIO_DARWIN_ROLE, PRIO_DARWIN_ROLE_TAL_LAUNCH
+
+// What a guest reports leaves out its kernel, and what this machine keeps for it.
+static unsigned long long myce_memory(int pid) {
+	struct rusage_info_v4 r;
+	return proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r) ? 0 : r.ri_phys_footprint;
+}
+
 static int myce_yield(int pid, int on) { return setpriority(PRIO_DARWIN_PROCESS, pid, on ? PRIO_DARWIN_BG : 0); }
 
 // The guest gets a processor, memory, a console, one socket to this program,
@@ -233,7 +244,11 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 	if p == nil {
 		return nil, cError(e)
 	}
-	return &vz{p: p, pid: C.myce_guest_pid(dk)}, nil
+	g := &vz{p: p, pid: C.myce_guest_pid(dk)}
+	if g.pid != 0 {
+		C.myce_low(g.pid)
+	}
+	return g, nil
 }
 
 func (g *vz) dial(port uint32) (*os.File, error) {
@@ -260,6 +275,8 @@ func (g *vz) yield(on bool) error {
 	}
 	return nil
 }
+
+func (g *vz) memory() uint64 { return uint64(C.myce_memory(g.pid)) }
 
 func (g *vz) wait() { C.myce_guest_wait(g.p); runtime.KeepAlive(g) }
 func (g *vz) close() {

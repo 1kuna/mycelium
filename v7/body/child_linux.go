@@ -83,7 +83,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		e.Why = "stopped without a verdict"
 	}
 	if _, why := v.Seen(); why != "" {
-		e.Why = why
+		e.Why, e.Closed = why, v.met()
 	}
 	return e
 }

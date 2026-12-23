@@ -491,6 +491,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	v.ResumeTargets = q.resumeTargets(j, v.Variants)
+	v.NoGuest = j.NoGuest
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)

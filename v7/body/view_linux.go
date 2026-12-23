@@ -24,8 +24,9 @@ type View struct {
 	fuse   *fuse.Server
 	mu     sync.Mutex
 	dirs   map[string]*Listing
-	opened []string
+	opened map[string]bool
 	why    string
+	closed bool // why is something home keeps to itself
 	stop   func()
 }
 
@@ -88,11 +89,26 @@ func (v *View) Distrust(why string) {
 	}
 }
 
+// meets ends a job that looks for something home has and doesn't show. Going
+// on as if it weren't there could change the result.
+func (v *View) meets(p string) {
+	v.mu.Lock()
+	v.closed = v.closed || v.why == ""
+	v.mu.Unlock()
+	v.Distrust("it looks for " + p + ", which stays on the machine that has it")
+}
+
+func (v *View) met() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.closed
+}
+
 // Seen is what the job opened, and why its view can't be trusted ("" when it can).
 func (v *View) Seen() (opened []string, why string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.opened, v.why
+	return slices.Sorted(maps.Keys(v.opened)), v.why
 }
 
 func (v *View) list(d string) *Listing {
@@ -140,6 +156,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	}
 	m := l.Ents[name]
 	if m == nil {
+		if slices.Contains(l.Closed, name) {
+			n.v.meets(p)
+			return nil, syscall.EIO
+		}
 		return nil, syscall.ENOENT
 	}
 	if m.Mode&syscall.S_IFMT == syscall.S_IFIFO {
@@ -162,6 +182,10 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	l := n.v.list(n.p)
 	if l.Err != 0 {
 		return nil, syscall.Errno(l.Err)
+	}
+	if len(l.Ents) == 0 && len(l.Closed) != 0 {
+		n.v.meets(n.p)
+		return nil, syscall.EIO
 	}
 	var es []fuse.DirEntry
 	for _, k := range slices.Sorted(maps.Keys(l.Ents)) {
@@ -190,7 +214,10 @@ func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Err
 
 func (v *View) open(p, sig string) (*os.File, error) {
 	v.mu.Lock()
-	v.opened = append(v.opened, p)
+	if v.opened == nil {
+		v.opened = map[string]bool{}
+	}
+	v.opened[p] = true
 	v.mu.Unlock()
 	for range 3 { // room may be made between placing and opening
 		at, err := v.home.Place(p, sig)

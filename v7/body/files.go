@@ -58,10 +58,9 @@ func (m *Meta) Regular() bool { return m != nil && m.Mode&syscall.S_IFMT == sysc
 type Listing struct {
 	Err  int // errno
 	Ents map[string]*Meta
+	// Closed are names that home has and keeps to itself.
+	Closed []string
 }
-
-// Fixed is the Sig of a file that nobody changes while it is read.
-const Fixed = "fixed"
 
 // Blob is part of a file's contents, with what home says the whole file is.
 type Blob struct {

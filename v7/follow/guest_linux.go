@@ -173,7 +173,11 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 	<-told
 	opened, _ = v.Seen()
 	if end.Why == "" {
-		if err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], shared+"/0", q.Bring); err != nil {
+		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], shared+"/0", q.Bring)
+		if errors.Is(err, errCase) {
+			return body.Ending{Why: err.Error(), Closed: true}, opened, nil
+		}
+		if err != nil {
 			return end, opened, fmt.Errorf("bringing its outputs back: %w", err)
 		}
 	}
