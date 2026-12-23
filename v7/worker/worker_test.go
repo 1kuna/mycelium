@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -5406,5 +5407,42 @@ func TestBesideExcludesOwnUse(t *testing.T) {
 	see(25, 8, 150, 10) // host counters restarted
 	if got := b.load(); got.DiskBytesPerSecond != 15 {
 		t.Fatalf("a counter reset changed the average: %+v", got)
+	}
+}
+
+type neededSweeper struct {
+	fakeSweeper
+	keys map[string]string
+}
+
+func (s *neededSweeper) SetNeeded(keys map[string]string) { s.keys = keys }
+
+// The queue leaves out demand the worker already protects. Its silence must
+// not release those files.
+func TestUnchangedDemandStaysProtected(t *testing.T) {
+	h := newHarness(t)
+	sweep := &neededSweeper{}
+	h.w.cfg.Sweeper = sweep
+	want := map[string]string{"file/1": "production"}
+	h.api.push(contract.CheckinReply{Needed: want, NeededVersion: "v1"})
+	h.cycle()
+	for _, step := range []struct {
+		reply contract.CheckinReply
+		sent  string
+		want  map[string]string
+	}{
+		{contract.CheckinReply{NeededVersion: "v1"}, "v1", want},
+		{contract.CheckinReply{NeededVersion: "v2"}, "v1", nil}, // nothing is needed now
+		{contract.CheckinReply{NoRetainedData: true, Needed: want, NeededVersion: "v3"}, "v2", nil},
+		{contract.CheckinReply{Needed: want, NeededVersion: "v3"}, "", want}, // asks again after dropping it
+	} {
+		h.api.push(step.reply)
+		h.cycle()
+		if got := h.api.last().NeededVersion; got != step.sent {
+			t.Fatalf("check-in named %q, want %q", got, step.sent)
+		}
+		if !maps.Equal(sweep.keys, step.want) {
+			t.Fatalf("after %+v the worker protects %v, want %v", step.reply, sweep.keys, step.want)
+		}
 	}
 }

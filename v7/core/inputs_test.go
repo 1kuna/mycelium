@@ -97,3 +97,57 @@ func TestSharedInputsAreHeld(t *testing.T) {
 		t.Fatalf("%d inputs expired after their retention, want 2", n)
 	}
 }
+
+// Demand is a list of every waiting job's inputs, so a worker gets it when
+// it changes and not with every check-in (#3266).
+func TestDemandIsSentWhenItChanges(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(1), ref(2))
+	c := workerRound(0)
+	round := func() contract.CheckinReply {
+		t.Helper()
+		c.Round++
+		c.Sample.At = e.clock.Now()
+		reply, err := e.q.Checkin(e.ctx, c)
+		must(t, err)
+		if got := reply.NeededVersion == c.NeededVersion; got != (reply.Needed == nil) {
+			t.Fatalf("version %q after %q came with %v", reply.NeededVersion, c.NeededVersion, reply.Needed)
+		}
+		c.NeededVersion = reply.NeededVersion
+		return reply
+	}
+	// The only machine these jobs may use is off, so they keep waiting.
+	e.checkin("elsewhere", "s")
+	_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "elsewhere", Off: true, Reason: "test"})
+	must(t, err)
+	hold := func(n int) contract.Job {
+		s := spec("train")
+		s.AllowedMachines = []string{"elsewhere"}
+		s.Files = contract.FileManifest{"data": ref(n)}
+		return e.submit(s)
+	}
+	first := hold(1)
+	if got := round().Needed; len(got) != 1 {
+		t.Fatalf("first check-in named %v", got)
+	}
+	if got := round().Needed; got != nil {
+		t.Fatalf("unchanged demand sent again: %v", got)
+	}
+	hold(1) // the same key, so nothing to send
+	if got := round().Needed; got != nil {
+		t.Fatalf("unchanged demand sent again: %v", got)
+	}
+	hold(2)
+	if got := round().Needed; len(got) != 2 {
+		t.Fatalf("new demand: %v", got)
+	}
+	e.reopen()
+	if got := round().Needed; len(got) != 2 {
+		t.Fatalf("demand after restart: %v", got)
+	}
+	_, err = e.q.Cancel(e.ctx, first.ID)
+	must(t, err)
+	if got := round().Needed; got != nil {
+		t.Fatalf("another job still needs the cancelled job's input: %v", got)
+	}
+}

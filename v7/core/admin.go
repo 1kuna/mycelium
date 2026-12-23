@@ -327,6 +327,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	q.exts[e.Digest] = e
 	q.latestExt[e.Name] = e.Digest
+	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
 }
 
