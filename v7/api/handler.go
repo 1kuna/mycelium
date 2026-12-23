@@ -79,7 +79,6 @@ type server struct {
 	dest  destinations
 	prog  progress
 
-	given  given    // which files attached computers' current jobs name
 	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
 
@@ -120,8 +119,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	r.Header.Del(attachedHeader)
 	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !(s.o.Attach != nil && attachOpen(r.URL.Path)) && !s.authorized(r) {
-		ok, removed := s.attachedMachine(w, r)
+		ok, removed := s.attachedMachine(r)
 		if removed {
 			fail(w, refusal(http.StatusUnauthorized, contract.CodeMachineRemoved))
 			return

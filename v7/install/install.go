@@ -685,10 +685,8 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if *role == "worker" {
 		c, err := client.FromInstalled(l.Config())
-		if err == nil && cfg.Attached {
-			err = drainAttached(ctx, c, cfg.Host, *now, stdout)
-		} else if err == nil {
-			err = drain(ctx, c, cfg.Host, *now, stdout)
+		if err == nil {
+			err = drain(ctx, c, cfg, *now, stdout)
 		}
 		if err != nil {
 			return fmt.Errorf("leave before uninstall: %w", err)
@@ -751,11 +749,31 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
 
 // drain leaves and waits until the queue holds no attempt from this
-// machine: every result and checkpoint it ran is accepted and released, so
-// removing its state loses nothing.
-func drain(ctx context.Context, c *client.Client, host string, now bool, stdout io.Writer) error {
-	waiting, err := c.Leave(ctx, host, now)
-	if err != nil {
+// machine, and no file it keeps is the only copy: removing its state then
+// loses nothing.
+func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now bool, stdout io.Writer) error {
+	// A computer whose owner already detached it has nothing to wait for.
+	ended := func(err error) bool { return cfg.Attached && removed(err) }
+	asked := ctx
+	if now {
+		var cancel context.CancelFunc
+		asked, cancel = context.WithTimeout(ctx, goodbye)
+		defer cancel()
+	}
+	waiting, err := c.Leave(asked, cfg.Host, now)
+	var api *contract.APIError
+	switch {
+	case ended(err):
+		return nil
+	case errors.As(err, &api) && api.Status == http.StatusNotFound: // it never checked in
+	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+		// The queue is out of reach. It moves the work itself once this
+		// computer is silent, but can't say which files are only here.
+		if dir := keeps(cfg); dir != "" {
+			return fmt.Errorf("the queue can't be reached to ask whether the only copy of a file is here: %w. To go without them, delete %s first", err, dir)
+		}
+		return nil
+	case err != nil:
 		return err
 	}
 	if waiting {
@@ -763,18 +781,49 @@ func drain(ctx context.Context, c *client.Client, host string, now bool, stdout 
 	}
 	for {
 		var st contract.HostState
-		if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st); err != nil {
+		if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(cfg.Host)+"/maintenance", nil, &st); ended(err) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 		if len(st.Running) == 0 {
-			return nil
+			break
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
+		if err := pause(ctx); err != nil {
+			return err
 		}
 	}
+	for said := false; keeps(cfg) != ""; {
+		var left contract.LeavingReply
+		if err := c.Call(ctx, http.MethodPost, "/api/files/leaving", contract.Leaving{Machine: cfg.Host}, &left); ended(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if left.Known && left.Only == 0 {
+			return nil
+		}
+		if left.Known && !said {
+			said = true
+			fmt.Fprintln(stdout, onlyCopies(left.Only))
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keeps is a folder where this machine keeps files for the queue, or ""
+// while it keeps none.
+func keeps(cfg contract.NodeConfig) string {
+	for _, root := range []string{filepath.Join(cfg.CacheRoot, "inputs"), cfg.StorageDisk} {
+		dir := filepath.Join(root, "kept")
+		if found, err := os.ReadDir(dir); root != "" && err == nil && len(found) > 0 {
+			return dir
+		}
+	}
+	return ""
 }
 
 // leaveCmd stops new work on a machine and moves its running work.

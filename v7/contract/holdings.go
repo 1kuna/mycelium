@@ -35,11 +35,13 @@ type Holdings struct {
 }
 
 // PeerEndpoint is where a machine serves its cache: a TLS port with a
-// per-session certificate whose pin the queue hands to fetchers. The address
-// is the one the queue saw the report come from.
+// per-session certificate and key, which the queue hands to fetchers: machines
+// need no secret in common, and none sends another the key it uses at the
+// queue. The address is the one the queue saw the report come from.
 type PeerEndpoint struct {
 	Port int    `json:"port"`
 	Pin  string `json:"pin"` // Fingerprint of the certificate
+	Key  string `json:"key"` // the bearer key it answers to
 }
 
 // HoldingsReply tells the worker whether the queue holds its Version, when
@@ -55,6 +57,20 @@ type HoldingsReply struct {
 	Check  []FileRef     `json:"check,omitempty"` // files a fetcher could not verify from this machine: hash them again
 }
 
+// Leaving is POST /api/files/leaving: Machine is about to leave the fleet
+// for good. What it keeps stops counting as a copy, so others are made. It
+// asks every second until no file is left that only it keeps, and then goes.
+type Leaving struct {
+	Machine string `json:"machine"`
+}
+
+// LeavingReply says how many files only that machine keeps. Known is false
+// while the queue doesn't have the list of what it keeps.
+type LeavingReply struct {
+	Known bool `json:"known"`
+	Only  int  `json:"only"`
+}
+
 // FileSuspects is POST /api/files/holders/SHA256: the machines a download
 // read from before its bytes failed the digest. None of them counts as a
 // copy, or is offered to fetchers, until it has hashed its file again: a
@@ -64,11 +80,12 @@ type FileSuspects struct {
 }
 
 // FileHolder is one machine serving a file: GET /api/files/holders/SHA256.
-// Fetchers use the base URL with the fleet token and trust only Pin.
+// Fetchers use the base URL with Key and trust only Pin.
 type FileHolder struct {
 	Machine string `json:"machine"`
 	URL     string `json:"url"` // https://HOST:PORT
 	Pin     string `json:"pin"`
+	Key     string `json:"key"`
 }
 
 // FileHolders is the reply of GET /api/files/holders/SHA256.

@@ -56,16 +56,20 @@ func TestCommandProducers(t *testing.T) {
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
-		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects,
+		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects, contract.RouteLeaving,
 		// Chunk lists are cut from stored bytes, by the store and by peers.
 		contract.RouteBlobChunks, contract.RouteBlobChunks,
+		// Attaching stores keys as settings and detaching leaves for the
+		// machine, both through the queue's own commands.
+		"/api/attach/", "POST /api/attach/knock", "POST /api/attach/pair", "GET /api/attach/self", "DELETE /api/attach/self",
+		"GET /api/attach/pending", "POST /api/attach/approve", "POST /api/attach/remove",
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {
 		expected[pattern]++
 	}
-	// OnExpired reads ordered state. WithPeerToken only configures authentication.
-	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0, "WithPeerToken": 0}
+	// OnExpired reads ordered state.
+	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0}
 	// Count each call once, including branches that reach the same hook
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{

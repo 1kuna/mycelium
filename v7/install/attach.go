@@ -100,6 +100,21 @@ type pairReply struct {
 	KE3  []byte `json:"ke3,omitempty"`
 }
 
+const codeOnlyCopies = "only_copies"
+
+func onlyCopies(n int) string {
+	return fmt.Sprintf("copying files only this computer keeps to another one: %d left", n)
+}
+
+func pause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Second):
+		return nil
+	}
+}
+
 // shortName is a machine ID without its random end.
 func shortName(id string) string {
 	if i := strings.LastIndexByte(id, '-'); i > 0 {
@@ -124,6 +139,7 @@ type attachDesk struct {
 	q    contract.Queue
 	pin  string
 	gone func(string)
+	only func(string) contract.LeavingReply
 	open map[string]*waiting
 	ran  map[string]map[string]bool // machine -> jobs it was seen running
 	did  map[string]int             // machine -> how many of those succeeded
@@ -193,14 +209,17 @@ func (d *attachDesk) admit(ctx context.Context, k Knock) error {
 func (d *attachDesk) remove(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Machine string `json:"machine"`
+		Now     bool   `json:"now"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	d.take(w, r, req.Machine)
+	d.take(w, r, req.Machine, req.Now)
 }
 
-func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string) {
+// take removes a computer. Unless now is set, one that is still there first
+// gets the files only it keeps copied to another.
+func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string, now bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	ctx := r.Context()
@@ -229,6 +248,12 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	id := match[0]
+	if !now && d.only != nil {
+		if n := d.only(id).Only; n > 0 {
+			apiError(w, 409, codeOnlyCopies, onlyCopies(n))
+			return
+		}
+	}
 	value, _ := json.Marshal(MachineCredential{Machine: id, At: time.Now().UTC(), Revoked: true})
 	if err := d.q.SetSetting(ctx, credentialKey(all[id]), value); err != nil {
 		apiError(w, 500, "request_failed", "not removed")
@@ -252,7 +277,7 @@ func (d *attachDesk) take(w http.ResponseWriter, r *http.Request, name string) {
 
 // leave is a computer giving up its own access, once it is no longer lent.
 func (d *attachDesk) leave(w http.ResponseWriter, r *http.Request) {
-	d.take(w, r, r.Header.Get("X-Myce-Attached"))
+	d.take(w, r, r.Header.Get("X-Myce-Attached"), true)
 }
 
 // release moves a removed computer's work and forgets the computer.
@@ -291,9 +316,10 @@ func Attached(q contract.Queue) func(context.Context, string) (machine string, r
 
 // AttachHandler serves /api/attach/*. Package api authenticates every route
 // but knock and pair, which hand out nothing without the passkey.
-// gone hears of each removed computer.
-func AttachHandler(q contract.Queue, pin string, gone func(machine string)) http.Handler {
-	d := &attachDesk{q: q, pin: pin, gone: gone, open: map[string]*waiting{}, ran: map[string]map[string]bool{}, did: map[string]int{}}
+// gone hears of each removed computer. only says how many files a computer
+// about to go is the only one to keep.
+func AttachHandler(q contract.Queue, pin string, gone func(machine string), only func(machine string) contract.LeavingReply) http.Handler {
+	d := &attachDesk{q: q, pin: pin, gone: gone, only: only, open: map[string]*waiting{}, ran: map[string]map[string]bool{}, did: map[string]int{}}
 	m := http.NewServeMux()
 	m.HandleFunc("POST "+RouteAttachKnock, d.knock)
 	m.HandleFunc("POST "+RouteAttachPair, d.exchange)
@@ -603,6 +629,7 @@ func confirm(ctx context.Context, c *client.Client, code string, stdin io.Reader
 func detachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("detach", flag.ContinueOnError)
 	f.SetOutput(stderr)
+	now := f.Bool("now", false, "don't wait for the files only that computer keeps to be copied")
 	a := authorityFlagsNamed(f)
 	if err := f.Parse(args); err != nil {
 		return err
@@ -615,8 +642,21 @@ func detachCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	var out map[string]string
-	if err := c.Call(ctx, http.MethodPost, routeAttachRemove, map[string]string{"machine": f.Arg(0)}, &out); err != nil {
-		return err
+	for said := false; ; said = true {
+		err := c.Call(ctx, http.MethodPost, routeAttachRemove, map[string]any{"machine": f.Arg(0), "now": *now}, &out)
+		var api *contract.APIError
+		if err == nil {
+			break
+		}
+		if !errors.As(err, &api) || api.Code != codeOnlyCopies {
+			return err
+		}
+		if !said {
+			fmt.Fprintln(stdout, api.Message+" (myce detach --now doesn't wait)")
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
 	}
 	_, err = fmt.Fprintf(stdout, "detached: %s\n", shortName(out["machine"]))
 	return err
@@ -775,46 +815,6 @@ func detached(ctx context.Context, l Layout) bool {
 
 func detachHint(host string, err error) string {
 	return fmt.Sprintf("The queue still lists this computer (%v). To take it off: myce detach %s", err, shortName(host))
-}
-
-// drainAttached is drain for a computer with its own credential, which can
-// ask only about itself. Once its access is gone there is nothing to wait for.
-func drainAttached(ctx context.Context, c *client.Client, host string, now bool, stdout io.Writer) error {
-	asked := ctx
-	if now {
-		var cancel context.CancelFunc
-		asked, cancel = context.WithTimeout(ctx, goodbye)
-		defer cancel()
-	}
-	waiting, err := c.Leave(asked, host, now)
-	var api *contract.APIError
-	switch {
-	case removed(err), errors.As(err, &api) && api.Status == http.StatusNotFound:
-		return nil
-	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
-		return nil // the queue is out of reach: it moves the work itself once this computer is silent
-	case err != nil:
-		return err
-	}
-	if waiting {
-		fmt.Fprintln(stdout, waitingForJob)
-	}
-	for {
-		var me AttachedSelf
-		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); removed(err) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if me.Running == 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
 }
 
 // AttachedSelf is GET /api/attach/self: only the asking machine's own facts.
