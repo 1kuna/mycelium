@@ -101,3 +101,101 @@ func TestPourRunsTheQueue(t *testing.T) {
 		})
 	}
 }
+
+// A grant made on what the queue has learned about the guesses already
+// running is delivered on the same numbers. The recheck once went back to the
+// guess, and the same job was granted and refused without end.
+func TestPourDeliversWhatItLearned(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
+		w.Sample.Pools[0].CapacityBytes = 24 << 30
+		w.report(t)
+		s := spec("piece")
+		s.Needs.CPUCores = 4
+		s.FanOut = &contract.FanOut{}
+		for i := range 6 {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
+		}
+		r.queue(t, s)
+		r.plan(t)
+		var live []contract.AttemptRef
+		for _, d := range w.exchange(t).Directives {
+			if d.Action == contract.ActStart {
+				live = append(live, d.Ref)
+			}
+		}
+		if len(live) != 2 {
+			t.Fatalf("%d unsized pieces run on 8 cores, want 2", len(live))
+		}
+		// Each was given half the machine. One ends having used a gigabyte.
+		reports := func() (rs []contract.AttemptReport) {
+			for _, ref := range live {
+				rs = append(rs, running(ref))
+			}
+			return rs
+		}
+		w.report(t, reports()...)
+		exit := 0
+		w.finish(t, contract.AttemptResult{Ref: live[0], Released: true, Success: true, ExitCode: &exit, Run: 60e9,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
+		live = live[1:]
+		big := spec("big") // needs the room the other piece no longer holds
+		big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
+		id := r.queue(t, big).ID
+		for range 3 {
+			w.report(t, reports()...)
+			r.plan(t)
+			for _, d := range w.exchange(t, reports()...).Directives {
+				if d.Action == contract.ActStart {
+					live = append(live, d.Ref)
+				}
+			}
+		}
+		if j := r.read(t, id); j.State != contract.StateRunning || j.Attempt != 1 {
+			t.Fatalf("after 3 rounds it is %s on attempt %d: %+v", j.State, j.Attempt, j.Reason)
+		}
+	})
+}
+
+// A chat model's preview comes from the planner that would place it. Today's
+// planner keeps a machine to itself for work nobody has sized, and would say
+// that this one has no room.
+func TestPourPreviewsWhatItWouldPlace(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		w.report(t)
+		s := spec("small")
+		s.Needs.CPUCores = 1
+		r.queue(t, s)
+		r.plan(t)
+		w.report(t, running(w.start(t)))
+		chat := spec("engine")
+		chat.Class, chat.Preemptible, chat.SubmissionKey = "interactive", true, "chat"
+		chat.Needs.CPUCores = 1
+		chat.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
+		preview, err := r.PreviewReplicas(t.Context(), contract.ReplicaPreviewRequest{Sets: []contract.Spec{chat}})
+		must(t, err)
+		if q := preview.Sets[0][0]; !q.Ready || q.Machine != "worker" || q.WaitUS == nil || *q.WaitUS != 0 {
+			t.Fatalf("preview: %+v", q)
+		}
+		set, err := r.Submit(t.Context(), contract.SubmitRequest{Spec: chat, Replicas: true})
+		must(t, err)
+		if j := r.read(t, set.FanOut.Children[0]); j.State != contract.StateRunning {
+			t.Fatalf("the previewed engine is %s: %+v", j.State, j.Reason)
+		}
+	})
+}
+
+func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+			test(t, newRig(t, e, returned))
+		})
+	}
+}

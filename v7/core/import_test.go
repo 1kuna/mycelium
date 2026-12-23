@@ -17,6 +17,8 @@ import (
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -68,11 +70,19 @@ func (r *rig) move(t *testing.T) {
 	r.open(t)
 }
 
+// The move is the same whichever planner is in charge. Each job takes all the
+// machine's cores, so either starts one at a time.
 func TestMoveToPlainQueue(t *testing.T) {
 	t.Parallel()
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); moveToPlainQueue(t, planner) })
+	}
+}
+
+func moveToPlainQueue(t *testing.T, planner contract.Planner) {
 	ctx := t.Context()
 	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, planner
 	r := newRig(t, e, true)
 	must(t, r.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
 
@@ -83,13 +93,14 @@ func TestMoveToPlainQueue(t *testing.T) {
 	}
 	e.blobs.add(ref(90), ref(91), ref(92), ref(93))
 	s := spec("true")
-	s.SubmissionKey, s.Files = "fan", common
+	s.SubmissionKey, s.Files, s.Needs.CPUCores = "fan", common, 8
 	s.Files[piecePrefix+"b/in/00"], s.Files[piecePrefix+"b/own"] = ref(90), ref(91)
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b", Args: []string{"-b"}}, {Key: "c"}}}
 	s.Outputs = map[string]string{"out": "out/out"}
 	fan, err := r.Submit(ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "done"})
 	must(t, err)
 	next := spec("next")
+	next.Needs.CPUCores = 8
 	next.After = &contract.PieceDependency{Job: fan.ID}
 	next.After.Outputs = map[string]string{"got": "a/out"}
 	r.queue(t, next)
@@ -180,7 +191,7 @@ func TestSameRowsFindsAnyDamage(t *testing.T) {
 	}
 	e.blobs.add(ref(92))
 	s := spec("true")
-	s.SubmissionKey, s.Files = "fan", common
+	s.SubmissionKey, s.Files, s.Needs.CPUCores = "fan", common, 8 // one at a time
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
 	s.Outputs = map[string]string{"out": "out/out"}
 	_, err := r.Submit(ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "done"})

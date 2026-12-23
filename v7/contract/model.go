@@ -1157,13 +1157,14 @@ type RunningAttempt struct {
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
 	StopFor   string    `json:"-"` // waiter that already requested this release
 
-	Guessed  bool   `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
-	Trial    bool   `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
-	CanPause bool   `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
-	Paused   bool   `json:",omitempty"` // it is stopped in place now
-	CanMove  string `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
-	StaysWhy string `json:",omitempty"` // why CanMove is ""
-	StopTo   string `json:",omitempty"` // machine a stop in progress is carrying it to
+	Known    map[string]uint64 `json:"-"`          // the size a guess has turned out to have, by the plan whose grants are being rechecked
+	Guessed  bool              `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
+	Trial    bool              `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
+	CanPause bool              `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
+	Paused   bool              `json:",omitempty"` // it is stopped in place now
+	CanMove  string            `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
+	StaysWhy string            `json:",omitempty"` // why CanMove is ""
+	StopTo   string            `json:",omitempty"` // machine a stop in progress is carrying it to
 }
 
 const (
@@ -1624,6 +1625,13 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
+// Sized is what a running attempt that began as a guess was counted at when
+// a start beside it was decided.
+type Sized struct {
+	Ref  AttemptRef        `json:"ref"`
+	Need map[string]uint64 `json:"need"`
+}
+
 type Start struct {
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
@@ -1638,6 +1646,7 @@ type Start struct {
 	Expected      map[string]uint64 // pool -> E reserved
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
+	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
 	Prepare       bool              // the route needs setup first (staging, build, check)
 	Why           string            // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
@@ -1704,6 +1713,12 @@ type Planner interface {
 // Deliverer is a planner that also rechecks its own grants.
 type Deliverer interface {
 	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
+}
+
+// Previewer is a planner that can say what the last count jobs of a snapshot
+// would meet, without placing them.
+type Previewer interface {
+	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
 }
 
 // Delivery tests planned starts and builds, in grant order, against the

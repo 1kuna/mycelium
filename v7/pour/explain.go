@@ -121,6 +121,11 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
+	for _, o := range r.m.holds {
+		if o.a != nil && o.known != nil {
+			s.Guesses = append(s.Guesses, contract.Sized{Ref: o.a.Ref, Need: o.known})
+		}
+	}
 	if r.est.Setup == contract.Unknown {
 		s.ForecastStart = time.Time{} // nobody can say
 	}
@@ -161,16 +166,20 @@ func (r *route) why() string {
 	return s
 }
 
+func (p *pass) starting(h *hold) contract.Reason {
+	at, code := p.soon(h.r.m).Add(h.r.ready), contract.ReasonStarting
+	if !h.r.v.Prepared(isPrivate(h.r.j.v, h.r.v), h.r.m.v) {
+		code = contract.ReasonPreparing
+	}
+	return p.reason(code, h.r.m.v.ID, &at, h.r.why())
+}
+
 // finish writes the plan down, with one reason for every job that waits.
 func (p *pass) finish() contract.Plan {
 	slices.SortStableFunc(p.starts, func(a, b *hold) int { return cmp.Compare(a.j.pos, b.j.pos) })
 	for _, h := range p.starts {
 		p.out.Starts = append(p.out.Starts, p.startOf(h, h.r.why()))
-		at, code := p.soon(h.r.m).Add(h.r.ready), contract.ReasonStarting
-		if !h.r.v.Prepared(isPrivate(h.r.j.v, h.r.v), h.r.m.v) {
-			code = contract.ReasonPreparing
-		}
-		p.out.Reasons[h.j.v.ID] = p.reason(code, h.r.m.v.ID, &at, h.r.why())
+		p.out.Reasons[h.j.v.ID] = p.starting(h)
 	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
@@ -203,7 +212,7 @@ func (p *pass) finish() contract.Plan {
 		}
 	}
 	p.prefetch()
-	p.idle()
+	p.advise()
 	p.replicas()
 	return p.out
 }
@@ -270,46 +279,4 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(ks)
 	return ks
-}
-
-// idle lists each unused GPU, and each machine with a spare core, that a
-// ready job could use in some form, with what keeps that job off it.
-func (p *pass) idle() {
-	for _, m := range p.machines {
-		if m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) {
-			continue
-		}
-		slots := []string{}
-		if m.idle >= 1 {
-			slots = append(slots, "cpu")
-		}
-		for _, c := range m.cards {
-			if c.off == "" && m.peers(c, nil) == 0 {
-				slots = append(slots, c.d.ID)
-			}
-		}
-		for _, slot := range slots {
-			for _, j := range p.waiting {
-				if j.start != nil || j.v.Reason != nil || !j.v.Ready {
-					continue
-				}
-				var r *route
-				for vi := 0; vi < len(j.v.Variants) && r == nil; vi++ {
-					if c := p.route(j, vi, m); c.never == "" && (slot == "cpu") == (c.width == 0) && (slot == "cpu" || slices.ContainsFunc(c.cards, func(k *card) bool { return k.d.ID == slot })) {
-						r = c
-					}
-				}
-				if r == nil {
-					continue
-				}
-				why := p.out.Reasons[j.v.ID]
-				if r.block != nil {
-					why = *r.block
-				}
-				p.out.Idle = append(p.out.Idle, contract.IdleSlot{Machine: m.v.ID, Slot: slot, Job: j.v.ID, Code: why.Code,
-					Legitimate: why.Owner != contract.OwnerMycelium || why.By != nil && why.By.After(p.now)})
-				break
-			}
-		}
-	}
 }

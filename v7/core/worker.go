@@ -1057,6 +1057,17 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
+	// The grants count running guesses at what has been learned since. The
+	// recheck has no history of its own, so it takes those sizes from them.
+	for ref := range pending {
+		for _, known := range w.attemptOr(store.AttemptID(ref)).Guesses {
+			for i := range mv.Running {
+				if ra := &mv.Running[i]; ra.Ref == known.Ref {
+					ra.Known = known.Need
+				}
+			}
+		}
+	}
 	var room contract.Delivery
 	if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
 		room = own.Delivery(w.now, q.policy, *mv, jobs)

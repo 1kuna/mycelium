@@ -11,20 +11,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Use the same cold declaration for idle-slot advice and ranked comparisons.
-// Preserve the requested width and carry device bytes onto RAM for a CPU port.
-func ported(v contract.Variant, target contract.ExecutionTarget) contract.Variant {
-	v.Target = target
-	if target.Platform == "cpu" {
-		v.FirstRunHost = contract.AddBytes(v.FirstRunHost, max(v.FirstRunDevice, v.MinDeviceBytes))
-		v.Exclusive = v.Exclusive && v.Cards == 0
-		v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 0, 0, 0
-	} else {
-		v.Cards = max(1, v.Cards)
-	}
-	return v
-}
-
 // PortAdvice is bound to one committed snapshot. Readers share each
 // comparison and never run it while holding the queue lock.
 type PortAdvice func(string, []string) []string
@@ -38,7 +24,7 @@ func entry(j contract.JobView) entryKey {
 	return entryKey{j.Project, j.Class, cmp.Or(j.Entry, j.Group, j.ID), j.Work}
 }
 
-func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
+func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.Plan) PortAdvice {
 	if !slices.ContainsFunc(base.Ranked, func(id string) bool { return canAdvise(base.Reasons[id].Code) }) {
 		return nil
 	}
@@ -73,7 +59,7 @@ func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
 			byEntry[key] = sync.OnceValue(func() []string {
 				var lines []string
 				for target := range kinds {
-					lines = append(lines, pricePort(s, base, key, target))
+					lines = append(lines, pricePort(s, planner, base, key, target))
 				}
 				slices.Sort(lines)
 				return lines
@@ -98,7 +84,7 @@ func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
 	}
 }
 
-func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target contract.ExecutionTarget) string {
+func pricePort(s contract.Snapshot, planner contract.Planner, base contract.Plan, key entryKey, target contract.ExecutionTarget) string {
 	s.Jobs = slices.Clone(s.Jobs)
 	field := "needs.platform"
 	checks := []string{"lock", "smoke test", "output comparison"}
@@ -119,7 +105,7 @@ func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target con
 		original := j.Variants
 		j.Variants = slices.Clip(original)
 		for _, v := range original {
-			j.Variants = append(j.Variants, ported(v, target))
+			j.Variants = append(j.Variants, v.OnTarget(target))
 		}
 	}
 	if production {
@@ -128,7 +114,7 @@ func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target con
 	if resume {
 		checks = append(checks, "restore compatibility")
 	}
-	candidate := New().Plan(s)
+	candidate := planner.Plan(s)
 	change := map[string]int{}
 	for _, st := range base.Starts {
 		change[st.Job]--
