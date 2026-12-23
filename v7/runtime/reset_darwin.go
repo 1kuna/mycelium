@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -153,32 +153,31 @@ func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidu
 	if !info.IsDir() || st.Uid != uid || info.Mode().Perm()&0022 != 0 || !darwinACLCannotGrant(dir, info) {
 		return nil, errors.New("cannot establish custody of the retired macOS per-user container")
 	}
-	entries, err := fs.ReadDir(root.FS(), ".")
+	names, err := darwinNames(root, ".")
 	if err != nil {
 		return nil, err
 	}
-	if err := auditDarwinPublicResidue(root, uid, dir, st, entries, true, probe); err != nil {
+	if err := auditDarwinPublicResidue(root, uid, dir, st, names, true, probe); err != nil {
 		return nil, err
 	}
 	var residue []darwinResidue
-	for _, entry := range entries {
-		left := darwinResidue{Parent: dir, Name: entry.Name(), Device: st.Dev, Inode: st.Ino}
-		left.Bytes, left.Unmeasured = darwinResidueBytes(root.FS(), left.Name)
+	for _, name := range names {
+		left := darwinResidue{Parent: dir, Name: name, Device: st.Dev, Inode: st.Ino}
+		left.Bytes, left.Unmeasured = darwinResidueBytes(root, left.Name)
 		residue = append(residue, left)
 	}
 	return residue, nil
 }
 
 type darwinResidueTree interface {
-	FS() fs.FS
+	Open(string) (*os.File, error)
 	Lstat(string) (os.FileInfo, error)
 	OpenRoot(string) (*os.Root, error)
 }
 
-func auditDarwinPublicResidue(root darwinResidueTree, uid uint32, dir string, st *syscall.Stat_t, entries []fs.DirEntry, container bool, probe func(darwinResidueProbe) error) error {
+func auditDarwinPublicResidue(root darwinResidueTree, uid uint32, dir string, st *syscall.Stat_t, names []string, container bool, probe func(darwinResidueProbe) error) error {
 	request := darwinResidueProbe{Parent: dir, Device: st.Dev, Inode: st.Ino}
-	for _, entry := range entries {
-		name := entry.Name()
+	for _, name := range names {
 		info, err := root.Lstat(name)
 		privateCache := container && (name == "T" || name == "C")
 		if !privateCache && errors.Is(err, syscall.EPERM) {
@@ -227,11 +226,27 @@ func auditDarwinSearchableChild(parent darwinResidueTree, name, path string, uid
 	if !os.SameFile(info, expected) || info.Mode() != expected.Mode() || !darwinACLCannotGrant(path, info) {
 		return errors.New("retired macOS per-user subtree changed during audit")
 	}
-	entries, err := fs.ReadDir(root.FS(), ".")
+	names, err := darwinNames(root, ".")
 	if err != nil {
 		return err
 	}
-	return auditDarwinPublicResidue(root, uid, path, info.Sys().(*syscall.Stat_t), entries, false, probe)
+	return auditDarwinPublicResidue(root, uid, path, info.Sys().(*syscall.Stat_t), names, false, probe)
+}
+
+// darwinNames lists dir without looking at its entries. Listing them any other
+// way under an os.Root fails as a whole when macOS protects one of them, as it
+// does LaunchServices' vault in a job account's folder, even from root.
+func darwinNames(root interface {
+	Open(string) (*os.File, error)
+}, dir string) ([]string, error) {
+	f, err := root.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	slices.Sort(names)
+	return names, err
 }
 
 type darwinResidueProbe struct {
@@ -311,19 +326,22 @@ func verifyDarwinOpaqueResidue(root interface {
 	return nil
 }
 
-func darwinResidueBytes(root fs.FS, name string) (bytes uint64, unmeasured int) {
-	_ = fs.WalkDir(root, name, func(_ string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			unmeasured++
-			return nil
-		}
-		info, err := entry.Info()
-		if err == nil {
-			bytes += uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
-		} else {
-			unmeasured++
-		}
-		return nil
-	})
+func darwinResidueBytes(root *os.Root, name string) (bytes uint64, unmeasured int) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return 0, 1
+	}
+	bytes = uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
+	if !info.IsDir() {
+		return bytes, 0
+	}
+	names, err := darwinNames(root, name)
+	if err != nil {
+		unmeasured++
+	}
+	for _, child := range names {
+		more, missed := darwinResidueBytes(root, filepath.Join(name, child))
+		bytes, unmeasured = bytes+more, unmeasured+missed
+	}
 	return bytes, unmeasured
 }

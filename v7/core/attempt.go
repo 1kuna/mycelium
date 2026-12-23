@@ -54,9 +54,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	var headroom, launchWait bool
 	qualificationRefusal := outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
 		cause != nil && cause.Code == contract.CauseQualificationFailed
+	unsuited := outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGuestUnsuited
 	if outcome == contract.OutcomeHostFault && cause != nil {
-		if qualificationRefusal {
-			// The worker's recorded verdict rules out only that route.
+		if qualificationRefusal || unsuited {
+			// The worker's recorded verdict rules out only that route, and a
+			// guest's only guests.
 			outcome = contract.OutcomePlanned
 		} else if a.Phase == contract.PhaseRefused && cause.BuildDiskReservationGrew() {
 			// The next pass can place the job with its corrected disk demand.
@@ -259,6 +261,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
+	case unsuited:
+		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
+		q.requeue(w, j, "a guest can't run it: "+j.NoGuest)
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
@@ -352,6 +357,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		recordLoss(j)
+		if cause != nil && cause.Operation == "follow" {
+			// Its guest failed, not the machine. Nothing reports that mended,
+			// so without a pause the only route would fail again every second.
+			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
+				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason

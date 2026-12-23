@@ -337,3 +337,9 @@ func (p *pauses) usual() time.Duration {
 	slices.Sort(s)
 	return s[len(s)*9/10]
 }
+
+// FreeRAM is memory no program holds, and the machine's memory in all.
+func FreeRAM() (free, total uint64, err error) {
+	p, err := hostMemory()
+	return p.FreeBytes, p.CapacityBytes, err
+}

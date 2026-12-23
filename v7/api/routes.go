@@ -71,6 +71,8 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteLogBatch, s.logBatch)
 	m.HandleFunc(contract.RouteSleep, s.sleep)
 	m.HandleFunc(contract.RouteLeave, s.leave)
+	m.HandleFunc(contract.RouteBody, s.body)
+	m.HandleFunc(contract.RouteDonor, s.donor)
 
 	m.HandleFunc(contract.RouteHostOff, s.hostOff)
 	m.HandleFunc(contract.RouteHostState, s.hostState)

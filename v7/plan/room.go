@@ -621,6 +621,11 @@ func (m *machine) cores(g gone) float64 {
 }
 
 func (m *machine) usesDarwinJobSlot(j *job, v *contract.Variant) bool {
+	if v != nil {
+		if lane, _ := m.v.Inventory.Lane(v.Target); lane.From != "" {
+			return false // it runs in a guest, not as one of this Mac's job users
+		}
+	}
 	return m.v.Inventory.DarwinJobSlots > 0 && (j == nil || j.v.Extension == "") &&
 		(v == nil || v.Isolation == "" || v.Isolation == "unsandboxed")
 }

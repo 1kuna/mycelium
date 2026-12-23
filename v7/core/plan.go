@@ -512,6 +512,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	if s := j.FormSave; s != nil {
 		v.FormSave = &contract.FormSave{Form: s.Form, Targets: q.resumeTargets(j, &s.Checkpoint, v.Variants)}
 	}
+	v.NoGuest = j.NoGuest
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)

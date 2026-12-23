@@ -227,9 +227,15 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 		v.Environment == nil && v.Extension == "" && !v.Sidecars
 }
 
+// SandboxGuest marks a lane that runs each job in a guest of its own.
+const SandboxGuest = "guest"
+
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")
@@ -241,6 +247,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // its guest has one command and is always a sandbox
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
@@ -894,6 +903,9 @@ func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -1286,6 +1298,7 @@ type JobView struct {
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget // where its last save as written may resume (resume_compatibility); nil: anywhere
 	FormSave      *FormSave         `json:",omitempty"` // a rebuilt form's own save, which that form goes on from instead
+	NoGuest       string            `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string            `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator

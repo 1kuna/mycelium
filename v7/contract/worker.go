@@ -251,6 +251,10 @@ func SetupLimit(configured int) int {
 
 const CauseSetupBusy = "setup_busy"
 
+// CauseGuestUnsuited says that a job needs what only a real machine of its kind
+// has. The queue keeps it out of guests from then on, and counts no failure.
+const CauseGuestUnsuited = "guest_unsuited"
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
