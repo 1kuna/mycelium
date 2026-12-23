@@ -618,6 +618,7 @@ func (s *sim) learn(r *run, o contract.Outcome, killed bool) {
 			ob.Peaks["card"] = contract.PoolPeak{Bytes: uint64(card * gib), Expected: r.att.Expected[r.att.Devices[0]], Clean: true, Killed: killed && r.cardOver}
 		}
 	}
+	ob.Stopped = ran > 0 && (o == contract.OutcomePlanned || o == contract.OutcomeCancelled) // its peak is a lower bound
 	s.est.(interface {
 		Fold([]contract.Observation, func(string) bool)
 	}).Fold([]contract.Observation{ob}, nil)
