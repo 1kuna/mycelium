@@ -278,7 +278,7 @@ func queueRole(args []string) error {
 	}
 	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
-	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
+	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
 	handler := q.HandlerWith(o)
 
 	errs := make(chan error, 3)

@@ -469,7 +469,8 @@ type CheckinReply struct {
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// QueueRelease is the release the answering queue runs. QueueReplaced: its
-	// file has changed since it started, so it has yet to prove the new one.
+	// file has changed since it started, so it has yet to prove the new one. A
+	// queue with other members always says so: theirs may have changed.
 	QueueRelease  string `json:"queue_release,omitempty"`
 	QueueReplaced bool   `json:"queue_replaced,omitempty"`
 

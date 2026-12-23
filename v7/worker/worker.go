@@ -1249,9 +1249,8 @@ func (w *worker) upgrade(ctx context.Context, reply contract.CheckinReply, repla
 		return
 	}
 	// A queue whose own file is unchanged does not share this one: somebody
-	// installed it for this machine. Otherwise the queue must run it first. A
-	// replicated queue's members each have a file, and only its leader answers.
-	if unusable == nil && !reply.QueueReplaced && w.cfg.Cluster == "" {
+	// installed it for this machine. Otherwise the queue must run it first.
+	if unusable == nil && !reply.QueueReplaced {
 		w.restartInto()
 		return
 	}
