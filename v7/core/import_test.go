@@ -166,6 +166,51 @@ func TestMoveToPlainQueue(t *testing.T) {
 	}
 }
 
+// The paged queue also stores its last plan and the workers' latest samples.
+// The new one has neither until it serves, so a job that is quiet, stopping
+// or has advice must not refuse the move.
+func TestMoveIgnoresPlanAndSamples(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newRig(t, newEnv(t), true)
+	w, off := r.station("m"), r.station("off")
+	off.report(t)
+	w.report(t)
+	_, err := r.SetHostOff(ctx, contract.HostOff{Machine: "off", Off: true, Reason: "test"})
+	must(t, err)
+	small := func(name string) contract.Spec {
+		s := spec(name)
+		s.Needs.CPUCores, s.Needs.HostMemoryGB = 1, 1
+		return s
+	}
+	r.queue(t, small("quiet"))
+	r.plan(t)
+	quiet := w.start(t)
+	r.queue(t, small("stopping"))
+	r.plan(t)
+	stopping := w.start(t, running(quiet))
+	w.Sample.Attempts = []contract.AttemptReading{{Ref: quiet, Quiet: time.Minute}}
+	w.report(t, running(quiet), running(stopping))
+	pinned := small("pinned")
+	pinned.AllowedMachines = []string{"off"}
+	waiting := r.queue(t, pinned)
+	_, err = r.Pause(ctx, stopping.Job, contract.PauseJobRequest{Reason: "test", Project: "p", Yield: true, ConfirmRestart: true, IfAttempt: &stopping.Attempt})
+	must(t, err)
+	r.plan(t)
+	w.report(t, running(quiet), running(stopping))
+	r.plan(t)
+	if j := r.read(t, quiet.Job); j.QuietSeconds == 0 {
+		t.Fatalf("not quiet: %+v", j)
+	}
+	if j := r.read(t, stopping.Job); j.State != contract.StateStopping || j.Hold == nil {
+		t.Fatalf("not stopping: %+v", j)
+	}
+	if j := r.read(t, waiting.ID); len(j.VariantAdvice) == 0 {
+		t.Fatalf("no advice: %+v", j)
+	}
+	r.convert(t, ctx)
+}
+
 // A move is refused if any row of any table is missing, changed or extra.
 func TestSameRowsFindsAnyDamage(t *testing.T) {
 	t.Parallel()
