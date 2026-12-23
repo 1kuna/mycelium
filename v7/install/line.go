@@ -228,7 +228,7 @@ func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Rea
 		}
 		return err
 	}
-	host, err := hubHost(c.Queue())
+	at, err := hubAddress(c.Queue(), door.Port)
 	if err != nil {
 		return err
 	}
@@ -237,7 +237,7 @@ func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Rea
 		return err
 	}
 	fmt.Fprintf(stdout, "Paste this line into a terminal on the new computer:\n\n  curl -fsSk --pinnedpubkey '%s' https://%s%s | sh -s %s\n\nWaiting for it. Ctrl-C stops.\n",
-		door.Key, net.JoinHostPort(host, strconv.Itoa(door.Port)), RouteLine, code)
+		door.Key, at, RouteLine, code)
 	in := bufio.NewReader(stdin)
 	for {
 		var waiting []pendingComputer
@@ -282,14 +282,18 @@ func approveOne(ctx context.Context, c *client.Client, code string, w pendingCom
 	return err
 }
 
-// hubHost is the queue's address as another computer reaches it.
-func hubHost(queue string) (string, error) {
+// hubAddress is where another computer reaches the queue: where this one does,
+// or on the hub itself, its own address and joining port.
+func hubAddress(queue string, port int) (string, error) {
 	u, err := url.Parse(queue)
 	if err != nil {
 		return "", err
 	}
 	if host := u.Hostname(); !isLoopback(host) {
-		return host, nil
+		if u.Scheme == "https" && u.Port() != "" {
+			return u.Host, nil
+		}
+		return net.JoinHostPort(host, strconv.Itoa(port)), nil
 	}
 	// This is the hub. Nothing is sent: this only picks the network it uses.
 	d := net.Dialer{Timeout: time.Second}
@@ -298,7 +302,7 @@ func hubHost(queue string) (string, error) {
 		return "", errors.New("this computer isn't on a network, so no other can reach it. Connect it and run myce attach again")
 	}
 	defer conn.Close()
-	return conn.LocalAddr().(*net.UDPAddr).IP.String(), nil
+	return net.JoinHostPort(conn.LocalAddr().(*net.UDPAddr).IP.String(), strconv.Itoa(port)), nil
 }
 
 // isMember says whether this computer is already in, so that myce attach

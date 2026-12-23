@@ -229,3 +229,18 @@ func TestAttachOnAnOlderHub(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// Another computer is sent where this one reaches the hub, or on the hub
+// itself, to its joining port.
+func TestLineNamesAnAddressThatWorks(t *testing.T) {
+	for queue, want := range map[string]string{
+		"https://192.0.2.7:36547": "192.0.2.7:36547", "http://192.0.2.7:7331": "192.0.2.7:7332",
+	} {
+		if got, err := hubAddress(queue, 7332); err != nil || got != want {
+			t.Errorf("%s: %q, %v, want %q", queue, got, err, want)
+		}
+	}
+	if got, err := hubAddress("http://127.0.0.1:7331", 7332); err == nil && (!strings.HasSuffix(got, ":7332") || strings.HasPrefix(got, "127.")) {
+		t.Errorf("on the hub: %q", got)
+	}
+}
