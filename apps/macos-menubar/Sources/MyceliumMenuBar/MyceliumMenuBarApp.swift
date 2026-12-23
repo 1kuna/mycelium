@@ -6,10 +6,17 @@ import SwiftUI
 @main
 struct MyceliumMenuBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = MenuModel()
+    @State private var model: MenuModel
+    private let updates: Updates
     @State private var code = ""
     @State private var dataParent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     private let folder = "Mycelium Worker Data"
+
+    init() {
+        let model = MenuModel()
+        _model = State(initialValue: model)
+        updates = Updates(model: model)
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -19,7 +26,7 @@ struct MyceliumMenuBarApp: App {
                 } else {
                     PopoverView(state: model.state, choose: model.choose, quit: { model.quit { NSApp.terminate(nil) } },
                                 stopNow: model.stopNow,
-                                changeStorage: changeStorage)
+                                changeStorage: changeStorage, installUpdate: model.installUpdate)
                 }
             }
             .fitsWindowHeight()

@@ -16,9 +16,11 @@ public struct PopoverState: Equatable, Sendable {
     public var now: Date
     public var statusPage: URL?
     public var error: String?
+    public var update: AppUpdate?
 
     public init(phase: Phase, laptop: Bool, busy: Bool = false, stoppingNow: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
-                jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil) {
+                jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil,
+                update: AppUpdate? = nil) {
         self.phase = phase
         self.laptop = laptop
         self.busy = busy
@@ -29,6 +31,7 @@ public struct PopoverState: Equatable, Sendable {
         self.now = now
         self.statusPage = statusPage
         self.error = error
+        self.update = update
     }
 }
 
@@ -40,17 +43,20 @@ public struct PopoverView: View {
     public var quit: () -> Void
     public var stopNow: () -> Void
     public var changeStorage: (() -> Void)?
+    public var installUpdate: () -> Void
 
     @Environment(\.openURL) private var openURL
 
     public init(state: PopoverState, choose: @escaping (LendMode) -> Void, quit: @escaping () -> Void,
                 stopNow: @escaping () -> Void = {},
-                changeStorage: (() -> Void)? = nil) {
+                changeStorage: (() -> Void)? = nil,
+                installUpdate: @escaping () -> Void = {}) {
         self.state = state
         self.choose = choose
         self.quit = quit
         self.stopNow = stopNow
         self.changeStorage = changeStorage
+        self.installUpdate = installUpdate
     }
 
     public static let width: CGFloat = 300
@@ -86,6 +92,11 @@ public struct PopoverView: View {
                     Rule()
                     JobList(jobs: Array(state.jobs.prefix(Self.maxJobs)), more: max(0, state.jobs.count - Self.maxJobs), now: state.now)
                 }
+            }
+
+            if let update = state.update {
+                Rule()
+                UpdateRow(update: update, install: installUpdate)
             }
 
             Rule()
@@ -279,6 +290,35 @@ struct JobList: View {
                 Text("and \(more) more")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// A new version, waiting for one click.
+struct UpdateRow: View {
+    var update: AppUpdate
+    var install: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(Words.updateTitle(update))
+                    .font(.system(size: 13, weight: .semibold))
+                ForEach(Words.updateLines(update), id: \.self) { line in
+                    Text(line)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            if case .ready = update {
+                Button("Update", action: install)
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.green)
+                    .controlSize(.small)
             }
         }
     }

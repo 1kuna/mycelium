@@ -32,6 +32,25 @@ public enum Words {
         }
     }
 
+    public static func updateTitle(_ update: AppUpdate) -> String {
+        switch update {
+        case .ready: "Update ready"
+        case .installing: "Updating…"
+        case .behind: "Your fleet has a newer version"
+        case .failed: "The update didn't install"
+        }
+    }
+
+    /// The first changes of an update, or what happens next.
+    public static func updateLines(_ update: AppUpdate) -> [String] {
+        switch update {
+        case .ready(let notes): Array(notes.prefix(2)) + ["Mycelium reopens in a moment. Jobs keep running."]
+        case .installing: ["Mycelium reopens in a moment."]
+        case .behind: ["Getting it now. This Mac can keep lending meanwhile."]
+        case .failed(let reason): [reason, "This version still works. Mycelium tries again within the hour."]
+        }
+    }
+
     /// Whole percent, without the sign: 0.384 → "38".
     public static func percent(_ fraction: Double) -> String {
         "\(Int((max(0, min(1, fraction)) * 100).rounded()))"

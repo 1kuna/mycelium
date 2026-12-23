@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build the Developer ID signed Apple silicon personal installer."""
+"""Build the Developer ID signed Apple silicon app around one myce binary."""
 import argparse
-import os
+import json
 from pathlib import Path
+import plistlib
 import runpy
 import shutil
 import subprocess
@@ -18,37 +19,52 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, cwd=ROOT, **kwargs)
 
 
-def sign(path, identifier, identity):
-    run('codesign', '--force', '--options', 'runtime', '--timestamp', '--identifier', identifier,
-        '--sign', identity, str(path), capture_output=True)
-    requirement = DEPLOY['REQUIREMENT'].replace(DEPLOY['IDENTIFIER'], identifier)
-    run('codesign', '--verify', '--strict', '-R=' + requirement, str(path))
+def sign(path, identity, identifier=None):
+    named = ('--identifier', identifier) if identifier else ()
+    run('codesign', '--force', '--options', 'runtime', '--timestamp', *named, '--sign', identity, str(path), capture_output=True)
+    if identifier:
+        requirement = DEPLOY['REQUIREMENT'].replace(DEPLOY['IDENTIFIER'], identifier)
+        run('codesign', '--verify', '--strict', '-R=' + requirement, str(path))
 
 
-def build(output, version, notary_profile):
+def build(output, version, number, worker, notary):
     identity = DEPLOY['developer_id']()
     with tempfile.TemporaryDirectory(prefix='myce-personal-mac-') as tmp:
         tmp = Path(tmp)
         app = tmp / 'Mycelium.app'
         contents = app / 'Contents'
-        (contents / 'MacOS').mkdir(parents=True)
-        (contents / 'Helpers').mkdir()
+        for name in ('MacOS', 'Helpers', 'Frameworks'):
+            (contents / name).mkdir(parents=True)
         swift_args = ('swift', 'build', '--package-path', str(APP), '-c', 'release', '--arch', 'arm64')
         run(*swift_args, '--product', 'MyceliumMenuBar')
-        bin_dir = run(*swift_args, '--show-bin-path', text=True, capture_output=True).stdout.strip()
-        shutil.copy2(Path(bin_dir) / 'MyceliumMenuBar', contents / 'MacOS' / 'Mycelium')
-        shutil.copy2(APP / 'Resources' / 'Info.plist', contents / 'Info.plist')
-        worker = contents / 'Helpers' / 'myce'
-        run('go', 'build', '-trimpath', '-ldflags', '-X main.version=' + version, '-o', str(worker), './v7/cmd',
-            env=dict(os.environ, GOOS='darwin', GOARCH='arm64', CGO_ENABLED='1', GOWORK='off'))
-        sign(worker, DEPLOY['IDENTIFIER'], identity)
-        sign(app, MENU_ID, identity)
+        bin_dir = Path(run(*swift_args, '--show-bin-path', text=True, capture_output=True).stdout.strip())
+        binary = contents / 'MacOS' / 'Mycelium'
+        shutil.copy2(bin_dir / 'MyceliumMenuBar', binary)
+        # Debug symbols name this Mac's source paths.
+        run('strip', '-S', '-x', str(binary), capture_output=True)
+        run('install_name_tool', '-add_rpath', '@executable_path/../Frameworks', str(binary), capture_output=True)
+        with (APP / 'Resources' / 'Info.plist').open('rb') as f:
+            info = plistlib.load(f)
+        info.update(CFBundleShortVersionString=number, CFBundleVersion=number, MyceRelease=version)
+        with (contents / 'Info.plist').open('wb') as f:
+            plistlib.dump(info, f)
+        # The worker keeps its fleet signature: this is the binary the fleet runs.
+        shutil.copy2(worker, contents / 'Helpers' / 'myce')
+        run('codesign', '--verify', '--strict', '-R=' + DEPLOY['REQUIREMENT'], str(contents / 'Helpers' / 'myce'))
+        sparkle = contents / 'Frameworks' / 'Sparkle.framework'
+        run('ditto', str(bin_dir / 'Sparkle.framework'), str(sparkle))
+        # Only sandboxed apps use Sparkle's XPC services.
+        shutil.rmtree(sparkle / 'Versions' / 'B' / 'XPCServices')
+        (sparkle / 'XPCServices').unlink()
+        for part in ('Versions/B/Autoupdate', 'Versions/B/Updater.app', '.'):
+            sign(sparkle / part, identity)
+        sign(app, identity, MENU_ID)
         run('codesign', '--verify', '--deep', '--strict', str(app))
         archive = tmp / 'Mycelium-macOS-arm64.zip'
         args = ('ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(app), str(archive))
         run(*args)
-        if notary_profile:
-            run('xcrun', 'notarytool', 'submit', str(archive), '--keychain-profile', notary_profile, '--wait', '--timeout', '15m')
+        if notary:
+            run('xcrun', 'notarytool', 'submit', str(archive), *notary, '--wait', '--timeout', '15m')
             run('xcrun', 'stapler', 'staple', str(app))
             run('xcrun', 'stapler', 'validate', str(app))
             run('syspolicy_check', 'distribution', str(app))
@@ -58,14 +74,15 @@ def build(output, version, notary_profile):
         shutil.copy2(archive, output)
 
 
-
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--version', required=True, help='the fleet release at the source revision being built')
-    p.add_argument('--notary-profile', help='keychain profile for Apple notarization')
+    p.add_argument('--version', required=True, help='the fleet release the worker binary reports')
+    p.add_argument('--build', required=True, help='the number updates compare')
+    p.add_argument('--worker', required=True, type=Path, help='the signed myce-darwin-arm64 of that release')
+    p.add_argument('--notary-args', type=json.loads, help='JSON list of notarytool credential flags')
     args = p.parse_args()
     try:
-        build(args.output.resolve(), args.version, args.notary_profile)
+        build(args.output.resolve(), args.version, args.build, args.worker.resolve(), args.notary_args)
     except subprocess.CalledProcessError as exc:
         p.exit(1, f'{exc.cmd[0]} exited {exc.returncode}\n')
