@@ -46,6 +46,7 @@ type Store struct {
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
+	peerToken  string // what holders answer to that report no key of their own
 	index      *index
 	imageMu    sync.Mutex // environment image records, never their archives
 
@@ -57,6 +58,11 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
+
+// WithPeerToken reads from holders that report no key: workers older than
+// PeerEndpoint.Key, which answer to the fleet token. It goes, with every
+// other use of an empty key, once no such worker is left.
+func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerToken = token } }
 
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.

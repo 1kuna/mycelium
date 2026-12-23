@@ -88,7 +88,7 @@ type FileHolder struct {
 	Machine string `json:"machine"`
 	URL     string `json:"url"` // https://HOST:PORT
 	Pin     string `json:"pin"`
-	Key     string `json:"key"`
+	Key     string `json:"key"` // empty from a worker older than this field: it answers to the fleet token
 }
 
 // FileHolders is the reply of GET /api/files/holders/SHA256.

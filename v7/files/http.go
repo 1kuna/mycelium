@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -193,7 +194,7 @@ func (s *Store) restorePeerBlob(r *http.Request, sha string) bool {
 		if err != nil {
 			continue
 		}
-		req.Header.Set("Authorization", "Bearer "+holder.Key)
+		req.Header.Set("Authorization", "Bearer "+cmp.Or(holder.Key, s.peerToken))
 		res, err := (&http.Client{Transport: contract.PinnedTransport(holder.Pin)}).Do(req)
 		if err != nil {
 			continue
@@ -240,7 +241,7 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
-			req.Header.Set("Authorization", "Bearer "+h.Key)
+			req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
 			for _, name := range []string{"Range", "If-Range", acceptHeader} {
 				if v := r.Header.Get(name); v != "" {
 					req.Header.Set(name, v)

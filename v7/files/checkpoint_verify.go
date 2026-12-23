@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -104,7 +105,7 @@ func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+holder.Key)
+	req.Header.Set("Authorization", "Bearer "+cmp.Or(holder.Key, s.peerToken))
 	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return err

@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -162,7 +163,7 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	}
 	key := t.token
 	if src.peer != nil {
-		key = src.peer.Key
+		key = cmp.Or(src.peer.Key, t.token)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	for k, v := range headers {

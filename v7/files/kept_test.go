@@ -614,6 +614,19 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 		}
 	}
 	through()
+	// Workers from before peers had keys of their own answer to the fleet
+	// token, and are read through the queue and directly while they update.
+	f.q.store.peerToken = "secret-token"
+	for _, w := range f.workers {
+		w.peers.key, w.r.report.Peer.Key = "secret-token", ""
+	}
+	f.settle(nil)
+	through()
+	before := f.q.store.index.served.Load()
+	f.read(ref, data)
+	if direct := f.q.t.(*transfer).moved.peer.Load(); direct == 0 || f.q.store.index.served.Load() != before {
+		t.Fatalf("read %d bytes from the holders themselves", direct)
+	}
 	// A cold tier that never had the file does not stand in the way.
 	index := coldInventory{ref}
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
