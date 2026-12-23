@@ -139,20 +139,27 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Give the tests the confinement tools a Linux worker has
-        if: matrix.name == 'packages'
-        run: &confinement |
+      - name: Give the tests the tools a Linux worker has
+        if: matrix.name == 'packages' || matrix.name == 'integration'
+        run: &worker-tools |
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
           sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          pipx install uv==0.9.27
+      - name: Keep disposable test databases in memory
+        if: startsWith(matrix.name, 'core-')
+        run: &memory-disk |
+          # The hosted disk is slow to sync, and the queue refuses tmpfs.
+          truncate -s 7G /dev/shm/tests.img
+          mkfs.ext4 -q -E root_owner=$(id -u):$(id -g) /dev/shm/tests.img
+          mkdir "$RUNNER_TEMP/tests"
+          sudo mount -o loop,discard /dev/shm/tests.img "$RUNNER_TEMP/tests"
+          echo "TMPDIR=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+          echo "GOTMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Run this shard
         env:
           PACKAGES: ${{ matrix.packages }}
-          # Test databases are disposable; the hosted disk is slow to sync.
-          # The packages shard tests sandboxes with their own /dev.
-          TMPDIR: ${{ matrix.name == 'packages' && '/tmp' || '/dev/shm' }}
-          GOTMPDIR: ${{ runner.temp }}
         run: bash scripts/gate-checks.sh release $PACKAGES
 
   python-client:
@@ -206,6 +213,8 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+      - if: endsWith(matrix.name, 'packages')
+        run: pipx install uv==0.9.27
       - name: Run native macOS tests
         env:
           # Three cores: more packages at once starve the workers they start.
@@ -240,10 +249,8 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+      - run: *memory-disk
       - run: bash scripts/gate-checks.sh release-envelope ${{ matrix.name }}
-        env:
-          TMPDIR: /dev/shm
-          GOTMPDIR: ${{ runner.temp }}
 
   linux-release:
     needs: affected
@@ -258,8 +265,8 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Give the tests the confinement tools a Linux worker has
-        run: *confinement
+      - name: Give the tests the tools a Linux worker has
+        run: *worker-tools
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
 

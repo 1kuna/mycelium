@@ -5,23 +5,18 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 )
 
 const slotFD = "MYCE_TEST_SLOT_FD"
 
-var suiteSlots []*os.File
+var suiteSlot *os.File
 
-// InheritSlot keeps a replay or crash fixture inside its parent's test slots.
-// A parent that exits early cannot release the slots while its fixture is live.
+// InheritSlot keeps a replay or crash fixture inside its parent's test slot.
+// A parent that exits early cannot release the slot while its fixture is live.
 func InheritSlot(cmd *exec.Cmd) {
-	if len(suiteSlots) == 0 {
+	if suiteSlot == nil {
 		return
 	}
-	descriptors := make([]string, 0, len(suiteSlots))
-	for _, file := range suiteSlots {
-		descriptors = append(descriptors, strconv.Itoa(len(cmd.ExtraFiles)+3))
-		cmd.ExtraFiles = append(cmd.ExtraFiles, file)
-	}
-	cmd.Env = append(cmd.Environ(), slotFD+"="+strings.Join(descriptors, ","))
+	cmd.Env = append(cmd.Environ(), slotFD+"="+strconv.Itoa(len(cmd.ExtraFiles)+3))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, suiteSlot)
 }

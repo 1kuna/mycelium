@@ -59,13 +59,17 @@ release_tests() {
   # A caller's later -timeout wins.
   go test -json -count=1 -vet=off -timeout=30m ${test_io[@]+"${test_io[@]}"} "$@"
 }
+test_output() {
+  # CI installs what the tests need, so a skip there must be a known one.
+  python3 scripts/gate-test-output.py ${CI:+--expected-skips scripts/gate-expected-skips.txt} "$@"
+}
 release_linux_tests() {
   # The macOS jobs run the common tests.
   # Run only the tests from the additional files selected for Linux.
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -p=1 -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-files "$2"
 }
 if [[ $mode == release ]]; then
   if [[ ${1:-} == --shard ]]; then
@@ -74,20 +78,20 @@ if [[ $mode == release ]]; then
     [[ $# == 3 && $2 =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || usage
     go test -vet=off -list '^Test' "$3" > "$scratch/tests"
     names=$(awk -v i="${2%/*}" -v n="${2#*/}" '/^Test/ && ++seen % n == i % n' "$scratch/tests" | paste -sd '|' -)
-    release_tests -run "^($names)$" "$3" | python3 scripts/gate-test-output.py "$3"
+    release_tests -run "^($names)$" "$3" | test_output "$3"
   else
     go vet ./...
-    release_tests "$@" | python3 scripts/gate-test-output.py "$@"
+    release_tests "$@" | test_output "$@"
   fi
   exit 0
 fi
 if [[ $mode == release-real-mac ]]; then
   packages=$(python3 scripts/gate-related.py --release | python3 -c 'import json, sys; print(*json.load(sys.stdin)["real_mac"])')
-  release_tests $packages | python3 scripts/gate-test-output.py $packages
+  release_tests $packages | test_output $packages
   exit 0
 fi
 if [[ $mode == release-envelope ]]; then
-  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | python3 scripts/gate-test-output.py ./v7/core
+  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | test_output ./v7/core
   exit 0
 fi
 if [[ $mode == release-linux ]]; then

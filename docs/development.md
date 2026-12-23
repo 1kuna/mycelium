@@ -68,12 +68,12 @@ build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
-Local macOS runs of core, paged, shared, store, and worker share a test slot.
-A focused run uses one Go execution thread: `go test -run '^TestName$'` shares a pool
-across checkouts, with one slot per six logical CPUs, at least one and at
-most three. A whole-package run is exclusive and uses a third of the host's
-CPUs. Replay and crash fixtures inherit their parent's locks. A dedicated CI
-runner with `CI=true` uses the regular Go scheduler and package parallelism.
+Local macOS runs of core, paged, shared, store, and worker take one of the
+host's test lanes, one per three logical CPUs, shared across checkouts. A
+focused `go test -run '^TestName$'` uses one Go execution thread and a whole
+package uses three. Replay and crash fixtures inherit their parent's lane. A
+dedicated CI runner with `CI=true` uses the regular Go scheduler and package
+parallelism.
 
 Core tests run in parallel with `t.Parallel()`. Leave it out of a test that
 asserts a wall-clock limit or starts a child process.
