@@ -234,7 +234,7 @@ func (o *terminalOwner) publishPlanner(p *plannerState) error {
 }
 
 // The signed retirement root and the physical writer binding must both
-// match before either startup or the offline upgrade can access a writer.
+// match before startup can access a writer.
 func openReturned(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
 	if seal.Root != root.Digest || seal.Term != root.Term || seal.Index != root.Index || seal.Sequence != root.Sequence || hex.EncodeToString(root.Cluster[:]) != profile.Cluster || id == 0 || !seal.Valid(profile.SealKey, profile.Cluster, 1) || config.Clock == nil || alerts == nil || install == nil {
 		return nil, nil, shared.ErrInvalidBootstrap

@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "invite", "leave", "release", "personal", "dedicate":
+	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|invite|join|leave|dedicate|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|upgrade|invite|join|leave|dedicate|release")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd,
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return personalCmd(ctx, args, stdin, out, errOut)
@@ -106,7 +106,16 @@ func (l Layout) base() string {
 }
 
 func (l Layout) Config() string { return filepath.Join(l.base(), "config.json") }
-func (l Layout) Binary() string { return filepath.Join(l.base(), "myce") }
+
+// Binary is the one myce on a machine, shared by its roles and its CLI. It
+// stays in the worker's folder because macOS remembers a Mac's Local Network
+// approval by path.
+func (l Layout) Binary() string {
+	return filepath.Join(l.Root, l.Home, ".local", "share", "mycelium", "worker", "myce")
+}
+
+// Command is the link to Binary on the owner's PATH.
+func (l Layout) Command() string { return filepath.Join(l.Root, l.Home, ".local", "bin", "myce") }
 
 // Credentials and JoiningFile are the paths read by installed clients.
 func (l Layout) Credentials() string { return filepath.Join(l.base(), "credentials.json") }
@@ -461,6 +470,12 @@ func (s Setup) Apply(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := ensureSelf(ctx, s.Binary()); err != nil {
+		return err
+	}
+	if err := s.linkCommand(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
@@ -470,9 +485,6 @@ func (s Setup) Apply(ctx context.Context) error {
 		return err
 	}
 	if err := s.writeAuthority(); err != nil {
-		return err
-	}
-	if err := copyBinary(s.Binary()); err != nil {
 		return err
 	}
 	if err := writeJSON(s.Config(), s.Node); err != nil {
@@ -531,23 +543,21 @@ func (s Setup) placeIdentity() error {
 	return writeFile(dst, data, 0o600)
 }
 
-// copyBinary puts this executable at dest, replacing it atomically.
-func copyBinary(dest string) error {
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if same, _ := filepath.EvalSymlinks(self); same == dest {
+// linkCommand puts myce on the owner's PATH. It leaves a file it did not
+// make there alone.
+func (l Layout) linkCommand() error {
+	if st, err := os.Lstat(l.Command()); err == nil && st.Mode()&os.ModeSymlink == 0 {
 		return nil
 	}
-	if err := keepSigningIdentifier(dest, self); err != nil {
+	if err := os.MkdirAll(filepath.Dir(l.Command()), 0o755); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(self)
-	if err != nil {
+	next := l.Command() + ".next"
+	os.Remove(next)
+	if err := os.Symlink(l.Binary(), next); err != nil {
 		return err
 	}
-	return writeFile(dest, data, 0o755)
+	return os.Rename(next, l.Command())
 }
 
 func (s Setup) command() string {
@@ -685,7 +695,16 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// Remove what install wrote, never r6.77's state beside it (its
 	// database stays for rollback, MY-28).
 	var errs []error
-	for _, path := range []string{l.Unit(), l.Binary(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")} {
+	installed := []string{l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	other := l
+	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
+	if _, err := os.Stat(other.Unit()); errors.Is(err, os.ErrNotExist) {
+		installed = append(installed, l.Binary(), l.Binary()+".lock")
+		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
+			installed = append(installed, l.Command())
+		}
+	}
+	for _, path := range installed {
 		if err := os.Remove(path); path != "" && err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
@@ -694,7 +713,8 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	os.Remove(l.base()) // only when nothing else is left in it
+	os.Remove(filepath.Dir(l.Binary())) // these two only when nothing else is left in them
+	os.Remove(l.base())
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
 	return err
 }

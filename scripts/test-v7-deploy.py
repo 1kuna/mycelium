@@ -6,8 +6,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import stat
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -66,91 +64,6 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(all("--standalone-only" in call.args for call in approve.call_args_list))
 
 
-    def test_offline_queue_resume(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / 'retired.json').touch()
-            (root / 'projection').mkdir()
-            with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
-                conn.executescript("CREATE TABLE active(gen,singleton); INSERT INTO active VALUES(1,1); "
-                                   "CREATE TABLE generations(id,root); INSERT INTO generations VALUES(1,'old');")
-            binary = root / 'myce'
-            events = root / 'events'
-            binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
-            binary.chmod(0o755)
-            candidate = b"""#!/bin/sh
-if test "$1" = version; then echo '{"version":"new"}'; exit 0; fi
-test "$1 $2 $3" = "queue upgrade --apply" || exit 4
-test -x "$4/myce" || exit 5
-cat >/dev/null
-cat "$4/result" >> "$4/events"
-if test "$(cat "$4/result")" -eq 0 || test "$(cat "$4/result")" -eq 7; then
-  python3 - "$4/projection/projection.db" <<'PYTHON'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as conn:
-    conn.execute("UPDATE generations SET root='new'")
-PYTHON
-fi
-exit "$(cat "$4/result")"
-"""
-            def service(action):
-                return ['sh', '-c', 'echo "$1" >> "$2"', 'sh', action, str(events)]
-            remote = Path('~') / os.path.relpath(root, Path.home())
-            spec = dict(shell='sh -c', member=str(remote), binary=str(remote / 'myce'), artifact='myce-linux-amd64',
-                        stop=service('stop'), start=service('start'))
-            target = dict(upgrade_from='old', version='new', publisher='https://example.test',
-                          artifacts={spec['artifact']: deploy.hashlib.sha256(candidate).hexdigest()})
-            (root / spec['artifact']).write_bytes(candidate)
-            (root / 'release.json').write_text('{}')
-
-            def run(code):
-                (root / 'result').write_text(str(code) + '\n')
-                deploy.upgrade_queue(dict(queue_upgrade=spec), root, target)
-
-            with self.assertRaises(subprocess.CalledProcessError):
-                run(1)
-            self.assertIn('old', binary.read_text())
-            self.assertFalse((root / 'myce.before-upgrade').exists())
-            run(7)  # publication succeeded, then the process died
-            run(0)  # lost start acknowledgment
-            self.assertEqual(binary.read_bytes(), candidate)
-            self.assertFalse((root / 'myce.before-upgrade').exists())
-            self.assertEqual(events.read_text().splitlines(),
-                             ['stop', '1', 'start', 'stop', '7', 'start', 'start'])
-
-            # Lose the remote driver after the child exits, before finally.
-            # A reboot must select the matching binary without the driver.
-            script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
-            interrupt = """
-real_run = subprocess.run
-def run(*args, **kwargs):
-    result = real_run(*args, **kwargs)
-    if os.environ['CRASH_AT'] in args[0]:
-        os._exit(19)
-    return result
-subprocess.run = run
-"""
-            script = script.replace("if __name__ == '__main__':", interrupt + "\nif __name__ == '__main__':")
-            request = dict(previous='old', version='new', digest=target['artifacts'][spec['artifact']])
-            header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
-            for phase, code, expected in [('stop', 0, 'old'), ('--apply', 1, 'old'), ('--apply', 7, 'new')]:
-                events.unlink(missing_ok=True)
-                with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
-                    conn.execute("UPDATE generations SET root='old'")
-                binary.unlink()
-                binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
-                binary.chmod(0o755)
-                (root / 'result').write_text(str(code) + '\n')
-                child = subprocess.run([sys.executable, '-c', script], input=header + candidate,
-                                       env=dict(os.environ, CRASH_AT=phase), capture_output=True)
-                self.assertEqual(child.returncode, 19, child.stderr)
-                # The independent guard must have started the service before
-                # a retry or any manual invocation of the binary.
-                steps = ['stop', 'start'] if phase == 'stop' else ['stop', str(code), 'start']
-                self.assertEqual(events.read_text().splitlines(), steps, child.stderr)
-                self.assertNotIn('MYCE_UPGRADE_LOCK', binary.read_text())
-                self.assertEqual(json.loads(subprocess.check_output([binary, 'version']))['version'], expected)
-
     def test_online_approval_without_expiry_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url='https://example.test')
@@ -159,51 +72,13 @@ subprocess.run = run
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
                                 sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT,
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
-                                run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
+                                run=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
                 self.assertEqual(calls['run'].call_count, 2)
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
                 self.assertIn('--standalone-only', calls['run'].call_args_list[1].args)
-                calls['upgrade_queue'].assert_not_called()
-
-    def test_resume_upgrade_without_queue(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = dict(ledger=tmp, publisher_url='https://example.test', queue_upgrade={'member': 'test'})
-            mac = Mock()
-            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
-            status = Mock(side_effect=[dict(queue_release='old', machines=[dict(id='busy', fresh=True)])])
-            upgrade = Mock(side_effect=[subprocess.CalledProcessError(1, ['upgrade']), None])
-            convergence = Mock(return_value=dict(queue=dict(version='new', converged_s=1), machines=[],
-                                                 all_converged=True))
-            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
-                                check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT,
-                                publish=fake_publish, status=status, upgrade_queue=upgrade,
-                                convergence=convergence, run=Mock()), \
-                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                # Lose the directory sync after replacement. The queue must
-                # still be serving and a retry must sync the saved intent.
-                intent = Path(tmp) / 'commit.json'
-                fsync = os.fsync
-
-                def fail_intent_sync(fd):
-                    if (stat.S_ISDIR(os.fstat(fd).st_mode) and
-                            json.loads(intent.read_text()).get('upgrade_from') == 'old'):
-                        raise OSError('intent not durable')
-                    fsync(fd)
-
-                with patch.object(os, 'fsync', side_effect=fail_intent_sync):
-                    with self.assertRaisesRegex(OSError, 'intent not durable'):
-                        deploy.deploy(cfg, 1)
-                upgrade.assert_not_called()
-                with self.assertRaises(subprocess.CalledProcessError):
-                    deploy.deploy(cfg, 1)
-                self.assertEqual(deploy.deploy(cfg, 1), 0)
-                self.assertEqual(deploy.deploy(cfg, 1), 0)
-            self.assertEqual(upgrade.call_count, 2)
-            self.assertEqual(status.call_count, 1)
-            self.assertEqual(convergence.call_args.args[3], {'busy'})
 
     def test_publisher_reuses_original_bytes_after_lost_reply(self):
         with tempfile.TemporaryDirectory() as tmp:

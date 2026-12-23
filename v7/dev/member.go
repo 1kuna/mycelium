@@ -53,6 +53,10 @@ type memberAddress struct {
 
 func (n *QueueNode) Replicated() bool { return n.routes != nil }
 
+// SharesFiles reports that other machines run members of this queue. A
+// worker on one of them shares its file with a member that never answers it.
+func (n *QueueNode) SharesFiles() bool { return n.routes != nil && len(n.routes.peers) > 0 }
+
 // RemoteMember serves only the authenticated member transport. The
 // joining identity and the public file endpoints stay on the store owner.
 func (n *QueueNode) RemoteMember() bool {
