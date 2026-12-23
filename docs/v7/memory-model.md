@@ -84,27 +84,35 @@ assigned cards. Individual card readings remain available in attempt history.
 
 ## Pressure and custody
 
-A stale memory sample, RAM at the reserve, or OS memory pressure holds new
-starts. The worker can stop an attempt that grows beyond its RAM peak at
+New work starts when its expected peak fits the room defined above. The
+planner, the worker's launch check and background builds use the same sum.
+A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
 the reserve. The queue can order a memory stop when RAM cannot cover its
 commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
 
-A memory-limited background build on a dedicated Linux worker keeps running
-through pressure events while RAM remains above the reserve after every
-attempt's full commitment. The kernel raises those events for any process
-that waits on memory, including one at its own limit, and the build is capped
-at the room it was admitted with. It stops when that room is gone. During a
-launch, only the physical reserve can show that. New grants stay held until a
-paired reading clears the event.
+An OS memory warning can also mean no room for new starts. The probe decides
+that once, when it reads the pool:
 
-An attempt that already holds its grant doesn't wait for the event to clear.
-On Linux the worker takes one fresh paired reading before launch and starts
-the attempt if its reservation still fits above the reserve. Reclaiming file
-cache can stall tasks for minutes while most memory stays available, and a
-refusal there repeats staging and setup.
+- **macOS:** the kernel's warning or critical level holds new starts.
+- **Linux:** a memory stall is reported and holds nothing. Reclaiming file
+  cache can stall tasks for minutes while most memory stays available.
+- **Linux with a CUDA device that shares host RAM:** a current full stall
+  holds new starts, CPU work included, because both draw on one pool. This
+  exception exists because the cause is unknown: the driver has failed to
+  allocate during stalls while the host showed tens of GiB free. Remove it
+  when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
+
+The warning applies only to new starts. A grant the worker already holds
+launches if its reservation still fits above the reserve, and a running build
+stops only when the room it was admitted with is gone. While a launch is in
+progress, only the physical reserve can show that.
+
+Every launch refusal and build stop in the worker log, and each new wait for
+room in the queue log, records the memory reading and the room calculated
+from it.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,

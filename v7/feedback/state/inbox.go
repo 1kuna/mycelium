@@ -12,9 +12,8 @@ import (
 	"strings"
 	"unicode"
 
-	_ "modernc.org/sqlite"
-
 	"mycelium/v7/feedback"
+	"mycelium/v7/internal/quietsql"
 )
 
 func InboxDir(queueDB string) string {
@@ -50,10 +49,7 @@ func open(ctx context.Context, dir string) (*sql.DB, error) {
 		path = "/" + path
 	}
 	dsn := url.URL{Scheme: "file", Path: path + "/inbox.db", RawQuery: "_pragma=busy_timeout(3000)&_pragma=secure_delete(ON)&_pragma=synchronous(FULL)"}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return nil, err
-	}
+	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()

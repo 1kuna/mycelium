@@ -65,7 +65,8 @@ func TestReinstallKeepsPinnedWorkerSettings(t *testing.T) {
 		Host: "saved-worker", JoiningFile: l.JoiningFile(), Queue: queue, PersonalApp: true,
 		Path: "/tools/bin", NASRoot: "/shared", ReserveGB: 4, Role: "interactive",
 		ReadRoots: []string{"/data"}, ExecRoots: []string{"/tools"}, SliceGB: 6,
-		SliceCores: 3, Hidden: []string{"/credentials/old"},
+		SliceCores: 3, Hidden: []string{"/credentials/old"}, Slice: "saved.slice", SetupPermits: 2,
+		StorageRole: "storage", StorageGB: 90, StorageDisk: root, StorageDiskGB: 40,
 	}
 	if err := writeJSON(l.Config(), cfg); err != nil {
 		t.Fatal(err)
@@ -86,7 +87,8 @@ func TestReinstallKeepsPinnedWorkerSettings(t *testing.T) {
 		got.NASRoot != cfg.NASRoot || got.ReserveGB != 6 || got.Role != cfg.Role ||
 		got.SliceGB != cfg.SliceGB || got.SliceCores != cfg.SliceCores ||
 		!slices.Equal(got.ReadRoots, cfg.ReadRoots) || !slices.Equal(got.ExecRoots, cfg.ExecRoots) ||
-		!slices.Contains(got.Hidden, cfg.Hidden[0]) {
+		!slices.Contains(got.Hidden, cfg.Hidden[0]) || got.Slice != cfg.Slice || got.SetupPermits != 2 ||
+		got.StorageRole != "storage" || got.StorageGB != 90 || got.StorageDisk != root || got.StorageDiskGB != 40 {
 		t.Fatalf("reinstalled worker settings: %+v", got)
 	}
 	if token, gotPin, err := client.Authority(got); err != nil || token != fleetToken || gotPin != pin {

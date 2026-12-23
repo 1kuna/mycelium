@@ -138,19 +138,9 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 			}
 		}
 		if noHistory(open) {
-			var first *route
-			for _, x := range open {
-				if x.startable() && (first == nil || p.tie(x, first) < 0) {
-					first = x
-				}
-			}
-			if j.v.Replica && j.v.PlacementCost != nil {
-				now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
-				if best, _ := p.best(now); best != r {
-					fail("replica %s starts on %s %v, want %s %v after service costs", id, r.m.v.ID, r.devices, best.m.v.ID, best.devices)
-				}
-			} else if first != r {
-				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
+			now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
+			if best, _ := p.best(now); best != r {
+				fail("job %s has no history but starts on %s/%d %v, want %s/%d %v", id, r.m.v.ID, r.vi, r.devices, best.m.v.ID, best.vi, best.devices)
 			}
 		}
 		if !slices.Equal(st.AfterOpenings, p.precedingOpenings()) {
