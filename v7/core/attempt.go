@@ -71,6 +71,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
+	formFault, asReported := q.formFault(a, outcome, cause), outcome
+	if formFault != "" {
+		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
+	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
@@ -132,6 +136,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
+		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
+			o.Form = &contract.FormResult{Program: q.program(j), Version: q.formVersion(a, res)} // an extension checks itself each time
+			w.dropSource(j.ID)
+		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -165,14 +173,20 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
+		if !w.replicated() {
+			o.Program = q.program(j)
+		}
 	}
 	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
 		// The wait costs no retry, but a kernel kill is evidence for R5.
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
 	}
-	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
-		o.SaveSeconds = j.Checkpoint.SaveSeconds
+	if formFault != "" && onlyRoom(a, cause) {
+		o.Outcome = asReported // what it used is still evidence of what it needs
+	}
+	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
+		o.SaveSeconds = c.SaveSeconds
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
@@ -182,7 +196,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	if j.Trial == nil { // the queue's own checks cost their project nothing
+		q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	}
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -206,9 +222,25 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
+	if j.Trial != nil {
+		w.trialEnded(j, a, outcome, cause, res, formFault)
+	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
+	case j.Trial != nil && outcome != contract.OutcomeAccepted:
+		j.Cause = cause
+		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
+	case formFault != "":
+		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, q.formVersion(a, res)
+		if rebuildFault(cause) {
+			j.FormWhy = ""
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause)
+		} else if onlyRoom(a, cause) {
+			j.FormWhy = ""
+			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
+		}
+		q.requeue(w, j, "runs as written instead: "+formFault)
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
 		// Demand ends with this drain. Only a new request may load a successor.
 		j.CancelledAt = tptr(w.now)
@@ -220,7 +252,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				AttemptRef: a.Ref, Parent: j.Parent, Piece: j.Piece,
 			})
 		}
-		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
+		j.ExitCode, j.Cause, j.Outputs, j.Rebuilt = res.ExitCode, nil, res.Outputs, ""
+		if !contract.WrittenKey(a.VariantKey) {
+			j.Rebuilt = a.VariantKey
+		}
+		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
+			// The job was fine as written, so the form was at fault.
+			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
+		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
@@ -670,9 +709,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)
 	}
-	if j.Checkpoint != nil {
-		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
-	}
+	w.see = append(w.see, j.SavedFiles()...)
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		if a.Ref.Job == j.ID {
@@ -755,6 +792,7 @@ func (q *Queue) settleParent(w *txn, id string) {
 	// holds them for retention as its own: it settles on refs a piece's
 	// result verified and retention never let go of.
 	w.pieces[id] = out
+	p.Rebuilt, p.RebuiltPieces = out.rebuilt, out.forms
 	q.settleFamily(w, p, pending, len(out.failed) != 0, out.files, out.failure)
 }
 
@@ -832,6 +870,8 @@ type accepted struct {
 	ends     map[string]pieceEnd // finished pieces by piece key
 	failed   []string            // piece keys of finished pieces that didn't succeed
 	findings map[string]string   // terminal error by piece key
+	rebuilt  string              // a form some of files were made in
+	forms    map[string]string   // the form each rebuilt piece was made in, by piece key
 }
 
 // pieceEnd is how one finished piece ended.
@@ -841,6 +881,7 @@ type pieceEnd struct {
 	state     contract.JobState
 	cancelled bool
 	at        time.Time
+	rebuilt   string
 }
 
 func newAccepted() accepted {
@@ -856,7 +897,7 @@ func (a accepted) clone() accepted {
 	maps.Copy(c.done, a.done)
 	maps.Copy(c.ends, a.ends)
 	maps.Copy(c.findings, a.findings)
-	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
+	c.n, c.ran, c.failed, c.rebuilt, c.forms = a.n, a.ran, slices.Clone(a.failed), a.rebuilt, maps.Clone(a.forms)
 	return c
 }
 
@@ -882,7 +923,7 @@ func (a *accepted) count(c *store.Job) {
 	}
 	a.done[c.ID] = true
 	a.ran = a.ran || c.Attempt > 0
-	end := pieceEnd{hold: c.LastHold, exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil}
+	end := pieceEnd{hold: c.LastHold, exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil, rebuilt: c.MadeRebuilt()}
 	if c.FinishedAt != nil {
 		end.at = *c.FinishedAt
 	}
@@ -902,6 +943,12 @@ func (a *accepted) count(c *store.Job) {
 	}
 	for name, ref := range c.Outputs {
 		a.files[c.Piece+"/"+name] = ref
+	}
+	if end.rebuilt != "" {
+		if a.forms == nil {
+			a.forms = map[string]string{}
+		}
+		a.rebuilt, a.forms[c.Piece] = end.rebuilt, end.rebuilt
 	}
 	a.n++
 }
@@ -944,6 +991,10 @@ func (q *Queue) resolve(w *txn, id string) {
 		q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "upstream "+a.Job+" did not succeed")
 		return
 	}
+	if u.rebuilt != "" && c.Spec.EffectiveClass() == "production" {
+		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultRebuilt, rebuiltResult(a.Job, u.rebuilt))
+		return
+	}
 	if u.kept != nil && q.cfg.FileRetention > 0 && q.clock.Now().After(u.kept.Add(q.cfg.FileRetention)) {
 		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultExpired, "producer outputs expired")
 		return
@@ -959,7 +1010,7 @@ func (q *Queue) resolve(w *txn, id string) {
 		files[local] = ref
 	}
 	cj := w.job(id)
-	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
+	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files, Rebuilt: u.rebuilt}
 	if !q.legacyPlacement {
 		dep.ReadyAt = tptr(w.now)
 	}
@@ -1010,6 +1061,17 @@ func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
 	q.markReady(w, j)
 }
 
+// rebuiltResult tells a production job's submitter why it can't have a result
+// and how to get one it can.
+func rebuiltResult(job, form string) string {
+	target, from, _ := strings.Cut(form, "/"+contract.FormGPU+"-from-")
+	if parts := strings.Split(target, "/"); len(parts) > 2 {
+		target = parts[2]
+	}
+	return fmt.Sprintf("job %s's result comes from a program written for %s and rebuilt for %s, and production takes only results of programs run as written. "+
+		"Run that job again with --platform %s and a new --key, then submit this one after it", job, from, target, from)
+}
+
 // edge is what an `after:` edge sees of its producer (the job, or the one
 // piece it selects) as of a write.
 type edge struct {
@@ -1018,6 +1080,7 @@ type edge struct {
 	cancelled bool
 	exec      contract.AttemptRef
 	outputs   contract.FileManifest // accepted outputs by the names the edge maps
+	rebuilt   string                // the form outputs were made in or from
 	kept      *time.Time            // when retention last renewed them; nil while a live parent holds them
 }
 
@@ -1042,7 +1105,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 			return edge{waiting: true}
 		}
 		return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled,
-			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, kept: p.FinishedAt}
+			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, rebuilt: p.RebuiltIn(a.Outputs, p.RebuiltPieces), kept: p.FinishedAt}
 	}
 	// A piece's outputs stay held while its parent is live; once the parent
 	// finishes, from the piece's finish, or the parent's if it succeeded on
@@ -1069,7 +1132,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 			at = *c.FinishedAt
 		}
 		return edge{state: c.State, cancelled: c.CancelledAt != nil || c.State == contract.StateCancelled,
-			exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, outputs: c.Outputs, kept: kept(at)}
+			exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, outputs: c.Outputs, rebuilt: c.MadeRebuilt(), kept: kept(at)}
 	}
 	t, ok := w.pieces[p.ID]
 	if !ok {
@@ -1082,7 +1145,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 				out[source] = ref
 			}
 		}
-		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: out, kept: kept(end.at)}
+		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: out, rebuilt: end.rebuilt, kept: kept(end.at)}
 	}
 	if !p.State.Terminal() {
 		return edge{waiting: true}
@@ -1141,6 +1204,9 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 // extension + models + memory limit + isolation, omitting inputs and piece
 // args); a fan-out's pieces share their parent's.
 func (q *Queue) work(j *store.Job) contract.WorkKey {
+	if j.Trial != nil {
+		return j.Trial.Work // its spec left out what a check must not repeat
+	}
 	var parent *store.Job
 	if j.Parent != "" {
 		parent = q.jobs[j.Parent]

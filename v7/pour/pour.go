@@ -25,8 +25,7 @@ type planner struct{}
 // New returns the planner.
 func New() contract.Planner { return planner{} }
 
-// trialTier ranks unproven runs behind every real job, added engines included.
-var trialTier = contract.BuildTier(true, "", "") + 1
+func (planner) Rebuilds() {}
 
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
@@ -79,6 +78,7 @@ type pass struct {
 type job struct {
 	v      *contract.JobView
 	tier   int
+	look   string // its shape, once asked for
 	usage  float64
 	owed   bool // the room it is gathering is due, or was cleared for it
 	pos    int
@@ -218,9 +218,15 @@ func (p *pass) learnTypical() {
 	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
+		if v.Running != nil && v.Running.Trial {
+			continue
+		}
 		best, ram := contract.Unknown, int64(0)
 		card := map[string]int64{}
 		for k, e := range v.Estimates {
+			if k.Variant < len(v.Variants) && rebuilt(&v.Variants[k.Variant]) {
+				continue // what a rebuilt program takes says nothing about one that runs as written
+			}
 			best = min(best, e.Duration)
 			if e.Setup != contract.Unknown && e.Setup > 0 {
 				readies = append(readies, e.Setup)
@@ -281,17 +287,19 @@ func (p *pass) learnTypical() {
 func (p *pass) ownTime(v *contract.JobView) time.Duration {
 	own := contract.Unknown
 	for k, e := range v.Estimates {
-		if k.Variant < len(v.Variants) && rebuiltKind(&v.Variants[k.Variant]) == "" {
+		if k.Variant < len(v.Variants) && !rebuilt(&v.Variants[k.Variant]) {
 			own = min(own, e.Duration)
 		}
 	}
 	return own
 }
 
+func rebuilt(v *contract.Variant) bool { return v.Form != nil && v.Form.Check }
+
 // rebuiltKind names the change a derived form makes to the program, and is
 // empty for one that runs it as written.
 func rebuiltKind(v *contract.Variant) string {
-	if v.Form == nil || !v.Form.Check {
+	if !rebuilt(v) {
 		return ""
 	}
 	return v.Form.Kind + "/" + v.Form.From + "/" + v.Target.Platform + "/" + v.Target.OS

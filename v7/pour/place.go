@@ -3,6 +3,7 @@ package pour
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -221,8 +222,15 @@ func (r *route) queue() {
 
 // shape is the same for jobs that would meet the same obstacles.
 func (j *job) shape() string {
+	if j.look == "" {
+		j.look = j.shaped()
+	}
+	return j.look
+}
+
+func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil || v.FormSave != nil || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -556,7 +564,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			}
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
-		o := option{r: r, tier: trialTier + 1}
+		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
@@ -865,7 +873,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 // one ordered in its place gets its full time before a third is.
 func (p *pass) overdue(j *job) bool {
 	return slices.ContainsFunc(p.routes(j), func(r *route) bool {
-		return r.never == "" && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
+		return r.never == "" && !r.trial && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
 	})
 }
 
@@ -910,41 +918,51 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var best, maybe *claim
 	soonest, perhaps := contract.Unknown, contract.Unknown
-	var near *contract.Reason
-	var there *route
-	var never []string
 	for _, r := range routes {
-		if r.never != "" {
-			if !slices.Contains(never, r.never) {
-				never = append(never, r.never)
-			}
+		if r.never != "" || r.trial || r.block != nil {
 			continue
 		}
-		if r.block == nil && !r.trial {
-			if at, devs, ok := p.opening(r, true); ok {
-				f := at.Sub(p.now) + r.m.queued[r.width > 0] + r.ready + r.run
-				if j.gathers(r) {
-					f /= 2
-				}
-				if r.m.noServer(r) {
-					if f < perhaps {
-						perhaps, maybe = f, &claim{j: j, r: r, devs: devs, at: at, due: at}
-					}
-				} else if f < soonest {
-					soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
-				}
-				continue
+		if at, devs, ok := p.opening(r, true); ok {
+			f := at.Sub(p.now) + r.m.queued[r.width > 0] + r.ready + r.run
+			if j.gathers(r) {
+				f /= 2
 			}
-		}
-		why := p.whyNot(r)
-		if near == nil || nearer(why, *near) {
-			near, there = &why, r
+			if r.m.noServer(r) {
+				if f < perhaps {
+					perhaps, maybe = f, &claim{j: j, r: r, devs: devs, at: at, due: at}
+				}
+			} else if f < soonest {
+				soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
+			}
 		}
 	}
 	if best == nil {
 		best = maybe
 	} else if maybe != nil && later(maybe.at, p.now.Add(p.now.Sub(maybe.r.m.failing))).Before(best.at) && len(maybe.r.m.claims) == 0 {
 		maybe.r.m.claims = append(maybe.r.m.claims, maybe)
+	}
+	var near *contract.Reason
+	var there *route
+	var never []string
+	for _, r := range routes {
+		if best != nil {
+			break
+		}
+		if r.never == "" && r.trial {
+			if r = p.price(j, r.vi, r.m); worse(r) {
+				continue // place left out the priced ones
+			}
+		}
+		if r.never != "" {
+			if !slices.Contains(never, r.never) {
+				never = append(never, r.never)
+			}
+			continue
+		}
+		why := p.whyNot(r)
+		if near == nil || nearer(why, *near) {
+			near, there = &why, r
+		}
 	}
 	p.prepare(j, routes, best)
 	if best == nil {
@@ -1106,7 +1124,7 @@ func (p *pass) pause() {
 		if len(m.holds) == 0 || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
-		used, top := 0.0, trialTier+1
+		used, top := 0.0, contract.TrialTier+1
 		for _, h := range m.holds {
 			h.cores = max(h.cores, p.pausedCores(h))
 			used += h.cores
@@ -1139,11 +1157,12 @@ func (p *pass) pausedCores(h *hold) float64 {
 }
 
 // try runs forms nobody has proven yet, on machines no waiting job can use
-// as it is. What a trial proves pays off only when the same work comes again,
-// so it takes the work that recurs, shortest first, and each form once.
+// as it is, and has the environments they lack rebuilt there first. What a
+// trial proves pays off only when the same work comes again, so it takes a
+// kind of work that recurs, shortest first, and each form once.
 func (p *pass) try() {
 	key := func(j *job, v *contract.Variant, m *machine) string {
-		return j.v.Project + "\x00" + string(j.v.Work) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
+		return j.v.Project + "\x00" + string(kind(j)) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
 	}
 	trying := map[string]bool{}
 	for _, m := range p.machines {
@@ -1154,12 +1173,22 @@ func (p *pass) try() {
 		}
 	}
 	again := map[contract.WorkKey]float64{} // runs seen and jobs here
+	seen := map[contract.WorkKey]float64{}
 	var order []*job
 	for i := range p.s.Jobs {
 		j := p.jobs[p.s.Jobs[i].ID]
-		again[j.v.Work]++
-		for _, e := range j.v.Estimates {
-			again[j.v.Work] = max(again[j.v.Work], 1+e.Samples)
+		if a := j.v.Running; a != nil && a.Trial || serves(j.v) {
+			continue // a check of work that never ends would never end either
+		}
+		again[kind(j)]++
+		for k, e := range j.v.Estimates {
+			if !rebuilt(&j.v.Variants[k.Variant]) {
+				seen[kind(j)] = max(seen[kind(j)], e.Samples, float64(e.KindRuns))
+			}
+		}
+		// A result made in a rebuilt form is not known to be good.
+		if a := j.v.Running; a != nil && a.Variant < len(j.v.Variants) && rebuilt(&j.v.Variants[a.Variant]) {
+			continue
 		}
 		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check }) {
 			order = append(order, j)
@@ -1168,7 +1197,7 @@ func (p *pass) try() {
 	slices.SortStableFunc(order, func(a, b *job) int { return cmp.Compare(p.lasts(a), p.lasts(b)) })
 	wanted := map[*machine]bool{}
 	for _, m := range p.machines {
-		wanted[m] = m.block != nil || slices.ContainsFunc(p.waiting, func(j *job) bool {
+		wanted[m] = slices.ContainsFunc(p.waiting, func(j *job) bool {
 			if j.start != nil || !j.v.Ready || j.v.Reason != nil {
 				return false
 			}
@@ -1179,20 +1208,45 @@ func (p *pass) try() {
 			}
 			return false
 		})
+		if !wanted[m] && len(contract.ActiveBuilds(m.v.Environments)) > 0 {
+			p.out.Quiet = append(p.out.Quiet, m.v.ID)
+		}
 	}
 	for _, j := range order {
-		if again[j.v.Work] < 2 {
+		if again[kind(j)]+seen[kind(j)] < 2 {
 			continue
 		}
 		var now []choice
+		builds := map[string]*route{}
+		building := map[string]bool{}
 		for _, r := range p.routes(j) {
-			if wanted[r.m] || r.never != "" || !r.trial || r.block != nil || r.missing != nil || r.squeezed || trying[key(j, r.v, r.m)] {
+			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+				continue
+			}
+			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
+				continue
+			}
+			if r = p.price(j, r.vi, r.m); r.never != "" {
+				continue
+			}
+			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
+				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
+			}
+			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
 				continue
 			}
 			on := *r
 			lowest := *j
-			lowest.tier = trialTier
+			lowest.tier, lowest.look = contract.TrialTier, ""
 			on.j = &lowest
+			if r.missing != nil {
+				k := key(j, r.v, r.m)
+				if (len(r.m.disk.vols) == 0 || r.m.disk.fits(r.writes, false)) && p.canBuild(&lowest, &on) &&
+					(builds[k] == nil || r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding) {
+					builds[k] = r
+				}
+				continue
+			}
 			if c, ok := p.canStart(&on); ok && !c.back {
 				now = append(now, c)
 			}
@@ -1204,7 +1258,21 @@ func (p *pass) try() {
 			c.r.m.disk = c.r.m.disk.spend(c.r.writes)
 			p.out.Trials = append(p.out.Trials, p.startOf(h, "checks this form against a known-good result"))
 		}
+		for _, k := range slices.Sorted(maps.Keys(builds)) {
+			r := builds[k]
+			state := r.m.v.Environments[r.missing.Key]
+			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
+				continue
+			}
+			trying[k] = true
+			lowest := *j
+			lowest.tier, lowest.look = contract.TrialTier, ""
+			p.build(&lowest, r, state)
+		}
 	}
 }
+
+// kind is what a form's proof speaks for.
+func kind(j *job) contract.WorkKey { return cmp.Or(j.v.Program, j.v.Work) }
 
 func (p *pass) lasts(j *job) time.Duration { return cmp.Or(j.usual, p.typical.run) }

@@ -1,0 +1,500 @@
+package core
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"log"
+	"maps"
+	"slices"
+	"strings"
+
+	"mycelium/v7/anygpu"
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// trialsSetting holds the form checks still without a verdict.
+const trialsSetting = "core.trials"
+
+// startTrial runs job st.Job once more in a form not yet shown right. The run
+// is its own job, so nothing it does can reach the job it checks: that job
+// keeps its place, its attempts and its result.
+func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
+	src := w.view(st.Job)
+	variants := q.variants[st.Job]
+	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
+		return
+	}
+	v := variants[st.Variant]
+	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKeyOn(v, q.machines[st.Machine].rec.Inventory.KindFor(v.Target)), Machine: st.Machine, Kind: contract.TrialCheck}
+	for _, other := range w.pendingTrials() {
+		if other.Program != t.Program || other.Variant != t.Variant {
+			continue
+		}
+		if !other.NeedsNoise || t.Check != "" {
+			return // one at a time
+		}
+		// The noise run must repeat the same work, whichever job asked.
+		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
+		if first == nil || q.storedJob(other.Job) == nil {
+			// Its records have expired, so there is nothing left to finish.
+			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
+			continue
+		}
+		t.Kind, t.Check, t.Source, src = contract.TrialNoise, other.Job, other.Source, first
+	}
+	j := &store.Job{ID: t.Job, Spec: trialSpec(src, v), Trial: &t}
+	j.MemoryRecipe = j.Spec.MemoryRecipe()
+	q.initialize(w, j)
+	w.create(j)
+	st.Job = j.ID
+	w.grant(st, order, j, v)
+	w.trials = append(slices.Clone(w.pendingTrials()), t)
+}
+
+// trialSpec is the job's own program and inputs without what belongs to the
+// job alone: its key, its deadline, its class and whoever waits for it.
+func trialSpec(src *store.Job, v contract.Variant) contract.Spec {
+	s := src.Spec
+	s.Name = cmp.Or(s.Name, "job") + " (check on " + v.Target.Platform + ")"
+	s.SubmissionKey, s.Supersedes, s.After, s.FanOut, s.Deadline, s.StartBy, s.StartWindow, s.GiveUpAt = "", "", nil, nil, nil, nil, "", nil
+	s.Class, s.JobPriority, s.Preemptible, s.Resumable = "", "low", true, false
+	s.KeepOnFailure = nil
+	if d := src.Dependency; d != nil && len(d.Files) > 0 {
+		s.Files = maps.Clone(s.Files)
+		if s.Files == nil {
+			s.Files = contract.FileManifest{}
+		}
+		maps.Copy(s.Files, d.Files)
+	}
+	return s
+}
+
+func (w *txn) pendingTrials() []store.Trial {
+	if w.trials != nil {
+		return w.trials
+	}
+	return w.q.trials
+}
+
+// setTrials replaces the pending list. An empty list is still a change.
+func (w *txn) setTrials(fn func(store.Trial) (store.Trial, bool)) {
+	next := []store.Trial{}
+	for _, t := range w.pendingTrials() {
+		if t, keep := fn(t); keep {
+			next = append(next, t)
+		}
+	}
+	w.trials = next
+	w.kick = true
+}
+
+// formFault says why an attempt's form, rather than its job, was at fault.
+// However a rebuilt program fails, its job gets the benefit of the doubt and
+// runs again as written; if it fails there too, the job is at fault.
+func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *contract.Cause) string {
+	variants := q.variants[a.Ref.Job]
+	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || cause == nil {
+		return ""
+	}
+	if cause.Code == contract.CauseFormRefused {
+		return cmp.Or(cause.Reason, "it can't run there")
+	}
+	if rebuildFault(cause) {
+		return "its environment could not be rebuilt there: " + cmp.Or(cause.Reason, causeText(cause))
+	}
+	if cause.Code == contract.CauseQualificationFailed {
+		return "the extension's own check does not pass there"
+	}
+	if variants[a.Variant].Form.Check && outcome == contract.OutcomeJobFault {
+		return cmp.Or(cause.Reason, strings.TrimSuffix("the program failed there: "+cause.Code, ": "))
+	}
+	return ""
+}
+
+// onlyRoom reports a fault that says a form had too little time or memory, or
+// never began, and nothing of the answers it gives.
+func onlyRoom(a *store.Attempt, c *contract.Cause) bool {
+	switch {
+	case c == nil || c.Code == contract.CauseFormRefused || c.Code == contract.CauseQualificationFailed:
+		return false
+	case c.Code == contract.CauseMemoryOverExpected || c.Code == "memory_killed" || c.Code == "wall_time_exceeded":
+		return true
+	}
+	return a.StartedAt == nil
+}
+
+// rebuildFault reports a failure to rebuild an environment that may not
+// happen again, such as a download that broke off.
+func rebuildFault(c *contract.Cause) bool {
+	return c != nil && c.Code == contract.CauseEnvironmentBuildFailed && !c.BuildDiskReservationGrew()
+}
+
+// rebuildFailed records how rebuilding an environment for a form ended. The
+// job it was for keeps its tries: it can still run as written.
+func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause) {
+	if cause == nil {
+		return
+	}
+	v := contract.FormResult{Program: f.Program, Version: w.q.machineForms(machine)}
+	why := cmp.Or(cause.Reason, causeText(cause))
+	switch {
+	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
+		v.Refused = why
+	case rebuildFault(cause), cause.LaunchFaultCode() != "":
+		v.Unsettled = "its environment could not be rebuilt: " + why
+	default:
+		return // it waits for room, or the machine can't build now
+	}
+	w.formVerdict(f.Job, machine, f.Work, f.Variant, v)
+}
+
+// machineForms is the version of the translation a machine runs.
+func (q *Queue) machineForms(machine string) string {
+	if m := q.machines[machine]; m != nil && m.rec.Inventory.FormVersion != "" {
+		return m.rec.Inventory.FormVersion
+	}
+	return anygpu.Version()
+}
+
+// formVersion is the one an attempt ran under: what its worker said, or what
+// its machine has.
+func (q *Queue) formVersion(a *store.Attempt, res *contract.AttemptResult) string {
+	if res != nil && res.Form != nil && res.Form.Version != "" {
+		return res.Form.Version
+	}
+	return q.machineForms(a.Machine)
+}
+
+// dropSource gives up on checks against a job that has just finished in a
+// rebuilt form: its result is itself unproven.
+func (w *txn) dropSource(job string) {
+	if slices.ContainsFunc(w.pendingTrials(), func(t store.Trial) bool { return t.Source == job }) {
+		w.setTrials(func(t store.Trial) (store.Trial, bool) { return t, t.Source != job })
+	}
+}
+
+func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, fault string) {
+	w.setTrials(func(t store.Trial) (store.Trial, bool) {
+		if t.Job != j.ID {
+			return t, true
+		}
+		if res != nil {
+			t.Report = res.Form
+		}
+		if t.Report == nil {
+			t.Report = &contract.FormReport{Version: w.q.formVersion(a, res)}
+		}
+		t.Failed = fault
+		if cause != nil && cause.Code == contract.CauseFormRefused {
+			t.Report.Refused = fault
+		}
+		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) && !onlyRoom(a, cause) {
+			return t, true
+		}
+		// Nothing was learned, and it may run again: at once if it only made
+		// way, later each time if it failed or its machine ran short.
+		if rebuildFault(cause) {
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause)
+		} else if fault != "" || a.Stop == nil || a.Stop.Cause == contract.StopMemory || a.Stop.Cause == contract.StopCancel {
+			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
+				Unsettled: "its trial ended early: " + causeText(cause)})
+		}
+		return t, false
+	})
+}
+
+func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant string, f contract.FormResult) {
+	f.Version = cmp.Or(f.Version, w.q.machineForms(machine))
+	w.obs = append(w.obs, contract.Observation{Job: job, Work: work, Variant: variant, Machine: machine, At: w.now, Outcome: contract.OutcomePlanned, Form: &f})
+	w.observed = append(w.observed, contract.AttemptRef{Job: job})
+	w.kick = true
+	if f.Refused != "" {
+		w.withdrawForm(f.Program, variant)
+	}
+}
+
+// withdrawForm sends back every job of the kind still running in a form that
+// has just been shown wrong. They run again as written. Production never runs
+// in a form that needs checking, so none of it is ever here to stop.
+func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
+	q := w.q
+	for id := range q.jobs {
+		if j := w.view(id); j != nil && j.FormSave != nil && j.FormSave.Form == variant && q.program(j) == program {
+			w.dropFormSave(w.job(id))
+		}
+	}
+	for id, a := range q.attempts {
+		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
+		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+			variants[a.Variant].Form == nil || a.VariantKey != variant || q.program(j) != program {
+			continue
+		}
+		w.attempt(id).FormRefused = true // also when it is already stopping for something else
+		if a.Stop == nil {
+			q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+		}
+	}
+}
+
+// dropFormSave leaves j only what it saved as written.
+func (w *txn) dropFormSave(j *store.Job) {
+	w.see = append(w.see, append(refs(j.FormSave.Files), j.FormSave.Marker)...)
+	j.FormSave = nil
+}
+
+// dropFormSaves drops what rebuilt runs saved for jobs that may no longer run
+// that way: production waits for them, they failed there, or the queue was
+// told to rebuild nothing for that GPU.
+func (q *Queue) dropFormSaves(w *txn) {
+	var fed map[string]bool
+	for id := range q.jobs {
+		j := w.view(id)
+		if j == nil || j.FormSave == nil {
+			continue
+		}
+		if fed == nil {
+			fed = q.forProduction()
+		}
+		off := q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, j.FormSave.Target.Platform)
+		if off || q.asWritten(j, fed) != "" {
+			w.dropFormSave(w.job(id))
+		}
+	}
+}
+
+// rebuildFor is the GPU platforms this queue runs rebuilt programs on. Intel
+// waits until they have been seen to work there: its PyTorch lacks parts that
+// programs written for NVIDIA ask for.
+func (q *Queue) rebuildFor() []string {
+	if _, ok := q.cfg.Planner.(contract.Rebuilder); !ok {
+		return nil
+	}
+	if q.cfg.RebuildFor != nil {
+		return q.cfg.RebuildFor
+	}
+	return []string{"cuda", "metal"}
+}
+
+// runsRebuilt reports a job started in a rebuilt form before they were turned
+// off. It keeps that form until it ends, since its attempt names it by index.
+func (q *Queue) runsRebuilt(id string) bool {
+	j := q.jobs[id]
+	if j == nil {
+		return false
+	}
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})]
+	return a != nil && a.EndedAt == nil && !contract.WrittenKey(a.VariantKey)
+}
+
+// asWritten says why a job may run in no rebuilt form; "" means it may.
+func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
+	switch {
+	case j.FormFailed != "":
+		return "this job failed in a rebuilt form, so it runs as written"
+	case fed[j.ID] || fed[j.Parent]:
+		return "a production job takes its result, so it runs as written"
+	}
+	return ""
+}
+
+// forProduction is the work whose results a production job is waiting for,
+// directly or through others. The caller holds q.mu.
+func (q *Queue) forProduction() map[string]bool {
+	fed := map[string]bool{}
+	var mark func(*store.Job)
+	mark = func(j *store.Job) {
+		for j != nil {
+			if after := j.Spec.After; after != nil && !fed[after.Job] {
+				fed[after.Job] = true
+				mark(q.jobs[after.Job])
+			}
+			j = q.jobs[j.Parent]
+		}
+	}
+	for _, j := range q.jobs {
+		if j.Spec.EffectiveClass() == "production" && !j.State.Terminal() {
+			mark(j)
+		}
+	}
+	return fed
+}
+
+// formWithdrawn reports a rebuilt run whose result may not be used: its form
+// was refused, or production came to wait for it.
+func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
+	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
+		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
+}
+
+// stopForProduction sends back work that was already running rebuilt when a
+// production job asked for its result.
+func (q *Queue) stopForProduction(w *txn) {
+	var fed map[string]bool
+	for _, a := range q.attempts {
+		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
+		if j == nil || j.Trial != nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+			variants[a.Variant].Form == nil || !variants[a.Variant].Form.Check {
+			continue
+		}
+		if fed == nil {
+			fed = q.forProduction()
+		}
+		if fed[j.ID] || fed[j.Parent] {
+			q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+		}
+	}
+}
+
+// startJudging compares finished trials in the background: reading two
+// results can take a while, and nothing waits for the verdict.
+func (q *Queue) startJudging(ctx context.Context) {
+	q.mu.Lock()
+	idle := len(q.trials) == 0
+	q.mu.Unlock()
+	if idle || !q.judging.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer q.judging.Store(false)
+		if err := q.judgeTrials(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: form check: %v", err)
+		}
+	}()
+}
+
+func (q *Queue) judgeTrials(ctx context.Context) error {
+	q.mu.Lock()
+	pending := slices.Clone(q.trials)
+	live := map[string]bool{}
+	for _, t := range pending {
+		live[t.Job], live[t.Source] = q.jobs[t.Job] != nil, q.jobs[t.Source] != nil
+	}
+	q.mu.Unlock()
+	var failures []error
+	for _, t := range pending {
+		if live[t.Job] || live[t.Source] || t.NeedsNoise {
+			continue
+		}
+		verdict, noise, err := q.judge(ctx, t)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil { // a result that can't be read now won't be there later
+			failures = append(failures, err)
+			verdict, noise = contract.FormResult{Unsettled: "its result could not be read: " + err.Error()}, false
+		}
+		q.mu.Lock()
+		err = q.tx(func(w *txn) error {
+			if !slices.ContainsFunc(w.pendingTrials(), func(p store.Trial) bool { return p.Job == t.Job && !p.NeedsNoise }) {
+				return nil // settled or dropped while this was reading
+			}
+			w.setTrials(func(p store.Trial) (store.Trial, bool) {
+				switch {
+				case p.Job == t.Job && noise:
+					p.NeedsNoise = true
+				case p.Job == t.Job:
+					return p, false
+				case t.Check == p.Job:
+					return p, verdict == contract.FormResult{} // the ordinary run is settled with its noise run
+				}
+				return p, true
+			})
+			if verdict != (contract.FormResult{}) {
+				verdict.Program = t.Program
+				w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, verdict)
+			}
+			return nil
+		})
+		q.mu.Unlock()
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// judge settles one finished trial against its job's accepted result. An
+// empty verdict means there was nothing to compare it with.
+func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.FormResult, noise bool, err error) {
+	if t.Report != nil {
+		verdict.Version = t.Report.Version
+	}
+	refuse := func(why string) (contract.FormResult, bool, error) {
+		verdict.Refused = why
+		return verdict, false, nil
+	}
+	unsettled := func(why string) (contract.FormResult, bool, error) {
+		verdict.Unsettled = why
+		return verdict, false, nil
+	}
+	if t.Report != nil && t.Report.Refused != "" {
+		return refuse(t.Report.Refused)
+	}
+	src := q.storedJob(t.Source)
+	if src == nil || src.State != contract.StateSucceeded {
+		return contract.FormResult{}, false, nil
+	}
+	if t.Failed != "" {
+		return refuse(t.Failed)
+	}
+	run := q.storedJob(t.Job)
+	if run == nil || run.State != contract.StateSucceeded || t.Report == nil {
+		return contract.FormResult{}, false, nil
+	}
+	if t.Report.Mismatch != "" {
+		return refuse("a step gave a wrong answer there: " + t.Report.Mismatch)
+	}
+	if src.Spec.Extension != "" {
+		// It ran, so the extension's own check passed there first. That is
+		// the rule for its ordinary jobs, and there is no second one.
+		verdict.Shown = true
+		return verdict, false, nil
+	}
+	if t.Report.Checked == 0 {
+		return unsettled("none of its work was seen to run on that GPU")
+	}
+	reference, candidate := q.outputs(ctx, src), q.outputs(ctx, run)
+	// Only the comparison can show the form wrong. An answer that says
+	// nothing can still not show it right.
+	weak, err := anygpu.TooLittle(reference)
+	if err != nil {
+		return contract.FormResult{}, false, err
+	}
+	var moved anygpu.Files
+	if t.Kind == contract.TrialNoise {
+		moved = candidate
+		check := q.storedJob(t.Check)
+		if check == nil {
+			return contract.FormResult{}, false, nil
+		}
+		candidate = q.outputs(ctx, check)
+	}
+	result, why, err := anygpu.Compare(reference, candidate, moved)
+	switch {
+	case err != nil:
+		return contract.FormResult{}, false, err
+	case result == anygpu.Same && weak:
+		return unsettled("its result says too little to prove anything")
+	case result == anygpu.Same:
+		verdict.Shown = true
+		return verdict, false, nil
+	case result == anygpu.NeedsNoise:
+		return contract.FormResult{}, true, nil
+	case t.Report.Random:
+		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")
+	case result == anygpu.Unproven:
+		return refuse("its answer can't be checked: " + why)
+	}
+	return refuse("it gives a different answer there: " + why)
+}
+
+func (q *Queue) outputs(ctx context.Context, j *store.Job) anygpu.Files {
+	out := anygpu.Files{}
+	for name, ref := range j.Outputs {
+		out[name] = func() (io.ReadCloser, error) { return q.cfg.Blobs.Open(ctx, ref) }
+	}
+	return out
+}

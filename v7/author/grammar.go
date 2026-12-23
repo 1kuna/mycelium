@@ -47,6 +47,7 @@ type spec struct {
 	After               *pieceDependency         `json:"after,omitempty" yaml:"after,omitempty"`
 	Targets             []target                 `json:"targets,omitempty" yaml:"targets,omitempty"`
 	RequireTarget       bool                     `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	OnlyPlatform        bool                     `json:"only_platform,omitempty" yaml:"-"`
 	FanOut              *fanOut                  `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
 	Workload            *workload                `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey       string                   `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`

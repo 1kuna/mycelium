@@ -342,7 +342,7 @@ func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobReque
 }
 
 func recoverableCheckpoint(j *store.Job) bool {
-	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.NewestSave() != nil && j.CancelledAt == nil
 }
 
 func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
@@ -367,6 +367,9 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 			}
 			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
 			j.PauseRevision++
+			if s := j.FormSave; s != nil && s.Version != q.machineForms(s.Machine) {
+				w.dropFormSave(j) // that version may have been refused since
+			}
 			q.requeue(w, j, "reopened")
 			return nil
 		}
@@ -399,7 +402,7 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if !j.Spec.Resumable {
 		return q.window(machine)
 	}
-	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
+	if c := j.NewestSave(); c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
 	return contract.FirstSaveGrace
