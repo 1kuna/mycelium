@@ -1,7 +1,6 @@
 param(
     [Parameter(Mandatory)][string] $Output,
     [Parameter(Mandatory)][string] $Version,
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string] $InstallerVersion,
     [string] $CertThumbprint
 )
 
@@ -24,6 +23,10 @@ function Sign-Artifact([string] $Path) {
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    # Windows replaces an installed copy only when this number grows, so it is
+    # the commit's time: year.month.minute of the month.
+    $at = [DateTimeOffset]::FromUnixTimeSeconds([long](git log -1 --format=%ct)).UtcDateTime
+    $installerVersion = '{0}.{1}.{2}' -f ($at.Year - 2000), $at.Month, ($at.Day * 1440 + $at.Hour * 60 + $at.Minute)
     New-Item -ItemType Directory -Path (Join-Path $stage 'payload') | Out-Null
     $payload = Join-Path $stage 'payload'
     Write-Host 'Publishing the Windows tray app'
@@ -45,7 +48,7 @@ try {
     $object = Join-Path $stage 'Mycelium.wixobj'
     Write-Host 'Linking the Windows MSI'
     & (Join-Path $wix 'candle.exe') -nologo -ext WixUIExtension -ext WixUtilExtension `
-        "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
+        "-dStage=$payload" "-dProductVersion=$installerVersion" `
         -out $object (Join-Path $project 'Installer.wxs')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputPath) | Out-Null
     & (Join-Path $wix 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `

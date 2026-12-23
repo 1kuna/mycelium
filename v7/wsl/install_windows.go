@@ -68,6 +68,37 @@ func Location(name string) (string, error) {
 	return "", os.ErrNotExist
 }
 
+// ErrRestart: Windows turns WSL2 on at its next start.
+var ErrRestart = errors.New("restart Windows to finish turning on WSL2; Mycelium then carries on by itself")
+
+// Enable turns on WSL2 where Windows doesn't have it yet. wsl.exe asks for
+// administrator approval itself, and exits 0 even when a restart is due, so
+// what counts is whether WSL2 is there afterwards.
+func Enable(ctx context.Context, report func(string)) error {
+	if enabled(ctx) {
+		return nil
+	}
+	report("Installing WSL2 from Microsoft. Approve the Windows prompt")
+	if err := wslRun(CommandLine(ctx, "--install", "--no-distribution"), "install WSL2 (Windows needs your approval)"); err != nil {
+		return err
+	}
+	if !enabled(ctx) {
+		return ErrRestart
+	}
+	return nil
+}
+
+// enabled: the inbox wsl.exe stub fails --version until WSL is installed,
+// and WSL2 itself needs the Virtual Machine Platform's compute service.
+func enabled(ctx context.Context) bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\vmcompute`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	key.Close()
+	return CommandLine(ctx, "--version").Run() == nil
+}
+
 // Progress reports what Provision is doing; done and total count bytes
 // while the image downloads and are zero otherwise.
 type Progress func(detail string, done, total int64)
@@ -156,7 +187,11 @@ type combinedOutput interface {
 
 func wslRun(cmd combinedOutput, what string) error {
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %w: %s", what, err, strings.TrimSpace(strings.ReplaceAll(string(out), "\x00", "")))
+		text := strings.TrimSpace(strings.ReplaceAll(string(out), "\x00", ""))
+		if strings.Contains(text, "HCS_E_HYPERV_NOT_INSTALLED") || strings.Contains(text, "0x80370102") {
+			return errors.New("virtualization is off on this PC: turn on Intel VT-x or AMD SVM in its BIOS setup, then try again")
+		}
+		return fmt.Errorf("could not %s: %w: %s", what, err, text)
 	}
 	return nil
 }
