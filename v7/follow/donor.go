@@ -223,6 +223,10 @@ func (d *donor) load() {
 			}
 			d.program.read(p)
 		}
+		if runtime.GOOS == "linux" && makesDisks() == "" {
+			log.Printf("follow: no guest can start from this machine without mkfs.ext4, which e2fsprogs has")
+			return
+		}
 		d.kernel.read(filepath.Join(d.State, body.Kernel))
 		d.freezer.read(filepath.Join(d.State, body.Freezer))
 	})
