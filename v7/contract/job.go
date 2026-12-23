@@ -635,6 +635,8 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 
+const AlertQueueMovePending = "queue_move_pending"
+
 type Alert struct {
 	Code    string    `json:"code"`
 	Owner   Owner     `json:"owner"`
