@@ -1341,12 +1341,18 @@ one committed state to a file beside `queue.db`, checks every page and row
 there, then copies it to the mount and checks that copy before replacing the
 previous backup. Allow local space for one copy of the database, and space on
 the mount for the previous backup and the new one. A pass refuses to replace a
-backup of another queue or a newer one.
+backup of another queue or a newer one. Start a new queue once before adding
+`queue-backup.json`: a new queue refuses a directory that already holds other
+files.
 
 To restore, stop the queue, move the damaged `queue.db`, `queue.db-wal` and
 `queue.db-shm` aside and run `myce queue restore-backup BACKUP_FILE QUEUE_DIR`
 with absolute paths. The command refuses a directory that still holds a
-database, and publishes the restored one only after checking it. Decisions made
+database or a queue member, and publishes the restored one only after checking
+it against the digest in the backup. The restored queue keeps its ID, so the
+machines that moved to it accept it, but it refuses to replace a backup made
+before the restore. Move the old `queue-backup.db` aside once the restored
+queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
 
