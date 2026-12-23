@@ -62,14 +62,12 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 			corrupt = corrupt || errors.Is(coldErr, ErrIntegrity)
 		}
 	}
-	if s.peerToken != "" {
-		for _, holder := range s.index.Holders(ref.SHA256, "") {
-			err := s.verifyPeerCheckpoint(ctx, ref, holder.URL, holder.Pin, corrupt)
-			if err == nil {
-				return true, nil
-			}
-			corrupt = corrupt || errors.Is(err, ErrIntegrity)
+	for _, holder := range s.index.Holders(ref.SHA256, "") {
+		err := s.verifyPeerCheckpoint(ctx, ref, holder, corrupt)
+		if err == nil {
+			return true, nil
 		}
+		corrupt = corrupt || errors.Is(err, ErrIntegrity)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -99,14 +97,14 @@ func (r *failingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, url, pin string, repair bool) error {
-	transport := contract.PinnedTransport(pin)
+func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, holder contract.FileHolder, repair bool) error {
+	transport := contract.PinnedTransport(holder.Pin)
 	defer transport.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+blobsPath+ref.SHA256, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, holder.URL+blobsPath+ref.SHA256, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.peerToken)
+	req.Header.Set("Authorization", "Bearer "+holder.Key)
 	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return err

@@ -33,7 +33,6 @@ import (
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {
 	root       string
-	peerToken  string
 	cold       *ColdTier
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
@@ -58,9 +57,6 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
-
-// WithPeerToken authorizes checkpoint verification against registered holders.
-func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerToken = token } }
 
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.

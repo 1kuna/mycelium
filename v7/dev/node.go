@@ -117,7 +117,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := files.OpenStore(root, floor, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if _, err := n.publishFile(ctx, fileCall{Method: "refusal", Machine: host, Stage: stage, Remedy: remedy, Bytes: bytes}); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
@@ -498,6 +498,9 @@ func (n *QueueNode) StartServing() {
 	}
 }
 
+// Leaving hears that machine is about to leave the fleet (files.Store.Leaving).
+func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.store.Leaving(machine) }
+
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
 	Cluster        string
@@ -570,27 +573,26 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	if sharer, ok := cfg.Transfer.(interface {
 		Share(context.Context, files.Sharing)
-	}); ok && !n.Attached {
+	}); ok {
 		// Machines that keep data serve it to peers and keep files for the
 		// queue inside what they lend; personal machines and those that
-		// keep none only report what they move. One lent only for now would
-		// take the queue's copy away with it.
+		// keep none only report what they move.
 		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
-			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal && !n.Here}
-		if share.Serve {
+			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
+		if share.Serve && !n.Here { // here only for now: it lends its cache, and keeps nothing for later
 			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
 		}
 		sharer.Share(ctx, share)
 	}
 	if lender, ok := cfg.Transfer.(interface {
 		LendDisk(context.Context, string, string, uint64) error
-	}); ok && n.StorageDisk != "" && !n.Attached {
+	}); ok && n.StorageDisk != "" {
 		if err := lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB)); err != nil {
 			log.Printf("worker: storage disk is not lent: %v", err)
 		}
 	}
 	var images env.ImageShare
-	if records, ok := cfg.Transfer.(env.ImageRecords); ok && !n.Attached {
+	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
 		images = imageShare{records, stager, n.Host}
 	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)

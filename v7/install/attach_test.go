@@ -104,7 +104,7 @@ func attachServer(t *testing.T) (*attachQueue, *httptest.Server, string) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	pin := contract.Fingerprint(srv.Certificate().Raw)
-	srv.Config.Handler = AttachHandler(q, pin, nil)
+	srv.Config.Handler = AttachHandler(q, pin, nil, nil)
 	return q, srv, pin
 }
 

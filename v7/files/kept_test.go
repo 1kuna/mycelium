@@ -60,7 +60,7 @@ func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 func (f *fleet) start(machine string) {
 	f.t.Helper()
 	w := f.workers[machine]
-	p, err := ServePeers(w.cache, "secret-token", w.r.moved)
+	p, err := ServePeers(w.cache, w.r.moved)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -536,7 +536,7 @@ func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
 	}
 	tr := a.stager.t.(*transfer)
 	moved := &meter{}
-	peers, err := ServePeers(disk, "secret-token", moved)
+	peers, err := ServePeers(disk, moved)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,4 +618,37 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 	index := coldInventory{ref}
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
 	through()
+}
+
+// A machine about to leave stops counting at once: what it keeps is copied
+// to another, nothing new is put on it, and nobody drops a copy against it.
+// Changing its mind counts it again.
+func TestALeavingMachineHandsOverItsCopies(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "queue-host")
+	x := f.q.store.index
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 0 {
+		t.Fatalf("the store has it: %+v", out)
+	}
+	if err := f.q.store.removeStored(ref.SHA256); err != nil { // now only a has it
+		t.Fatal(err)
+	}
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 1 {
+		t.Fatalf("only a keeps it: %+v", out)
+	}
+	if out := f.q.store.Leaving("stranger"); out.Known {
+		t.Fatalf("a machine that never reported: %+v", out)
+	}
+	f.join("b", lent, false)
+	f.settle(nil)
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 0 {
+		t.Fatalf("b should keep it now: %+v", out)
+	}
+	if x.mayDrop(ref.SHA256, "b") {
+		t.Fatal("b could drop the last copy against a leaving machine")
+	}
+	f.want(ref.SHA256, "a", "b")
 }

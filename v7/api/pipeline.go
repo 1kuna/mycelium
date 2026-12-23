@@ -24,12 +24,6 @@ func (s *server) pipelinePull(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if machine := r.Header.Get(attachedHeader); machine != "" {
-		if err := s.given.lease(r.Context(), s.q, machine, request.Replica, out.Tasks); err != nil {
-			fail(w, err)
-			return
-		}
-	}
 	reply(w, out)
 }
 

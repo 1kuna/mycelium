@@ -1,8 +1,6 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 
@@ -70,26 +68,10 @@ func (s *server) launch(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) details(w http.ResponseWriter, r *http.Request) {
 	var req contract.WorkerVersion
-	if !decodeWorker(w, r, &req) {
-		return
-	}
-	dst := workerStream{w: w}
-	machine := r.Header.Get(attachedHeader)
-	if machine == "" {
+	if decodeWorker(w, r, &req) {
+		dst := workerStream{w: w}
 		dst.finish(s.o.WorkerTransfer.FetchDetails(r.Context(), req, &dst))
-		return
 	}
-	// An attached computer reads only details written for it.
-	var held bytes.Buffer
-	var d contract.WorkerDetails
-	err := s.o.WorkerTransfer.FetchDetails(r.Context(), req, &held)
-	if err == nil && (json.Unmarshal(held.Bytes(), &d) != nil || d.Machine != machine) {
-		err = contract.ErrStale
-	}
-	if err == nil {
-		_, err = held.WriteTo(&dst)
-	}
-	dst.finish(err)
 }
 
 func (s *server) demand(w http.ResponseWriter, r *http.Request) {

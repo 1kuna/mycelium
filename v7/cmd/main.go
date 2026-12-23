@@ -303,7 +303,7 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
 	o.Bodies = api.NewBodies()
-	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, o.Bodies.Remove), install.Attached(q.Queue)
+	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, o.Bodies.Remove, q.Leaving), install.Attached(q.Queue)
 	handler := q.HandlerWith(o)
 
 	errs := make(chan error, 3)
