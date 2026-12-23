@@ -896,7 +896,9 @@ launch without a separate round trip.
 4. On exit the worker uploads outputs, then calls
    `POST /api/workers/complete`. The queue verifies the outputs, commits
    acceptance or failure, and the next reply says `release N`. The worker
-   cleans N and stops reporting it.
+   empties N's container, stores what will happen to its folder, does it,
+   and reports the release until the queue acknowledges it. Every release
+   takes this path, so a restart resumes from the stored step.
 5. A worker restart creates a new session. Send `previous_session`, ledger
    proof and the recovered inventory. Atomically rebind current attempts
    and fence predecessor sessions, including delayed inventories and
@@ -904,6 +906,11 @@ launch without a separate round trip.
    proven pre-start records after reconciliation. Preserve ambiguous
    custody. Use `Stale` to stop displaced attempts through the worker stop
    path. Re-execute upgrades only between `Runner.Start` calls.
+   The grant's record names the attempt's container before anything runs in
+   it: a cgroup on Linux, a Seatbelt mark on macOS and a Job Object on
+   Windows. It holds every setup step and the command. Setup ends with its
+   worker. A pre-start record is replayed only once its container is empty
+   and its folder is gone.
 6. After launch, local bookkeeping errors do not decide a result. Resume
    logs from the queue's committed stream offset. Collect successful
    outputs and retry delivery until the queue settles them. A final
