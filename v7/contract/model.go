@@ -1150,20 +1150,22 @@ type RunningAttempt struct {
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
 	Resumable          bool
-	Backfill           bool // started as movable backfill behind a higher-ranked fence
+	Backfill           bool   // started as movable backfill behind a higher-ranked fence
+	LetInBy            string `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
 	Class              string
 
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
 	StopFor   string    `json:"-"` // waiter that already requested this release
 
-	Guessed  bool   `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
-	Trial    bool   `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
-	CanPause bool   `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
-	Paused   bool   `json:",omitempty"` // it is stopped in place now
-	CanMove  string `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
-	StaysWhy string `json:",omitempty"` // why CanMove is ""
-	StopTo   string `json:",omitempty"` // machine a stop in progress is carrying it to
+	Known    map[string]uint64 `json:"-"`          // the size a guess has turned out to have, by the plan whose grants are being rechecked
+	Guessed  bool              `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
+	Trial    bool              `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
+	CanPause bool              `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
+	Paused   bool              `json:",omitempty"` // it is stopped in place now
+	CanMove  string            `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
+	StaysWhy string            `json:",omitempty"` // why CanMove is ""
+	StopTo   string            `json:",omitempty"` // machine a stop in progress is carrying it to
 }
 
 const (
@@ -1594,6 +1596,15 @@ type Plan struct {
 	// Trials run an unproven form on capacity nothing else wants. Each is
 	// checked against the job's normal result and never delivered.
 	Trials []Start `json:",omitempty"`
+
+	// Failed is a crash of the planner. The queue sets it on the last plan
+	// that worked, with nothing in it left to do, and keeps going.
+	Failed *PlanFailure `json:",omitempty"`
+}
+
+type PlanFailure struct {
+	Since time.Time
+	Text  string
 }
 
 // PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
@@ -1624,6 +1635,13 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
+// Sized is what a running attempt that began as a guess was counted at when
+// a start beside it was decided.
+type Sized struct {
+	Ref  AttemptRef        `json:"ref"`
+	Need map[string]uint64 `json:"need"`
+}
+
 type Start struct {
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
@@ -1632,12 +1650,14 @@ type Start struct {
 	Machine       string
 	Variant       int
 	Devices       []string
-	Whole         bool // holds its devices whole (SharesDevice)
-	Backfill      bool // admitted as movable backfill behind a fence
+	Whole         bool   // holds its devices whole (SharesDevice)
+	Backfill      bool   // admitted as movable backfill behind a fence
+	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
+	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
 	Prepare       bool              // the route needs setup first (staging, build, check)
 	Why           string            // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
@@ -1704,6 +1724,12 @@ type Planner interface {
 // Deliverer is a planner that also rechecks its own grants.
 type Deliverer interface {
 	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
+}
+
+// Previewer is a planner that can say what the last count jobs of a snapshot
+// would meet, without placing them.
+type Previewer interface {
+	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
 }
 
 // Delivery tests planned starts and builds, in grant order, against the

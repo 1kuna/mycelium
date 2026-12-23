@@ -168,10 +168,12 @@ type Attempt struct {
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence
+	LetInBy       string                           `json:"let_in_by,omitempty"`   // the waiting job it was started beside, to stay
 	Cores         float64                          `json:"cores"`
 	Expected      map[string]uint64                `json:"expected,omitempty"`
 	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
 	WholePeaks    map[string]uint64                `json:"whole_peaks,omitempty"`
+	Guesses       []contract.Sized                 `json:"guesses,omitempty"` // running guesses whose size was known when this was granted
 	UnifiedMemory bool                             `json:"unified_memory,omitempty"`
 	Prepare       bool                             `json:"prepare,omitempty"`
 	Class         string                           `json:"class"`

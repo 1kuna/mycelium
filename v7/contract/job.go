@@ -642,7 +642,10 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 
-const AlertQueueMovePending = "queue_move_pending"
+const (
+	AlertQueueMovePending = "queue_move_pending"
+	AlertPlannerFailed    = "planner_failed"
+)
 
 type Alert struct {
 	Code    string    `json:"code"`

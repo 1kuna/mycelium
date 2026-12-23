@@ -43,13 +43,18 @@ func TestShadowOnlyWatches(t *testing.T) {
 		t.Fatalf("no %d lines in the shadow's file", want)
 		return nil
 	}
-	s.watch(snap, live)
-	s.watch(snap, live)
+	watch := func() { // and waits, so the next pass is not dropped
+		s.watch(snap, live)
+		s.busy.Lock()
+		s.busy.Unlock()
+	}
+	watch()
+	watch()
 	if got := lines(1)[0]; !strings.Contains(got, `"waiting":2,"same":1,"shadow_starts":[{"job":"b","machine":"m","variant":0,"other":"waiting_for_room m: full"}]`) {
 		t.Fatalf("wrote %s", got)
 	}
 	own.fails = true
-	s.watch(snap, live)
+	watch()
 	if got := lines(2)[1]; !strings.Contains(got, "lost its way") || !strings.Contains(got, `"passes":2`) {
 		t.Fatalf("wrote %s", got)
 	}

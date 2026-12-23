@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -1057,12 +1056,18 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
-	var room contract.Delivery
-	if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
-		room = own.Delivery(w.now, q.policy, *mv, jobs)
-	} else {
-		room = plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	// The grants count running guesses at what has been learned since. The
+	// recheck has no history of its own, so it takes those sizes from them.
+	for ref := range pending {
+		for _, known := range w.attemptOr(store.AttemptID(ref)).Guesses {
+			for i := range mv.Running {
+				if ra := &mv.Running[i]; ra.Ref == known.Ref {
+					ra.Known = known.Need
+				}
+			}
+		}
 	}
+	room := q.rechecks(w.now, *mv, jobs)
 	for id := range remote {
 		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
 	}

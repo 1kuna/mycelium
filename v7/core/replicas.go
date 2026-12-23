@@ -171,7 +171,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 	if request.Sets[0].ReplicaSpare {
 		limit = waiting // an added engine is only worth an opening
 	}
-	held := standing(&base, request.Replaces, request.Sets[0].ReplicaSpare)
+	held := q.standing(&base, request.Replaces, request.Sets[0].ReplicaSpare)
 	if limit = min(limit, held); limit == starting {
 		return out, nil
 	}
@@ -197,10 +197,19 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		}
 		n := len(s.Jobs)
 		s.Jobs = append(slices.Clip(base.Jobs), s.Jobs...)
-		out.Sets = append(out.Sets, plan.PreviewReplicas(s, n))
+		out.Sets = append(out.Sets, q.quoteReplicas(s, n))
 	}
 	choose(&out, request.LoadMS, limit)
 	return out, nil
+}
+
+// quoteReplicas asks the planner in charge, so a preview says what a
+// submission would meet.
+func (q *Queue) quoteReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
+	if p, ok := q.cfg.Planner.(contract.Previewer); ok {
+		return p.PreviewReplicas(s, count)
+	}
+	return plan.PreviewReplicas(s, count)
 }
 
 // How close a load is to serving, nearest first.
@@ -228,7 +237,7 @@ func nearness(q contract.ReplicaQuote) int {
 
 // standing takes the replaced replicas out of the queue and returns how near
 // the best of them is.
-func standing(s *contract.Snapshot, ids []string, spare bool) int {
+func (q *Queue) standing(s *contract.Snapshot, ids []string, spare bool) int {
 	best := unplaceable
 	var queued []contract.JobView
 	s.Jobs = slices.DeleteFunc(s.Jobs, func(j contract.JobView) bool {
@@ -251,8 +260,8 @@ func standing(s *contract.Snapshot, ids []string, spare bool) int {
 	if len(queued) > 0 && best > starting {
 		now := *s
 		now.Jobs = append(slices.Clip(s.Jobs), queued...)
-		for _, q := range plan.PreviewReplicas(now, len(queued)) {
-			best = min(best, nearness(q))
+		for _, quote := range q.quoteReplicas(now, len(queued)) {
+			best = min(best, nearness(quote))
 		}
 	}
 	return best
@@ -295,7 +304,10 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 	if q.estimator != nil {
 		fillEstimates(&s, q.estimator)
 	}
-	p := q.cfg.Planner.Plan(s)
+	p := q.decide(s)
+	if p.Failed != nil {
+		return apiErr(503, contract.AlertPlannerFailed, "the planner crashed, so nothing can be placed: "+p.Failed.Text)
+	}
 	for order, st := range p.Starts {
 		if child := w.jobs[st.Job]; child != nil && child.Parent == parent.ID {
 			w.grant(st, order, child, variants[st.Variant])
