@@ -17,6 +17,8 @@ import (
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -68,11 +70,19 @@ func (r *rig) move(t *testing.T) {
 	r.open(t)
 }
 
+// The move is the same whichever planner is in charge. Each job takes all the
+// machine's cores, so either starts one at a time.
 func TestMoveToPlainQueue(t *testing.T) {
 	t.Parallel()
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); moveToPlainQueue(t, planner) })
+	}
+}
+
+func moveToPlainQueue(t *testing.T, planner contract.Planner) {
 	ctx := t.Context()
 	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, planner
 	r := newRig(t, e, true)
 	must(t, r.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
 
@@ -83,13 +93,14 @@ func TestMoveToPlainQueue(t *testing.T) {
 	}
 	e.blobs.add(ref(90), ref(91), ref(92), ref(93))
 	s := spec("true")
-	s.SubmissionKey, s.Files = "fan", common
+	s.SubmissionKey, s.Files, s.Needs.CPUCores = "fan", common, 8
 	s.Files[piecePrefix+"b/in/00"], s.Files[piecePrefix+"b/own"] = ref(90), ref(91)
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b", Args: []string{"-b"}}, {Key: "c"}}}
 	s.Outputs = map[string]string{"out": "out/out"}
 	fan, err := r.Submit(ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "done"})
 	must(t, err)
 	next := spec("next")
+	next.Needs.CPUCores = 8
 	next.After = &contract.PieceDependency{Job: fan.ID}
 	next.After.Outputs = map[string]string{"got": "a/out"}
 	r.queue(t, next)
@@ -166,6 +177,51 @@ func TestMoveToPlainQueue(t *testing.T) {
 	}
 }
 
+// The paged queue also stores its last plan and the workers' latest samples.
+// The new one has neither until it serves, so a job that is quiet, stopping
+// or has advice must not refuse the move.
+func TestMoveIgnoresPlanAndSamples(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newRig(t, newEnv(t), true)
+	w, off := r.station("m"), r.station("off")
+	off.report(t)
+	w.report(t)
+	_, err := r.SetHostOff(ctx, contract.HostOff{Machine: "off", Off: true, Reason: "test"})
+	must(t, err)
+	small := func(name string) contract.Spec {
+		s := spec(name)
+		s.Needs.CPUCores, s.Needs.HostMemoryGB = 1, 1
+		return s
+	}
+	r.queue(t, small("quiet"))
+	r.plan(t)
+	quiet := w.start(t)
+	r.queue(t, small("stopping"))
+	r.plan(t)
+	stopping := w.start(t, running(quiet))
+	w.Sample.Attempts = []contract.AttemptReading{{Ref: quiet, Quiet: time.Minute}}
+	w.report(t, running(quiet), running(stopping))
+	pinned := small("pinned")
+	pinned.AllowedMachines = []string{"off"}
+	waiting := r.queue(t, pinned)
+	_, err = r.Pause(ctx, stopping.Job, contract.PauseJobRequest{Reason: "test", Project: "p", Yield: true, ConfirmRestart: true, IfAttempt: &stopping.Attempt})
+	must(t, err)
+	r.plan(t)
+	w.report(t, running(quiet), running(stopping))
+	r.plan(t)
+	if j := r.read(t, quiet.Job); j.QuietSeconds == 0 {
+		t.Fatalf("not quiet: %+v", j)
+	}
+	if j := r.read(t, stopping.Job); j.State != contract.StateStopping || j.Hold == nil {
+		t.Fatalf("not stopping: %+v", j)
+	}
+	if j := r.read(t, waiting.ID); len(j.VariantAdvice) == 0 {
+		t.Fatalf("no advice: %+v", j)
+	}
+	r.convert(t, ctx)
+}
+
 // A move is refused if any row of any table is missing, changed or extra.
 func TestSameRowsFindsAnyDamage(t *testing.T) {
 	t.Parallel()
@@ -180,7 +236,7 @@ func TestSameRowsFindsAnyDamage(t *testing.T) {
 	}
 	e.blobs.add(ref(92))
 	s := spec("true")
-	s.SubmissionKey, s.Files = "fan", common
+	s.SubmissionKey, s.Files, s.Needs.CPUCores = "fan", common, 8 // one at a time
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
 	s.Outputs = map[string]string{"out": "out/out"}
 	_, err := r.Submit(ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "done"})

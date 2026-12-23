@@ -23,21 +23,22 @@ type route struct {
 	missing *contract.EnvironmentRecipe // has to be built before a start
 	trial   bool                        // unproven: may only run beside the normal route
 
-	ram      int64
-	guest    string   // RAM pool of the guest it runs in
-	card     int64    // on each card
-	rest     bool     // nothing says how much of a card it needs
-	guessed  bool     // its size is a try, not evidence
-	squeezed bool     // it gets less than its stated size
-	holds    bool     // the machine could hold the stated size, if not now
-	stated   [2]int64 // that size: RAM, and memory on each card
-	width    int
-	cards    []*card
-	whole    bool // its cards
-	host     bool // the whole machine
-	slot     bool
-	cores    float64
-	writes   writes
+	ram       int64
+	guest     string   // RAM pool of the guest it runs in
+	card      int64    // on each card
+	rest      bool     // nothing says how much of a card it needs
+	guessed   bool     // its size is a try, not evidence
+	squeezed  bool     // it gets less than its stated size
+	holds     bool     // the machine could hold the stated size, if not now
+	stated    [2]int64 // that size: RAM, and memory on each card
+	leastCard int64    // it cannot work with less on each card
+	width     int
+	cards     []*card
+	whole     bool // its cards
+	host      bool // the whole machine
+	slot      bool
+	cores     float64
+	writes    writes
 
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
@@ -72,27 +73,25 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 }
 
 func (p *pass) price(j *job, vi int, m *machine) *route {
-	v := &j.v.Variants[vi]
-	if v.HasEnvironment() {
-		on := j.v.VariantForInventory(*v, m.v.Inventory)
-		v = &on
-	}
 	est, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	if !ok {
-		est = noHistory(v, m)
+		est = noHistory(&j.v.Variants[vi], m)
 	}
-	r := &route{j: j, m: m, vi: vi, v: v, est: est}
-	var pending string
-	if r.never, pending = p.never(r); r.never != "" {
+	r, lane, pending := p.facts(j, vi, m)
+	if r.est = est; r.never == "" {
+		r.never = est.Refused
+	}
+	if r.never != "" {
 		return r
 	}
-	lane, _ := m.v.Inventory.Lane(v.Target)
-	r.trial = (v.Form != nil && v.Form.Check || lane.From != "") && !est.Shown
+	v := r.v
+	r.trial = v.Form != nil && v.Form.Check && !est.Shown // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
-	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
-	r.host = v.Exclusive && v.Cards == 0
-	r.guest = lane.RAMPool
-	r.cores = cmp.Or(est.Cores, float64(max(v.CPUCores, v.MinCPUCores)), 1)
+	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
+	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
+		limit >= v.MinHostBytes && m.v.Inventory.EnforcesColdRAMLimit(*v) {
+		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
+	}
 	if r.never = p.size(r, lane); r.never != "" {
 		return r
 	}
@@ -100,7 +99,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		r.never = est.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 		return r
 	}
-	r.writes = writesOf(j.v, v, m.v, nil, 0)
 	if len(m.disk.vols) > 0 && !m.disk.fits(r.writes, true) {
 		r.never = "its files need more disk than this machine lends"
 		return r
@@ -116,6 +114,26 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		}
 	}
 	return r
+}
+
+// facts is what is true of form vi of j on m whatever the job has done
+// before. The check-in that delivers a grant sees the same.
+func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.ExecutionLane, pending string) {
+	v := &j.v.Variants[vi]
+	if v.HasEnvironment() {
+		on := j.v.VariantForInventory(*v, m.v.Inventory)
+		v = &on
+	}
+	r = &route{j: j, m: m, vi: vi, v: v}
+	if r.never, pending = p.never(r); r.never != "" {
+		return r, lane, ""
+	}
+	lane, _ = m.v.Inventory.Lane(v.Target)
+	r.slot = m.v.Inventory.DarwinJobSlots > 0 && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
+	r.host = v.Exclusive && v.Cards == 0
+	r.guest = lane.RAMPool
+	r.writes = writesOf(j.v, v, m.v, nil, 0)
+	return r, lane, pending
 }
 
 func noHistory(v *contract.Variant, m *machine) contract.Estimate {
@@ -144,6 +162,14 @@ func (p *pass) takes(r *route) {
 		r.spread = r.run
 	} else if r.spread == contract.Unknown {
 		r.spread = r.run
+	}
+	if t := r.j.v.PlacementCost; t != nil && r.j.v.Replica { // which cards it gets decides the rest, in finish
+		for _, row := range t.Rows {
+			if row.Machine == r.m.v.ID && row.Inventory == r.m.v.Inventory.Fingerprint && row.Variant == r.vi {
+				r.known, r.spread = true, time.Duration(row.HighUS-row.LowUS)*time.Microsecond/2
+				r.run = time.Duration(row.LowUS)*time.Microsecond + r.spread
+			}
+		}
 	}
 	r.worse = !urgent(r.j) && rebuiltKind(r.v) != "" && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
@@ -187,6 +213,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 			r.ram = min(r.ram, t)
 		}
 	}
+	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
+	if least > could {
+		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
+	}
+	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
 	r.guessed = r.guessed || r.est.HostSource == contract.MemoryMedian
 	r.holds, r.stated[0] = r.ram <= could, r.ram
 	switch {
@@ -234,13 +265,22 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 			r.rest, total = true, 0
 		}
 	}
+	total = max(total, uint64(leastCard))
 	width, share := contract.DeviceWidth(caps, total, v.Shardable && !unified)
+	if n, _ := contract.DeviceWidth(caps, max(v.MinDeviceBytes, 1), v.Shardable && !unified); n == 0 {
+		return fmt.Sprintf("it needs at least %s of GPU memory and the largest %s GPU here has %s", gib(clamp(v.MinDeviceBytes)), v.Target.Platform, gib(clamp(slices.Max(caps))))
+	}
 	if width == 0 {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
+		if leastCard > clamp(share) { // one card is less than it can work with
+			width, share = contract.DeviceWidth(caps, uint64(leastCard), v.Shardable)
+		}
 	}
+	leastCard = (leastCard + int64(width) - 1) / int64(width)
+	r.leastCard = leastCard
 	r.width, r.card, r.stated[1] = width, clamp(share), clamp(share)
 	r.cards = slices.DeleteFunc(r.cards, func(c *card) bool { return clamp(c.d.MemoryBytes) < r.card })
 	if (tried(r.est.CardSource) || r.est.CardSource == contract.MemoryDoubled) && r.card == clamp(slices.Max(caps)) && m.empty > 0 {
@@ -253,7 +293,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 				room = max(room, m.free(c.d.ID, func(*hold) bool { return true }))
 			}
 		}
-		if room > clamp(r.est.CardPast) && room < r.card {
+		if room > clamp(r.est.CardPast) && room >= leastCard && room < r.card {
 			r.squeezed = r.squeezed || room < r.card/16*15
 			r.card, r.guessed = room, true
 		}
@@ -265,6 +305,19 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return why
 	}
 	return failedCheck(r.j.v, v)
+}
+
+// leastMemory is what the job's author says it cannot work below: RAM, and
+// memory over all its cards where they have their own.
+func leastMemory(v *contract.Variant, unified bool) (ram, cards int64) {
+	ram, cards = clamp(v.MinHostBytes), clamp(v.MinDeviceBytes)
+	switch {
+	case v.Cards == 0:
+		return ram, 0
+	case unified:
+		return max(ram, cards), 0
+	}
+	return ram, cards
 }
 
 // sizeLike sizes a derived form by what the job has used in the form it was
@@ -342,8 +395,6 @@ func (p *pass) never(r *route) (why, pending string) {
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
-	case r.est.Refused != "":
-		return r.est.Refused, ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
 	case !ok:
@@ -366,6 +417,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "no sandbox", ""
 	case slices.Contains(j.Excluded, m.ID):
 		return "its author excluded it", ""
+	case v.MinCPUCores > inv.LogicalCPUs:
+		return fmt.Sprintf("it needs at least %d cores", v.MinCPUCores), ""
 	}
 	// A pin or an allow-list holds, also for work that is deleted after it
 	// ran. Only a form made to leave its pin may, and no queue makes one yet.
@@ -536,6 +589,9 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 				run = float64(d.Shared)
 			}
 		}
+	}
+	if t := r.service(devs, g); t != nil {
+		run = float64(t.LowUS+t.HighUS) / 2 * float64(time.Microsecond)
 	}
 	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
 		run /= max(0.001, 1-loss)

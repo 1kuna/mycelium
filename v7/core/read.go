@@ -159,7 +159,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, q.cfg.Planner.Plan(snap))
+			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
@@ -696,19 +696,14 @@ func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	return v, err
 }
 
-// Standalone views share raw history so each caller gets its own decoded
-// values. Writers mark IDs under evmu and never wait for a scan.
+// Standalone views share finished jobs, which nobody may change. Writers
+// mark IDs under evmu and never wait for a scan.
 type retainedJobs struct {
 	dirty map[string]bool // under evmu, nil forces a fresh snapshot
 
 	mu     sync.Mutex
 	cutoff int64
-	rows   map[string]retainedRow
-}
-
-type retainedRow struct {
-	data   []byte
-	common *contract.SharedFiles // shared inputs the data only names
+	rows   map[string]*store.Job
 }
 
 func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
@@ -733,14 +728,16 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				j, err := tx.DecodeJob(data)
-				if err == nil {
-					cache.rows[id] = retainedRow{data, j.Common}
-				}
+				j := new(store.Job)
+				err := json.Unmarshal(data, j)
+				// Views read names, projects, classes and checkpoints, never a
+				// finished job's input files, which are most of its bytes.
+				j.Spec.Files = nil
+				cache.rows[id] = j
 				return err
 			}
 			if cache.rows == nil {
-				cache.rows = make(map[string]retainedRow)
+				cache.rows = make(map[string]*store.Job)
 				return tx.Scan(store.Jobs, where, []any{cutoff}, save)
 			}
 			for id := range dirty {
@@ -756,29 +753,14 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 			return err
 		}
 	}
-	var retainedBytes int
-	for id, row := range cache.rows {
-		var j store.Job
-		if err := json.Unmarshal(row.data, &j); err != nil {
-			cache.rows = nil
-			return err
-		}
-		if row.common != nil {
-			j.TakeInputs(store.SharedInputs{ID: j.Inputs, Files: row.common}, j.Spec.Files)
-		}
+	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		retainedBytes += len(row.data)
-		if err := visit(&j); err != nil {
+		if err := visit(j); err != nil {
 			return err
 		}
-	}
-	// Large manifests can dwarf the rest of a queue. Don't pin an
-	// arbitrarily large history in memory between reads.
-	if retainedBytes > 128<<20 {
-		cache.rows = nil
 	}
 	return nil
 }

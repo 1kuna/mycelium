@@ -48,12 +48,8 @@ func TestFanOutSharesInputs(t *testing.T) {
 	_, err := e.q.Cancel(e.ctx, first.FanOut.Children[1])
 	must(t, err)
 	e.reopen()
-	view, err := e.q.View(e.ctx)
-	must(t, err)
-	for _, j := range append(view.Jobs, e.job(first.FanOut.Children[1])) {
-		if j.ID == first.FanOut.Children[1] && !maps.Equal(j.Spec.Files, want[1]) {
-			t.Fatalf("a finished piece shows inputs %v, want %v", j.Spec.Files, want[1])
-		}
+	if got := e.job(first.FanOut.Children[1]).Spec.Files; !maps.Equal(got, want[1]) {
+		t.Fatalf("a finished piece shows inputs %v, want %v", got, want[1])
 	}
 	if got := e.stored(first.ID).Spec.Files; !maps.Equal(got, s.Files) {
 		t.Fatalf("parent inputs after restart: %v, want %v", got, s.Files)

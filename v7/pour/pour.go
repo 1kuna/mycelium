@@ -30,6 +30,15 @@ var trialTier = contract.BuildTier(true, "", "") + 1
 
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
+	p.pour()
+	p.move()
+	p.pause()
+	p.try()
+	return p.finish()
+}
+
+// pour gives every waiting job its place, or its reason to wait.
+func (p *pass) pour() {
 	p.relieve()
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
@@ -48,10 +57,6 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 		}
 		p.makeDo(tier)
 	}
-	p.move()
-	p.pause()
-	p.try()
-	return p.finish()
 }
 
 type pass struct {
@@ -73,12 +78,14 @@ type job struct {
 	v      *contract.JobView
 	tier   int
 	usage  float64
+	owed   bool // the room it is gathering is due, or was cleared for it
 	pos    int
 	routes []*route
 	usual  time.Duration // what this job takes wherever it has been measured
 	on     *hold         // its running attempt
 	start  *hold
 	placed bool          // this pass has dealt with it
+	aim    aim           // where it waits
 	hope   time.Duration // when it expects a result from where it waits, from now
 }
 
@@ -89,6 +96,7 @@ type typical struct {
 	run, ready time.Duration
 	beat       time.Duration // the shortest time anything can change: one check-in
 	ram        int64
+	large      int64              // what nearly every job stays under; zero when nothing says
 	card       map[string]int64   // GPU maker -> memory
 	slower     map[string]float64 // kind of rebuilt form -> its run time against the job's own form
 }
@@ -99,7 +107,8 @@ func newPass(s *contract.Snapshot) *pass {
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
-		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project]}
+		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project],
+			owed: v.Opening != nil && !v.Opening.By.After(s.Now)}
 		p.jobs[v.ID] = j
 		switch {
 		case v.State.Terminal():
@@ -124,9 +133,10 @@ func newPass(s *contract.Snapshot) *pass {
 }
 
 // compareRank is the order work gets room in. Class and priority come first,
+// then a job whose room is due, or what others gave up for it goes to waste,
 // then the project that has had the least, then the order inside a project.
 func compareRank(a, b *job) int {
-	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.usage, b.usage), strings.Compare(a.v.Project, b.v.Project),
+	return cmp.Or(cmp.Compare(a.tier, b.tier), falseFirst(!a.owed, !b.owed), cmp.Compare(a.usage, b.usage), strings.Compare(a.v.Project, b.v.Project),
 		cmp.Compare(b.v.Stage, a.v.Stage), compareDeadline(a.v.Deadline, b.v.Deadline), a.v.Queued.Compare(b.v.Queued), strings.Compare(a.v.ID, b.v.ID))
 }
 
@@ -152,7 +162,7 @@ func (p *pass) count(v *contract.JobView, n int) {
 // learnTypical takes the middle of what is measured across the queue.
 func (p *pass) learnTypical() {
 	var beats, runs, readies []time.Duration
-	var rams []int64
+	var rams, stated []int64
 	cards, slower := map[string][]int64{}, map[string][]float64{}
 	for i := range p.s.Machines {
 		beats = append(beats, p.s.Machines[i].Allowance)
@@ -171,6 +181,8 @@ func (p *pass) learnTypical() {
 			}
 			if measured(e.HostSource) {
 				ram = max(ram, clamp(e.PeakHost))
+			} else if e.HostSource == contract.MemoryDeclared {
+				stated = append(stated, clamp(e.PeakHost))
 			}
 			if measured(e.CardSource) && e.PeakCard > 0 && k.Variant < len(v.Variants) {
 				maker := v.Variants[k.Variant].Target.Platform
@@ -200,8 +212,11 @@ func (p *pass) learnTypical() {
 			cards[maker] = append(cards[maker], n)
 		}
 	}
-	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
+	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), large: nearlyAll(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
 	p.typical.run = max(p.typical.beat, middle(runs))
+	if len(rams) == 0 && len(stated) > 0 {
+		p.typical.large = slices.Max(stated)
+	}
 	for maker, ns := range cards {
 		p.typical.card[maker] = middle(ns)
 	}
@@ -237,6 +252,15 @@ func middle[T cmp.Ordered](xs []T) T {
 	}
 	slices.Sort(xs)
 	return xs[len(xs)/2]
+}
+
+// nearlyAll is the size nine in ten stay within.
+func nearlyAll(xs []int64) int64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	slices.Sort(xs)
+	return xs[(len(xs)*9-1)/10]
 }
 
 func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }

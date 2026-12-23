@@ -2467,7 +2467,7 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 	second.ID = "piece-2"
 	s := snapshot([]contract.MachineView{m}, first, second)
 	base := planChecked(t, s)
-	advice := ComparePorts(s, base)
+	advice := ComparePorts(s, New(), base)
 	if advice == nil {
 		t.Fatal("missing port comparison")
 	}
@@ -2483,14 +2483,14 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 	first.Class = "production"
 	peer := cardJob("peer", "xpu", 1, 1, 2, 8)
 	s = snapshot([]contract.MachineView{m}, first, peer)
-	got := strings.Join(ComparePorts(s, planChecked(t, s))(first.ID, nil), " ")
+	got := strings.Join(ComparePorts(s, New(), planChecked(t, s))(first.ID, nil), " ")
 	for _, want := range []string{"1 to 1 jobs starting together", "adds 1, displaces 0", "adds 0, displaces 1", "production parity"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %s in %s", want, got)
 		}
 	}
 	s.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
-	if got := strings.Join(ComparePorts(s, planChecked(t, s))(first.ID, nil), " "); got != "" {
+	if got := strings.Join(ComparePorts(s, New(), planChecked(t, s))(first.ID, nil), " "); got != "" {
 		t.Fatal(got)
 	}
 }
