@@ -1118,6 +1118,13 @@ func TestSupersededCompletionRetryWindow(t *testing.T) {
 
 func TestPartialDelivery(t *testing.T) {
 	t.Parallel()
+	for _, plain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) { testPartialDelivery(t, plain) })
+	}
+}
+
+func testPartialDelivery(t *testing.T, plain bool) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		old := t0.Add(-2 * RecordRetention)
@@ -1145,9 +1152,21 @@ func TestPartialDelivery(t *testing.T) {
 		return tx.PutJob(&store.Job{ID: "pending", Spec: fresh, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Notify: "done", Outputs: contract.FileManifest{"out": ref(2)}, Revision: 2})
 	})
 	must(t, err)
-	e, _, _ := migrateCommands(t, env)
-	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
-	m := readMember(t, env, e)
+	var m interface {
+		CompletionHeads(context.Context, time.Time) ([]contract.CompletionDelivery, time.Time, error)
+		RecordCompletionDelivery(context.Context, string, contract.WebhookOutcome) error
+		FailedCompletions(context.Context, time.Time) (contract.WebhookRetries, error)
+		View(context.Context) (contract.View, error)
+	} = env.q
+	if plain {
+		env.reopen()
+		m = env.q
+		must(t, env.q.PruneRecords(t.Context()))
+	} else {
+		e, _, _ := migrateCommands(t, env)
+		applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+		m = readMember(t, env, e)
+	}
 	var meter paged.ReadMeter
 	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 	must(t, err)
@@ -1161,7 +1180,9 @@ func TestPartialDelivery(t *testing.T) {
 		t.Fatalf("heads: %+v", heads)
 	}
 	for _, head := range heads {
-		must(t, m.RecordCompletionDelivery(t.Context(), head.Payload.JobID, contract.WebhookOutcome{Fence: head.Outcome.Fence, Error: "receiver_unreachable"}))
+		result := head.Outcome.AfterPost(t0, "", "receiver_unreachable", time.Time{})
+		result.Fence = head.Outcome.Fence
+		must(t, m.RecordCompletionDelivery(t.Context(), head.Payload.JobID, result))
 	}
 	causes, err := m.FailedCompletions(t.Context(), t0)
 	must(t, err)
