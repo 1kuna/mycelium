@@ -161,6 +161,14 @@ func TestWorkerKilledAtEveryStoredStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if os.Getenv("RUNTIME_TEST_SLICE") == "self" {
+		data, err := os.ReadFile("/proc/self/cgroup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RUNTIME_TEST_SLICE", strings.TrimPrefix(strings.TrimSpace(string(data)), "0::"))
+		runtime.New(runtime.Config{StateRoot: base, Slice: os.Getenv("RUNTIME_TEST_SLICE")}) // moves this process into a leaf
+	}
 	node, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(base, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
 	if err != nil {
 		t.Fatal(err)
