@@ -15,7 +15,7 @@ import (
 // digest of the stored bytes.
 type SharedInputs struct {
 	ID    string
-	Files contract.FileManifest
+	Files *contract.SharedFiles
 	data  []byte
 }
 
@@ -25,7 +25,7 @@ func ShareInputs(files contract.FileManifest) (SharedInputs, error) {
 		return SharedInputs{}, err
 	}
 	sum := sha256.Sum256(data)
-	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: files, data: data}, nil
+	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: &contract.SharedFiles{Files: files}, data: data}, nil
 }
 
 // manifests is not one of the keyed tables, because their positions are part
@@ -42,7 +42,7 @@ func (t *Tx) PutInputs(s SharedInputs) error {
 
 // inputs reads a manifest once per transaction, so jobs loaded together
 // share its map.
-func (t *Tx) inputs(id string) (contract.FileManifest, error) {
+func (t *Tx) inputs(id string) (*contract.SharedFiles, error) {
 	if m, ok := t.manifests[id]; ok {
 		return m, nil
 	}
@@ -50,12 +50,12 @@ func (t *Tx) inputs(id string) (contract.FileManifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: input manifest %s: %w", id, err)
 	}
-	var m contract.FileManifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	m := new(contract.SharedFiles)
+	if err := json.Unmarshal(data, &m.Files); err != nil {
 		return nil, err
 	}
 	if t.manifests == nil {
-		t.manifests = map[string]contract.FileManifest{}
+		t.manifests = map[string]*contract.SharedFiles{}
 	}
 	t.manifests[id] = m
 	return m, nil
@@ -98,9 +98,9 @@ func (t *Tx) decodeJob(data []byte) (*Job, error) {
 // TakeInputs gives a job the shared files and those only it has, which win
 // when both hold a name.
 func (j *Job) TakeInputs(s SharedInputs, own contract.FileManifest) {
-	j.Inputs, j.CommonInputs, j.OwnInputs, j.Spec.Files = s.ID, s.Files, own, s.Files
+	j.Inputs, j.Common, j.OwnInputs, j.Spec.Files = s.ID, s.Files, own, s.Files.Files
 	if len(own) > 0 {
-		j.Spec.Files = maps.Clone(s.Files)
+		j.Spec.Files = maps.Clone(s.Files.Files)
 		maps.Copy(j.Spec.Files, own)
 	}
 }

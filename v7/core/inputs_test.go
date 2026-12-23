@@ -3,10 +3,12 @@ package core
 import (
 	"database/sql"
 	"maps"
+	"reflect"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
 
 // A fan-out's common inputs are one row, whatever each piece adds or
@@ -149,5 +151,46 @@ func TestDemandIsSentWhenItChanges(t *testing.T) {
 	must(t, err)
 	if got := round().Needed; got != nil {
 		t.Fatalf("another job still needs the cancelled job's input: %v", got)
+	}
+}
+
+// Pricing a shared list once must give each piece what walking all its
+// files would.
+func TestSharedInputsPriceTheSame(t *testing.T) {
+	t.Parallel()
+	list := func(names ...string) contract.FileManifest {
+		m := contract.FileManifest{}
+		for _, name := range names {
+			m[name] = ref(len(name))
+		}
+		return m
+	}
+	shared, err := store.ShareInputs(list("a", "bb", "ccc"))
+	must(t, err)
+	for name, test := range map[string]struct {
+		own, upstream contract.FileManifest
+		spec          contract.Spec
+	}{
+		"nothing else":      {},
+		"own files":         {own: list("dddd", "x")}, // x has the content of a
+		"own file replaces": {own: contract.FileManifest{"a": ref(9)}},
+		"upstream files":    {own: list("dddd"), upstream: list("eeeee")},
+		"upstream replaces": {upstream: contract.FileManifest{"bb": ref(9)}},
+		"declared sizes": {own: list("dddd"), spec: contract.Spec{Disk: &contract.DiskNeeds{InputBytes: 1 << 40},
+			SharedInputs: map[string]contract.SharedInput{"s": {SHA256: ref(8).SHA256, SizeBytes: 5}}}},
+	} {
+		j := &store.Job{Spec: test.spec}
+		if test.upstream != nil {
+			j.Dependency = &contract.DependencyState{Files: test.upstream}
+		}
+		j.TakeInputs(shared, test.own)
+		walked := *j
+		walked.Common = nil
+		if got, want := mountedInputs(j), mountedInputs(&walked); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", name, got, want)
+		}
+	}
+	if want := list("a", "bb", "ccc"); !maps.Equal(shared.Files.Files, want) || len(shared.Files.Keys()) != 3 {
+		t.Fatalf("pricing changed the shared list: %v", shared.Files.Files)
 	}
 }

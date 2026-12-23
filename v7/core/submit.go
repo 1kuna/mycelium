@@ -499,10 +499,11 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.MemoryRecipe = sib, spec.MemoryRecipe()
 	jobs := []*store.Job{j}
-	common, own := splitFiles(spec.Files)
+	files, own := splitFiles(spec.Files)
+	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
 	for i := range j.Children {
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
-		child.TakeInputs(store.SharedInputs{Files: common}, own[child.Piece])
+		child.TakeInputs(common, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
 		jobs = append(jobs, child)
 	}
