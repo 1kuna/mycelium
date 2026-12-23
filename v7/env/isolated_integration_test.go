@@ -510,7 +510,7 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(leftoverRetry + time.Second)
-	if err := os.WriteFile(filepath.Join(volume, "file"), []byte("x"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("a canceled build aborted the disk of the build after it: %v", err)
 	}
 }
