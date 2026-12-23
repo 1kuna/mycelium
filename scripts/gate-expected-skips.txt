@@ -2,6 +2,7 @@
 any TestPlannerReplay a private copy of a queue projection
 any TestIndexedCheckinLoad a deliberate load measurement
 darwin TestCandidate a release binary and a spare Mac
+darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
