@@ -99,7 +99,7 @@ func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 		}
 	}
 	// Recover the two independent limits before the minimum: sampled free
-	// minus reserve/holds, and the owner-adjusted ceiling minus commitments.
+	// minus reserve/holds, and the ceiling minus commitments.
 	raw := clampBytes(ram.FreeBytes) - clampBytes(ram.AdmissionReserve())
 	committed := clampBytes(m.v.BuildRAM)
 	held := committed
@@ -108,29 +108,20 @@ func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 		held += h.ramHold
 	}
 	raw -= held
-	peakDrop := max(0, need-(pl.ceil-committed))
-	delta := max(0, need-raw, peakDrop)
+	delta := max(0, need-raw)
 	if ram.AtReserve() || ram.InteractiveReserveBytes > 0 && ram.FreeBytes <= ram.InteractiveReserveBytes {
 		delta = max(delta, clampBytes(ram.AdmissionReserve())-clampBytes(ram.FreeBytes)+1)
 	}
 	if delta == 0 && !ram.Pressure || uint64(delta) > ram.CapacityBytes-min(ram.CapacityBytes, ram.FreeBytes) {
 		return
 	}
-	ceil := clampBytes(ram.AdmissionCapacity())
-	after := min(ceil, pl.ceil+delta)
 	on := *m
 	on.block = nil
 	on.pools = maps.Clone(m.pools)
-	on.pools["ram"] = &pool{ceil: after, slack: min(raw+delta, after-committed)}
+	on.pools["ram"] = &pool{ceil: pl.ceil, slack: min(raw+delta, pl.ceil-committed)}
 	action := ""
 	if ram.Pressure {
 		action = "clear OS memory pressure"
-	}
-	if peakDrop > 0 {
-		if action != "" {
-			action += " and "
-		}
-		action += "keep owner memory use lower until the recorded peak falls"
 	}
 	p.testCapacityRoute(j, vi, m, &on, contract.CapacityMemory, action, uint64(delta))
 }

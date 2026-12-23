@@ -195,7 +195,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	most, could := clamp(m.v.Inventory.RAMBytes), clamp(m.v.Inventory.RAMBytes)
 	if ram != nil {
 		most = ram.cap
-		if could = most + ram.owner; m.empty > 0 { // the owner's own programs take part of it now
+		if could = most; m.empty > 0 { // the owner's own programs take part of it now
 			most = min(most, m.empty)
 		}
 	}

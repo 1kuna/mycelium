@@ -267,14 +267,13 @@ type Pool struct {
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
-	Name            string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes   uint64 `json:"capacity_bytes"`
-	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
-	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
-	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
-	Pressure        bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
-	OSWarning       bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
-	LegacyDiscount  bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
+	Name           string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes  uint64 `json:"capacity_bytes"`
+	FreeBytes      uint64 `json:"free_bytes"`           // raw available memory
+	ReserveBytes   uint64 `json:"reserve_bytes"`        // ruled RAM reserve
+	Pressure       bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning      bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	LegacyDiscount bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -355,22 +354,13 @@ func (p Pool) Stalled() bool {
 	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
 }
 
-// AdmissionCapacity is the hardware and owner limit before live usage.
-func (p Pool) AdmissionCapacity() uint64 {
-	return p.limit(p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve()))
-}
-
-func (p Pool) limit(bytes uint64) uint64 {
-	if p.SliceBytes > 0 {
-		return min(bytes, p.SliceBytes)
-	}
-	return bytes
-}
-
-// Ceiling is the absolute admission ceiling before this fleet's commitments.
+// Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
 func (p Pool) Ceiling() uint64 {
-	afterReserve := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
-	return p.limit(afterReserve - min(afterReserve, p.OwnersPeakBytes))
+	most := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
+	if p.SliceBytes > 0 {
+		return min(most, p.SliceBytes)
+	}
+	return most
 }
 
 // MemoryCharge is R1's commitment and its portion not already reflected in
