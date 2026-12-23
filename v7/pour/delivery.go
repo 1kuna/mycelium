@@ -36,31 +36,44 @@ func (d *delivery) ReservePeer(st contract.Start) {
 	}
 }
 
-// Check charges st if it still fits, and otherwise says what it lacks.
+// Check charges st if it still fits, and otherwise says what it lacks. The
+// sizes and cards are the grant's own: nothing is sized again here, because a
+// second opinion from less evidence would refuse the same grant for ever.
 func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	p, m, j := d.p, d.m, d.p.jobs[st.Job]
-	r := p.route(j, st.Variant, m)
-	switch {
-	case r.never != "":
+	r, lane, pending := p.facts(j, st.Variant, m)
+	if r.never != "" {
 		return r.never, false
-	case r.block != nil:
-		return r.block.Code, r.block.Code == contract.ReasonDiskHeadroom
+	}
+	pin := j.v.PinDevice
+	if leavesPin(r.v) {
+		pin = ""
+	}
+	r.ram, r.cores, r.width, r.whole = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole
+	for _, c := range m.cards {
+		if slices.Contains(st.Devices, c.d.ID) && lane.DeviceFor(*r.v, *c.d, pin) {
+			r.cards = append(r.cards, c)
+			if n, ok := st.WholePeaks[c.d.ID]; ok {
+				r.card = max(r.card, clamp(n))
+			} else if !st.Whole {
+				r.card = max(r.card, clamp(st.Expected[c.d.ID]))
+			}
+		}
+	}
+	least, leastCard := leastMemory(r.v, lane.Kind.MemoryLayout == "unified")
+	switch {
+	case len(r.cards) != r.width:
+		return "its GPU is gone", false
+	case !r.allows(st.Devices):
+		return contract.CauseQualificationFailed, false
+	case r.ram < least || r.cores < min(float64(r.v.MinCPUCores), m.cores) || leastCard > 0 && r.card > 1 && r.card*int64(r.width) < leastCard:
+		return "less than its author says it needs", false // granted before that was read
+	}
+	if b := p.blocked(r, lane, pending); b != nil {
+		return b.Code, b.Code == contract.ReasonDiskHeadroom
 	}
 	if limit := p.limit(j.v); limit != "" {
 		return limit, false
-	}
-	// The grant's own sizes count, not what would be guessed for it now.
-	r.ram, r.cores, r.width, r.whole, r.rest, r.guessed, r.squeezed = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole, false, false, false
-	r.cards = slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool { return !slices.Contains(st.Devices, c.d.ID) })
-	if len(r.cards) != r.width {
-		return "its GPU is gone", false
-	}
-	for _, c := range r.cards {
-		if n, ok := st.WholePeaks[c.d.ID]; ok {
-			r.card = max(r.card, clamp(n))
-		} else if !st.Whole {
-			r.card = max(r.card, clamp(st.Expected[c.d.ID]))
-		}
 	}
 	switch {
 	case m.tight:
@@ -84,6 +97,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 func (m *machine) holdsBeside(r *route) bool {
 	free := *m
 	free.idle = free.cores * float64(len(m.holds)+2)
+	free.agreed = true
 	free.v = &contract.MachineView{Inventory: m.v.Inventory}
 	_, ok := free.fit(r, nil)
 	return ok
