@@ -1169,6 +1169,7 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 		stuck := mode == "stuck"
 		h := newHarness(t)
 		w := h.w
+		w.cfg.Node.SetupPermits = 4
 		entered, release := make(chan struct{}, 3), make(chan struct{})
 		w.cfg.Envs = stalledEnvs{entered: entered}
 		if stuck {
