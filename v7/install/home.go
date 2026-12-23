@@ -25,9 +25,14 @@ const (
 
 func homePath(identity string) string { return filepath.Join(filepath.Dir(identity), "home") }
 
-// custody names the identity file itself: its disk, folder, inode and time of
-// creation. A copy has another.
+// custody names the identity file itself: its key, disk, folder, inode and
+// time of creation. A copy has another file, and one copied over a file that
+// was there has another key.
 func custody(identity string) (string, error) {
+	_, pin, err := LoadIdentity(identity)
+	if err != nil {
+		return "", err
+	}
 	root, err := os.OpenRoot(filepath.Dir(identity))
 	if err != nil {
 		return "", err
@@ -38,7 +43,8 @@ func custody(identity string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return memberfs.Custody(root, "queue", name, info)
+	is, err := memberfs.Custody(root, "queue", name, info)
+	return pin + " " + is, err
 }
 
 func homeOf(identity string) (home, error) {

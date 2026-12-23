@@ -80,12 +80,7 @@ func (f *follower) look(at string) {
 		found := ""
 		if !f.probe(ctx, "https://"+at) {
 			if origins, err := discover(ctx); err == nil {
-				for origin := range origins {
-					if f.original(ctx, origin) {
-						found = origin
-						break
-					}
-				}
+				found = f.first(ctx, origins)
 			}
 		}
 		// A queue that only restarted keeps its address, even if it announced
@@ -103,6 +98,28 @@ func (f *follower) look(at string) {
 			f.moved(found)
 		}
 	}()
+}
+
+// first asks every origin at once: many a hub announces has no way to it.
+func (f *follower) first(ctx context.Context, origins <-chan string) string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	found, asked := make(chan string, 1), sync.WaitGroup{}
+	go func() {
+		for origin := range origins {
+			asked.Go(func() {
+				if f.original(ctx, origin) {
+					select {
+					case found <- origin:
+					default:
+					}
+				}
+			})
+		}
+		asked.Wait()
+		close(found)
+	}()
+	return <-found
 }
 
 func isQueueAt(ctx context.Context, origin, pin string) bool {

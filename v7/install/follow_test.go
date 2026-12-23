@@ -31,6 +31,20 @@ func TestFollowQueueToItsNewAddress(t *testing.T) {
 	if copyPin != pin || !IsCopy(rehearsal) || IsCopy(identity) {
 		t.Fatal("the copy isn't told apart from the hub")
 	}
+	// A copy made over another hub's files keeps that hub's file, not its key.
+	over := IdentityPath(t.TempDir())
+	if _, err := newIdentity(over); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim(over); err != nil || !IsOriginal(over) {
+		t.Fatalf("a new hub isn't the original: %v", err)
+	}
+	if out, err := exec.Command("cp", "-p", identity, over).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if IsOriginal(over) {
+		t.Fatal("a copy over another hub's files passes for the original")
+	}
 	old := discover
 	t.Cleanup(func() { discover = old })
 	var hubIsBack atomic.Bool
@@ -163,5 +177,27 @@ func TestFollowQueueKeepsAnAddressThatAnswersAgain(t *testing.T) {
 		f.mu.Lock()
 		looking = f.looking
 		f.mu.Unlock()
+	}
+}
+
+// Addresses with no way to them don't use up the time for the one that works.
+func TestSearchAsksEveryAddressAtOnce(t *testing.T) {
+	origins := make(chan string, 9)
+	for range 8 {
+		origins <- "https://nowhere"
+	}
+	origins <- "https://hub"
+	close(origins)
+	f := &follower{original: func(ctx context.Context, origin string) bool {
+		if origin != "https://hub" {
+			<-ctx.Done()
+			return false
+		}
+		return true
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if got := f.first(ctx, origins); got != "https://hub" {
+		t.Fatalf("found %q", got)
 	}
 }
