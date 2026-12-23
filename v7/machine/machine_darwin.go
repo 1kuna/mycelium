@@ -375,25 +375,6 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
 			return err
 		}},
-		{Name: "no search or photo analysis", Check: func(ctx context.Context) error {
-			out, err := run(ctx, "/bin/launchctl", "print-disabled", "gui/"+m.uid)
-			if err != nil {
-				return err
-			}
-			for _, id := range analysis {
-				if !strings.Contains(out, `"`+id+`" => disabled`) {
-					return errors.New(id + " is on")
-				}
-			}
-			return nil
-		}, Repair: func(ctx context.Context) error {
-			for _, id := range analysis {
-				if _, err := run(ctx, "/bin/launchctl", "disable", "gui/"+m.uid+"/"+id); err != nil {
-					return err
-				}
-			}
-			return nil
-		}},
 		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: privacy},
 		{Name: "worker service", Check: func(ctx context.Context) error {
 			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
@@ -425,12 +406,6 @@ func (m *mac) items(ctx context.Context) []Item {
 	}
 	return list
 }
-
-// analysis lists the Apple services that spend real time studying a user's
-// files and photos. macOS won't stop a running one, so turning them off
-// takes effect at the next start, which is soon enough.
-var analysis = []string{"com.apple.corespotlightd", "com.apple.spotlightknowledged", "com.apple.spotlightknowledged.importer",
-	"com.apple.spotlightknowledged.updater", "com.apple.mediaanalysisd", "com.apple.photoanalysisd"}
 
 func jobAccounts(context.Context) error {
 	for _, path := range []string{support + "/job-pool", support + "/job-leases", support + "/job-scheduler-policy"} {
@@ -844,9 +819,6 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
 	do("/usr/bin/mdutil", "-a", "-i", "on")
-	for _, id := range analysis {
-		do("/bin/launchctl", "enable", "gui/"+m.uid+"/"+id)
-	}
 	for _, path := range []string{loginSecret, localNetwork, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
