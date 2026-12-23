@@ -650,6 +650,18 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 
 func (l *live) shareWorker(name string) {
 	l.t.Helper()
+	// A bound worker may not have sent the reading a shared profile needs.
+	l.eventually(name+" reports its memory", func() bool {
+		v, err := l.node.Queue.View(l.ctx)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		return slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
+			return m.ID == name && !m.Sample.MemoryStale && slices.ContainsFunc(m.Sample.Pools, func(p contract.Pool) bool {
+				return p.Name == "ram" && p.Ceiling() > 0
+			})
+		})
+	})
 	for _, request := range []contract.HostOff{
 		{Machine: name, Off: true},
 		{Machine: name, Action: "profile", InteractiveReserveGB: 1},

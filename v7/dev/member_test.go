@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/install"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
@@ -98,7 +99,7 @@ func TestMemberForwardsUploadAdmission(t *testing.T) {
 func TestInstalledQueueMembers(t *testing.T) {
 	const release = "v7.2.0"
 	workers := buildReleaseWorkers(t, release)
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
