@@ -1012,7 +1012,12 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return slices.Contains(c.PreparationLogs, l) })
+	if sent := c.PreparationLog; sent != nil {
+		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
+		if len(w.prepLogs) > 0 {
+			w.poke()
+		}
+	}
 	for key, r := range c.Environments {
 		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
 			delete(w.prepReports, key)
@@ -1663,7 +1668,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
 	w.diskAt, w.diskBytes = s.At, s.DiskBytes
-	if p := w.newestPreparation(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
 		// Ordinary installers can outgrow their estimate. Isolated installers
@@ -1876,7 +1881,19 @@ func (w *worker) checkin() contract.Checkin {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
 	}
-	c.PreparationLogs = append(c.PreparationLogs, w.prepLogs...)
+	// A check-in carries one build's log. The queue settles a failure on its
+	// first report, so another failure waits for the round with its own log.
+	for i, l := range w.prepLogs {
+		if i == 0 {
+			c.PreparationLog = &l
+			continue
+		}
+		for key, r := range c.Environments {
+			if r.PrepareID == l.PrepareID {
+				c.Environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}
+			}
+		}
+	}
 	for _, prep := range w.preparations {
 		// An installer publishes the cache marker before returning to
 		// this lock. Keep its final receipt and readiness in one round.

@@ -106,6 +106,7 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 
 // Count custody, including pre-start records recovered before the first
 // check-in. A canceled setup holds its slot until its installer exits.
+// Builds yield to starts, so they take only the permits starts leave.
 func (w *worker) setupFreeLocked() int {
 	return w.setupLimitLocked() - w.setupUsedLocked()
 }
@@ -117,7 +118,7 @@ func (w *worker) setupUsedLocked() int {
 			used++
 		}
 	}
-	return used + len(w.preparations)
+	return used
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -135,7 +136,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= len(w.preparations) || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -447,12 +448,12 @@ func (w *worker) buildCPUs(now time.Time) (cores float64) {
 }
 
 // checkPreparations has a build give up its room when resources get tight,
-// the newest first because it loses least. The next one stops only if a
-// reading after the first has exited still shows too little. The caller holds
-// w.mu.
+// the least urgent first and the newest among equals, because it loses least.
+// The next one stops only if a reading after the first has exited still shows
+// too little. The caller holds w.mu.
 func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
-	p := w.newestPreparation(func(*preparation) bool { return true })
+	p := w.firstToYield(func(*preparation) bool { return true })
 	if p == nil || i < 0 || s.At.Before(w.buildStopped) {
 		return
 	}
@@ -472,14 +473,14 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	}
 }
 
-// newestPreparation is the latest build to start, among those that match and
-// have not been told to stop. The caller holds w.mu.
-func (w *worker) newestPreparation(match func(*preparation) bool) *preparation {
-	var newest *preparation
+// firstToYield is the least urgent build, and the newest among equals, of
+// those that match and have not been told to stop. The caller holds w.mu.
+func (w *worker) firstToYield(match func(*preparation) bool) *preparation {
+	var first *preparation
 	for _, p := range w.preparations {
-		if p.ctx.Err() == nil && match(p) && (newest == nil || cmp.Or(p.started.Compare(newest.started), cmp.Compare(p.key, newest.key)) > 0) {
-			newest = p
+		if p.ctx.Err() == nil && match(p) && (first == nil || cmp.Or(cmp.Compare(first.diskWeight, p.diskWeight), p.started.Compare(first.started), cmp.Compare(p.key, first.key)) > 0) {
+			first = p
 		}
 	}
-	return newest
+	return first
 }

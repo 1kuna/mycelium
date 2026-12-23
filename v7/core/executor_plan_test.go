@@ -1458,7 +1458,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryDisk: &full, PrepareID: offer.PrepareID,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
 				DetailCode: contract.BuildDiagnosticDiskLimit, Reason: "installer ran out of disk space"}}}
-		c.PreparationLogs = []contract.PreparationLog{{PrepareID: offer.PrepareID, Tail: "installer tail"}}
+		c.PreparationLog = &contract.PreparationLog{PrepareID: offer.PrepareID, Tail: "installer tail"}
 		check()
 		if got := job(jobs[0]); got.Losses != 0 {
 			t.Fatalf("the check-in charged a waiting job: %+v", got.Job)
@@ -1511,7 +1511,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 			}
 		}
 		const lock = contract.BuildDiagnosticLockVersion
-		c.PreparationLogs = nil
+		c.PreparationLog = nil
 		c.Environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: next.PrepareID,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
 				DetailCode: lock, Reason: contract.BuildDiagnosticReason(lock), BuildRepair: true}}

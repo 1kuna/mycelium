@@ -685,7 +685,15 @@ func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
 	first := r.IsolatedStagingBytes(0)
-	for _, fits := range []bool{true, false} {
+	for _, tc := range []struct {
+		name  string
+		sweep contract.Sweeper
+		next  uint64 // what the next build reserves, or 0 when this one finishes
+	}{
+		{"fits", files.NewSweeper(4 * first), 0},
+		{"no room to grow", files.NewSweeper(2 * first), 4 * first},
+		{"disk fills during the resize", &filledSweeper{Sweeper: files.NewSweeper(4 * first)}, 2 * first},
+	} {
 		var steps int
 		fill := stagingFillRunner(first * 3 / 2)
 		runner := &stepRunner{}
@@ -702,13 +710,9 @@ func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 			runner.fail = fill.fail
 			return err
 		}
-		lent := 2 * first
-		if fits {
-			lent = 4 * first
-		}
-		c := newCacheAt(t.TempDir(), files.NewSweeper(lent), runner, contract.SystemClock{})
+		c := newCacheAt(t.TempDir(), tc.sweep, runner, contract.SystemClock{})
 		act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r})
-		if fits {
+		if tc.next == 0 {
 			if err != nil || steps != 2 {
 				t.Fatalf("the build did not finish in a larger volume: %d steps, %v", steps, err)
 			}
@@ -717,12 +721,33 @@ func TestIsolatedBuildGrowsAfterEachOverflow(t *testing.T) {
 		}
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
-			t.Fatalf("full staging did not request a larger reservation: %v", err)
+			t.Fatalf("%s: full staging did not request a larger reservation: %v", tc.name, err)
 		}
-		if got := c.measuredBytes(r.Key); steps != 1 || got != 4*first {
-			t.Fatalf("after %d steps the next build reserves %d staging bytes, want %d", steps, got, 4*first)
+		if got := c.measuredBytes(r.Key); steps != 1 || got != tc.next {
+			t.Fatalf("%s: after %d steps the next build reserves %d staging bytes, want %d", tc.name, steps, got, tc.next)
 		}
 	}
+}
+
+// filledSweeper's disk fills up after each volume is made.
+type filledSweeper struct{ contract.Sweeper }
+
+func (s *filledSweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
+	hold, err := s.Sweeper.Reserve(ctx, writes...)
+	return &filledReservation{DiskReservation: hold}, err
+}
+
+type filledReservation struct {
+	contract.DiskReservation
+	made bool
+}
+
+func (r *filledReservation) Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error) {
+	if r.made {
+		return false, syscall.ENOSPC
+	}
+	r.made = true
+	return r.DiskReservation.Allocate(path, bytes, allocate)
 }
 
 func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {

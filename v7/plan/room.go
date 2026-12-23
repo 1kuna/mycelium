@@ -220,7 +220,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
 	m.builds = mv.ActiveBuilds()
-	m.setupFree = contract.SetupLimit(mv.SetupPermits) - len(m.builds)
+	m.setupFree = contract.SetupLimit(mv.SetupPermits)
 	if mv.BuildRAM > 0 {
 		m.setupFree-- // a canceled installer keeps its permit until it exits
 	}

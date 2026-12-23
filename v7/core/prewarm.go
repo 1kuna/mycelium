@@ -117,10 +117,8 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
 	}
-	for _, output := range c.PreparationLogs {
-		if output.PrepareID == p.ID {
-			fault.Log += output.Tail + "\n"
-		}
+	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
 	updated.Fault = fault

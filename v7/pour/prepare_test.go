@@ -35,3 +35,69 @@ func TestEnvironmentsBuildBesideEachOther(t *testing.T) {
 		}
 	}
 }
+
+// Setups once held every permit, so a ready job waited for one to finish.
+func TestReadyJobsStartBesideSetups(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm, m.SetupPermits = true, 2
+	m.Environments = map[string]contract.EnvironmentPreparation{"one": {State: contract.EnvironmentBuilding}, "two": {State: contract.EnvironmentBuilding}}
+	w := newWorld(m)
+	next := onGPU(work("next", time.Minute, 1, 2, "linux"), "cuda", 1)
+	next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "three", StagingEstimate: gb}
+	w.submit(next, work("ready-1", time.Minute, 1, 2, "linux"), work("ready-2", time.Minute, 1, 2, "linux"), work("ready-3", time.Minute, 1, 2, "linux"))
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 2 || len(p.Builds["a"]) != 0 {
+		t.Fatalf("%d starts and builds %v in 2 permits", len(p.Starts), p.Builds["a"])
+	}
+}
+
+// Another machine begins the same setup only when the one that has it under
+// way is blocked by a person, not until its next report.
+func TestJobWaitsForItsSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(*contract.MachineView)
+		waits bool
+	}{
+		{"late report", func(m *contract.MachineView) { m.Fresh = false }, true},
+		{"lending off", func(m *contract.MachineView) { m.Lending, m.Inventory.Chassis = false, "laptop" }, false},
+		{"unverified ledger", func(m *contract.MachineView) { m.CustodyIncomplete = true }, false},
+	} {
+		a, b := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24)), box("b", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+		a.Prewarm, b.Prewarm = true, true
+		a.Environments = map[string]contract.EnvironmentPreparation{"e": {State: contract.EnvironmentBuilding}}
+		tc.block(&a)
+		w := newWorld(a, b)
+		j := onGPU(work("j", time.Minute, 1, 2, "linux"), "cuda", 1)
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "e", StagingEstimate: gb}
+		w.submit(j)
+		p := New().Plan(w.snapshot())
+		if waits := p.Environments["j"].Machine == "a" && p.Build("b", "e") == nil; waits != tc.waits {
+			t.Errorf("%s: waits %v, builds on b %v", tc.name, p.Environments["j"], p.Build("b", "e"))
+		}
+	}
+}
+
+// A copy can start only where there is room for it, so it waits for that
+// machine to build rather than have its environment built on a full one.
+func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
+	open, full := box("open", 8, 64, "linux", gpu("cuda:0", "cuda", 24)), box("full", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	open.Prewarm, full.Prewarm = true, true
+	w := newWorld(open, full)
+	busy := onGPU(work("busy", time.Hour, 1, 60, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy", Attempt: 1}, Machine: "full", StartedAt: t0, Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 60 * gb, "cuda:0": 20 * gb}}
+	copied := onGPU(work("copy", time.Minute, 1, 16, "linux"), "cuda", 20)
+	copied.v.Replica = true
+	copied.v.Variants[0].FirstRunHost, copied.v.Variants[0].FirstRunDevice = 16*gb, 20*gb
+	copied.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image", StagingEstimate: gb}
+	w.submit(busy, copied)
+	s := w.snapshot()
+	stopped := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "why it stopped", RetryRAM: &contract.BuildRAMWait{At: s.Machines[0].Sample.At, Room: 1 << 40}}
+	s.Machines[0].Environments = map[string]contract.EnvironmentPreparation{"image": stopped}
+	if p := New().Plan(s); len(p.Builds) != 0 || p.Environments["copy"].Machine != "open" || p.Environments["copy"].Detail != stopped.Detail {
+		t.Fatalf("while the setup waits: %+v, builds %v", p.Environments["copy"], p.Builds)
+	}
+	s.Machines[0].Environments = nil
+	if p := New().Plan(s); p.Build("open", "image") == nil || p.Build("full", "image") != nil {
+		t.Fatalf("builds %v", p.Builds)
+	}
+}

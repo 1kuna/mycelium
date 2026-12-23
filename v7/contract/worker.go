@@ -77,7 +77,7 @@ type Checkin struct {
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
-	PreparationLogs    []PreparationLog                  `json:"preparation_logs,omitempty"`    // private to each receipt's job logs, never a planner input
+	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // one failed build's output, private to its receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
 }
 
@@ -113,18 +113,18 @@ func VersionOf(data []byte) WorkerVersion {
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
 // can use it only through a check-in from the same machine and ledger.
 type WorkerEvidence struct {
-	StagingRoot     *WorkerVersion                    `json:"staging_root,omitempty"`
-	Machine         string                            `json:"machine"`
-	Session         string                            `json:"session"`
-	Ledger          string                            `json:"ledger"`
-	Inventory       *Inventory                        `json:"inventory,omitempty"`
-	Ready           []string                          `json:"ready,omitempty"`
-	Cached          []string                          `json:"cached,omitempty"`
-	Attempts        []AttemptReport                   `json:"attempts"`
-	LegacyReleases  []LegacyRelease                   `json:"legacy_releases,omitempty"`
-	Environments    map[string]EnvironmentPreparation `json:"environments,omitempty"`
-	PreparationLogs []PreparationLog                  `json:"preparation_logs,omitempty"`
-	BuildStaging    map[string]uint64                 `json:"build_staging"`
+	StagingRoot    *WorkerVersion                    `json:"staging_root,omitempty"`
+	Machine        string                            `json:"machine"`
+	Session        string                            `json:"session"`
+	Ledger         string                            `json:"ledger"`
+	Inventory      *Inventory                        `json:"inventory,omitempty"`
+	Ready          []string                          `json:"ready,omitempty"`
+	Cached         []string                          `json:"cached,omitempty"`
+	Attempts       []AttemptReport                   `json:"attempts"`
+	LegacyReleases []LegacyRelease                   `json:"legacy_releases,omitempty"`
+	Environments   map[string]EnvironmentPreparation `json:"environments,omitempty"`
+	PreparationLog *PreparationLog                   `json:"preparation_log,omitempty"`
+	BuildStaging   map[string]uint64                 `json:"build_staging"`
 }
 
 // BuildTime indexes the lexically ordered environment keys of the
@@ -147,7 +147,7 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 	bulk := WorkerEvidence{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger,
 		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: slices.Clone(c.Attempts),
 		LegacyReleases: c.LegacyReleases, Environments: maps.Clone(c.Environments),
-		PreparationLogs: c.PreparationLogs, BuildStaging: c.BuildStaging}
+		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
 	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
 		env := bulk.Environments[key]
 		// A completed build's time is immutable. It belongs with the
@@ -165,7 +165,7 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 		}
 	}
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
-	c.Environments, c.PreparationLogs, c.BuildStaging = nil, nil, nil
+	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
 	return bulk
 }
 
@@ -181,7 +181,7 @@ func (c *Checkin) CarryEvidence(prev Checkin) {
 
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
-		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLogs != nil || c.BuildStaging != nil {
+		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
 		return errors.New("worker: conflicting evidence")
 	}
 	if len(c.BuildTimes) != 0 {
@@ -215,7 +215,7 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	}
 	c.BuildTimes, c.Progress = nil, nil
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = b.Inventory, b.Ready, b.Cached, b.Attempts, b.LegacyReleases
-	c.Environments, c.PreparationLogs, c.BuildStaging = b.Environments, b.PreparationLogs, b.BuildStaging
+	c.Environments, c.PreparationLog, c.BuildStaging = b.Environments, b.PreparationLog, b.BuildStaging
 	return nil
 }
 

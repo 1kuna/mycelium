@@ -347,7 +347,7 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
-func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
+func TestSetupPermitsIncludeOffers(t *testing.T) {
 	m := node("a", 16, 64, card{"cuda:0", "cuda", 24})
 	m.Prewarm = true
 	cold := cardJob("cold", "cuda", 1, 1, 1, 1)
@@ -358,8 +358,8 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 		jobs = append(jobs, cpuJob(id, 1, 1))
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if buildOn(p, m.ID) == nil || len(p.Starts) != 1 {
-		t.Fatalf("default should allow prewarm and one start: %+v", p)
+	if buildOn(p, m.ID) == nil || len(p.Starts) != 2 {
+		t.Fatalf("default should allow two starts beside a build: %+v", p)
 	}
 	m.SetupPermits = 0
 	m.Sample.Pools[0].FreeBytes = gb
@@ -384,18 +384,13 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	}
 	m.Running[0].Launching = false
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if len(p.Starts) != 0 || buildOn(p, m.ID) == nil {
+	if len(p.Starts) != 1 || buildOn(p, m.ID) == nil {
 		t.Fatalf("running job held setup: %+v", p)
 	}
 	m.Preparing = map[string]uint64{"offered": 0}
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
-	if len(p.Starts) != 0 {
-		t.Fatalf("outstanding recipe lost its permit: %+v", p.Starts)
-	}
-	m.Preparing = nil
-	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
 	if len(p.Starts) != 1 {
-		t.Fatalf("released recipe still holding permit: %+v", p.Starts)
+		t.Fatalf("an offered build took a ready job's permit: %+v", p.Starts)
 	}
 }
 
@@ -2733,6 +2728,14 @@ func TestEnvironmentsBuildBesideEachOther(t *testing.T) {
 	if got := keys(); !slices.Equal(got, []string{"one1", "two2"}) {
 		t.Fatalf("builds on two free cores: %v", got)
 	}
+	// Builds take the permits starts leave, never one a ready job needs.
+	m.Sample.FreeCPUs, m.SetupPermits = 8, 2
+	m.Environments = map[string]contract.EnvironmentPreparation{"one": {State: contract.EnvironmentBuilding}, "two": {State: contract.EnvironmentBuilding}}
+	jobs = append(jobs, cpuJob("ready-1", 1, 1), cpuJob("ready-2", 1, 1))
+	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if startOf(p, "ready-1") == nil || startOf(p, "ready-2") == nil || p.Build(m.ID, "three") != nil {
+		t.Fatalf("starts %+v and builds %v in 2 permits", p.Starts, p.Builds[m.ID])
+	}
 }
 
 // A waiting copy's environment was built twice: when the build on the machine
@@ -2759,6 +2762,14 @@ func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{open, full}, j))
 	if e := p.Environments[j.ID]; len(p.Builds) != 0 || e.Machine != open.ID || e.State != contract.EnvironmentBuilding {
 		t.Fatalf("while a report is due: %+v, %+v", e, p.Builds)
+	}
+	// Its owner taking it back is: nobody knows when that ends.
+	lent := open
+	lent.Lending, lent.Inventory.Chassis, lent.Sample.MemoryStale = false, "laptop", false
+	other := node("other", 8, 64, card{"cuda:0", "cuda", 24})
+	other.Prewarm = true
+	if p := planChecked(t, snapshot([]contract.MachineView{lent, other}, j)); buildOn(p, other.ID) == nil {
+		t.Fatalf("waited for a machine that is not lent: %+v", p.Environments[j.ID])
 	}
 	open.Environments, open.Sample.MemoryStale = nil, false
 	if p := planChecked(t, snapshot([]contract.MachineView{open, full}, j)); buildOn(p, open.ID) == nil || buildOn(p, full.ID) != nil {

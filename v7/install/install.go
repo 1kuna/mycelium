@@ -204,7 +204,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
 			f.StringVar(&n.StorageDisk, "storage-disk", n.StorageDisk, "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
 			f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", n.StorageDiskGB, "how much of the storage disk to lend, in GB")
-			f.IntVar(&n.SetupPermits, "setup-permits", n.SetupPermits, "maximum concurrent staging, installs and background builds (default: automatic)")
+			f.IntVar(&n.SetupPermits, "setup-permits", n.SetupPermits, "maximum concurrent staging and installs; background builds use what these leave (default: automatic)")
 			f.Float64Var(&n.SliceCores, "slice-cores", n.SliceCores, "interactive host: the CPU cores it lends")
 			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
 			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")

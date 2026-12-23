@@ -98,7 +98,6 @@ func (p *pass) admitPreparation(m *machine, key string, bytes uint64, replaces s
 	if !slices.Contains(m.builds, key) {
 		m.builds = append(slices.Clip(m.builds), key)
 		if replaces == "" {
-			m.setupFree--
 			m.cpu--
 		}
 		switch {
@@ -107,7 +106,7 @@ func (p *pass) admitPreparation(m *machine, key string, bytes uint64, replaces s
 		case !m.builderRoom(key):
 			deficit = "waiting for builder memory"
 		case replaces != "":
-		case m.setupFree < 0:
+		case m.setupFree < len(m.builds): // a start never waits for a build's permit
 			deficit = setupDeficit
 		case m.v.Sample.FreeCPUs < 1 || m.cpu < 0:
 			deficit = "waiting for a builder core"

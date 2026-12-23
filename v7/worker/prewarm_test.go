@@ -287,8 +287,8 @@ func TestPreparationCallerDeadlineDoesNotReportBuildFailure(t *testing.T) {
 	w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key}, 1)
 	// The build is retried and says why it stopped. It is no verdict on the recipe.
 	c := w.checkin()
-	if r := c.Environments[p.key]; r.State != contract.EnvironmentFailed || r.Cause != nil || r.RetryAt == nil || r.Detail == "" || c.PreparationLogs != nil {
-		t.Fatalf("caller deadline reported a build verdict: %+v, log %+v", c.Environments, c.PreparationLogs)
+	if r := c.Environments[p.key]; r.State != contract.EnvironmentFailed || r.Cause != nil || r.RetryAt == nil || r.Detail == "" || c.PreparationLog != nil {
+		t.Fatalf("caller deadline reported a build verdict: %+v, log %+v", c.Environments, c.PreparationLog)
 	}
 	if h.freeSetups() != 2 {
 		t.Fatal("interrupted preparation retained its permit")
@@ -347,7 +347,7 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 				t.Fatalf("expected only the fixed finding and numeric exit: %+v", report.Cause)
 			}
 			if !tc.logs || tc.output == "" {
-				if checkin.PreparationLogs != nil {
+				if checkin.PreparationLog != nil {
 					t.Fatal("sent installer output with disabled logs or empty tail")
 				}
 				return
@@ -355,10 +355,10 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 			h.api.drop = 1
 			h.cycle()
 			h.cycle()
-			if got := h.api.last().PreparationLogs; len(got) != 1 || got[0].PrepareID != p.id || got[0].Tail != tc.output {
+			if got := h.api.last().PreparationLog; got == nil || got.PrepareID != p.id || got.Tail != tc.output {
 				t.Fatalf("lost installer log after retry: %+v", got)
 			}
-			if h.w.checkin().PreparationLogs != nil {
+			if h.w.checkin().PreparationLog != nil {
 				t.Fatal("worker kept sending installer output after acknowledgement")
 			}
 		})
@@ -1038,7 +1038,7 @@ func TestCleanupReportsEachAttemptSharingRecipe(t *testing.T) {
 	}
 }
 
-func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
+func TestSetupBurstRunsBesidePrewarm(t *testing.T) {
 	for _, phase := range []string{"staging", "install"} {
 		t.Run(phase, func(t *testing.T) {
 			h := newHarness(t)
@@ -1079,78 +1079,108 @@ func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
 						live = ref
 					}
 				}
-				return refused == 5 && len(w.preparations) != 0 && w.setupFreeLocked() == 0
+				return refused == 4 && len(w.preparations) != 0 && w.setupFreeLocked() == 0
 			}, false)
-			select {
-			case <-entered:
-			case <-time.After(time.Second):
-				t.Fatal("no foreground setup")
+			for range 2 {
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					t.Fatal("the build took a permit from a foreground setup")
+				}
 			}
 			if len(entered) != 0 {
-				t.Fatal("more than one foreground setup entered")
+				t.Fatal("more foreground setups entered than there are permits")
 			}
 			h.clock.Advance(6 * time.Minute)
 			w.stopPreparations()
-			if !h.phase(live, contract.PhasePreparing)() && !h.phase(live, contract.PhaseStaging)() || h.freeSetups() != 1 {
+			if !h.phase(live, contract.PhasePreparing)() && !h.phase(live, contract.PhaseStaging)() || h.freeSetups() != 0 {
 				t.Fatal("ending optional preparation affected the foreground setup")
 			}
 			w.apply(contract.CheckinReply{Directives: []contract.Directive{{Ref: live, Action: contract.ActStop, Cause: contract.StopCancel}}})
-			h.until(func() bool { return h.freeSetups() == 2 }, false)
+			h.until(func() bool { return h.freeSetups() == 1 }, false)
 		})
 	}
 }
 
 // A slow build once kept every other environment on the machine waiting.
-// Builds now run beside each other. When memory gets tight the newest stops,
-// says why and waits, and the older one keeps going.
+// Builds now run beside each other. When memory gets tight the least urgent
+// stops, the newest among equals, says why and waits. The others keep going.
 func TestPreparationsRunBesideEachOther(t *testing.T) {
 	const gib = 1 << 30
-	h := newHarness(t)
-	w := h.w
-	entered := make(chan struct{}, 4)
-	w.cfg.Envs = stalledEnvs{entered: entered}
-	h.prober.set(func(s *contract.Sample) {
-		s.FreeCPUs = 8
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 12 * gib, ReserveBytes: gib}}
-	})
-	h.cycle()
-	defer w.stopPreparations()
-	offer := func(key string) {
-		w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key})
-		h.clock.Advance(time.Millisecond)
-	}
-	for _, key := range []string{"slow", "slow", "quick"} { // the second is a repeated reply
-		offer(key)
-	}
-	for range 2 {
-		select {
-		case <-entered:
-		case <-time.After(time.Second):
-			t.Fatal("a build waited for another")
+	for _, tc := range []struct {
+		older, newer string // class
+		stops        string
+	}{{"experiment", "experiment", "newer"}, {"experiment", "production", "older"}} {
+		h := newHarness(t)
+		w := h.w
+		entered := make(chan struct{}, 4)
+		w.cfg.Envs = stalledEnvs{entered: entered}
+		h.prober.set(func(s *contract.Sample) {
+			s.FreeCPUs = 8
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 12 * gib, ReserveBytes: gib}}
+		})
+		h.cycle()
+		offer := func(key, class string) {
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key, PrepareDiskWeight: contract.DiskWeight(class, "normal")})
+			h.clock.Advance(time.Millisecond)
 		}
+		offer("older", tc.older)
+		offer("older", tc.older) // a repeated reply
+		offer("newer", tc.newer)
+		for range 2 {
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("a build waited for another")
+			}
+		}
+		c := w.checkin()
+		if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != 2 {
+			t.Fatalf("builds %+v", c.Environments)
+		}
+		w.mu.Lock()
+		stopped := w.preparations[tc.stops].done
+		tight := w.sample
+		tight.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: gib, ReserveBytes: gib}}
+		w.checkPreparations(tight)
+		w.checkPreparations(tight) // the first has yet to give its room back
+		w.mu.Unlock()
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			t.Fatalf("%s then %s: the %s build kept its room", tc.older, tc.newer, tc.stops)
+		}
+		c = w.checkin()
+		if r := c.Environments[tc.stops]; r.State != contract.EnvironmentFailed || r.Cause != nil || !strings.Contains(r.Detail, "RAM") || !r.WaitingForBuildRAM(w.sample, 11*gib) {
+			t.Fatalf("the stopped build gave no reason or would repeat in the same room: %+v", r)
+		}
+		if active := contract.ActiveBuilds(c.Environments); len(active) != 1 {
+			t.Fatalf("the other build stopped too: %+v", c.Environments)
+		}
+		w.stopPreparations()
 	}
-	c := w.checkin()
-	if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != 2 {
-		t.Fatalf("builds %+v", c.Environments)
+}
+
+// A queue takes one log per check-in and settles a failure on its first
+// report, so each failure goes out with its own log.
+func TestFailedPreparationsEachReportTheirLog(t *testing.T) {
+	h := newHarness(t)
+	for _, key := range []string{"one", "two"} {
+		proc := newProc(ref1, contract.AttemptDirs{}, h.ev)
+		proc.exit(contract.Exit{Code: 1})
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: "Hash mismatch: " + key})
+		ctx, cancel := context.WithCancelCause(t.Context())
+		h.w.buildEnvironment(ctx, &preparation{key: key, id: "for " + key, logs: true, cancel: cancel, done: make(chan struct{})}, contract.EnvironmentRecipe{Key: key, Build: []string{"/fixture-installer"}}, 1)
 	}
-	w.mu.Lock()
-	quick := w.preparations["quick"].done
-	tight := w.sample
-	tight.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: gib, ReserveBytes: gib}}
-	w.checkPreparations(tight)
-	w.checkPreparations(tight) // the first has yet to give its room back
-	w.mu.Unlock()
-	select {
-	case <-quick:
-	case <-time.After(time.Second):
-		t.Fatal("the newest build kept its room")
-	}
-	c = w.checkin()
-	if r := c.Environments["quick"]; r.State != contract.EnvironmentFailed || r.Cause != nil || !strings.Contains(r.Detail, "RAM") || !r.WaitingForBuildRAM(w.sample, 11*gib) {
-		t.Fatalf("the stopped build gave no reason or would repeat in the same room: %+v", r)
-	}
-	if c.Environments["slow"].State != contract.EnvironmentBuilding {
-		t.Fatalf("the older build stopped too: %+v", c.Environments)
+	for i, key := range []string{"one", "two"} {
+		h.cycle()
+		c := h.api.last()
+		if c.PreparationLog == nil || c.PreparationLog.PrepareID != "for "+key || c.Environments[key].State != contract.EnvironmentFailed {
+			t.Fatalf("round %d: log %+v with %+v", i, c.PreparationLog, c.Environments)
+		}
+		if i == 0 && c.Environments["two"].State != contract.EnvironmentBuilding {
+			t.Fatalf("a failure went out before its log: %+v", c.Environments["two"])
+		}
 	}
 }
 
@@ -1208,11 +1238,11 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h.w.mu.Unlock()
 	h.clock.Advance(2*time.Hour + time.Second)
 	// The state volume is full, but the build on the separate cache
-	// volume can continue and owns the only available setup permit.
+	// volume can continue, and leaves the only setup permit to starts.
 	checkin := h.w.checkin()
 	report := checkin.Environments[recipe.Key]
 	if report.State != contract.EnvironmentBuilding || report.PrepareID != "request" ||
-		report.BuildElapsed == nil || *report.BuildElapsed <= 2*time.Hour || checkin.SetupPermits != 1 || h.freeSetups() != 0 {
+		report.BuildElapsed == nil || *report.BuildElapsed <= 2*time.Hour || checkin.SetupPermits != 1 || h.freeSetups() != 1 {
 		t.Fatalf("slow build: %+v, permits=%d free=%d", report, checkin.SetupPermits, h.freeSetups())
 	}
 	h.w.mu.Lock()

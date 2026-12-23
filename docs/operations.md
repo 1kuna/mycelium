@@ -647,7 +647,9 @@ An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
 Set `--setup-permits N` on worker install to use a fixed positive limit
-(`setup_permits` in the worker configuration). Reinstalls preserve the
+(`setup_permits` in the worker configuration). It caps the launches being
+staged. Background environment builds use what those leave, and never keep a
+ready job waiting for a permit. Reinstalls preserve the
 override. Drain before reducing a fixed limit and restart to apply it.
 
 <a id="share-a-queue-hosts-disk-with-a-worker"></a>

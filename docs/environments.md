@@ -133,7 +133,7 @@ retry policy. Status and the worker log report a stable code, such as
 repository, background preparation lets uv wait for the checkout lock up to
 the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
-Background preparation holds one setup permit, so uv installs wheels into the
+Background preparations run beside each other, so uv installs wheels into the
 environment with one thread (`UV_CONCURRENT_INSTALLS=1`) and downloads and
 extracts at most eight at once (`UV_CONCURRENT_DOWNLOADS=8`). Foreground
 installation and recipe build steps keep uv's defaults. These limits reduce

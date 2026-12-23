@@ -1652,10 +1652,11 @@ type Build struct {
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
-// StillBuilding says whether m has key under way but owes a fresh report. Its
-// build goes on meanwhile, so it is no reason to begin another elsewhere.
-func (m *MachineView) StillBuilding(key string) bool {
-	return !m.Silent && m.Off == "" && m.Environments[key].State == EnvironmentBuilding
+// StillBuilding says whether m has key under way and is blocked only until its
+// next report. The build goes on meanwhile, so none should begin elsewhere. A
+// block that waits for a person, such as an owner's, has no such end.
+func (m *MachineView) StillBuilding(key string, block *Reason) bool {
+	return block != nil && block.By != nil && !m.Silent && m.Environments[key].State == EnvironmentBuilding
 }
 
 // Build finds what p wants of key on machine, if anything.

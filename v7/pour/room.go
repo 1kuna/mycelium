@@ -137,7 +137,6 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.slots = max(0, v.Inventory.DarwinJobSlots-len(v.Sample.DarwinJobsUnavailable))
 	m.setups = contract.SetupLimit(v.SetupPermits)
 	m.build.active = v.ActiveBuilds()
-	m.setups -= len(m.build.active)
 	if v.BuildRAM > 0 {
 		m.setups-- // a canceled installer keeps its permit until it exits
 	}

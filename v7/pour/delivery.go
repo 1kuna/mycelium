@@ -138,7 +138,7 @@ func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, rep
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
 	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
 	switch ram := m.pools["ram"]; {
-	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= 0:
+	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
 		return false
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
 		return false
@@ -150,7 +150,6 @@ func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, rep
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)
-		m.setups--
 	}
 	m.disk = m.disk.spend(need)
 	return true

@@ -1650,8 +1650,8 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 		e.submit(spec(cmd))
 	}
 	e.tick()
-	// A tighter limit and a builder appeared after placement.
-	c.SetupPermits = 2
+	// A tighter limit appeared after placement, and a build that takes none of it.
+	c.SetupPermits = 1
 	c.Environments = map[string]contract.EnvironmentPreparation{"building": {State: contract.EnvironmentBuilding}}
 	first := check()
 	if len(first) != 1 {
@@ -1670,12 +1670,6 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	e.tick()
 	if got := check(); len(got) != 1 {
 		t.Fatalf("after launch: %v", got)
-	}
-	c.Environments = nil
-	check() // publish the freed permit before replanning withdrawn grants
-	e.tick()
-	if got := check(); len(got) != 2 {
-		t.Fatalf("after prewarm: %v", got)
 	}
 }
 
@@ -2740,9 +2734,9 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 			}}}
 		if report, ok := reports[host]; ok {
 			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": report}
-			req.PreparationLogs = []contract.PreparationLog{{PrepareID: report.PrepareID, Tail: tail}}
+			req.PreparationLog = &contract.PreparationLog{PrepareID: report.PrepareID, Tail: tail}
 			if report.PrepareID == staleFor {
-				req.PreparationLogs[0].PrepareID = "stale"
+				req.PreparationLog.PrepareID = "stale"
 			}
 		}
 		r, err := e.q.Checkin(e.ctx, req)
@@ -3035,7 +3029,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	c.Environments = map[string]contract.EnvironmentPreparation{"lock": {
 		State: contract.EnvironmentFailed, PrepareID: build.PrepareID, Cause: cause,
 	}}
-	c.PreparationLogs = []contract.PreparationLog{{PrepareID: build.PrepareID, Tail: output}}
+	c.PreparationLog = &contract.PreparationLog{PrepareID: build.PrepareID, Tail: output}
 	check()
 	e.tick()
 	check() // replay after settlement
@@ -3074,7 +3068,7 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		t.Fatalf("queue restart or elapsed time retried the same failed route: %+v", reply)
 	}
 	c.PreviousSession, c.Session = c.Session, "repaired"
-	c.Environments, c.PreparationLogs = nil, nil
+	c.Environments, c.PreparationLog = nil, nil
 	check()
 	e.tick()
 	if reply := check(); reply.PrepareID == "" || reply.PrepareID == build.PrepareID {

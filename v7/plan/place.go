@@ -80,7 +80,7 @@ func (p *pass) place(j *job) {
 	}
 	var preparing *route
 	if i := slices.IndexFunc(routes, func(r *route) bool {
-		return r.missing != nil && r.m.block != nil && r.m.v.StillBuilding(r.missing.Key)
+		return r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block)
 	}); i >= 0 {
 		preparing, cold = routes[i], nil
 		state := preparing.m.v.Environments[preparing.missing.Key]

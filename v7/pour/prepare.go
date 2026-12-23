@@ -9,7 +9,7 @@ import (
 
 // build is what a machine is setting up.
 type build struct {
-	active []string // recipes under way or offered, each with a setup permit
+	active []string // recipes under way or offered, in the permits starts leave
 	key    string   // the last recipe this pass chose
 }
 
@@ -18,7 +18,7 @@ type build struct {
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
 	for _, r := range routes {
-		if r.missing != nil && r.m.block != nil && r.m.v.StillBuilding(r.missing.Key) {
+		if r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
 			state.Machine = r.m.v.ID
 			p.out.Environments[j.v.ID] = state
@@ -70,7 +70,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			if replaces == "" {
 				m.idle--
 				if !slices.Contains(m.build.active, best.missing.Key) {
-					m.setups--
+					m.build.active = append(m.build.active, best.missing.Key)
 				}
 			}
 			m.disk = m.disk.spend(writes{shared: map[string]uint64{"env/" + best.missing.Key: best.missing.BuildDisk(v.BuildStaging)}})
@@ -116,9 +116,10 @@ func (p *pass) canBuild(j *job, r *route) bool {
 	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
 }
 
-// buildsBeside says whether m has a permit and a core for one more build.
+// buildsBeside says whether m has a permit and a core for one more build. A
+// start never waits for a build's permit: the build yields to it.
 func (m *machine) buildsBeside(key string) bool {
-	return slices.Contains(m.build.active, key) || m.setups > 0 && (m.idle >= 1 || len(m.build.active) == 0 && m.build.key == "")
+	return slices.Contains(m.build.active, key) || m.setups > len(m.build.active) && (m.idle >= 1 || len(m.build.active) == 0)
 }
 
 // replaces is the build that must yield before r's can begin, or "" when

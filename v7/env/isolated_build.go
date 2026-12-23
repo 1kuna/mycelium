@@ -548,7 +548,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return err
 		}
 		if err := mounted.grow(ctx, bytes); err != nil {
-			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+			// The machine made this volume, so it can make a larger one. Start
+			// over at that size once there is room for it.
+			log.Printf("worker: isolated environment %s: could not grow its build volume: %.1024q", short(r.Key), err.Error())
+			return c.recordDiskOverage(r, staging, bytes, err)
 		}
 		fmt.Fprintf(logs, "environment %s: grew its build volume from %d to %d MiB\n", short(r.Key), staging>>20, bytes>>20)
 		staging = bytes
@@ -618,7 +621,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	if err != nil {
 		var failure *contract.CauseError
-		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
+		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit && !failure.Cause.BuildDiskReservationGrew() {
 			// There was no room to grow the volume. Wait for that room.
 			next := larger(4)
 			return marker{}, c.recordDiskOverage(r, staging, next, err)
