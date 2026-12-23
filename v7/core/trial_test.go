@@ -13,6 +13,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -207,6 +208,85 @@ func TestFormTrial(t *testing.T) {
 	done(home, again.Ref, `{"p": [0.5]}`, nil)
 	if v := verdict("a.py"); v.Shown || !strings.Contains(v.Refused, "failed") {
 		t.Fatalf("a form that failed where the original worked = %+v", v)
+	}
+}
+
+// The pouring planner tries a form once its work recurs, on a machine nothing
+// waiting can use, and gives it real work only after an equal answer.
+func TestPourProvesThenUsesAForm(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	blobs := contentBlobs{e.blobs, map[string][]byte{}}
+	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn = blobs, pour.New(), learn.Build
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{
+			{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1, Exclusive: true},
+			{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
+				Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}},
+		}, nil
+	}
+	must(t, e.q.Close())
+	r := &rig{env: e}
+	r.open(t)
+	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
+	home.report(t)
+	mac.report(t)
+	report := &contract.FormReport{Version: anygpu.Version()}
+	live := map[*station]*contract.Directive{}
+	round := func() {
+		t.Helper()
+		r.plan(t)
+		for _, s := range []*station{home, mac} {
+			var on []contract.AttemptReport
+			if d := live[s]; d != nil {
+				on = append(on, running(d.Ref))
+			}
+			if d := find(s.report(t, on...), contract.ActStart); d != nil {
+				live[s] = d
+				s.report(t, running(d.Ref))
+			}
+		}
+	}
+	finish := func(s *station, form *contract.FormReport) {
+		t.Helper()
+		zero := 0
+		s.finish(t, contract.AttemptResult{Ref: live[s].Ref, Success: true, ExitCode: &zero, Outcome: contract.OutcomeAccepted,
+			Outputs: blobs.keep(`{"p": [0.5]}`), Released: true, Run: 60e9, Form: form})
+		delete(live, s)
+		s.report(t)
+	}
+	job := func() string {
+		s := spec("python", "a.py")
+		s.Outputs = map[string]string{"out.json": "results"}
+		return r.queue(t, s).ID
+	}
+	first := job()
+	round()
+	if live[home] == nil || live[mac] != nil {
+		t.Fatalf("work seen once: home %+v, mac %+v", live[home], live[mac])
+	}
+	second := job()
+	round()
+	if live[mac] == nil || live[mac].Launch.Trial != contract.TrialCheck {
+		view, _ := r.View(t.Context())
+		t.Fatalf("recurring work got no check: %+v; %+v", live[mac], view.Plan.Reasons)
+	}
+	finish(mac, report)
+	finish(home, nil)
+	round()
+	finish(home, nil) // the known-good result: the second job as written
+	must(t, r.q.judgeTrials(t.Context()))
+	third, fourth := job(), job()
+	round()
+	if live[home] == nil || live[mac] == nil || live[mac].Launch.Trial != "" || live[mac].Launch.Variant.Form == nil {
+		t.Fatalf("a shown form took no real work: home %+v, mac %+v", live[home], live[mac])
+	}
+	finish(home, nil)
+	finish(mac, report)
+	for _, id := range []string{first, second, third, fourth} {
+		if got := r.read(t, id); got.State != contract.StateSucceeded {
+			t.Errorf("%s ended as %s", id, got.State)
+		}
 	}
 }
 
