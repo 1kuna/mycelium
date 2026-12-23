@@ -220,6 +220,9 @@ type worker struct {
 	prepReports  map[string]contract.EnvironmentPreparation
 }
 
+// syncJournal is a variable so the crash test can stop at each write.
+var syncJournal = (*os.File).Sync
+
 func newWorker(cfg Config) (*worker, error) {
 	if cfg.Node.SetupPermits < 0 {
 		return nil, errors.New("worker: setup_permits must be positive")
@@ -248,7 +251,7 @@ func newWorker(cfg Config) (*worker, error) {
 		logWake:     make(chan struct{}, 1),
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
-		syncFile:    (*os.File).Sync,
+		syncFile:    syncJournal,
 		attempts:    map[contract.AttemptRef]*attempt{},
 		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
