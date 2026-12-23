@@ -1182,9 +1182,7 @@ func (p *pass) best(rs []*route) (*route, string) {
 	if b == nil || !b.startable() || len(rs) == 1 {
 		return b, why
 	}
-	// Starting more ranked work comes before a measured sharing cost.
-	measured := slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.est.DeviceTiming.Shared > 0 })
-	rivals := slices.DeleteFunc(p.contenders(rs, measured), func(r *route) bool {
+	rivals := slices.DeleteFunc(p.choices(rs), func(r *route) bool {
 		return r == b || !r.startable() || r.backfill != b.backfill
 	})
 	if len(rivals) == 0 {
@@ -1212,6 +1210,12 @@ func (p *pass) best(rs []*route) (*route, string) {
 	return b, "starts more work in rank order"
 }
 
+// choices are the routes a job may take to let more ranked work start.
+// That comes before a measured sharing cost, but not before a faster route.
+func (p *pass) choices(rs []*route) []*route {
+	return p.contenders(rs, slices.ContainsFunc(rs, func(r *route) bool { return r.startable() && r.est.DeviceTiming.Shared > 0 }))
+}
+
 // contenders drops routes that refused this job more often than another did.
 // Unless slower is set, it also drops those another route clearly beats.
 func (p *pass) contenders(rs []*route, slower bool) []*route {
@@ -1221,7 +1225,7 @@ func (p *pass) contenders(rs []*route, slower bool) []*route {
 		costs[i] = p.cost(r)
 		least = min(least, r.j.v.Refused[r.m.v.ID])
 	}
-	var out []*route
+	out := make([]*route, 0, len(rs))
 	for i, r := range rs {
 		beaten := r.j.v.Refused[r.m.v.ID] > least
 		for k, o := range rs {
