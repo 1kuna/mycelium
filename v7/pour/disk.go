@@ -162,6 +162,33 @@ func (d disk) fits(w writes, empty bool) bool {
 	return len(d.vols) > 0
 }
 
+// diskAfter is m's disk once the work g marks has gone and its files with it.
+func (m *machine) diskAfter(g gone) disk {
+	d, n := m.disk, uint64(0)
+	for _, h := range m.holds {
+		if g != nil && g(h) {
+			n = contract.AddBytes(n, h.disk)
+		}
+	}
+	if v, ok := d.vols[d.state]; ok && n > 0 {
+		d.vols = maps.Clone(d.vols)
+		v.free = contract.AddBytes(v.free, n)
+		d.vols[d.state] = v
+	}
+	return d
+}
+
+// later says whether there is room for w once all writes under way are
+// accounted for.
+func (d disk) later(w writes) bool {
+	for id, v := range d.vols {
+		if n := d.added(w, id); n > 0 && contract.AddBytes(v.spent, n) > v.free {
+			return false
+		}
+	}
+	return true
+}
+
 // refuses says why j's disk can't be had on r's machine now, whatever the
 // worker evicts, or "".
 func (r *route) refuses(j *contract.JobView) string {

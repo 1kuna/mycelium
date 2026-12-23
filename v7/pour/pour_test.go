@@ -2751,3 +2751,42 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		})
 	}
 }
+
+// Production waited for lower work to end when only its disk was in the way,
+// and more such work took the disk that came free meanwhile.
+func TestProductionGetsTheDiskItNeeds(t *testing.T) {
+	t.Parallel()
+	m := box("a", 16, 64, "linux")
+	w := newWorld(m)
+	job := func(id, class string, disk uint64) *truth {
+		j := work(id, time.Hour, 1, 1, "linux")
+		j.v.Class, j.v.Preemptible, j.v.PrivateDisk.ScratchBytes = class, class != "production", disk*gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		return j
+	}
+	low, next, small := job("low", "experiment", 60), job("next", "production", 50), job("small", "experiment", 15)
+	low.n = 1
+	low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+		Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+	next.v.Priority = "urgent"
+	w.submit(low, next, small)
+	disk := func(free uint64, on ...contract.PendingWrite) {
+		w.machines[0].Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: 500 * gb, TotalBytes: 1000 * gb, RoomBytes: free * gb, LentBytes: 200 * gb, Writes: on}}
+	}
+	disk(50, contract.PendingWrite{ID: 1, Owner: low.on.Ref, Peak: 60 * gb, Remaining: 30 * gb}) // it has written half
+	pl := New().Plan(w.snapshot())
+	if len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != "low" || len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v, reasons %+v", pl.Stops, pl.Starts, pl.Reasons)
+	}
+	low.on, low.v.State = nil, contract.StatePaused
+	disk(80)
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 2 { // 50 and 15 of 80
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+	disk(60)
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != "next" {
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+}

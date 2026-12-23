@@ -453,7 +453,14 @@ func (m *machine) honors(n *hold, g gone) bool {
 		m.asOf = c.at
 		devs, ok := m.fit(&at, out)
 		others := func(h *hold) bool { return h == n || out(h) }
-		if !ok || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
+		d := m.diskAfter(out)
+		if !out(n) {
+			d = d.spend(n.r.writes)
+		}
+		for _, h := range kept {
+			d = d.spend(h.r.writes)
+		}
+		if !ok || !d.later(c.r.writes) || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
 			return false
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
@@ -485,7 +492,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 	if !h.back && len(m.claims) > 0 {
 		h.beside = m.claims[0].j.v.ID
 	}
-	m.disk = m.disk.spend(c.r.writes)
+	m.disk, h.disk = m.disk.spend(c.r.writes), c.r.writes.state
 	m.setups--
 	j.start = h
 	p.starts = append(p.starts, h)
@@ -543,7 +550,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait := contract.Unknown
 	for _, r := range routes {
-		if !r.open() || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		if !r.open() {
 			continue
 		}
 		if at, _, ok := p.opening(r, false); ok && !r.m.noServer(r) {
@@ -562,6 +569,9 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
 			if r.m.launches(removed) <= 0 {
+				return false
+			}
+			if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) && !r.m.diskAfter(removed).fits(r.writes, false) {
 				return false
 			}
 			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
@@ -891,7 +901,7 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		g := by(t)
 		m.asOf = t
 		out := func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }
-		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.noServer(r)) {
+		if devs, ok := m.fit(r, out); ok && (m.disk.later(r.writes) || m.diskAfter(out).later(r.writes)) && (urgent(r.j) || !m.noServer(r)) {
 			return t, devs, true
 		}
 	}

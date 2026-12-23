@@ -83,6 +83,7 @@ type hold struct {
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
+	disk   uint64            // what it gives back there once it has gone
 }
 
 func (h *hold) id() string {
@@ -179,7 +180,7 @@ func (p *pass) account(m *machine) {
 		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
-		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy}
+		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy, disk: m.disk.private[a.Ref]}
 		ran := p.now.Sub(a.StartedAt)
 		h.known = a.Known
 		if h.known == nil && a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
@@ -347,7 +348,8 @@ func (p *pass) describe(m *machine, h *hold) {
 			h.r = p.price(h.j, a.Variant, m)
 			h.host = h.r.host
 			if !a.Exited {
-				m.disk = m.disk.spend(writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref]))
+				w := writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref])
+				m.disk, h.disk = m.disk.spend(w), contract.AddBytes(h.disk, w.state)
 			}
 		}
 	}
