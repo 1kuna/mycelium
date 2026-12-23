@@ -1238,6 +1238,38 @@ func TestScarceHostYield(t *testing.T) {
 	}
 }
 
+// A disposable job on the only GPU host was stopped nine times in 22 minutes.
+// Its peers were full, so it returned to that host each time and started over.
+func TestScarceHostYieldPricesARestart(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		ran, left      time.Duration
+		peerBusy, move bool
+	}{
+		{"room elsewhere", time.Minute, 10 * time.Minute, false, true},
+		{"no room elsewhere", time.Minute, 10 * time.Minute, true, false},
+		{"more work lost than waiting saved", 10 * time.Minute, 5 * time.Minute, false, false},
+	} {
+		gpu, peer := node("gpu", 8, 64, card{"cuda:0", "cuda", 24}), node("peer", 8, 64)
+		portable, busy := cpuJob("portable", 8, 8), cpuJob("busy", 8, 8)
+		portable.Preemptible = true
+		known(&portable, gpu.ID, 0, c.ran+c.left, 0, 1)
+		known(&busy, peer.ID, 0, time.Hour, 0, 1)
+		run(&gpu, &portable, t0.Add(-c.ran))
+		jobs := []contract.JobView{portable}
+		if c.peerBusy {
+			run(&peer, &busy, t0.Add(-time.Minute))
+			jobs = append(jobs, busy)
+		}
+		waiter := cardJob("waiter", "cuda", 1, 4, 8, 8)
+		waiter.Queued = t0.Add(-time.Hour)
+		p := planChecked(t, snapshot([]contract.MachineView{gpu, peer}, append(jobs, waiter)...))
+		if moved := len(p.Stops) == 1 && p.Stops[0].Cause == contract.StopYield; moved != c.move || len(p.Stops) > 1 {
+			t.Errorf("%s: stops %+v", c.name, p.Stops)
+		}
+	}
+}
+
 func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 	a := node("scarce", 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	peer := node("peer", 16, 64, card{"cuda:0", "cuda", 24})

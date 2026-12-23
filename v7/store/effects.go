@@ -71,6 +71,8 @@ func columns(table string, deleting bool) []string {
 		key, rest = []string{"id"}, append([]string{"data"}, names...)
 	} else if names, ok := appended[table]; ok {
 		key, rest = []string{}, append([]string{"data"}, names...) // n aliases rowid
+	} else if table == manifests {
+		key, rest = []string{"id"}, []string{"data"}
 	} else if table == "meta" {
 		key, rest = []string{"key"}, []string{"value"}
 	} else if table == "changes" {

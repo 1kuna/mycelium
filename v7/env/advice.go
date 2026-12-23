@@ -486,7 +486,7 @@ func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) con
 	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	j.SetupDisk = &contract.SetupDisk{}
-	j.PrivateDisk = s.StagingDisk(0, nil, j.SetupDisk)
+	j.PrivateDisk = s.StagingDisk(0, nil, nil, j.SetupDisk)
 	return j
 }
 

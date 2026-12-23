@@ -482,3 +482,7 @@ func decodeBody(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 func (f *fakeQueue) CapacityHistory(_, _ time.Time) ([]contract.CapacityMiss, error) {
 	return f.view.CapacityHistory, f.errs["CapacityHistory"]
 }
+
+func (f *fakeQueue) Reliability(_, _ time.Time) (contract.Reliability, error) {
+	return contract.Reliability{}, f.errs["Reliability"]
+}
