@@ -576,6 +576,7 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	at := f.String("queue", "", "HTTPS joining address, when this computer isn't on the queue's network")
 	here := f.Bool("here", false, "lend this computer only while this command runs")
 	personal := f.Bool("personal", laptop(), "someone uses this computer too, so it never borrows system-wide job accounts")
+	storage := f.Float64("storage-gb", 0, storageUsage)
 	yes := f.Bool("yes", false, "attach it without asking (approving)")
 	a := authorityFlagsNamed(f)
 	if err := f.Parse(args); err != nil {
@@ -599,7 +600,7 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		_, err = fmt.Fprintf(stdout, "attached: %s\n", out["attached"])
 		return err
 	}
-	return attachThis(ctx, *at, *here, *personal, stdout, stderr)
+	return attachThis(ctx, *at, *here, *personal, *storage, stdout, stderr)
 }
 
 // confirm shows the owner which computer a code belongs to before the queue
@@ -668,7 +669,7 @@ func authorityFlagsNamed(f *flag.FlagSet) *authority {
 	return a
 }
 
-func attachThis(ctx context.Context, at string, here, personal bool, stdout, stderr io.Writer) error {
+func attachThis(ctx context.Context, at string, here, personal bool, storage float64, stdout, stderr io.Writer) error {
 	l, err := localLayout("", "worker")
 	if err != nil {
 		return err
@@ -687,7 +688,7 @@ func attachThis(ctx context.Context, at string, here, personal bool, stdout, std
 		}
 		prev = previous{}
 	}
-	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Attached: true, Personal: personal, Path: os.Getenv("PATH")}
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Attached: true, Personal: personal, StorageGB: storage, Path: os.Getenv("PATH")}
 	s, err := plan(l, n, prev)
 	if err != nil {
 		return err
