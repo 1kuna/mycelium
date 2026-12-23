@@ -163,9 +163,14 @@ func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
 		}
 		j.Forms = append(j.Forms, f)
 	}
-	if on["share"] && j.Whole {
+	// Sharing an Intel card is its own muscle: it has hardly ever really been
+	// done, and one job's failure can reset the card under all of them.
+	shares := func(platform string) bool {
+		return on["share"] && platform != "xpu" || on["sharexpu"] && platform == "xpu"
+	}
+	if j.Whole {
 		for i := range j.Forms {
-			j.Forms[i].Share = true
+			j.Forms[i].Share = shares(j.Forms[i].Target[2])
 		}
 	}
 	if on["unpin"] && j.PinWhy != "architecture" && (len(j.Allowed)+len(j.Excluded) > 0 || j.Class == "production" || j.Class == "deadline") {
@@ -192,7 +197,7 @@ func forms(j *Job, on map[string]bool, slow, cold map[string]float64) {
 	if on["anygpu"] && own != "cpu" {
 		for _, k := range [][3]string{{"linux", "amd64", "xpu"}, {"linux", "arm64", "cuda"}, {"darwin", "arm64", "metal"}} {
 			if k[2] != own {
-				add(Form{Target: k, Muscle: "anygpu", Slow: slow["anygpu"], Ready: cold["anygpu"], Check: true, Share: on["share"], AnyPin: on["unpin"]})
+				add(Form{Target: k, Muscle: "anygpu", Slow: slow["anygpu"], Ready: cold["anygpu"], Check: true, Share: shares(k[2]), AnyPin: on["unpin"]})
 			}
 		}
 	}
@@ -357,6 +362,9 @@ func Run(w *World, clair int) *Score {
 		}
 		// ends, stops, losses
 		for _, r := range slices.Clone(s.runs) {
+			if !slices.Contains(s.runs, r) {
+				continue // a neighbour took it down a moment ago
+			}
 			switch {
 			case s.gone(r.m):
 				s.end(r, contract.OutcomeHostFault, "machine left")
@@ -567,7 +575,19 @@ func (s *sim) endTrial(r *run) {
 	s.learn(r, contract.OutcomeAccepted, false)
 }
 
+const neighbour = "a neighbour reset its card"
+
 func (s *sim) end(r *run, o contract.Outcome, cause string) {
+	if o == contract.OutcomeJobFault && s.w.Machines[r.m].Platform == "xpu" && cause != neighbour {
+		for _, d := range r.att.Devices { // the card resets under everyone on it
+			for _, x := range slices.Clone(s.runs) {
+				if x != r && x.m == r.m && s.now >= x.start && slices.Contains(x.att.Devices, d) {
+					s.score.Resets++
+					s.end(x, contract.OutcomeJobFault, neighbour)
+				}
+			}
+		}
+	}
 	if r.trial {
 		s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return x == r })
 		s.score.TrialHours += (s.now - r.granted) / 3600

@@ -25,6 +25,7 @@ type Score struct {
 	LostWhy                            map[string]float64
 	Moved                              int     // stops that kept their progress
 	MovedHours                         float64 // the progress they kept
+	Resets                             int     // attempts lost to a neighbour's failure on a shared card
 	RefusedWhy                         map[string]float64
 	Livelock                           bool // decisions went on and on without finishing the work
 	TrialStops, TrialKills             int
@@ -223,7 +224,7 @@ func (c *Score) String() string {
 	f("everything done", "%.2f h, %d done, %d never%s", c.Finish/3600, c.Done, c.Stuck, map[bool]string{true: ", GOING IN CIRCLES"}[c.Livelock])
 	f("thrown away", "%.1f h (%s)", c.Lost, table(c.LostWhy, 5, false))
 	f("kept", "%d stops kept %.1f h of progress; %d trials took %.1f machine-hours (%d stopped, %d out of memory); %d pauses", c.Moved, c.MovedHours, c.Trials, c.TrialHours, c.TrialStops, c.TrialKills, c.Pauses)
-	f("thrash", "%d stops, %d memory kills, most starts for one job %d, bad orders %d %s", c.Stops, c.Kills, c.MaxTries, c.Refused, table(c.RefusedWhy, 4, false))
+	f("thrash", "%d stops, %d memory kills, %d lost to a neighbour, most starts for one job %d, bad orders %d %s", c.Stops, c.Kills, c.Resets, c.MaxTries, c.Refused, table(c.RefusedWhy, 4, false))
 	f("claimed", "%s", table(c.Claimed, 9, true))
 	f("planning", "%d plans, half in %.1f ms, 99%% in %.1f ms, worst %.0f ms", c.Plans, c.PlanP50, c.PlanP99, c.PlanMax)
 	for _, x := range c.Worst {
