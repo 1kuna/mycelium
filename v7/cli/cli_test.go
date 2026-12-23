@@ -76,7 +76,7 @@ func TestCLIGolden(t *testing.T) {
 		code      int
 		checkFile [2]string
 	}{
-		{name: "run attached", args: []string{"run", "--", "sh", "-c", "echo hi"}, setup: func(f *fakeAPI) { f.finish = succeed(f, nil) }, stdout: "hi\n", stderr: "succeeded"},
+		{name: "run attached", args: []string{"run", "--", "sh", "-c", "echo hi"}, setup: func(f *fakeAPI) { f.finish = succeed(f, nil) }, stderr: jobID + " succeeded\nhi"},
 		{name: "run command failure exits with its code", args: []string{"run", "--wait", "--", "false"}, setup: func(f *fakeAPI) {
 			f.finish = func(j *contract.Job) { j.State, j.ExitCode = contract.StateFailed, ptr(3) }
 		}, stdout: "", stderr: "failed", code: 3},
@@ -85,7 +85,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run ID only rejects explicit notify", args: []string{"run", "--id-only", "--notify", "orch-1", "--", "true"}, stderr: "cannot be combined", code: 64},
 		{name: "run ID only rejects out", args: []string{"run", "--id-only", "--out", "o", "--entry", "report"}, stderr: "cannot be combined", code: 64},
 		{name: "run notify", args: []string{"run", "--notify", "orch-1", "--", "true"}, stdout: jobID + "\n"},
-		{name: "run out output", args: []string{"run", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
+		{name: "run out output", args: []string{"run", "--wait", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
 			setup: func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) }, stdout: "hi\n", stderr: "outputs verified: 1 file(s)",
 			checkFile: [2]string{filepath.Join(dir, "o", "r.txt"), "hi\n"}},
 		{name: "run summary with out keeps logs out of the outcome", args: []string{"run", "--summary", "--out", filepath.Join(dir, "quiet"), "--output", "r.txt", "--", "true"},
@@ -285,6 +285,7 @@ func TestConcurrentReceipts(t *testing.T) {
 }
 
 func TestAttachNotifyCLI(t *testing.T) {
+	t.Chdir(t.TempDir()) // outside a checkout
 	f, url := newFake(t)
 	out, stderr, status := runCLI(t, url, "", "run", "--project", "p", "--id-only", "--", "true")
 	if status != 0 {
@@ -299,6 +300,7 @@ func TestAttachNotifyCLI(t *testing.T) {
 }
 
 func TestJobPriorityCLI(t *testing.T) {
+	t.Chdir(t.TempDir()) // outside a checkout
 	f, url := newFake(t)
 	out, err, code := runCLI(t, url, "", "run", "--project", "p", "--priority", "low", "--preemptible", "--detach", "--", "echo", "ready")
 	id := strings.TrimSpace(out)
@@ -331,6 +333,7 @@ func TestJobPriorityCLI(t *testing.T) {
 }
 
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
+	t.Chdir(t.TempDir()) // outside a checkout
 	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, reason := range []contract.Reason{
 		{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, By: &deadline, Detail: "RAM is short"},

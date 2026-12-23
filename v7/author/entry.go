@@ -89,6 +89,11 @@ func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Ove
 	return preview(ctx, root, p, o)
 }
 
+// InCheckout reports that the working directory is inside a Git checkout.
+func InCheckout(ctx context.Context) bool {
+	return git(ctx, ".", "rev-parse", "--show-toplevel").Run() == nil
+}
+
 type PortableOptions struct {
 	References          map[string]string
 	VerifiedOnly        bool
@@ -122,9 +127,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	prefix, err := git(ctx, root, "rev-parse", "--show-prefix").Output()
-	if err != nil || strings.TrimRight(string(prefix), "\r\n") != "" {
-		return contract.Submission{}, nil, refusal(64, "--portable requires the root of a Git checkout")
+	top, err := git(ctx, root, "rev-parse", "--show-cdup").Output()
+	if up := strings.TrimRight(string(top), "\r\n"); err != nil || up != "" {
+		return contract.Submission{}, nil, refusal(64, "run a project command from the root of its Git checkout"+map[bool]string{true: ": cd " + up}[up != ""])
 	}
 	if cmd.Project == "" {
 		cmd.Project = adapterProject(root)

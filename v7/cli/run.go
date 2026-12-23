@@ -115,6 +115,15 @@ func run(ctx context.Context, s stdio, args []string) error {
 		inputs[dest] = local
 	}
 	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
+	// In a checkout a command means the project in front of the caller, and
+	// the caller wants its answer. A named one-off keeps its empty directory.
+	plain := !useEntry && *name == "" && author.InCheckout(ctx)
+	if plain {
+		*portable = true
+		if !*resolve && !*qualify && !*detach && !*idOnly && !*waitFlag && !isSet(f, "notify") {
+			*summary = true
+		}
+	}
 	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
 	if *qualify {
 		if len(references) == 0 || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
@@ -182,7 +191,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			return fail(exitUsage, "keep the queue credential out of command arguments")
 		}
 	}
-	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach, summary: *summary}
+	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
 	if useEntry {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {

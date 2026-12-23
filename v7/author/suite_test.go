@@ -147,6 +147,11 @@ func TestSuiteTools(t *testing.T) {
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// A script without an extension names an exact Python.
+	dir, _ = checkout(t, map[string]string{"tools/run": "uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
+	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
+		t.Fatalf("exact Python: %+v", s.supplied)
+	}
 	// The lock beside the script wins over another one in the repository.
 	pixi := "[workspace]\nplatforms = ['linux-64', 'osx-arm64']\n"
 	dir, _ = checkout(t, map[string]string{"ci/pixi.lock": "a", "ci/pixi.toml": pixi, "qa/env/pixi.lock": "b", "qa/env/pixi.toml": pixi, "qa/run.sh": "git status\n"})

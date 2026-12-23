@@ -36,6 +36,10 @@ var packages = map[string]string{
 // what the command starts with.
 var toolMention = `(["'](` + toolNames + `|git|python3\.[0-9]+)["'])|((^|[;&|(]|&&|then|do|exec|command -v|which)[[:space:]]*(` + toolNames + `|git|python3\.[0-9]+)([[:space:]]|$))`
 var toolNames = strings.Join(slices.Sorted(maps.Keys(packages)), "|")
+
+const pythonAsk = `--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)`
+
+var pythonRequest = regexp.MustCompile(pythonAsk)
 var toolName = regexp.MustCompile(`\b(python3\.[0-9]+|` + toolNames + `|git)\b`)
 
 var codeFiles = []string{"*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.go", "*.rs", "*.rb", "*.swift",
@@ -43,7 +47,12 @@ var codeFiles = []string{"*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.
 
 // mentionedTools lists the tools the source calls by name.
 func mentionedTools(ctx context.Context, root, tree string, command []string) (map[string]bool, error) {
-	args := append([]string{"grep", "-I", "-h", "-o", "-E", "-e", toolMention, tree, "--"}, codeFiles...)
+	args := append([]string{"grep", "-I", "-h", "-o", "-E", "-e", toolMention, "-e", pythonAsk, tree, "--"}, codeFiles...)
+	for _, word := range command { // a script needs no extension
+		if name := path.Clean(filepath.ToSlash(word)); strings.Contains(name, "/") && inputName(name) {
+			args = append(args, ":(literal)"+name)
+		}
+	}
 	out, err := git(ctx, root, args...).Output()
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) { // 1 is no match
@@ -52,6 +61,9 @@ func mentionedTools(ctx context.Context, root, tree string, command []string) (m
 	found := map[string]bool{}
 	for _, name := range toolName.FindAllString(string(out), -1) {
 		found[name] = true
+	}
+	for _, m := range pythonRequest.FindAllStringSubmatch(string(out), -1) {
+		found["python"+m[1]] = true
 	}
 	for _, word := range strings.Fields(strings.Join(command, " ")) {
 		if packages[word] != "" || python3Minor.MatchString(word) {
@@ -124,10 +136,11 @@ func generatedTools(ctx context.Context, root string, tools map[string]bool) (en
 	if len(want) == 0 {
 		return environment{}, nil, nil
 	}
+	// The source may ask for one Python by name, down to its patch release.
 	python := ""
 	for _, tool := range slices.Sorted(maps.Keys(tools)) {
-		if _, version := commandRuntime(tool); version != "" && python == "" {
-			python = version
+		if v, ok := strings.CutPrefix(tool, "python"); ok && v != "" && (python == "" || strings.HasPrefix(v, python+".")) {
+			python = v
 		}
 	}
 	if tools["python"] && python == "" {
@@ -135,12 +148,16 @@ func generatedTools(ctx context.Context, root string, tools map[string]bool) (en
 		if python, err = projectPython(root); err != nil {
 			return environment{}, nil, err
 		}
-		want["python"] = "3.*"
 	}
-	if python != "" {
-		want["python"] = python + ".*"
-		if out, err := exec.CommandContext(ctx, "python"+python, "--version").Output(); err == nil {
+	if python != "" || tools["python"] {
+		want["python"] = cmp.Or(python, "3") + ".*"
+		if strings.Count(python, ".") == 2 {
+			want["python"] = python
+		} else if out, err := exec.CommandContext(ctx, "python"+cmp.Or(python, "3"), "--version").Output(); err == nil {
 			want["python"] = toolVersion.FindString(strings.TrimPrefix(string(out), "Python "))
+			if minor := pythonMinor.FindString(want["python"]); python == "" && minor != "" {
+				want["python"] = minor + ".*" // any Python 3 will do
+			}
 		}
 	}
 	type workspace struct {

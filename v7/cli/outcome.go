@@ -29,7 +29,7 @@ var (
 
 // outcomeText reduces a command's log to its totals and, after a failure, what
 // failed and why. Unfamiliar output keeps its last lines.
-func outcomeText(log string, failed bool) (counts, failures string) {
+func outcomeText(log string, failed bool) (counts, detail string) {
 	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
 	lines := strings.Split(strings.TrimSpace(log), "\n")
 	var totals []string
@@ -39,7 +39,7 @@ func outcomeText(log string, failed bool) (counts, failures string) {
 		}
 	}
 	counts = strings.Join(slices.Compact(totals), "; ")
-	if !failed {
+	if !failed && counts != "" {
 		return counts, ""
 	}
 	pick := map[int]bool{}
@@ -50,7 +50,7 @@ func outcomeText(log string, failed bool) (counts, failures string) {
 		}
 	} else {
 		for i, line := range lines {
-			if failLine.MatchString(line) {
+			if failed && failLine.MatchString(line) {
 				for j := i; j < min(i+4, len(lines)); j++ {
 					pick[j] = true
 				}
@@ -101,7 +101,7 @@ func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
 // it ran and how long it took, then only what a failure needs.
 func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) string {
 	ok := j.State == contract.StateSucceeded
-	head := j.ID + " " + map[bool]string{true: "passed", false: displayState(j.State)}[ok]
+	head := j.ID + " " + map[bool]string{true: "succeeded", false: displayState(j.State)}[ok]
 	if j.ExitCode != nil && *j.ExitCode != 0 {
 		head += fmt.Sprintf(" with exit code %d", *j.ExitCode)
 	}
@@ -115,8 +115,8 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) strin
 	if err != nil {
 		return head + "\nlog unavailable: " + err.Error()
 	}
-	counts, failures := outcomeText(log, !ok)
-	parts := []string{clauses(": ", head, counts), failures}
+	counts, detail := outcomeText(log, !ok)
+	parts := []string{clauses(": ", head, counts), detail}
 	if ok {
 		return clauses("\n", parts...)
 	}
