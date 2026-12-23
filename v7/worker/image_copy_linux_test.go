@@ -15,13 +15,14 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/plan"
 	run "mycelium/v7/runtime"
 )
 
 func TestMain(m *testing.M) {
 	run.RunChild()
-	os.Exit(m.Run())
+	os.Exit(testhost.Main(m))
 }
 
 type stoppingViewRunner struct {

@@ -65,7 +65,7 @@ func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, 
 
 // Only one worker may take a complete inventory or start from this ledger.
 // The descriptor closes on exec; the successor inventories before check-in.
-func lockCustody(stateRoot string) (*os.File, error) {
+func lockCustody(stateRoot string) (*localfs.HeldLock, error) {
 	if err := os.MkdirAll(custodyDir(stateRoot), 0o700); err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func lockCustody(stateRoot string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("worker: lock custody: %w", err)
 	}
-	return f, nil
+	return &localfs.HeldLock{File: f}, nil
 }
 
 func readLedger(dir string) (string, error) {

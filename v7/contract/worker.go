@@ -704,6 +704,7 @@ const (
 	BuildDiagnosticSetup        = "build_setup_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
+	BuildDiagnosticPlatform     = "package_platform_unsupported"
 )
 
 // BuildDiagnosticReason is the public description of an environment build finding.
@@ -735,6 +736,8 @@ func BuildDiagnosticReason(code string) string {
 		return "the lock requires a newer package manager than this worker provides"
 	case BuildDiagnosticTimeout:
 		return "the environment build exceeded its two-hour limit"
+	case BuildDiagnosticPlatform:
+		return "a required package has no build for this machine's platform"
 	default:
 		return "the worker could not complete environment setup"
 	}

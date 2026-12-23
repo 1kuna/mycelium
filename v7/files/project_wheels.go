@@ -16,14 +16,37 @@ import (
 	"mycelium/v7/localfs"
 )
 
-const projectWheelsPath = "/api/files/project-wheels/"
+const (
+	projectWheelsPath = "/api/files/project-wheels/"
+	wheelsFolder      = "project-wheels"
+)
+
+func wheelScope(project string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(project))) }
 
 func projectWheelURL(project, digest string) string {
-	return fmt.Sprintf("%s%x/%s", projectWheelsPath, sha256.Sum256([]byte(project)), digest)
+	return projectWheelsPath + wheelScope(project) + "/" + digest
 }
 
 func (s *Store) projectWheelPath(scope, digest string) string {
-	return filepath.Join(s.root, "project-wheels", scope, digest)
+	return filepath.Join(s.root, wheelsFolder, scope, digest)
+}
+
+func wheelFile(path string, size int64) storedFile {
+	return storedFile{contract.FileRef{SHA256: filepath.Base(path), SizeBytes: size}, path}
+}
+
+// openProjectWheel reads the share's copy when the local one is gone.
+func (s *Store) openProjectWheel(scope, digest string) (*os.File, error) {
+	f, err := os.Open(s.projectWheelPath(scope, digest))
+	if err == nil || s.cold == nil {
+		return f, err
+	}
+	root, shareErr := s.cold.open()
+	if shareErr != nil {
+		return nil, unavailable()
+	}
+	defer root.Close()
+	return root.Open(filepath.Join(wheelsFolder, scope, digest))
 }
 
 // ProjectWheelPresent checks a wheel in this project's namespace only.
@@ -31,12 +54,18 @@ func (s *Store) ProjectWheelPresent(project string, ref contract.FileRef) (bool,
 	if !validRef(ref) || ref.SizeBytes == 0 {
 		return false, ErrIntegrity
 	}
-	path := s.projectWheelPath(fmt.Sprintf("%x", sha256.Sum256([]byte(project))), ref.SHA256)
-	info, err := os.Lstat(path)
+	f, err := s.openProjectWheel(wheelScope(project), ref.SHA256)
 	if missing(err) {
 		return false, nil
 	}
-	return err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes, err
+	if err != nil {
+		return false, err
+	}
+	f, _, _, err = checkedBlob(f, ref.SizeBytes)
+	if f == nil {
+		return false, err
+	}
+	return true, f.Close()
 }
 
 func (s *Store) serveProjectWheel(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +87,7 @@ func (s *Store) serveProjectWheel(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	f, err := os.Open(path)
+	f, err := s.openProjectWheel(scope, digest)
 	if missing(err) {
 		writeError(w, http.StatusNotFound, "file_unknown", "this project has no stored wheel with this digest")
 		return
@@ -114,7 +143,17 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 		return err
 	}
 	// Concurrent verified uploads can only publish the same bytes.
-	return localfs.RenameDurable(tmp, path)
+	if err := localfs.RenameDurable(tmp, path); err != nil {
+		return err
+	}
+	if s.cold != nil {
+		rel, err := filepath.Rel(s.root, path)
+		if err != nil {
+			return err
+		}
+		s.cold.copies.landed(wheelFile(rel, ref.SizeBytes))
+	}
+	return nil
 }
 
 // PutProjectWheel uploads a package independently of any job or input files.
