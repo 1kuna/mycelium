@@ -124,6 +124,7 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		fmt.Fprintf(&text, "Capacity evidence for %s. Eligible jobs are counted individually and may share the same capacity.\n", period)
 		fmt.Fprintln(&text, "Idle hours count a CPU pool with a free core, or an unused device, while ready work waited. Each hour has one reason: the one nearest to being solved.")
 	}
+	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
@@ -222,6 +223,22 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func printReliability(out io.Writer, r *contract.Reliability) {
+	if r == nil || r.Ran == 0 {
+		return
+	}
+	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs that ran (%.1f%%), %d of them after the command had started.\n",
+		r.Affected, r.Ran, 100*float64(r.Affected)/float64(r.Ran), r.Interrupted)
+	for _, t := range r.Faults {
+		fmt.Fprintf(out, "  %s: %d %s, %d %s, %.1f h.\n", strings.ReplaceAll(t.Cause, "_", " "),
+			t.Jobs, plural(t.Jobs, "job"), t.Attempts, plural(t.Attempts, "attempt"), t.Hours)
+	}
+	if y := r.Yields; y != nil {
+		fmt.Fprintf(out, "Policy stops, not faults: %d %s gave up a scarce machine in %d %s, %.1f h.\n",
+			y.Jobs, plural(y.Jobs, "job"), y.Attempts, plural(y.Attempts, "stop"), y.Hours)
+	}
 }
 
 // Group only routine queue-owned waits. Keep repairs, mixed fan-outs and

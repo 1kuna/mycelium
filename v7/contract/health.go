@@ -227,7 +227,29 @@ func (v *View) spellHours(from, through time.Time, counts func(CapacityMiss) boo
 	return hours
 }
 
+// Reliability counts the jobs Mycelium itself delayed or broke, out of the
+// jobs that had an attempt end in the period.
+type Reliability struct {
+	Ran         int            `json:"jobs_ran"`
+	Affected    int            `json:"jobs_affected"`
+	Interrupted int            `json:"jobs_interrupted"` // affected jobs whose command was already running
+	Faults      []AttemptTally `json:"faults,omitempty"`
+	// Yields are stops that gave a scarce machine to a job that needs it.
+	// They follow policy, so they are not faults.
+	Yields *AttemptTally `json:"scarce_yields,omitempty"`
+}
+
+// AttemptTally adds up attempts that ended for one cause. Hours run from
+// grant to end.
+type AttemptTally struct {
+	Cause    string  `json:"cause"`
+	Jobs     int     `json:"jobs"`
+	Attempts int     `json:"attempts"`
+	Hours    float64 `json:"hours"`
+}
+
 type HealthReport struct {
+	Reliability      *Reliability           `json:"reliability,omitempty"` // absent from project health
 	Pipelines        []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings         []OpeningProgress      `json:"openings,omitempty"`

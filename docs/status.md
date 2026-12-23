@@ -148,6 +148,18 @@ finally a job that needs another GPU type. `idle_hours_by_reason` lists them
 for each machine and slot. `seemed_to_fit` means the planner found no reason
 at all, which points at a fault in Mycelium.
 
+For the same period, `myce health` counts the jobs Mycelium delayed or broke,
+out of the jobs that had an attempt end. `reliability` in the JSON groups them
+by cause. A job counts when an attempt ended in a host fault, when a worker
+turned it back, or when the queue lost contact with the machine. It counts
+even if a later attempt succeeded. `jobs_interrupted` are those whose command
+had already started. A failure that Mycelium recorded as the job's own is not
+counted, so the figure can be too low.
+
+`scarce_yields` are stops that gave a scarce machine to a job that needs it.
+They follow policy and are not faults. If that job never ran on the machine,
+the stop is counted as the fault `unused_scarce_yield`.
+
 `myce health --project PROJECT` reports `project_opportunity_hours`: the
 hours a compatible variant or a relaxed pin would have opened for that
 project. Projects can share an opportunity, so these do not add up to the
