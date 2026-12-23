@@ -246,7 +246,7 @@ func (p *pass) reclaim(r *route) {
 // is all r's job lacks there.
 func (p *pass) yieldDisk(r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked {
+	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked || r.diskFits() {
 		return false
 	}
 	roomy := *r
@@ -264,7 +264,6 @@ func (p *pass) yieldDisk(r *route) bool {
 		}
 		return on.fits(r.writes, false)
 	})
-	ok = ok && key != "" // no build is in a refused launch's way when it seems to fit
 	if ok {
 		if p.out.Yields == nil {
 			p.out.Yields = map[string]string{}
