@@ -358,7 +358,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
-	if m.tight || m.stalls(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.stalls(r, nil) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -415,8 +415,11 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	}
 	leaves := p.grace(&contract.RunningAttempt{Machine: r.m.v.ID, Resumable: v.Resumable}, r.j)
 	for _, c := range r.m.claims {
-		if left = min(left, c.at.Sub(p.now)); c.soon || leaves > p.bearable(c) {
+		if c.soon || leaves > p.bearable(c) {
 			return false
+		}
+		if c.at.After(p.now) || !r.m.stalls(c.r, nil) {
+			left = min(left, c.at.Sub(p.now))
 		}
 	}
 	return v.Resumable && left > r.ready+2*p.typical.beat || r.known && finish+r.spread <= left || v.Preemptible && finish <= left
@@ -556,7 +559,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				return false // j can already share: only cores of its own are worth more
 			}
 			c, ok := p.fits(r, removed)
-			return ok && !c.back
+			return ok && !c.back && !r.m.stalls(r, removed)
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
@@ -858,7 +861,9 @@ func (p *pass) overdue(j *job) bool {
 }
 
 // opening is the first time r would have room if nothing new started there,
-// with back once r's job has put back the work that only borrows it.
+// with back once r's job has put back the work that only borrows it. Room a
+// memory stall keeps r out of is none: nothing says when that ends. Urgent
+// work keeps its place there all the same, and worthBack lends it out.
 func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 	m := r.m
 	ends := make([]time.Time, 0, len(m.holds)+1)
@@ -876,7 +881,8 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		}
 		g := by(t)
 		m.asOf = t
-		if devs, ok := m.fit(r, func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }); ok {
+		out := func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }
+		if devs, ok := m.fit(r, out); ok && (urgent(r.j) || !m.stalls(r, out)) {
 			return t, devs, true
 		}
 	}

@@ -710,10 +710,10 @@ type EnvRequest struct {
 	JobEnv func(Activation) map[string]string
 }
 
-// Spare says whether r prepares an environment that no production job and no
-// started job waits for.
+// Spare says whether r prepares an environment that no production job waits
+// for, ahead of its job or at its launch.
 func (r EnvRequest) Spare() bool {
-	return r.BackgroundRAM > 0 && r.DiskWeight < DiskWeight("production", "low")
+	return r.DiskWeight < DiskWeight("production", "low")
 }
 
 type Activation struct {
