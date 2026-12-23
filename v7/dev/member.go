@@ -53,6 +53,10 @@ type memberAddress struct {
 
 func (n *QueueNode) Replicated() bool { return n.routes != nil }
 
+// SharesFiles reports that other machines run members of this queue. A
+// worker on one of them shares its file with a member that never answers it.
+func (n *QueueNode) SharesFiles() bool { return n.routes != nil && len(n.routes.peers) > 0 }
+
 // RemoteMember serves only the authenticated member transport. The
 // joining identity and the public file endpoints stay on the store owner.
 func (n *QueueNode) RemoteMember() bool {
@@ -79,6 +83,11 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 	var file memberConfig
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, err
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), moveEnded)); err == nil {
+		if err := checkNotMoved(dir); err != nil {
+			return nil, err
+		}
 	}
 	n.cluster = &contract.QueueCluster{Cluster: file.Identity.Cluster, SealKey: file.SealKey}
 	if !n.cluster.Valid() {
@@ -111,6 +120,9 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		}
 		m, data, err := core.OpenReturnedMember(ctx, file.Identity, record.Root, record.Seal, *n.cluster, projection, dir, file.Limits, config, api.Alerts, install.OrderedSetting)
 		if err != nil {
+			if next, _ := paged.WriterEnded(projection); next != "" {
+				return nil, fmt.Errorf("this queue ended and moves to queue %s: finish with myce queue move --apply %s", next, config.DB)
+			}
 			return nil, err
 		}
 		n.data = data

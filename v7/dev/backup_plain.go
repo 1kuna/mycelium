@@ -74,7 +74,7 @@ func (b plainBackup) prior(f *os.File) (at time.Time, seq uint64, current bool, 
 	}
 	at, seq = time.Unix(0, h.At).UTC(), h.Sequence
 	if h.Queue != b.queue.ID() {
-		return at, seq, false, errors.New("the published backup belongs to another queue")
+		return at, seq, false, errors.New("the published backup belongs to another queue; move it aside to back up this one")
 	}
 	if h.Generation != b.queue.Generation() {
 		return at, seq, false, errors.New("the published backup is from before a restore, or from another restored copy of this queue; move it aside to back up this one")

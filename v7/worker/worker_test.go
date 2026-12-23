@@ -1724,7 +1724,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
-				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+				h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
 				close(upgraded)
 			}()
 			select {
@@ -1858,7 +1858,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 				t.Fatal("qualification did not start")
 			}
 			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
 			var exited atomic.Bool
 			probed := make(chan contract.Custody, 1)
 			h.runner.exited = func(c contract.Custody) bool {
@@ -1923,12 +1923,100 @@ func (r blockedAttachmentRunner) Start(ctx context.Context, s contract.ProcessSp
 	}
 }
 
+// The queue sharing this machine's binary replaces it. The worker follows once
+// a queue running that build answers. The owner's Off outlasts that and every
+// other reason to restart: the next process would start On again.
+func TestRestartFollowsTheQueueAndNeverUndoesOff(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Replaced = func() bool { return true }
+			h.w.cfg.OnDisk = func(context.Context) (string, error) { return "v2", nil }
+			h.w.off = off
+			h.api.push(contract.CheckinReply{QueueRelease: "v1", QueueReplaced: true})
+			h.cycle()
+			if h.w.restarting() {
+				t.Fatal("ran a binary its queue has not run")
+			}
+			h.api.push(contract.CheckinReply{QueueRelease: "v2"})
+			h.cycle()
+			if h.w.restarting() == off {
+				t.Fatalf("restarting = %v with off = %v", !off, off)
+			}
+			h.w.restartInto() // as a queue move or cluster discovery does
+			if h.w.restarting() == off {
+				t.Fatalf("restarting = %v with off = %v", !off, off)
+			}
+		})
+	}
+}
+
+// Someone installs a newer build on a machine its queue does not share. The
+// older approved release cannot replace it, so the worker takes it over rather
+// than stop starting jobs. On the queue's own machine an unfinished install
+// waits for the queue, and status says so.
+func TestNewerInstallDoesNotStrandTheWorker(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		queueReplaced bool
+		disk          error
+		restart       bool
+		status        string
+	}{
+		{"another machine's queue", false, nil, true, ""},
+		{"unfinished queue install", true, nil, false, "the installed myce is v3 and the queue runs v2"},
+		{"file that does not run", false, errors.New("cut short"), false, "the installed myce does not run"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Version = "v2"
+			h.w.cfg.Replaced = func() bool { return true }
+			h.w.cfg.OnDisk = func(context.Context) (string, error) { return "v3", c.disk }
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return ErrReleaseRefused }
+			h.api.push(contract.CheckinReply{QueueRelease: "v2", QueueReplaced: c.queueReplaced, Release: &contract.ReleaseTarget{Version: "v2"}})
+			h.cycle()
+			if h.w.restarting() != c.restart {
+				t.Fatalf("restarting = %v", h.w.restarting())
+			}
+			if c.restart {
+				return
+			}
+			h.cycle()
+			last := h.api.checkins[len(h.api.checkins)-1]
+			if last.Inventory == nil || !strings.Contains(last.Inventory.WorkerService, c.status) {
+				t.Fatalf("the queue was not told why no job starts: %+v", last.Inventory)
+			}
+		})
+	}
+}
+
+// A queue in replicated mode can still be one server, which speaks for every
+// file that could be its own.
+func TestNewerInstallUnderReplicatedQueue(t *testing.T) {
+	for _, waits := range []bool{false, true} {
+		w := &worker{cfg: Config{Version: "v2", Cluster: "cluster", OnDisk: func(context.Context) (string, error) { return "v3", nil }}}
+		w.upgrade(t.Context(), contract.CheckinReply{QueueRelease: "v2", QueueReplaced: waits}, true)
+		if w.restarting() == waits {
+			t.Errorf("queue unsure = %v: restarting = %v", waits, !waits)
+		}
+	}
+}
+
 func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
+	// The worker replaces its binary, or the queue sharing it does.
+	for _, by := range []string{"worker", "queue"} {
+		t.Run(by, func(t *testing.T) { testUpgradeDuringAttachment(t, by) })
+	}
+}
+
+func testUpgradeDuringAttachment(t *testing.T, by string) {
 	h := newHarness(t)
 	runner := blockedAttachmentRunner{fakeRunner: h.runner, entered: make(chan struct{}),
 		ready: make(chan struct{}), result: make(chan error, 1)}
 	h.w.cfg.Runner = runner
 	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	var replaced atomic.Bool
+	h.w.cfg.Replaced = replaced.Load
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	select {
@@ -1938,7 +2026,11 @@ func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
 	}
 	upgraded := make(chan struct{})
 	go func() {
-		h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+		if by == "queue" {
+			replaced.Store(true)
+		} else {
+			h.w.upgrade(h.ctx, contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}}, false)
+		}
 		close(upgraded)
 	}()
 	select {
@@ -3329,15 +3421,15 @@ func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 			}
 			return nil
 		}}}
-		w.upgrade(context.Background(), target)
-		w.upgrade(context.Background(), target)
+		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
+		w.upgrade(context.Background(), contract.CheckinReply{Release: target}, false)
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 		}
 		if c.wantCalls == 1 {
 			corrected := *target
 			corrected.SHA256 = "corrected"
-			w.upgrade(context.Background(), &corrected)
+			w.upgrade(context.Background(), contract.CheckinReply{Release: &corrected}, false)
 			if calls != 2 || !w.upgraded {
 				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 			}

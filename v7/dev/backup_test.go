@@ -325,6 +325,7 @@ func returnedMember(t *testing.T, generation string, fill func(*store.PagedStand
 	g := contract.TerminalGeneration{Cluster: clusterName, Generation: generation, Term: origin.Term, Index: origin.Index, Sequence: origin.Sequence, Root: origin.Digest}
 	cfg := memberConfig{StoreMember: 1, SealKey: pub, Seed: origin, Limits: limits, Identity: store.ReplicaID{Cluster: clusterName, Member: 1, Generation: generation}}
 	record := returnRecord{Root: origin, Seal: contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(sign, g.SigningBytes())}}
+	require(os.WriteFile(filepath.Join(member, "return.key"), sign.Seed(), 0600))
 	for _, dir := range []string{member, recoveredMember} {
 		require(saveDecision(filepath.Join(dir, "member.json"), cfg))
 		require(saveDecision(filepath.Join(dir, "retired.json"), record))

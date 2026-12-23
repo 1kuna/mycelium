@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
 )
 
 // ID names this queue. A backup carries it, so one queue never replaces the
@@ -37,4 +40,17 @@ func (d *DB) identify() error {
 		return err
 	})
 	return err
+}
+
+// ReadMoved reads the number of the closed queue database at path, and the
+// move recorded in it, if any.
+func ReadMoved(path string) (id uint64, move []byte, err error) {
+	path, err = sqlitePath(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	db := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	defer db.Close()
+	err = db.QueryRow("SELECT value,(SELECT data FROM "+Settings+" WHERE id=?) FROM meta WHERE key='queue'", contract.SettingQueueMove).Scan(&id, &move)
+	return id, move, err
 }
