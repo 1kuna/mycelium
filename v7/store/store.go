@@ -651,7 +651,7 @@ func (t *Tx) row(table, where string, args ...any) ([]byte, error) {
 	var id string
 	var data []byte
 	var intact bool
-	err := t.tx.QueryRow("SELECT "+columns(table, false)[0]+", data, "+t.intact(table, "")+" FROM "+table+" WHERE "+where, args...).Scan(&id, &data, &intact)
+	err := t.tx.QueryRow("SELECT "+keyColumn(table)+", data, "+t.intact(table, "")+" FROM "+table+" WHERE "+where, args...).Scan(&id, &data, &intact)
 	if err == nil && !intact {
 		err = corruptRow(table, id)
 	}

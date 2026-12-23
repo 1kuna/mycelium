@@ -67,6 +67,17 @@ var summed = slices.DeleteFunc(slices.Clone(sourceTables), func(table string) bo
 	return columns(table, false) == nil
 })
 
+// keyColumn names a row in an error message.
+func keyColumn(table string) string {
+	if _, ok := appended[table]; ok {
+		return "n"
+	}
+	if names := columns(table, false); names != nil {
+		return names[0]
+	}
+	return "id"
+}
+
 // rowSum is the checksum of the row that alias names in a statement.
 func rowSum(table, alias string) string {
 	names := columns(table, false)
@@ -83,7 +94,7 @@ func sumColumn(table string) string {
 // intact is a SQL condition: the row is exactly what was written. Seeds
 // have their own digest and may predate row checksums.
 func (t *Tx) intact(table, alias string) string {
-	if t.db == nil || t.db.role != standalone {
+	if t.db == nil || t.db.role != standalone || !slices.Contains(summed, table) {
 		return "1"
 	}
 	return alias + "sum IS " + rowSum(table, alias)
@@ -142,7 +153,7 @@ func verifyRows(ctx context.Context, tx *sql.Tx) error {
 	for _, table := range summed {
 		// NOT INDEXED reads every row, even one its index has lost.
 		var row string
-		err := tx.QueryRowContext(ctx, "SELECT "+columns(table, false)[0]+" FROM "+table+" NOT INDEXED WHERE sum IS NOT "+rowSum(table, "")+" LIMIT 1").Scan(&row)
+		err := tx.QueryRowContext(ctx, "SELECT "+keyColumn(table)+" FROM "+table+" NOT INDEXED WHERE sum IS NOT "+rowSum(table, "")+" LIMIT 1").Scan(&row)
 		if err == nil {
 			return corruptRow(table, row)
 		}

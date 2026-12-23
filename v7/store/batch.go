@@ -114,7 +114,7 @@ func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Recei
 		return nil, nil, err
 	}
 	var existing Receipt
-	t := &Tx{tx: tx, write: true}
+	t := &Tx{db: d, tx: tx, write: true}
 	found, err := t.Get("receipts", op.ID, &existing)
 	if err != nil {
 		return nil, nil, err

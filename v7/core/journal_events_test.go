@@ -51,7 +51,7 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 			return nil
 		}
 		_, err := conn.ExecContext(context.Background(), `PRAGMA query_only=OFF;
-			CREATE TEMP VIEW changes AS SELECT rowid AS rowid,seq,n,at,tbl,id,op,`+name+`(data) AS data FROM main.changes;
+			CREATE TEMP VIEW changes AS SELECT rowid AS rowid,seq,n,at,tbl,id,op,`+name+`(data) AS data,sum FROM main.changes;
 			PRAGMA query_only=ON`, nil)
 		return err
 	})
