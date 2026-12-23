@@ -13,7 +13,10 @@ package probe
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
-// Available memory as vm_stat counts it: free plus inactive pages.
+// Memory no program holds: free pages plus the file cache. The inactive list
+// mixes idle application pages with file cache, and more cache sits on the
+// active list, so free plus inactive can be gigabytes off in either
+// direction. free_count and external_page_count both include speculative pages.
 static int myce_memory(unsigned long long *avail) {
 	mach_port_t host = mach_host_self();
 	vm_size_t page = 0;
@@ -23,7 +26,7 @@ static int myce_memory(unsigned long long *avail) {
 	if (r == KERN_SUCCESS) r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
 	mach_port_deallocate(mach_task_self(), host);
 	if (r != KERN_SUCCESS) return -1;
-	*avail = ((unsigned long long)vm.free_count + vm.inactive_count) * page;
+	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
 	return 0;
 }
 
