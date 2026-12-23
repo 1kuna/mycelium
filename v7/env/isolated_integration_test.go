@@ -143,6 +143,34 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
 			}
 			python = filepath.Join(peer.public.envDir(r.Key), "venv", "bin", "python")
+			// The fetched image starts from the builder's bytecode, and a
+			// job's edit to a package still takes effect.
+			python3 := func(script string) string {
+				out, err := exec.CommandContext(t.Context(), python, "-B", "-v", "-c", "import docopt; "+script).CombinedOutput()
+				if err != nil {
+					t.Fatalf("fetched interpreter: %v\n%s", err, out)
+				}
+				return string(out)
+			}
+			module := peer.public.envDir(r.Key)
+			if out := python3("print('ran ' + docopt.docopt.__code__.co_filename)"); !strings.Contains(out, ".pyc matches "+module) || !strings.Contains(out, "ran "+module) {
+				t.Fatalf("fetched image compiled its sources or names another path:\n%s", out)
+			}
+			sources, err := filepath.Glob(filepath.Join(module, "venv", "lib", "python*", "site-packages", "docopt*", "__init__.py"))
+			if single, _ := filepath.Glob(filepath.Join(module, "venv", "lib", "python*", "site-packages", "docopt.py")); err == nil {
+				sources = append(sources, single...)
+			}
+			if len(sources) != 1 {
+				t.Fatalf("docopt sources: %v, %v", sources, err)
+			}
+			source, err := os.ReadFile(sources[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sources[0], append(source, "\nedited = True\n"...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			python3("assert docopt.edited")
 			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
 				t.Fatalf("fetched interpreter: %v\n%s", err, out)
 			}

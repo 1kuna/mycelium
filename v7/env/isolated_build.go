@@ -593,6 +593,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	// Attempts run from private views that are thrown away, so an image
+	// without bytecode is compiled again at every start. The recorded path is
+	// neutral: Python replaces it on import, and the files can be shared and
+	// moved. A checked hash still notices a source file the attempt edits.
+	// Packages ship templates that do not compile, which is not a failure.
+	phase("compile")
+	python := filepath.Join(image, "venv", "bin", "python")
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-m", "compileall", "-qq", "-j", "0",
+		"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock); err != nil && !IsInstallerExit(err) {
+		return marker{}, err
+	}
 	phase("verify")
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
