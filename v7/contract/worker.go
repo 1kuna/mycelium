@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -419,6 +420,20 @@ func (m QueueMove) Valid(key ed25519.PublicKey, cluster string, highest uint64) 
 	return len(key) == ed25519.PublicKeySize && m.Cluster == cluster && m.Cluster != "" &&
 		m.Queue != "" && m.Term != 0 && m.Term >= highest && ed25519.Verify(key, m.SigningBytes(), m.Signature)
 }
+
+// QueueMoveRecord is the queue.move setting. The queue checks its own copy
+// with SealKey; workers check theirs with the key they pinned.
+type QueueMoveRecord struct {
+	QueueMove
+	SealKey ed25519.PublicKey `json:"seal_key"`
+}
+
+// QueueID is how a move and QueueHeader write a queue's own number.
+func QueueID(id uint64) string { return fmt.Sprintf("%016x", id) }
+
+// QueueHeader names a queue in both directions. A moved worker sends the
+// queue it moved to and accepts no answer from another.
+const QueueHeader = "X-Myce-Queue"
 
 // QueueMoved answers a numbered round after the move. Session is the one the
 // queue holds for this machine: the round it never confirmed either
@@ -969,7 +984,7 @@ type SleepNotice struct {
 	Session string `json:"session"`
 }
 
-// SettingQueueMove holds the QueueMove that ended this queue's predecessor.
+// SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.
 // The import writes it with the rows it brings over.
 const SettingQueueMove = "queue.move"
 

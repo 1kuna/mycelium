@@ -637,6 +637,7 @@ type CompactLocal struct {
 
 const (
 	AlertCheckpointMirrorStuck       = "checkpoint_mirror_stuck"
+	AlertQueueMovePending            = "queue_move_pending"
 	AlertCheckpointMirrorFailing     = "checkpoint_mirror_failing"
 	AlertCheckpointMirrorHeldByFloor = "checkpoint_mirror_held_by_floor"
 )

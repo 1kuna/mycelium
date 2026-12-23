@@ -866,11 +866,9 @@ func (w *worker) cycle(ctx context.Context) {
 			return
 		}
 		if reply.Moved != nil {
-			if err := w.acceptMove(*reply.Moved); err != nil {
+			if err := w.followMove(*reply.Moved); err != nil {
 				log.Printf("worker: queue move: %v", err)
-				return
 			}
-			w.upgraded = true
 			return
 		}
 		if reply.Seal != nil {

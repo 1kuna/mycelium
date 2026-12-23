@@ -46,6 +46,7 @@ type Options struct {
 	Dev             http.Handler // /api/dev/* in myce dev only
 	Local           *contract.CompactLocal
 	Release         string   // queue release, shown as queue_release in status
+	Queue           string   // this queue's own ID (contract.QueueHeader)
 	NotifyAllow     []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
 	QueueBackup     func() contract.QueueBackupHealth
@@ -107,6 +108,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("api: request failed: %s", cause)
 		}
 	}()
+	if s.o.Queue != "" {
+		w.Header().Set(contract.QueueHeader, s.o.Queue)
+		if meant := r.Header.Get(contract.QueueHeader); meant != "" && meant != s.o.Queue {
+			fail(w, &contract.APIError{Status: http.StatusMisdirectedRequest, Code: "queue_mismatch", Message: "this is queue " + s.o.Queue + ", and the request is for queue " + meant})
+			return
+		}
+	}
 	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !s.authorized(r) {
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)

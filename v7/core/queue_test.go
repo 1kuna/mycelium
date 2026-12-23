@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1385,7 +1387,7 @@ func TestLogSpansAndQueueMove(t *testing.T) {
 			t.Fatalf("offset %d: %v", offset, err)
 		}
 	}
-	must(t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, []byte(`{"cluster":"old","term":7,"queue":"new"}`)))
+	e.move(nil)
 	e.reopen()
 	must(t, send(4, "\xa9\n"))
 	logs, err := e.q.Logs(e.ctx, r.Job, 0)
@@ -1399,6 +1401,138 @@ func TestLogSpansAndQueueMove(t *testing.T) {
 		}
 	}
 	must(t, send(6, "still s1\n"))
+}
+
+// move stores a signed move to this queue, after edit has changed it.
+func (e *env) move(edit func(*contract.QueueMoveRecord)) {
+	e.t.Helper()
+	key, signer, err := ed25519.GenerateKey(rand.Reader)
+	must(e.t, err)
+	m := contract.QueueMoveRecord{QueueMove: contract.QueueMove{Cluster: "old", Term: 7, Queue: contract.QueueID(e.q.ID())}, SealKey: key}
+	m.Signature = ed25519.Sign(signer, m.SigningBytes())
+	if edit != nil {
+		edit(&m)
+	}
+	raw, err := json.Marshal(m)
+	must(e.t, err)
+	must(e.t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, raw))
+}
+
+func numbered(machine string, round uint64) contract.Checkin {
+	inv := inventory
+	return contract.Checkin{Machine: machine, Session: "s1", Round: round, Inventory: &inv,
+		Sample: contract.Sample{At: t0, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}}
+}
+
+func TestQueueMoveRefusesIncompleteImport(t *testing.T) {
+	for name, damage := range map[string]func(*env, contract.AttemptRef){
+		"empty move": func(e *env, _ contract.AttemptRef) {
+			e.move(func(m *contract.QueueMoveRecord) { *m = contract.QueueMoveRecord{} })
+		},
+		"unsigned move": func(e *env, _ contract.AttemptRef) { e.move(func(m *contract.QueueMoveRecord) { m.Signature = nil }) },
+		"signed for another queue": func(e *env, _ contract.AttemptRef) {
+			other := newEnv(e.t)
+			other.move(func(m *contract.QueueMoveRecord) {
+				raw, err := json.Marshal(m)
+				must(e.t, err)
+				must(e.t, e.q.SetSetting(e.ctx, contract.SettingQueueMove, raw))
+			})
+		},
+		"log without its end": func(e *env, r contract.AttemptRef) {
+			must(e.t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "AAAA"}}}))
+		},
+		"live attempt without its machine": func(e *env, _ contract.AttemptRef) {
+			_, err := e.q.db.Write(func(tx *store.Tx) error { return tx.Delete(store.Machines, "m1") })
+			must(e.t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.submit(spec("run"))
+			r := e.start("m1", "s1")
+			e.move(nil)
+			e.reopen() // complete: it opens
+			damage(e, r)
+			must(t, e.q.Close())
+			if q, err := Open(e.cfg); err == nil {
+				q.Close()
+				t.Fatal("opened")
+			} else {
+				t.Log(err)
+			}
+		})
+	}
+}
+
+// A machine still in numbered rounds keeps its running job, takes no new
+// one, and is named.
+func TestMachineThatCannotMove(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("run"))
+	live := e.start("m1", "s1")
+	e.checkin("m2", "s1")
+	waiting := e.submit(spec("wait"))
+	e.tick()
+	id := store.AttemptID(contract.AttemptRef{Job: waiting.ID, Attempt: 1})
+	if a := e.q.attempts[id]; a == nil || !a.Unsent {
+		t.Fatalf("no unsent grant to test: %+v", a)
+	}
+	e.move(nil)
+	e.reopen()
+
+	// A write in progress must not let the round pass as an ordinary check-in.
+	writing, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		e.q.mu.Lock()
+		e.q.mu.outside(func() { close(writing); <-release })
+		e.q.mu.Unlock()
+	}()
+	<-writing
+	replies := make(chan contract.CheckinReply, 1)
+	go func() {
+		reply, err := e.q.Checkin(e.ctx, numbered("m2", 1))
+		if err != nil {
+			t.Error(err)
+		}
+		replies <- reply
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if reply := <-replies; reply.Moved == nil || !e.q.machines["m2"].lastSeen.IsZero() {
+		t.Fatalf("answered as an ordinary check-in: %+v", reply)
+	}
+	if a := e.q.attempts[id]; a != nil {
+		t.Fatalf("a machine that cannot start it still holds the job: %+v", a)
+	}
+	for n := range uint64(130) { // over two hours
+		e.clock.Advance(time.Minute)
+		for _, m := range []string{"m1", "m2"} {
+			if _, err := e.q.Checkin(e.ctx, numbered(m, n+2)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.tick()
+	}
+	if a := e.q.attempts[store.AttemptID(live)]; a == nil || !a.Executable() {
+		t.Fatalf("the running job was given up: %+v", a)
+	}
+	named := func() (out []string) {
+		v, err := e.q.View(e.ctx)
+		must(t, err)
+		for _, a := range v.Alerts {
+			if a.Code == contract.AlertQueueMovePending {
+				out = append(out, a.Machine)
+			}
+		}
+		return out
+	}
+	if got := named(); !slices.Equal(got, []string{"m1", "m2"}) {
+		t.Fatalf("named %v", got)
+	}
+	e.checkin("m1", "s1", running(live))
+	if got := named(); !slices.Equal(got, []string{"m2"}) {
+		t.Fatalf("named %v after m1 moved", got)
+	}
 }
 
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {

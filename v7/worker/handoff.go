@@ -108,6 +108,23 @@ func (w *worker) acceptSeal(seal contract.TerminalSeal) error {
 	return w.persistSwitch()
 }
 
+// followMove accepts a move and restarts into it. No launch may begin
+// between the two: the next process adopts only what is on disk. A worker
+// switched Off stays, because a restart would turn it On; it moves when it
+// is next started.
+func (w *worker) followMove(moved contract.QueueMoved) error {
+	w.startMu.Lock()
+	defer w.startMu.Unlock()
+	if err := w.acceptMove(moved); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	off := w.off
+	w.mu.Unlock()
+	w.reexec, w.upgraded = !off, !off
+	return nil
+}
+
 // acceptMove leaves the ended cluster for the queue that continues it. The
 // pinned record is the switch: a crash before it is replaced repeats the
 // round, and one after it starts standalone from the session file. The
@@ -479,6 +496,15 @@ func PinnedCluster(root string) (*contract.QueueCluster, error) {
 	return &pinned.QueueCluster, nil
 }
 
+// MovedTo is the queue this machine moved to, "" if it never moved.
+func MovedTo(root string) (string, error) {
+	pinned, err := readPinned(root)
+	if err != nil || pinned == nil || pinned.Moved == nil {
+		return "", err
+	}
+	return pinned.Moved.Queue, nil
+}
+
 func (w *worker) pinCluster(ctx context.Context) error {
 	queue, ok := w.cfg.API.(interface {
 		QueueCluster(context.Context) (contract.QueueCluster, error)
@@ -501,15 +527,13 @@ func (w *worker) pinCluster(ctx context.Context) error {
 		return err
 	}
 	if pinned != nil {
-		if pinned.Moved != nil && pinned.Cluster == profile.Cluster {
-			return errors.New("worker: this cluster ended; the machine moved to another queue")
+		if pinned.Moved != nil {
+			return errors.New("worker: this machine moved to queue " + pinned.Moved.Queue)
 		}
-		if pinned.Moved == nil && (pinned.Cluster != profile.Cluster || !bytes.Equal(pinned.SealKey, profile.SealKey)) {
+		if pinned.Cluster != profile.Cluster || !bytes.Equal(pinned.SealKey, profile.SealKey) {
 			return errors.New("worker: queue identity changed")
 		}
-		if pinned.Moved == nil {
-			return nil
-		}
+		return nil
 	}
 	return pinQueue(root, pinnedQueue{QueueCluster: profile})
 }

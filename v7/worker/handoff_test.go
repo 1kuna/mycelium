@@ -369,7 +369,20 @@ func TestQueueMove(t *testing.T) {
 				api.edit = func(r *contract.CheckinReply) {
 					*r = contract.CheckinReply{Moved: &contract.QueueMoved{QueueMove: move, Session: held}}
 				}
+				h.w.mu.Lock()
+				h.w.off = true
+				h.w.mu.Unlock()
+				h.cycle() // a restart would turn it On; the move is saved for the next start
+				if to, err := MovedTo(h.root); h.w.upgraded || h.w.reexec || to != "next" || err != nil {
+					t.Fatalf("switched Off: restarting=%t, moved to %q, %v", h.w.upgraded, to, err)
+				}
+				h.w.mu.Lock()
+				h.w.off = false
+				h.w.mu.Unlock()
 				h.cycle()
+				if !h.w.reexec {
+					t.Fatal("a launch can still start after the move")
+				}
 				if pinned, err := PinnedCluster(h.root); !h.w.upgraded || pinned != nil || err != nil {
 					t.Fatalf("did not move: %+v %v", pinned, err)
 				}
@@ -383,7 +396,7 @@ func TestQueueMove(t *testing.T) {
 					t.Fatalf("lost or duplicated the running tree: %+v", c)
 				}
 				h.w.cfg.API = announcedCluster{h.api, contract.QueueCluster{Cluster: testCluster, SealKey: key}}
-				if err := h.w.pinCluster(h.ctx); err == nil || !strings.Contains(err.Error(), "ended") {
+				if err := h.w.pinCluster(h.ctx); err == nil || !strings.Contains(err.Error(), "moved") {
 					t.Fatalf("returned to the ended cluster: %v", err)
 				}
 			})

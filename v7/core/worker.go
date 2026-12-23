@@ -135,6 +135,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, err
 	}
 	q.noteContact(c)
+	if c.Round != 0 && q.moved != nil {
+		return q.answerMoved(c)
+	}
 	q.mu.state.Lock()
 	if q.mu.reserved {
 		if err := ctx.Err(); err != nil {
@@ -152,15 +155,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
-	}
-	if c.Round != 0 && q.moved != nil {
-		// The worker still follows the queue this one continues. Its round
-		// is for that queue: report only what became of the last one.
-		moved := contract.QueueMoved{QueueMove: *q.moved}
-		if m := q.machines[c.Machine]; m != nil {
-			moved.Session = m.rec.Session
-		}
-		return contract.CheckinReply{Moved: &moved}, nil
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
@@ -449,6 +443,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
+	delete(q.following, c.Machine)
 	q.publishContact(c, now, changed, reply)
 	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
@@ -1494,9 +1489,8 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 	row := store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: now, Text: c.Text}
 	if c.Span != nil {
-		var last *store.LogRow
-		if err := tx.Scan(store.Logs, "job=? AND json_extract(data,'$.attempt')=? ORDER BY n DESC LIMIT 1", []any{c.Ref.Job, c.Ref.Attempt},
-			func(_ string, data []byte) error { return unmarshal(data, &last) }); err != nil {
+		last, err := lastLog(tx, c.Ref)
+		if err != nil {
 			return err
 		}
 		// A row stored without an offset can't say where the stream stands.

@@ -234,6 +234,9 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
+	if q, ok := n.Queue.(*core.Queue); ok {
+		o.Queue = contract.QueueID(q.ID())
+	}
 	if n.routes == nil || !n.routes.remoteStore() {
 		o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	}

@@ -87,7 +87,8 @@ type Queue struct {
 	plan         contract.Plan
 	portAdvice   plan.PortAdvice
 	fleet        contract.FleetRelease
-	moved        *contract.QueueMove // the replicated queue this one continues
+	moved        *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following    map[string]follower // machines still sending that queue's numbered rounds
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call
 	fence        map[string]uint64 // file -> epoch of its last condemnation change
@@ -267,6 +268,9 @@ func Open(cfg Config) (*Queue, error) {
 func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
 func (q *Queue) DamageErr() error         { return q.db.Err() }
 
+// ID names this queue: a move to it is signed for this number.
+func (q *Queue) ID() uint64 { return q.db.ID() }
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {
@@ -329,7 +333,7 @@ func claimStateRoot(dir, dbName string) error {
 		name := e.Name()
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
 		}
 	}
@@ -456,7 +460,7 @@ func (q *Queue) load(tx *store.Tx) error {
 	}
 	p.Revision = doc.Revision
 	q.policy, q.policyDoc = p, doc
-	if _, err := tx.Get(store.Settings, contract.SettingQueueMove, &q.moved); err != nil {
+	if err := q.loadMove(tx); err != nil {
 		return err
 	}
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {

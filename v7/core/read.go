@@ -643,6 +643,7 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
+	v.Alerts = q.moveAlerts()
 	return v, live
 }
 
