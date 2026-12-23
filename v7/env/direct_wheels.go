@@ -536,9 +536,7 @@ func (c *Cache) fetchWheel(ctx context.Context, wheel directWheel, f *os.File, h
 		if !stall.Stop() { // making room is not the server's delay
 			return resumed, &wheelTransferError{errWheelStalled}
 		}
-		// Retaining an archive is work ahead of need. It must not evict
-		// what waiting jobs read.
-		hold, err := c.sweep.Need(files.WithBackground(files.WithWriteContent(ctx, publicWheelDir+"/"+wheel.digest)), c.root, size)
+		hold, err := c.sweep.Need(files.WithWriteContent(ctx, publicWheelDir+"/"+wheel.digest), c.root, size)
 		if err != nil {
 			return resumed, err
 		}

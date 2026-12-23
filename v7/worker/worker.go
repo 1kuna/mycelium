@@ -243,6 +243,8 @@ type worker struct {
 
 	preparations map[string]*preparation // environments being built, by recipe key
 	buildStopped time.Time               // when one last gave its room back
+	ramYield     time.Time               // when a build last had to stop for RAM, until there is enough
+	jobsSpared   time.Time               // since when a job over its estimate has waited for builds to give RAM back
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
@@ -1678,8 +1680,9 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
-		// Ordinary installers can outgrow their estimate. Isolated installers
-		// write into backing allocated by the sweeper before they run.
+		// Ordinary installers can outgrow their estimate. An isolated one can't
+		// write past what was reserved above the floor, nor reserve more below
+		// it, so something else took this space.
 		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
 	}
 	if publish {

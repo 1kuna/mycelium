@@ -523,11 +523,11 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 			permit = guard(ctx, pairs)
 		}
 		ok, err := evict(c, func(c candidate) (bool, error) {
+			s.mu.RLock()
+			protected := protectedEntry(s.needed, c.entry)
+			first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
+			s.mu.RUnlock()
 			if guard == nil {
-				s.mu.RLock()
-				protected := protectedEntry(s.needed, c.entry)
-				first := s.needed[c.entry.Key] == "production" || c.entry.ProtectionKey != "" && s.needed[c.entry.ProtectionKey] == "production"
-				s.mu.RUnlock()
 				if first {
 					production = append(production, c)
 					return false, nil
@@ -546,7 +546,11 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 					return removeUnchanged(c)
 				})
 			}
-			if !removed {
+			switch {
+			case removed:
+			case first:
+				production = append(production, c)
+			default:
 				held = append(held, c)
 			}
 			return removed, err
@@ -556,7 +560,10 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		}
 	}
 	if mode == sweepWrite {
-		for _, c := range append(held, production...) {
+		if spare, _ := ctx.Value(spareKey{}).(bool); !spare {
+			held = append(held, production...)
+		}
+		for _, c := range held {
 			if err := ctx.Err(); err != nil {
 				return dev, err
 			}

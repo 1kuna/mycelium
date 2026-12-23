@@ -655,6 +655,9 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		if job := p.plan.Prefetch[id]; job != "" {
 			plan.Prefetch = map[string]string{id: job}
 		}
+		if key, ok := p.plan.Yields[id]; ok {
+			plan.Yields = map[string]string{id: key}
+		}
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}

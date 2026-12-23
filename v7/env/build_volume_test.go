@@ -18,6 +18,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -71,6 +72,22 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 	cmd.Env = append(os.Environ(), "MYCE_TEST_BUILD_HELPER=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("detached helper: %v: %s", err, output)
+	}
+}
+
+// fuse2fs took four times as long for each file once volumes were sized by the
+// machine's free disk instead of the build.
+func TestBuildCapacityFollowsTheBuild(t *testing.T) {
+	c := &Cache{root: t.TempDir()}
+	free, total, err := localfs.Usage(c.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := (free - min(free, files.Floor(total))) / 2
+	for staging, want := range map[uint64]uint64{1 << 30: smallCapacity, 12 << 30: 24 << 30} {
+		if got, err := c.buildCapacity(staging); err != nil || got > want || got < min(want, room/2) {
+			t.Errorf("a %d-byte build gets a %d-byte volume: %v", staging, got, err)
+		}
 	}
 }
 

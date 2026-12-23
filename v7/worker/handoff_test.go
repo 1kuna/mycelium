@@ -857,7 +857,7 @@ func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
 }
 
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
-	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
 	builder.Launch.Expected["ram"] = 2 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}

@@ -248,6 +248,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 	for _, b := range q.plan.Builds[m.ID] {
 		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
 		switch {
+		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
@@ -266,6 +267,13 @@ func (q *Queue) canReplace(b *contract.Build, c contract.Checkin) bool {
 	tier, ok := tiers[b.Recipe.Key]
 	return ok && b.Replaces != "" && slices.Contains(contract.ActiveBuilds(c.Environments), b.Replaces) &&
 		contract.ReplaceableBuild(tier, tiers, []string{b.Replaces}) != ""
+}
+
+// yields says whether the build a job needs the disk of is still under way,
+// and no production job has come to wait for it since.
+func (q *Queue) yields(key string, c contract.Checkin) bool {
+	return !c.Incomplete && slices.Contains(contract.ActiveBuilds(c.Environments), key) &&
+		contract.ReplaceableBuild(contract.JobTier("production", "low"), q.recipeTiers(), []string{key}) != ""
 }
 
 // offerPreparation binds a receipt to the plan's recipe before the worker

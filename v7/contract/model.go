@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -1196,6 +1198,8 @@ type LaunchFailure struct {
 	Failures int        `json:"failures,omitempty"`
 	// Unsupported marks an environment that can't be installed on this platform.
 	Unsupported bool `json:"unsupported,omitempty"`
+	// Cache marks a launch that lacked RAM only because file cache held it.
+	Cache bool `json:"cache,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.
@@ -1571,6 +1575,43 @@ func ReplaceableBuild(tier int, builds map[string]int, active []string) string {
 	return name
 }
 
+// YieldForDisk says whether a job of tier that lacks only disk on m would fit
+// once less urgent builds gave up what they have reserved, written or not,
+// and which of them stops next. That is "" while the disk of those already
+// stopped is on its way. fits is asked with the bytes freed on each volume.
+func (m *MachineView) YieldForDisk(tier int, tiers map[string]int, fits func(freed map[string]uint64) bool) (key string, ok bool) {
+	active := ActiveBuilds(m.Environments)
+	freed, held := map[string]uint64{}, map[string]map[string]uint64{}
+	for _, v := range m.Sample.Disk {
+		for _, w := range v.Writes {
+			build, isBuild := strings.CutPrefix(w.Content, "env/")
+			switch {
+			case !isBuild || w.Remaining == 0:
+			case !slices.Contains(active, build):
+				freed[v.ID] = AddBytes(freed[v.ID], w.Peak)
+			default:
+				if held[build] == nil {
+					held[build] = map[string]uint64{}
+				}
+				held[build][v.ID] = AddBytes(held[build][v.ID], w.Peak)
+			}
+		}
+	}
+	active = slices.DeleteFunc(active, func(key string) bool { return held[key] == nil })
+	for !fits(freed) {
+		next := ReplaceableBuild(tier, tiers, active)
+		if next == "" {
+			return "", false
+		}
+		key = cmp.Or(key, next)
+		for id, bytes := range held[next] {
+			freed[id] = AddBytes(freed[id], bytes)
+		}
+		active = slices.DeleteFunc(active, func(key string) bool { return key == next })
+	}
+	return key, true
+}
+
 // ActiveBuilds lists every build that holds a setup permit on m: those it
 // reports, and offers it has yet to answer.
 func (m *MachineView) ActiveBuilds() []string {
@@ -1614,6 +1655,7 @@ type Plan struct {
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields     map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build        `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs

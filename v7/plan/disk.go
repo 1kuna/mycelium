@@ -229,6 +229,37 @@ func (p *pass) reclaim(r *route) {
 	}
 }
 
+// yieldDisk has less urgent builds on r's machine give up their disk when it
+// is all r's job lacks there.
+func (p *pass) yieldDisk(r *route) bool {
+	m, id := r.m, r.m.v.ID
+	if _, taken := p.out.Yields[id]; taken || m.volumes.space == nil || r.block != nil && !r.diskBlocked {
+		return false
+	}
+	roomy := *r
+	roomy.block = nil
+	if p.fitRoute(&roomy); !roomy.fits || roomy.fence != nil {
+		return false
+	}
+	key, ok := m.v.YieldForDisk(r.j.rank.tier, p.s.BuildTiers, func(freed map[string]uint64) bool {
+		on := m.volumes
+		on.space = maps.Clone(on.space)
+		for volume, bytes := range freed {
+			v := on.space[volume]
+			v.free = contract.AddBytes(v.free, bytes)
+			on.space[volume] = v
+		}
+		return on.fits(r.writes, false)
+	})
+	if ok {
+		if p.out.Yields == nil {
+			p.out.Yields = map[string]string{}
+		}
+		p.out.Yields[id] = key
+	}
+	return ok
+}
+
 // withDiskRoom prices a disk-only change using the same incremental
 // charges as admission. The copy can never alter the live allocation.
 func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machine, uint64) {

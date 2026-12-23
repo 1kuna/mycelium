@@ -2,6 +2,9 @@ package probe
 
 import (
 	"context"
+	"fmt"
+	"math/bits"
+	"os"
 	goruntime "runtime"
 	"slices"
 	"testing"
@@ -175,6 +178,33 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 func TestOSWarningHoldsStartsOnlyWhereItMeansNoRoom(t *testing.T) {
 	linux := goruntime.GOOS == "linux"
 	if noStartRoom(false, true) || !noStartRoom(true, true) || noStartRoom(true, false) == linux {
-		t.Fatal("a Linux stall must hold starts only on unified CUDA; other warnings hold everywhere")
+		t.Fatal("a Linux stall must hold starts only where a CUDA context has no room; other warnings hold everywhere")
+	}
+}
+
+// A new context needs one large free block. How much is free in smaller ones,
+// or in a zone the driver can't use, does not help it.
+func TestContextNeedsOneLargeFreeBlock(t *testing.T) {
+	order := bits.Len(uint(contextBlock/os.Getpagesize())) - 1 // the smallest block that is enough
+	zone := func(name string, largest int) string {
+		s := "Node 0, zone " + name
+		for i := range 14 {
+			s += fmt.Sprintf(" %6d", max(0, 1+largest-i)*4000)
+		}
+		return s + "\n"
+	}
+	for _, tc := range []struct {
+		name, blocks string
+		fits         bool
+	}{
+		{"large enough", zone("DMA", 2) + zone("Normal", order), true},
+		{"larger", zone("Normal", order+2), true},
+		{"plenty, all small", zone("Normal", order-1), false},
+		{"large only where the driver can't go", zone("DMA", 13) + zone("Normal", order-1), false},
+		{"unknown", "", false},
+	} {
+		if contextFits([]byte(tc.blocks)) != tc.fits {
+			t.Errorf("%s: want %t from\n%s", tc.name, tc.fits, tc.blocks)
+		}
 	}
 }

@@ -1161,6 +1161,114 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	}
 }
 
+// Builds together took the last RAM. A job a byte over its estimate was
+// killed for it by the same reading that asked the first build to stop.
+func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
+	const gib = 1 << 30
+	for _, mode := range []string{"one is enough", "all are needed", "stuck"} {
+		stuck := mode == "stuck"
+		h := newHarness(t)
+		w := h.w
+		w.cfg.Node.SetupPermits = 4
+		entered, release := make(chan struct{}, 3), make(chan struct{})
+		w.cfg.Envs = stalledEnvs{entered: entered}
+		if stuck {
+			w.cfg.Envs = stuckEnvs{entered: entered, release: release}
+		}
+		read := func(builds int) {
+			h.prober.set(func(s *contract.Sample) {
+				s.FreeCPUs = 8
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: uint64(12-4*builds) * gib, ReserveBytes: 4 * gib}}
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 8*gib + 1}}}
+			})
+			h.clock.Advance(contract.MemoryPeriod)
+			w.observe(h.ctx, true)
+		}
+		killed := func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.attempts[ref1].stop != nil
+		}
+		read(0)
+		d := start(ref1)
+		d.Launch.Class, d.Launch.Expected = "production", map[string]uint64{"ram": 8 * gib}
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		read(0)
+		for _, key := range []string{"oldest", "older", "newer"} {
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatalf("the %s build never started", key)
+			}
+			h.clock.Advance(time.Millisecond)
+		}
+		w.mu.Lock()
+		oldest, older, newer := w.preparations["oldest"], w.preparations["older"], w.preparations["newer"]
+		w.mu.Unlock()
+		read(2)
+		if newer.ctx.Err() == nil || older.ctx.Err() != nil || killed() {
+			t.Fatalf("%s: newer build stopped %t, older %t, job killed %t", mode, newer.ctx.Err() != nil, older.ctx.Err() != nil, killed())
+		}
+		if stuck {
+			read(2)
+			if killed() {
+				t.Fatal("the job was killed while a build had yet to exit")
+			}
+			h.clock.Advance(yieldTime)
+			read(2)
+			if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
+			}
+			h.clock.Advance(buildWait)
+			read(2)
+			if !killed() {
+				t.Fatal("a build that won't stop switched the memory rule off")
+			}
+		} else {
+			<-newer.done
+			if mode == "all are needed" { // the others grew meanwhile
+				read(2)
+				if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+					t.Fatalf("still short: older build stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
+				}
+				<-older.done
+				<-oldest.done
+				read(0)
+				if killed() {
+					t.Fatal("the job was killed though the builds gave their RAM back")
+				}
+				w.stopPreparations()
+				h.stop()
+				continue
+			}
+			read(1)
+			if killed() || older.ctx.Err() != nil || oldest.ctx.Err() != nil {
+				t.Fatalf("job killed %t, or another build stopped though one was enough", killed())
+			}
+		}
+		close(release)
+		w.stopPreparations()
+		h.stop()
+	}
+}
+
+// During an update an older queue asks a build to give way by naming the one
+// that takes over.
+func TestBuildYieldsToAnOlderQueue(t *testing.T) {
+	w := newHarness(t).w
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	w.preparations = map[string]*preparation{"bulk": {key: "bulk", ctx: ctx, cancel: cancel}}
+	defer func() { w.preparations = nil }()
+	w.applyPreparation(contract.CheckinReply{PrepareKey: "urgent"})
+	if ctx.Err() == nil {
+		t.Fatal("the build kept its room")
+	}
+}
+
 // A queue takes one log per check-in and settles a failure on its first
 // report, so each failure goes out with its own log.
 func TestFailedPreparationsEachReportTheirLog(t *testing.T) {

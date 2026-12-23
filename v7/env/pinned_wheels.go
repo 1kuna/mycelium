@@ -80,7 +80,13 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	wheels.inUse[r.Key]++ // keeps the record of which wheels this recipe used
 	wheels.mu.Unlock()
 	defer wheels.Release(r.Key)
-	lock, server, err := wheels.serveWheels(ctx, in.scratch, r.Key, "", in.unsized, plan, in.admit)
+	fetch := ctx
+	if in.admit == nil || req.Spare() {
+		// Retaining an archive is work ahead of need. It must not evict
+		// what waiting jobs read.
+		fetch = files.WithBackground(ctx)
+	}
+	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", in.unsized, plan, in.admit)
 	if err != nil {
 		return false, err
 	}

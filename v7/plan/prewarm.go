@@ -134,7 +134,8 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.WaitingToRetry(p.now, m.v.Sample) || !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {
 		return false
 	}
-	return state.State == contract.EnvironmentBuilding ||
+	_, yields := p.out.Yields[m.v.ID]
+	return state.State == contract.EnvironmentBuilding || !yields &&
 		p.admitPreparation(m, r.missing.Key, r.preparationDisk(), p.replacedBuild(r), false) == ""
 }
 
