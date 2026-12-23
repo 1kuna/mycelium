@@ -17,3 +17,15 @@ func Lstat(p string) *Meta {
 	}
 	return m
 }
+
+// DatedHere says that this machine's clock dates the changes to p.
+func DatedHere(string) bool { return true }
+
+// Born is when what is at p was made, 0 when that is unknown.
+func Born(p string) int64 {
+	var s syscall.Stat_t
+	if syscall.Lstat(p, &s) != nil {
+		return 0
+	}
+	return s.Birthtimespec.Nano()
+}

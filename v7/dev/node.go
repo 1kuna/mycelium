@@ -25,6 +25,7 @@ import (
 	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 	"mycelium/v7/pour"
@@ -538,15 +539,12 @@ type WorkerConfig struct {
 // machine and runs its worker loop until ctx ends.
 func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	n := cfg.Node
-	for _, dir := range []string{n.StateRoot, n.CacheRoot} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-	}
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
 	projectWheels := env.ProjectWheelCache(environments)
-	if err := os.MkdirAll(projectWheels, 0700); err != nil {
+	if err := startup.Wait(ctx, "the worker's folders", func() error {
+		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700))
+	}); err != nil {
 		return err
 	}
 	runner := cfg.Runner
@@ -591,9 +589,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if lender, ok := cfg.Transfer.(interface {
 		LendDisk(context.Context, string, string, uint64) error
 	}); ok && n.StorageDisk != "" {
-		if err := lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB)); err != nil {
-			log.Printf("worker: storage disk is not lent: %v", err)
-		}
+		go func() { // the disk can be mounted late
+			_ = startup.WaitAny(ctx, "the storage disk it lends", func() error {
+				return lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB))
+			})
+		}()
 	}
 	var images env.ImageShare
 	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
@@ -627,8 +627,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			sum := sha256.Sum256([]byte(n.StateRoot))
 			wc.TempLink = "/tmp/myce-" + hex.EncodeToString(sum[:4])
 		}
-		profile, err := worker.PinnedCluster(n.StateRoot)
-		if err != nil {
+		var profile *contract.QueueCluster
+		if err := startup.Wait(ctx, "the record of this worker's queue", func() (err error) {
+			profile, err = worker.PinnedCluster(n.StateRoot)
+			return err
+		}); err != nil {
 			return err
 		}
 		if profile != nil {

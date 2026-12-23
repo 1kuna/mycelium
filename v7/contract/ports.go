@@ -662,7 +662,7 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
-	RecoverBuilds(ctx context.Context) error   // settle incomplete verified image builds at startup
+	RecoverBuilds(ctx context.Context)         // clear unfinished image builds in the background
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string           // keys present and current check verdicts

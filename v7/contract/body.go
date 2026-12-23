@@ -27,10 +27,7 @@ type Lent struct {
 // Bodies is the reply of GET /api/bodies.
 type Bodies struct {
 	Bodies []Body `json:"bodies"`
-	// Removed are computers whose access the owner took away. A home drops
-	// its connections to them; a name that is only missing may be alive.
-	Removed []string `json:"removed,omitempty"`
-	// Version changes when a computer comes, goes or is removed. Sent back as
+	// Version changes when a computer comes or goes. Sent back as
 	// ?after=, it holds the request until then, so homes hear at once.
 	Version int64 `json:"version"`
 }
@@ -42,10 +39,9 @@ const BodiesWait = 20 * time.Second
 const BodyPeriod = 2 * time.Second
 
 const (
-	RouteBody     = "POST /api/bodies"        // Body -> {}
-	RouteBodies   = "GET /api/bodies"         // ?after=Version waits up to BodiesWait -> Bodies
-	RouteDonor    = "POST /api/workers/donor" // DonorAsk -> Body, or no_donor
-	RouteBodyGone = "DELETE /api/bodies"      // Body{Machine, Pin}: it stops lending -> {}
+	RouteBody   = "POST /api/bodies"        // Body -> {}
+	RouteBodies = "GET /api/bodies"         // ?after=Version waits up to BodiesWait -> Bodies
+	RouteDonor  = "POST /api/workers/donor" // DonorAsk -> Body, or no_donor
 )
 
 // DonorAsk is a worker looking for a machine whose tools and environments

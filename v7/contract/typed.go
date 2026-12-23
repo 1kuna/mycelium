@@ -11,6 +11,9 @@ type Typed struct {
 	Machine string `json:"machine"`
 }
 
+// TypedProject has the jobs of typed commands. Each one's submission key is its Call.
+const TypedProject = "default"
+
 // Blocker says why the command can't run on this lane of machine, or "".
 func (t *Typed) Blocker(machine string, lane ExecutionLane) string {
 	switch {

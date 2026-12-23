@@ -536,7 +536,7 @@ func (fakeEnvs) AttemptFailures(contract.Inventory) []string { return nil }
 
 func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
 func (fakeEnvs) Release(...string)                    {}
-func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
+func (fakeEnvs) RecoverBuilds(context.Context)        {}
 func (fakeEnvs) HoldRecovered(...string) func()       { return func() {} }
 func (fakeEnvs) PruneRetired(context.Context) error   { return nil }
 func (fakeEnvs) Entries() []contract.CacheEntry       { return nil }

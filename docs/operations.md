@@ -728,10 +728,12 @@ neither runs such commands nor lends its files, and its jobs run as before.
   the guest kernel described above, and sees the files of the first one's
   machine.
 - **The copy counts** when it ends with exit code 0, reached for no network,
-  GPU or service, and the first one still has only computed. Then the first is
-  stopped, and the copy's output and changed files appear where it was typed.
-  Otherwise it is dropped and the first goes on, so a machine that is slow, lost
-  or wrong costs nothing.
+  GPU or service, the first one still has only computed, and every file and
+  folder the copy looked at is as it was before the command began. The dates on
+  disk tell, so this needs a local disk. Then the first is stopped, and the
+  copy's output and changed files appear where it was typed: all of them, or
+  none when one can't be made. Otherwise the copy is dropped and the first goes
+  on, so a machine that is slow, lost or wrong costs nothing.
 - **Most builds and test runs stay** where they are typed, because they write as
   they go. So does everything typed on a Mac or on Windows: no other machine can
   show it those files yet.
@@ -1363,6 +1365,21 @@ certificate pin and credential before switching to a reachable member. The last
 successful check-in address stays available alongside discovery at startup and
 during reconnects. The original joining address still identifies local attempt
 state.
+
+A worker or queue starts by itself after a restart, an update or a crash. While
+something it needs is only late or busy, such as a mount, a full disk, a locked
+database or a port still in use, it keeps trying and logs
+`start: waiting for ...`. A missing or damaged configuration still ends the
+start with an error. systemd then starts the service again after a pause that
+grows to 15 seconds, and never gives up. That rule is the drop-in
+`10-keep-running.conf` beside the unit; each start writes it, so an update
+brings it to an existing installation.
+
+An environment setup that can't stop yet, for example one waiting on a stalled
+disk, holds only its own folder and memory. The worker takes other work and
+clears the folder once the setup has gone. `myce health` shows it as
+`Clearing a stopped environment setup`, and marks a worker that stopped
+checking in as `DOWN`.
 
 ## Remove a worker for good
 

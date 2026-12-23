@@ -333,7 +333,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	}
 	// What is free now is the most it may take: only pages it touches are
 	// really taken.
-	memory := max(min(free, total*3/4), p.Memory, 1<<30)
+	memory := max(min(free, total*3/4), 1<<30)
 	if p.Limit != 0 {
 		memory = min(max(p.Limit, 512<<20), total*3/4)
 	}
