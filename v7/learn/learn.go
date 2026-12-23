@@ -322,7 +322,7 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 	for _, o := range sorted {
 		s.fold(o)
 		s.Folded++
-		if o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned {
+		if o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
 			s.Interruptions[o.Machine]++
 		}
 		if o.Outcome == contract.OutcomeAccepted && o.Work != "" {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
@@ -23,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
+	if q.cfg.NoForms || w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil {
 		return
 	}
 	v := variants[st.Variant]
@@ -36,12 +37,13 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 			return // one at a time
 		}
 		// The noise run must repeat the same work, whichever job asked.
-		t.Kind, t.Check, t.Source = contract.TrialNoise, other.Job, other.Source
-		if src = w.view(t.Source); src == nil {
-			if src = q.storedJob(t.Source); src == nil {
-				return
-			}
+		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
+		if first == nil || q.storedJob(other.Job) == nil {
+			// Its records have expired, so there is nothing left to finish.
+			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
+			continue
 		}
+		t.Kind, t.Check, t.Source, src = contract.TrialNoise, other.Job, other.Source, first
 	}
 	j := &store.Job{ID: t.Job, Spec: trialSpec(src, v), Trial: &t}
 	j.MemoryRecipe = j.Spec.MemoryRecipe()
@@ -89,9 +91,9 @@ func (w *txn) setTrials(fn func(store.Trial) (store.Trial, bool)) {
 	w.kick = true
 }
 
-// formFault says why an attempt's form, rather than its job, was at fault. A
-// command that fails in a translated program gets the benefit of the doubt
-// and runs again as written; if it fails there too, the job is at fault.
+// formFault says why an attempt's form, rather than its job, was at fault.
+// However a rebuilt program fails, its job gets the benefit of the doubt and
+// runs again as written; if it fails there too, the job is at fault.
 func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *contract.Cause) string {
 	variants := q.variants[a.Ref.Job]
 	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || cause == nil {
@@ -106,10 +108,22 @@ func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *con
 	if cause.Code == contract.CauseQualificationFailed {
 		return "the extension's own check does not pass there"
 	}
-	if variants[a.Variant].Form.Check && outcome == contract.OutcomeJobFault && (cause.Class == "command_exit" || cause.Operation == "outputs") {
-		return cmp.Or(cause.Reason, "the program failed there")
+	if variants[a.Variant].Form.Check && outcome == contract.OutcomeJobFault {
+		return cmp.Or(cause.Reason, strings.TrimSuffix("the program failed there: "+cause.Code, ": "))
 	}
 	return ""
+}
+
+// onlyRoom reports a fault that says a form had too little time or memory, or
+// never began, and nothing of the answers it gives.
+func onlyRoom(a *store.Attempt, c *contract.Cause) bool {
+	switch {
+	case c == nil || c.Code == contract.CauseFormRefused || c.Code == contract.CauseQualificationFailed:
+		return false
+	case c.Code == contract.CauseMemoryOverExpected || c.Code == "memory_killed" || c.Code == "wall_time_exceeded":
+		return true
+	}
+	return a.StartedAt == nil
 }
 
 // rebuildFault reports a failure to rebuild an environment that may not
@@ -177,14 +191,14 @@ func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcom
 		if cause != nil && cause.Code == contract.CauseFormRefused {
 			t.Report.Refused = fault
 		}
-		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) {
+		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) && !onlyRoom(a, cause) {
 			return t, true
 		}
 		// Nothing was learned, and it may run again: at once if it was only
 		// stopped, later each time if it failed.
 		if rebuildFault(cause) {
 			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause)
-		} else if a.StartedAt != nil && (outcome == contract.OutcomeJobFault || outcome == contract.OutcomeHostFault) {
+		} else if fault != "" || a.StartedAt != nil && (outcome == contract.OutcomeJobFault || outcome == contract.OutcomeHostFault) {
 			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
 				Unsettled: "its trial ended early: " + causeText(cause)})
 		}
@@ -214,6 +228,60 @@ func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
 			continue
 		}
 		q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+	}
+}
+
+// asWritten says why a job may run in no rebuilt form; "" means it may.
+func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
+	switch {
+	case q.cfg.NoForms:
+		return "rebuilt forms are turned off on this queue"
+	case j.FormFailed != "":
+		return "this job failed in a rebuilt form, so it runs as written"
+	case fed[j.ID] || fed[j.Parent]:
+		return "a production job takes its result, so it runs as written"
+	}
+	return ""
+}
+
+// forProduction is the work whose results a production job is waiting for,
+// directly or through others. The caller holds q.mu.
+func (q *Queue) forProduction() map[string]bool {
+	fed := map[string]bool{}
+	var mark func(*store.Job)
+	mark = func(j *store.Job) {
+		for j != nil {
+			if after := j.Spec.After; after != nil && !fed[after.Job] {
+				fed[after.Job] = true
+				mark(q.jobs[after.Job])
+			}
+			j = q.jobs[j.Parent]
+		}
+	}
+	for _, j := range q.jobs {
+		if j.Spec.EffectiveClass() == "production" && !j.State.Terminal() {
+			mark(j)
+		}
+	}
+	return fed
+}
+
+// stopForProduction sends back work that was already running rebuilt when a
+// production job asked for its result.
+func (q *Queue) stopForProduction(w *txn) {
+	var fed map[string]bool
+	for _, a := range q.attempts {
+		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
+		if j == nil || j.Trial != nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+			variants[a.Variant].Form == nil || !variants[a.Variant].Form.Check {
+			continue
+		}
+		if fed == nil {
+			fed = q.forProduction()
+		}
+		if fed[j.ID] || fed[j.Parent] {
+			q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopForm})
+		}
 	}
 }
 
@@ -248,9 +316,12 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 			continue
 		}
 		verdict, noise, err := q.judge(ctx, t)
-		if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil { // a result that can't be read now won't be there later
 			failures = append(failures, err)
-			continue
+			verdict, noise = contract.FormResult{Unsettled: "its result could not be read: " + err.Error()}, false
 		}
 		q.mu.Lock()
 		err = q.tx(func(w *txn) error {

@@ -69,7 +69,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
-	formFault := q.formFault(a, outcome, cause)
+	formFault, asReported := q.formFault(a, outcome, cause), outcome
 	if formFault != "" {
 		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
 	}
@@ -177,6 +177,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
 	}
+	if formFault != "" && onlyRoom(a, cause) {
+		o.Outcome = asReported // what it used is still evidence of what it needs
+	}
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}
@@ -188,7 +191,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	if j.Trial == nil { // the queue's own checks cost their project nothing
+		q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	}
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -226,6 +231,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if rebuildFault(cause) {
 			j.FormWhy = ""
 			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause)
+		} else if onlyRoom(a, cause) {
+			j.FormWhy = ""
+			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
 		}
 		q.requeue(w, j, "runs as written instead: "+formFault)
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):

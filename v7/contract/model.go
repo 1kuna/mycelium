@@ -1290,7 +1290,7 @@ type JobView struct {
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
-	FormFailed string `json:"-"` // variant key of a form this job failed in: it runs as written instead
+	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 }
@@ -1703,7 +1703,7 @@ const (
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
 	StopPause    StopCause = "pause" // myce pause --yield
-	StopForm     StopCause = "form"  // its form has been shown to give a different answer
+	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 

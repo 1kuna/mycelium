@@ -1061,8 +1061,8 @@ func (p *pass) try() {
 	var order []*job
 	for i := range p.s.Jobs {
 		j := p.jobs[p.s.Jobs[i].ID]
-		if a := j.v.Running; a != nil && a.Trial {
-			continue
+		if a := j.v.Running; a != nil && a.Trial || serves(j.v) {
+			continue // a check of work that never ends would never end either
 		}
 		again[kind(j)]++
 		for k, e := range j.v.Estimates {

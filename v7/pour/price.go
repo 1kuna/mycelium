@@ -95,6 +95,10 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	if r.never = p.size(r, lane); r.never != "" {
 		return r
 	}
+	if w := j.v.WallTime; v.Form != nil && v.Form.Check && w > 0 && !j.v.Resumable && est.Duration != contract.Unknown && est.Duration > w {
+		r.never = "its rebuilt form takes longer here than its time limit"
+		return r
+	}
 	if v.Cards == 0 && !r.allows(nil) {
 		r.never = est.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 		return r
@@ -112,11 +116,11 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
 			r.block = &x
 		}
-		if r.block == nil && p.now.Before(est.TryAfter) {
-			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its environment could not be rebuilt for this GPU last time")
-			x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
-			r.block = &x
-		}
+	}
+	if r.block == nil && p.now.Before(est.TryAfter) {
+		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
+		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
+		r.block = &x
 	}
 	return r
 }

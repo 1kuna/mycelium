@@ -66,6 +66,8 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	default:
 		return
 	}
-	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeJobFault
+	// A queue from before rebuilt forms places a host fault again, and as
+	// written, where it would fail the job for a fault of its own.
+	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
 	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
 }

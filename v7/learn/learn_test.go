@@ -663,3 +663,14 @@ func TestSharingCountsDeviceFaults(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestAVerdictIsNoInterruption(t *testing.T) {
+	var s State
+	s.Fold([]contract.Observation{
+		{Machine: "m", Outcome: contract.OutcomePlanned, Form: &contract.FormResult{Program: "p", Shown: true}},
+		{Machine: "m", Outcome: contract.OutcomePlanned},
+	}, nil)
+	if s.Interruptions["m"] != 1 {
+		t.Fatalf("interruptions %v", s.Interruptions)
+	}
+}

@@ -1754,7 +1754,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 		n += q.learned.Interruptions[m.rec.ID]
 	}
 	for _, o := range q.obs {
-		if o.Machine == m.rec.ID && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
+		if o.Machine == m.rec.ID && o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
 			n++
 		}
 	}

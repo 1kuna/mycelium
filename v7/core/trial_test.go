@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"slices"
 	"strconv"
@@ -546,16 +547,59 @@ func TestOneMatchCarriesTwoRunningJobs(t *testing.T) {
 	}
 }
 
-// A job that failed in one rebuilt form runs as written, not in the next one.
+// However a job fails in a rebuilt form, it runs again as written: not failed,
+// and not in the next form. Too little time or memory is no verdict on the form.
 func TestAFailedFormIsTheLast(t *testing.T) {
 	t.Parallel()
-	f := newFormRig(t, 1, contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1, Exclusive: true,
-		Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}})
-	spark := gpuStation(f.rig, "spark", "linux", "arm64", "cuda")
-	spark.report(t)
-	f.macs = append(f.macs, spark)
-	f.know(t, metalForm, contract.FormResult{Shown: true})
-	f.know(t, "linux/arm64/cuda/1/gpu-from-xpu", contract.FormResult{Shown: true})
+	code := 1
+	for name, tc := range map[string]struct {
+		cause contract.Cause
+		room  bool
+	}{
+		"exit":      {contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}, false},
+		"wall time": {contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}, true},
+		"memory":    {contract.Cause{Operation: "run", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true}, true},
+		"killed":    {contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}, true},
+		"any other": {contract.Cause{Operation: "run", Class: "job", Code: "something_new"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormRig(t, 1, contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1, Exclusive: true,
+				Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}})
+			spark := gpuStation(f.rig, "spark", "linux", "arm64", "cuda")
+			spark.report(t)
+			f.macs = append(f.macs, spark)
+			f.know(t, metalForm, contract.FormResult{Shown: true})
+			f.know(t, "linux/arm64/cuda/1/gpu-from-xpu", contract.FormResult{Shown: true})
+			f.occupyHome(t)
+			id, failed := f.job(t), 0
+			for range 8 {
+				f.round(t)
+				for _, s := range f.macs {
+					if d := f.live[s]; d != nil && d.Launch.Trial == "" && d.Ref.Job == id {
+						failed++
+						all := uint64(1) << 50 // more than any machine here has
+						f.end(t, s, contract.AttemptResult{Outcome: contract.OutcomeJobFault, Cause: &tc.cause,
+							Peaks: map[string]contract.PoolPeak{"ram": {Bytes: all, Expected: all, OverE: tc.room, Killed: tc.room}}})
+					}
+				}
+			}
+			if got := f.read(t, id); failed != 1 || got.State != contract.StateQueued {
+				t.Fatalf("it failed %d times in rebuilt forms and is %s", failed, got.State)
+			}
+			if j := f.q.jobs[id]; (j.FormWhy == "") != tc.room {
+				t.Fatalf("held against the form: %q", j.FormWhy)
+			}
+			rests := slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil && o.Form.Unsettled != "" })
+			if rests != tc.room {
+				t.Fatalf("the form rests: %t", rests)
+			}
+		})
+	}
+}
+
+// occupyHome keeps the GPU jobs are written for busy with production.
+func (f *formRig) occupyHome(t *testing.T) {
+	t.Helper()
 	busy := spec("python", "other.py")
 	busy.Class = "production"
 	f.queue(t, busy)
@@ -563,18 +607,105 @@ func TestAFailedFormIsTheLast(t *testing.T) {
 	if f.live[f.home] == nil {
 		t.Fatal("setup: the job's own GPU is free")
 	}
-	id, failed := f.job(t), 0
-	for range 8 {
+}
+
+// Production takes only results made as written, also through other work and
+// when it asks after the work began.
+func TestWorkForProductionRunsAsWritten(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	f.occupyHome(t)
+	first := f.job(t)
+	f.round(t)
+	mac := f.macs[0]
+	if d := f.live[mac]; d == nil || d.Ref.Job != first || d.Launch.Trial != "" {
+		t.Fatalf("setup: %+v", d)
+	}
+	between := spec("python", "between.py")
+	between.Outputs = map[string]string{"mid.json": "results"}
+	between.After = &contract.PieceDependency{Job: first, Outputs: map[string]string{"in.json": "out.json"}}
+	last := spec("python", "last.py")
+	last.Class = "production"
+	last.After = &contract.PieceDependency{Job: f.queue(t, between).ID, Outputs: map[string]string{"in.json": "mid.json"}}
+	f.queue(t, last)
+	f.plan(t)
+	a := f.q.attempts[store.AttemptID(f.live[mac].Ref)]
+	if a == nil || a.Stop == nil || a.Stop.Cause != contract.StopForm {
+		t.Fatalf("still running rebuilt for production: %+v", a)
+	}
+	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopForm})
+	for range 3 {
+		f.round(t)
+		if d := f.live[mac]; d != nil && d.Launch.Trial == "" {
+			t.Fatalf("started rebuilt again: %+v", d.Ref)
+		}
+	}
+	if got := f.read(t, first); got.State != contract.StateQueued {
+		t.Fatal(got.State)
+	}
+}
+
+// One setting turns rebuilt forms off, known good or not.
+func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 2)
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	f.q.cfg.NoForms = true
+	for range 4 {
+		f.job(t)
+	}
+	for range 3 {
 		f.round(t)
 		for _, s := range f.macs {
-			if d := f.live[s]; d != nil && d.Launch.Trial == "" && d.Ref.Job == id {
-				failed++
-				f.fail(t, s)
+			if d := f.live[s]; d != nil {
+				t.Fatalf("a rebuilt form started: %+v", d.Launch.Variant)
 			}
 		}
 	}
-	if got := f.read(t, id); failed != 1 || got.State != contract.StateQueued {
-		t.Fatalf("it failed %d times in rebuilt forms and is %s", failed, got.State)
+	if f.live[f.home] == nil {
+		t.Fatal("nothing runs as written")
+	}
+}
+
+type brokenBlobs struct{ contentBlobs }
+
+func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
+	return nil, errors.New("the file is gone")
+}
+
+// A check that can't be finished is dropped and begun again, and costs the
+// project none of its share.
+func TestAStuckCheckStartsOver(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	first := f.job(t)
+	f.job(t)
+	program := f.q.program(f.q.jobs[first])
+	f.q.mu.Lock()
+	must(t, f.q.tx(func(w *txn) error {
+		w.trials = []store.Trial{{Job: "expired", Source: "gone", Program: program, Variant: metalForm, Machine: "mac0", Kind: contract.TrialCheck, NeedsNoise: true}}
+		return nil
+	}))
+	f.q.mu.Unlock()
+	f.round(t)
+	f.round(t)
+	d := f.live[f.macs[0]]
+	if d == nil || d.Launch.Trial != contract.TrialCheck || len(f.q.trials) != 1 || f.q.trials[0].Job != d.Ref.Job {
+		t.Fatalf("no new check: %+v, pending %+v", d, f.q.trials)
+	}
+	before := f.q.usage
+	f.succeed(t, f.macs[0])
+	if len(f.q.usage) != len(before) || f.q.usage[f.q.jobs[first].Spec.Project].Seconds != 0 {
+		t.Fatalf("a check used the project's share: %+v", f.q.usage)
+	}
+	f.succeed(t, f.home)
+	f.q.cfg.Blobs = brokenBlobs{f.blobs}
+	if err := f.q.judgeTrials(t.Context()); err == nil {
+		t.Fatal("an unreadable result went unreported")
+	}
+	if last := f.q.obs[len(f.q.obs)-1]; len(f.q.trials) != 0 || last.Form == nil || last.Form.Unsettled == "" {
+		t.Fatalf("still pending: %+v, last %+v", f.q.trials, last)
 	}
 }
 

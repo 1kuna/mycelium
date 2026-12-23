@@ -269,6 +269,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
 		}
 	}
+	fed := q.forProduction()
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
@@ -327,6 +328,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		v.AsWritten = q.asWritten(j, fed)
 		if dep := j.Dependency; dep != nil && !v.Ephemeral && (producers[dep.Execution] != nil || len(pieces) > 0) {
 			for name, ref := range dep.Files {
 				m := producers[dep.Execution]
@@ -571,7 +573,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if parent := q.jobs[j.Parent]; parent != nil {
 		v.Entry = parent.Spec.Name
 	}
-	v.Opening, v.FormFailed = j.Opening, j.FormFailed
+	v.Opening = j.Opening
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
@@ -781,9 +783,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 					}
 					e.FormLeft = max(0, e.FormLeft-others)
 					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
-					if j.FormFailed != "" {
-						e.Refused = "this job failed in a rebuilt form, so it runs as written"
-					}
+					e.Refused = cmp.Or(j.AsWritten, e.Refused)
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
@@ -931,6 +931,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
 		}
+		q.stopForProduction(w)
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
 			// a confirmed start or loss of eligibility ends it.
@@ -960,7 +961,13 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 // with these counted.
 func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int) bool {
 	v, m := q.variants[j.ID][st.Variant], q.machines[st.Machine]
-	if v.Form == nil || !v.Form.Check || j.Spec.Extension != "" || q.estimator == nil || m == nil {
+	if v.Form == nil || !v.Form.Check {
+		return true
+	}
+	if q.asWritten(j, q.forProduction()) != "" {
+		return false
+	}
+	if j.Spec.Extension != "" || q.estimator == nil || m == nil {
 		return true
 	}
 	use := formUse{q.program(j), contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target))}

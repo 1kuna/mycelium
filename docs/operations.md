@@ -1370,7 +1370,11 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
-Restart the queue role after either change. An unknown name stops it from
+`"no_rebuilt_forms": true` keeps the planner but runs every job as written:
+nothing new starts, or is tried, in a [form rebuilt for another GPU](scheduling.md#gpu-forms).
+What already runs in one finishes, and proofs are kept.
+
+Restart the queue role after any of these changes. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
 gateway's preview all come from the planner in charge.
 

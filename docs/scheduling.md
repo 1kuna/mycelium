@@ -51,9 +51,14 @@ mismatch refuses the form for the whole kind, and jobs still running in it go
 back to run as written. Proofs belong to the version of the translation that
 ran: a new version starts again.
 
-A trial's output is never delivered. A job that fails in a rebuilt form runs
-again as written, never in another form, and the form is refused if that
-succeeds. Production jobs, jobs with a pinned card, a `reference` or
+A trial's output is never delivered. Trials do not count against a project's
+share. A job that fails in a rebuilt form for any reason runs again as written,
+never in another form, and the form is refused if that succeeds. Running out of
+time or memory says nothing about its answers, so then the form only rests for
+a while. Work whose result a production job is waiting for runs as written, and
+is sent back if it had started rebuilt. Services and other work without an end
+get no trials. The queue setting `no_rebuilt_forms` turns all of this off.
+Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
 kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no
 derived variant.

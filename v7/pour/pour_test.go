@@ -1051,6 +1051,19 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 	if pl = New().Plan(s); len(pl.Trials) != 1 || pl.Trials[0].Machine != "mac2" {
 		t.Fatalf("trials %+v, builds %+v", pl.Trials, pl.Prewarm)
 	}
+	for name, serve := range map[string]func(*contract.JobView){
+		"replica": func(j *contract.JobView) { j.Replica = true }, "resident": func(j *contract.JobView) { j.ResidentStage = true },
+		"interactive": func(j *contract.JobView) { j.Class, j.WallTime = "interactive", 0 },
+	} {
+		s = w.snapshot()
+		s.Machines[2].Ready = []string{"rebuilt"}
+		for i := range s.Jobs {
+			serve(&s.Jobs[i])
+		}
+		if pl = New().Plan(s); len(pl.Trials) != 0 || len(pl.Prewarm) != 0 {
+			t.Fatalf("%s: a check that never ends: %+v, builds %+v", name, pl.Trials, pl.Prewarm)
+		}
+	}
 	s = w.snapshot()
 	for k, e := range s.Jobs[0].Estimates {
 		e.TryAfter = s.Now.Add(time.Minute)
