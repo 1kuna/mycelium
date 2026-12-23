@@ -101,6 +101,11 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 	if err := unix.Mount("/dev/vda", disk, "ext4", unix.MS_NOATIME, "nobarrier"); err != nil {
 		return fail(fmt.Errorf("its disk: %w", err))
 	}
+	if q.Intel {
+		if err := intel(); err != nil {
+			return fail(fmt.Errorf("running Intel programs: %w", err))
+		}
+	}
 	store, err := body.NewStore(body.Room + "/store")
 	if err != nil {
 		return fail(err)
@@ -180,6 +185,24 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 	}
 	_, opened, _, _ := v.Seen()
 	return end, opened
+}
+
+// intel has the kernel start Intel programs with the translator of the
+// machine underneath. The kernel opens it now, so it works in any view.
+func intel() error {
+	at := body.Room + "/intel"
+	if err := os.MkdirAll(at, 0o755); err != nil {
+		return err
+	}
+	if err := unix.Mount("intel", at, "virtiofs", 0, ""); err != nil {
+		return err
+	}
+	reg := "/proc/sys/fs/binfmt_misc"
+	if err := unix.Mount("binfmt_misc", reg, "binfmt_misc", 0, ""); err != nil {
+		return err
+	}
+	const magic, mask = `\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00`, `\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff`
+	return os.WriteFile(reg+"/register", []byte(":intel:M::"+magic+":"+mask+":"+at+"/rosetta:CF"), 0)
 }
 
 // resolver makes names resolve as the network this guest is on says. The

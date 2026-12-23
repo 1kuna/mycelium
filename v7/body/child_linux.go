@@ -223,7 +223,14 @@ func inside() {
 	for i, g := range s.Groups {
 		gs[i] = uint32(g)
 	}
-	c.SysProcAttr = &syscall.SysProcAttr{Chroot: s.Root, Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID), Groups: gs}}
+	root := s.Root
+	if s.Whole { // a real root: programs in a chroot can't make sandboxes of their own
+		must("root", unix.Chdir(s.Root))
+		must("root", unix.Mount(".", "/", "", unix.MS_MOVE, ""))
+		must("root", unix.Chroot("."))
+		root = ""
+	}
+	c.SysProcAttr = &syscall.SysProcAttr{Chroot: root, Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID), Groups: gs}}
 	c.Dir = "/"
 	must("start", c.Start())
 	pr.Close()

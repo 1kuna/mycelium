@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -90,6 +92,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeRelease, d.release)
 	m.HandleFunc(routeList, d.list)
 	m.HandleFunc(routeFetch, d.fetch)
+	m.HandleFunc(routeMany, d.many)
 	m.HandleFunc(routeHot, d.hot)
 	m.HandleFunc(routeUsed, d.used)
 	m.Handle(routeProgram, &d.program)
@@ -332,20 +335,97 @@ func (d *donor) memory(kind string) string {
 	return filepath.Join(d.State, "used", hex.EncodeToString(sum[:])+".json")
 }
 
+// many sends whole files one after another.
+func (d *donor) many(w http.ResponseWriter, r *http.Request) {
+	var q []string
+	if !ask(w, r, &q) {
+		return
+	}
+	z, _ := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	defer z.Close()
+	out := gob.NewEncoder(z)
+	for i, p := range q {
+		for off := int64(0); ; {
+			b := d.blob(filepath.Clean(p), off)
+			if out.Encode(many{i, b}) != nil {
+				return
+			}
+			if off += int64(len(b.Data)); b.Err != "" || len(b.Data) < body.Chunk {
+				break
+			}
+		}
+	}
+}
+
 func (d *donor) hot(w http.ResponseWriter, r *http.Request) {
-	var kind string
-	if !ask(w, r, &kind) {
+	var q hotAsk
+	if !ask(w, r, &q) {
 		return
 	}
 	h := hot{Dirs: map[string]*body.Listing{}}
-	b, _ := os.ReadFile(d.memory(kind))
-	_ = json.Unmarshal(b, &h.Files)
-	for _, p := range h.Files {
-		for dir := filepath.Dir(p); h.Dirs[dir] == nil; dir = filepath.Dir(dir) {
+	var u used
+	b, err := os.ReadFile(d.memory(q.Kind))
+	if _ = json.Unmarshal(b, &u); err != nil { // a new kind: whatever others needed
+		all, _ := filepath.Glob(filepath.Join(d.State, "used", "*.json"))
+		for _, p := range all {
+			var o used
+			b, _ := os.ReadFile(p)
+			_ = json.Unmarshal(b, &o)
+			u.Files, u.Dirs = append(u.Files, o.Files...), append(u.Dirs, o.Dirs...)
+		}
+	}
+	h.Files = u.Files
+	d.whole(q.Roots, &h)
+	h.Files = slices.Compact(slices.Sorted(slices.Values(h.Files)))
+	way := func(dir string) {
+		for ; h.Dirs[dir] == nil; dir = filepath.Dir(dir) {
 			h.Dirs[dir] = d.listing(dir)
 		}
 	}
+	for _, p := range h.Files {
+		way(filepath.Dir(p))
+	}
+	for _, p := range u.Dirs {
+		way(p)
+	}
 	answer(w, h)
+}
+
+// whole adds everything in the given environments, and in what they link to
+// outside themselves: a program there comes with the folder it belongs to.
+func (d *donor) whole(roots []string, h *hot) {
+	var walk func(string)
+	walk = func(dir string) {
+		if h.Dirs[dir] != nil || !d.lent(dir) {
+			return
+		}
+		l := d.listing(dir)
+		h.Dirs[dir] = l
+		for n, m := range l.Ents {
+			p := filepath.Join(dir, n)
+			switch {
+			case m.Dir():
+				walk(p)
+			case m.Regular():
+				h.Files = append(h.Files, p)
+			case m.Link != "":
+				to, err := filepath.EvalSymlinks(p)
+				if err != nil || slices.ContainsFunc(roots, func(r string) bool { return body.Under(to, r) }) {
+					continue
+				}
+				if up := filepath.Dir(to); filepath.Base(up) == "bin" {
+					walk(filepath.Dir(up))
+				} else if t := body.Lstat(to); t.Dir() {
+					walk(to)
+				} else {
+					h.Files = append(h.Files, to)
+				}
+			}
+		}
+	}
+	for _, r := range roots {
+		walk(filepath.Clean(r))
+	}
 }
 
 func (d *donor) used(w http.ResponseWriter, r *http.Request) {
@@ -356,11 +436,12 @@ func (d *donor) used(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := d.memory(q.Kind)
-	var had []string
+	var all used
 	b, _ := os.ReadFile(p)
-	_ = json.Unmarshal(b, &had)
-	all := slices.Compact(slices.Sorted(slices.Values(append(had, q.Files...))))
-	all = slices.DeleteFunc(all, func(p string) bool { return !d.readable(p, body.Lstat(p)) })
+	_ = json.Unmarshal(b, &all)
+	all.Files = slices.Compact(slices.Sorted(slices.Values(append(all.Files, q.Used.Files...))))
+	all.Files = slices.DeleteFunc(all.Files, func(p string) bool { return !d.readable(p, body.Lstat(p)) })
+	all.Dirs = slices.Compact(slices.Sorted(slices.Values(append(all.Dirs, q.Used.Dirs...))))
 	b, _ = json.Marshal(all)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
 		tmp := p + "." + strconv.Itoa(os.Getpid())

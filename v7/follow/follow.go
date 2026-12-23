@@ -39,6 +39,7 @@ const (
 	routeRelease = "/follow/release"
 	routeList    = "/follow/list"
 	routeFetch   = "/follow/fetch"
+	routeMany    = "/follow/many"
 	routeHot     = "/follow/hot"
 	routeUsed    = "/follow/used"
 	routeProgram = "/follow/program"
@@ -77,15 +78,30 @@ type fetchAsk struct {
 	Off  int64
 }
 
-// hot is what jobs of one kind opened before.
+type hotAsk struct {
+	Kind  string
+	Roots []string // environments, wanted whole
+}
+
+// hot is what a job is expected to open: all of its environments, and what
+// jobs of its kind opened or looked for elsewhere.
 type hot struct {
 	Dirs  map[string]*body.Listing
 	Files []string
 }
 
+// many is a part of one of the files asked for together. The last part of
+// each is shorter than a chunk.
+type many struct {
+	I int
+	body.Blob
+}
+
+type used struct{ Files, Dirs []string }
+
 type usedAsk struct {
-	Kind  string
-	Files []string
+	Kind string
+	Used used
 }
 
 // Donor is a connection to one donor.
@@ -185,8 +201,10 @@ func cause(code, reason string) error {
 type Plan struct {
 	Donor   contract.Body
 	About   about
-	Kind    string // jobs that open the same files
-	Dir     string // kernel and guest programs
+	Kind    string   // jobs that open the same files
+	Roots   []string // environments, which are here whole
+	Known   string   // a file of the donor's folders as they were found
+	Dir     string   // kernel and guest programs
 	Cache   string
 	Command []string
 	Env     map[string]string
@@ -197,6 +215,7 @@ type Plan struct {
 	Shares  []body.Share
 	Disk    string
 	Network bool
+	Intel   bool // its programs are for the other processor
 	CPUs    int
 	Memory  uint64 // the least it needs
 	Limit   uint64 // the most it may have, 0 for what is free
