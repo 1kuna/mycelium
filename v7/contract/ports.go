@@ -591,7 +591,10 @@ type Process interface {
 	Kill() error      // SIGKILL the whole tree, exact
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
-	Background(bool) error            // changes the priority alone, and resumes nothing
+	// Background changes the priority alone, and resumes nothing. Processes that
+	// keep up to this many cores busy stay as they are, where they can be told
+	// apart.
+	Background(on bool, keep float64) error
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
 	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }

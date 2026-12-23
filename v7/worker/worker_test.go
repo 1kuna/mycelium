@@ -1377,6 +1377,26 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	background()
 	run("render", "production", 2)
 	background("b", "c", "d") // the render, the GPU job and a fill four cores
+	cpu["render"], cpu["a"] = 1, 3
+	h.w.mu.Lock()
+	h.w.attempts[refs[1]].launch.Cores = 3
+	h.w.mu.Unlock()
+	background("a", "b", "c", "d")
+	kept := func() []float64 {
+		var out []float64
+		for _, id := range []string{"a", "b", "c", "d"} {
+			procs[id].mu.Lock()
+			out = append(out, procs[id].keep)
+			procs[id].mu.Unlock()
+		}
+		return out
+	}
+	h.until(func() bool { return slices.Equal(kept(), []float64{2, 0, 0, 0}) }, false) // two of its processes may stay
+	cpu["render"], cpu["a"] = 2, 1
+	h.w.mu.Lock()
+	h.w.attempts[refs[1]].launch.Cores = 1
+	h.w.mu.Unlock()
+	background("b", "c", "d")
 	h.w.mu.Lock()
 	h.w.cfg.FastCores = 7 // an idle fast core helps nobody
 	h.w.mu.Unlock()

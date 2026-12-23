@@ -32,7 +32,7 @@ func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identit
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 
-func darwinJobProcesses(string, string) error {
+func darwinJobProcesses(string, string, []string) error {
 	return fmt.Errorf("Darwin job identities require macOS")
 }
 

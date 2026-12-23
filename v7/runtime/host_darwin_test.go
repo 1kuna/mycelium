@@ -1452,6 +1452,51 @@ func TestNoProcessStaysInTheBackground(t *testing.T) {
 	}
 }
 
+// Four processes in the background got less done than one outside it while
+// three fast cores had nothing to do. Those that fit stay there, the same ones
+// from one time to the next.
+func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
+	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	p := start(t, New(Config{}), s).(*process)
+	outside := func(on bool, keep float64) (busy []int) {
+		t.Helper()
+		if err := p.Background(on, keep); err != nil {
+			t.Fatal(err)
+		}
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			is, err := inBackground(pid)
+			if u, _ := procUsage(pid); err == nil && !is && u.cpu > 0.2 {
+				busy = append(busy, pid)
+			}
+		}
+		slices.Sort(busy)
+		return busy
+	}
+	for range 2 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	first := outside(true, 3)
+	time.Sleep(1100 * time.Millisecond)
+	p.Reading()
+	if again := outside(true, 3); len(first) != 3 || !slices.Equal(first, again) {
+		t.Fatalf("outside the background: %v, then %v, want the same three", first, again)
+	}
+	if n := outside(true, 0); len(n) != 0 {
+		t.Fatalf("still outside: %v", n)
+	}
+	if n := outside(false, 0); len(n) != 4 {
+		t.Fatalf("back: %v, want all four", n)
+	}
+}
+
 // A job may put a process in the background itself (taskpolicy -b), and nobody
 // else can take that back: the worker once tried for ever, holding the lock
 // that stopping the job needs. A process the job has paused stays paused.
@@ -1473,7 +1518,7 @@ func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // taskpolicy has to become the sleep
 	for _, background := range []bool{true, false} {
 		done := make(chan error, 1)
-		go func() { done <- p.Background(background) }()
+		go func() { done <- p.Background(background, 0) }()
 		select {
 		case err := <-done:
 			if err != nil {

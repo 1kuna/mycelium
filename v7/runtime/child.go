@@ -115,10 +115,10 @@ func RunChild() {
 	case "launch-under-job-uid":
 		code, err = launch(os.Args[3], true, true, nil)
 	case "darwin-job-processes":
-		if len(os.Args) != 5 {
+		if len(os.Args) < 5 {
 			err = errors.New("job process action and UID required")
 		} else {
-			err = darwinJobProcesses(os.Args[3], os.Args[4])
+			err = darwinJobProcesses(os.Args[3], os.Args[4], os.Args[5:])
 		}
 	case "darwin-remove-attempt":
 		if len(os.Args) != 4 {

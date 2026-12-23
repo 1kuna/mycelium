@@ -74,6 +74,7 @@ type attempt struct {
 	stop            *stopReq
 	killing         bool          // a stop has an outstanding drain
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
+	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
 	unsure          bool          // the last change failed, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
