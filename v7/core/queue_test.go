@@ -4131,8 +4131,11 @@ func TestRecordRetention(t *testing.T) {
 		return n
 	}
 	e.clock.Advance(RecordRetention - 30*time.Minute)
-	if err := e.q.prune(); err != nil {
+	if err := e.q.PruneRecords(e.ctx); err != nil {
 		t.Fatal(err)
+	}
+	if got := e.q.RecordRetentionHealth(); got.State != "idle" || got.JobsExamined != 1 || got.FamiliesDetached != 1 || got.JobsDetached != 1 || got.FamiliesDeferred != 0 || got.LastPass.IsZero() {
+		t.Errorf("retention health %+v", got)
 	}
 	for _, c := range []struct {
 		table, where string

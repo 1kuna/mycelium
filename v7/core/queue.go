@@ -58,6 +58,7 @@ const DefaultFileRetention = 72 * time.Hour
 // Queue is the queue authority.
 type Queue struct {
 	checkinHints
+	retentionHealth
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
@@ -76,6 +77,7 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	demand       demand
 	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
@@ -878,6 +880,7 @@ func (w *txn) install() {
 	for id, out := range w.pieces {
 		q.pieces[id] = out
 	}
+	q.demand.stale = q.demand.stale || len(w.jobs) > 0
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
 			delete(q.jobs, id)

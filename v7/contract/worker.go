@@ -60,11 +60,12 @@ type Checkin struct {
 	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
 	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
-	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
-	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
-	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys, qualified and failed variant keys
-	Cached          []string        `json:"cached,omitempty"`    // input cache keys
-	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
+	Inventory       *Inventory      `json:"inventory,omitempty"`      // sent when changed and on the first check-in
+	Sample          Sample          `json:"sample"`                   // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
+	Ready           []string        `json:"ready,omitempty"`          // prepared environment keys, qualified and failed variant keys
+	Cached          []string        `json:"cached,omitempty"`         // input cache keys
+	Attempts        []AttemptReport `json:"attempts"`                 // every attempt this worker holds, including released ones not yet acknowledged
+	NeededVersion   string          `json:"needed_version,omitempty"` // the CheckinReply.Needed this worker protects
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
 	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
@@ -462,11 +463,12 @@ type CheckinReply struct {
 	Off           string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
 	Release       *ReleaseTarget    `json:"release,omitempty"`
-	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
-	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	Prefetch      string            `json:"prefetch,omitempty"`  // a waiting job expected here: stage its inputs now (#3378)
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
-	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
+	Stale         []AttemptRef      `json:"stale,omitempty"`          // reported attempts the queue does not own: stop and clean
+	Needed        map[string]string `json:"needed,omitempty"`         // protected cache key -> highest class or extension
+	NeededVersion string            `json:"needed_version,omitempty"` // names Needed, which is left out when the worker already has it
+	Prefetch      string            `json:"prefetch,omitempty"`       // a waiting job expected here: stage its inputs now (#3378)
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"`      // volume ID -> room wanted in the storage reservation
+	Tools         []string          `json:"tools,omitempty"`          // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`

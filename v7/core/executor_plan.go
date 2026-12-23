@@ -762,7 +762,7 @@ func loadPlanHistory(q *Queue, h planHistory) {
 	q.plan, q.planPolicyRevision = h.Plan, h.PolicyRevision
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
-		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
+		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project, spell.Cause}] = spell.Since
 	}
 }
 
