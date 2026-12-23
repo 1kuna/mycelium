@@ -334,6 +334,12 @@ func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 	if err := firstDisk(ctx, boot, p.Dir); err != nil {
 		return err
 	}
+	return foresee(ctx, d, p)
+}
+
+// foresee brings what the job is expected to open. What has gone or changed
+// since an earlier job is left for this one to ask about.
+func foresee(ctx context.Context, d *Donor, p Plan) error {
 	h := hot{}
 	if err := d.call(ctx, routeHot, hotAsk{p.Kind, p.Roots}, &h); err != nil {
 		return err
