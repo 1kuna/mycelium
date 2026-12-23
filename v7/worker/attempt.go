@@ -410,24 +410,16 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 	w.mu.Lock()
 	ownerHere := w.sample.Owner.Personal && w.sample.Owner.OwnerHere
 	w.mu.Unlock()
-	if ownerHere {
-		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+	req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+		if shared {
+			// Priority is independent of prewarm's CPU-only environment.
+			// Qualification must keep the grant's devices and sidecars.
 			spec.Background = true
-			return func() {}
+			spec.MemoryLimit = a.launch.MemoryLimit
 		}
-	}
-	if shared || w.cfg.Cluster != "" {
-		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
-			if shared {
-				// Priority is independent of prewarm's CPU-only environment.
-				// Qualification must keep the grant's devices and sidecars.
-				spec.Background = true
-				spec.MemoryLimit = a.launch.MemoryLimit
-			}
-			spec.Background = spec.Background || ownerHere
-			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
-			return w.trackSupervisor(a, spec)
-		}
+		spec.Background = spec.Background || ownerHere
+		spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+		return w.trackSupervisor(a, spec)
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true
@@ -910,9 +902,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
 	w.beginDeviceUse(a, true)
-	if untrack != nil {
-		defer untrack()
-	}
+	defer untrack()
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
 	w.requestSample()
@@ -969,17 +959,12 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 				}}
 			}
 		}
-		var untrack func()
-		if w.sharedHost(a) || w.cfg.Cluster != "" {
-			untrack = w.trackSupervisor(a, &spec)
-		}
+		untrack := w.trackSupervisor(a, &spec)
 		proc, err := w.cfg.Runner.Start(ctx, spec)
 		if err == nil {
 			return proc, untrack, nil
 		}
-		if untrack != nil {
-			untrack()
-		}
+		untrack()
 		var failure *contract.CauseError
 		if proc != nil || !errors.As(err, &failure) {
 			return proc, nil, err
@@ -1204,38 +1189,12 @@ func (w *worker) sharedHost(a *attempt) bool {
 	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
 }
 
-// checksLaunchRAM reports whether the launch needs a final RAM check while
-// its supervisor is still suspended. The caller holds w.mu.
-func (w *worker) checksLaunchRAM(a *attempt) bool {
-	return w.cfg.Cluster != "" || len(w.buildCleanup) != 0 || w.sharedHost(a) || w.sharedCUDA(a)
-}
-
 // Record calls this with custody on disk and the supervisor still suspended.
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.checksLaunchRAM(a) {
-		return nil
-	}
-	return w.admitStartLocked(a)
-}
-
-func (w *worker) sharedCUDA(a *attempt) bool {
-	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
-		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
-	})
-}
-
-func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
-	a.refusedSequence = w.sample.Sequence
-	cause := contract.ErrLaunchRAM.Cause
-	cause.Reason = reason
-	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
-}
-
-func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
@@ -1251,6 +1210,19 @@ func (w *worker) admitStartLocked(a *attempt) error {
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
+}
+
+func (w *worker) sharedCUDA(a *attempt) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
+	})
+}
+
+func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
+	a.refusedSequence = w.sample.Sequence
+	cause := contract.ErrLaunchRAM.Cause
+	cause.Reason = reason
+	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
 }
 
 // memoryViewLocked charges a reading with every grant this worker holds, for

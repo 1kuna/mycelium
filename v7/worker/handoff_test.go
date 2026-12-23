@@ -34,8 +34,10 @@ type roundAPI struct {
 	*fakeAPI
 	key  ed25519.PublicKey
 	term uint64
-	sent contract.Checkin
-	edit func(*contract.CheckinReply)
+	// plain answers as a queue without a cluster.
+	plain bool
+	sent  contract.Checkin
+	edit  func(*contract.CheckinReply)
 }
 
 func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -44,9 +46,11 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	if err != nil {
 		return reply, err
 	}
-	reply.Binding = &contract.CheckinBinding{
-		Cluster: "test", Machine: c.Machine, Ledger: c.Ledger,
-		Session: c.Session, Round: c.Round, Term: api.term,
+	if !api.plain {
+		reply.Binding = &contract.CheckinBinding{
+			Cluster: "test", Machine: c.Machine, Ledger: c.Ledger,
+			Session: c.Session, Round: c.Round, Term: api.term,
+		}
 	}
 	if api.edit != nil {
 		api.edit(&reply)
@@ -59,7 +63,27 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	return reply, nil
 }
 
-func replicatedWorker(t *testing.T) (*harness, *roundAPI) {
+// onBothPaths runs one body against a plain queue and a replicated one: what
+// protects work on a worker must not depend on which queue it reports to.
+func onBothPaths(t *testing.T, body func(*testing.T, *harness, *roundAPI)) {
+	t.Helper()
+	for _, plain := range []bool{true, false} {
+		name := "replicated"
+		if plain {
+			name = "plain"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := queueWorker(t, plain)
+				body(t, h, api)
+			})
+		})
+	}
+}
+
+func replicatedWorker(t *testing.T) (*harness, *roundAPI) { return queueWorker(t, false) }
+
+func queueWorker(t *testing.T, plain bool) (*harness, *roundAPI) {
 	h := newHarness(t)
 	h.stop()
 	h.w.wg.Wait()
@@ -69,15 +93,18 @@ func replicatedWorker(t *testing.T) (*harness, *roundAPI) {
 	h.prober.set(func(s *contract.Sample) {
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 6 << 30, ReserveBytes: 1 << 30}}
 	})
-	api := &roundAPI{fakeAPI: h.api, term: 4}
-	h.bootReplicated(api)
+	api := &roundAPI{fakeAPI: h.api, term: 4, plain: plain}
+	h.bootQueue(api)
 	return h, api
 }
 
-func (h *harness) bootReplicated(api *roundAPI) {
+func (h *harness) bootQueue(api *roundAPI) {
 	h.t.Helper()
 	cfg := h.config()
-	cfg.Cluster, cfg.API, cfg.SealKey = "test", api, api.key
+	cfg.API = api
+	if !api.plain {
+		cfg.Cluster, cfg.SealKey = "test", api.key
+	}
 	w, err := newWorker(cfg)
 	if err != nil {
 		h.t.Fatal(err)
@@ -127,7 +154,7 @@ func TestReplicatedHandoff(t *testing.T) {
 			h.expectBound(true)
 			first := h.w.session
 			h.crash()
-			h.bootReplicated(api)
+			h.bootQueue(api)
 			second := h.w.session
 			block := h.w.handoffPath() + ".tmp"
 			switch failure {
@@ -161,7 +188,7 @@ func TestReplicatedHandoff(t *testing.T) {
 			wantRetry.Retry = true
 			original := packet(t, wantRetry)
 			h.crash()
-			h.bootReplicated(api)
+			h.bootQueue(api)
 			third := h.w.session
 			api.offline = false
 			api.edit = func(r *contract.CheckinReply) {
@@ -224,7 +251,7 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		generation := contract.TerminalGeneration{Cluster: "test", Term: api.term, Index: 19, Sequence: 18, Root: [32]byte{9}, Generation: "export-18"}
 		sign := func(g contract.TerminalGeneration) *contract.TerminalSeal {
 			return &contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(signer, g.SigningBytes())}
@@ -249,7 +276,7 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 		h.cycle()
 		h.expectBound(false)
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		for _, name := range []string{"", "other"} {
 			api.edit = func(r *contract.CheckinReply) { r.Binding.Generation = name }
 			h.cycle()
@@ -365,7 +392,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 		t.Fatal("receipt did not advance to a fresh sample")
 	}
 	h.crash()
-	h.bootReplicated(api)
+	h.bootQueue(api)
 	api.term--
 	h.cycle()
 	h.expectBound(false)
@@ -416,9 +443,8 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 
 // A reply decided seconds after a fresh reading still starts work the
 // worker's current reading fits (12-14: 5-18 s check-ins withheld the fleet).
-func TestReplicatedSlowCheckinStarts(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestSlowCheckinStarts(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.edit = func(r *contract.CheckinReply) {
 			h.clock.Advance(18 * time.Second)
 			r.Directives = []contract.Directive{start(ref1)}
@@ -445,7 +471,7 @@ func (s samplingStager) Stage(ctx context.Context, l contract.Launch, dir string
 	return s.fakeStager.Stage(ctx, l, dir)
 }
 
-func TestReplicatedStartRAM(t *testing.T) {
+func TestStartRAM(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
 		free                      uint64
@@ -458,8 +484,7 @@ func TestReplicatedStartRAM(t *testing.T) {
 		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true, allow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				sample := func() {
 					h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = tc.free })
 					h.w.observe(h.ctx, false)
@@ -507,9 +532,8 @@ func TestReplicatedStartRAM(t *testing.T) {
 	}
 }
 
-func TestReplicatedIdleStart(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestIdleStart(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.push(contract.CheckinReply{Period: 5 * time.Second})
 		h.cycle()
 		h.clock.Advance(2 * time.Second)
@@ -526,9 +550,8 @@ func TestReplicatedIdleStart(t *testing.T) {
 	})
 }
 
-func TestReplicatedStopDuringRAMProbe(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestStopDuringRAMProbe(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		gate := make(chan struct{})
 		resume := sync.OnceFunc(func() { close(gate) })
 		defer resume()
@@ -712,8 +735,7 @@ func TestSharedQualificationRAM(t *testing.T) {
 // Qualification runs on the attempt's own grant, so an OS hold on new starts
 // must not repeat its staging and setup.
 func TestQualificationPressure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		runner := &admissionRunner{h: h, pressureAt: "check"}
 		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
@@ -725,11 +747,10 @@ func TestQualificationPressure(t *testing.T) {
 	})
 }
 
-func TestReplicatedQualificationRAM(t *testing.T) {
+func TestQualificationRAM(t *testing.T) {
 	for _, step := range []string{"setup", "check"} {
 		t.Run(step, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				runner := &admissionRunner{h: h, dropAt: step}
 				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
@@ -748,9 +769,8 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 	}
 }
 
-func TestReplicatedLaunchPressure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, _ := replicatedWorker(t)
+func TestLaunchPressure(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
 		checkLaunchPressure(t, h, start(ref1))
 	})
 }
@@ -793,9 +813,8 @@ func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive)
 	}
 }
 
-func TestReplicatedRAMDuringCustodySync(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestRAMDuringCustodySync(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		var logged bytes.Buffer
 		previous := log.Writer()
 		log.SetOutput(&logged)
@@ -827,8 +846,7 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 }
 
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
 		writes := 0
 		h.w.syncFile = func(f *os.File) error {
@@ -852,9 +870,8 @@ func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	})
 }
 
-func TestReplicatedConcurrentReservations(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestConcurrentReservations(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		// The first tree holds a GiB even without a measured footprint.
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
@@ -892,10 +909,9 @@ func (p footprintProbe) Memory(ctx context.Context, procs []contract.Process) (c
 	return s, err
 }
 
-func TestReplicatedExactFit(t *testing.T) {
+func TestExactFit(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			h, api := replicatedWorker(t)
+		onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 			h.w.cfg.Prober = footprintProbe{h.prober}
 			grant := ref1
 			trees := uint64(1)
@@ -939,9 +955,8 @@ func TestReplicatedExactFit(t *testing.T) {
 // Deliver the second grant while the peer is still live. A separate
 // release-time probe would now be blocked with the peer in its process
 // list, and finish only after the peer has given up its reservation.
-func TestReplicatedExitDuringSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestExitDuringSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
@@ -972,9 +987,8 @@ func TestReplicatedExitDuringSample(t *testing.T) {
 
 // The regular sampler can also finish after a peer exits but before
 // delivery. Use the newer sample without charging a retired reservation.
-func TestReplicatedCompletedPeerSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestCompletedPeerSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		h.w.cfg.Prober = footprintProbe{h.prober}
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
@@ -1003,9 +1017,8 @@ func TestReplicatedCompletedPeerSample(t *testing.T) {
 	})
 }
 
-func TestReplicatedUnpairedSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, _ := replicatedWorker(t)
+func TestUnpairedSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
 		h.cycle()
 		seq := h.w.sample.Sequence
 		gate := make(chan struct{})
@@ -1030,44 +1043,44 @@ func TestReplicatedUnpairedSample(t *testing.T) {
 	})
 }
 
-func TestReplicatedSampleOrder(t *testing.T) {
-	h, _ := replicatedWorker(t)
-	h.cycle()
-	first := h.w.sample.Sequence
-	h.w.observe(h.ctx, false)
-	h.cycle()
-	if first == 0 || h.w.sample.Sequence != first+2 {
-		t.Fatal("full and memory samples did not share one sequence")
-	}
-	// The old grant fits by itself. Only a later sample can invalidate
-	// it on account of another reservation, including after a restart.
-	l := *start(ref1).Launch
-	l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
-	a := h.w.newAttempt(l, record{})
-	peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
-	peer.Expected["ram"] = 6 << 30
-	h.w.mu.Lock()
-	h.w.attempts[a.ref] = a
-	h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
-	h.w.mu.Unlock()
-	if err := h.w.admitStart(a); err != nil {
-		t.Fatal("re-evaluated the planned sample")
-	}
-	a.launch.PlannedOn.Session = "predecessor"
-	if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
-		t.Fatal("a successor reused the predecessor's sample sequence")
-	}
-	delete(h.w.attempts, peer.Ref)
-	a.launch.PlannedOn.Session = h.w.session
-	h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
-	if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
-		t.Fatal("ignored new installer cleanup on the planned reading")
-	}
+func TestSampleOrder(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
+		h.cycle()
+		first := h.w.sample.Sequence
+		h.w.observe(h.ctx, false)
+		h.cycle()
+		if first == 0 || h.w.sample.Sequence != first+2 {
+			t.Fatal("full and memory samples did not share one sequence")
+		}
+		// The old grant fits by itself. Only a later sample can invalidate
+		// it on account of another reservation, including after a restart.
+		l := *start(ref1).Launch
+		l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+		a := h.w.newAttempt(l, record{})
+		peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
+		peer.Expected["ram"] = 6 << 30
+		h.w.mu.Lock()
+		h.w.attempts[a.ref] = a
+		h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
+		h.w.mu.Unlock()
+		if err := h.w.admitStart(a); err != nil {
+			t.Fatal("re-evaluated the planned sample")
+		}
+		a.launch.PlannedOn.Session = "predecessor"
+		if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
+			t.Fatal("a successor reused the predecessor's sample sequence")
+		}
+		delete(h.w.attempts, peer.Ref)
+		a.launch.PlannedOn.Session = h.w.session
+		h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
+		if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
+			t.Fatal("ignored new installer cleanup on the planned reading")
+		}
+	})
 }
 
-func TestReplicatedRefusalRefresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestRefusalRefresh(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		flush := make(chan struct{})
 		h.api.logGate = flush
 		logEntered := make(chan struct{})
@@ -1180,29 +1193,30 @@ func TestReplicatedLedgerDuringCheckin(t *testing.T) {
 	}
 }
 
-func TestReplicatedRebindFailure(t *testing.T) {
-	h, api := replicatedWorker(t)
-	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.runner.adopt[ref1] = h.runner.proc(0)
-	h.crash()
-	h.bootReplicated(api)
-	block := recordPath(h.root, ref1) + ".tmp"
-	if err := os.Mkdir(block, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	h.cycle()
-	h.expectBound(false)
-	if err := os.Remove(block); err != nil {
-		t.Fatal(err)
-	}
-	h.cycle()
-	h.expectBound(true)
-	recs, err := readRecords(h.root)
-	if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || h.runner.count() != 1 {
-		t.Fatalf("failed to rebind the running attempt exactly once: %v", err)
-	}
+func TestRebindFailure(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		h.runner.adopt[ref1] = h.runner.proc(0)
+		h.crash()
+		h.bootQueue(api)
+		block := recordPath(h.root, ref1) + ".tmp"
+		if err := os.Mkdir(block, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h.cycle()
+		h.expectBound(false)
+		if err := os.Remove(block); err != nil {
+			t.Fatal(err)
+		}
+		h.cycle()
+		h.expectBound(true)
+		recs, err := readRecords(h.root)
+		if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || h.runner.count() != 1 {
+			t.Fatalf("failed to rebind the running attempt exactly once: %v", err)
+		}
+	})
 }
 
 func TestReplicatedResultAndRelease(t *testing.T) {
@@ -1258,11 +1272,10 @@ func TestReplicatedResultAndRelease(t *testing.T) {
 	})
 }
 
-func TestReplicatedHeartbeatDuringSync(t *testing.T) {
+func TestHeartbeatDuringSync(t *testing.T) {
 	for _, stage := range []string{"result", "rebind"} {
 		t.Run(stage, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 				h.cycle()
 				synctest.Wait()
@@ -1270,7 +1283,7 @@ func TestReplicatedHeartbeatDuringSync(t *testing.T) {
 				if stage == "rebind" {
 					h.runner.adopt[ref1] = proc
 					h.crash()
-					h.bootReplicated(api)
+					h.bootQueue(api)
 				}
 
 				entered, resume := make(chan struct{}), make(chan struct{})
@@ -1503,7 +1516,7 @@ func TestReplicatedStagedStart(t *testing.T) {
 		}
 		h.runner.adopt[ref1] = h.runner.proc(0)
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		h.cycle()
 		synctest.Wait()
 		if h.runner.count() != 1 || len(api.last().Attempts) != 1 || api.last().Attempts[0].Ref != ref1 || api.last().Attempts[0].Phase != contract.PhaseRunning {
@@ -1636,7 +1649,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatal("fresh check-in failed to use the exact committed version")
 		}
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		api.edit = func(reply *contract.CheckinReply) { reply.Binding.Replayed = true }
 		h.cycle()
 		if !api.last().Retry || !bytes.Equal(c.Frozen, api.last().Frozen) {
