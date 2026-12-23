@@ -368,7 +368,11 @@ func Run(w *World, clair int) *Score {
 	slices.SortStableFunc(order, func(a, b *state) int { return cmp.Compare(a.At, b.At) })
 	left := len(s.js)
 	idleSince := 0.0 // nothing running and nothing due: work no machine will ever take
-	for steps := 0; left > 0 && steps < 100_000+50*len(s.js); steps++ {
+	cap := 100_000 + 50*len(s.js)
+	if s.w.Checkins { // a step per check-in, at most one a second on each machine
+		cap += int(2*w.Span) * len(w.Machines)
+	}
+	for steps := 0; left > 0 && steps < cap; steps++ {
 		beat := math.Inf(1)
 		// arrivals
 		for arrival < len(order) && order[arrival].At <= s.now {
@@ -452,13 +456,15 @@ func Run(w *World, clair int) *Score {
 				next = min(next, t)
 			}
 		}
-		see(beat)
-		if s.w.Checkins {
+		if s.w.Checkins && len(s.runs)+len(waiting) > 0 { // otherwise nothing hangs on them
+			see(beat)
 			for mi := range s.heard {
 				if s.up(mi) && !s.silent(mi) {
 					see(s.heard[mi].next)
 				}
 			}
+		}
+		if s.w.Checkins {
 			s.lookIn(see)
 		}
 		if arrival < len(order) {
@@ -496,7 +502,7 @@ func Run(w *World, clair int) *Score {
 		if len(waiting) > 0 {
 			see(s.now + 60)
 		}
-		if len(s.runs) > 0 || next < s.now+60 && !s.w.Checkins {
+		if len(s.runs) > 0 || next < s.now+60 && !s.w.Checkins || len(waiting) == 0 {
 			idleSince = s.now
 		}
 		if math.IsInf(next, 1) || s.now > idleSince+7200 {

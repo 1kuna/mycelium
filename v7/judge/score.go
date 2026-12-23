@@ -169,7 +169,7 @@ func (s *sim) finish() {
 	c.Worst = c.Worst[:min(10, len(c.Worst))]
 	span := s.w.Span
 	if span == 0 {
-		span = c.Finish
+		span = max(c.Finish, 1)
 	}
 	for k := range c.Claimed {
 		c.Claimed[k] /= span / 3600
