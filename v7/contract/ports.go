@@ -722,6 +722,7 @@ type Activation struct {
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
+	Lent            bool          // Dir is on the machine the lane borrows from
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.

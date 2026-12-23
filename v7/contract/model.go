@@ -224,6 +224,9 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")

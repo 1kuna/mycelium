@@ -22,12 +22,14 @@ func npmRecipe(l *contract.Launch) *contract.EnvironmentRecipe {
 // linkNPMModules adds a Node search location without copying packages or
 // replacing anything the source author staged. Dirs.Work is the only tree
 // the worker may change, including when a source has symlinked directories.
-func linkNPMModules(work, workdir, lock, cache string) error {
+func linkNPMModules(work, workdir, lock, cache string, lent bool) error {
 	if !filepath.IsAbs(cache) {
 		return errors.New("npm cache root is unavailable")
 	}
 	modules := filepath.Join(cache, "node_modules")
-	if info, err := os.Lstat(modules); err != nil {
+	if lent {
+		// The machine that prepared it has checked it, and the job finds it there.
+	} else if info, err := os.Lstat(modules); err != nil {
 		return err
 	} else if !info.IsDir() {
 		return errors.New("cached node_modules is not a directory")
