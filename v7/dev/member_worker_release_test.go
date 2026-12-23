@@ -232,8 +232,10 @@ func (f *releaseWorkers) explain() {
 		job, err := c.Job(ctx, f.job.ID, "")
 		view, _ := json.Marshal(job)
 		f.t.Logf("job: %s (%v)", view, err)
-		history, err := c.Logs(ctx, f.job.ID, 0)
-		f.t.Logf("job history: %+v (%v)", history, err)
+		var history contract.LedgerPage
+		err = c.Call(ctx, http.MethodGet, client.JobPath(f.job.ID, "/ledger"), nil, &history)
+		view, _ = json.Marshal(history.Entries)
+		f.t.Logf("job history: %s (%v)", view, err)
 	}
 	processes, _ := exec.CommandContext(ctx, "ps", "-axo", "pid,ppid,stat,etime,time,command").Output()
 	for line := range strings.Lines(string(processes)) {
