@@ -3,7 +3,6 @@ package core
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -16,33 +15,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// answers is everything the public reads say about each job.
-func (r *rig) answers(t *testing.T, ids []string) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	add := func(name string, value any, err error) {
-		must(t, err)
-		data, err := json.MarshalIndent(value, "", " ")
-		must(t, err)
-		out[name] = string(data)
-	}
-	for _, id := range ids {
-		j, err := r.Job(t.Context(), id)
-		j.Portability = nil // from the current plan, like why a job waits
-		if j.State == contract.StateQueued || j.State == contract.StateRunning {
-			j.Reason, j.Hold, j.PieceHolds, j.Next = "", nil, nil, ""
-		}
-		add("job "+id, j, err)
-		logs, err := r.Logs(t.Context(), id, 0)
-		add("logs "+id, logs, err)
-		page, err := r.Ledger(t.Context(), id, 0, -1, 1000)
-		add("ledger "+id, page, err)
-	}
-	policy, _, err := r.Policy(t.Context())
-	add("policy", policy, err)
-	return out
-}
-
 // move replaces the paged engine with the plain one, as `myce queue move`
 // does, and opens it.
 func (r *rig) move(t *testing.T) {
@@ -52,6 +24,14 @@ func (r *rig) move(t *testing.T) {
 	must(t, m.exec.data.Freeze(t.Context(), func(v *paged.View, _ func() error) error {
 		return ImportPaged(t.Context(), path, r.clock, v)
 	}))
+	cfg := r.env.cfg
+	cfg.DB = path
+	q, err := Open(cfg)
+	must(t, err)
+	n, err := SameAnswers(t.Context(), m, q)
+	must(t, err)
+	t.Logf("%d jobs", n)
+	must(t, q.Close())
 	r.closeQueue()
 	db, err := store.Open(path, r.clock)
 	must(t, err)
@@ -115,28 +95,7 @@ func TestMoveToPlainQueue(t *testing.T) {
 	must(t, log(live, 0, "two \xff"))
 	must(t, log(live, 5, "\xfe three"))
 
-	var ids []string
-	must(t, r.Queue.(*Member).exec.data.Read(ctx, func(v *paged.View) error {
-		return planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-			id, err := deliveryColumn(v, store.Jobs, row, "id")
-			ids = append(ids, id)
-			return err
-		})
-	}))
-	if len(ids) != 6 {
-		t.Fatalf("%d jobs", len(ids))
-	}
-	before := r.answers(t, ids)
 	r.move(t)
-	for name, got := range r.answers(t, ids) {
-		is, was := strings.Split(got, "\n"), strings.Split(before[name], "\n")
-		for i := range max(len(is), len(was)) {
-			if i >= len(is) || i >= len(was) || is[i] != was[i] {
-				t.Errorf("%s line %d changed to %q from %q", name, i, is[i:min(i+4, len(is))], was[i:min(i+4, len(was))])
-				break
-			}
-		}
-	}
 
 	// The worker learns of the move, keeps its attempt and goes on.
 	if reply := w.report(t, running(live)); reply.Moved == nil || reply.Moved.Session != w.Session {

@@ -27,6 +27,9 @@ func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Write
 	if err != nil {
 		return err
 	}
+	if _, err := os.Lstat(filepath.Join(member, "moved.json")); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errors.New("this queue moved to a plain database: restore that queue's backup"), err)
+	}
 	lock, err := os.OpenFile(filepath.Join(member, "restore.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
