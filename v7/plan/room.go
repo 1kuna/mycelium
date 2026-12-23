@@ -20,6 +20,7 @@ type machine struct {
 	live         map[contract.AttemptRef]*holder
 	v            *contract.MachineView
 	pools        map[string]*pool
+	index        int
 	diskCeil     int64 // smallest reservation over its volumes
 	devices      []*device
 	borrower     holder // scratch room charged while checking a fence

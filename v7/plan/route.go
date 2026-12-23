@@ -219,8 +219,22 @@ func (p *pass) startOptions(r *route) []*route {
 	return out
 }
 
+// template is the plan's one answer to what variant vi needs on m and
+// whether the job may run there. Callers must not change it. A what-if about
+// another machine state, variant or job builds its own with variantNow.
+func (p *pass) template(j *job, vi int, m *machine) *route {
+	if j.templates == nil {
+		j.templates = make([]*route, len(p.machines)*len(j.v.Variants))
+	}
+	r := &j.templates[m.index*len(j.v.Variants)+vi]
+	if *r == nil {
+		*r = p.routeTemplate(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+	}
+	return *r
+}
+
 func (p *pass) routeNow(j *job, vi int, m *machine) *route {
-	return p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+	return p.fitRoute(p.admit(*p.template(j, vi, m)))
 }
 
 // Both minimums constrain the same pool on a unified host, including
@@ -254,7 +268,7 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	return p.fitRoute(p.eligibleRoute(j, vi, m, v, e))
+	return p.fitRoute(p.admit(*p.routeTemplate(j, vi, m, v, e)))
 }
 
 // Keep physical fit available even at a project or group limit. A
@@ -283,32 +297,33 @@ func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Vari
 	return ""
 }
 
-func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	r := p.routeTemplate(j, vi, m, v, e, true)
+// admit applies the checks that change as this pass places work.
+func (p *pass) admit(template route) *route {
+	r, m := &template, template.m
+	if r.ruled == "" && !r.diskPossible() {
+		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
+	}
 	if !r.open() {
 		return r
 	}
-	r.cands = m.uncontestedFirst(j, r.cands)
+	r.cands = m.uncontestedFirst(r.j, r.cands)
 	if deficit := r.startDeficit(); deficit != "" {
 		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
 		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, deficit)
 		r.block = &b
-		return r
 	}
-	r.prepare = !r.v.Prepared(j.v.PrivateSetup(), m.v)
 	return r
 }
 
-// routeTemplate resolves worker-specific needs and eligibility. Shadow
-// placements share this template and check actual disk headroom at
-// admission. The ceiling explanation depends on live shared reservations.
-func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
+// routeTemplate resolves worker-specific needs and eligibility.
+func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	if v.HasEnvironment() {
 		selected := j.v.VariantForInventory(*v, m.v.Inventory)
 		v = &selected
 	}
-	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
+	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v),
+		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
 	if r.ruled == "" && v.Cards == 0 {
@@ -329,8 +344,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.ruled = "too little guest memory for its expected peak"
 	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
-	case checkDiskCeiling && !r.diskPossible():
-		r.ruled = "storage reservation too small"
 	}
 	if r.ruled != "" {
 		r.staticShortage = true
@@ -853,6 +866,7 @@ func (m *machine) uncontestedFirst(j *job, cands []*device) []*device {
 		}
 		return n
 	}
+	cands = slices.Clone(cands)
 	slices.SortStableFunc(cands, func(a, b *device) int { return cmp.Compare(heads(a), heads(b)) })
 	return cands
 }
