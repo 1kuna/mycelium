@@ -274,6 +274,11 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 	query := "mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
 	if role == standalone {
 		query += "&_pragma=wal_autocheckpoint(0)" // see DB.checkpoint
+		// Any connection that reads while a commit lands can take SQLite's
+		// writer lock for a moment, to read the WAL's index again. SQLite
+		// waits for it only at the start of a transaction: one that has read
+		// before its first write fails at once.
+		query += "&_txlock=immediate"
 	}
 	w, err := pool(query)
 	if err != nil {
