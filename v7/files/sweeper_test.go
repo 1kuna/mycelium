@@ -759,6 +759,10 @@ func TestFilesThatStayAreNoRoom(t *testing.T) {
 	if err := CheckHeadroom(t.Context(), s, root, 6*gib); err != nil {
 		t.Errorf("did not try again: %v", err)
 	}
+	idle.entries = []contract.CacheEntry{{Key: "open", Volume: root, Bytes: 4 * gib}}
+	if got := reach(); got != 4*gib {
+		t.Errorf("counts on %d bytes once the file was removed and came back", got)
+	}
 }
 
 type stuckShelf struct {
