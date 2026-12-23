@@ -810,8 +810,13 @@ if (!$parent) {
 }
 waitpid($parent, 0);
 '
+# The job owns what was staged for it, as it does on Linux.
+/bin/chmod 0600 staged/input
+/usr/bin/touch -t 202001010000 staged/input
+/usr/bin/git init -q staged
+/usr/bin/git -C staged add input
 while [ ! -s pids ]; do /bin/sleep 0.02; done
-while [ ! -f finish ]; do /bin/sleep 0.02; done
+while [ ! -f "$CHECKPOINT/finish" ]; do /bin/sleep 0.02; done
 for marker in .myce-sending.json .myce-accepted.json; do
     test "$(/bin/cat "$CHECKPOINT/$marker")" = fixture
     test ! -w "$CHECKPOINT/$marker"
@@ -820,6 +825,9 @@ done
 	s.PlainPayload = true
 	stagedWork := filepath.Join(s.Dirs.Work, "staged")
 	if err := os.MkdirAll(stagedWork, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedWork, "input"), []byte("fixture"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	state := darwinTestRoot(t)
@@ -880,7 +888,7 @@ done
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Dirs.Checkpoint, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if e := waitExitOf(t, proc, 15*time.Second); e.Code != 0 {
@@ -898,6 +906,31 @@ done
 	}
 	if _, err := os.Stat(s.Dirs.Tmp); !os.IsNotExist(err) {
 		t.Fatalf("worker could not clean up the private temp: %v", err)
+	}
+	if err := os.RemoveAll(s.Dirs.Root); err != nil {
+		t.Fatalf("worker could not clean up the attempt: %v", err)
+	}
+}
+
+// The worker launches again when a command could not start, and that launch can
+// get another account.
+func TestDarwinPlainJobLaunchesAgainInTheSameFolder(t *testing.T) {
+	requireDisposableDarwinPool(t)
+	s := darwinTestSpec(t, "/bin/chmod 0600 input")
+	s.PlainPayload = true
+	if err := os.MkdirAll(s.Dirs.Work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "input"), []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var logs logBuf
+	s.Logs = &logs
+	runner := New(Config{Installed: true, StateRoot: darwinTestRoot(t)})
+	for launch := range 2 {
+		if e := waitExitOf(t, start(t, runner, s), 15*time.Second); e.Code != 0 {
+			t.Fatalf("launch %d: %+v\n%s", launch+1, e, logs.String())
+		}
 	}
 	if err := os.RemoveAll(s.Dirs.Root); err != nil {
 		t.Fatalf("worker could not clean up the attempt: %v", err)
