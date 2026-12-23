@@ -146,6 +146,9 @@ import (
 // GuestOS is what processes from elsewhere find here.
 const GuestOS = "linux"
 
+// Virtual says whether a guest here is a machine with a kernel of its own.
+const Virtual = true
+
 type vz struct {
 	p    unsafe.Pointer
 	stop sync.Once
@@ -161,7 +164,7 @@ func cError(e *C.char) error {
 
 // Intel reports whether guests here can run Intel programs: Apple's
 // translator is on this machine.
-func Intel() bool { return C.myce_guest_intel() != 0 }
+func Intel(string) bool { return C.myce_guest_intel() != 0 }
 
 func flag(b bool) C.int {
 	if b {

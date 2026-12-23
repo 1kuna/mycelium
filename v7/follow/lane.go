@@ -6,8 +6,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -35,10 +38,15 @@ type Lane struct {
 	Machine string
 	Arch    string
 	State   string // what guests start from
-	Cache   string // the donor's files
-	Exe     string
-	Call    func(ctx context.Context, method, path string, in, out any) error
+	// Translator is a folder with a program that runs Intel ones, where the
+	// system has none.
+	Translator string
+	Cache      string // the donor's files
+	Exe        string
+	Call       func(ctx context.Context, method, path string, in, out any) error
 
+	once    sync.Once
+	cant    error // why guests can't run Intel programs here
 	mu      sync.Mutex
 	donor   *Donor
 	boot    *Donor // has the guests' program and kernel
@@ -88,7 +96,14 @@ func (l *Lane) look(ctx context.Context) bool {
 			d = Open(b)
 		}
 		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
-			if boot = d; l.Base == nil {
+			if boot = d; !body.Virtual {
+				l.once.Do(func() {
+					if l.cant = try(l); l.cant != nil {
+						log.Printf("follow: this machine can't run Intel programs: %v", l.cant)
+					}
+				})
+				err = l.cant
+			} else if l.Base == nil {
 				err = l.kernel(d, a.Kernel)
 			} else {
 				var own about
@@ -131,7 +146,7 @@ func (l *Lane) translates(boot *Donor, kernel string) error {
 	if boot == nil {
 		return errors.New("nothing for a guest to start from")
 	}
-	if !body.Intel() {
+	if !body.Intel("") {
 		return errors.New("this machine has no translator")
 	}
 	if l.intel == kernel {
@@ -166,7 +181,7 @@ type Lanes []*Lane
 // of finds the lane for a target, nil when that is this machine itself.
 func (ls Lanes) of(t contract.ExecutionTarget) *Lane {
 	for _, l := range ls {
-		if t.OS == "linux" && (t.Arch == "" || t.Arch == l.Arch) {
+		if t.OS == "linux" && (t.Arch == "" && goruntime.GOOS != "linux" || t.Arch == l.Arch) {
 			return l
 		}
 	}
@@ -338,12 +353,24 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// The planner counts the cores its kind uses on average. Like any other job
 	// here it may use more for a while.
 	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
-		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network, Intel: l.Base != nil}
+		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network, Intel: l.Arch != goruntime.GOARCH, Translator: l.Translator}
 	if p.Intel && p.Env["OPENBLAS_CORETYPE"] == "" {
 		// The translator computes what an Intel processor does, to the last
 		// bit, but calls itself another make. NumPy's and SciPy's library then
 		// takes its oldest routines, whose rounding differs.
 		p.Env["OPENBLAS_CORETYPE"] = "Haswell"
+	}
+	if p.Intel && p.Translator != "" {
+		// It keeps what it translated for the next job. Its helper, which
+		// ends with the job, is found by a name that no other job has.
+		at, err := kept(p.Translator)
+		if err != nil {
+			return nil, err
+		}
+		p.Kept = at
+		sum := sha256.Sum256([]byte(s.Dirs.Root))
+		maps.Copy(p.Env, map[string]string{"FEX_SILENTLOG": "1", "FEX_DISKCACHE": "1", "FEX_APP_CACHE_LOCATION": body.Translator + "-cache/",
+			"FEX_APP_DATA_LOCATION": "/run/", "FEX_SERVERSOCKETPATH": "/run/translator-" + hex.EncodeToString(sum[:8])})
 	}
 	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
 	l.mu.Lock()
@@ -387,9 +414,12 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	_ = os.Remove(beside(s.Dirs, "use"))
 	// The guest is the confinement; the process around it is this program.
-	s.Target = contract.ExecutionTarget{OS: "darwin", Arch: goruntime.GOARCH, Platform: "cpu"}
+	s.Target = contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
 	s.Command = []string{l.Exe, Command, plan, beside(s.Dirs, "use")}
-	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
+	s.Isolation, s.Network, s.PlainPayload = "unsandboxed", true, false
+	if body.Virtual { // else the guest's memory is this process's
+		s.MemoryLimit = 0
+	}
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
 	s.Workdir, s.ReadOnly, s.EnvOverlay, s.SidecarOverlays, s.ImageCopies = s.Dirs.Root, nil, nil, nil, nil
 	proc, err := r.Runner.Start(ctx, s)
@@ -409,6 +439,25 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return p, nil
 	}
 	return follow(p, beside(c.Dirs, "use")), nil
+}
+
+// kept is the folder for what exactly this translator has translated. What
+// another one left there goes.
+func kept(translator string) (string, error) {
+	st, err := os.Stat(filepath.Join(translator, "FEX"))
+	if err != nil {
+		return "", err
+	}
+	all := translator + "-cache"
+	at := filepath.Join(all, fmt.Sprintf("%x-%x", st.ModTime().UnixNano(), st.Size()))
+	if _, err := os.Stat(at); err == nil {
+		return at, nil
+	}
+	old, _ := filepath.Glob(filepath.Join(all, "*"))
+	for _, o := range old {
+		_ = os.RemoveAll(o)
+	}
+	return at, os.MkdirAll(at, 0o700)
 }
 
 // names picks what tells kinds of jobs apart: the program and its script.

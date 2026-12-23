@@ -44,22 +44,31 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()
-	case "darwin":
-		native, ok := r.(*runtime.Runner)
-		environments, ok2 := cache.(*env.Cache)
-		exe, err := os.Executable()
-		if !ok || !ok2 || err != nil {
-			return r, cache, p
+		// An ARM machine with a translator runs Intel programs too.
+		if t := filepath.Join(state, "translator"); body.Intel(t) {
+			return lanes(ctx, r, cache, p, &follow.Lane{Machine: n.Host, Arch: "amd64", State: state, Translator: t, Cache: filepath.Join(n.CacheRoot, "follow"), Call: api.Call})
 		}
-		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
-		l.Start(ctx)
+	case "darwin":
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Call: api.Call}
 		// The same machine runs Intel programs too, translated.
-		intel := &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Exe: exe, Call: api.Call}
-		intel.Start(ctx)
-		lanes := follow.Lanes{l, intel}
-		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
+		return lanes(ctx, r, cache, p, l, &follow.Lane{Base: l, Machine: n.Host, Arch: "amd64", State: state, Cache: l.Cache, Call: api.Call})
 	}
 	return r, cache, p
+}
+
+// lanes has the worker offer what ls run beside its own system.
+func lanes(ctx context.Context, r contract.Runner, cache contract.Environments, p contract.Prober, ls ...*follow.Lane) (contract.Runner, contract.Environments, contract.Prober) {
+	native, ok := r.(*runtime.Runner)
+	environments, ok2 := cache.(*env.Cache)
+	exe, err := os.Executable()
+	if !ok || !ok2 || err != nil {
+		return r, cache, p
+	}
+	for _, l := range ls {
+		l.Exe = exe
+		l.Start(ctx)
+	}
+	return &follow.Runner{Runner: native, Lanes: ls}, &follow.Environments{Cache: environments, Lanes: ls}, &follow.Prober{Prober: p, Lanes: ls}
 }
 
 // outside drops hidden folders that hold open: what is lent on purpose

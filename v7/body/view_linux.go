@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,7 +63,20 @@ func Mount(dir, upper, work string, c *Cache) (*View, error) {
 		return nil, fmt.Errorf("view: %w", err)
 	}
 	v.fuse = srv
-	o := fmt.Sprintf("lowerdir=%s/f,upperdir=%s,workdir=%s,redirect_dir=off,index=off,metacopy=off,xino=on", dir, upper, work)
+	// The library leaves this open for the processes started here. One would
+	// then keep a view whose server has died, and wait for it for ever.
+	fds, _ := os.ReadDir("/proc/self/fd")
+	for _, e := range fds {
+		if to, _ := os.Readlink("/proc/self/fd/" + e.Name()); to == "/dev/fuse" {
+			fd, _ := strconv.Atoi(e.Name())
+			unix.CloseOnExec(fd)
+		}
+	}
+	how := "redirect_dir=off"
+	if Here() { // the attributes it may set, with which the kernel follows no redirects either
+		how = "userxattr"
+	}
+	o := fmt.Sprintf("lowerdir=%s/f,upperdir=%s,workdir=%s,%s,index=off,metacopy=off,xino=on", dir, upper, work, how)
 	if err := unix.Mount("overlay", dir+"/m", "overlay", 0, o); err != nil {
 		_ = srv.Unmount()
 		return nil, fmt.Errorf("view: overlay: %w", err)
@@ -164,6 +178,9 @@ func (m *Meta) number() uint64 {
 
 func fill(o *fuse.Attr, m *Meta) {
 	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), m.number()
+	if Here() {
+		o.Uid, o.Gid = 0, 0 // the only user there is, whom the job sees as its own
+	}
 	o.Blocks, o.Blksize = uint64(m.Size+511)/512, 4096
 	o.Mtime, o.Mtimensec = uint64(m.Mtime/1e9), uint32(m.Mtime%1e9)
 	o.Ctime, o.Ctimensec = uint64(m.Ctime/1e9), uint32(m.Ctime%1e9)

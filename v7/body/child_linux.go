@@ -194,8 +194,10 @@ func inside() {
 	must("spec", json.Unmarshal(sb, &s))
 	must("mounts", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	must("proc", unix.Mount("proc", s.Root+"/proc", "proc", unix.MS_NOSUID, ""))
-	must("sys", unix.Mount("/sys", s.Root+"/sys", "", unix.MS_BIND, ""))
-	must("sys", unix.Mount("", s.Root+"/sys", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""))
+	must("sys", unix.Mount("/sys", s.Root+"/sys", "", unix.MS_BIND|unix.MS_REC, ""))
+	if !s.Alone { // there it can't be written already
+		must("sys", unix.Mount("", s.Root+"/sys", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""))
+	}
 	if !s.Whole {
 		must("cpu", unix.Mount(s.Root+"/"+Special, s.Root+"/proc/cpuinfo", "", unix.MS_BIND, ""))
 	}
@@ -231,6 +233,12 @@ func inside() {
 		root = ""
 	}
 	c.SysProcAttr = &syscall.SysProcAttr{Chroot: root, Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID), Groups: gs}}
+	if s.Alone {
+		c.SysProcAttr.Cloneflags = syscall.CLONE_NEWUSER
+		c.SysProcAttr.UidMappings = []syscall.SysProcIDMap{{ContainerID: s.UID, HostID: 0, Size: 1}}
+		c.SysProcAttr.GidMappings = []syscall.SysProcIDMap{{ContainerID: s.GID, HostID: 0, Size: 1}}
+		c.SysProcAttr.Credential.Groups, c.SysProcAttr.Credential.NoSetGroups = nil, true
+	}
 	c.Dir = "/"
 	must("start", c.Start())
 	pr.Close()

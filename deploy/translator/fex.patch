@@ -1,0 +1,360 @@
+diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
+index 8c28905..5c489a6 100644
+--- a/CodeEmitter/CodeEmitter/Emitter.h
++++ b/CodeEmitter/CodeEmitter/Emitter.h
+@@ -368,6 +368,7 @@ enum class SystemRegister : uint32_t {
+   RNDRRS = GenSystemReg<0b11, 0b011, 0b0010, 0b0100, 0b001>,
+   NZCV = GenSystemReg<0b11, 0b011, 0b0100, 0b0010, 0b000>,
+   FPCR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b000>,
++  FPSR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b001>,
+   TPIDRRO_EL0 = GenSystemReg<0b11, 0b011, 0b1101, 0b0000, 0b011>,
+   CNTFRQ_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b000>,
+   CNTVCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b010>,
+diff --git a/FEXCore/Source/Common/SoftFloat.h b/FEXCore/Source/Common/SoftFloat.h
+index 0613b47..ac9f6d7 100644
+--- a/FEXCore/Source/Common/SoftFloat.h
++++ b/FEXCore/Source/Common/SoftFloat.h
+@@ -62,6 +62,38 @@ struct FEX_PACKED X80SoftFloat {
+     return string.str();
+   }
+ 
++  bool IsZero() const {
++    return Top.Exponent == 0 && Significand == 0;
++  }
++  bool IsInf() const {
++    return Top.Exponent == 0x7FFF && (Significand & 0x7FFFFFFFFFFFFFFFULL) == 0;
++  }
++  bool IsNaN() const {
++    return Top.Exponent == 0x7FFF && (Significand & 0x7FFFFFFFFFFFFFFFULL) != 0;
++  }
++#if BIGFLOATSIZE == 16
++  // Smaller than this, the polynomials below are exact to more bits than an X80 has.
++  bool IsTiny() const {
++    return Top.Exponent < ExponentBias - 30;
++  }
++
++  static X80SoftFloat Invalid(softfloat_state* state) {
++    state->exceptionFlags |= softfloat_flag_invalid;
++    return X80SoftFloat(1, 0x7FFFUL, 0xC000000000000000ULL);
++  }
++
++  // 1 + a * b
++  static float128_t OnePlus(softfloat_state* state, float128_t a, float128_t b) {
++    static const float128_t one {0x0ULL, 0x3fff000000000000ULL};
++    return f128_add(state, one, f128_mul(state, a, b));
++  }
++
++  // y * log, where log is of a number that has one.
++  static X80SoftFloat TimesLog(softfloat_state* state, const X80SoftFloat& y, float128_t log) {
++    return X80SoftFloat(state, f128_mul(state, y.ToFMax(state), log));
++  }
++#endif
++
+   // Ops
+   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FADD(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
+ #ifdef DEBUG_X86_FLOAT
+@@ -196,18 +228,17 @@ struct FEX_PACKED X80SoftFloat {
+      *    Here, Q is an integer value that is obtained by truncating the
+      *    floating-point number quotient of [ST(0) / ST(1)] toward zero.
+      *
+-     * We implement this sequence literally. softfloat_round_minMag means
+-     * "truncate towards zero".
++     * That is exact, however large Q is, while Q itself rounds. So take the IEEE
++     * remainder, which differs by one divisor when its Q was rounded up.
+      */
+-    extFloat80_t quotient = extF80_div(state, lhs, rhs);
+-    extFloat80_t Q = extF80_roundToInt(state, quotient, softfloat_round_minMag, true);
+-    bool Q_zero = Q.signif == 0 && (Q.signExp & ~(1 << 15)) == 0;
+-
+-    if (Q_zero) {
+-      return lhs;
+-    } else {
+-      return extF80_sub(state, lhs, extF80_mul(state, Q, rhs));
++    const X80SoftFloat Rem = extF80_rem(state, lhs, rhs);
++    if (Rem.IsZero()) {
++      return X80SoftFloat(lhs.Top.Sign, 0, 0);
++    }
++    if (Rem.Top.Exponent == 0x7FFF || Rem.Top.Sign == lhs.Top.Sign) {
++      return Rem;
+     }
++    return extF80_add(state, Rem, X80SoftFloat(lhs.Top.Sign, rhs.Top.Exponent, rhs.Significand));
+ #endif
+   }
+ 
+@@ -334,22 +365,25 @@ struct FEX_PACKED X80SoftFloat {
+ 
+     return Result;
+ #else
+-    extFloat80_t Zero {0, 0};
+-    if (extF80_eq(state, lhs, Zero)) {
+-      // FSCALE(0, +Inf) is 0 * Inf, which is invalid. FSCALE(0, anything
+-      // else) is still 0.
+-      if (rhs.Top.Exponent == 0x7FFF && rhs.Top.Sign == 0 && (rhs.Significand & 0x7FFFFFFFFFFFFFFFULL) == 0) {
+-        state->exceptionFlags |= softfloat_flag_invalid;
+-        X80SoftFloat QNaN(0, 0x7FFFUL, 0xC000000000000000ULL);
+-        return QNaN;
+-      }
++    if (lhs.IsNaN() || rhs.IsNaN()) {
++      return extF80_add(state, lhs, rhs);
++    }
++    if (rhs.IsInf()) { // 0 * Inf and Inf * 0 are invalid
++      return extF80_mul(state, lhs, rhs.Top.Sign ? X80SoftFloat() : rhs);
++    }
++    if (lhs.IsZero() || lhs.IsInf()) {
+       return lhs;
+     }
+-    X80SoftFloat Int = FRNDINT(state, rhs, softfloat_round_minMag);
+-    BIGFLOAT Src2_d = Int.ToFMax(state);
+-    Src2_d = FEXCore::cephes_128bit::exp2l(Src2_d);
+-    X80SoftFloat Src2_X80(state, Src2_d);
+-    X80SoftFloat Result = extF80_mul(state, lhs, Src2_X80);
++    int32_t Power = rhs.Top.Sign ? -40000 : 40000; // further than any two numbers are apart
++    if (rhs.Top.Exponent < ExponentBias + 15) {
++      Power = extF80_to_i32(state, rhs, softfloat_round_minMag, false);
++    }
++    X80SoftFloat Result = lhs;
++    while (Power) {
++      const int32_t Step = Power > 16000 ? 16000 : Power < -16000 ? -16000 : Power;
++      Result = extF80_mul(state, Result, X80SoftFloat(0, ExponentBias + Step, 0x8000'0000'0000'0000ULL));
++      Power -= Step;
++    }
+     return Result;
+ #endif
+   }
+@@ -370,6 +404,13 @@ struct FEX_PACKED X80SoftFloat {
+     return Result;
+ #else
+     auto Src1_d = lhs.ToFMax(state);
++    if (lhs.IsTiny()) { // 1 + x would lose most of x
++      static const float128_t ln2 {0xf35793c7673007e6ULL, 0x3ffe62e42fefa39eULL};
++      static const float128_t half {0x0ULL, 0x3ffe000000000000ULL};
++      static const float128_t third {0x5555555555555555ULL, 0x3ffd555555555555ULL};
++      const float128_t u = f128_mul(state, Src1_d, ln2);
++      return X80SoftFloat(state, f128_mul(state, u, OnePlus(state, f128_mul(state, u, half), OnePlus(state, u, third))));
++    }
+     auto Result = FEXCore::cephes_128bit::exp2l(Src1_d);
+ 
+     static const float128_t one {0x0ULL, 0x3fff000000000000ULL};
+@@ -393,11 +434,45 @@ struct FEX_PACKED X80SoftFloat {
+ 
+     return Result;
+ #else
+-    auto Src1_d = lhs.ToFMax(state);
+-    auto Src2_d = rhs.ToFMax(state);
++    if (lhs.IsNaN() || rhs.IsNaN()) {
++      return extF80_add(state, lhs, rhs);
++    }
++    if (lhs.IsZero()) {
++      if (rhs.IsZero()) {
++        return Invalid(state);
++      }
++      state->exceptionFlags |= softfloat_flag_infinite;
++      return X80SoftFloat(!rhs.Top.Sign, 0x7FFFUL, 0x8000'0000'0000'0000ULL);
++    }
++    if (lhs.Top.Sign) {
++      return Invalid(state);
++    }
++    return TimesLog(state, rhs, lhs.IsInf() ? lhs.ToFMax(state) : FEXCore::cephes_128bit::log2l(lhs.ToFMax(state)));
++#endif
++  }
+ 
+-    auto Tmp = f128_mul(state, Src2_d, FEXCore::cephes_128bit::log2l(Src1_d));
+-    return X80SoftFloat(state, Tmp);
++  // rhs * log2(lhs + 1), with all of lhs even where that is much smaller than 1.
++  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FYL2XP1(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
++    static const extFloat80_t one80 {0x8000'0000'0000'0000ULL, 0x3FFF};
++#ifdef DEBUG_X86_FLOAT
++    return FYL2X(state, FADD(state, lhs, one80), rhs);
++#else
++    if (lhs.IsNaN() || rhs.IsNaN()) {
++      return extF80_add(state, lhs, rhs);
++    }
++    const float128_t x = lhs.ToFMax(state);
++    if (lhs.IsTiny()) {
++      static const float128_t log2e {0xe1777d0ffda0d23aULL, 0x3fff71547652b82fULL};
++      static const float128_t minushalf {0x0ULL, 0xbffe000000000000ULL};
++      static const float128_t minustwothirds {0x5555555555555555ULL, 0xbffe555555555555ULL};
++      const float128_t Series = OnePlus(state, f128_mul(state, x, minushalf), OnePlus(state, x, minustwothirds));
++      return TimesLog(state, rhs, f128_mul(state, f128_mul(state, x, log2e), Series));
++    }
++    if (lhs.Top.Sign && lhs.Top.Exponent >= ExponentBias) { // the logarithm of nothing or less
++      return FYL2X(state, FADD(state, lhs, one80), rhs);
++    }
++    static const float128_t one {0x0ULL, 0x3fff000000000000ULL};
++    return TimesLog(state, rhs, lhs.IsInf() ? x : FEXCore::cephes_128bit::log2l(f128_add(state, x, one)));
+ #endif
+   }
+ 
+@@ -417,6 +492,24 @@ struct FEX_PACKED X80SoftFloat {
+ 
+     return Result;
+ #else
++    if (lhs.IsNaN() || rhs.IsNaN()) {
++      return extF80_add(state, lhs, rhs);
++    }
++    if (lhs.IsZero() || lhs.IsInf() || rhs.IsZero() || rhs.IsInf()) {
++      // Multiples of a quarter turn, with the sign of the numerator.
++      const uint64_t Sign = static_cast<uint64_t>(lhs.Top.Sign) << 63;
++      const float128_t Quarter {0x8469898cc51701b8ULL, Sign | 0x3ffe921fb54442d1ULL};
++      const float128_t ThreeQuarters {0x234f272993d1414aULL, Sign | 0x40002d97c7f3321dULL};
++      const float128_t Half {0x8469898cc51701b8ULL, Sign | 0x3fff921fb54442d1ULL};
++      const float128_t Whole {0x8469898cc51701b8ULL, Sign | 0x4000921fb54442d1ULL};
++      if (lhs.IsInf() && rhs.IsInf()) {
++        return X80SoftFloat(state, rhs.Top.Sign ? ThreeQuarters : Quarter);
++      }
++      if (lhs.IsZero() || rhs.IsInf()) {
++        return rhs.Top.Sign ? X80SoftFloat(state, Whole) : X80SoftFloat(lhs.Top.Sign, 0, 0);
++      }
++      return X80SoftFloat(state, Half);
++    }
+     BIGFLOAT Src1_d = lhs.ToFMax(state);
+     BIGFLOAT Src2_d = rhs.ToFMax(state);
+     BIGFLOAT Tmp = FEXCore::cephes_128bit::atan2l(Src1_d, Src2_d);
+@@ -445,6 +538,10 @@ struct FEX_PACKED X80SoftFloat {
+       return result;
+     }
+ 
++    if (lhs.IsZero()) { // keeps its sign
++      return lhs;
++    }
++
+     BIGFLOAT Src_d = lhs.ToFMax(state);
+     Src_d = FEXCore::cephes_128bit::tanl(Src_d);
+     return X80SoftFloat(state, Src_d);
+@@ -471,6 +568,10 @@ struct FEX_PACKED X80SoftFloat {
+       return result;
+     }
+ 
++    if (lhs.IsZero()) { // keeps its sign
++      return lhs;
++    }
++
+     BIGFLOAT Src_d = lhs.ToFMax(state);
+     Src_d = FEXCore::cephes_128bit::sinl(Src_d);
+     return X80SoftFloat(state, Src_d);
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b62..2685937 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -857,7 +857,19 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++namespace {
++  // The guest's sticky floating point exceptions live in the host's FPSR, and compiling may do floating point math of its own.
++  struct KeepFPExceptions {
++#ifdef ARCHITECTURE_arm64
++    uint64_t FPSR;
++    KeepFPExceptions() { __asm volatile("mrs %0, fpsr" : "=r"(FPSR)); }
++    ~KeepFPExceptions() { __asm volatile("msr fpsr, %0" :: "r"(FPSR)); }
++#endif
++  };
++} // namespace
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
++  [[maybe_unused]] KeepFPExceptions Keep;
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+     // Force MaxInst to only be one in this case.
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+index 5c0e656..4e9400c 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+@@ -307,8 +307,7 @@ struct OpHandlers<IR::OP_F80FYL2XP1> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     ScopedSoftFloatState State {FCW, Frame, true};
+-    const X80SoftFloat One {&State.State, 1.0};
+-    return X80SoftFloat::FYL2X(&State.State, X80SoftFloat::FADD(&State.State, Src1, One), Src2);
++    return X80SoftFloat::FYL2XP1(&State.State, Src1, Src2);
+   }
+ };
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index d15ef9a..5cb371b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -138,6 +138,29 @@ DEF_OP(SetRoundingMode) {
+   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+ }
+ 
++// MXCSR: PE[5] UE[4] OE[3] ZE[2] DE[1] IE[0]
++// FPSR:  IDC[7] IXC[4] UFC[3] OFC[2] DZC[1] IOC[0]
++DEF_OP(GetFPExceptions) {
++  auto Dst = GetReg(Node);
++  mrs(Dst, ARMEmitter::SystemRegister::FPSR);
++  ubfx(ARMEmitter::Size::i64Bit, TMP1, Dst, 1, 4);
++  ubfx(ARMEmitter::Size::i64Bit, TMP2, Dst, 7, 1);
++  ubfx(ARMEmitter::Size::i64Bit, Dst, Dst, 0, 1);
++  bfi(ARMEmitter::Size::i64Bit, Dst, TMP1, 2, 4);
++  bfi(ARMEmitter::Size::i64Bit, Dst, TMP2, 1, 1);
++}
++
++DEF_OP(SetFPExceptions) {
++  auto Op = IROp->C<IR::IROp_SetFPExceptions>();
++  auto Src = GetReg(Op->MXCSR);
++  ubfx(ARMEmitter::Size::i64Bit, TMP1, Src, 0, 1);
++  ubfx(ARMEmitter::Size::i64Bit, TMP2, Src, 2, 4);
++  bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 1, 4);
++  ubfx(ARMEmitter::Size::i64Bit, TMP2, Src, 1, 1);
++  bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 7, 1);
++  msr(ARMEmitter::SystemRegister::FPSR, TMP1);
++}
++
+ DEF_OP(PushRoundingMode) {
+   auto Op = IROp->C<IR::IROp_PushRoundingMode>();
+   auto Dest = GetReg(Node);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index b51933d..2cc2d44 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -3162,7 +3162,7 @@ void OpDispatchBuilder::SaveSSEState(Ref MemBase) {
+ 
+ void OpDispatchBuilder::SaveMXCSRState(Ref MemBase) {
+   // Store MXCSR and the mask for all bits.
+-  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFC0), MemBase, 24);
++  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFFF), MemBase, 24);
+ }
+ 
+ void OpDispatchBuilder::SaveAVXState(Ref MemBase) {
+@@ -3181,7 +3181,8 @@ Ref OpDispatchBuilder::GetMXCSR() {
+   // Mask out unsupported bits
+   // Keeps FZ, RC, exception masks, and DAZ
+   MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
+-  return MXCSR;
++  // The sticky exception flags live in the host's FPSR
++  return _Or(OpSize::i32Bit, MXCSR, _GetFPExceptions());
+ }
+ 
+ void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
+@@ -3312,6 +3313,8 @@ void OpDispatchBuilder::RestoreSSEState(Ref MemBase) {
+ }
+ 
+ void OpDispatchBuilder::RestoreMXCSRState(Ref MXCSR) {
++  _SetFPExceptions(MXCSR);
++
+   // Mask out unsupported bits
+   MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 4b79cf3..d6b93bb 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -225,6 +225,17 @@
+                 ],
+         "HasSideEffects": true
+       },
++      "GPR = GetFPExceptions": {
++        "Desc": ["Gets the sticky floating point exception flags, in MXCSR's order"
++                ],
++        "DestSize": "OpSize::i32Bit",
++        "HasSideEffects": true
++      },
++      "SetFPExceptions GPR:$MXCSR": {
++        "Desc": ["Sets the sticky floating point exception flags from MXCSR[5:0]"
++                ],
++        "HasSideEffects": true
++      },
+       "GPR = PushRoundingMode u8:$RoundMode": {
+         "Desc": ["Override the current rounding mode options for the thread, returning old FPCR"
+                 ],

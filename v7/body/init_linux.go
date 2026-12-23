@@ -50,6 +50,13 @@ func IsGuest() bool { return os.Getpid() == 1 && len(os.Args) > 0 && os.Args[0] 
 // Guest runs a guest until the machine stops it. serve gets each connection
 // from a home.
 func Guest(serve func(io.ReadWriteCloser, *Gate)) {
+	if Here() { // its sandbox is made already, and the machine shares its own cores
+		take(map[uint32]func(*os.File){
+			homePort:    func(c *os.File) { serve(c, NewGate(1)) },
+			controlPort: func(c *os.File) { _, _ = c.Write([]byte{1}); c.Close() },
+		})
+		return
+	}
 	for _, m := range [][4]string{{"proc", "/proc", "proc", ""}, {"sys", "/sys", "sysfs", ""}, {"dev", "/dev", "devtmpfs", ""}, {"myce", Room, "tmpfs", "size=70%"},
 		{"shm", "/dev/shm", "tmpfs", "mode=1777"}, {"pts", "/dev/pts", "devpts", ""}} {
 		_ = os.MkdirAll(m[1], 0o755)

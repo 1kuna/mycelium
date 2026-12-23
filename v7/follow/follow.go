@@ -199,26 +199,28 @@ func cause(code, reason string) error {
 
 // Plan is what the process that runs one job needs to know.
 type Plan struct {
-	Donor   contract.Body
-	About   about
-	Kind    string   // jobs that open the same files
-	Roots   []string // environments, which are here whole
-	Known   string   // a file of the donor's folders as they were found
-	Dir     string   // kernel and guest programs
-	Cache   string
-	Command []string
-	Env     map[string]string
-	Workdir string
-	Own     []string // the job's folders: seen from here, written on the guest's disk
-	Collect []string // what comes back from the first of them
-	Notes   string   // the file it reports progress in
-	Shares  []body.Share
-	Disk    string
-	Network bool
-	Intel   bool // its programs are for the other processor
-	CPUs    int
-	Memory  uint64 // the least it needs
-	Limit   uint64 // the most it may have, 0 for what is free
+	Donor      contract.Body
+	About      about
+	Kind       string   // jobs that open the same files
+	Roots      []string // environments, which are here whole
+	Known      string   // a file of the donor's folders as they were found
+	Dir        string   // kernel and guest programs
+	Cache      string
+	Command    []string
+	Env        map[string]string
+	Workdir    string
+	Own        []string // the job's folders: seen from here, written on the guest's disk
+	Collect    []string // what comes back from the first of them
+	Notes      string   // the file it reports progress in
+	Shares     []body.Share
+	Disk       string
+	Network    bool
+	Intel      bool   // its programs are for the other processor
+	Translator string // the folder of what runs those, where the system can't
+	Kept       string // what that has translated before
+	CPUs       int
+	Memory     uint64 // the least it needs
+	Limit      uint64 // the most it may have, 0 for what is free
 }
 
 func (p Plan) encode() ([]byte, error) { return json.Marshal(p) }

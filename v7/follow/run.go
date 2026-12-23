@@ -42,6 +42,7 @@ type begin struct {
 	Notes string
 	Intel bool
 	Now   int64
+	Try   bool // only say whether Intel programs can run
 }
 
 // said is one thing a guest reports.
@@ -107,9 +108,11 @@ func Main(args []string) int {
 		return fail("guest_failed", err)
 	}
 	_ = os.Remove(args[0])
-	program, err := os.ReadFile(programPath(p.Dir, p.About.Program))
-	if err != nil {
-		return fail("guest_failed", err)
+	var program []byte
+	if body.Virtual {
+		if program, err = os.ReadFile(programPath(p.Dir, p.About.Program)); err != nil {
+			return fail("guest_failed", err)
+		}
 	}
 	free, total, err := probe.FreeRAM()
 	if err != nil {
@@ -126,19 +129,26 @@ func Main(args []string) int {
 		shares = append(shares, body.Share{Path: o, ReadOnly: i > 0})
 	}
 	shares = append(append(shares, p.Shares...), body.Share{Path: p.Cache, ReadOnly: true})
-	_ = os.Remove(p.Disk)
-	if err := clone(filepath.Join(p.Dir, blank), p.Disk); err != nil {
+	if body.Virtual {
+		_ = os.Remove(p.Disk)
+		err = clone(filepath.Join(p.Dir, blank), p.Disk)
+	} else if err = os.Mkdir(p.Disk, 0o700); err == nil {
+		defer clear(p.Disk)
+	}
+	if err != nil {
 		return fail("guest_failed", err)
 	}
-	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network, Intel: p.Intel})
-	_ = os.Remove(p.Disk) // the guest has it open; its room is free again when it ends
+	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network, Intel: p.Intel, Translator: p.Translator, Kept: p.Kept})
+	if body.Virtual {
+		_ = os.Remove(p.Disk) // the guest has it open; its room is free again when it ends
+	}
 	if err != nil {
 		return fail("guest_failed", err)
 	}
 	defer g.Close()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	go func() { g.Wait(); cancel(errors.New("the guest stopped")) }()
+	go func() { g.Wait(); cancel(fmt.Errorf("the guest stopped: %s", g.Said())) }()
 	d := Open(p.Donor)
 	fc, err := dial(g, hello{Run: "job", Job: true, Files: true})
 	if err != nil {
@@ -169,7 +179,9 @@ func Main(args []string) int {
 	}
 	out := gob.NewEncoder(c)
 	if err := out.Encode(q); err != nil {
-		return fail("guest_failed", err)
+		g.Close()
+		<-ctx.Done()
+		return fail("guest_failed", errors.Join(err, context.Cause(ctx)))
 	}
 	sig := make(chan os.Signal, 8)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -218,6 +230,46 @@ func Main(args []string) int {
 			return m.End.Code
 		}
 	}
+}
+
+// try starts a guest and has it get ready for Intel programs.
+func try(l *Lane) error {
+	if err := os.MkdirAll(l.State, 0o700); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(l.State, "try-")
+	if err != nil {
+		return err
+	}
+	defer clear(dir)
+	g, err := body.Boot(l.State, nil, body.Machine{Disk: dir, Intel: true, Translator: l.Translator, Kept: dir})
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	c, err := dial(g, hello{Run: "job", Job: true})
+	if err == nil {
+		err = gob.NewEncoder(c).Encode(begin{Try: true})
+	}
+	var m said
+	if err == nil {
+		err = gob.NewDecoder(c).Decode(&m)
+	}
+	if err == nil && m.End.Why != "" {
+		err = errors.New(m.End.Why)
+	}
+	return err
+}
+
+// clear removes what a job left, folders it closed included.
+func clear(dir string) {
+	_ = filepath.WalkDir(dir, func(p string, e os.DirEntry, _ error) error {
+		if e != nil && e.IsDir() {
+			_ = os.Chmod(p, 0o700) // before it is read
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
 }
 
 func dial(g *body.Own, h hello) (io.ReadWriteCloser, error) {

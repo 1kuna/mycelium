@@ -1,41 +1,72 @@
 name: any-chip
-# The same programs on real Intel and ARM machines, and ARM ones translated on Intel.
+# The same programs on Intel and ARM machines, and Intel ones on ARM with the
+# translator a worker uses.
 on:
+  workflow_dispatch:
   push:
     branches: [night/any-chip]
-    paths: ['scripts/any-chip/**', '.github/workflows/any-chip.yml']
+    paths: ['scripts/any-chip/**', 'deploy/translator/**', '.github/workflows/any-chip.yml']
 permissions:
   contents: read
 jobs:
-  run:
-    strategy:
-      fail-fast: false
-      matrix:
-        kind: [python numpy, torch, tests numpy.linalg, tests numpy.random]
-        where:
-          - {name: intel, on: ubuntu-24.04, arch: amd64}
-          - {name: arm, on: ubuntu-24.04-arm, arch: arm64}
-          - {name: arm-on-intel, on: ubuntu-24.04, arch: arm64}
-    runs-on: ${{ matrix.where.on }}
-    name: ${{ matrix.where.name }} ${{ matrix.kind }}
-    timeout-minutes: 15
+  translator:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with: {persist-credentials: false}
-      - if: matrix.where.name == 'arm-on-intel'
+      - run: docker build --progress plain --target files --output out deploy/translator 2>&1 | tail -n 40; ls -la out && tar cf translator.tar -C out .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: translator, path: translator.tar, retention-days: 7}
+  image:
+    strategy:
+      matrix:
+        where: [{on: ubuntu-24.04, arch: amd64}, {on: ubuntu-24.04-arm, arch: arm64}]
+    runs-on: ${{ matrix.where.on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - run: docker build -q -t any-chip scripts/any-chip && docker save any-chip | zstd -3 -T0 > image.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: 'image-${{ matrix.where.arch }}', path: image.zst, retention-days: 1, compression-level: 0}
+  run:
+    needs: [translator, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [python numpy, torch, jit build, ffmpeg, x87, tests numpy.linalg, tests numpy.random, tests numpy.fft]
+        where:
+          - {name: intel, on: ubuntu-24.04, arch: amd64}
+          - {name: arm, on: ubuntu-24.04-arm, arch: arm64}
+          - {name: intel-on-arm, on: ubuntu-24.04-arm, arch: amd64}
+        exclude:
+          - {kind: x87, where: {name: arm, on: ubuntu-24.04-arm, arch: arm64}}
+    runs-on: ${{ matrix.where.on }}
+    name: ${{ matrix.where.name }} ${{ matrix.kind }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: 'image-${{ matrix.where.arch }}'}
+      - run: zstd -dc image.zst | docker load -q
+      - if: matrix.where.name == 'intel-on-arm'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: translator}
+      - if: matrix.where.name == 'intel-on-arm'
         run: |
-          curl -fsSL -o q.deb https://deb.debian.org/debian/pool/main/q/qemu/qemu-user_11.1.4+ds-1_amd64.deb
-          mkdir q && dpkg-deb -x q.deb q && q/usr/bin/qemu-aarch64 --version
-          sudo sh -c "printf '%s' ':arm:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:$PWD/q/usr/bin/qemu-aarch64:POCF' > /proc/sys/fs/binfmt_misc/register"
-      - run: docker build -q --platform linux/${{ matrix.where.arch }} -t any-chip scripts/any-chip
+          sudo mkdir -p /.translator && sudo tar xf translator.tar -C /.translator
+          printf '%s' ':intel:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/.translator/FEX:POC' | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
       - run: |
-          lscpu | grep -E 'Model name|^CPU\(s\)'
-          K='${{ matrix.kind }}'; B=$K; case $K in tests*) B=tests;; esac
-          b() { docker run --rm --platform linux/${{ matrix.where.arch }} -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e SUITES="${K#* }" -e QEMU_CPU=neoverse-n1 "$@" any-chip timeout 420 python -u /bench.py $B; }
-          echo "== as is"; b || echo "exit $?"
+          lscpu | grep -E 'Model name|^CPU\(s\)'; uname -r
+          K='${{ matrix.kind }}'; T='${{ matrix.where.name }}'; mkdir -p cache; chmod 777 cache
+          b() { docker run --rm --platform linux/${{ matrix.where.arch }} $V -v $PWD/scripts/any-chip:/c:ro -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e SUITES="${K#* }" "$@" || echo "exit $?"; }
+          V=; [ $T != intel-on-arm ] || V="-v /.translator:/.translator:ro -v $PWD/cache:/.translator-cache -e FEX_SILENTLOG=1 -e FEX_DISKCACHE=1 -e FEX_APP_CACHE_LOCATION=/.translator-cache/"
+          if [ "$K" = x87 ]; then b any-chip sh -c 'gcc -O1 -o /tmp/x /c/x87.c -lm && /tmp/x' | gzip -9 | base64 -w0 | sed 's/^/X87 /'; exit; fi
+          B=$K; case $K in tests*) B=tests;; esac
+          if [ $T != intel-on-arm ]; then echo "== as is"; b any-chip timeout 420 python -u /c/bench.py $B; fi
           # What a translator offers is an older Intel processor, so compare with that one too.
-          if [ ${{ matrix.where.arch }} = amd64 ]; then echo "== as an AVX2 processor"; b -e OPENBLAS_CORETYPE=Haswell -e ATEN_CPU_CAPABILITY=avx2 -e MKL_ENABLE_INSTRUCTIONS=AVX2 -e ONEDNN_MAX_CPU_ISA=AVX2 -e NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR" || echo "exit $?"; fi
-          # Its maths library picks routines by processor, unless told to do the same on all of them.
-          if [ "$K ${{ matrix.where.arch }}" = "torch amd64" ]; then echo "== the same routines everywhere"; b -e MKL_CBWR=COMPATIBLE -e ATEN_CPU_CAPABILITY=avx2 -e ONEDNN_MAX_CPU_ISA=AVX2; fi
-      - if: matrix.where.name == 'intel' && matrix.kind == 'python numpy'
-        run: gcc -O1 -o x87 scripts/any-chip/x87.c -lm && ./x87 | gzip -9 | base64 -w0 | sed 's/^/X87 /'
+          [ ${{ matrix.where.arch }} = amd64 ] || exit 0
+          for i in 1 2; do [ $i = 1 ] || [ $T = intel-on-arm ] || break; echo "== as an AVX2 processor, time $i"
+            b -e OPENBLAS_CORETYPE=Haswell -e ATEN_CPU_CAPABILITY=avx2 -e MKL_ENABLE_INSTRUCTIONS=AVX2 -e ONEDNN_MAX_CPU_ISA=AVX2 -e NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR" any-chip timeout 420 python -u /c/bench.py $B; done

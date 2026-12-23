@@ -58,14 +58,24 @@ func InGuest(c io.ReadWriteCloser, isFiles bool) {
 		say(said{End: &body.Ending{Why: "guest: " + err.Error()}})
 		return
 	}
+	if q.Try {
+		var end body.Ending
+		if err := intel(); err != nil {
+			end.Why = "running Intel programs: " + err.Error()
+		}
+		say(said{End: &end})
+		return
+	}
 	waiting.Lock()
 	for waiting.files == nil {
 		waiting.ready.Wait()
 	}
 	home := &donorFiles{c: rpc.NewClient(waiting.files)}
 	waiting.Unlock()
-	ts := unix.NsecToTimeval(q.Now)
-	_ = unix.Settimeofday(&ts)
+	if !body.Here() {
+		ts := unix.NsecToTimeval(q.Now)
+		_ = unix.Settimeofday(&ts)
+	}
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -83,23 +93,24 @@ func InGuest(c io.ReadWriteCloser, isFiles bool) {
 	u := measure()
 	say(said{Use: &u})
 	say(said{End: &end, Opened: opened, OOM: oomKills() > 0})
-	unix.Sync()
+	if !body.Here() {
+		unix.Sync()
+	}
 }
 
 func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Ending, []string) {
 	fail := func(err error) (body.Ending, []string) { return body.Ending{Why: "guest: " + err.Error()}, nil }
-	if err := os.MkdirAll(shared, 0o755); err != nil {
-		return fail(err)
-	}
-	if err := unix.Mount("myce", shared, "virtiofs", 0, ""); err != nil {
-		return fail(fmt.Errorf("shared folders: %w", err))
-	}
 	disk := body.Room + "/disk"
-	if err := os.MkdirAll(disk, 0o755); err != nil {
-		return fail(err)
-	}
-	if err := unix.Mount("/dev/vda", disk, "ext4", unix.MS_NOATIME, "nobarrier"); err != nil {
-		return fail(fmt.Errorf("its disk: %w", err))
+	if !body.Here() {
+		if err := errors.Join(os.MkdirAll(shared, 0o755), os.MkdirAll(disk, 0o755)); err != nil {
+			return fail(err)
+		}
+		if err := unix.Mount("myce", shared, "virtiofs", 0, ""); err != nil {
+			return fail(fmt.Errorf("shared folders: %w", err))
+		}
+		if err := unix.Mount("/dev/vda", disk, "ext4", unix.MS_NOATIME, "nobarrier"); err != nil {
+			return fail(fmt.Errorf("its disk: %w", err))
+		}
 	}
 	if q.Intel {
 		if err := intel(); err != nil {
@@ -116,7 +127,10 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 		return fail(err)
 	}
 	c := q.Child
-	c.Hold = []string{"/run"}
+	c.Hold, c.Alone = []string{"/run"}, body.Here()
+	if q.Intel && c.Alone {
+		c.Bind = [][2]string{{body.Room + "/intel", body.Translator}, {body.Room + "/intel-cache", body.Translator + "-cache"}}
+	}
 	for i, d := range []string{"/tmp", "/var/tmp"} {
 		at := fmt.Sprintf("%s/tmp%d", disk, i)
 		if err := errors.Join(os.Mkdir(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
@@ -150,8 +164,13 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 			continue
 		}
 		own := fmt.Sprintf("%s/own%d", disk, i)
-		if err := errors.Join(os.Mkdir(own, 0o700), os.Chown(own, c.UID, c.GID)); err != nil {
+		if err := os.Mkdir(own, 0o700); err != nil {
 			return fail(err)
+		}
+		if !c.Alone {
+			if err := os.Chown(own, c.UID, c.GID); err != nil {
+				return fail(err)
+			}
 		}
 		c.Bind = append(c.Bind, [2]string{own, o})
 		if body.Under(q.Notes, o) {
@@ -190,25 +209,33 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (body.Endin
 // intel has the kernel start Intel programs with the translator of the
 // machine underneath. The kernel opens it now, so it works in any view.
 func intel() error {
-	at := body.Room + "/intel"
-	if err := os.MkdirAll(at, 0o755); err != nil {
-		return err
-	}
-	if err := unix.Mount("intel", at, "virtiofs", 0, ""); err != nil {
-		return err
+	with := body.Translator + "/FEX:POC" // looked for in the job's view, with what it needs beside it
+	if !body.Here() {
+		at := body.Room + "/intel"
+		if err := os.MkdirAll(at, 0o755); err != nil {
+			return err
+		}
+		if err := unix.Mount("intel", at, "virtiofs", 0, ""); err != nil {
+			return err
+		}
+		with = at + "/rosetta:CF"
 	}
 	reg := "/proc/sys/fs/binfmt_misc"
 	if err := unix.Mount("binfmt_misc", reg, "binfmt_misc", 0, ""); err != nil {
 		return err
 	}
 	const magic, mask = `\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00`, `\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff`
-	return os.WriteFile(reg+"/register", []byte(":intel:M::"+magic+":"+mask+":"+at+"/rosetta:CF"), 0)
+	return os.WriteFile(reg+"/register", []byte(":intel:M::"+magic+":"+mask+":"+with), 0)
 }
 
 // resolver makes names resolve as the network this guest is on says. The
 // donor's own answer is about the donor.
 func resolver(at string) error {
-	b, err := os.ReadFile("/proc/net/pnp") // what the kernel was told when it started
+	from := "/proc/net/pnp" // what the kernel was told when it started
+	if body.Here() {
+		from = body.Room + "/resolv.conf"
+	}
+	b, err := os.ReadFile(from)
 	if err != nil {
 		return err
 	}
@@ -415,8 +442,12 @@ func (d *donorFiles) Place(p, sig string) (string, error) {
 }
 
 // measure is what the guest costs the machine underneath: memory it has
-// touched, whatever for, and processor time.
+// touched, whatever for, and processor time. A sandbox is counted with the
+// process around it.
 func measure() (u use) {
+	if body.Here() {
+		return
+	}
 	var total, free uint64
 	b, _ := os.ReadFile("/proc/meminfo")
 	for _, l := range strings.Split(string(b), "\n") {
@@ -442,6 +473,9 @@ func measure() (u use) {
 }
 
 func oomKills() int {
+	if body.Here() { // these would be the whole machine's
+		return 0
+	}
 	b, _ := os.ReadFile("/proc/vmstat")
 	for _, l := range strings.Split(string(b), "\n") {
 		if n, ok := strings.CutPrefix(l, "oom_kill "); ok {

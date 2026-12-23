@@ -319,6 +319,9 @@ func fetchAll(ctx context.Context, d, boot *Donor, a about, p Plan) error {
 		return err
 	}
 	prune(p.Cache)
+	if !body.Virtual { // it starts from this machine's own
+		return foresee(ctx, d, p)
+	}
 	at := programPath(p.Dir, a.Program)
 	if _, err := os.Stat(at); err != nil {
 		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
