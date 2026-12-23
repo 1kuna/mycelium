@@ -146,7 +146,7 @@ func TestNativeResidentPipeline(t *testing.T) {
 	const batch = `name: mixed
 project: fixture
 submission_key: no-gpu
-job_priority: low
+priority: low
 pipeline:
   stages:
     - name: infer

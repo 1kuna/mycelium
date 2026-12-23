@@ -312,7 +312,7 @@ func (pl *plan) freezeSource(ctx context.Context, dest string) (contract.FileRef
 	if err == nil {
 		var inputs map[string]string
 		if pl.discovery != nil {
-			inputs = pl.Inputs
+			inputs = pl.LocalInputs()
 		}
 		err = validNames(b.names, b.links, inputs)
 	}

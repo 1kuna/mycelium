@@ -178,7 +178,7 @@ uv has already cached.
 
 ## Discover CPU targets from locks
 
-A non-production CPU entry with no `targets` runs where its lock covers:
+A non-production CPU entry with no `placement.targets` runs where its lock covers:
 
 - **Pixi:** the platforms listed in `pixi.toml` (`[workspace] platforms`).
 - **uv:** set `tool.uv.environments` to `sys_platform`/`platform_machine`

@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from .checkpoint import _atomic_local
-from .client import APIError, TERMINAL, _normalize
+from .client import APIError, StoredJob, TERMINAL, _normalize
 from .engine_pool import KNOBS
 from .gguf import Refusal, measured
 from .qualification import QualificationStore, _canonical, digest
@@ -315,7 +315,7 @@ class Tuner:
         # Journal the key first. A lost reply is cancelled by key, not repeated.
         self.change(lambda state: state["pending"].update({slot: trial}))
         try:
-            job = self.client.submit(dict(spec, submission_key=trial["key"]))
+            job = self.client.submit(StoredJob(spec, submission_key=trial["key"]))
         except APIError as exc:
             if exc.status >= 500:
                 raise

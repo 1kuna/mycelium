@@ -73,7 +73,11 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 	// A keyed repeat wins over every preparation error, as in r6.77: fold
 	// and check the key, answer a bound key, and only then validate.
 	submitted := r.Spec
-	foldErr := submitted.FoldAdvanced(nil)
+	foldErr := submitted.Fold()
+	for _, name := range slices.Sorted(maps.Keys(submitted.Inputs)) {
+		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_inputs_invalid", "inputs."+name,
+			"inputs."+name+" is a path on the submitting computer; upload the file and send its {sha256, size_bytes}"))
+	}
 	if table := submitted.PlacementCost; table != nil && (!(r.Replicas || r.QueueReplicas) || !validPlacementCost(table)) {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "placement_cost",
 			"replicas require distinct measured ranges in microseconds (v1), or one exclusive card with consecutive host peer counts from zero (v2)"))

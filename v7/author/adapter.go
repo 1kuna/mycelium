@@ -47,6 +47,9 @@ func strict(data []byte, v any) error {
 
 func decodeAdapter(data []byte) (adapterFile, error) {
 	var a adapterFile
+	if err := refuseReplaced(data); err != nil {
+		return a, err
+	}
 	if err := strict(data, &a); err != nil {
 		return a, err
 	}
@@ -71,7 +74,7 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 		if !nameRule.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
-		if err := e.FoldAdvanced(nil); err != nil {
+		if err := e.Fold(); err != nil {
 			return a, fmt.Errorf("entry %s: %w", name, err)
 		}
 		a.Entries[name] = e
@@ -110,7 +113,7 @@ func refuseFlatBesideVariants(data []byte) error {
 			if !present["variants"] {
 				continue
 			}
-			for _, key := range []string{"run", "execution", "needs", "targets", "environment", "checks"} {
+			for _, key := range []string{"run", "execution", "needs", "placement", "environment", "checks"} {
 				if present[key] {
 					return fmt.Errorf("variants cannot accompany flat %s", key)
 				}
@@ -131,8 +134,8 @@ func (e entry) validate() error {
 	if e.Version != "" && !nameRule.MatchString(e.Version) {
 		return errors.New("version must be a native version label of at most 64 characters")
 	}
-	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.RequireTarget || len(s.Files) > 0 {
-		return errors.New("project belongs to the header; persisted selectors/files/keys are not author fields")
+	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || len(s.Files) > 0 {
+		return errors.New("project belongs to the header; entry inputs are local paths, not uploaded files; keys and extension selectors are set at submission")
 	}
 	if s.Run.Workdir != "" {
 		return errors.New("source entries use an isolated attempt directory and native commands")
@@ -174,9 +177,9 @@ func (e entry) validate() error {
 			return errors.New("unsupported after/check combination (#180)")
 		}
 	}
-	for dest, local := range s.Inputs {
-		if !inputName(dest) || local == "" {
-			return errors.New("inputs require clean destination names and local paths")
+	for dest := range s.Inputs {
+		if !inputName(dest) {
+			return errors.New("inputs placed in the work folder require clean destination names")
 		}
 	}
 	for dest, prefix := range s.Outputs {
@@ -320,7 +323,7 @@ func (p *selected) pieces(pieces []piece) error {
 	}
 	inputs := maps.Clone(p.Inputs)
 	if inputs == nil {
-		inputs = map[string]string{}
+		inputs = map[string]contract.Input{}
 	}
 	for dest := range inputs {
 		if strings.HasPrefix(dest, piecePrefix) {
@@ -336,9 +339,9 @@ func (p *selected) pieces(pieces []piece) error {
 		seen[pc.Key] = true
 		for dest, local := range pc.Inputs {
 			if !inputName(dest) || strings.HasPrefix(dest, piecePrefix) || local == "" {
-				return fmt.Errorf("piece %s inputs require clean destination names and local paths", pc.Key)
+				return fmt.Errorf("piece %s inputs placed in the work folder require clean destination names", pc.Key)
 			}
-			inputs[piecePrefix+pc.Key+"/"+dest] = local
+			inputs[piecePrefix+pc.Key+"/"+dest] = contract.Input{Path: local}
 		}
 		f.Pieces = append(f.Pieces, contract.FanOutPiece{Key: pc.Key, Args: pc.Args})
 	}

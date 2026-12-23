@@ -403,7 +403,7 @@ func TestSubmittedSecretsNeverInAReply(t *testing.T) {
 			Sidecars: []contract.Sidecar{{Name: "x", Command: []string{"side", arg}, Env: map[string]string{"K": env}}}},
 		Args:           []string{arg},
 		FanOut:         &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{arg}}}},
-		Inputs:         map[string]string{"in": arg},
+		Inputs:         map[string]contract.Input{"in": {Path: arg}},
 		Environment:    contract.Environment{Files: map[string][]byte{"pixi.toml": []byte(env)}},
 		ExtensionCheck: json.RawMessage(`{"work": "w", "directory": "` + env + `"}`),
 	}

@@ -630,7 +630,7 @@ func TestAdmission(t *testing.T) {
 		{`{` + base + `,"resumable":true}`, contract.CodeCheckpointPolicy},
 		{`{` + base + `,"advanced":{"worker_data":"keep"}}`, "job_worker_data_unsupported"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["tpu"]},"memory_gb":0}}`, "job_platform_invalid"},
-		{`{` + base + `,"advanced":{"pin":{"host":"h","reason":"because"}}}`, "job_placement_invalid"},
+		{`{` + base + `,"placement":{"machines":["h"],"reasons":{"machines":" "}}}`, "job_placement_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":[]},"needs":{"platform":{"required":["cpu"]},"memory_gb":0}}`, "job_execution_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"count":0}}}`, "gpu_selector_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"devices":["cuda:0","cuda:1"]}}}`, "gpu_selector_invalid"},

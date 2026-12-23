@@ -3214,7 +3214,8 @@ func TestSubmitValidationCodes(t *testing.T) {
 		}, contract.CodeCheckpointPolicy},
 		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
 		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
-		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
+		"placement":   {func(s *contract.Spec) { s.Placement = &contract.Placement{Reasons: map[string]string{"host": "why"}} }, "job_placement_invalid"},
+		"local input": {func(s *contract.Spec) { s.Inputs = map[string]contract.Input{"x": {Path: "x"}} }, "job_inputs_invalid"},
 		"execution":   {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
 		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
 		"key":         {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
@@ -3227,10 +3228,10 @@ func TestSubmitValidationCodes(t *testing.T) {
 		}
 	}
 	s := spec("x")
-	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: "data_residency: only box with the dataset"}}
+	s.Placement = &contract.Placement{Machines: []string{"m1"}, Reasons: map[string]string{"machines": "data_residency: only box with the dataset"}}
 	j := e.submit(s)
-	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Advanced != nil {
-		t.Fatalf("pin not folded: %+v", j.Spec)
+	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Placement != nil {
+		t.Fatalf("placement not folded: %+v", j.Spec)
 	}
 }
 

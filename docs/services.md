@@ -6,8 +6,8 @@ The gateway runs the inference engine for all authorized projects.
 Use its HTTPS origin for chat. The job queue has a separate address.
 
 For a job that needs its own server, use a [native sidecar](#native-job-sidecars).
-It lives and dies with the attempt. Supply weights through
-`model_snapshots` ([files](files.md#inputs)).
+It lives and dies with the attempt. Supply weights as a model in
+`inputs` ([files](files.md#inputs)).
 
 ## Plan one qualified engine per machine
 
@@ -594,7 +594,8 @@ python -m mycelium.serving --job service.json --model chat \
 Use a JSON job with an `engine` sidecar. Set the alias to match `--model`.
 Use the tested launch command for the requested context.
 For example, replace the project, snapshot, platforms and memory numbers
-below with the ones you measured.
+below with the ones you measured. This gateway file keeps the queue's stored
+field names, such as `model_snapshots` and `targets`.
 
 ```json
 {
@@ -817,7 +818,7 @@ same stack natively:
 - **Software:** a pinned `requirements.txt` or `uv.lock` for the target
   platform (for example `uv pip compile --python-platform
   aarch64-manylinux_2_28 --python-version 3.12`).
-- **Weights:** `model_snapshots` at an exact commit, read through
+- **Weights:** a model in `inputs` at an exact commit, read through
   `MYCE_MODEL_<NAME>`; never pre-download ([files](files.md#inputs)).
 - **Server:** the server as a sidecar the main command calls.
 - **Isolation:** use the default for plain commands. vLLM uses Unix sockets,
@@ -837,7 +838,7 @@ entries:
           env: {HF_HUB_OFFLINE: '1', VLLM_NO_USAGE_STATS: '1', MAX_JOBS: '4'}  # MAX_JOBS = cpu_cores
           memory_gb: 10
     environment: {lock_file: env/requirements.txt, python: '3.12'}
-    model_snapshots:
+    inputs:
       llm: {repo: OWNER/NAME, revision: FULL_COMMIT}
     needs: {platform: cuda, cpu_cores: 4, memory_gb: MEASURED_GPU_GIB, host_memory_gb: MEASURED_HOST_GIB}
 ```

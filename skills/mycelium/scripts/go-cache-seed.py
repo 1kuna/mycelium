@@ -109,7 +109,7 @@ def pack(out, command):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     print(f"# {meta['go']} {meta['goos']}/{meta['goarch']}, {len(files)} cache files")
-    print("shared_inputs:")
+    print("inputs:")
     print(f"  gocache: {{local: {json.dumps(shown)}, sha256: {digest.hexdigest()},")
     print(f"            size_bytes: {out.stat().st_size}, archive: tar.gz, unpacked_bytes: {unpacked}}}")
     print(f"advanced: {{disk: {{min_scratch_bytes: {unpacked}}}}}")
@@ -125,7 +125,7 @@ def run(tree, size, seed, command):
     seed = Path(seed or os.environ.get(SEED_ENV, ""))
     if not seed.is_absolute() or not (seed / META).is_file() or not (seed / CACHE).is_dir():
         print(f"go-cache-seed: no seed at {str(seed) or '$' + SEED_ENV}; declare "
-              "shared_inputs.gocache from `go-cache-seed.py pack`", file=sys.stderr)
+              "inputs.gocache from `go-cache-seed.py pack`", file=sys.stderr)
         return 2
     cache = scratch / CACHE
     if cache.exists() or cache.is_symlink():

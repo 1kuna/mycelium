@@ -286,6 +286,10 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
 When you pass a `Path`, the client reads each job or pipeline stage's
 `environment.lock_file` and its companions relative to the YAML file.
 Mappings and YAML strings must carry their own environment files.
+Jobs use the same fields as a job file. Upload each file and pass its
+identity: `"inputs": {"data.csv": client.upload_file("data.csv")}`. A job with
+fields replaced by `placement`, `inputs` or `priority` raises `ValueError`
+naming [what to write instead](../../docs/jobs.md#replaced-fields).
 
 - For [shared chat](../../docs/services.md#shared-inference-for-a-workflow),
   use `async with Workflow.open(base_url, api_key, model) as scope` and

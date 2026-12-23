@@ -971,6 +971,33 @@ func TestSubmissionWhitespace(t *testing.T) {
 	}
 }
 
+// A person's form and the stored form of one job are the same submission, with
+// its uploaded files in the same custody.
+func TestSubmissionFormsMatch(t *testing.T) {
+	file := `{"sha256":"` + strings.Repeat("a", 64) + `","size_bytes":3}`
+	seed := `"sha256":"` + strings.Repeat("b", 64) + `","size_bytes":4`
+	const head = `{"name":"job","project":"p","class":"batch","submission_key":"k","run":{"command":["x"]},"preemptible":true,`
+	decode := func(tail string) *submissionInput {
+		body := []byte(head + tail)
+		in, _ := captureAdmin(t, command.Request{Op: command.Submit, Body: bytes.NewReader(body), Length: int64(len(body))}, nil)
+		c, err := decodeSubmission(t.Context(), in, nil, bytes.NewReader(body))
+		must(t, err)
+		s := c.value.(*submissionInput)
+		t.Cleanup(s.close)
+		must(t, s.foldErr)
+		return s
+	}
+	a := decode(`"job_priority":"low","needs":{"platform":{"required":["cpu"]},"memory_gb":0},"files":{"a.py":` + file + `},
+		"shared_inputs":{"seed":{` + seed + `}},"model_snapshots":{"llm":{"repo":"o/m","revision":"r"}},
+		"targets":[{"os":"linux","arch":"amd64","platform":"cpu"}],"allowed_machines":["m1"],"requirement_reasons":{"host":"architecture: x"}}`)
+	b := decode(`"priority":"low","needs":{"platform":{"required":["cpu"]},"memory_gb":0},
+		"inputs":{"a.py":` + file + `,"seed":{` + seed + `,"shared":true},"llm":{"repo":"o/m","revision":"r"}},
+		"placement":{"targets":[{"os":"linux","arch":"amd64","platform":"cpu"}],"machines":["m1"],"reasons":{"machines":"architecture: x"}}}`)
+	if a.count != 1 || b.count != a.count || a.fp != b.fp || !reflect.DeepEqual(a.spec, b.spec) {
+		t.Fatalf("the two forms differ: %d files %s %+v\n%d files %s %+v", a.count, a.fp, a.spec, b.count, b.fp, b.spec)
+	}
+}
+
 func TestCommandJobFanout(t *testing.T) {
 	compareJobFanout(t, 17, 4, 128<<10)
 }

@@ -118,13 +118,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   project's `.mycelium/adapter.yaml`, a batch YAML (`myce submit`), or a
   registered extension. All lower to one wire `Spec`.
 - A job states needs, not hosts: platforms it supports, hard minimums with
-  reasons, tools, network, environment lock, targets. A host, device or target
-  is named only through one reasoned `advanced.pin` (MY-27, MY-31, MY-69).
+  reasons, tools, network, environment lock. Targets, machines or a device are
+  named only in `placement`, with reasons (MY-27, MY-31, MY-69).
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback` (MY-54).
 - Classes are `production`, `interactive`, `deadline`, `experiment` (default),
   `ci`, `test`, `batch`, `rollout` and `eval`. Production comes first,
   interactive second and ordinary work third. Within each band, a job's
-  `job_priority` is `urgent`, `normal` (default) or `low` across all
+  `priority` is `urgent`, `normal` (default) or `low` across all
   projects. Low work declares resumable saves or permits restart. The owner
   can change the priority of a live job and its pieces. [MY-78](../DECISIONS.md)
 - **Submission identity.** `(project, submission_key)` is unique. The queue
@@ -624,23 +624,26 @@ status codes and error codes. Specifics a writer can miss:
   JUnit failures into a summary that §3.7 retires); v7 folds each report into
   `keep_on_failure` with its format. The fold runs after the submission key
   is answered, so a keyed resend matches the body as first sent.
-- The authoring forms (batch YAML and adapter entries) are r6.77's: the top
-  fields of `docs/jobs.md` (`name`, `project`, `priority`/`class`,
+- The authoring forms (batch YAML and adapter entries) are the top
+  fields of `docs/jobs.md` (`name`, `project`, `priority`, `class`,
   `deadline`, `submission_key`, `run.command`, `run.env`, `needs.*`,
-  `environment`, `targets`, `inputs`, `shared_inputs`, `model_snapshots`,
+  `environment`, `placement`, `inputs`,
   `outputs`, `pieces`, `after`) plus `advanced:` with the fields of
   `contract.Advanced`. YAML is strict: one document, at most 1 MiB, unknown
   fields refused. `needs.platform` takes `cuda|xpu|metal|cpu|fake|any`, a
   `{required: [...]}` or a `{preferred: [...]}`. YAML `pieces:` lowers to wire
-  `fan_out`.
+  `fan_out`. `contract.Spec.Fold` moves `placement`, `inputs` and `priority`
+  onto the fields the queue stores (`targets`, `allowed_machines`, `files`,
+  `shared_inputs`, `model_snapshots`, `job_priority` and so on). YAML and the
+  Python client refuse those stored names.
 - Adapter file: `docs/adapter.md` is the format reference and
   `internal/authoring` the r6.77 behaviour. Package `author` must lower every
-  entry r6.77 accepts to the same wire spec, so content-derived submission
+  entry r6.77 accepted, once rewritten, to the same wire spec, so content-derived submission
   keys stay stable (a repeat after cutover returns the imported job).
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,
-  and `no_qualified_target` (with `require_target`). Shard-capable commands
+  and `no_qualified_target`. Shard-capable commands
   opt in with `needs.gpu.shardable`.
 
 ### 3.4 Results and file retrieval
@@ -1328,8 +1331,7 @@ baselines). A build charges measured cores, memory and disk; device setup
 takes only its card. Extension registration, validation and digests
 (r6.77's `Extension` JSON, so imported extensions keep their digests). The
 `VariantCompiler`: spec and extension → variants, honouring `needs.platform`
-required/preferred/any, `targets`, `allow_cpu_fallback`,
-`advanced.pin.target`, `exclusive`, GPU counts and environment platforms. The
+required/preferred/any, `targets`, `allow_cpu_fallback`, `exclusive`, GPU counts and environment platforms. The
 advice functions for `/api/resolve` and `/api/portability` with r6.77's JSON
 shapes. `author`: the adapter file (strict YAML; entries, pieces, inputs,
 outputs, environments, checks, extensions as entries with variants), batch

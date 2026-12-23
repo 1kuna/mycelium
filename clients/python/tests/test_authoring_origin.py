@@ -148,13 +148,38 @@ class AuthoringOriginTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "inputs") as error:
                     client.submit(spec)
                 self.assertNotIn("private-source", str(error.exception))
-            for field, value in (("pipeline", {}), ("job_priority", "urgent")):
+            for field, value in (("pipeline", {}), ("priority", "urgent")):
                 with self.assertRaisesRegex(ValueError, field):
                     client.submit({"pipeline": {"stages": [{"job": {field: value}}]}})
             call.assert_not_called()
             tasks = [{"key": "one", "inputs": [{"stage": "infer", "name": "data", "file": {"digest": "uploaded"}}]}]
-            client.submit({"job_priority": "low", "pipeline": {"stages": [{"job": {}}], "tasks": tasks}})
+            client.submit({"priority": "low", "pipeline": {"stages": [{"job": {}}], "tasks": tasks}})
             self.assertEqual(call.call_args.args[2]["pipeline"]["tasks"], tasks)
+
+    def test_replaced_fields_name_their_replacement(self):
+        client = Client(token="fixture")
+        old = {"targets": [{"os": "linux"}], "job_priority": "low", "priority": "deadline",
+               "needs": {"gpu": {"devices": ["cuda:1"]}}, "shared_inputs": {"seed": {"sha256": "a", "size_bytes": 1}},
+               "advanced": {"pin": {"host": "h1", "reason": "data_residency: stays"}, "excluded_machines": ["h2"]},
+               "pipeline": {"stages": [{"job": {"files": {"a.py": {"sha256": "b", "size_bytes": 2}}}}]}}
+        with patch.object(client, "_call", return_value={"id": "job"}) as call:
+            with self.assertRaises(ValueError) as refused:
+                client.submit(old)
+            call.assert_not_called()
+            for line in (
+                'targets is now placement.targets: [{"os": "linux"}]',
+                'job_priority is now priority: "low"',
+                'priority is now class: "deadline"',
+                'needs.gpu.devices is now placement.device: "cuda:1"',
+                'shared_inputs.seed is now inputs.seed, same fields with shared: true',
+                'advanced.pin is now placement: {"machines": ["h1"], "reasons": {"machines": "data_residency: stays"}}',
+                'advanced.excluded_machines is now placement.exclude_machines: ["h2"]',
+                'pipeline.stages[0].job: files.a.py is now inputs.a.py, same fields',
+            ):
+                self.assertIn("\n  " + line, str(refused.exception))
+            new = {"placement": {"machines": ["h1"]}, "priority": "low", "inputs": {"a.py": {"sha256": "b", "size_bytes": 2}}}
+            client.submit(new)
+            self.assertEqual({k: call.call_args.args[2][k] for k in new}, new)
 
     def test_python_mappings_are_labelled_python(self):
         client = Client(token="fixture")

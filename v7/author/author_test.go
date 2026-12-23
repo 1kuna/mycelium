@@ -216,7 +216,7 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 	t.Chdir(dir)
 	adapter := filepath.Join(dir, "mycelium.yaml")
 	for name, contents := range map[string]string{
-		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    targets: [{os: darwin}]\n    environment: {backend: npm, lock_file: ./package-lock.json}\n",
+		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    placement: {targets: [{os: darwin}]}\n    environment: {backend: npm, lock_file: ./package-lock.json}\n",
 		"package.json":      `{"bad": }`,
 		"package-lock.json": `{"lockfileVersion": 3, "packages": {}}`,
 		"pixi.lock":         "version: 7\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []",
@@ -360,7 +360,7 @@ func TestSmokeStagesSharedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const shared = "        shared_inputs:\n            gocache: {local: seed.tar.gz, archive: tar.gz, unpacked_bytes: 64}\n"
+	const shared = "        inputs:\n            gocache: {local: seed.tar.gz, archive: tar.gz, unpacked_bytes: 64}\n"
 	entry := strings.Replace(string(b), "        checks:", shared+"        checks:", 1)
 	if err := os.WriteFile(adapter, []byte(entry), 0600); err != nil {
 		t.Fatal(err)

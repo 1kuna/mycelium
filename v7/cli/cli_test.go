@@ -312,7 +312,7 @@ func TestJobPriorityCLI(t *testing.T) {
 	}
 	dir := project(t)
 	t.Chdir(dir)
-	adapter := "project: example\nentries:\n  report:\n    job_priority: urgent\n    run: {command: [true]}\n"
+	adapter := "project: example\nentries:\n  report:\n    priority: urgent\n    run: {command: [true]}\n"
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -2786,7 +2786,7 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 			}
 		}
 	}
-	reject("files: {data: {sha256: "+strings.Repeat("a", 64)+", size_bytes: 3}}", "files-from")
+	reject("inputs: {data: {sha256: "+strings.Repeat("a", 64)+", size_bytes: 3}}", "files-from")
 	reject("inputs: {data: absent}", "data")
 	if err := os.Symlink(filepath.Join(work, "job.yaml"), filepath.Join(root, "outside")); err == nil {
 		reject("inputs: {data: outside}", "escapes")

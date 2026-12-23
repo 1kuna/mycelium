@@ -3,6 +3,8 @@ package contract
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"maps"
 	"path"
 	"path/filepath"
@@ -12,13 +14,40 @@ import (
 	"strings"
 )
 
-// FoldAdvanced moves the advanced section onto the flat fields (MY-54) and
-// lowers advanced.pin, with r6.77's rules: a field set in both places with
-// different values, a second pin kind, a pin beside a legacy selector of the
-// same kind, or a pin reason that is not "architecture: WHY" or
-// "data_residency: WHY" is refused. beside holds requirement reasons a
-// read-only request sends next to the spec. Folding twice is harmless.
-func (s *Spec) FoldAdvanced(beside map[string]string) error {
+// Fold moves the authored placement, inputs, priority and advanced sections
+// onto the stored fields. A choice made in both forms is refused. Folding
+// twice is harmless.
+func (s *Spec) Fold() error {
+	switch s.Priority {
+	case "urgent", "normal", "low":
+		if s.JobPriority != "" && s.JobPriority != s.Priority {
+			return foldErr("job_priority_invalid", "priority", "priority and job_priority differ; keep only priority")
+		}
+		s.JobPriority, s.Priority = s.Priority, ""
+	}
+	if err := s.foldAdvanced(); err != nil {
+		return err
+	}
+	if err := s.foldPlacement(); err != nil {
+		return err
+	}
+	if err := s.foldInputs(); err != nil || s.Pipeline == nil {
+		return err
+	}
+	// A stage job keeps its advanced section until its resident is derived.
+	p := *s.Pipeline
+	p.Stages = slices.Clone(p.Stages)
+	for i := range p.Stages {
+		job := &p.Stages[i].Job
+		if err := errors.Join(job.foldPlacement(), job.foldInputs()); err != nil {
+			return fmt.Errorf("pipeline.stages[%d].job: %w", i, err)
+		}
+	}
+	s.Pipeline = &p
+	return nil
+}
+
+func (s *Spec) foldAdvanced() error {
 	a := s.Advanced
 	s.Advanced = nil
 	if a == nil {
@@ -27,7 +56,7 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	flat, nested := reflect.ValueOf(s).Elem(), reflect.ValueOf(a).Elem()
 	for i := range nested.NumField() {
 		f, value := nested.Type().Field(i), nested.Field(i)
-		if f.Name == "Pin" || f.Name == "Exclusive" || value.IsZero() {
+		if f.Name == "Exclusive" || value.IsZero() {
 			continue
 		}
 		dest := flat.FieldByName(f.Name)
@@ -44,70 +73,151 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	default: // r6.77 refuses exclusive: host as well
 		return foldErr("job_spec_invalid", "exclusive", "advanced.exclusive must be device")
 	}
-	if a.Pin == nil {
+	return nil
+}
+
+// placementReasons maps the fields a placement reason can explain to the
+// requirement_reasons keys the queue has always stored.
+var placementReasons = map[string]string{"machines": "host", "exclude_machines": "excluded_machines", "device": "device", "targets": "targets"}
+
+func (s *Spec) foldPlacement() error {
+	p := s.Placement
+	s.Placement = nil
+	if p == nil {
 		return nil
 	}
-	p := *a.Pin
-	var key, value string
-	for _, kv := range [][2]string{{"host", p.Host}, {"device", p.Device}, {"target", p.Target}} {
-		if kv[1] == "" {
-			continue
-		}
-		if key != "" {
-			key = "several"
-			break
-		}
-		key, value = kv[0], kv[1]
+	refuse := func(field, message string) error {
+		return foldErr("job_placement_invalid", "placement."+field, "placement."+field+" "+message)
 	}
-	category, detail, _ := strings.Cut(strings.TrimSpace(p.Reason), ":")
-	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
-		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
-		key == "target" && len(s.Targets) > 0
-	switch {
-	case key == "" || key == "several":
-		return foldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
-	case strings.TrimSpace(detail) == "" || category != "architecture" && category != "data_residency":
-		return foldErr("job_placement_invalid", "pin", `advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
-	case s.RequirementReasons[key] != "" || beside[key] != "" || listed:
-		selectors := map[string]string{"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}[key]
-		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with "+selectors+" or requirement_reasons."+key+"; keep only the pin")
+	if len(s.AllowedMachines) > 0 && len(p.Machines) > 0 {
+		return refuse("machines", "is also set as allowed_machines; keep only placement.machines")
 	}
-	switch key {
-	case "host":
-		s.AllowedMachines = []string{value}
-	case "device":
+	if len(s.ExcludedMachines) > 0 && len(p.ExcludeMachines) > 0 {
+		return refuse("exclude_machines", "is also set as excluded_machines; keep only placement.exclude_machines")
+	}
+	if len(s.Targets) > 0 && len(p.Targets) > 0 {
+		return refuse("targets", "is also set as targets; keep only placement.targets")
+	}
+	if len(p.Machines) > 0 {
+		s.AllowedMachines = p.Machines
+	}
+	if len(p.ExcludeMachines) > 0 {
+		s.ExcludedMachines = p.ExcludeMachines
+	}
+	if len(p.Targets) > 0 {
+		s.Targets = p.Targets
+	}
+	if p.Device != "" {
 		g := GPUSelection{}
 		if s.Needs.GPU != nil {
 			g = *s.Needs.GPU
 		}
-		g.Devices = []string{value}
-		s.Needs.GPU = &g
-	case "target":
-		parts := strings.Split(value, "/")
-		if len(parts) > 3 || parts[0] == "" {
-			return foldErr("job_placement_invalid", "pin", "advanced.pin.target is os/arch/platform, for example linux/amd64/cuda")
+		if len(g.Devices) > 0 {
+			return refuse("device", "is also set as needs.gpu.devices; keep only placement.device")
 		}
-		parts = append(parts, "", "")
-		s.Targets = []ExecutionTarget{{OS: parts[0], Arch: parts[1], Platform: parts[2]}}
+		g.Devices = []string{p.Device}
+		s.Needs.GPU = &g
+	}
+	if len(p.Reasons) == 0 {
+		return nil
 	}
 	s.RequirementReasons = maps.Clone(s.RequirementReasons)
 	if s.RequirementReasons == nil {
 		s.RequirementReasons = map[string]string{}
 	}
-	s.RequirementReasons[key] = p.Reason
+	for _, field := range slices.Sorted(maps.Keys(p.Reasons)) {
+		key, ok := placementReasons[field]
+		switch {
+		case !ok:
+			return refuse("reasons."+field, "names no placement field; use machines, exclude_machines, device or targets")
+		case strings.TrimSpace(p.Reasons[field]) == "":
+			return refuse("reasons."+field, "must say why")
+		case s.RequirementReasons[key] != "":
+			return refuse("reasons."+field, "is also set as requirement_reasons."+key+"; keep only the placement reason")
+		}
+		s.RequirementReasons[key] = p.Reasons[field]
+	}
 	return nil
+}
+
+// foldInputs sorts the inputs map into the files, shared inputs and model
+// snapshots the queue stores. Local paths stay for the submitter to upload.
+func (s *Spec) foldInputs() error {
+	local := map[string]Input{}
+	files, shared, models := maps.Clone(s.Files), maps.Clone(s.SharedInputs), maps.Clone(s.ModelSnapshots)
+	for _, name := range slices.Sorted(maps.Keys(s.Inputs)) {
+		in := s.Inputs[name]
+		isModel := in.Repo != "" || in.Revision != "" || len(in.Files) > 0
+		file, isFile := in.File()
+		_, inFiles := files[name]
+		_, inShared := shared[name]
+		_, inModels := models[name]
+		field := "inputs." + name
+		switch {
+		case inFiles || inShared || inModels:
+			return foldErr("job_inputs_invalid", field, field+" is also set as a stored file, shared input or model snapshot; keep only inputs")
+		case in.Path != "":
+			local[name] = in
+		case isModel && (in.shared() || in.SHA256 != "" || in.SizeBytes != 0):
+			return foldErr("job_inputs_invalid", field, field+" mixes a model snapshot (repo, revision, files) with a file")
+		case isModel:
+			setInput(&models, name, ModelSnapshot{Repo: in.Repo, Revision: in.Revision, Files: in.Files})
+		case in.shared():
+			stored := in.SharedInput
+			stored.Local = in.Local
+			setInput(&shared, name, stored)
+		case isFile:
+			setInput(&files, name, file)
+		default:
+			return foldErr("job_inputs_invalid", field, field+" takes a local path, an uploaded file {sha256, size_bytes}, shared data {nas: PATH} or {local: PATH}, or a model {repo, revision}")
+		}
+	}
+	s.Files, s.SharedInputs, s.ModelSnapshots, s.Inputs = files, shared, models, nil
+	if len(local) > 0 {
+		s.Inputs = local
+	}
+	return nil
+}
+
+// shared reports whether anything besides an identity describes the data.
+func (in Input) shared() bool {
+	source := in.SharedInput
+	source.SHA256, source.SizeBytes = "", 0
+	return in.Shared || in.Local != "" || !reflect.ValueOf(source).IsZero()
+}
+
+// File is the uploaded file this input places in the work folder, if it is one.
+func (in Input) File() (FileRef, bool) {
+	isFile := in.Path == "" && in.SHA256 != "" && !in.shared() && in.Repo == "" && in.Revision == "" && len(in.Files) == 0
+	return FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes}, isFile
+}
+
+func setInput[M ~map[string]V, V any](m *M, name string, v V) {
+	if *m == nil {
+		*m = M{}
+	}
+	(*m)[name] = v
+}
+
+// LocalInputs lists the files the submitter must upload, by destination.
+func (s Spec) LocalInputs() map[string]string {
+	var out map[string]string
+	for name, in := range s.Inputs {
+		setInput(&out, name, in.Path)
+	}
+	return out
 }
 
 func foldErr(code, field, msg string) error {
 	return &APIError{Status: 400, Code: code, Field: field, Message: msg}
 }
 
-// NormalizeClass checks the legacy priority alias and fills the job class
-// identically for placement advice and admission.
+// NormalizeClass fills the job class identically for placement advice and
+// admission. A stored job repeats its class as priority.
 func (s *Spec) NormalizeClass() error {
 	legacy := []string{"production", "deadline", "experiment"}
 	if s.Priority != "" && !slices.Contains(legacy, s.Priority) {
-		return foldErr("job_priority_invalid", "priority", "priority must be production, deadline or experiment")
+		return foldErr("job_priority_invalid", "priority", "priority takes urgent, normal or low; the kind of work is class")
 	}
 	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
 		return foldErr("job_class_invalid", "class", "class and priority must agree")
@@ -136,10 +246,10 @@ func (s Spec) ValidateSubmissionPriority() error {
 // ValidatePriority checks a requested level against the folded job's ability to yield.
 func (s *Spec) ValidatePriority(level string) error {
 	if !ValidPriority(level) {
-		return foldErr("job_priority_invalid", "job_priority", "use urgent, normal or low")
+		return foldErr("job_priority_invalid", "priority", "use urgent, normal or low")
 	}
 	if level == "low" && !s.Resumable && !s.Preemptible {
-		return foldErr("job_priority_invalid", "job_priority", "low work must yield immediately: declare tested resumable saves or allow restart from scratch with --preemptible at submission")
+		return foldErr("job_priority_invalid", "priority", "low work must yield immediately: declare tested resumable saves or allow restart from scratch with --preemptible at submission")
 	}
 	return nil
 }

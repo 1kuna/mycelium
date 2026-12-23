@@ -14,7 +14,7 @@ import sys
 import time
 from threading import Event
 
-from .client import Client
+from .client import Client, StoredJob
 from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _custody_launch,
                             _design_cells, _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive,
@@ -303,7 +303,7 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                 spec = _spec(plan, manifest, candidate, files, listener.getsockname()[1], key, i == replicas)
                 keys.append(key)
                 specs.append(spec)
-                jobs.append(client.submit(spec))
+                jobs.append(client.submit(StoredJob(spec)))
             # Submit every job before waiting for any. A gate is reached only
             # after confinement and hashing, immediately before sidecar exec.
             connections = []

@@ -1479,9 +1479,10 @@ To requalify one card after a release, submit the validation job with a
 device pin and `exclusive: device`:
 
 ```yaml
-advanced:
-  exclusive: device
-  pin: {device: DEVICE, reason: "architecture: requalify this card after the release"}
+placement:
+  device: DEVICE
+  reasons: {device: "architecture: requalify this card after the release"}
+advanced: {exclusive: device}
 ```
 
 It starts on that card once nothing else holds it, and nothing joins it while

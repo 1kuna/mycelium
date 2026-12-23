@@ -81,8 +81,8 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
-	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
-		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
+	if err := s.Fold(); err != nil {
+		report.Findings = append(report.Findings, finding(err))
 		return report, nil
 	}
 	if req.SourceUnverified {
@@ -805,7 +805,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	} else {
 		s.Extension, s.Project = req.Extension, req.Project
 	}
-	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
+	if err := s.Fold(); err != nil {
 		return nil, &contract.APIError{Status: 400, Code: "job_placement_invalid", Message: err.Error()}
 	}
 	reasons := maps.Clone(s.RequirementReasons)

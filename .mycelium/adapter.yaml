@@ -30,7 +30,8 @@ entries:
             env:
                 GOMAXPROCS: "2"
             memory_gb: 6
-        targets:
+        placement:
+          targets:
             - arch: amd64
               os: linux
               platform: cpu
@@ -66,7 +67,8 @@ entries:
                 - scripts/gate-profile.sh
             env:
                 GOMAXPROCS: "2"
-        targets:
+        placement:
+          targets:
             - arch: arm64
               os: darwin
               platform: cpu
@@ -99,7 +101,8 @@ entries:
                 - quick
             env:
                 GOMAXPROCS: "2"
-        targets:
+        placement:
+          targets:
             - arch: amd64
               os: linux
               platform: cpu
@@ -135,7 +138,8 @@ entries:
                 - quick
             env:
                 GOMAXPROCS: "2"
-        targets:
+        placement:
+          targets:
             - arch: arm64
               os: darwin
               platform: cpu
@@ -165,7 +169,8 @@ entries:
                 - scripts/go-test-profile.sh
             env:
                 GOMAXPROCS: "2"
-        targets:
+        placement:
+          targets:
             - arch: amd64
               os: linux
               platform: cpu

@@ -1,6 +1,8 @@
 package contract
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -145,3 +147,53 @@ func (k *KeepFile) UnmarshalYAML(n *yaml.Node) error {
 	type plain KeepFile
 	return n.Decode((*plain)(k))
 }
+
+// An input is a local path or an object with strict fields.
+func (in *Input) UnmarshalJSON(data []byte) error {
+	*in = Input{}
+	if len(data) > 0 && data[0] == '"' {
+		return json.Unmarshal(data, &in.Path)
+	}
+	type plain Input
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*plain)(in))
+}
+
+func (in Input) MarshalJSON() ([]byte, error) {
+	if in.Path != "" {
+		return json.Marshal(in.Path)
+	}
+	type plain Input
+	return json.Marshal(plain(in))
+}
+
+func (in *Input) UnmarshalYAML(n *yaml.Node) error {
+	*in = Input{}
+	if n.Kind == yaml.ScalarNode {
+		return n.Decode(&in.Path)
+	}
+	fields := map[string]yaml.Node{} // merged keys included
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	for name := range fields {
+		if !slices.Contains([]string{"nas", "local", "sha256", "size_bytes", "archive", "unpacked_bytes", "manifest_file", "manifest", "shared", "repo", "revision", "files"}, name) {
+			return fmt.Errorf("line %d: unknown input field %q", n.Line, name)
+		}
+	}
+	var v struct {
+		SharedInput `yaml:",inline"`
+		Shared      bool     `yaml:"shared"`
+		Repo        string   `yaml:"repo"`
+		Revision    string   `yaml:"revision"`
+		Files       []string `yaml:"files"`
+	}
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	*in = Input{SharedInput: v.SharedInput, Local: v.Local, Shared: v.Shared, Repo: v.Repo, Revision: v.Revision, Files: v.Files}
+	return nil
+}
+
+func (in Input) MarshalYAML() (any, error) { return in.Path, nil }

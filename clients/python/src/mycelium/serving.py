@@ -20,7 +20,7 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, StoredJob, TERMINAL, environment_files
 from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline, timeout
 
 
@@ -369,7 +369,7 @@ async def admit(client, job, replicas, deadline):
         if deadline and asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError("model admission timed out")
         try:
-            return await asyncio.to_thread(client.submit, job, replicas=replicas)
+            return await asyncio.to_thread(client.submit, StoredJob(job), replicas=replicas)
         except ModelNotLoadedError as exc:
             if ("awaiting a memory reading after release" not in exc.reason
                     or asyncio.get_running_loop().time() + delay >= deadline):
@@ -1002,7 +1002,7 @@ class Gateway:
         started = time.monotonic()
         try:
             if queue:
-                parent = await asyncio.to_thread(self.client.submit, spec, replicas=count, queue_replicas=True)
+                parent = await asyncio.to_thread(self.client.submit, StoredJob(spec), replicas=count, queue_replicas=True)
             else:
                 parent = await admit(self.client, spec, count, deadline or 0)
             self.sets[key] = self.accepted_children(key, parent)

@@ -7,13 +7,17 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 
 ## Inputs
 
+`inputs` maps a name to what the job reads. A local path or an uploaded file is
+placed at that name in the work folder. Shared data and models stay in the
+machine's cache, and the command finds them through an environment variable.
+
 - `inputs: {DEST: local/path}` (or `--input DEST=PATH`) uploads files from the
   project root. They are frozen with the job and copied into its private
   folder. Only mapped files are uploaded, never a whole folder.
-- From the API or Python, upload first and declare `files`:
+- From the API or Python, upload first and declare its identity:
 
   ```yaml
-  files:
+  inputs:
     train.py: {sha256: FILE_SHA256, size_bytes: 1234}
   ```
 
@@ -21,12 +25,12 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   SHA256 DEST` downloads one. For local `inputs`,
   run `myce spec check --resolve --files-from DIR job.yaml` before
   `myce submit --files-from DIR job.yaml`. Both commands resolve the mapped
-  paths inside DIR. Omit `--files-from` for uploaded `files` references.
+  paths inside DIR. Omit `--files-from` for files you already uploaded.
 - **Shared inputs:** for large reusable data, keep an immutable copy on the
   NAS and declare it, so it isn't uploaded:
 
   ```yaml
-  shared_inputs:
+  inputs:
     corpus: {nas: datasets/corpus-v3.tar.gz, sha256: SHA256, size_bytes: 123456789,
              archive: tar.gz, unpacked_bytes: 456789012}
   ```
@@ -34,9 +38,12 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   The path is relative to the worker's checkpoint root. Each worker verifies
   the bytes, stages them on local disk and gives the command
   `$MYCE_INPUT_CORPUS`. A large tree can use `manifest_file`. A missing source
-  fails before launch with `input_staging: not_found`.
-- **Model snapshots:** `model_snapshots` names a hub `repo` and full
-  40-character `revision`. The assigned worker downloads, verifies and caches
+  fails before launch with `input_staging: not_found`. `local: PATH`
+  uploads the data from the project instead. To share a file you already
+  uploaded, give its `sha256`, `size_bytes` and `shared: true`.
+- **Model snapshots:** `inputs: {LLM: {repo: OWNER/NAME, revision: COMMIT}}`
+  names a hub `repo` and full 40-character `revision`. The command reads it
+  from `$MYCE_MODEL_LLM`. The assigned worker downloads, verifies and caches
   it, shared between jobs on that host; hosts that hold it are preferred.
   Gated repositories need the worker-local secret `hf_token`. Errors:
   `model_snapshot_revision`, `model_snapshot_access`, `model_snapshot_mismatch`.

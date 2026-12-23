@@ -156,7 +156,7 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 	legacy := command("legacy")
 	legacy.AllowedMachines = []string{"cpu-a"}
 	reasoned := command("reasoned")
-	reasoned.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "cpu-a", Reason: "data_residency: local scratch"}}
+	reasoned.Placement = &contract.Placement{Machines: []string{"cpu-a"}, Reasons: map[string]string{"machines": "data_residency: local scratch"}}
 	target := command("targeted")
 	target.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 	for _, tc := range []struct {

@@ -279,7 +279,7 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
 	pl.inputRefs, pl.sharedRefs = contract.FileManifest{}, contract.FileManifest{}
-	for dest, local := range p.Inputs {
+	for dest, local := range p.LocalInputs() {
 		if !inputName(dest) {
 			return "", refusal(64, "entry_invalid: invalid input name")
 		}
@@ -288,10 +288,10 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		}
 	}
 	if p.Inputs == nil {
-		p.Inputs = map[string]string{}
+		p.Inputs = map[string]contract.Input{}
 	}
 	for dest, local := range pl.items {
-		p.Inputs[dest], pl.inputRefs[dest] = local, pl.itemRefs[dest]
+		p.Inputs[dest], pl.inputRefs[dest] = contract.Input{Path: local}, pl.itemRefs[dest]
 	}
 	for name := range pl.inputRefs {
 		for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
@@ -371,7 +371,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	s.RequireTarget = p.Native == nil
 	s.Files = contract.FileManifest{".myce-source.tar": ref}
 	out := frozen{uploads: map[string]string{"files/.myce-source.tar": "source.tar"}}
-	for dest, local := range p.Inputs {
+	for dest, local := range p.LocalInputs() {
 		if !portable(dest) || dest == ".myce-source.tar" {
 			return frozen{}, refusal(64, "entry_invalid: invalid input name")
 		}

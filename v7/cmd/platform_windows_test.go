@@ -223,7 +223,7 @@ Write-Output 'checkpoint generation published'
 
 func stageWindowsTrialFiles(t *testing.T, ctx context.Context, c *client.Client, s *contract.Spec, files map[string]string) {
 	t.Helper()
-	s.Files, s.Inputs = contract.FileManifest{}, map[string]string{}
+	s.Files, s.Inputs = contract.FileManifest{}, map[string]contract.Input{}
 	dir := t.TempDir()
 	for name, content := range files {
 		path := filepath.Join(dir, name)
@@ -234,7 +234,7 @@ func stageWindowsTrialFiles(t *testing.T, ctx context.Context, c *client.Client,
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Files[name], s.Inputs[name] = ref, name
+		s.Files[name], s.Inputs[name] = ref, contract.Input{Path: name}
 	}
 }
 

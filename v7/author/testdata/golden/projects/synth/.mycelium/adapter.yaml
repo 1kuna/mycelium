@@ -24,10 +24,9 @@ entries:
   shared:
     run: {command: [cat, shared.bin]}
     needs: {platform: [cuda, xpu], gpu: {count: 1}}
-    shared_inputs:
+    inputs:
       weights: {local: shared.bin}
       corpus: {nas: corpus/v1.tar, sha256: 0000000000000000000000000000000000000000000000000000000000000001, size_bytes: 10, archive: tar, unpacked_bytes: 20}
-    model_snapshots:
       base: {repo: org/model, revision: 0123456789abcdef0123456789abcdef01234567, files: [config.json]}
   paths:
     source: {git: HEAD, paths: [sub, tools/]}
@@ -54,19 +53,26 @@ entries:
     needs: {platform: cuda, memory_gb: 30, min_device_memory_gb: 24}
     deadline: 2026-12-31T08:00:00Z
     advanced:
-      pin: {target: linux/amd64/cuda, reason: "architecture: needs NVLink"}
       exclusive: device
       start_window: 10m
       requirement_reasons: {memory: "architecture: model size"}
+    placement:
+      targets:
+        - {os: linux, arch: amd64, platform: cuda}
+      reasons:
+        targets: "architecture: needs NVLink"
   hostpin:
     run: {command: ["true"]}
-    priority: deadline
+    class: deadline
     deadline: 2026-12-29T00:00:00Z
     advanced:
-      pin: {host: builder, reason: "data_residency: stays local"}
       give_up_at: 2026-12-30T00:00:00Z
       disk: {scratch_bytes: 1000, min_scratch_bytes: 500}
       memory_limit_gb: 8
+    placement:
+      machines: [builder]
+      reasons:
+        machines: "data_residency: stays local"
   native:
     source: {git: HEAD, paths: [native]}
     version: "2"

@@ -73,15 +73,8 @@ func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source
 	if err != nil {
 		return err
 	}
-	if s.files == nil {
-		s.files, err = sql.Open("sqlite", "")
-		if err != nil {
-			return err
-		}
-		s.files.SetMaxOpenConns(1)
-		if _, err := s.files.ExecContext(ctx, "PRAGMA cache_size=-2048; PRAGMA max_page_count=65536; CREATE TABLE files(g INTEGER, name BLOB, ref BLOB NOT NULL, PRIMARY KEY(g,name)) WITHOUT ROWID"); err != nil {
-			return err
-		}
+	if err := s.openFiles(ctx); err != nil {
+		return err
 	}
 	if tok == nil {
 		_, err = s.files.ExecContext(ctx, "DELETE FROM files WHERE g=?", group)
@@ -125,6 +118,81 @@ func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *submissionInput) openFiles(ctx context.Context) (err error) {
+	if s.files != nil {
+		return nil
+	}
+	if s.files, err = sql.Open("sqlite", ""); err != nil {
+		return err
+	}
+	s.files.SetMaxOpenConns(1)
+	_, err = s.files.ExecContext(ctx, "PRAGMA cache_size=-2048; PRAGMA max_page_count=65536; CREATE TABLE files(g INTEGER, name BLOB, ref BLOB NOT NULL, PRIMARY KEY(g,name)) WITHOUT ROWID")
+	return err
+}
+
+// readInputs moves the uploaded files in an inputs map beside those of a
+// files map. The rest of the map stays in the typed request.
+func (s *submissionInput) readInputs(ctx context.Context, d *json.Decoder, source *io.LimitedReader) ([]byte, error) {
+	tok, err := d.Token()
+	if err != nil || tok == nil {
+		return []byte("null"), err
+	}
+	if tok != json.Delim('{') {
+		return nil, command.ErrFormat
+	}
+	if err := s.openFiles(ctx); err != nil {
+		return nil, err
+	}
+	tx, err := s.files.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rest, size := map[string]contract.Input{}, 0
+	for d.More() {
+		source.N = 32 * paged.PageSize
+		tok, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		var raw json.RawMessage
+		var in contract.Input
+		if err := d.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		name := tok.(string)
+		ref, isFile := in.File()
+		if !isFile {
+			if size += len(name) + len(raw); size > 32*paged.PageSize {
+				return nil, fmt.Errorf("%w: compact manifest exceeds its budget", paged.ErrBusy)
+			}
+			rest[name] = in
+			continue
+		}
+		raw, err = json.Marshal(ref)
+		if err != nil {
+			return nil, err
+		}
+		if len(name)+len(raw) > 2*paged.PageSize {
+			return nil, fmt.Errorf("%w: manifest entry exceeds its budget", paged.ErrBusy)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO files VALUES(0,?,?)", []byte(name), raw); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, err
+	}
+	source.N = 32 * paged.PageSize
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(rest)
 }
 
 func manifestMarker(group uint64) contract.FileManifest {
@@ -514,6 +582,8 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 		var raw json.RawMessage
 		if strings.EqualFold(key, "shared_inputs") {
 			raw, err = s.readShared(ctx, d, source)
+		} else if strings.EqualFold(key, "inputs") {
+			raw, err = s.readInputs(ctx, d, source)
 		} else {
 			err = d.Decode(&raw)
 		}

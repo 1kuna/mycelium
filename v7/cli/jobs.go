@@ -863,10 +863,33 @@ func submit(ctx context.Context, s stdio, args []string) error {
 
 // batchInputs checks the same local files before advice and upload.
 // Keep the original input mapping for existing keyed submissions without a root.
+// rewriteSpecs moves job files and adapters to placement, inputs and priority.
+func rewriteSpecs(s stdio, paths []string) error {
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out, changes, err := author.Rewrite(data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if len(changes) == 0 {
+			fmt.Fprintf(s.out, "%s: nothing to change\n", path)
+			continue
+		}
+		if err := os.WriteFile(path, out, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(s.out, "%s:\n  %s\n", path, strings.Join(changes, "\n  "))
+	}
+	return nil
+}
+
 func batchInputs(sub *contract.Submission, folder string) error {
 	if folder != "" {
 		if len(sub.Spec.Files) > 0 {
-			return errors.New("--files-from uploads local inputs; omit it for uploaded files or declare inputs: {destination: relative/path}")
+			return errors.New("--files-from uploads local inputs; declare inputs as {destination: relative/path}, not as uploaded {sha256, size_bytes}")
 		}
 		root, err := filepath.EvalSymlinks(folder)
 		if err != nil {

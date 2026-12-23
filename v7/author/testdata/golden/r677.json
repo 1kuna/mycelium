@@ -27,7 +27,8 @@
       "size_hint": {},
       "name": "consumer",
       "project": "proj",
-      "priority": "production",
+      "priority": "",
+      "class": "production",
       "run": {
         "command": [
           "cat",
@@ -190,8 +191,8 @@
     "extension_version": "1"
   },
   "hostpin": {
-    "intent": "375ba375e69f7d2e29f24e9c1f8b23eb0e0f399d9d79695c1604a680ff73e52d",
-    "key": "profile-c02797b56a558abd2684b461f004dcc964cb2a8490b3c7641b1ae5cf23bcca93",
+    "intent": "6495d95dfb21c604fd3a05a3d5cb5c6e731bafac4b5fd867b4b599ca1339c375",
+    "key": "profile-5492bb7de47d28ce8abc38f1d2506d4e268348c6e75d3a86c0f3ac6d189a1d0e",
     "spec": {
       "authoring_origin": "adapter",
       "requirement_reasons": {
@@ -203,7 +204,7 @@
         "min_scratch_bytes": 500
       },
       "require_target": true,
-      "submission_key": "profile-c02797b56a558abd2684b461f004dcc964cb2a8490b3c7641b1ae5cf23bcca93",
+      "submission_key": "profile-5492bb7de47d28ce8abc38f1d2506d4e268348c6e75d3a86c0f3ac6d189a1d0e",
       "files": {
         ".myce-source.tar": {
           "sha256": "888ba65f0e27e5114a2e60cfda4c0a67b3e78d223d63ac47a0bfdab3c56ea5cb",
@@ -214,7 +215,8 @@
       "memory_limit_gb": 8,
       "name": "hostpin",
       "project": "synth",
-      "priority": "deadline",
+      "priority": "",
+      "class": "deadline",
       "deadline": "2026-12-29T00:00:00Z",
       "run": {
         "command": [
@@ -654,13 +656,13 @@
     ]
   },
   "pinned": {
-    "intent": "d2767c60c967f31e0ca229dadba2314ffb3428f320a2ba7c54a50c24e7900ecc",
-    "key": "profile-ba3eca2d67ef836947eb6ca4db782f785c4aeee65736f502b4c85b7804a9626b",
+    "intent": "5cce2abe6b2a75655051d29072db62e483d0af1a5776554fad4d3a16ce251ceb",
+    "key": "profile-3e56fa5802081546f51bb314acf3d55c90b974002eef6adf4d1e78ac6beefd21",
     "spec": {
       "authoring_origin": "adapter",
       "requirement_reasons": {
         "memory": "architecture: model size",
-        "target": "architecture: needs NVLink"
+        "targets": "architecture: needs NVLink"
       },
       "prepare_source": true,
       "targets": [
@@ -671,7 +673,7 @@
         }
       ],
       "require_target": true,
-      "submission_key": "profile-ba3eca2d67ef836947eb6ca4db782f785c4aeee65736f502b4c85b7804a9626b",
+      "submission_key": "profile-3e56fa5802081546f51bb314acf3d55c90b974002eef6adf4d1e78ac6beefd21",
       "files": {
         ".myce-source.tar": {
           "sha256": "888ba65f0e27e5114a2e60cfda4c0a67b3e78d223d63ac47a0bfdab3c56ea5cb",

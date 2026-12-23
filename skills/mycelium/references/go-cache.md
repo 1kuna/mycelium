@@ -30,7 +30,7 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
 
    Use the same toolchain, OS and architecture as the target workers and the
    same build flags as the job, such as `-race` or `CGO_ENABLED`. Make one seed
-   per target. `pack` prints the `shared_inputs` block and the `--tree` digest.
+   per target. `pack` prints the `inputs` block and the `--tree` digest.
 3. Keep the seed out of Git (ignore `.cache/`). Declare it in the entry with
    its digest and wrap the command:
 
@@ -38,12 +38,12 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
    entries:
      test-linux-amd64:
        class: test
-       targets: [{os: linux, arch: amd64, platform: cpu}]
+       placement: {targets: [{os: linux, arch: amd64, platform: cpu}]}
        advanced: {disk: {min_scratch_bytes: M}}
        run:
          command: [python3, scripts/go-cache-seed.py, exec, --tree, TREE_SHA256,
                    --bytes, "M", --, go, test, -count=1, ./...]
-       shared_inputs:
+       inputs:
          gocache: {local: .cache/gocache-linux-amd64.tar.gz, sha256: ARCHIVE_SHA256,
                    size_bytes: N, archive: tar.gz, unpacked_bytes: M}
    ```

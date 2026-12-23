@@ -33,7 +33,7 @@ another, and arguments after `--` are appended. Defaults:
 | `needs` | `{cpu_cores: 1, memory: auto, platform: cpu}` |
 | `environment` | The worker's installed tools |
 | `checks` | None: exit status and outputs decide success |
-| `targets` | Any machine type that fits (non-production) |
+| `placement.targets` | Any machine type that fits (non-production) |
 
 An entry states its command, `inputs`, `outputs`, `needs`, `environment`,
 class and `checks` up front; everything else goes under `advanced:`
@@ -59,7 +59,7 @@ See [native isolation](native-isolation.md).
 
 ### Entries without targets
 
-A non-production entry without `targets` runs on any machine type where its
+A non-production entry without `placement.targets` runs on any machine type where its
 platform, Pixi lock and `needs.tools` fit. The first failure on a type where
 the recipe (command, checks, inputs, environment, lock, tools, platform) never
 succeeded is a **coverage finding**: the queue skips that type for the entry
@@ -75,7 +75,7 @@ Pass `--adapter FILE` to either command for another file. Preview accepts
 the same `--input DEST=PATH`, scheduling flags and trailing arguments as a run.
 The queue receives arguments, input digests and lock data. Keep credentials
 out of arguments and exclude `.config/myce/` from source and inputs.
-Record any hard placement pin as `advanced.pin`.
+Record any hard pin and its reason in [`placement`](jobs.md#placement).
 
 ### Probe a software capability instead of pinning a host
 

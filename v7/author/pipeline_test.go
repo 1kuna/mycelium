@@ -31,8 +31,8 @@ func TestPipelineExampleLowersForSubmit(t *testing.T) {
 		p.Tasks[0].Inputs[0].File.SHA256 == "" {
 		t.Fatalf("pipeline stage or item bindings did not lower: %+v", p)
 	}
-	stagePriority := strings.Replace(example, "job:\n", "job:\n        job_priority: urgent\n", 1)
-	if _, err := decodeBatch([]byte(stagePriority), path); err == nil || !strings.Contains(err.Error(), "set job_priority on the pipeline") {
+	stagePriority := strings.Replace(example, "job:\n", "job:\n        priority: urgent\n", 1)
+	if _, err := decodeBatch([]byte(stagePriority), path); err == nil || !strings.Contains(err.Error(), "set priority on the pipeline") {
 		t.Fatalf("ignored stage priority: %v", err)
 	}
 }

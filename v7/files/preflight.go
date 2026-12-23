@@ -21,7 +21,7 @@ func CheckInputs(root string) func(context.Context, contract.Spec) []error {
 				return append(findings, ctx.Err())
 			}
 			in := s.SharedInputs[name]
-			field := "shared_inputs." + name
+			field := "inputs." + name
 			report := func(code, detail string) {
 				findings = append(findings, &contract.APIError{Status: 400, Code: code, Field: field,
 					Message: fmt.Sprintf("shared input %q: %s", name, detail)})
@@ -82,7 +82,7 @@ func CheckInputs(root string) func(context.Context, contract.Spec) []error {
 			if err := validateModel(m); err != nil {
 				cause, _ := CauseOf(err)
 				findings = append(findings, &contract.APIError{Status: 400, Code: cause.LaunchFaultCode(),
-					Field: "model_snapshots." + name, Message: fmt.Sprintf("model snapshot %q: %s", name, cause.Reason)})
+					Field: "inputs." + name, Message: fmt.Sprintf("model snapshot %q: %s", name, cause.Reason)})
 			}
 		}
 		return findings

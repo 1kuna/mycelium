@@ -29,8 +29,8 @@ type PortabilityPlacement struct {
 	Unreasoned bool   `json:"unreasoned,omitempty"`
 }
 
-// HasPlacementReason recognizes both the keys produced by FoldAdvanced and
-// the legacy selector names used by authored specs.
+// HasPlacementReason recognizes both the keys Fold stores and the
+// selector names in jobs stored before it.
 func (s Spec) HasPlacementReason(field string) bool {
 	if strings.TrimSpace(s.RequirementReasons[field]) != "" {
 		return true

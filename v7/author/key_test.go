@@ -19,6 +19,10 @@ import (
 // testdata/golden/projects with the cases in cases.json. Every entry must
 // lower to the same submission key, intent, wire spec and frozen extension
 // identity, so a consumer's repeat after the cutover returns its imported job.
+//
+// Three records changed when placement, inputs and priority replaced the old
+// fields. pinned stores its reason as targets instead of target. hostpin and
+// batch/after.yaml say class where they said priority.
 
 type goldenCase struct {
 	Name, Project, Adapter, Entry, Key string

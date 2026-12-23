@@ -639,7 +639,7 @@ func (pl *plan) prepareUV(s *contract.Spec, files map[string]bool) (mode uvRun, 
 	}
 	// uv.toml overrides pyproject.toml, but isn't part of the worker's
 	// locked environment. Even an ignored local file changes uv run.
-	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"] != "" {
+	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"].Path != "" {
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
@@ -829,7 +829,7 @@ func (pl *plan) inspect(ctx context.Context, s *contract.Spec, archive string, f
 	node := family == "node"
 	python := family == "python"
 	var name string
-	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
+	tree := scriptTree{files: files, inputs: s.LocalInputs(), index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
 		name = cmd[0]
 		python = python || strings.HasSuffix(name, ".py")

@@ -68,7 +68,7 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
 
 - **Needs, not hosts.** A job states the CPU, memory and accelerator it needs and
   which software variants exist, never which machine to use. It names a host or
-  platform only for a hard requirement, as one reasoned `advanced.pin`
+  platform only for a hard requirement, with its reason, in `placement`
   (MY-27, MY-31, MY-69). Pins are an optional,
   situational feature.
 - **A few up-front fields, the rest advanced.** Everything else sits under

@@ -11,5 +11,8 @@ fan_out:
   pieces: [{key: a, args: ["1"]}, {key: b}]
 advanced:
   resumable: true
-  pin: {device: "cuda:1", reason: "architecture: bigger card"}
   keep_on_failure: [err.log]
+placement:
+  device: "cuda:1"
+  reasons:
+    device: "architecture: bigger card"

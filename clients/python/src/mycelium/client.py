@@ -422,72 +422,85 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
         needs["platform"] = {"any": True}
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
-    _lower_pin(result)
     pipeline = result.get("pipeline")
     if isinstance(pipeline, dict):
         if result.get("inputs"):
-            raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
+            raise ValueError("pipeline inputs belong on tasks or stage jobs, as uploaded files")
         for stage in pipeline.get("stages", []):
             if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
-                if job.get("inputs"):
-                    raise ValueError("stage inputs need uploaded file references on tasks or stage files")
+                if any(isinstance(value, str) for value in (job.get("inputs") or {}).values()):
+                    raise ValueError("stage inputs need uploaded files; pass what upload_file returns")
                 if job.get("pipeline") is not None:
                     raise ValueError("a pipeline stage cannot contain a pipeline")
-                if job.get("job_priority"):
-                    raise ValueError("set job_priority on the pipeline")
+                if job.get("priority"):
+                    raise ValueError("set priority on the pipeline")
                 stage["job"] = _normalize(job)
     return result
 
 
-_PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
+class StoredJob(dict):
+    """A job in the queue's stored field names, which only Mycelium's own services build."""
 
 
-def _lower_pin(spec: dict[str, Any]) -> None:
-    """Send advanced.pin in the form every queue release reads, as the CLI does.
+def _refuse_replaced(job: Mapping[str, Any]) -> None:
+    """Name the exact replacement for each field that placement, inputs and priority replaced.
 
-    The pin becomes the host list, device selector or target it names plus its
-    reason, which is exactly the hard pin a previous-release queue enforces.
-    The checks and messages mirror the queue's pinRule; a refused pin raises
-    ValueError("job_placement_invalid: ...") before anything is sent.
+    YAML files get the same answer from `myce spec rewrite`. Delete this once
+    every project has switched.
     """
-    advanced = spec.get("advanced")
-    pin = advanced.get("pin") if isinstance(advanced, dict) else None
-    if not isinstance(pin, Mapping):
+    if isinstance(job, StoredJob):
         return
+    changes: list[str] = []
 
-    def refuse(message: str) -> None:
-        raise ValueError("job_placement_invalid: " + message)
+    def check(spec: Mapping[str, Any], where: str) -> None:
+        def moved(old: str, new: str, value: Any) -> None:
+            changes.append(f"{where}{old} is now {new}: {json.dumps(value, default=str)}")
 
-    named = [key for key in ("host", "device", "target") if pin.get(key)]
-    if len(named) != 1:
-        refuse("advanced.pin names exactly one of host, device or target")
-    reason = str(pin.get("reason") or "")
-    category, colon, detail = reason.strip().partition(":")
-    if not colon or not detail.strip() or category not in ("architecture", "data_residency"):
-        refuse('advanced.pin.reason starts with "architecture:" or "data_residency:" and says why')
-    key, value = named[0], str(pin[named[0]])
-    gpu = (spec.get("needs") or {}).get("gpu") or {}
-    holders = [place for place in (advanced, spec) if isinstance(place.get("requirement_reasons"), Mapping)]
-    listed = {"host": any(place.get(field) for place in (advanced, spec) for field in ("allowed_machines", "excluded_machines")),
-              "device": bool(gpu.get("devices")), "target": bool(spec.get("targets"))}[key]
-    if listed or any(key in place["requirement_reasons"] for place in holders):
-        refuse(f"advanced.pin.{key} cannot be combined with {_PIN_LEGACY[key]} or requirement_reasons.{key}; keep only the pin")
-    target = value.split("/")
-    if key == "target" and (len(target) > 3 or not target[0]):
-        refuse("advanced.pin.target is os/arch/platform, for example linux/amd64/cuda")
-    del advanced["pin"]
-    # requirement_reasons may sit at top level, under advanced, or both.
-    for place in holders or [advanced]:
-        place["requirement_reasons"] = {**place.get("requirement_reasons", {}), key: reason}
-    if key == "host":
-        advanced["allowed_machines"] = [value]
-    elif key == "device":
-        spec.setdefault("needs", {})["gpu"] = {**gpu, "devices": [value]}
-    else:
-        os_name, arch, platform = (target + ["", ""])[:3]
-        spec["targets"] = [{"os": os_name, "arch": arch, "platform": platform}]
-    if not advanced:
-        del spec["advanced"]
+        advanced = spec.get("advanced")
+        places = [("", spec)] + ([("advanced.", advanced)] if isinstance(advanced, Mapping) else [])
+        for prefix, place in places:
+            for old, new in (("allowed_machines", "machines"), ("excluded_machines", "exclude_machines")):
+                if old in place:
+                    moved(prefix + old, "placement." + new, place[old])
+            for key, reason in (place.get("requirement_reasons") or {}).items():
+                if new := _PLACEMENT_REASONS.get(key):
+                    moved(f"{prefix}requirement_reasons.{key}", "placement.reasons." + new, reason)
+            if "require_target" in place:
+                changes.append(f"{where}{prefix}require_target has no replacement; delete it, "
+                               "because the queue always refuses a job no machine can run")
+        if places[1:] and isinstance(pin := advanced.get("pin"), Mapping):
+            for old, new in (("host", "machines"), ("device", "device"), ("target", "targets")):
+                if value := pin.get(old):
+                    if old == "host":
+                        value = [value]
+                    elif old == "target":
+                        value = [dict(zip(("os", "arch", "platform"), (str(value).split("/") + ["", ""])[:3]))]
+                    moved("advanced.pin", "placement", {new: value, "reasons": {new: pin.get("reason")}})
+        if "targets" in spec:
+            moved("targets", "placement.targets", spec["targets"])
+        gpu = (spec.get("needs") or {}).get("gpu") or {}
+        if devices := gpu.get("devices"):
+            moved("needs.gpu.devices", "placement.device", devices[0])
+        if "job_priority" in spec:
+            moved("job_priority", "priority", spec["job_priority"])
+        if spec.get("priority") in ("production", "deadline", "experiment"):
+            moved("priority", "class", spec["priority"])
+        for old in ("files", "shared_inputs", "model_snapshots"):
+            for name, value in (spec.get(old) or {}).items():
+                bare = old == "shared_inputs" and set(value) <= {"sha256", "size_bytes"}
+                changes.append(f"{where}{old}.{name} is now inputs.{name}, same fields" + (" with shared: true" if bare else ""))
+        pipeline = spec.get("pipeline")
+        for i, stage in enumerate((pipeline.get("stages") or []) if isinstance(pipeline, Mapping) else []):
+            if isinstance(stage, Mapping) and isinstance(stage.get("job"), Mapping):
+                check(stage["job"], f"{where}pipeline.stages[{i}].job: ")
+
+    check(job, "")
+    if changes:
+        raise ValueError("this job uses replaced fields:\n  " + "\n  ".join(changes))
+
+
+_PLACEMENT_REASONS = {"host": "machines", "allowed_machines": "machines", "excluded_machines": "exclude_machines",
+                      "device": "device", "needs.gpu.devices": "device", "target": "targets", "targets": "targets"}
 
 
 class Client:
@@ -843,6 +856,7 @@ class Client:
         if not isinstance(job, Mapping):
             return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,
                                     queue_replicas=queue_replicas)
+        _refuse_replaced(job)
         spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
@@ -907,9 +921,8 @@ class Client:
         """
         if not job.get("submission_key"):
             raise ValueError("submit_and_wait requires submission_key")
-        spec = _normalize(job)
         end = None if timeout is None else self._clock.monotonic() + timeout
-        submitted = self.submit(spec, timeout=timeout, notify=notify)
+        submitted = self.submit(job, timeout=timeout, notify=notify)
         remaining = None if end is None else max(0, end - self._clock.monotonic())
         return self.wait(submitted["id"], timeout=remaining)
 
@@ -929,7 +942,7 @@ class Client:
         files = {name: self.upload_file(source, project=project, class_=class_) for name, source in inputs.items()}
         job = self.submit_and_wait({"name": extension, "project": project, "class": class_,
                                     "extension": extension, "submission_key": key, "authoring_origin": "extension",
-                                    "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
+                                    "inputs": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
                                    timeout=timeout, notify=notify)
         if job.get("files_expired"):
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))

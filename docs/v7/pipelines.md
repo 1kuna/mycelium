@@ -20,7 +20,7 @@ below and selects its stage from its command argument.
 name: recording batch
 project: example
 class: batch
-job_priority: low
+priority: low
 submission_key: recordings-001
 pipeline:
   stages:
@@ -33,7 +33,7 @@ pipeline:
           tools: [python3]
           memory_gb: 12
           host_memory_gb: 4
-        files:
+        inputs:
           resident.py: {sha256: APP_SHA256, size_bytes: 1234}
           weights.bin: {sha256: WEIGHTS_SHA256, size_bytes: 5678}
         outputs: {decoded.json: file}
@@ -48,7 +48,7 @@ pipeline:
         needs:
           platform: [cpu]
           tools: [python3]
-        files:
+        inputs:
           resident.py: {sha256: APP_SHA256, size_bytes: 1234}
         outputs: {result.json: file}
       batch: {protocol: 1, max_items: 8}
@@ -64,15 +64,15 @@ pipeline:
 In v8, preview placement with `myce spec check --resolve pipeline.yaml`.
 Check `targets[].stage` for each stage's workers and `findings` for a missing
 route. The preview fails if even one stage has no eligible worker. Different
-stages can run on different machines. Use uploaded file references for stage
-files and task inputs. Local `inputs` paths on the parent or stage job are refused.
+stages can run on different machines. Use uploaded files (`{sha256, size_bytes}`) for stage
+and task inputs. Local paths on the parent or stage job are refused.
 
 Run `myce submit pipeline.yaml`, then `myce wait --out DIR PIPELINE_ID` to
 fetch a successful batch under `DIR/TASK_KEY/STAGE_NAME/`. For individual
 items, run `myce status PIPELINE_ID --json` and look up
 each job ID in `pipeline_tasks[TASK_KEY][STAGE_NAME]`. Use `myce wait`,
 `myce result ID --out DIR` and `myce cancel ID` with the corresponding IDs.
-Set `job_priority` once on the pipeline. Its tasks and residents inherit that priority.
+Set `priority` once on the pipeline. Its tasks and residents inherit that priority.
 The parent settles after every task-stage job settles. Cancel the parent to
 stop the whole batch. A repeat with the same project, key and specification
 adopts the existing submission.

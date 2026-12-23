@@ -24,14 +24,15 @@ type TrialIdentity struct {
 // are refused. Its field order is content: the queue hashes its JSON for
 // keyed retries and learned work.
 //
-// Fields marked "folded" are written by FoldAdvanced from Advanced; a stored
-// spec never carries Advanced. Fields marked "client" are set by the CLI or
-// Python client, never by a person.
+// People write placement, inputs, priority and advanced. Fold moves them onto
+// the stored fields marked "folded", which authored YAML refuses, and a stored
+// spec never carries the authored form. Fields marked "client" are set by the
+// CLI or Python client, never by a person.
 type Spec struct {
 	Name          string `json:"name" yaml:"name"`
 	Project       string `json:"project" yaml:"project"`
-	JobPriority   string `json:"job_priority,omitempty" yaml:"job_priority,omitempty"`
-	Priority      string `json:"priority" yaml:"priority"`
+	JobPriority   string `json:"job_priority,omitempty" yaml:"job_priority,omitempty"` // folded from priority: urgent|normal|low
+	Priority      string `json:"priority" yaml:"priority"`                             // authored level; a stored job repeats its class here
 	Class         string `json:"class,omitempty" yaml:"class,omitempty"`
 	SubmissionKey string `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
 	Supersedes    string `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
@@ -48,14 +49,15 @@ type Spec struct {
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
 	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"-"` // owned by package env
 
-	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
-	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`   // folded from Inputs
+	Inputs  map[string]Input  `json:"inputs,omitempty" yaml:"inputs,omitempty"` // Fold leaves only local paths, for the submitter to upload
 	Outputs map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
 	// Reference names the expected results of this exact invocation. Only
 	// their identities travel. Reference bytes are never staged or retained.
-	Reference      FileManifest             `json:"reference,omitempty" yaml:"-"`
-	VerifiedOnly   bool                     `json:"verified_only,omitempty" yaml:"-"`
-	Trial          *TrialIdentity           `json:"trial,omitempty" yaml:"-"`
+	Reference    FileManifest   `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly bool           `json:"verified_only,omitempty" yaml:"-"`
+	Trial        *TrialIdentity `json:"trial,omitempty" yaml:"-"`
+	// Folded from Inputs.
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
@@ -103,9 +105,9 @@ type Spec struct {
 	// that check, once those jobs have expired.
 	ProfileMemory string `json:"profile_memory,omitempty" yaml:"-"`
 
-	// Advanced is the authoring section. FoldAdvanced moves it onto the
-	// flat fields above before validation; stored specs never carry it.
-	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+	// Fold moves both onto the fields above before validation.
+	Placement *Placement `json:"placement,omitempty" yaml:"placement,omitempty"`
+	Advanced  *Advanced  `json:"advanced,omitempty" yaml:"advanced,omitempty"`
 }
 
 // PlacementCost estimates service after setup. A resident may live long
@@ -209,7 +211,7 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"pipeline", "placement", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
@@ -434,7 +436,6 @@ type Advanced struct {
 	Disk                *DiskNeeds           `json:"disk,omitempty" yaml:"disk,omitempty"`
 	SizeHint            SizeHint             `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
 	MemoryLimitGB       *float64             `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
-	Pin                 *Pin                 `json:"pin,omitempty" yaml:"pin,omitempty"`
 	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	RequirementReasons  map[string]string    `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
@@ -443,12 +444,31 @@ type Advanced struct {
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 }
 
-// Pin is the one reasoned hard placement (MY-27, MY-31, MY-69).
-type Pin struct {
-	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
-	Device string `json:"device,omitempty" yaml:"device,omitempty"`
-	Target string `json:"target,omitempty" yaml:"target,omitempty"`
-	Reason string `json:"reason" yaml:"reason"`
+// Placement is where a job may run. Each list narrows the machines the queue
+// chooses from. Reasons say why, keyed by the field they explain; one machine
+// or a device with a reason is a hard pin (MY-27, MY-31, MY-69).
+type Placement struct {
+	Targets         []ExecutionTarget `json:"targets,omitempty" yaml:"targets,omitempty"`
+	Machines        []string          `json:"machines,omitempty" yaml:"machines,omitempty"`
+	ExcludeMachines []string          `json:"exclude_machines,omitempty" yaml:"exclude_machines,omitempty"`
+	Device          string            `json:"device,omitempty" yaml:"device,omitempty"`
+	Reasons         map[string]string `json:"reasons,omitempty" yaml:"reasons,omitempty"`
+}
+
+// Input is one entry of the inputs map. A local path or an uploaded file's
+// {sha256, size_bytes} is placed at its name in the work folder. The other
+// forms stay in the machine's shared cache: NAS or local data as
+// $MYCE_INPUT_NAME, a model snapshot as $MYCE_MODEL_NAME.
+type Input struct {
+	Path string `json:"-"`
+
+	SharedInput
+	Local  string `json:"local,omitempty"`  // read by the submitter; Fold moves it to SharedInput
+	Shared bool   `json:"shared,omitempty"` // share an uploaded file instead of placing it
+
+	Repo     string   `json:"repo,omitempty"`
+	Revision string   `json:"revision,omitempty"`
+	Files    []string `json:"files,omitempty"`
 }
 
 // Extension is a registered extension (POST /api/extensions), the r6.77 form.

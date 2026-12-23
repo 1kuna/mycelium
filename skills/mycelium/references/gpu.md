@@ -40,7 +40,7 @@ run:
       command: [sh, -c, 'exec llama-server -m "$MYCE_MODEL_LLM/model.gguf" --host 127.0.0.1 --port "$MYCE_SIDECAR_PORT" -ngl 99']
       port: 0
       readiness: {path: /health, timeout: 15m}
-model_snapshots:
+inputs:
   llm: {repo: ORG/MODEL-GGUF, revision: FULL_40_CHARACTER_COMMIT, files: [model.gguf]}
 needs: {platform: [xpu, cuda, metal], memory_gb: 18, cpu_cores: 8, tools: [llama-server]}
 ```

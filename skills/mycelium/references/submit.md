@@ -297,7 +297,7 @@ npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 
 Mycelium doesn't run container images. Lock the image's Python stack instead,
-declare weights as `model_snapshots`, and run a server as a native sidecar
+declare weights as a model in `inputs`, and run a server as a native sidecar
 ([GPU recipes](gpu.md#one-card-batch-through-a-resident-model)).
 
 ### Prebuilt Python wheels
@@ -396,7 +396,7 @@ ledger. See [Windows isolation](https://github.com/1kuna/mycelium/blob/main/docs
 ## Models
 
 Declare the snapshot (`repo` and a full 40-character `revision`, optionally
-`files`) under `model_snapshots`. The worker fetches and verifies it into
+`files`) as `inputs.NAME`. The worker fetches and verifies it into
 `$MYCE_MODEL_NAME`. Private staging downloads fresh copies on every attempt.
 If you know the total input footprint, `disk.input_bytes` includes the
 snapshots, uploaded files and their writable copies. When the missing
@@ -410,11 +410,13 @@ secret `hf_token`. Never put a token in a job or pre-download its snapshot.
 
 `inputs: {DEST: local/path}` and `--input DEST=PATH` upload files from the
 project root, frozen and verified with the job. For large reusable data, put
-an immutable copy on the NAS and declare `shared_inputs.NAME` with `nas`
+an immutable copy on the NAS and declare `inputs.NAME` with `nas`
 (relative to the checkpoint root), `sha256` and `size_bytes`; the worker
 verifies it, stages it locally and sets `$MYCE_INPUT_NAME`. Archives add
 `archive: tar.gz` and `unpacked_bytes`. If staging reports insufficient
-space, shrink the input or ask the host operator to free disk.
+space, shrink the input or ask the host operator to free disk. A file you
+already uploaded is `{sha256, size_bytes}`, or add `shared: true` to read it
+through `$MYCE_INPUT_NAME`.
 
 ## Pieces and stages
 

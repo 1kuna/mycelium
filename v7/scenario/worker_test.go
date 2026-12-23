@@ -352,10 +352,9 @@ mv "$1.tmp" "$1"
 while [ ! -f "$1.finish" ]; do sleep 0.05; done
 printf '%s' "$2" > result.txt
 `, l.marker, filepath.Join(dir, name), name}},
-			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: memory, HostMemoryGB: 1, CPUCores: 1,
-				GPU: &contract.GPUSelection{Devices: []string{card}}},
-			Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "fake-1", Reason: "architecture: exercise the fixture host"},
-				RequirementReasons: map[string]string{"device": "exercise the fixture card"}},
+			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: memory, HostMemoryGB: 1, CPUCores: 1},
+			Placement: &contract.Placement{Machines: []string{"fake-1"}, Device: card,
+				Reasons: map[string]string{"machines": "architecture: exercise the fixture host", "device": "exercise the fixture card"}},
 			Outputs: map[string]string{"result.txt": "result.txt"},
 		}
 	}
@@ -394,7 +393,7 @@ printf '%s' "$2" > result.txt
 	other := l.submit(spec("other-card", "production", "fake:1", 10))
 	otherPID := waitPID("other-card")
 	peerSpec := spec("peer", "production", "fake:0", 10)
-	peerSpec.Advanced.Pin.Host = "fake-2"
+	peerSpec.Placement.Machines = []string{"fake-2"}
 	peer := l.submit(peerSpec)
 	peerPID := waitPID("peer")
 	background := l.submit(spec("background", "experiment", "fake:0", 10))

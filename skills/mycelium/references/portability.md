@@ -124,11 +124,12 @@ from measured variation. See [install and qualify](https://github.com/1kuna/myce
 Mycelium chooses the machine. Pin only for architecture or data residency, and say why:
 
 ```yaml
-advanced:
-  pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
+placement:
+  targets: [{os: linux, arch: amd64, platform: cuda}]
+  reasons: {targets: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
 ```
 
-A pin names one `host`, `device` or `target` (`os/arch/platform`); its reason starts with `architecture:` or `data_residency:`. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
+`placement` takes `targets`, `machines`, `exclude_machines` and `device`. Give each one you use a reason under the same name in `reasons`, starting with `architecture:` or `data_residency:`. One machine or a device with a reason is a hard pin. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
 
 ## Smoke-test the frozen source
 

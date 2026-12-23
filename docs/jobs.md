@@ -46,8 +46,8 @@ myce spec check --resolve --entry NAME
 |---|---|---|
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
-| `job_priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
-| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
+| `priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
+| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
@@ -60,8 +60,8 @@ myce spec check --resolve --entry NAME
 | `needs.tools` | None | PATH executables the command needs |
 | `needs.network` | `false` | Allow outbound network ([isolation](native-isolation.md)) |
 | `environment` | None | Catalog name or `{backend, lock_file, python}` ([environments](environments.md)) |
-| `targets` | Any | Exact `{os, arch, platform}` alternatives |
-| `inputs`, `shared_inputs`, `model_snapshots` | None | Files the job reads ([files](files.md)) |
+| `placement` | Any machine that fits | Where the job may run ([placement](#placement)) |
+| `inputs` | None | Files, shared data and models the job reads ([files](files.md#inputs)) |
 | `outputs` | None | Files, folders or globs to return |
 | `fan_out.pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
 
@@ -94,6 +94,48 @@ its memory fits. Memory stops require free RAM at or below the host
 reserve. XPU attempts receive SIGTERM.
 
 
+### Placement
+
+Mycelium chooses the machine. Narrow its choice only for what the software
+or its data requires, and say why:
+
+```yaml
+placement:
+  targets: [{os: linux, arch: amd64, platform: cuda}]
+  reasons: {targets: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
+```
+
+| Field | Meaning |
+|---|---|
+| `targets` | Exact `{os, arch, platform}` alternatives |
+| `machines` | Run only on these machines. One machine with a reason is a hard pin. |
+| `exclude_machines` | Never run on these machines |
+| `device` | Run on this device ID. With a reason it is a hard pin. |
+| `reasons` | Why, keyed by the field it explains: `targets`, `machines`, `exclude_machines` or `device` |
+
+The queue refuses any job that no machine could ever run.
+
+### Replaced fields
+
+Files that use the old names are refused with the exact replacement. `myce
+spec rewrite FILE...` changes them in place and keeps comments.
+
+| Old field | Write instead |
+|---|---|
+| `job_priority: LEVEL` | `priority: LEVEL` |
+| `priority: production`, `deadline` or `experiment` | `class` with the same value |
+| `targets` | `placement.targets` |
+| `allowed_machines`, `excluded_machines` (also under `advanced`) | `placement.machines`, `placement.exclude_machines` |
+| `needs.gpu.devices: [ID]` | `placement.device: ID` |
+| `advanced.pin: {host: X, reason: WHY}` | `placement: {machines: [X], reasons: {machines: WHY}}` |
+| `advanced.pin: {device: X, reason: WHY}` | `placement: {device: X, reasons: {device: WHY}}` |
+| `advanced.pin: {target: OS/ARCH/PLATFORM, reason: WHY}` | `placement: {targets: [{os: OS, arch: ARCH, platform: PLATFORM}], reasons: {targets: WHY}}` |
+| `requirement_reasons.host`, `excluded_machines`, `device`, `target` or `targets` | `placement.reasons.machines`, `exclude_machines`, `device` or `targets` |
+| `require_target` | Delete it |
+| `files.DEST` | `inputs.DEST`, same fields |
+| `shared_inputs.NAME` | `inputs.NAME`, same fields. Add `shared: true` if it has only `sha256` and `size_bytes`. |
+| `model_snapshots.NAME` | `inputs.NAME`, same fields |
+
 ### Advanced settings
 
 Every other setting sits under `advanced:` and has a good default:
@@ -101,7 +143,7 @@ Every other setting sits under `advanced:` and has a good default:
 ```yaml
 name: train
 project: example
-priority: experiment
+class: experiment
 run: {command: [python, train.py]}
 needs: {platform: cuda}
 advanced:
@@ -120,9 +162,7 @@ advanced:
 | `memory_limit_gb` | None | Hard host RAM cap |
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
-| `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
-| `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
-| `requirement_reasons` | None | Why a resource minimum or required backend exists |
+| `requirement_reasons` | None | Why a resource minimum or required backend exists. Placement reasons go in `placement.reasons`. |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |

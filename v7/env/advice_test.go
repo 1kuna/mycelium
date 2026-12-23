@@ -67,7 +67,7 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	}
 	// A pin folds as at submission; nothing fits a missing host.
 	body, _ = json.Marshal(map[string]any{"spec": map[string]any{"needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}},
-		"advanced": map[string]any{"pin": map[string]any{"host": "elsewhere", "reason": "data_residency: stays"}}}})
+		"placement": map[string]any{"machines": []string{"elsewhere"}, "reasons": map[string]any{"machines": "data_residency: stays"}}}})
 	out, err = Resolve(t.Context(), body, fleet())
 	if r := out.(ResolveReport); err != nil || len(r.Resolved) != 0 || r.Hold == nil || r.Hold.Kind != contract.ReasonCantRunAnywhere {
 		t.Fatalf("pinned: %+v %v", r, err)
@@ -88,14 +88,14 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 	}{
 		{`"class":"unknown"`, "class"},
 		{`"class":"batch","priority":"production"`, "class"},
-		{`"priority":"urgent"`, "priority"},
-		{`"job_priority":"unknown"`, "job_priority"},
-		{`"job_priority":"low"`, "job_priority"},
-		{`"job_priority":"low","advanced":{"preemptible":true}`, ""},
+		{`"priority":"soon"`, "priority"},
+		{`"job_priority":"unknown"`, "priority"},
+		{`"priority":"low"`, "priority"},
+		{`"priority":"low","advanced":{"preemptible":true}`, ""},
 		{`"run":{"command":["work"]},"wall_time":"0s"`, "wall_time"},
 		{`"run":{"command":["work"]},"submission_key":"bad/key"`, "submission_key"},
-		{`"job_priority":"low","advanced":{"resumable":true}`, "checkpoint"},
-		{`"job_priority":"low","advanced":{"resumable":true,"checkpoint":"local_files"}`, ""},
+		{`"priority":"low","advanced":{"resumable":true}`, "checkpoint"},
+		{`"priority":"low","advanced":{"resumable":true,"checkpoint":"local_files"}`, ""},
 		{`"advanced":{"resumable":true,"checkpoint":"local_files","resume_compatibility":{"checkpoint_format":"json","result_contract":"orders","targets":[{"target":{"os":"linux","arch":"arm64","platform":"cpu"},"environment":"stale","result_check":"restore"}]}}`, "resume_compatibility"},
 		{`"advanced":{"resumable":true,"worker_data":"ephemeral"}`, "worker_data"},
 		{`"class":"production","outputs":{"answer":"results"},` + ref, "reference"},
@@ -120,13 +120,13 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 }
 
 func TestResolveRejectsInvalidPipelineBeforePlacement(t *testing.T) {
-	const valid = `{"spec":{"project":"p","submission_key":"key","job_priority":"low","pipeline":{
+	const valid = `{"spec":{"project":"p","submission_key":"key","priority":"low","pipeline":{
 		"stages":[{"name":"infer","job":{"run":{"command":["work"]}},
 			"batch":{"protocol":1,"max_items":1}}],
 		"tasks":[{"key":"one"}]}}}`
 	for _, tc := range []struct{ old, replacement, field string }{
 		{`"submission_key":"key",`, "", "submission_key"},
-		{`"project":"p"`, `"project":"p","allowed_machines":["w"]`, "allowed_machines"},
+		{`"project":"p"`, `"project":"p","placement":{"machines":["w"]}`, "placement.machines"},
 		{`"run":`, `"pipeline":{},"run":`, "pipeline.stages[0].job"},
 		{`"run":`, `"isolation":"ci","run":`, "pipeline.stages[0].job.isolation"},
 		{`"protocol":1`, `"protocol":0`, "pipeline.stages[0].batch"},
@@ -836,7 +836,7 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	// rules. Keep the receipt visible without recommending that action.
 	for _, spec := range []contract.Spec{
 		{Extension: "fixture@1", ExcludedMachines: []string{m.ID}},
-		{Extension: "fixture@1", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "elsewhere", Reason: "architecture: special hardware"}}},
+		{Extension: "fixture@1", Placement: &contract.Placement{Machines: []string{"elsewhere"}, Reasons: map[string]string{"machines": "architecture: special hardware"}}},
 	} {
 		body, _ = json.Marshal(portabilityRequest{Spec: &spec, Coverage: true})
 		out, err := Portability(t.Context(), body, v)

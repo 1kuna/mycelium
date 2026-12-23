@@ -149,7 +149,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
-	if err := e.FoldAdvanced(nil); err != nil {
+	if err := e.Fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if cmd.Project == "" {
@@ -675,10 +675,13 @@ func admissible(s contract.Spec) error {
 
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s contract.Spec
+	if err := refuseReplaced(data); err != nil {
+		return contract.Submission{}, err
+	}
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
 	}
-	if err := s.FoldAdvanced(nil); err != nil {
+	if err := s.Fold(); err != nil {
 		return contract.Submission{}, err
 	}
 	if s.Pipeline == nil {
@@ -689,7 +692,7 @@ func decodeBatch(data []byte, path string) (contract.Submission, error) {
 		return contract.Submission{}, refusal(64, pipelineInputs)
 	}
 	s.AuthoringOrigin = "job_spec"
-	return contract.Submission{Spec: s, LocalInputs: s.Inputs}, lowerStages(s.Pipeline, path)
+	return contract.Submission{Spec: s, LocalInputs: s.LocalInputs()}, lowerStages(s.Pipeline, path)
 }
 
 // Command lowers `myce run -- CMD`: a CPU command unless gpu names an

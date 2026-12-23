@@ -45,7 +45,7 @@ or explicitly permit restarting from scratch with `--preemptible`.
 
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`.
-The API accepts `job_priority` on submission and
+The API accepts `priority` on submission and
 `POST /api/jobs/{id}/priority` with `{"project":"example","priority":"urgent"}`.
 Use the parent ID. A retry with the submission key returns the existing
 job at its current level. The next plan considers the change.

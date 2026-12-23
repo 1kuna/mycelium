@@ -87,7 +87,7 @@ func statusFixture() contract.View {
 				Spec:          contract.Spec{Name: "train", Project: "a", Priority: "experiment"}},
 			{ID: "wait-nas", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour), Spec: contract.Spec{Name: "nas", Project: "b"}},
 			{ID: "pinned", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour),
-				Spec: contract.Spec{Name: "pin", Project: "b", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "m1"}}}},
+				Spec: contract.Spec{Name: "pin", Project: "b", AllowedMachines: []string{"m1"}}},
 			{ID: "held", State: contract.StatePaused, Hold: &contract.Hold{Kind: contract.ReasonPaused, Owner: contract.OwnerYou, Reason: "paused: later", Next: "myce resume held"},
 				Spec: contract.Spec{Name: "held", Project: "b"}},
 			{ID: "old-1", State: contract.StateFailed, Machine: "m2", AllocatedDevices: []string{"cuda:0"}, StartedAt: at(-3 * time.Hour), FinishedAt: at(-150 * time.Minute), ExecutionCause: hostFault,

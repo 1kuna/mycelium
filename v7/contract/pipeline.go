@@ -131,10 +131,10 @@ func (s *Spec) validatePipelineParent() error {
 		findings = append(findings, pipelineField("submission_key", "a pipeline needs a stable submission key"))
 	}
 	if s.AllowedMachines != nil {
-		findings = append(findings, pipelineField("allowed_machines", "declare host placement on each stage job"))
+		findings = append(findings, pipelineField("placement.machines", "declare placement on each stage job"))
 	}
 	if len(s.ExcludedMachines) > 0 {
-		findings = append(findings, pipelineField("excluded_machines", "declare host exclusions on each stage job"))
+		findings = append(findings, pipelineField("placement.exclude_machines", "declare placement on each stage job"))
 	}
 	findings = append(findings, s.pipelineStartLimits("pipeline"))
 	if s.Deadline != nil {
@@ -177,7 +177,7 @@ type PipelineStage struct {
 func (stage *PipelineStage) residentSpec(parent *Spec, field string) (Spec, error) {
 	s := stage.Job
 	s.Project, s.Priority, s.Class, s.JobPriority = parent.Project, parent.Priority, parent.Class, parent.JobPriority
-	err := s.FoldAdvanced(nil)
+	err := s.Fold()
 	s.Name = parent.Name + "/" + stage.Name
 	s.AuthoringOrigin = "pipeline_replica"
 	s.Preemptible = true

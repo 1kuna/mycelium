@@ -241,7 +241,7 @@ class LoopTests(unittest.TestCase):
             spec = tuner.configure(job, job)
             engine = dict(spec["run"]["sidecars"][0])
             job_id = client.submit({
-                "name": "serve", "project": "fixture", "class": "experiment", "needs": needs, "files": files,
+                "name": "serve", "project": "fixture", "class": "experiment", "needs": needs, "inputs": files,
                 "run": {"command": ["cp", "settings.json", "seen.json"], "sidecars": [engine]},
                 "outputs": {"seen.json": "results"}})["id"]
             client.wait(job_id, timeout=60)

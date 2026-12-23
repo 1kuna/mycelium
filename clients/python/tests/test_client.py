@@ -533,7 +533,7 @@ else:
 """
         # The sole production-class fixture stays eligible under host memory
         # pressure, so the test's explicit yield supplies the stop.
-        spec = self.spec([sys.executable, "-c", source], priority="production",
+        spec = self.spec([sys.executable, "-c", source], **{"class": "production"},
                          advanced={"resumable": True, "checkpoint": "local_files"})
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src"), "PYTHONDONTWRITEBYTECODE": "1"}
         job_id = self.client.submit(spec)["id"]
@@ -610,7 +610,7 @@ else:
             cls.directory.cleanup()
 
     def spec(self, command, **extra):
-        return {"name": "python-test", "project": "test", "priority": "experiment", "run": {"command": command}, "needs": {"memory_gb": 1, "platform": ["fake"]}, "resumable": False, **extra}
+        return {"name": "python-test", "project": "test", "class": "experiment", "run": {"command": command}, "needs": {"memory_gb": 1, "platform": ["fake"]}, "resumable": False, **extra}
 
     def test_consumer_skill_examples(self):
         # The guide's ladder, executed as written in one Git project against the
@@ -802,7 +802,7 @@ else:
         (project / "source/README.txt").write_text("fixture\n")
         targets = "[{os: darwin, arch: arm64, platform: cpu}, {os: darwin, arch: amd64, platform: cpu}, " \
                   "{os: linux, arch: amd64, platform: cpu}, {os: linux, arch: arm64, platform: cpu}]"
-        recipe = f"source: {{directory: source}}\n    needs: {{platform: cpu, cpu_cores: 1, memory_gb: 0.125}}\n    targets: {targets}\n"
+        recipe = f"source: {{directory: source}}\n    needs: {{platform: cpu, cpu_cores: 1, memory_gb: 0.125}}\n    placement: {{targets: {targets}}}\n"
         (project / ".mycelium/adapter.yaml").write_text(f"""schema: 1
 project: python-entry
 default: write
@@ -825,7 +825,7 @@ entries:
             opts = dict(root=project, myce=myce, args=["hello"], inputs={"sample": project / "source/README.txt"})
             with self.assertRaises(EntryPreparationError) as unsafe:
                 client.run_entry(mode="resolve", summary=True, priority="low", **opts)
-            self.assertEqual(unsafe.exception.receipt["findings"][0]["field"], "job_priority")
+            self.assertEqual(unsafe.exception.receipt["findings"][0]["field"], "priority")
             report = client.run_entry(mode="resolve", **opts)
             self.assertTrue(any(t["eligible"] for t in report["targets"]))
             summary = client.run_entry("write", mode="resolve", summary=True, **opts)
@@ -948,7 +948,7 @@ entries:
             timespec="seconds").replace("+00:00", "Z")
         job = self.client.submit(self.spec(
             [sys.executable, "-c", "raise SystemExit('must not run')"],
-            priority="production", start_by=start_by))
+            **{"class": "production"}, start_by=start_by))
         failed = self.client.wait(job["id"], timeout=10)
         self.assertEqual(failed["state"], "failed")
         # Public status strips internal placement blockers from this diagnostic.
@@ -1043,7 +1043,7 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
                 if time.monotonic() > end:
                     self.fail("resumable job did not announce a positive checkpoint")
                 time.sleep(.05)
-            urgent = self.spec([sys.executable, "-c", "print('production')"], priority="production")
+            urgent = self.spec([sys.executable, "-c", "print('production')"], **{"class": "production"})
             urgent["needs"]["memory_gb"] = 8
             production = self.client.submit(urgent)
             self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")

@@ -335,7 +335,7 @@ class ExtensionClientTests(unittest.TestCase):
                     outputs=directory, project="demo", class_="batch", key="stable", timeout=5, notify="orch"), job)
                 upload.assert_called_once_with("local.json", project="demo", class_="batch")
                 submit.assert_called_once_with({"name": "example@1", "project": "demo", "class": "batch",
-                    "extension": "example@1", "submission_key": "stable", "authoring_origin": "extension", "files": {"input.json": ref}},
+                    "extension": "example@1", "submission_key": "stable", "authoring_origin": "extension", "inputs": {"input.json": ref}},
                     timeout=5, notify="orch")
                 download.assert_called_once_with(ref, Path(directory).absolute() / "result.json")
 

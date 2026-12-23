@@ -318,9 +318,6 @@ func numbers(v contract.View) contract.FleetNumbers {
 }
 
 func unreasonedPin(s contract.Spec) bool {
-	if a := s.Advanced; a != nil && a.Pin != nil && (a.Pin.Host != "" || a.Pin.Device != "") && strings.TrimSpace(a.Pin.Reason) == "" {
-		return true
-	}
 	return len(s.AllowedMachines) > 0 && !s.HasPlacementReason("allowed_machines")
 }
 

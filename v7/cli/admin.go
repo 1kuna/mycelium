@@ -234,6 +234,7 @@ func parity(ctx context.Context, s stdio, args []string) error {
 
 const specUsage = `usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|ADAPTER
        myce spec check --resolve --entry NAME [--platform P] [--json]
+       myce spec rewrite FILE...
        myce spec check --smoke [--entry NAME] [--package-cache DIR] ADAPTER -- COMMAND [ARG ...]`
 
 func spec(ctx context.Context, s stdio, args []string) error {
@@ -241,12 +242,16 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		fmt.Fprintln(s.err, specUsage)
 		fmt.Fprintln(s.err, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility checks.")
 		fmt.Fprintln(s.err, "Use --files-from DIR with inputs: {destination: relative/path} to check local files without uploading.")
+		fmt.Fprintln(s.err, "Use rewrite to replace the fields retired by placement, inputs and priority. It edits each file in place.")
 		fmt.Fprintln(s.err, "Add --smoke to run an explicit command against a frozen adapter entry locally.")
 		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; --resolve needs an eligible target for every stage); 1 failed check, failed smoke or no eligible target; 2 usage error.")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		help()
 		return nil
+	}
+	if len(args) > 1 && args[0] == "rewrite" {
+		return rewriteSpecs(s, args[1:])
 	}
 	if len(args) == 0 || args[0] != "check" {
 		return fail(2, specUsage)
