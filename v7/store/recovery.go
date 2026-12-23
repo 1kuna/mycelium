@@ -69,11 +69,14 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 		}
 		left, err := run("NOOP")
 		if err == nil && left >= checkpointPages {
-			left, err = run("PASSIVE")
+			// A pass counts the pages written before it began. Ask again for
+			// those that landed meanwhile: SQLite reuses the WAL only once
+			// nothing is left, and steady commits would never allow that, so
+			// hold the next one for this short remainder.
+			if _, err = run("PASSIVE"); err == nil {
+				left, err = run("NOOP")
+			}
 			if err == nil && left > 0 && left < checkpointPages {
-				// Commits landed during the pass. SQLite reuses the WAL only once
-				// nothing is left, and steady commits would never allow that, so
-				// hold the next one for this short remainder.
 				d.wmu.Lock()
 				_, err = run("PASSIVE")
 				d.wmu.Unlock()
