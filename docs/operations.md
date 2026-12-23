@@ -459,8 +459,11 @@ and after each worker update. It keeps:
 - Spotlight indexing off;
 - the job accounts, the worker service and the helper's own release.
 
-`myce dedicate --status` lists each item. `myce status` shows a machine that
-needs a person, with what to do. When a repair needs a restart, the helper
+It also checks that the worker's NAS share is mounted; the
+[remount helper](../deploy/macos-nas-remount.md) mounts it.
+
+`myce dedicate --status` lists each item. `myce status` shows what isn't right
+and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
