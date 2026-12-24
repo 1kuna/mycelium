@@ -108,7 +108,7 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	// No unit has the last name, so systemd answers with its defaults.
 	out, err := exec.Command("systemctl", "--user", "show", "--property="+limitProperties, unit, jobs, "myce-no-such-unit.service").Output()
 	if limits := uncoveredLimits(string(out)); err == nil && len(limits) > 0 {
-		return "current, but its " + strings.Join(limits, ", ") + " no longer covers its jobs: to limit them, set it in " + filepath.Join(filepath.Dir(l.Unit()), jobs+".d", "limits.conf")
+		return "current, but its limits (" + strings.Join(limits, ", ") + ") no longer cover its jobs: to limit those, set them in " + filepath.Join(filepath.Dir(l.Unit()), jobs+".d", "limits.conf")
 	}
 	return "current"
 }

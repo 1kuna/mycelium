@@ -62,7 +62,7 @@ func serveAsWorker() {
 		}()
 	}
 	check(os.WriteFile(filepath.Join(dir, "up"), []byte(strconv.Itoa(os.Getpid())), 0o600))
-	select {}
+	time.Sleep(time.Hour) // an empty select ends the process once no job is left
 }
 
 // systemd restarts a worker beside its running jobs. They keep their limits,
