@@ -610,6 +610,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work = q.work(j)
 	v.Program = q.program(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
+	v.Thrown = j.Thrown
 	v.Logs = s.Logs != "none"
 	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
 	v.Running = running

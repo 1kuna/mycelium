@@ -309,6 +309,9 @@ type besideUse struct {
 }
 
 func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus int) {
+	if !s.CPUTo.IsZero() && !s.CPUTo.After(b.at) {
+		return // the processors have not been measured again since
+	}
 	next := *b
 	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
 	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {

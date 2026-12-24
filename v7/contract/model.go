@@ -435,6 +435,7 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
+	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
@@ -1409,6 +1410,7 @@ type JobView struct {
 	PinDevice     string
 	CheckIdentity string
 	Resumable     bool
+	Thrown        time.Duration `json:",omitempty"` // what it ran for nothing since its last save, as it was stopped for other work
 	Preemptible   bool
 	WallTime      time.Duration                // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere

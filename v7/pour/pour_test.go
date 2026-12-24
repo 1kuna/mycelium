@@ -63,6 +63,7 @@ type truth struct {
 	ended  bool
 	wakes  time.Duration // how long it starts up before it takes any
 	climbs time.Duration // how long it takes to reach ram; zero is at once
+	vain   bool          // it says it saves, and never does
 }
 
 // foot is the RAM t holds after running for ran.
@@ -315,8 +316,9 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			j.ended, j.on = true, nil
 		case j.on.Stopping && !w.now.Before(j.leaves):
 			w.ran(j, true)
-			if !j.v.Resumable {
+			if j.vain || !j.v.Resumable {
 				w.thrown += w.now.Sub(j.on.StartedAt)
+				j.v.Thrown += w.now.Sub(j.on.StartedAt)
 				j.done = 0
 			}
 			j.on = nil
@@ -345,6 +347,9 @@ func (w *world) obey(pl contract.Plan) {
 		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: j.n}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
 			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
 			Guessed: st.MemorySources["ram"] == contract.MemoryGuess}
+		if j.vain {
+			j.on.LastSave = time.Time{}
+		}
 	}
 	for _, x := range pl.Stops {
 		j := w.jobs[x.Ref.Job]
@@ -1378,6 +1383,34 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		add(next)
 		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != c.gives {
 			t.Errorf("%s: %d stops, want it to give way %t", name, len(pl.Stops), c.gives)
+		}
+	}
+}
+
+// A short job every half hour does not send a job without saves back to its
+// start for ever: what it lost before counts at the next stop. One that says it
+// saves is believed because a job like it did, but only until it was stopped
+// once and saved nothing.
+func TestAJobThatNeverSavesFinishes(t *testing.T) {
+	t.Parallel()
+	for _, says := range []bool{false, true} {
+		w := newWorld(box("a", 8, 16, "linux"))
+		add := func(j *truth, save time.Duration) {
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: j.run[0], Spread: j.run[0] / 20, Success: 1, Samples: 9, Cores: 8, SaveTime: save}
+			w.submit(j)
+		}
+		low := work("low", 3*time.Hour, 8, 12, "linux")
+		low.v.Priority, low.v.Preemptible, low.v.Resumable, low.vain = "low", true, says, true
+		add(low, time.Second)
+		for i := 0; !low.ended && i < 24*60; i++ {
+			if i%30 == 29 {
+				add(work(fmt.Sprintf("short%d", i), time.Minute, 8, 12, "linux"), contract.Unknown)
+			}
+			w.step(t, time.Minute)
+		}
+		if !low.ended || w.thrown > 3*time.Hour {
+			t.Errorf("says it saves %t: finished %t after %v, stopped %d times, %v thrown away", says, low.ended, w.now.Sub(low.v.Queued), w.stops, w.thrown)
 		}
 	}
 }

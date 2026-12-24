@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -114,7 +115,7 @@ func (g coreSpan) during(from, to time.Time) float64 {
 }
 
 // freeCoresLocked frees the cores of a's command, which ended at end. How many
-// cores are idle is an average since the reading before, so it still counts
+// cores are idle is an average over the last reading, so it still counts
 // there. A job waiting for that room would seem not to fit yet, and other work
 // would get in only to be stopped for it a moment later.
 func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
@@ -123,5 +124,18 @@ func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
 		g.cores = a.reading.CPUSeconds / ran
 	}
 	w.gone = append(w.gone, g)
-	w.sample.FreeCPUs = min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.cpuFrom, w.cpuTo))
+	w.sample.FreeCPUs = min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo))
+}
+
+// freeGoneLocked does the same in a new reading, for the commands that ended
+// since it began. What they used in their last moments was never read, and they
+// may have gone quiet first. The last reading has them freed already, so they
+// free no more than that here.
+func (w *worker) freeGoneLocked(s *contract.Sample) {
+	free := s.FreeCPUs
+	w.gone = slices.DeleteFunc(w.gone, func(g coreSpan) bool {
+		free += g.during(s.CPUFrom, s.CPUTo)
+		return s.CPUFrom.IsZero() || !g.end.After(s.CPUFrom)
+	})
+	s.FreeCPUs = max(s.FreeCPUs, min(free, w.sample.FreeCPUs))
 }
