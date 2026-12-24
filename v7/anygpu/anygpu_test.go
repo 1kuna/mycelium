@@ -282,6 +282,36 @@ func TestOperations(t *testing.T) {
 	}
 }
 
+// An ordinary run checks its first operations too: a wrong one stops the
+// program, a right one changes nothing.
+func TestRunStopsAtAWrongOperation(t *testing.T) {
+	python := os.Getenv("ANYGPU_PYTHON")
+	if python == "" {
+		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
+	}
+	for fault, want := range map[string]string{"": "", "log_softmax=0.05": "log_softmax", "sqrt=0.05": "sqrt"} {
+		dir := t.TempDir()
+		env, err := Install(dir, "cuda", Run, "one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// log_softmax runs at once, sqrt only after thousands of others.
+		c := exec.Command(python, "-c", `import torch
+x = torch.ones(300).cuda().log_softmax(0)
+for _ in range(3000): x = x + 1
+x.abs().sqrt().sum().item()`)
+		c.Env = append(os.Environ(), "ANYGPU_FAULT="+fault)
+		for k, v := range env {
+			c.Env = append(c.Env, k+"="+v)
+		}
+		out, err := c.CombinedOutput()
+		r, readErr := ReadReport(dir)
+		if readErr != nil || r.Checked < 1 || (err != nil) != (want != "") || !strings.Contains(strings.Join(r.Refused, ""), want) {
+			t.Errorf("%q: %v, %+v, %v: %s", fault, err, r, readErr, out)
+		}
+	}
+}
+
 // A program may set its own PYTHONPATH or start children with a fresh
 // environment. The layer must still load in them, or they would not see the
 // GPU the program was written for.
