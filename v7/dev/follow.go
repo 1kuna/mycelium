@@ -67,7 +67,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			log.Printf("worker: no job can move from here: %s", why)
 			break
 		}
-		return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, &follow.Mover{Prober: p, Lane: l}
+		return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, &follow.Environments{Cache: environments, Lanes: follow.Lanes{l}}, &follow.Mover{Prober: p, Lane: l}
 	case "darwin":
 		exe, err := os.Executable()
 		native, ok := r.(*runtime.Runner)

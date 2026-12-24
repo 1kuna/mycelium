@@ -168,6 +168,11 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+// inGuest is whether a machine that may save jobs whole runs this one in a guest.
+func inGuest(l *contract.Launch, devices []contract.Device) bool {
+	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
+}
+
 // moves reports a job that runs whole in a guest, which can freeze it.
 func (a *attempt) moves() bool {
 	p, ok := a.proc.(interface{ Moves() bool })
@@ -495,6 +500,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		req.AttemptOnly = true
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
+	if req.Lent && runtime.GOOS == "linux" { // the overlay other jobs here get is made in their own sandbox, which a guest doesn't have
+		req.PrivateRoot = ""
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
 		w.lockRecord(a)
@@ -771,7 +780,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			Lent:           l.Resume != nil && !l.Resumable && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
+			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {

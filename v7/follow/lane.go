@@ -403,6 +403,9 @@ type Environments struct {
 }
 
 func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if goruntime.GOOS == "linux" && !r.Lent {
+		return e.Cache.Prepare(ctx, r) // for a job that runs on this machine itself
+	}
 	l := e.Lanes.of(r.Target)
 	if l == nil && r.Recipe.Target != nil {
 		l = e.Lanes.of(*r.Recipe.Target)
@@ -483,7 +486,7 @@ func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
-	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices) != 0) {
+	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices)+len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
