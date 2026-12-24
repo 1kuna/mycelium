@@ -143,6 +143,9 @@ These things aren't noticed, so a result could differ:
 
 - Facts that differ between any two machines. Example: a job prints the memory
   size, the kernel version, a network card's name or a reading below `/sys`.
+  Another is the processor: number libraries pick their code by it, so the last
+  digits of a calculation can differ, as between any two kinds of machine. A
+  simulation that builds on those digits can then end differently.
 - A user that a system service made up for itself while it runs (systemd's
   `DynamicUser`). Example: `id earlyoom` says there is no such user.
 - One process looked up by its number. Example: `cat /proc/1234/status` for
