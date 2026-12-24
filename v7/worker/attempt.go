@@ -70,7 +70,7 @@ type attempt struct {
 	refusedSequence uint64
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
-	freedCache      bool // the worker gave back file cache for this launch
+	dropped         string // how dropping file cache for this launch went; "" didn't try
 	stop            *stopReq
 	mayMove         bool          // NodeConfig.MovesJobs
 	stays           string        // why its last save failed for good: it can't leave this machine
@@ -1342,53 +1342,84 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 	a.refusedSequence = w.sample.Sequence
 	cause := contract.ErrLaunchRAM.Cause
 	cause.Reason = reason
-	if a.freedCache {
+	if a.dropped != "" {
 		cause.DetailCode = contract.DetailCacheNotFreed
-		cause.Reason += " after the worker freed its own file cache"
+		cause.Reason += a.dropped
+		// Something fills that room as fast as a drop makes it, or drops fail.
+		w.noDropsUntil = w.clock.Now().Add(noDrops)
+		w.sample.Pools = w.withoutDropsLocked(w.sample.Pools)
 	}
 	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
 }
 
-// freeRoom gives back the worker's own file cache when a shared CUDA launch
-// needs that RAM. CUDA has failed to allocate over cache the kernel counted
-// as available (#3788), so admitStart then judges only what a new reading
-// shows free.
+// noDrops is how long a drop that didn't let its launch start rules out others.
+const noDrops = 10 * time.Minute
+
+// withoutDropsLocked is pools with no cache to drop while drops don't help, so
+// that the planner doesn't offer launches that need one. The caller holds w.mu.
+func (w *worker) withoutDropsLocked(pools []contract.Pool) []contract.Pool {
+	if !w.clock.Now().Before(w.noDropsUntil) {
+		return pools
+	}
+	pools = slices.Clone(pools)
+	for i := range pools {
+		pools[i].ReleasableBytes = 0
+	}
+	return pools
+}
+
+// freeRoom has the machine's clean file cache dropped when a shared CUDA launch
+// fits only then. CUDA has failed to allocate over cache the kernel counted as
+// available (#3788), so admitStart then judges only what a new reading shows
+// free. Running programs have to read their files again, so it happens for
+// nothing less.
 func (w *worker) freeRoom(ctx context.Context, a *attempt) {
-	runner, ok := w.cfg.Runner.(interface {
-		FreeCache(context.Context, uint64) error
-	})
-	if !ok || !w.sharedCUDA(a) {
+	if !w.sharedCUDA(a) {
 		return
 	}
-	need := func() (short, cache uint64) {
+	w.mu.Lock()
+	a.dropped = "" // an earlier step's drop says nothing about this one
+	w.mu.Unlock()
+	need := func() (short, cache, free uint64) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		for _, pl := range w.sample.Pools {
 			if pl.Name == "ram" {
-				cache = pl.ReleasableBytes
+				cache, free = pl.ReleasableBytes, pl.FreeBytes-min(pl.FreeBytes, pl.ReclaimableBytes)
 			}
 		}
 		mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-		return plan.LaunchShortfall(&mv, a.launch.Devices), cache
+		return plan.LaunchShortfall(&mv, a.launch.Devices), cache, free
 	}
-	short, cache := need()
-	// Cache that refills while it is freed can't keep the launch here: it
-	// stops once it has freed as much as there was.
-	for left := cache; short > 0 && short <= min(cache, left) && ctx.Err() == nil; {
-		w.mu.Lock()
-		a.freedCache = true
-		w.mu.Unlock()
-		began, asked := w.clock.Now(), short
-		err := runner.FreeCache(ctx, asked)
-		left -= asked
-		w.readMemory(ctx)
-		short, cache = need()
-		log.Printf("worker: %v: asked for %d bytes of its own file cache back for a shared CUDA launch in %s: still_short_bytes=%d error=%v",
-			a.ref, asked, w.clock.Now().Sub(began).Round(time.Millisecond), short, err)
-		if err != nil { // the kernel keeps the rest: admitStart hands the grant back
-			return
-		}
+	helps := func() bool { short, cache, _ := need(); return short > 0 && short <= cache }
+	if !helps() {
+		return
 	}
+	// One drop serves every launch of the plans made before it.
+	w.dropping.Lock()
+	defer w.dropping.Unlock()
+	w.readMemory(ctx)
+	planned := a.launch.PlannedOn
+	w.mu.Lock()
+	served := w.droppedAt > 0 && (planned.Session != w.session || planned.Sequence < w.droppedAt)
+	w.mu.Unlock()
+	if served || !helps() || ctx.Err() != nil {
+		return
+	}
+	_, promised, before := need()
+	began := w.clock.Now()
+	err := w.cfg.Prober.DropCache(ctx)
+	w.readMemory(ctx)
+	short, _, after := need()
+	w.mu.Lock()
+	w.droppedAt = w.sample.Sequence
+	a.dropped = " after the worker dropped file cache"
+	if err != nil {
+		a.dropped = " and the worker could not drop file cache"
+	}
+	w.mu.Unlock()
+	log.Printf("worker: %v: dropped file cache for a shared CUDA launch in %s: promised_bytes=%d gained_bytes=%d still_short_bytes=%d error=%v",
+		a.ref, w.clock.Now().Sub(began).Round(time.Millisecond), promised, int64(after)-int64(before), short, err)
 }
 
 // readMemory waits for a reading that began after the call.
@@ -1412,7 +1443,7 @@ func (w *worker) readMemory(ctx context.Context) {
 }
 
 // memoryViewLocked charges a reading with every grant this worker holds, for
-// the planner's accounting. Cache the worker could still free counts as in
+// the planner's accounting. Cache the worker could still drop counts as in
 // use: a launch needs what is free now. The caller holds w.mu.
 func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 	s.Pools = slices.Clone(s.Pools)
