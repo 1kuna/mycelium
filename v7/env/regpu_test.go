@@ -41,6 +41,30 @@ mine==1.0+local
 	}
 }
 
+// A lock made for some systems limits every package to them. Another system
+// needs those packages too, but not the ones its program wants only elsewhere.
+func TestLimitedLockKeepsItsPackages(t *testing.T) {
+	one := "sys_platform == 'linux'"
+	arm, intel := "platform_machine == 'aarch64' and "+one, "platform_machine == 'x86_64' and "+one
+	for name, tc := range map[string]struct {
+		supported []string
+		all       string
+	}{
+		"one system":  {[]string{one}, one},
+		"two systems": {[]string{intel, arm}, "(" + arm + ") or (" + intel + ")"},
+	} {
+		lock := "version = 1\nsupported-markers = [\n    \"" + strings.Join(tc.supported, "\",\n    \"") + "\",\n]\n"
+		raw := "numpy==2.3.4 ; " + tc.all + "\ntorch==2.11.0+cu130 ; " + tc.all + "\ntriton==3.6.0 ; " + tc.all + "\nuvloop==0.21.0 ; " + intel + " and extra == 'fast'\n"
+		got, err := translatedPins(everySystem(raw, []byte(lock)))
+		if want := "numpy==2.3.4\ntorch==2.11.0\nuvloop==0.21.0 ; " + intel + " and extra == 'fast'\n"; err != nil || got != want {
+			t.Errorf("%s: pins = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if raw := "numpy==2.3.4 ; " + one + "\n"; everySystem(raw, []byte("version = 1\n")) != raw {
+		t.Error("a lock for every system lost a condition of the program's own")
+	}
+}
+
 // A lock nothing can satisfy is a fact about the program. An index that
 // can't be reached is not.
 func TestRetarget(t *testing.T) {
