@@ -1627,7 +1627,7 @@ func (w wideWorld) run(class string, n, cores int, planned func(at time.Duration
 					asked += wants[i]
 				}
 			}
-			share := min(1, left/max(1e-9, asked))
+			share := max(0.01, min(1, left/max(1e-9, asked))) // the kernel lets nothing starve altogether
 			for i := range used {
 				if tiers[i] == tier && wants[i] > 0 {
 					used[i].CPUSeconds += wants[i] * share
