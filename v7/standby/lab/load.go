@@ -1,0 +1,417 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/standby"
+)
+
+// load is submitters and workers that remember every confirmation they got.
+type load struct {
+	nodes    []string // HTTP addresses
+	key      string
+	workers  int
+	every    time.Duration // between a worker's check-ins
+	submits  time.Duration // between submissions
+	manifest int           // input files per submission
+	runs     int           // check-ins a job runs for
+	timeout  time.Duration
+	client   *http.Client
+
+	mu       sync.Mutex
+	leader   string
+	topTerm  uint64
+	took     map[string][]time.Duration
+	jobs     map[string]string // submission key to confirmed job ID
+	starts   map[string][]string
+	accepted map[string]int // job to the attempt whose result was confirmed
+	wrong    []string
+	lastGood time.Time     // last confirmed submission
+	gap      time.Duration // longest time between two
+	stop     chan struct{}
+	paused   bool // no new submissions
+	probes   int
+	late     int // results confirmed by a check-in after their own reply was lost
+	exchange atomic.Uint64
+	wg       sync.WaitGroup
+}
+
+func newLoad(nodes []string) *load {
+	return &load{nodes: nodes, key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
+		accepted: map[string]int{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
+		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 30 * time.Second}}}
+}
+
+func (l *load) say(format string, args ...any) {
+	l.mu.Lock()
+	l.wrong = append(l.wrong, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+	log.Printf("WRONG "+format, args...)
+}
+
+// tell shows what the queue knows of a job, and what this side saw.
+func (l *load) tell(id string) {
+	var j, ledger json.RawMessage
+	l.call("job", "GET /api/jobs/"+id+"?view=status", nil, &j)
+	l.call("job", "GET /api/jobs/"+id+"/ledger", nil, &ledger)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	log.Printf("JOB %s seen starts %v accepted %d\n  %.700s\n  ledger %.1500s", id, l.starts[id], l.accepted[id], j, ledger)
+}
+
+type refused struct {
+	status int
+	body   string
+}
+
+func (r refused) Error() string { return fmt.Sprintf("%d %s", r.status, r.body) }
+
+// call asks the last known leader, then the others, until one answers.
+func (l *load) call(kind, route string, in, out any) error {
+	method, path, _ := strings.Cut(route, " ")
+	raw, _ := json.Marshal(in)
+	start := time.Now()
+	for try := 0; ; try++ {
+		select {
+		case <-l.stop:
+			return errors.New("stopped")
+		default:
+		}
+		l.mu.Lock()
+		at, known := l.leader, l.topTerm
+		l.mu.Unlock()
+		term, err := l.once(at, method, path, raw, out)
+		var no refused
+		if err == nil || errors.As(err, &no) && no.status != http.StatusMisdirectedRequest && no.status < 500 {
+			l.mu.Lock()
+			l.took[kind] = append(l.took[kind], time.Since(start))
+			l.topTerm = max(l.topTerm, term)
+			l.mu.Unlock()
+			if term < known {
+				l.say("%s: %s answered in term %d after term %d had answered", kind, at, term, known)
+			}
+			return err
+		}
+		l.mu.Lock()
+		if l.leader == at {
+			l.leader = l.nodes[(slices.Index(l.nodes, at)+1)%len(l.nodes)]
+		}
+		l.mu.Unlock()
+		if try%len(l.nodes) == len(l.nodes)-1 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+func (l *load) once(at, method, path string, raw []byte, out any) (uint64, error) {
+	req, err := http.NewRequest(method, "http://"+at+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, err
+	}
+	c := *l.client
+	c.Timeout = l.timeout
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	if strings.HasSuffix(path, "/checkin") {
+		req.Header.Set(contract.CheckinDeliveryHeader, fmt.Sprintf("%s/%d", l.key, l.exchange.Add(1)))
+	}
+	req.Header.Set(contract.WorkerProtocolHeader, contract.WorkerProtocol)
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, err
+	}
+	term, _ := strconv.ParseUint(resp.Header.Get(standby.TermHeader), 10, 64)
+	if resp.StatusCode != 200 {
+		return term, refused{resp.StatusCode, string(b[:min(len(b), 300)])}
+	}
+	if out == nil {
+		return term, nil
+	}
+	return term, json.Unmarshal(b, out)
+}
+
+func (l *load) run() {
+	for w := range l.workers {
+		l.wg.Go(func() { l.worker(fmt.Sprintf("w%02d", w)) })
+	}
+	l.wg.Go(l.submitter)
+	l.wg.Go(func() {
+		for l.sleep(2 * time.Second) {
+			l.call("status", contract.RouteStatus, nil, nil)
+		}
+	})
+}
+
+// probe keeps asking one node alone, however long it takes to answer, so a
+// deposed leader that still talks is heard.
+func (l *load) probe(at string) {
+	c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 4}}
+	for l.sleep(10 * time.Millisecond) {
+		l.mu.Lock()
+		known := l.topTerm
+		l.mu.Unlock()
+		req, _ := http.NewRequest("GET", "http://"+at+"/api/ping", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := c.Do(req)
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		term, _ := strconv.ParseUint(resp.Header.Get(standby.TermHeader), 10, 64)
+		if resp.StatusCode != 200 || term == 0 {
+			continue
+		}
+		if term < known {
+			l.say("probe: %s answered in term %d after term %d had answered", at, term, known)
+		}
+		l.mu.Lock()
+		l.topTerm = max(l.topTerm, term)
+		l.probes++
+		l.mu.Unlock()
+	}
+}
+
+func (l *load) sleep(d time.Duration) bool {
+	select {
+	case <-l.stop:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+func (l *load) submitter() {
+	r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
+	for i := 0; l.sleep(l.submits); i++ {
+		l.mu.Lock()
+		paused := l.paused
+		l.mu.Unlock()
+		if paused {
+			continue
+		}
+		key := fmt.Sprintf("%s-%d", l.key, i)
+		s := map[string]any{"name": "lab", "project": "lab", "submission_key": key,
+			"run": map[string]any{"command": []string{"true", key}}, "needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}, "memory_gb": 0.1}}
+		var j contract.Job
+		if err := l.call("submit", contract.RouteSubmit, s, &j); err != nil {
+			if err.Error() != "stopped" {
+				l.say("submit: %v", err)
+				return
+			}
+			continue
+		}
+		_ = r
+		l.mu.Lock()
+		l.jobs[key] = j.ID
+		l.gap = max(l.gap, time.Since(l.lastGood))
+		l.lastGood = time.Now()
+		l.mu.Unlock()
+	}
+}
+
+type run struct {
+	ref     contract.AttemptRef
+	started time.Time
+	left    int
+	sent    bool // the queue has ended it, but its confirmation was lost
+	asked   int  // check-ins answered since
+}
+
+func (l *load) worker(id string) {
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, LogicalCPUs: 64, RAMBytes: 256 << 30, Fingerprint: "fp", Sandbox: []string{"bwrap"}}
+	held := map[contract.AttemptRef]*run{}
+	time.Sleep(rand.N(l.every))
+	for l.sleep(l.every) {
+		c := contract.Checkin{Machine: id, Session: id + "-" + l.key, Inventory: &inv, SupportsSharedHost: true, Attempts: []contract.AttemptReport{},
+			Sample: contract.Sample{At: time.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 250<<30 + rand.Uint64N(1<<30)}}, FreeCPUs: 60}}
+		for _, h := range held {
+			if h.sent {
+				c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: h.ref, Phase: contract.PhaseExited, Started: true, StartedAt: &h.started})
+				continue
+			}
+			c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: h.ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &h.started, LiveTree: true})
+		}
+		var out contract.CheckinReply
+		if err := l.call("checkin", contract.RouteCheckin, c, &out); err != nil {
+			if err.Error() != "stopped" {
+				l.say("check-in: %v", err)
+				return
+			}
+			continue
+		}
+		for _, d := range out.Directives {
+			// As a real worker does, take the check-in's word for a result whose
+			// own confirmation was lost.
+			if h := held[d.Ref]; h != nil && h.sent && d.Action == contract.ActRelease {
+				if !d.ResultAccepted {
+					l.say("result of %v lost: the queue let it go without one", d.Ref)
+					l.tell(d.Ref.Job)
+				} else {
+					l.mu.Lock()
+					l.accepted[d.Ref.Job] = d.Ref.Attempt
+					l.late++
+					l.mu.Unlock()
+				}
+				delete(held, d.Ref)
+			}
+			if d.Action == contract.ActStart && held[d.Ref] == nil {
+				l.mu.Lock()
+				before := l.starts[d.Ref.Job]
+				l.starts[d.Ref.Job] = append(before, fmt.Sprintf("%s#%d", id, d.Ref.Attempt))
+				_, done := l.accepted[d.Ref.Job]
+				l.mu.Unlock()
+				if len(before) != 0 || done {
+					l.say("%s started on %s as attempt %d after %v", d.Ref.Job, id, d.Ref.Attempt, before)
+				}
+				held[d.Ref] = &run{ref: d.Ref, started: time.Now(), left: 1 + rand.IntN(l.runs*2)}
+			}
+		}
+		for ref, h := range held {
+			if h.sent {
+				if h.asked++; h.asked == 20 {
+					l.say("result of %v never settled", ref)
+					l.tell(ref.Job)
+					delete(held, ref)
+				}
+				continue
+			}
+			if h.left--; h.left > 0 {
+				continue
+			}
+			code := 0
+			err := l.call("complete", contract.RouteComplete, contract.AttemptResult{Ref: ref, Machine: id, Session: c.Session, Success: true, StartedAt: &h.started,
+				ExitCode: &code, Released: true, Run: time.Since(h.started)}, nil)
+			if err != nil {
+				var no refused
+				if errors.As(err, &no) && strings.Contains(no.Error(), contract.CodeRequestStale) {
+					h.sent = true
+				} else if err.Error() != "stopped" {
+					l.say("result of %v refused: %v", ref, err)
+					l.tell(ref.Job)
+					delete(held, ref)
+				}
+				continue
+			}
+			l.mu.Lock()
+			l.accepted[ref.Job] = ref.Attempt
+			l.mu.Unlock()
+			delete(held, ref)
+		}
+	}
+}
+
+// check compares the queue with every confirmation given so far.
+func (l *load) check() (jobs, results int) {
+	l.mu.Lock()
+	ids, accepted := map[string]string{}, map[string]int{}
+	for k, id := range l.jobs {
+		ids[k] = id
+	}
+	for id, a := range l.accepted {
+		accepted[id] = a
+	}
+	l.mu.Unlock()
+	seen := map[string]string{}
+	var wg sync.WaitGroup
+	room := make(chan struct{}, 16)
+	for key, id := range ids {
+		if other, twice := seen[id]; twice {
+			l.say("submissions %s and %s share job %s", key, other, id)
+		}
+		seen[id] = key
+		room <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-room }()
+			var j contract.Job
+			if err := l.call("job", "GET /api/jobs/"+id+"?view=status", nil, &j); err != nil {
+				l.say("confirmed job %s: %v", id, err)
+				return
+			}
+			if a, done := accepted[id]; done && (j.State != contract.StateSucceeded || j.Attempt != a || j.Starts > 1) {
+				l.say("confirmed result of %s attempt %d, now %s attempt %d starts %d", id, a, j.State, j.Attempt, j.Starts)
+			}
+		})
+	}
+	wg.Wait()
+	return len(ids), len(accepted)
+}
+
+func (l *load) report() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var b strings.Builder
+	for _, k := range []string{"checkin", "submit", "complete", "status", "job"} {
+		t := l.took[k]
+		if len(t) == 0 {
+			continue
+		}
+		slices.Sort(t)
+		at := func(q float64) time.Duration { return t[int(q*float64(len(t)-1))].Round(10 * time.Microsecond) }
+		fmt.Fprintf(&b, "  %-9s n=%-6d p50=%-9s p90=%-9s p99=%-9s max=%s\n", k, len(t), at(.5), at(.9), at(.99), at(1))
+	}
+	return b.String()
+}
+
+func (l *load) reset() {
+	l.mu.Lock()
+	l.took, l.gap, l.lastGood = map[string][]time.Duration{}, 0, time.Now()
+	l.mu.Unlock()
+}
+
+func loadMain(fs *flag.FlagSet, args []string) error {
+	nodes, workers := fs.String("nodes", "", ""), fs.Int("workers", 20, "")
+	d, warm := fs.Duration("for", time.Minute, ""), fs.Duration("warm", 10*time.Second, "")
+	submits := fs.Duration("submits", 200*time.Millisecond, "")
+	fs.Parse(args)
+	l := newLoad(strings.Split(*nodes, ","))
+	l.workers, l.every, l.submits, l.timeout = *workers, time.Second, *submits, 30*time.Second
+	for _, at := range l.nodes { // never a real queue
+		if s := get("http://" + at + "/lab/here"); s != "lab" {
+			return fmt.Errorf("%s is not a lab node", at)
+		}
+	}
+	l.run()
+	time.Sleep(*warm)
+	l.reset()
+	time.Sleep(*d)
+	r := l.report()
+	jobs, results := l.check()
+	if results == 0 {
+		for _, id := range l.jobs {
+			var j json.RawMessage
+			l.call("job", "GET /api/jobs/"+id+"?view=status", nil, &j)
+			fmt.Printf("why: %.1500s\n", j)
+			break
+		}
+	}
+	close(l.stop)
+	l.wg.Wait()
+	fmt.Printf("%s  confirmed jobs %d, results %d, wrong %d\n", r, jobs, results, len(l.wrong))
+	if len(l.wrong) != 0 {
+		os.Exit(1)
+	}
+	return nil
+}

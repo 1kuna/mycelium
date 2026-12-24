@@ -1542,6 +1542,19 @@ queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
 
+### Send the queue's commits through a log
+
+`"standbys": true` in the queue's `config.json` is the first part of
+[a queue that survives its own machine](design-queue-failover.md). It's off by
+default and doesn't add a second machine yet, so it protects nothing by itself.
+Use it on generated data until the other build steps are in.
+
+Each commit is then synced to a log in `standby/`, beside `queue.db`, before
+any reply leaves. While that folder exists, `queue.db` alone may miss recent
+decisions, so offline commands refuse it. Never delete the folder. To go back,
+remove the setting and restart the queue, which copies the log into `queue.db`
+and removes the folder. Restore a backup into an empty directory, as above.
+
 ### Open a queue from before the plain database
 
 Releases up to the tag `replicated-queue-last` could keep the queue in a

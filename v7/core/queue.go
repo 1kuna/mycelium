@@ -35,7 +35,8 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB          string // SQLite path
+	Shipping    *store.Shipping // sends commits to standbys; nil without any
+	DB          string          // SQLite path
 	Clock       contract.Clock
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
@@ -257,7 +258,7 @@ func Open(cfg Config) (*Queue, error) {
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
 	}
-	db, err := store.Open(cfg.DB, cfg.Clock)
+	db, err := store.OpenShipping(cfg.DB, cfg.Clock, cfg.Shipping)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +367,7 @@ func claimStateRoot(dir, dbName string) error {
 		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != contract.FileStoreConfigName {
 			message := "state root has no .myce-format marker, and it already holds " + name
 			if name == "queue-backup.json" {
 				message += "; move that file out, start the queue once, then put it back"

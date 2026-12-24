@@ -224,6 +224,12 @@ approve individual workloads for production or change shared model defaults.
 - Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Design](design-queue-failover.md). (MY-40)
 - The split queue's first members are the large unified-memory node and a dedicated small Mac, not the agents' host, whose disk is nearly always full. The goal is spreading load across every machine instead of piling it on one. (MY-40, 2026-12-13)
 - Contention between the queue and jobs on one machine is fixed by spreading the queue across machines, never by adding hardware such as a dedicated queue disk. (MY-40, 2026-12-13)
+- Orchestrator's reading, not the maintainer's words (2026-12-24, [#1176](https://github.com/1kuna/mycelium/issues/1176)):
+  - Three machines each keep a full copy of the queue. No one machine then holds the state, which is what MY-40 asks for.
+  - A result waits until its files are on two machines. A project's data rules come first: if they allow no second place, today's behaviour stays and status says so.
+  - With two computers, a person starts the second queue.
+  - A project's owner can name the only places its data may be stored. Other machines may process it briefly. The copies of the queue follow the same rule.
+  - The queue picks its members itself. It avoids machines someone works on and ones short of disk, and an owner can rule a machine out.
 
 <details><summary>Sources</summary>
 

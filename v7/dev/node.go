@@ -30,6 +30,7 @@ import (
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
+	"mycelium/v7/standby"
 	"mycelium/v7/worker"
 )
 
@@ -42,7 +43,8 @@ var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string // the queue database
+	DB          string          // the queue database
+	Standby     *standby.Config // send every commit through a log that other machines can hold; nil keeps the queue to itself
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
@@ -62,6 +64,7 @@ type QueueNode struct {
 	Handler      http.Handler
 	cfg          QueueConfig
 	backup       *queueBackup
+	standby      *standby.Node // nil for a queue that keeps to itself
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
@@ -162,9 +165,12 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	if err := noMember(local); err != nil {
 		return nil, err
 	}
+	if err := n.openStandby(context.Background(), &config); err != nil {
+		return nil, err
+	}
 	q, err := core.Open(config)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, n.closeStandby())
 	}
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
@@ -217,7 +223,11 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	o.RecordRetention = n.Queue.RecordRetentionHealth
 	o.Pipeline, o.CheckinHints = n.Queue, n.Queue
-	return api.Handler(n.Queue, n.Blobs, o)
+	h := api.Handler(n.Queue, n.Blobs, o)
+	if n.standby != nil {
+		return n.standby.Door(h)
+	}
+	return h
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a
@@ -270,11 +280,17 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
 	damaged := n.Queue.Damaged()
+	var lost <-chan struct{}
+	if n.standby != nil {
+		lost = n.standby.Failed()
+	}
 	clock := n.cfg.Clock
 	for {
 		select {
 		case <-damaged:
 			return n.Queue.DamageErr()
+		case <-lost:
+			return n.standby.Err()
 		case <-ctx.Done():
 			joined.Wait()
 			return errors.Join(deliverErr, sweepErr)
@@ -364,7 +380,7 @@ func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []strin
 }
 
 // Close closes the queue database.
-func (n *QueueNode) Close() error { return n.Queue.Close() }
+func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.closeStandby()) }
 
 func (n *QueueNode) StartServing() { n.Queue.StartServing() }
 

@@ -80,6 +80,17 @@ majority too. Build step 4 covers them:
   long as that copy takes, in which one dead disk loses a confirmed file.
   Closing it costs one copy's time, only for files that no other machine has.
 
+**Data that may not be stored elsewhere.** An owner can say that a project's
+data is stored only in named places. Its files then get their second copy only
+there. The copied database holds that project's job records too, so whatever
+carries content must not be readable on the other members: printed output,
+arguments, environment values, failure text and receiver URLs. The same goes
+for every job with `worker_data: ephemeral`. A queue that takes over without
+that content still carries the jobs on or restarts them by the usual rules, and
+status says what is missing. Pages are copied whole, so these fields have to be
+encrypted with a key that only the named places hold. Nothing is built yet, and
+the live queue isn't copied before it is.
+
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
 database, about 1.3 GB, instead of a share of it.
@@ -186,8 +197,19 @@ Those 123 faults ran on the final version. Every standby file matched.
 Earlier runs, before the marker fix below, also lost nothing, but their pauses
 were longer.
 
-These figures and the ones above come from the prototype. The product's code
-went through the same faults again before it was merged.
+The figures so far come from the prototype. The product's code then took all
+twelve kinds twice, 24 faults, with nothing lost and a longest pause of 7.7 s.
+Six rounds with a full or stuck leader disk lost nothing either, with pauses of
+3.5 to 10.3 s. That run hit its time limit before the final file comparison.
+
+Its speed on the same database, medians of two runs:
+
+| Milliseconds | Without the log | With it |
+| --- | --- | --- |
+| Check-in | 0.9 | 1.4 |
+| Submit | 7–8 | 20 |
+| Result | 7 | 12 |
+| Status | 33–35 | 33–35 |
 
 Three deliberately broken versions show that the test can see these failures.
 Replying before the majority had the decision lost confirmed jobs. Skipping the
@@ -214,8 +236,8 @@ group kept electing for over a minute. #4057 fixed it.
 | Step | State | What it proves |
 | --- | --- | --- |
 | 1. Sync the folder marker | Merged (#4057) | A power cut can't keep the queue from starting |
-| 2. Remove the old replicated queue and its storage format | This change | Existing behaviour holds without it |
-| 3. Ship pages through the log, with no other members | In review (#4058), `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
+| 2. Remove the old replicated queue and its storage format | Merged first | Existing behaviour holds without it |
+| 3. Ship pages through the log, with no other members | `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
 | 4. Make hooks, deletions and file confirmation wait for the majority | Next | Nothing leaves the queue that a takeover could undo |
 | 5. Add encrypted member traffic, member choice and client addressing | | Machines agree with no setup |
 | 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
@@ -230,11 +252,12 @@ database, so nothing ran it. The last release before the removal has the tag
 `replicated-queue-last`. It can still
 [read and move an old database](operations.md#open-a-queue-from-before-the-plain-database).
 
-The new code reuses none of it.
+The new code is `v7/standby`, `v7/store/ship.go` and small hooks in the store,
+about 1,000 lines so far. It reuses none of the old code.
 
 ## The fault test
 
-This comes with step 3. `v7/standby/lab` generates the database, runs the load and injects the faults.
+`v7/standby/lab` generates the database, runs the load and injects the faults.
 On Linux with user namespaces and FUSE:
 
 ```sh

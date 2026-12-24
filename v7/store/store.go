@@ -158,7 +158,10 @@ type DB struct {
 	clock contract.Clock
 	lock  *localfs.HeldLock // held until Close: one process owns the queue
 
-	path    string
+	path     string
+	shipping *Shipping // nil unless other machines stand by
+	tail     walTail
+
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
@@ -182,7 +185,10 @@ type DB struct {
 // check passed lately, and closes Damaged if it finds something. Only after a
 // crash, or once damage was found, does a check come before serving. A file that
 // failed one is refused without another until it changes or an hour has passed.
-func Open(path string, clock contract.Clock) (*DB, error) {
+func Open(path string, clock contract.Clock) (*DB, error) { return OpenShipping(path, clock, nil) }
+
+// OpenShipping is Open for a queue whose commits go to standbys.
+func OpenShipping(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	// SQLite keeps its files beside the real database, and a rebuild replaces
 	// it: neither may meet a symlink instead.
 	real, err := filepath.EvalSymlinks(path)
@@ -190,6 +196,11 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		path = real
 	} else if link, _ := exists(path); link || !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	if s == nil {
+		if err := shippedAlready(path); err != nil {
+			return nil, err
+		}
 	}
 	lock, err := lockDatabase(path)
 	if err != nil {
@@ -199,7 +210,7 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		lock.Close()
 		return nil, err
 	}
-	d, err := openLocked(path, clock)
+	d, err := openLocked(path, clock, s)
 	if err = corrupt(err); err != nil {
 		if errors.Is(err, ErrCorrupt) {
 			err = errors.Join(err, recordRefusal(path, err))
@@ -212,7 +223,7 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 }
 
 // openLocked is Open while the caller holds the lock and keeps it on failure.
-func openLocked(path string, clock contract.Clock) (*DB, error) {
+func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	name, err := sqlitePath(path)
 	if err != nil {
 		return nil, err
@@ -232,7 +243,10 @@ func openLocked(path string, clock contract.Clock) (*DB, error) {
 		stop()
 		return nil, err
 	}
-	_, unproven := shrink(ctx, path)
+	var unproven error
+	if s == nil {
+		_, unproven = shrink(ctx, path)
+	}
 	if err := unproven; err != nil {
 		log.Printf("queue: the database keeps its size: %v", err)
 		if errors.Is(err, ErrCorrupt) {
@@ -248,6 +262,12 @@ func openLocked(path string, clock contract.Clock) (*DB, error) {
 		return nil, err
 	}
 	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
+	if d.shipping = s; s != nil {
+		if _, err := d.w.Exec("PRAGMA synchronous=OFF"); err != nil {
+			stop()
+			return nil, err
+		}
+	}
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
 	checked, err := d.checkOpened(ctx, suspect)
@@ -353,6 +373,15 @@ func (d *DB) Close() error {
 	d.copying.Lock()
 	defer d.copying.Unlock()
 	d.background.Wait()
+	if d.shipping != nil {
+		// Closing copies the WAL into the file, which may only hold what a
+		// majority has. The next start brings the rest from the log.
+		d.wmu.Lock()
+		defer d.wmu.Unlock()
+		if err := d.shipping.Settle()(); err != nil {
+			return errors.Join(err, d.lock.Close())
+		}
+	}
 	err := errors.Join(d.r.Close(), d.w.Close())
 	if d.lock != nil {
 		err = errors.Join(err, d.lock.Close())
@@ -415,8 +444,9 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		err := tx.Commit()
 		if err != nil {
 			d.renewWriter()
+			return d.seq, err
 		}
-		return d.seq, err
+		return d.seq, d.ship() // expiry changes rows without an event
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if err := t.record(c); err != nil {
@@ -426,6 +456,9 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		if err = d.settle(c.Seq, err); err != nil {
 			return 0, err
 		}
+	}
+	if err := d.ship(); err != nil {
+		return 0, err
 	}
 	d.seq = c.Seq
 	for _, fn := range d.subs {
