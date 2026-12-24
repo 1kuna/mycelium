@@ -42,6 +42,7 @@ type Lend struct {
 	State   string   // where its identity and what it learned stay
 	Open    []string // besides the system: environments, and folders its owner opened to jobs
 	Hidden  []string
+	Tree    string // of environments, whose project wheels only show what was borrowed
 	Envs    interface {
 		contract.Environments
 		Hold(key string) bool // for a use that is already under way
@@ -407,6 +408,9 @@ func nameServers() string {
 // running services made up for themselves, which libc asks about every user it
 // doesn't know.
 func (d *donor) hidden(p string) bool {
+	if in, environment := env.InProjectWheels(d.Tree, p); d.Tree != "" && in {
+		return !environment
+	}
 	return strings.Contains(p+"/", "/go/telemetry/") || body.Under(p, "/run/systemd/userdb") ||
 		slices.ContainsFunc(d.Hidden, func(h string) bool { return body.Under(p, h) })
 }

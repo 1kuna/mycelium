@@ -120,11 +120,15 @@ const leads = 1 << 63
 
 func made(m *body.Meta) bool { return m != nil && m.Ino&leads != 0 }
 
-// lead adds the way to the job's folders, which the donor doesn't have.
+// lead adds the way to the job's folders, which the donor doesn't have, and to
+// the environment it borrowed, which the donor may only have by its name.
 func (p Plan) lead(dir string, l *body.Listing) {
+	ways := slices.Clone(p.Roots)
 	for _, f := range p.Folders {
-		o := f.Seen
-		if !body.Under(o, dir) {
+		ways = append(ways, f.Seen)
+	}
+	for i, o := range ways {
+		if !body.Under(o, dir) || i < len(p.Roots) && o == dir {
 			continue
 		}
 		rest := strings.TrimPrefix(strings.TrimPrefix(o, dir), "/")
@@ -141,6 +145,9 @@ func (p Plan) lead(dir string, l *body.Listing) {
 		if l.Ents[name] == nil {
 			sum := sha256.Sum256([]byte(filepath.Join(dir, name)))
 			m := &body.Meta{Mode: 0o40755, Nlink: 2, Ino: binary.LittleEndian.Uint64(sum[:]) | leads}
+			if name == rest && i < len(p.Roots) { // from here on the donor answers
+				m.Mode, m.Ino = 0o40700, m.Ino&^leads
+			}
 			if name == rest {
 				m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 			}

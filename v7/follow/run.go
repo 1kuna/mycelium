@@ -497,6 +497,11 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		}
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
+	for _, r := range p.Roots { // without it the job would find another program or none
+		if l, err := shelf.list(r); err != nil || l.Err != 0 || l.Broken() != "" {
+			return 0, false, cause("donor_lost", "its environment isn't there")
+		}
+	}
 	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, len(shares) - 1}); err != nil {
 		return 0, false, err
 	}

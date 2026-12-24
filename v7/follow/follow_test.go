@@ -22,6 +22,7 @@ import (
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func write(t *testing.T, p, s string) {
@@ -180,6 +181,35 @@ func TestASilentConnectionIsGivenUp(t *testing.T) {
 	}
 	if es, _ := os.ReadDir(p.Cache); hung.Load() < 2 || len(es) != 1 {
 		t.Errorf("%d long answers, %d files", hung.Load(), len(es))
+	}
+}
+
+// Project wheels are kept from jobs, but one that borrowed an environment made
+// of them sees that one, on the same way as on the machine itself.
+func TestABorrowedProjectEnvironmentIsSeen(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := env.ProjectWheelCache(root+"/tree") + "/envs-v2"
+	write(t, all+"/mine/venv/bin/python", "python")
+	write(t, all+"/theirs/venv/bin/python", "python")
+	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/tree"}, Tree: root + "/tree"})
+	for _, roots := range [][]string{nil, {all + "/mine"}} {
+		s := newShelf(t.Context(), d, Plan{Cache: t.TempDir(), Roots: roots})
+		at := root + "/tree"
+		for _, name := range strings.Split(strings.TrimPrefix(all+"/mine/venv/bin/python", at+"/"), "/") {
+			l, err := s.list(at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if there := l.Ents[name] != nil; there != (roots != nil) || l.Ents["theirs"] != nil || slices.Contains(l.Closed, "theirs") {
+				t.Fatalf("borrowed %v: %s has %v, closed %v, error %d", roots, at, l.Ents, l.Closed, l.Err)
+			} else if !there {
+				break
+			}
+			at += "/" + name
+		}
 	}
 }
 
