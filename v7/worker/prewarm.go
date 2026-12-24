@@ -54,7 +54,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 		phase = "registry_wait"
 	}
 	mv := w.memoryViewLocked(sample)
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, w.ramEvidence(&mv))
 	p.yielded = map[string]string{"ram": "running work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
 }
@@ -469,7 +469,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 		return 0
 	}
 	mv := w.memoryViewLocked(s)
-	return plan.Room(&mv)
+	return room.RAM(&mv, w.clock.Now())
 }
 
 // buildCPUs is what the builds used since their last reading. They run at the
@@ -516,7 +516,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	// before using the attempt commitments to stop a build. A running build
 	// already holds its room, so an OS hold on new starts doesn't stop it.
 	mv := w.memoryViewLocked(s)
-	if !s.Pools[i].AtAdmissionReserve() && (s.MemoryStale || plan.Room(&mv) != 0) {
+	if !s.Pools[i].AtAdmissionReserve() && (s.MemoryStale || room.RAM(&mv, w.clock.Now()) != 0) {
 		w.ramYield = time.Time{}
 		return
 	}

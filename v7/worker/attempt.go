@@ -1348,18 +1348,8 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
-		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], ramEvidence(&mv))
-		// What dropping cache still gives is no lack: the next launch has it dropped.
-		short, atOnce := plan.Shortfall(&mv, a.launch.Devices)
-		for _, pl := range w.sample.Pools {
-			if pl.Name == "ram" {
-				if atOnce {
-					short -= min(short, pl.ReleasableBytes)
-				}
-				a.refusedRAM = &contract.RAMRetry{At: w.sample.At, Usable: pl.Launches(atOnce), Short: short}
-			}
-		}
+	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
@@ -1422,7 +1412,10 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 			}
 		}
 		mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-		return plan.LaunchShortfall(&mv, a.launch.Devices), cache, free
+		if ram := room.Left(&mv, w.clock.Now())["ram"]; ram != nil && room.Crowds(&mv, a.launch.Devices) {
+			short = uint64(max(0, -ram.AtOnce()))
+		}
+		return short, cache, free
 	}
 	helps := func() bool { short, cache, _ := need(); return short > 0 && short <= cache }
 	if !helps() {
@@ -1475,9 +1468,11 @@ func (w *worker) readMemory(ctx context.Context) {
 	}
 }
 
-// memoryViewLocked charges a reading with every grant this worker holds, for
-// the planner's accounting. Cache the worker could still drop counts as in
-// use: a launch needs what is free now. The caller holds w.mu.
+// memoryViewLocked charges a reading with every attempt this worker holds, at
+// what the queue counted it for or it has used, whichever is more. One the
+// queue has said nothing about counts for its grant. Cache the worker could
+// still drop counts as in use: a launch needs what is free now. The caller
+// holds w.mu.
 func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 	s.Pools = slices.Clone(s.Pools)
 	for i := range s.Pools {
@@ -1489,6 +1484,9 @@ func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 			continue
 		}
 		expected := held.launch.Expected
+		if counted := w.counts[ref]; counted != nil {
+			expected = counted
+		}
 		if peak := held.reading.HighWater["ram"]; peak > expected["ram"] {
 			expected = maps.Clone(expected)
 			if expected == nil {
@@ -1503,8 +1501,8 @@ func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 
 // ramEvidence records the reading behind a memory decision and the room it
 // left, so a later review doesn't have to infer either.
-func ramEvidence(mv *contract.MachineView) string {
-	return mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running))
+func (w *worker) ramEvidence(mv *contract.MachineView) string {
+	return mv.Sample.RAMEvidence(room.RAM(mv, w.clock.Now()), len(mv.Running))
 }
 
 // devicesFor resolves the launch's devices against this machine's inventory

@@ -1095,6 +1095,10 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
+	w.counts = map[contract.AttemptRef]map[string]uint64{}
+	for _, c := range reply.Counts {
+		w.counts[c.Ref] = c.Need
+	}
 	if sent := c.PreparationLog; sent != nil {
 		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
 		if len(w.prepLogs) > 0 {

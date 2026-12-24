@@ -114,7 +114,7 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	}
 	for name := range expected {
 		pl := m.pools[name]
-		if pl == nil || pl.free < 0 && !(whole && slices.Contains(devices, name)) {
+		if pl == nil || pl.Free < 0 && !(whole && slices.Contains(devices, name)) {
 			return false
 		}
 	}

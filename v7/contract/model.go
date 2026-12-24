@@ -1956,8 +1956,7 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
-// Sized is what a running attempt that began as a guess was counted at when
-// a start beside it was decided.
+// Sized is what a running attempt that began as a guess counts for.
 type Sized struct {
 	Ref  AttemptRef        `json:"ref"`
 	Need map[string]uint64 `json:"need"`
@@ -1976,7 +1975,6 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
-	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now

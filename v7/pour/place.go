@@ -234,8 +234,8 @@ func (r *route) queue() {
 	default:
 		share = r.cores / max(1, m.cores)
 	}
-	if ram := m.pools["ram"]; ram != nil && ram.cap > 0 {
-		share = max(share, float64(r.ram)/float64(ram.cap))
+	if ram := m.pools["ram"]; ram != nil && ram.Cap > 0 {
+		share = max(share, float64(r.ram)/float64(ram.Cap))
 	}
 	m.queued[r.width > 0] += time.Duration(min(1, share) * float64(min(r.ready+r.run, contract.Unknown/1e6)))
 }

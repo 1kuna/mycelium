@@ -362,7 +362,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 				continue // it is not RAM, or no other program there has that much
 			}
 			more := *m.pools["ram"]
-			more.free += short
+			more.Free += short
 			on.tight, on.pools = false, maps.Clone(m.pools)
 			on.pools["ram"], c = &more, change{cause: contract.CapacityMemory, bytes: uint64(short)}
 			if ram.Pressure {
