@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +22,6 @@ import (
 type linuxHost struct {
 	probePidfd func() error
 	slice      string // "" = no containment
-	workerUnit string // cgroup of the worker's own unit, when its jobs have theirs. Workers from before kept them here.
 	enforcer   string // bwrap | landlock | ""
 	tool       string
 }
@@ -56,9 +54,6 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
-		if self, err := ownCgroup(); err == nil {
-			h.workerUnit = workerUnit(slice, self)
-		}
 	}
 	return h, nil
 }
@@ -216,14 +211,10 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
 		inside := func(group string) bool { return group != "" && group != path && within(group, path) }
-		if !inside(h.slice) && !inside(h.workerUnit) {
+		if !inside(h.slice) && !inside(besideUnit(h.slice)) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		g := &cgroupGroup{path: path}
-		if err := g.restore(p.MemoryLimit); err != nil {
-			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
-		}
-		return g, nil
+		return &cgroupGroup{path: path}, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)

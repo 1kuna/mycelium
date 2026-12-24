@@ -504,6 +504,27 @@ func TestCgroupOOMAttribution(t *testing.T) {
 	}
 }
 
+// A release keeps new jobs in one of the worker's two units, and the release
+// after or before it may keep them in the other.
+func TestJobsOfEitherUnitAreAdopted(t *testing.T) {
+	app := "/sys/fs/cgroup/app.slice/"
+	for _, slice := range []string{app + "myce-worker.service", app + "myce-worker-jobs.service"} {
+		h := linuxHost{probePidfd: func() error { return nil }, slice: slice}
+		for path, want := range map[string]bool{
+			app + "myce-worker.service/attempt-a-1":            true,
+			app + "myce-worker-jobs.service/attempt-a-1/limit": true,
+			app + "myce-worker.service":                        false,
+			app + "myce-worker-jobs.service":                   false,
+			app + "myce-queue.service/attempt-a-1":             false,
+			app + "attempt-a-1":                                false,
+		} {
+			if _, err := h.openGroup(contract.Custody{Group: "cgroup:" + path}, &plan{}); (err == nil) != want {
+				t.Errorf("a worker with its jobs in %s opens %s: %v, want %t", filepath.Base(slice), path, err, want)
+			}
+		}
+	}
+}
+
 func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	t.Helper()
 	slice := t.TempDir()
@@ -547,8 +568,10 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 	production := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "production", Attempt: 1}))
 	install := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "env-build"}))
 	leaf := filepath.Join(production, limitLeaf)
+	// Jobs of an earlier release still run in this worker's own unit.
+	mixed := filepath.Join(slice, "mixed.service")
 	initial := "default 100"
-	for _, group := range []string{slice, queue, worker, installed, jobs, production, leaf, install} {
+	for _, group := range []string{slice, queue, worker, installed, filepath.Join(installed, workerLeaf), jobs, production, leaf, install, mixed, filepath.Join(mixed, workerLeaf), filepath.Join(mixed, "attempt-a-1")} {
 		if err := os.MkdirAll(group, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -568,6 +591,12 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 	preferWorker(slice, worker)
 	preferWorker(slice, install)
 	preferWorker(jobs, filepath.Join(installed, workerLeaf))
+	if err := keepOldJobs(jobs, filepath.Join(installed, workerLeaf)); err != nil {
+		t.Fatal(err)
+	}
+	if err := keepOldJobs(filepath.Join(slice, "mixed-jobs.service"), filepath.Join(mixed, workerLeaf)); err != nil {
+		t.Fatal(err)
+	}
 	p := &process{g: &cgroupGroup{path: leaf}, plan: &plan{Cores: 2}}
 	if err := p.SetShare(contract.Share("production", "urgent")); err != nil {
 		t.Fatal(err)
@@ -576,7 +605,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for group, want := range map[string]string{
-		slice: initial, queue: "default 1000", worker: "default 1000", installed: "default 1000", jobs: initial, production: "default 120", leaf: initial, install: "default 2",
+		slice: initial, queue: "default 1000", worker: "default 1000", installed: "default 1000", filepath.Join(installed, workerLeaf): initial, filepath.Join(mixed, workerLeaf): "default 1000", jobs: initial, production: "default 120", leaf: initial, install: "default 2",
 	} {
 		path := filepath.Join(group, "io.weight")
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -584,7 +613,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		}
 	}
 	for group, want := range map[string]int{
-		slice: 100, queue: 100, worker: mostWeight, installed: 100, jobs: 100, production: 200, leaf: 100, install: 2,
+		slice: 100, queue: 100, worker: mostWeight, installed: 100, filepath.Join(installed, workerLeaf): 100, filepath.Join(mixed, workerLeaf): mostWeight, jobs: 100, production: 200, leaf: 100, install: 2,
 	} {
 		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
 		if n, _ := strconv.Atoi(string(got)); n != want {

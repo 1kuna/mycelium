@@ -155,3 +155,11 @@ func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
 	}
 	return []byte(out)
 }
+
+func TestUnitLimitsAreTheOnesThatHold(t *testing.T) {
+	got := unitLimits("# unit\n[Service]\nCPUWeight=50\nMemoryMax=8G\nTasksMax=infinity\nDelegate=memory cpu io\n" +
+		"# drop-in\n[Service]\nCPUWeight=\nIOReadBandwidthMax=/dev/sda 10M\nIOWriteBandwidthMax=/dev/sda infinity\n")
+	if want := []string{"IOReadBandwidthMax", "MemoryMax"}; !slices.Equal(got, want) {
+		t.Fatalf("limits %q, want %q", got, want)
+	}
+}

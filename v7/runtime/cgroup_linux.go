@@ -71,20 +71,54 @@ func setupSlice(slice string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := keepOldJobs(slice, self); err != nil {
+		log.Printf("worker: jobs of an earlier release: %v", err)
+	}
+	return slice, prepare(slice, self)
+}
+
+// prepare makes room for jobs in slice, where self is the worker's cgroup.
+func prepare(slice, self string) error {
 	if self == slice {
 		self = filepath.Join(slice, workerLeaf)
-		if err := os.MkdirAll(self, 0o755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(filepath.Join(self, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
-			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
+		if err := moveInto(self, strconv.Itoa(os.Getpid())); err != nil {
+			return fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
 	if err := enableControllers(slice); err != nil {
-		return "", err
+		return err
 	}
 	preferWorker(slice, self)
-	return slice, nil
+	return nil
+}
+
+// keepOldJobs prepares the worker's own unit too while jobs of a release that
+// kept them there still run in it. Without that, a worker which systemd started
+// anew would have no more of the processors than one of those jobs.
+//
+// Delete it, and besideUnit's callers, once no job runs in a worker's unit.
+func keepOldJobs(slice, self string) error {
+	unit := workerUnit(slice, self)
+	if unit == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(unit)
+	if err != nil || !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() != workerLeaf }) {
+		return err
+	}
+	return prepare(unit, self)
+}
+
+func moveInto(group string, pids ...string) error {
+	if err := os.MkdirAll(group, 0o755); err != nil {
+		return err
+	}
+	for _, pid := range pids {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.procs"), []byte(pid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+	}
+	return nil
 }
 
 func enableControllers(group string) error {
@@ -125,30 +159,52 @@ func jobsGroup(unit string) (string, error) {
 	group := filepath.Join(cgroupRoot, parent, jobs)
 	// Jobs can outlive the holder too. Their group then serves as it is.
 	if _, err := os.Stat(group); err == nil {
-		return group, nil
+		return group, settleHolder(group)
 	}
 	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
 		"--description=Mycelium jobs, which outlive their worker",
-		"--property=Type=exec", // it is in its subgroup once this returns
-		"--property=Delegate=memory cpu io", "--property=DelegateSubgroup="+contract.JobsHolder, "--property=KillMode=process",
+		"--property=Type=exec", // it is in its cgroup once this returns
+		"--property=Delegate=memory cpu io", "--property=KillMode=process",
 		"sleep", "infinity").CombinedOutput(); err != nil {
 		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
 	}
-	if _, err := os.Stat(group); err != nil {
-		return "", fmt.Errorf("runtime: the cgroup of %s: %w", jobs, err)
+	return group, settleHolder(group)
+}
+
+// settleHolder moves the holder out of the way of the jobs' controllers.
+// systemd can do it (DelegateSubgroup=), but only from version 254 on.
+func settleHolder(group string) error {
+	pids, err := os.ReadFile(filepath.Join(group, "cgroup.procs"))
+	if err == nil {
+		err = moveInto(filepath.Join(group, contract.JobsHolder), strings.Fields(string(pids))...)
 	}
-	return group, nil
+	if err != nil {
+		return fmt.Errorf("runtime: the holder of %s: %w", group, err)
+	}
+	return nil
 }
 
 // workerUnit is the cgroup of the worker's own unit when slice is the jobs
 // unit beside it, else "".
 func workerUnit(slice, self string) string {
-	for dir := self; within(filepath.Dir(slice), dir) && dir != filepath.Dir(slice); dir = filepath.Dir(dir) {
-		if name := filepath.Base(dir); isUnit(name) && filepath.Join(filepath.Dir(dir), contract.JobsUnit(name)) == slice {
-			return dir
-		}
+	if unit := besideUnit(slice); unit != "" && within(unit, self) {
+		return unit
 	}
 	return ""
+}
+
+// besideUnit is the other of the two cgroups that can hold an installed
+// worker's jobs: its own unit and the jobs unit beside it. A release may start
+// jobs in either, and the next one, older or newer, must still adopt them.
+func besideUnit(group string) string {
+	dir, unit := filepath.Split(group)
+	if !strings.HasSuffix(unit, ".service") {
+		return ""
+	}
+	if worker, ok := strings.CutSuffix(unit, contract.JobsUnit("")); ok {
+		return dir + worker + ".service"
+	}
+	return dir + contract.JobsUnit(unit)
 }
 
 // preferWorker keeps the worker answering whatever its jobs ask for.
@@ -159,7 +215,6 @@ func preferWorker(slice, self string) {
 		if err := setQueueDiskWeight(unit, filepath.Base(unit)); err != nil {
 			log.Printf("worker: set control I/O weight: %v", err)
 		}
-		return
 	}
 	if self == filepath.Join(slice, workerLeaf) {
 		if err := (&cgroupGroup{path: self}).write("cpu.weight", strconv.Itoa(mostWeight)); err != nil {
@@ -218,9 +273,9 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	name := attemptCgroup(p.Ref)
 	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
 	err := os.Mkdir(g.path, 0o755)
-	if errors.Is(err, fs.ErrNotExist) && h.workerUnit != "" {
+	if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
-		if _, err = setupSlice(filepath.Base(h.workerUnit)); err == nil {
+		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)
 		}
 	}

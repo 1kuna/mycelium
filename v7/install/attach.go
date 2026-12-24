@@ -766,6 +766,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	}
 	stayOn(ctx, stderr)
 	adviseOOMD(ctx, stderr)
+	adviseCache(ctx, stderr)
 	for _, d := range inv.Devices {
 		if d.Fault == "driver_unavailable" {
 			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
@@ -839,6 +840,14 @@ func stayOn(ctx context.Context, stderr io.Writer) {
 func adviseOOMD(ctx context.Context, stderr io.Writer) {
 	if advice := contract.OOMDAdvice(probe.OOMD(ctx)); advice != "" {
 		fmt.Fprintln(stderr, advice)
+	}
+}
+
+// adviseCache does the same for file cache, which matters where a GPU shares
+// the machine's RAM.
+func adviseCache(ctx context.Context, stderr io.Writer) {
+	if advice := probe.CacheAdvice(ctx); advice != "" {
+		fmt.Fprintln(stderr, "To "+advice)
 	}
 }
 

@@ -4,8 +4,13 @@ import (
 	"cmp"
 	"context"
 	"io"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -97,5 +102,30 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	case string(got) != (Setup{Layout: l, Node: n}).UnitText():
 		return "pending: local unit differs from generated unit"
 	}
+	units := filepath.Dir(l.Unit())
+	drop := filepath.Join(units, contract.JobsUnit(filepath.Base(l.Unit()))+".d")
+	if own, _ := filepath.Glob(filepath.Join(drop, "*.conf")); l.OS != "linux" || len(own) > 0 {
+		return "current"
+	}
+	text, err := exec.Command("systemctl", "--user", "cat", filepath.Base(l.Unit())).Output()
+	if limits := unitLimits(string(text)); err == nil && len(limits) > 0 {
+		return "current, but its " + strings.Join(limits, ", ") + " no longer covers its jobs: to limit them, set it in " + filepath.Join(drop, "limits.conf")
+	}
 	return "current"
+}
+
+var limitSetting = regexp.MustCompile(`^(?:Startup)?(?:CPUWeight|CPUQuota|Allowed(?:CPUs|MemoryNodes)|Memory(?:Min|Low|High|Max|SwapMax|ZSwapMax)|TasksMax|IO(?:Device)?Weight|IO(?:Read|Write)(?:Bandwidth|IOPS)Max)$`)
+
+// unitLimits names the resource limits a unit and its drop-ins end up with.
+func unitLimits(text string) []string {
+	set := map[string]bool{}
+	for _, line := range strings.Split(text, "\n") {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		if key = strings.TrimSpace(key); limitSetting.MatchString(key) {
+			value = strings.TrimSpace(value)
+			set[key] = value != "" && !strings.HasSuffix(value, "infinity")
+		}
+	}
+	maps.DeleteFunc(set, func(_ string, on bool) bool { return !on })
+	return slices.Sorted(maps.Keys(set))
 }

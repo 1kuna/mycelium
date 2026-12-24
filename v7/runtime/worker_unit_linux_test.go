@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -166,7 +167,9 @@ KillMode=process
 	same("its start")
 	crash := func() {
 		t.Helper()
-		systemctl("kill", "--signal=KILL", "--kill-whom=main", testUnit)
+		if err := syscall.Kill(worker, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
 		worker = up(worker)
 	}
 	crash()
@@ -174,6 +177,10 @@ KillMode=process
 	systemctl("restart", testUnit)
 	worker = up(worker)
 	same("a restart")
+	systemctl("daemon-reload")
+	systemctl("daemon-reexec")
+	crash()
+	same("systemd read its units again")
 	for _, job := range jobs {
 		if err := (&cgroupGroup{path: groups[job]}).write("memory.max", "max"); err != nil {
 			t.Fatal(err)
@@ -206,7 +213,7 @@ KillMode=process
 func TestAdoptedJobGetsItsLimitsBack(t *testing.T) {
 	app := t.TempDir()
 	old := filepath.Join(app, "myce-worker.service")
-	h := linuxHost{probePidfd: func() error { return nil }, slice: filepath.Join(app, "myce-worker-jobs.service"), workerUnit: old}
+	h := linuxHost{probePidfd: func() error { return nil }, slice: filepath.Join(app, "myce-worker-jobs.service")}
 	if got := workerUnit(h.slice, filepath.Join(old, workerLeaf)); got != old {
 		t.Fatalf("worker unit %q, want %q", got, old)
 	}
@@ -233,7 +240,16 @@ func TestAdoptedJobGetsItsLimitsBack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := h.openGroup(contract.Custody{Group: "cgroup:" + leaf}, &plan{MemoryLimit: 300 << 20}); err != nil {
+	g, err := h.openGroup(contract.Custody{Group: "cgroup:" + leaf}, &plan{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path := range files {
+		if got, _ := os.ReadFile(path); len(got) != 0 {
+			t.Errorf("a look at the job wrote %q to %s", got, path)
+		}
+	}
+	if err := g.(*cgroupGroup).restore(300 << 20); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range files {

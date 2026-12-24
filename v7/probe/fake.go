@@ -59,6 +59,8 @@ func (f *FakeProber) Signals() <-chan contract.HostSignal { return f.signals }
 
 func (f *FakeProber) AllowSleep() {}
 
+func (f *FakeProber) DropCache(context.Context) error { return nil }
+
 // Sample is Memory: the worker reads only its attempts and pools from it.
 func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
 	s, err := f.Memory(ctx, attempts)

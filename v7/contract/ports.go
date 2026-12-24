@@ -657,6 +657,9 @@ type Prober interface {
 	// AllowSleep lets an announced sleep proceed once the worker has sent
 	// its notice (macOS holds sleep up to 30 s for it).
 	AllowSleep()
+	// DropCache drops the clean file cache that a sample's ReleasableBytes
+	// counts. It is part of the port so that a wrapper can't lose it.
+	DropCache(ctx context.Context) error
 }
 
 type HostSignal string
