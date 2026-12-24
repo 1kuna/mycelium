@@ -2725,6 +2725,7 @@ func TestNoRoomIsHeldForWorkWithoutAGPUServer(t *testing.T) {
 				j := work(id, time.Hour, 1, need, "linux")
 				j.v.Class, j.v.Variants[0].FirstRunHost = class, need*gb
 				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+				w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
 				return j
 			}
 			big, low := job("big", tc.class, 90), job("low", "experiment", 60)
