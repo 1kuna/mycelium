@@ -22,7 +22,13 @@ import (
 // own jobs in guests, and both let them move while they run.
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober, sweep contract.Sweeper) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
-	if !n.LinuxGuests && !n.MovesJobs || goruntime.GOARCH != "arm64" {
+	native, ok := r.(*runtime.Runner)
+	if !ok || goruntime.GOARCH != "arm64" {
+		return r, cache, p
+	}
+	// A job that began in a guest ends as one, also when that was turned off since.
+	r = &follow.Runner{Runner: native}
+	if !n.LinuxGuests && !n.MovesJobs {
 		return r, cache, p
 	}
 	api, ok := cfg.API.(interface {
@@ -59,8 +65,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()
-		native, ok := r.(*runtime.Runner)
-		if !n.MovesJobs || !ok || err != nil {
+		if !n.MovesJobs || err != nil {
 			break
 		}
 		if why := body.CanGuest(state); why != "" {
@@ -70,9 +75,8 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, &follow.Environments{Cache: environments, Lanes: follow.Lanes{l}}, &follow.Mover{Prober: p, Lane: l}
 	case "darwin":
 		exe, err := os.Executable()
-		native, ok := r.(*runtime.Runner)
-		environments, ok2 := cache.(*env.Cache)
-		if err != nil || !ok || !ok2 {
+		environments, ok := cache.(*env.Cache)
+		if err != nil || !ok {
 			return r, cache, p
 		}
 		if !body.Guests() {
