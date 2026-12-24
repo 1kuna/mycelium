@@ -759,7 +759,7 @@ func (l Layout) end(ctx context.Context) error {
 		err := s.checkWorkerIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
 			if err == nil && l.OS == "linux" && l.Root == "" {
-				// It isn't loaded where no release started one.
+				// It isn't loaded when this worker never ran.
 				_ = Service(ctx, "systemctl", "--user", "stop", contract.JobsUnit(filepath.Base(l.Unit())))
 			}
 			return err
