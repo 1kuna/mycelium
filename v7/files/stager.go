@@ -126,7 +126,9 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	}
 	var findings []error
 	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Source != nil && len(l.Inputs) != 0 {
-		out.Eval = &contract.EvalInputs{Source: *l.Source, Files: l.Inputs}
+		files := maps.Clone(l.Inputs)
+		maps.DeleteFunc(files, func(name string, _ contract.FileRef) bool { return contract.SourcePart(name) })
+		out.Eval = &contract.EvalInputs{Source: *l.Source, Files: files}
 	}
 	names, err := namesFor(l.Variant.Target, filepath.Dir(dir))
 	if err != nil {
@@ -140,14 +142,27 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 			return out, err
 		}
 	}
+	// Inputs overlay the source, so all of it is unpacked first.
+	var source []contract.FileRef
 	if l.Source != nil {
-		n, err := s.stageSource(ctx, *l.Source, dir, names)
+		source = append(source, *l.Source)
+	}
+	inputs := slices.Sorted(maps.Keys(l.Inputs))
+	inputs = slices.DeleteFunc(inputs, func(dest string) bool {
+		part := contract.SourcePart(dest)
+		if part {
+			source = append(source, l.Inputs[dest])
+		}
+		return part
+	})
+	for _, ref := range source {
+		n, err := s.stageSource(ctx, ref, dir, names)
 		out.Bytes += n
 		if err != nil {
-			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
+			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err))
 		}
 	}
-	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
+	for _, dest := range inputs {
 		ref := l.Inputs[dest]
 		n, err := s.stageFile(ctx, ref, dir, dest, names)
 		out.Bytes += n
@@ -196,6 +211,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	}
 	defer pin.Close()
 	var source *contract.FileRef
+	var parts []contract.FileRef
 	var inputs contract.FileManifest
 	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Pin.Bytes <= contract.CommandRecordLimit {
 		inputs = make(contract.FileManifest)
@@ -203,6 +219,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	_, err = launch.Read(pin, *l.Pin, func(name string, ref contract.FileRef) error {
 		if name == contract.SourceBundle {
 			source = &ref
+		}
+		if contract.SourcePart(name) {
+			parts = append(parts, ref)
 		} else if inputs != nil {
 			inputs[name] = ref
 		}
@@ -212,17 +231,18 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 		return 0, err
 	}
 	var total uint64
-	if source != nil {
-		total, err = s.stageSource(ctx, *source, dir, names)
+	for _, ref := range parts {
+		n, err := s.stageSource(ctx, ref, dir, names)
+		total += n
 		if err != nil {
-			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
-		}
-		if len(inputs) != 0 {
-			out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
+			return total, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
 		}
 	}
+	if source != nil && len(inputs) != 0 {
+		out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
+	}
 	_, err = launch.Read(pin, *l.Pin, func(dest string, ref contract.FileRef) error {
-		if dest == contract.SourceBundle {
+		if contract.SourcePart(dest) {
 			return nil
 		}
 		n, err := s.stageFile(ctx, ref, dir, dest, names)

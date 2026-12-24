@@ -8,7 +8,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -163,36 +162,6 @@ func (g *darwinUIDGroup) changeMembers(action string, keep ...string) error {
 		return errors.New("plain job process control no longer matches its UID")
 	}
 	return darwinSudo("#"+u.Uid, append([]string{g.exe, childArg, "darwin-job-processes", action, u.Uid}, keep...)...).Run()
-}
-
-func (g *darwinUIDGroup) freeze() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.empty {
-		return nil
-	}
-	return g.own(func(string, darwinJobLease) error {
-		if err := g.changeLeader(syscall.SIGSTOP); err != nil {
-			return err
-		}
-		return g.changeMembers("freeze")
-	})
-}
-
-func (g *darwinUIDGroup) thaw(background bool) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.empty {
-		return nil
-	}
-	action := "thaw"
-	if background {
-		action = "thaw-background"
-	}
-	g.split = split{}
-	return g.own(func(string, darwinJobLease) error {
-		return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
-	})
 }
 
 func (g *darwinUIDGroup) background(on bool, keep float64) error {
@@ -408,9 +377,7 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 		return auditDarwinResidueAsPeer()
 	case "kill":
 		sig = syscall.SIGKILL
-	case "freeze":
-		sig = syscall.SIGSTOP
-	case "thaw", "thaw-background", "background", "foreground":
+	case "background", "foreground":
 		stay := map[int]bool{}
 		for _, k := range keep {
 			pid, err := strconv.Atoi(k)
@@ -419,14 +386,9 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 			}
 			stay[pid] = true
 		}
-		return setTreeBackground(strings.HasSuffix(action, "background"), stay, func() ([]int, error) {
+		return setTreeBackground(action == "background", stay, func() ([]int, error) {
 			pids, _, err := darwinJobMembers(uid)
 			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
-		}, func(pid int) error {
-			if strings.HasPrefix(action, "thaw") {
-				return syscall.Kill(pid, syscall.SIGCONT)
-			}
-			return nil
 		})
 	default:
 		return errors.New("invalid Darwin job process action")

@@ -135,6 +135,14 @@ Within each band `myce run --priority urgent|normal|low` applies across all
 projects. Existing and unmarked work is normal. Low work must be resumable
 or explicitly permit restarting from scratch with `--preemptible`.
 
+Three names look alike:
+
+| Where | Name | Values | Means |
+|---|---|---|---|
+| Job file, project entry, submitted spec | `class` | `production`, `interactive`, `deadline`, `experiment` and [others](jobs.md) | What kind of work it is, which sets the band |
+| Job file, project entry, submitted spec | `job_priority` | `urgent`, `normal`, `low` | The order inside the band. `--priority`, `myce priority` and the priority endpoint below set this one |
+| Job file, submitted spec | `priority` | `production`, `deadline`, `experiment` | The old name for `class`. It never sets urgency. Write `class` instead |
+
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets
 its new share of the processors at its worker's next check-in.

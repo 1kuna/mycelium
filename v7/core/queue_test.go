@@ -620,6 +620,51 @@ func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
 	})
 }
 
+// Status and logs answer while a commit is on its way to disk, from what is
+// already committed. A file check whose sender gave up writes nothing.
+func TestReadsDuringCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("run"))
+		synctest.Wait()
+		next := make(chan struct{})
+		e.q.db.Subscribe(func(store.Commit) { <-next })
+		var cancelErr error
+		go func() { _, cancelErr = e.q.Cancel(e.ctx, j.ID) }()
+		synctest.Wait()
+		answered := 0
+		go func() {
+			got, err := e.q.Job(e.ctx, j.ID)
+			if err != nil || got.State != contract.StateQueued {
+				t.Errorf("status during a commit: %s %v", got.State, err)
+			}
+			answered++
+			if _, err := e.q.Logs(e.ctx, j.ID, 0); err != nil {
+				t.Error(err)
+			}
+			answered++
+		}()
+		synctest.Wait()
+		if answered != 2 {
+			t.Errorf("%d of 2 reads answered during a commit", answered)
+		}
+		e.blobs.add(ref(1))
+		gone, hangUp := context.WithCancel(e.ctx)
+		var reuseErr error
+		go func() { _, reuseErr = e.q.FileReused(gone, ref(1)) }()
+		synctest.Wait()
+		hangUp()
+		close(next)
+		synctest.Wait()
+		if !errors.Is(reuseErr, context.Canceled) {
+			t.Errorf("a file check whose sender left: %v", reuseErr)
+		}
+		if got := e.job(j.ID); cancelErr != nil || got.State != contract.StateCancelled {
+			t.Fatalf("after the commit: %s %v", got.State, cancelErr)
+		}
+	})
+}
+
 func TestCheckinWriterFairness(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -775,11 +820,16 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 	e := newEnv(t)
 	s := fanOutSpec()
 	s.SubmissionKey = "priority"
+	s.Preemptible, s.ReplicaSpare = true, true
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_spec_invalid" {
+		t.Fatalf("normal work for idle time only: %v", err)
+	}
+	s.Preemptible, s.ReplicaSpare = false, false
 	s.JobPriority = "low"
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
 		t.Fatalf("unsafe low: %v", err)
 	}
-	s.Preemptible = true
+	s.Preemptible, s.ReplicaSpare = true, true
 	j := e.submit(s)
 	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
 	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {

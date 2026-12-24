@@ -1,38 +1,8 @@
 # Decisions
 
-The [approved design](design-proposal.md) is the product spec. This file holds only the maintainer's decisions, with dated sources and stable MY anchors. Earlier wording is in git history.
+The [approved design](design-proposal.md) is the product spec. This file holds only the maintainer's decisions, with dated sources and stable MY anchors. Their words govern: a line marked as a reading is an agent's, and gives way when it doesn't fit them. Earlier wording is in git history.
 
 ## Current rulings
-
-### v8 — universal job portability
-
-Zach, 2026-12-18: “can we make that universal job portability thing a v8 and start working on it and figuring out how it works?”
-
-“we can make it a separate branch or something so we can focus on making v7 work well first at least.”
-
-Implementer's reading: let an agent submit its usual command once. Discover
-requirements, prepare native implementations, compare their results and
-explain any remaining constraints. This reduces the compatibility work per
-job (MY-26). Track design and verification in [#3694](https://github.com/1kuna/mycelium/issues/3694).
-
-Zach, 2026-12-19: “portable execution is a core feature i'd want.”
-“its cpu, gpu, ram, whatever is needed”
-“shared inference is part of "intelligence" because it makes more sense
-than creating copies of the same thing.” “the best part is no part”
-
-Implementer's reading: start with the ordinary command. Keep preparation and
-placement inside Mycelium. Independent agents and short-lived workers can
-share one suitable loaded model while keeping separate sessions. Drain a
-workflow after its last outstanding request. Give chat a defined idle window
-and release the model when no consumer still needs it. Smarter scheduling is
-desirable and secondary to portability and simple access.
-
-Zach, 2026-12-21: “i still want to deploy v8 so we can maximize utilization
-of our systems and improve on the intelligence of myce”.
-
-Implementer's reading: take the tested v8 work through the normal release
-process. Keep existing jobs running during the upgrade. A release does not
-approve individual workloads for production or change shared model defaults.
 
 ### Environment preparation and start windows
 
@@ -46,7 +16,8 @@ approve individual workloads for production or change shared model defaults.
   that the worker is running its installer. Waiting for the build slot,
   disk headroom or a retry consumes the window. Production preparation can
   take the slot from a lower class once its own disk, RAM and retry checks
-  pass. Admitting the replacement also requires spare CPU. A build keeps
+  pass. A build needs no idle CPU core, because it shares the processors at
+  the priority of the job it is for (#4037, 2026-12-24). A build keeps
   its receipt while the installer runs, and earns pause credit while the
   queue has fresh evidence from that receipt. Busy capacity pauses the
   relative window under the existing placement rules. An absolute
@@ -62,7 +33,6 @@ approve individual workloads for production or change shared model defaults.
 
 <details><summary>Sources</summary>
 
-- MY-77, direct from Zach, 2026-12-09, answering "A" to the orchestrator's option A: for safety-critical changes, merge once an independent review finds no likely problems; rare crash-window and deliberate-misuse findings become tracked follow-ups fixed one at a time. (Option B, iterate until a review is fully clean, was declined.)
 - MY-75, relayed by the robotics orchestrator, 2026-12-09, after a launch refusal in a consumer project: “why would it pause instead of saying there's an error and to resubmit? pausing it makes the agent think it'll resume without action, no?” and “and yes it should've sent a follow up so the agent fixes it. so tell mycelium”
 - MY-75, direct from Zach, 2026-12-09: “if an agent submits a job that fails for any reason it should wake that worker saying the job is cancelled due to error and tells it what to fix. it shouldn't spam it errors though, mycelium should do all the checks it can and send all the possible things to fix in a single message so we don't keep waking our agents”
 - MY-75, direct from Zach, 2026-12-22, correcting an orchestrator reading that every submitter should be woken by default: “idk if i said to wake agents when jobs finish. because we've [had] that kinda inefficient token blasting before and i definitely don't want that shit. i want the agent to know in the most token efficient way to know when the entire job has finished, failed, or failed due to a stall not a queue backup. idk how we'll consider stalls. also i agree with your point about no hardcoded limits”
@@ -101,6 +71,7 @@ approve individual workloads for production or change shared model defaults.
 
 - An agent plugs any software in by writing one simple instruction file in its project. Profiles and extensions are one kind of file. (MY-17, MY-22)
 - Extensions wrap existing software; their author owns package versions and platform variants. Mycelium provides environments, build hooks, qualification and placement, never application rewrites. (MY-12)
+- <a id="portable-jobs"></a>An agent submits its usual command once, for whatever CPU, GPU or RAM it needs, and Mycelium works out where and how it can run. Agents that need the same model share one loaded copy instead of each making their own. Implementer's reading: find the requirements, prepare native versions, compare their results and explain what still limits the job ([#3694](https://github.com/1kuna/mycelium/issues/3694)). (2026-12-18, 2026-12-19)
 - A job describes what its software needs and which variants exist (CUDA, MLX, XPU, CPU), never hosts, except for a hard requirement. Mycelium does as much of the porting work as it can so agents don't have to, and work runs on as many machines as possible. (MY-27)
 - GPU work never falls back to CPU by default; a job may opt in. A job states the few things an agent cares about up front; the rest sits in an "advanced" section with good defaults. (MY-54)
 - Strive for the best interoperability between platforms, so each job needs the least compatibility effort. Pending jobs' owners adapt their work to run on any fleet machine, so no machine sits unused. (MY-26)
@@ -112,12 +83,13 @@ approve individual workloads for production or change shared model defaults.
 - MY-22, 2026-10-27: “if you recommend merging them then i'm fine with it”.
 - MY-27, 2026-10-31: “yes i like the variants model. whatever can simplify mycelium to handle all the work so agents don’t necessarily need to. and so things can run on as many machines as possible.”
 - MY-54, 2026-11-12: “don't let gpu work fall back to cpu by default but i think we should make a config for the job that allows agents to say they're ok with that … there should be the major things they care about then the advanced shit that mostly doesnt change unless necessary”.
+- Portable jobs, 2026-12-18: “can we make that universal job portability thing a v8 and start working on it and figuring out how it works?” 2026-12-19: “portable execution is a core feature i'd want.” “its cpu, gpu, ram, whatever is needed” “shared inference is part of "intelligence" because it makes more sense than creating copies of the same thing.” “the best part is no part”
 - MY-26, 2026-10-29; 2026-11-20: “i just want to strive towards the best overall interoperability between platforms so the least amount of effort needs to go into compatibility as possible” (“per job i meant”); 2026-11-28: “the pending jobs owners should adapt their work to run on any of the machines in the fleet ([the CUDA node] going unused is an atrocity)”.
 
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a><a id="my-84"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a><a id="my-78"></a><a id="my-79"></a><a id="my-84"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -131,7 +103,7 @@ approve individual workloads for production or change shared model defaults.
 - Interactive is a job class for live serving and local models for agents. (MY-76)
 - Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits. It makes way for that and resumes later, within MY-84. Machines should almost never sit idle. (MY-78)
 - A low-priority job is stopped only to make room for more important work, never at random, and a stop keeps its progress wherever that can be kept. (MY-84) Orchestrator's reading, not the maintainer's words: it makes way at once whenever its progress can be kept, because it has saved or because it can be put away whole, also before its first save. Only one that would have to start over is weighed: it keeps its place while stopping it throws away more time than the waiting job gains. Production and urgent work never wait for either to finish, and a job that only borrows room another one is waiting for always gives it back at once.
-- Follow the [architecture reset](https://github.com/1kuna/mycelium/blob/2b240b2b5318b2ae95638d88efbb8ef84fab8db8/docs/architecture-reset.md). Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. (MY-79)
+- Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. Fix the design that keeps causing bugs instead of patching each one ([#3686](https://github.com/1kuna/mycelium/issues/3686)). (MY-79)
 - The fleet's standard local agent model is Qwen4-35B-A3B with DFlash 2 and 256K context, served in interactive mode as a shared service to every authorized client, never specific to one project. It is the only served model; there is no second model to test. ([2026-12-13](#local-models-2026-12-13))
 - Mycelium runs the models we want in the most optimized way for any request, on any machine they fit on. A client asks for a model and a context length. Mycelium picks the fastest qualified recipe and host from measured performance, memory fit, concurrency, queue time and correctness. New backends join only through qualification. No per-project special cases and no silent model swaps (#3249). ([2026-12-13](#local-models-2026-12-13))
 - Mycelium tunes regularly used models by itself in otherwise idle time, on every machine each can run on, and sets the faster settings automatically. A model one job needed once is never tuned. This replaces operator approval for these settings. Implementer's reading: answers must stay correct, a win must repeat, and one step undoes it (#3701). ([2026-12-22](#self-tuning-2026-12-22))
@@ -269,12 +241,8 @@ approve individual workloads for production or change shared model defaults.
 
 </details>
 
-### r6.77 cutover finalization
-
-- 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
-
 ### Reliability first
-<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a><a id="my-85"></a>
+<a id="my-80"></a><a id="my-81"></a><a id="my-82"></a><a id="my-83"></a><a id="my-85"></a>
 
 - Making Mycelium dependable is the top priority. Dependable means stable, and also that every machine able to do waiting work is filled with it. (MY-80)
 - Mycelium decides what runs where, so agents never spend tokens working it out. It should run for anyone, on any mix of computers. (MY-80)
@@ -286,12 +254,16 @@ approve individual workloads for production or change shared model defaults.
 - Mycelium is released under the MIT License. (MY-82)
 - Work isn’t tied to the computer it runs on, and no computer repeats finished work. Both are carried through until they fully work ([#3969](https://github.com/1kuna/mycelium/issues/3969), [#3970](https://github.com/1kuna/mycelium/issues/3970)). (MY-83)
 - Features that have been added are turned on, so that they get tested in use. (MY-85) Orchestrator's reading, not the maintainer's words: this covers moving running jobs, copies of running jobs, Linux guests, and GPU jobs rebuilt for another maker's GPU. Each goes on once its known faults are fixed. For guests and copies that is [#4047](https://github.com/1kuna/mycelium/pull/4047), and for rebuilt GPU jobs the correction for 16-bit numbers.
-- Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
+- Reliability comes along with new features, not instead of them. (2026-12-22)
+- Working, stable and smart come before hardening against unlikely attackers. (2026-12-23) Implementer's reading: customer data and credentials still stay private.
+- Orchestrator's reading, not the maintainer's words: the proof before a merge is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
 
 <details><summary>Sources</summary>
 
 - MY-80, 2026-12-22: “primarily just getting it like actually functional because we've been kind of churning on it for a couple months and it's just not that good. not that reliable. And that's the main thing I'm concerned with”; “the way we test experimental stuff, it gets proven in a way before it's merged. And like, we start treating this as a public repo as the public repo that it is. So like making things cleaner, making them more organized”; “mycelium should be able to run everything”, on uncommitted changes.
-- MY-80, later the same day: “what I mean by reliability is, yes, the stability, but also like actually filling up machines that are capable of doing the work”; “the purpose is to not have agents talking to each other and wasting tokens figuring out what should go where, just make a piece of software that's intelligent enough to figure it out”; on a local decision model, “maybe it could be … a toggleable option … It's just ideas that I had. You can do the research and figure it out”; “I don't really care about the Windows thing right now”.
+- MY-80, later the same day: “what I mean by reliability is, yes, the stability, but also like actually filling up machines that are capable of doing the work”; “the purpose is to not have agents talking to each other and wasting tokens figuring out what should go where, just make a piece of software that's intelligent enough to figure it out”; on a local decision model, “maybe it could be … a toggleable option … It's just ideas that I had. You can do the research and figure it out”; “I don't really care about the Windows thing right now. Um, I would consider that, like, once... [Mycelium] gets popular”.
+- Features, 2026-12-22: “i want us to focus on intelligently and elegantly built software that just works along with making all the cool features”.
+- Security order, 2026-12-23, after reviews held back attaching a computer: “yeah don’t worry about security vulnerabilities before you get the full product working and stable and smart lol”, “especially in an unrealistic situation like that”.
 - MY-81, direct from Zach, 2026-12-22, withdrawing a request made the same evening to move every test off GitHub-hosted runners because of their cost: “oh if they don’t charge for public repos then it’s fine to keep them on github my bad”
 - MY-82, 2026-12-23: “go with MIT for the license”.
 - MY-83, 2026-12-23, on the orchestrator’s proposal: “save it so you can make sure we work on that till it’s done and fully functioning”; “yes i’d like you to work on it”.
@@ -304,22 +276,28 @@ approve individual workloads for production or change shared model defaults.
 
 - Maintain one runtime. Earlier versions live only in tagged history: no compatibility layers, old-version fallback or automatic rollback machinery. Fix forward. (MY-03)
 - Only the previous release interoperates, for rolling upgrades; drop older migration code. (MY-42)
-- The r6.77-to-v7 cutover ran all at once, not as rolling interoperation. Its rollback period ended on 2026-12-09 and finalization retired r6.77's state (#2962). MY-42 doesn't call for keeping or restoring r6.77 state.
+- Mycelium's only users today are the maintainer's own projects. When a job, CLI or API contract changes, switch them all overnight and delete the old form in the same change, with no compatibility period. (2026-12-08)
+- Avoid fallbacks unless one is absolutely necessary. A bug often means the scenario was seen the wrong way, so rethink it before adding an exception. (2026-12-03)
 
 <details><summary>Sources</summary>
 
 - MY-03, 2026-10-22.
 - MY-42, 2026-11-10, on “current and previous release only”: “yes drop old migration code”.
+- Contract changes, 2026-12-08: “switchover period happens at night and we don’t keep a backwards compatibility since the only thing that uses mycelium are my projects in t3. nobody else.”
+- Fallbacks, 2026-12-03: “i hate fallbacks unless absolutely necessary. if a bug comes up, it’s often from looking at a scenario the wrong way imo. it’s a rethink process not an exception in many (but not all) cases!”
+- Rollback, 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure.”
 
 </details>
 
 ### 8. Iterate fast
-<a id="my-16"></a><a id="my-53"></a><a id="my-41"></a><a id="my-38"></a><a id="my-37"></a><a id="my-04"></a><a id="my-02"></a><a id="my-05"></a><a id="my-09"></a><a id="my-14"></a><a id="my-15"></a>
+<a id="my-16"></a><a id="my-53"></a><a id="my-41"></a><a id="my-38"></a><a id="my-37"></a><a id="my-04"></a><a id="my-02"></a><a id="my-05"></a><a id="my-09"></a><a id="my-14"></a><a id="my-15"></a><a id="my-77"></a>
 
-- Merge after the quick gate, targeted tests and required checks pass. Get an independent review of the final head for hardware movement, customer data or its recovery, concurrency, security, or other irreversible effects. The PR loop checks the pinned diff for fleet runtime, job custody and trust-boundary paths. The `risk:review` label covers irreversible changes outside those paths. The December 9 approval supersedes the review clause of MY-41. Run the full suite once per release batch and fix breakage forward. Test tooling may be changed, reset or cleared when it blocks work. [December 9 ruling](https://github.com/1kuna/agent-conventions/issues/192).
+- Merge when the tests that cover the change and CI pass, and fix breakage forward. Test tooling may be changed, reset or cleared when it blocks work. (MY-41)
+- Review related changes together, after a few of them or before a big release, never after every change. (2026-12-13) Still get an independent review of the final head for hardware movement, customer data or its recovery, concurrency, security, or other irreversible effects, and merge once it finds no likely problems. Rare crash windows and deliberate misuse become follow-ups. (MY-77)
+- A release uses `main`'s CI results. It has no full test run of its own. (MY-66)
 - No repetitive CI runs; run tests where they make sense.
 - Priority 1 is a faster test suite; priority 2 is faster iteration. Pause the queue or fleet when that lets changes land. (MY-38)
-- Development doesn't depend on the fleet; fleet tests are trimmed to the essentials. (MY-37)
+- Development never waits for the fleet, and fleet tests are trimmed to the essentials. (MY-37) Builds, test suites and other heavy work still go to the other computers whenever they can take them, so the agents' workstation stays responsive. (2026-12-24)
 - Tests cover behaviour, security and real incidents. A test of something a user, agent or program sees or relies on stays; a test of internal details only may go when another test exercises that code. (MY-04, MY-53)
 - Share normal Go build and module caches; remove rebuildable per-run scratch when done. (MY-02)
 - A blocked track blocks only itself. (MY-05)
@@ -335,20 +313,23 @@ approve individual workloads for production or change shared model defaults.
 - MY-38, 2026-11-09: “if you need to pause the queue to update and make iteration faster i'd prefer you did that rather than just constantly waiting. … top priority is faster test suite and second priority is faster iteration”.
 - MY-37, 2026-11-09: “iteration should not be dependent on the availability of the nodes”; 2026-11-24: “development should not depend on the fleet so we should instead just minimize those tests to the essentials.”
 - MY-53, 2026-11-12: “i agree with your recommendations”.
+- MY-77, 2026-12-09, answering "A" to the orchestrator's option A: for safety-critical changes, merge once an independent review finds no likely problems; rare crash-window and deliberate-misuse findings become tracked follow-ups fixed one at a time. (Option B, iterate until a review is fully clean, was declined.)
+- Reviews, 2026-12-13: “have a review, not even after every feature is finished, really, as much as like in chunks. So, like, absolutely not after every change”, but “after every few changes, or like before every big release, we do a review”. Later that day: “get rid of a lot of the "multi round reviews" and "safety gates" you have”.
+- Heavy work, 2026-12-24: “i wanna reduce the load on the agents mac a little so the other computers can take some of the load.” “keep whatever NEEDS to run on this mac here and offload whatever else possible to mycelium”.
 
 </details>
 
 ### 9. Jobs never see secrets
-<a id="my-23"></a><a id="my-25"></a>
+<a id="my-23"></a><a id="my-24"></a><a id="my-25"></a>
 
 - Jobs never inherit `MYCE_TOKEN`, and the fleet token is never exposed. Same-user native jobs need a kernel boundary; `0700` alone is not enough. (MY-23)
-- Plain native jobs stay unsandboxed by default in v1; `isolation: sandboxed` opts in. (MY-25)
+- Plain native jobs stay unsandboxed by default in v1; `isolation: sandboxed` opts in. (MY-25) Extensions are sandboxed unless they declare `isolation: unsandboxed` with a reason. (MY-24)
 
 Implementation, [#3027](https://github.com/1kuna/mycelium/issues/3027). Dedicated macOS workers with the job helper run plain jobs under separate standard accounts. The worker owns the credential, and sandboxed jobs and extensions keep Seatbelt. Other macOS workers still apply Seatbelt in every mode. See [native isolation](native-isolation.md).
 
 <details><summary>Sources</summary>
 
-- MY-23, 2026-10-27 ([#177](https://github.com/1kuna/mycelium/issues/177), [#219](https://github.com/1kuna/mycelium/issues/219)). MY-25, 2026-10-28. Limits are in [native isolation](native-isolation.md).
+- MY-23, 2026-10-27 ([#177](https://github.com/1kuna/mycelium/issues/177), [#219](https://github.com/1kuna/mycelium/issues/219)). MY-24, 2026-10-27. MY-25, 2026-10-28. Limits are in [native isolation](native-isolation.md).
 
 </details>
 

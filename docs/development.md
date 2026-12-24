@@ -34,7 +34,7 @@ path under the race detector.
 go test -race -count=1 ./v7/scenario -run '^TestRestart$'
 ```
 
-Before merging, run the [quick gate and merge checks](#local-merge-proof).
+Before merging, follow the [merge checks](#local-merge-proof).
 
 ## Laptop test gates
 
@@ -52,7 +52,8 @@ Pass `quick BASE` to include a wider batch. Skill or Python client edits also
 run the client suite.
 
 Full runs the Go suite under the race detector, the Python client suite and
-the reusable CI listener tests. Run it once per release batch.
+the reusable CI listener tests. Use it when you want the whole suite in one
+place. A release doesn't need it, because a deploy reads `main`'s CI results.
 
 Gate summaries list the slowest top-level tests. On Linux they also report
 write bytes and cancelled writes per package, including child processes
@@ -127,26 +128,22 @@ across the fleet from a commit you haven't pushed. Add
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
 volume. Pull requests split the core suite across four Linux runners. Runs on
-`main` split the native macOS tests across five macOS runners and add the
-largest supported jobs on Linux. A deploy reads those results instead of
+`main` split the native macOS tests across five macOS runners. A deploy reads those results instead of
 testing the commit again, and runs only the tests that need a real Mac.
 
 `main` finishes the run it started and keeps only the newest commit waiting. A
 commit that was replaced while waiting can't be deployed; deploy a newer one.
 
 To run one shard, use `scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
-Before changing planning or job size limits, run the largest jobs yourself with
-`scripts/gate-checks.sh release-envelope NAME`, where `NAME` is `Demand`,
-`DemandSeed`, `Fanout` or `Remaining`. Pull requests don't run them.
 
-Run the full gate before a release batch. For deployment, use the
+For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 
 ### Local merge proof
 
-Under the [merge rules](DECISIONS.md#my-41), merge when quick, the change's
-targeted tests and required checks pass. Safety-critical changes also need
-an independent review of the final head (MY-77). Just before
+Under the [merge rules](DECISIONS.md#my-41), merge when the tests that cover
+the change and CI pass. Changes with irreversible effects also need an
+independent review of the final head (MY-77). Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
 would-be merge builds and vets.

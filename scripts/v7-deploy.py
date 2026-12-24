@@ -29,7 +29,7 @@ REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.1
 TARGETS = [('linux', 'amd64', '0'), ('linux', 'arm64', '0'), ('darwin', 'arm64', '1')]
 POLL = 0.5  # seconds between status reads: the receipt's time resolution
 CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; the limit is for a run to appear, not to finish
-# main-quick's `release` job passes only after every macOS, Linux and envelope
+# main-quick's `release` job passes only after every macOS and Linux
 # job it needs. windows-commands is one leg of a matrix, so it is named here.
 RELEASE_JOBS = ('release', 'windows-commands')
 WAITING = ('silent', 'unknown')  # machines not checking in now are not waited for

@@ -1109,9 +1109,6 @@ class QualificationStore:
             raise Refusal(409, "stale_qualification", "qualification changed during discovery")
         return models
 
-    def serving_models(self, scope):
-        return {model: info["context"] for model, info in self.serving_catalog(scope).items()}
-
     def has_alternative(self, scope, model, loaded):
         recipes = self._load()["active"].get(scope, {}).get(model, [])
         return any(recipe not in loaded for recipe in recipes)

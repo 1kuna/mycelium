@@ -5,7 +5,7 @@
 set -euo pipefail
 usage() {
   echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
-  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-envelope NAME | release-real-mac | release-linux' >&2
+  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-real-mac | release-linux' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -21,7 +21,6 @@ case "$mode" in
     ;;
   full) [[ $# == 1 ]] || usage ;;
   release) shift; [[ $# -gt 0 ]] || usage ;;
-  release-envelope) [[ $# == 2 ]] || usage ;;
   release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
   release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
@@ -91,10 +90,6 @@ if [[ $mode == release-real-mac ]]; then
   release_tests $packages | test_output $packages
   exit 0
 fi
-if [[ $mode == release-envelope ]]; then
-  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | test_output ./v7/core
-  exit 0
-fi
 if [[ $mode == release-linux ]]; then
   python3 scripts/gate-related.py --linux-only > "$scratch/linux.tsv"
   status=0
@@ -143,6 +138,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
+step agent-usage-regressions python3 scripts/test-agent-usage.py
 step selector-regressions python3 scripts/test-gate-related.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py

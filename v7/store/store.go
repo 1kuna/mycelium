@@ -297,10 +297,6 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 		d.background.Add(1)
 		go d.verify(ctx)
 	}
-	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
-		d.Close()
-		return nil, fmt.Errorf("store completion migration: %w", err)
-	}
 	if err := d.identify(); err != nil {
 		d.Close()
 		return nil, err
