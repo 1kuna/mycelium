@@ -1434,7 +1434,7 @@ func TestKernelTakesJobsOfUnknownSizeFirst(t *testing.T) {
 		}
 		return l.OOMScoreAdj
 	}
-	for _, source := range []contract.MemorySource{contract.MemoryMedian, contract.MemoryCapacity, contract.MemoryGuess, contract.MemoryMinimum} {
+	for _, source := range []contract.MemorySource{contract.MemoryMedian, contract.MemoryCapacity, contract.MemoryGuess} {
 		if got := score(source, "experiment", "cpu", 1<<30); got != 1000 {
 			t.Fatalf("%s: score %d", source, got)
 		}

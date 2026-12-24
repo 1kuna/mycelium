@@ -935,7 +935,7 @@ func (l *Launch) OverRAM(held uint64) uint64 {
 // programs, at 0, come after them.
 func (l *Launch) SetRAM(source MemorySource, machine uint64) {
 	switch source {
-	case MemoryMedian, MemoryCapacity, MemoryGuess, MemoryMinimum:
+	case MemoryMedian, MemoryCapacity, MemoryGuess:
 		l.UnknownRAM = true
 	}
 	switch {
