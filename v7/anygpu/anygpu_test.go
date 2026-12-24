@@ -41,6 +41,9 @@ func TestCompare(t *testing.T) {
 		{"equal", "r.json", []byte(`{"text":"hi","p":0.5}`), []byte(`{"text":"hi","p":0.5}`), []byte(`{"text":"hi","p":0.6}`), Same, "", Same},
 		{"spacing and key order are not the answer", "r.json", []byte(`{"a":1,"p":0.5}`), []byte("{\"p\": 0.5,\n\"a\": 1}"), []byte(`{"a":1,"p":0.5}`), Same, "", Same},
 		{"within its own movement", "r.json", []byte(`{"p":[0.5000,0.2000]}`), []byte(`{"p":[0.5002,0.2001]}`), []byte(`{"p":[0.5001,0.2002]}`), Same, "", NeedsNoise},
+		// Real runs of one training on two makers: noise hardly moved the one number, by chance.
+		{"one number that noise hardly moved", "r.json", []byte(`{"m":2.4440048}`), []byte(`{"m":2.4494848}`), []byte(`{"m":2.4499638}`), Same, "", NeedsNoise},
+		{"one number off by over a percent", "r.json", []byte(`{"m":2.4440048}`), []byte(`{"m":2.4720}`), []byte(`{"m":2.4730}`), Differs, "m is off", NeedsNoise},
 		{"past its own movement", "r.json", []byte(`{"p":[0.5000,0.2000]}`), []byte(`{"p":[0.5100,0.2001]}`), []byte(`{"p":[0.5101,0.2001]}`), Differs, "p is off", NeedsNoise},
 		// A small value is judged by its own field, not hidden by a large one.
 		{"small field beside a large one", "r.json", []byte(`{"big":[90000.5],"small":[0.01]}`), []byte(`{"big":[90000.5],"small":[0.02]}`), []byte(`{"big":[90001.5],"small":[0.02]}`), Differs, "small is off", NeedsNoise},
