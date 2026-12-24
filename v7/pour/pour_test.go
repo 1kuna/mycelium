@@ -2365,7 +2365,7 @@ func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
 		s := w.snapshot()
 		s.Machines[0].Sample.FreeCPUs, s.Machines[0].Sample.OutsideCPUs = 7, c.outside
 		ram := &s.Machines[0].Sample.Pools[0]
-		ram.FreeBytes, ram.AwayBytes, ram.BackRate = 40*gb, uint64(c.away)*gb, c.back*gb
+		ram.FreeBytes, ram.AwayBytes, ram.BackRate = 40*gb, uint64(c.away)*gb, c.back*(1<<30)
 		if pl := New().Plan(s); len(pl.Starts) != c.starts {
 			t.Errorf("%s, %s: %d started, want %d: %+v", c.name, c.class, len(pl.Starts), c.starts, pl.Reasons)
 		}

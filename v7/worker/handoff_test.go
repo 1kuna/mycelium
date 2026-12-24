@@ -1326,13 +1326,13 @@ func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
 
 func TestConcurrentReservations(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
-		// The first tree holds a GiB even without a measured footprint.
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		// The first tree holds two GiB even without a measured footprint.
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Expected["ram"] = 2 << 30 })}})
 		h.cycle()
 		synctest.Wait()
 		second := contract.AttemptRef{Job: "other", Attempt: 1}
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3<<30 - 1 })
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3 << 30 })
 			h.w.observe(h.ctx, false)
 			r.Directives = []contract.Directive{start(second)}
 		}

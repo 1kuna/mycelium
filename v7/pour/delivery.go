@@ -115,7 +115,7 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	for name, e := range expected {
 		pl := m.pools[name]
 		if pl != nil && name == "ram" {
-			if !pl.Holds(clamp(e)) {
+			if !pl.Holds(clamp(e), clamp(e)) {
 				return false
 			}
 			continue

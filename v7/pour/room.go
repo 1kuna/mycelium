@@ -418,7 +418,7 @@ func (m *machine) offers(r *route, g gone) int64 {
 func (m *machine) holdsRAM(r *route) bool {
 	ram := *m.pools["ram"]
 	ram.Free -= r.ram
-	return ram.Holds(r.ram)
+	return ram.Holds(r.ram, r.ram)
 }
 
 // rests is how many cores j may take for idle: those that other programs

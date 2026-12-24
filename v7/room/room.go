@@ -52,9 +52,11 @@ func (p *Pool) Owed(d time.Duration) int64 {
 
 // Holds says whether a grant of need, which Free has charged already, can still
 // begin. Others may have taken a little more since it was planned, and free
-// memory always wobbles, so it goes ahead while they alone fit and what it needs
-// is there.
-func (p *Pool) Holds(need int64) bool { return p.Free+need >= 0 && p.Now >= need }
+// memory always wobbles, so it goes ahead while they leave some of its room and
+// the rest of what it needs is there.
+func (p *Pool) Holds(need, rest int64) bool {
+	return p.Free >= 0 || p.Free+need > 0 && p.Now >= rest
+}
 
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
@@ -137,6 +139,11 @@ func Pools(m *contract.MachineView, counts []Count) map[string]*Pool {
 
 // Left is Pools for work counted at now.
 func Left(m *contract.MachineView, now time.Time) map[string]*Pool {
+	pools, _ := left(m, now)
+	return pools
+}
+
+func left(m *contract.MachineView, now time.Time) (map[string]*Pool, []Count) {
 	readings := map[contract.AttemptRef]*contract.AttemptReading{}
 	for i := range m.Sample.Attempts {
 		readings[m.Sample.Attempts[i].Ref] = &m.Sample.Attempts[i]
@@ -145,7 +152,7 @@ func Left(m *contract.MachineView, now time.Time) map[string]*Pool {
 	for i := range m.Running {
 		counts[i] = Of(&m.Running[i], readings[m.Running[i].Ref], now)
 	}
-	return Pools(m, counts)
+	return Pools(m, counts), counts
 }
 
 // Crowds says whether a launch on devices, which m.Running has too, joins
@@ -165,20 +172,20 @@ func Crowds(m *contract.MachineView, devices []string) bool {
 // Refuses says why the launch of a on devices, which m.Running has too, can't
 // go ahead now, or "". An OS warning only holds back new grants.
 func Refuses(m *contract.MachineView, a contract.AttemptRef, guestRAM string, devices []string, now time.Time) string {
-	need := int64(0)
+	pools, counts := left(m, now)
+	need, rest := int64(0), int64(0)
 	for i := range m.Running {
-		if m.Running[i].Ref == a {
-			need = clamp(m.Running[i].Expected["ram"])
+		if m.Running[i].Ref == a { // its supervisor may be there already
+			need, rest = counts[i].Need["ram"], counts[i].held["ram"]
 		}
 	}
-	pools := Left(m, now)
 	ram := pools["ram"]
 	switch {
 	case ram == nil:
 		return "the worker has no host RAM reading"
 	case slices.ContainsFunc(m.Sample.Pools, contract.Pool.AtAdmissionReserve):
 		return "available RAM is at or below the launch reserve"
-	case !ram.Holds(need):
+	case !ram.Holds(need, rest):
 		return "host RAM reservations no longer fit above the launch reserve"
 	case Crowds(m, devices) && ram.AtOnce() < 0:
 		return "shared CUDA reservations exceed immediately available RAM"
