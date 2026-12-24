@@ -36,6 +36,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		if heard, err = v.audit(own, busy); err != nil {
 			return Ending{Why: "here: what it does can't be followed: " + err.Error()}
 		}
+		defer heard.end()
 	}
 	// settled is whether all it did until now needed no more than a guest.
 	settled := func() bool {

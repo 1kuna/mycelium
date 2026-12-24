@@ -189,6 +189,13 @@ type Home interface {
 	Listens(port string) (bool, error)      // whether anyone at home does, on "tcp 80" for instance
 }
 
+// Aside reports whether p is in a folder that programs keep only for themselves
+// and that changes no result: what Python has compiled, and Go's counts of its
+// own use.
+func Aside(p string) bool {
+	return strings.Contains(p+"/", "/__pycache__/") || strings.Contains(p+"/", "/go/telemetry/")
+}
+
 // Listens reports whether some program on this machine listens where port says,
 // as in "tcp 5432".
 func Listens(port string) (bool, error) {

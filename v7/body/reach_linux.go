@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -60,6 +61,9 @@ func (v *View) outside(up string, own []string) (string, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if e.IsDir() && Aside(q) {
+			return filepath.SkipDir
 		}
 		if e.IsDir() {
 			if q == "/" || slices.ContainsFunc(own, func(o string) bool { return Under(o, q) }) {
@@ -507,7 +511,8 @@ type calls struct {
 	v    *View
 	fd   int
 	own  []string
-	busy *os.File   // when the freezer last called the kernel from inside the job
+	busy *os.File // when the freezer last called the kernel from inside the job
+	over atomic.Bool
 	mu   sync.Mutex // one question at a time
 	told chan error // everything until the last question was heard, or why not
 }
@@ -584,6 +589,14 @@ func (v *View) audit(own []string, busy *os.File) (*calls, error) {
 	return c, nil
 }
 
+// end lets another job be heard on this kernel.
+func (c *calls) end() {
+	c.over.Store(true)
+	st := make([]byte, 40)
+	binary.NativeEndian.PutUint32(st, unix.AUDIT_STATUS_PID)
+	_ = unix.Sendto(c.fd, message(unix.AUDIT_SET, 0, st), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
+}
+
 // heard returns once all that the job did until now has been looked at.
 func (c *calls) heard() error {
 	if c == nil {
@@ -616,6 +629,10 @@ func (c *calls) listen() {
 	open := map[string]*event{}
 	for {
 		n, _, err := unix.Recvfrom(c.fd, b, 0)
+		if c.over.Load() {
+			unix.Close(c.fd)
+			return
+		}
 		if err == unix.EINTR || err == nil && n < 16 {
 			continue
 		}

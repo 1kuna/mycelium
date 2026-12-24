@@ -145,9 +145,10 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 	defer uc.Close()
 	_, udp, _ := net.SplitHostPort(uc.LocalAddr().String())
 	for script, reaches := range map[string]string{
-		"cat " + home + "/there; echo x >f; mkdir d; mv f d; rm -r d": "",
-		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":     "",
-		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":      "",
+		"cat " + home + "/there; echo x >f; mkdir d; mv f d; rm -r d":            "",
+		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":                "",
+		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":                 "",
+		"mkdir " + home + "/__pycache__; echo x >" + home + "/__pycache__/a.pyc": "",
 		"echo x >/tmp/left":                                           "/tmp/left",
 		"mkdir " + home + "/new":                                      home + "/new",
 		"echo y >>" + home + "/there":                                 home + "/there",

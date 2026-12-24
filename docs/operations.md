@@ -672,7 +672,8 @@ any others.
   machine, without counting a failure, and later jobs that run the same program
   go straight to one. `myce status` says why. A guest notices when a job:
   - opens a file that isn't lent, or a socket, pipe or device;
-  - leaves a change outside its own folders, or was told something about the
+  - leaves a change outside its own folders (Python's `__pycache__` and Go's
+    usage counters aside, which change no result), or was told something about the
     donor's files that changed before it ended;
   - sends anything beyond its own machine, looks up a name, or is refused by a
     port of its own where a program listens on the donor;
