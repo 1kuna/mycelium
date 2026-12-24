@@ -1295,13 +1295,21 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 	for name, c := range map[string]struct {
 		ran             time.Duration
 		priority, class string
-		saves, gives    bool
+		move            string // how it could go on elsewhere
+		saved           bool
+		saves           time.Duration // what a job like it took to save
+		gives           bool
 	}{
-		"just begun":          {ran: time.Hour, gives: true},
-		"an hour from done":   {ran: 4 * time.Hour},
-		"but it has saved":    {ran: 4 * time.Hour, saves: true, gives: true},
-		"but for urgent work": {ran: 4 * time.Hour, priority: "urgent", gives: true},
-		"but for production":  {ran: 4 * time.Hour, class: "production", gives: true},
+		"just begun":                           {ran: time.Hour, gives: true},
+		"an hour from done":                    {ran: 4 * time.Hour},
+		"and has yet to show that it saves":    {ran: 4 * time.Hour, move: contract.MoveSaves},
+		"but it has saved":                     {ran: 4 * time.Hour, move: contract.MoveSaves, saved: true, gives: true},
+		"but a job like it has":                {ran: 4 * time.Hour, move: contract.MoveSaves, saves: time.Second, gives: true},
+		"ten minutes from done":                {ran: 290 * time.Minute},
+		"but it can be frozen in time":         {ran: 290 * time.Minute, move: contract.MoveProgram, gives: true},
+		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
+		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
+		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
 	} {
 		w := newWorld(box("a", 8, 16, "linux"))
 		add := func(j *truth) {
@@ -1310,10 +1318,17 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 			w.submit(j)
 		}
 		low := work("low", 5*time.Hour, 8, 12, "linux")
-		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.saves
+		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.move == contract.MoveSaves
 		add(low)
+		if c.saves > 0 {
+			k := w.key(low, 0, "a")
+			e := w.seen[k]
+			e.SaveTime = c.saves
+			w.seen[k] = e
+		}
 		w.step(t, c.ran)
-		if low.on.Resumable = c.saves; c.saves {
+		low.on.Resumable, low.on.CanMove = c.move != "", c.move // as the queue tells it
+		if low.on.LastSave = (time.Time{}); c.saved {
 			low.on.LastSave = w.now.Add(-time.Minute)
 		}
 		next := work("next", time.Minute, 8, 12, "linux")

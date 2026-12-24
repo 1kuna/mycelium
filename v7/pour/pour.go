@@ -336,6 +336,8 @@ func (p *pass) grace(a *contract.RunningAttempt, j *job) time.Duration {
 	switch {
 	case j != nil && j.v.ReplicaDrain > 0:
 		return j.v.ReplicaDrain + allowance
+	case a.CanMove == contract.MoveProgram:
+		return contract.FirstSaveGrace // it saves its memory now, whatever an earlier save took
 	case !a.Resumable:
 		return allowance
 	}
