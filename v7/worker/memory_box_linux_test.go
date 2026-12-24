@@ -182,7 +182,7 @@ func TestMemoryBox(t *testing.T) {
 		{"a job of known size takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "known", ""},
 		{"one of known size grows", grower{1, 200, contract.MemoryDeclared, []any{"grow", 200, 1, 1, 4096}}, "", ""},
 		{"files on disk", grower{1, 300, contract.MemoryDeclared, []any{"files", 0, 800, 8}}, "", "none"},
-		{"files in /dev/shm", grower{1, 200, contract.MemoryMedian, []any{"files", 1, 4000, 1}}, "", "model known small"}, // until #4001: they outlive their job, so the memory is gone
+		{"files in /dev/shm", grower{1, 200, contract.MemoryMedian, []any{"files", 1, 4000, 1}}, "", ""}, // they go with their job
 	} {
 		t.Run(strings.ReplaceAll(c.name, "/", ""), func(t *testing.T) {
 			h := makeHarness(t)
