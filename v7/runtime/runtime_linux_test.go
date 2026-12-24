@@ -755,6 +755,86 @@ func TestBwrapConfinement(t *testing.T) {
 	}
 }
 
+// A job and its sidecars share one /dev/shm. Nobody else sees it, so its files
+// end with them. A plain job's is as large as the machine's.
+func TestBwrapJobHasItsOwnShm(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &fs); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := os.CreateTemp("/dev/shm", "shm-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	defer os.Remove(theirs.Name())
+	mine := theirs.Name() + "-job"
+	exe, _ := os.Executable()
+	host := linuxHost{enforcer: "bwrap", tool: sandboxMode().tool}
+	if host.ownShm(&plan{}) == nil {
+		t.Skip("this bubblewrap cannot give a plain job a /dev/shm as large as the machine's")
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, host })
+	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
+		var logs logBuf
+		s := spec(t, `until [ -s `+mine+` ]; do sleep 0.05; done; cat `+mine+`; ls -d `+theirs.Name()+` 2>/dev/null; echo $(($(stat -fc '%b * %S' /dev/shm)))`)
+		s.Isolation, s.Logs = isolation, &logs
+		s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "echo from-sidecar >" + mine + "; sleep 60"}}}
+		p := start(t, r, s)
+		exit := waitExitOf(t, p)
+		out := strings.Fields(logs.String())
+		if exit.Code != 0 || len(out) != 2 || out[0] != "from-sidecar" {
+			t.Fatalf("%s: %+v, output %q", isolation, exit, out)
+		}
+		if size, _ := strconv.ParseUint(out[1], 10, 64); isolation == "unsandboxed" && size < fs.Blocks*uint64(fs.Bsize) {
+			t.Errorf("%s: %d bytes of room, the machine's has %d", isolation, size, fs.Blocks*uint64(fs.Bsize))
+		}
+		if _, err := os.Stat(mine); !os.IsNotExist(err) {
+			os.Remove(mine)
+			t.Errorf("%s: the job's file is in the machine's /dev/shm: %v", isolation, err)
+		}
+	}
+}
+
+// Where a job can't have its own /dev/shm it runs in the machine's, as it
+// would without bubblewrap: an older one refuses it, or the job's folder is there.
+func TestPlainJobFallsBackToTheMachinesShm(t *testing.T) {
+	tool := sandboxMode().tool
+	if tool == "" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	old := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(old, []byte("#!/bin/sh\ncase \"$*\" in *'--tmpfs /dev/shm'*) exit 1;; esac\nexec "+tool+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	there, err := os.MkdirTemp("/dev/shm", "shm-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(there)
+	exe, _ := os.Executable()
+	for name, c := range map[string]struct{ tool, root string }{"older bubblewrap": {old, t.TempDir()}, "folder in /dev/shm": {tool, filepath.Join(there, "attempt")}} {
+		if err := os.MkdirAll(c.root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := &Runner{}
+		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: c.tool} })
+		left := filepath.Join(there, "left")
+		s := specIn(t, c.root, "echo x >"+left)
+		s.Isolation = "unsandboxed"
+		if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+			t.Errorf("%s: %+v", name, exit)
+		}
+		if err := os.Remove(left); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // A slice already resolved to a cgroup path stays a path, even when the
 // unit it names ends in .service (seen live: every launch refused).
 func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {

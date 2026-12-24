@@ -118,6 +118,14 @@ Every launch refusal and build stop in the worker log, and each new wait for
 room in the queue log, records the memory reading and the room calculated
 from it.
 
+The worker reads memory every 200 ms while jobs run. When RAM goes faster than
+that allows, the next reading comes once half of what is free would be gone. The
+kernel can still be first, for one, when many threads take memory at once.
+
+A job's footprint counts what it wrote to `/dev/shm`, which is
+[its own](../native-isolation.md#shared-memory) and ends with it. Files in
+another tmpfs count too, but stay until someone deletes them.
+
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
 then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)

@@ -4,6 +4,7 @@ any TestIndexedCheckinLoad a deliberate load measurement
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing
+linux TestMemoryBox a container of its own that it may fill
 linux TestAMergedTreeInTheCacheIsNotUsed a disk that takes two names for one file
 linux TestAnOutputHasItsExactName a disk that takes two names for one file
 linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file

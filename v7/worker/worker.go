@@ -218,18 +218,22 @@ type worker struct {
 	// memoryRead is held from a memory reading to its application. Reading
 	// consumes the pressure event, so readings apply once and in order.
 	memoryRead        sync.Mutex
-	memoryProbes      int    // a read in progress can supersede the last sample
-	memoryFailed      bool   // the last read did not produce paired evidence
-	memoryGeneration  uint64 // custody paired with the published memory sample
-	diskFailed        bool   // the last full sample failed, so the disk reading predates it
-	hostProbes        int    // full samples in progress, past or before their memory reading
-	awaitingHost      bool   // no full sample has published since this process started
-	reportFreshMemory bool   // the last check-in needs a newer memory reading
-	reportFreshHost   bool   // the last check-in went out during a full sample
-	probeGeneration   uint64 // changes invalidate a probe in flight
-	unpaired          int    // launches awaiting a measurable supervisor
-	ownerHere         bool   // at the last host reading
-	refreshRAM        bool   // send the first reading taken after a reservation refusal
+	memoryProbes      int           // a read in progress can supersede the last sample
+	ramFalling        chan struct{} // the next reading has to come before its period
+	ramFree           uint64        // free RAM in the last reading, at ramAt
+	ramAt             time.Time
+	memoryWait        time.Duration // how long the next reading can wait
+	memoryFailed      bool          // the last read did not produce paired evidence
+	memoryGeneration  uint64        // custody paired with the published memory sample
+	diskFailed        bool          // the last full sample failed, so the disk reading predates it
+	hostProbes        int           // full samples in progress, past or before their memory reading
+	awaitingHost      bool          // no full sample has published since this process started
+	reportFreshMemory bool          // the last check-in needs a newer memory reading
+	reportFreshHost   bool          // the last check-in went out during a full sample
+	probeGeneration   uint64        // changes invalidate a probe in flight
+	unpaired          int           // launches awaiting a measurable supervisor
+	ownerHere         bool          // at the last host reading
+	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -279,6 +283,8 @@ func newWorker(cfg Config) (*worker, error) {
 		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
+		ramFalling:  make(chan struct{}, 1),
+		memoryWait:  contract.MemoryPeriod,
 		diskWake:    make(chan struct{}, 1),
 		repairWake:  make(chan struct{}, 1),
 		logWake:     make(chan struct{}, 1),
@@ -575,8 +581,8 @@ func (w *worker) requestSample() {
 //
 // Full samples run beside the loop, one at a time, so memory readings go on
 // while one is blocked. While a tree runs, a memory-only sample every
-// MemoryPeriod supplies the high-water marks and the readings for the
-// immediate RAM stop.
+// MemoryPeriod, or sooner while RAM is going fast, supplies the high-water
+// marks and the readings for the immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context) {
 	full, tick := true, false
 	var running chan struct{} // closes when the full sample in progress ends
@@ -603,14 +609,15 @@ func (w *worker) sampleLoop(ctx context.Context) {
 		if running == nil && !asleep {
 			wait -= w.clock.Now().Sub(sampled)
 		}
-		if w.watchingMemory() {
-			wait = min(wait, contract.MemoryPeriod)
+		if until, watching := w.nextMemory(); watching {
+			wait = min(wait, until)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.sampleWake:
 			full = true
+		case <-w.ramFalling: // seen by a full sample while the loop waited
 		case <-running:
 			running, sampled = nil, w.clock.Now()
 		case <-w.clock.After(wait):
@@ -635,16 +642,39 @@ func (w *worker) sampleHost(ctx context.Context) {
 	}
 }
 
-// watchingMemory reports whether any attempt still has a live tree.
-func (w *worker) watchingMemory() bool {
+// nextMemory is how long the next memory reading can wait, and whether one is
+// due at all, which is while any attempt still has a live tree.
+func (w *worker) nextMemory() (time.Duration, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, a := range w.attempts {
 		if a.live() {
-			return true
+			return w.memoryWait, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// watchFreeRAM brings the next memory reading forward while RAM is going fast.
+// At the rate since the last reading it comes when half of what is free is
+// gone. The kernel kills whom it likes once all of it is, and one core can
+// fill several GiB within a MemoryPeriod. The caller holds w.mu.
+func (w *worker) watchFreeRAM(s contract.Sample) {
+	i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
+	if i < 0 {
+		return
+	}
+	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
+	if free < w.ramFree && took > 0 {
+		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
+	}
+	w.ramFree, w.ramAt = free, s.At
+	if w.memoryWait < contract.MemoryPeriod {
+		select {
+		case w.ramFalling <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // startError is nil for a worker told to stop before it had started.
@@ -1508,6 +1538,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	w.memoryProbes++
+	w.memoryWait = contract.MemoryPeriod // sooner only if this reading says so, not if it fails
 	if full {
 		w.hostProbes++
 	}
@@ -1663,6 +1694,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
+	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
 	if w.memoryRule(s) {
