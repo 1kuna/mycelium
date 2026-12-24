@@ -821,6 +821,48 @@ func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
 	}
 }
 
+// Many jobs that can move at once each go where they are done sooner, and none
+// is sent back to a machine it left, although places open all the time.
+func TestMovableWorkIsNotShuffled(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(2) {
+		r := rand.New(rand.NewPCG(seed, 5))
+		w := newWorld(box("a", 8, 64, "linux"), box("b", 12, 64, "linux"), box("c", 10, 32, "linux"))
+		w.speed["b"], w.speed["c"] = 1.5, 3
+		for i := range 40 {
+			j := work(fmt.Sprintf("j%02d", i), time.Duration(5+r.IntN(115))*time.Minute, float64(1+r.IntN(4)), uint64(1+r.IntN(6)), "linux")
+			j.v.Resumable = true // stopped, it carries on where it was
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			off := 0.7 + 0.6*r.Float64()
+			for _, m := range w.machines {
+				took := time.Duration(float64(j.run[0]) / w.fast(m.ID) * off)
+				w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: took, Spread: took / 10, Success: 1, Samples: 9, Cores: j.cores, SaveTime: contract.Unknown, FetchRate: 60e6}
+			}
+			w.submit(j)
+		}
+		left, moves := map[string][]string{}, 0
+		for w.busy() {
+			on := map[string]string{}
+			for id, j := range w.jobs {
+				if j.on != nil {
+					j.on.CanMove, on[id] = contract.MoveProgram, j.on.Machine
+				}
+			}
+			for _, x := range w.step(t, 10*time.Second).Stops {
+				if id := x.Ref.Job; x.Cause == contract.StopMove {
+					moves++
+					if left[id] = append(left[id], on[id]); slices.Contains(left[id], x.To) {
+						t.Errorf("seed %d: %s was on %v and goes to %s", seed, id, left[id], x.To)
+					}
+				}
+			}
+		}
+		if moves == 0 {
+			t.Errorf("seed %d: nothing moved", seed)
+		}
+	}
+}
+
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
@@ -1288,24 +1330,54 @@ func TestLessThanStatedIsALastResort(t *testing.T) {
 	}
 }
 
-// Low work gives way at once, but work that starts over does so once: sent
-// back by every arrival, it would never finish.
-func TestLowWorkStartsOverOnce(t *testing.T) {
+// Low work that would start over gives way only when the job that waits gains
+// more than it loses. Urgent work and production never wait for it.
+func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 	t.Parallel()
-	for attempt, gives := range map[int]bool{1: true, 2: false} {
+	for name, c := range map[string]struct {
+		ran             time.Duration
+		priority, class string
+		move            string // how it could go on elsewhere
+		saved           bool
+		saves           time.Duration // what a job like it took to save
+		gives           bool
+	}{
+		"just begun":                           {ran: time.Hour, gives: true},
+		"an hour from done":                    {ran: 4 * time.Hour},
+		"and has yet to show that it saves":    {ran: 4 * time.Hour, move: contract.MoveSaves},
+		"but it has saved":                     {ran: 4 * time.Hour, move: contract.MoveSaves, saved: true, gives: true},
+		"but a job like it has":                {ran: 4 * time.Hour, move: contract.MoveSaves, saves: time.Second, gives: true},
+		"ten minutes from done":                {ran: 290 * time.Minute},
+		"but it can be frozen in time":         {ran: 290 * time.Minute, move: contract.MoveProgram, gives: true},
+		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
+		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
+		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
+	} {
 		w := newWorld(box("a", 8, 16, "linux"))
-		low, next := work("low", 5*time.Hour, 8, 12, "linux"), work("next", time.Hour, 8, 12, "linux")
-		low.v.Priority, low.v.Preemptible = "low", true
-		for _, j := range []*truth{low, next} {
+		add := func(j *truth) {
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
 			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: j.run[0], Spread: time.Minute, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown}
+			w.submit(j)
 		}
-		w.submit(low)
-		w.step(t, 4*time.Hour)
-		low.on.Ref.Attempt = attempt
-		w.submit(next)
-		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != gives {
-			t.Errorf("attempt %d, an hour from done: %d stops, want it to give way %t", attempt, len(pl.Stops), gives)
+		low := work("low", 5*time.Hour, 8, 12, "linux")
+		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.move == contract.MoveSaves
+		add(low)
+		if c.saves > 0 {
+			k := w.key(low, 0, "a")
+			e := w.seen[k]
+			e.SaveTime = c.saves
+			w.seen[k] = e
+		}
+		w.step(t, c.ran)
+		low.on.Resumable, low.on.CanMove = c.move != "", c.move // as the queue tells it
+		if low.on.LastSave = (time.Time{}); c.saved {
+			low.on.LastSave = w.now.Add(-time.Minute)
+		}
+		next := work("next", time.Minute, 8, 12, "linux")
+		next.v.Priority, next.v.Class = cmp.Or(c.priority, next.v.Priority), cmp.Or(c.class, next.v.Class)
+		add(next)
+		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != c.gives {
+			t.Errorf("%s: %d stops, want it to give way %t", name, len(pl.Stops), c.gives)
 		}
 	}
 }
@@ -2736,6 +2808,7 @@ func TestNoRoomIsHeldForWorkWithoutAGPUServer(t *testing.T) {
 				j := work(id, time.Hour, 1, need, "linux")
 				j.v.Class, j.v.Variants[0].FirstRunHost = class, need*gb
 				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{need * gb, 0}
+				w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
 				return j
 			}
 			big, low := job("big", tc.class, 90), job("low", "experiment", 60)

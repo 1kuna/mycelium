@@ -269,9 +269,9 @@ func (h *hold) owes(j *job) bool {
 }
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
-// starts as soon as it can, and low work only borrows what nothing else
-// wants. But low work that starts over does so once: if every arrival could
-// send it back again it would never finish, and all of its time is lost.
+// starts as soon as it can, and low work whose progress can be kept makes way
+// for anything. Low work that would start over is weighed like any other:
+// near its end, waiting for it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
@@ -279,7 +279,7 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Ref.Attempt <= 1 || h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
+	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && p.keeps(h)
 }
 
 func (p *pass) limit(v *contract.JobView) string {
@@ -684,7 +684,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			o.cost += l.cost
 			o.tier = min(o.tier, l.h.tier)
 			if l.h.a != nil {
-				hold = max(hold, p.grace(l.h.a, l.h.j)+r.m.v.Allowance)
+				leaves := p.grace(l.h.a, l.h.j)
+				if l.h.a.CanMove == contract.MoveProgram { // its grace is far more than it takes
+					leaves = freezing(l.h)
+				}
+				hold = max(hold, leaves+r.m.v.Allowance)
 			}
 		}
 		o.finish = hold + r.finish(nil, removed)
@@ -808,50 +812,62 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	return l, true
 }
 
-// loss is the work a stop throws away, or the time saving it takes.
+// loss is the work a stop throws away, or the time keeping it takes.
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
-	if h.a.Launching || h.j != nil && h.j.v.Replica { // an engine has no progress to lose, only its load
+	switch {
+	case h.a.Launching || h.j != nil && h.j.v.Replica: // an engine has no progress to lose, only its load
 		return p.typical.beat
+	case h.a.CanMove == contract.MoveProgram:
+		return min(ran, freezing(h))
+	case !p.keeps(h):
+		return ran
 	}
-	if h.a.CanMove != "" || h.a.Resumable {
-		if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
-			return min(ran, save)
-		}
-		if h.a.CanMove == "" && h.a.LastSave.IsZero() {
-			return ran // it has never shown that it can save
-		}
-		return min(ran, p.typical.beat)
+	if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
+		return min(ran, save)
 	}
-	return ran
+	return min(ran, p.typical.beat)
+}
+
+// keeps says whether h carries on after a stop where it was. A program that
+// can be frozen does from its first moment. One that saves by itself has to
+// have shown it: it, or a job like it, has saved before.
+func (p *pass) keeps(h *hold) bool {
+	return h.a.CanMove == contract.MoveProgram || h.a.Resumable && (!h.a.LastSave.IsZero() || p.saving(h.j, h.a.Machine) != contract.Unknown)
 }
 
 // there is how long h would still take if it moved: stopping, getting ready
 // again, and the part of the work it does not take along. Work that has
 // outlasted its history here would outlast it there too.
 func (p *pass) there(h *hold, to choice) time.Duration {
-	kept, whole := max(0, p.now.Sub(h.start))-p.loss(h), max(1, h.end.Sub(h.start))
+	lost, leave := p.loss(h), p.grace(h.a, h.j)
+	if h.a.CanMove == contract.MoveProgram {
+		lost, leave = 0, carrying(h, to)
+	}
+	kept, whole := max(0, p.now.Sub(h.start))-lost, max(1, h.end.Sub(h.start))
 	left := 1 - min(1, float64(kept)/float64(whole))
 	longer := max(1, float64(whole)/float64(max(1, h.r.run)))
-	leave := p.grace(h.a, h.j)
-	if h.a.CanMove == contract.MoveProgram {
-		leave = carrying(h, to)
-	}
 	return leave + to.r.ready + time.Duration(min(left*longer*float64(to.finish-to.r.ready), float64(contract.Unknown)/4))
 }
 
-// carrying is how long a frozen program is on its way: freezing and thawing
-// it, packing its memory, and sending that to the file store and on. The
-// first two were measured between a Mac and a Linux machine and hardly
-// depend on either; the links are measured per machine. A link nothing has
-// crossed yet has no price, so nothing is sent over it.
+// freezing is how long a program stands still to be put away and brought back:
+// freezing and thawing it, and packing its memory. Both were measured between
+// a Mac and a Linux machine and hardly depend on either.
+func freezing(h *hold) time.Duration {
+	return 4*time.Second + time.Duration(float64(max(0, h.need["ram"]))/(1<<30)*3*float64(time.Second))
+}
+
+// carrying is how long a frozen program is on its way: freezing it, and
+// sending its memory to the file store and on. The links are measured per
+// machine. A link nothing has crossed yet has no price, so nothing is sent
+// over it.
 func carrying(h *hold, to choice) time.Duration {
 	size := float64(max(0, h.need["ram"]))
 	from, there := h.r.est.FetchRate, to.r.est.FetchRate
 	if from <= 0 || there <= 0 {
 		return contract.Unknown / 4
 	}
-	return 4*time.Second + time.Duration((size/(1<<30)*3+size/from+size/there)*float64(time.Second))
+	return freezing(h) + time.Duration((size/from+size/there)*float64(time.Second))
 }
 
 // elsewhere is the best place other than its own cards for h to run now.
