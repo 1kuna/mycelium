@@ -174,15 +174,67 @@ func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 	}
 }
 
-func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
+// A GPU job once waited 50 minutes on a machine other jobs kept busy (#4037).
+// Its build began only in the moments a whole core was idle, then stopped for
+// another build that couldn't begin either, while its status said "being built".
+func TestBuildsBeginOnABusyMachine(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, smallGPU)
+	f.planner = "pour"
+	f.restart()
+	m := f.machine("small-gpu-a")
+	m.ownerCPUs = float64(m.k.cpus)
+	m.checkin()
+	low, first := gpuLock("low priority")
+	low.JobPriority, low.Preemptible = "low", true
+	a := f.submit(low)
+	says := func(id, want string) {
+		t.Helper()
+		if h := f.job(id).Hold; h == nil || h.Kind != contract.ReasonPreparing || h.Detail != want {
+			t.Fatalf("status says %+v, want %q", h, want)
+		}
+	}
+	f.step()
+	if m.reply.Recipe == nil || m.reply.Recipe.Key != first {
+		t.Fatalf("no build offered on a busy machine: %+v", f.job(a.ID).Hold)
+	}
+	says(a.ID, "its environment is next to be built")
+	m.environments = map[string]contract.EnvironmentPreparation{first: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
+	m.checkin()
+	f.tick()
+	says(a.ID, "its environment is being built")
+
+	normal, _ := gpuLock("normal priority")
+	normal.Environment.Files["uv.lock"] = []byte("version = 1\n# another\n")
+	f.submit(normal)
+	f.step()
+	if r := m.reply; r.PrepareInstead != "" || len(r.ReleasePreparations) != 0 || r.Recipe == nil || r.Recipe.Key == first {
+		t.Fatalf("the second build should begin beside the first: stops %q, releases %v, offers %+v", r.PrepareInstead, r.ReleasePreparations, r.Recipe)
+	}
+	m.environments[first] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "waiting for more RAM for the environment build",
+		RetryRAM: &contract.BuildRAMWait{At: f.clock.Now(), Room: 1 << 60}}
+	m.checkin()
+	f.tick()
+	says(a.ID, "its environment is not being built: waiting for more RAM for the environment build")
+}
+
+func TestProductionPreparationTakesLowerClassPermit(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
-	experiment, lower := gpuLock("experiment build")
-	f.submit(experiment)
-	f.step()
-	m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
-	m.ownerCPUs = float64(m.k.cpus)
+	m.environments = map[string]contract.EnvironmentPreparation{}
+	for i := range 2 { // as many as the machine allows
+		s, _ := gpuLock("experiment build")
+		if i > 0 {
+			s.Environment.Files["uv.lock"] = []byte("version = 1\n# second\n")
+		}
+		f.submit(s)
+		f.step()
+		if m.reply.Recipe == nil {
+			t.Fatalf("build %d was not offered", i)
+		}
+		m.environments[m.reply.Recipe.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+	}
 	m.checkin()
 	production, _ := gpuLock("production build")
 	production.Class = "production"
@@ -194,18 +246,14 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	higher := variants[0].Environment.Key
 	f.submit(production)
 	f.step()
-	if m.reply.PrepareKey != higher || m.reply.PrepareInstead != lower || m.reply.Recipe != nil {
-		t.Fatalf("worker should yield %q for %q with no free CPU, got key %q and recipe %v", lower, higher, m.reply.PrepareKey, m.reply.Recipe)
+	lower := m.reply.PrepareInstead
+	if m.reply.PrepareKey != higher || m.environments[lower].State != contract.EnvironmentBuilding || m.reply.Recipe != nil {
+		t.Fatalf("an experiment should give its permit to %q, got key %q instead of %q and recipe %v", higher, m.reply.PrepareKey, lower, m.reply.Recipe)
 	}
-	m.environments = nil
-	if r := m.checkin(); r.Recipe != nil {
-		t.Fatal("the freed slot admitted a build with no free CPU")
+	delete(m.environments, lower)
+	if r := m.checkin(); r.Recipe == nil || r.Recipe.Key != higher {
+		t.Fatalf("the freed permit went to %+v", r.Recipe)
 	}
-	m.ownerCPUs = 0
-	m.checkin()
-	f.until("offer production preparation once resources return", func() bool {
-		return m.reply.Recipe != nil && m.reply.Recipe.Key == higher
-	})
 }
 
 func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {

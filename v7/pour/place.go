@@ -1051,7 +1051,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, "its environment is being built"), best
+		return p.reason(contract.ReasonPreparing, m.v.ID, &at, p.preparing(j, best.r)), best
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {

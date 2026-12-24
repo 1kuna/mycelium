@@ -736,9 +736,13 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 
 ### Limit concurrent worker setup
 
-Workers size the setup window from sampled spare CPU cores, within the CPU
-slice of an interactive host. RAM pressure or no headroom on the attempt
-volume shrinks the automatic window. Each launch still needs room on the
+A worker sets up at most one launch or environment for each of its CPU cores,
+busy or not, within the CPU slice of an interactive host. RAM pressure or no
+headroom on the attempt volume shrinks this automatic window. A launch still
+needs the cores its job uses. An environment build needs no idle core: it
+shares the processors at the priority of the job it is for. So a waiting job's
+environment is built while other jobs keep the machine busy, and `myce status`
+says whether it is being built, is next, or what it waits for. Each launch still needs room on the
 volumes it uses. Setup already admitted can finish, and canceled installers
 hold their permits until the stop returns and process-tree exit is confirmed.
 Outstanding grants, staging, foreground installs and prewarm share the

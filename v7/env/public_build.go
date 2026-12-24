@@ -36,7 +36,9 @@ type plannedWheel struct {
 	wheel    directWheel
 }
 
-func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
+// parseWheelPlan reads uv's plan. Partial leaves out each package that has no
+// wheel instead of refusing the plan.
+func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 	noWheel := fmt.Errorf("%w: every distribution must have a verified wheel", contract.ErrPublicEnvironment)
 	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
 	var raw struct {
@@ -48,6 +50,9 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	}
 	if err := toml.Unmarshal(data, &raw); err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
 		return wheelPlan{}, badPlan
+	}
+	if partial {
+		raw.Packages = slices.DeleteFunc(raw.Packages, func(pkg map[string]any) bool { return len(wheelCandidates(pkg)) == 0 })
 	}
 	plan := wheelPlan{packages: raw.Packages, owners: make(map[string]string)}
 	for _, pkg := range raw.Packages {
@@ -495,7 +500,7 @@ func readWheelPlan(stage string, authored bool) (wheelPlan, error) {
 	if err != nil {
 		return wheelPlan{}, err
 	}
-	return parseWheelPlan(data, authored)
+	return parseWheelPlan(data, authored, false)
 }
 
 func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ wheelPlan, err error) {

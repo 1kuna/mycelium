@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
@@ -35,6 +36,7 @@ type pinnedInstall struct {
 	logs    io.Writer
 	run     func(env map[string]string, args ...string) error
 	budget  *wheelBudget // reserves an archive, and what it unpacks to before uv gets it
+	partial bool         // leaves out packages with no wheel, which the caller installs
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -51,7 +53,7 @@ type pinnedInstall struct {
 func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pinnedInstall) (bool, error) {
 	r := in.recipe
 	raw := string(r.Files["requirements.txt"])
-	locked := in.budget != nil && len(r.Files["uv.lock"]) != 0
+	locked := (in.budget != nil || in.partial) && len(r.Files["uv.lock"]) != 0
 	if !c.keepsWheels(req) || !locked && (len(r.Files) != 1 || !registryRequirements(raw, false)) {
 		return false, nil
 	}
@@ -74,9 +76,12 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 		}
 		return direct("the pins have no wheel-only plan")
 	}
-	plan, err := readPinnedPlan(in.dir, raw)
+	plan, err := readPinnedPlan(in.dir, raw, in.partial)
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
+	}
+	if len(plan.packages) == 0 {
+		return direct("no package has a wheel")
 	}
 	wheels := cmp.Or(c.public, c.sharedWheels, c)
 	wheels.mu.Lock()
@@ -277,8 +282,12 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 
 // readPinnedPlan parses uv's plan and drops every candidate the author's
 // hashes exclude. uv compile reports hashes without enforcing them.
-func readPinnedPlan(dir, requirements string) (wheelPlan, error) {
-	plan, err := readWheelPlan(dir, false)
+func readPinnedPlan(dir, requirements string, partial bool) (wheelPlan, error) {
+	data, err := confine.ReadFile(dir, wheelPlanFile, contract.RequestBodyLimit)
+	if err != nil {
+		return wheelPlan{}, err
+	}
+	plan, err := parseWheelPlan(data, false, partial)
 	if err != nil {
 		return wheelPlan{}, err
 	}

@@ -280,7 +280,7 @@ created-by = "uv"
 name = "fixture"
 version = "1.0"
 archive = {url = %q, hashes = {sha256 = %q}}
-`, source, strings.Repeat("a", 64)), false)
+`, source, strings.Repeat("a", 64)), false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

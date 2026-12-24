@@ -147,8 +147,6 @@ func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, rep
 	case building || replaces != "":
 	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
 		return false
-	default:
-		m.idle--
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)

@@ -607,7 +607,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
-	run := func(args ...string) error {
+	run := func(environ map[string]string, args ...string) error {
 		for {
 			before := staging
 			stop := keepRoom(mounted, extend)
@@ -687,15 +687,27 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		switch path.Base(r.LockFile) {
 		case "uv.lock", "pyproject.toml":
-			err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
+			if c.keepsWheels(req) && !publicPythonRecipe(r) && publicWheelIn(r.Files["uv.lock"]) {
+				// A package with no wheel is built here, on the volume. uv
+				// keeps the others' downloads there too, and a stopped build
+				// loses them, so install those from the worker's archives.
+				if err = run(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"]); err == nil {
+					_, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
+						unsized: staging, logs: logs, run: run, partial: true})
+				}
+				if err != nil {
+					break
+				}
+			}
+			err = run(environ, "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
 		case "requirements.txt":
-			err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
+			err = run(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 			if err == nil {
 				args := []string{"pip", "sync", "--python", python}
 				if public {
 					args = append(args, "--only-binary", ":all:")
 				}
-				err = run(append(args, "requirements.txt")...)
+				err = run(environ, append(args, "requirements.txt")...)
 			}
 		}
 	}

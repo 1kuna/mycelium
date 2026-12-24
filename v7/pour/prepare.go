@@ -90,7 +90,6 @@ func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation)
 		}
 		if state.State != contract.EnvironmentBuilding {
 			if replaces == "" {
-				m.idle--
 				if !slices.Contains(m.build.active, best.missing.Key) {
 					m.build.active = append(m.build.active, best.missing.Key)
 				}
@@ -129,28 +128,64 @@ func (p *pass) prepareToo(j, first *job) {
 
 // canBuild says whether m can build r's environment beside all it is doing,
 // or in place of less urgent setup.
-func (p *pass) canBuild(j *job, r *route) bool {
+func (p *pass) canBuild(j *job, r *route) bool { return p.keepsFromBuilding(j, r) == "" }
+
+// keepsFromBuilding is why m can't build r's environment now, or "".
+func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	m, v := r.m, r.m.v
 	if p.out.Build(v.ID, r.missing.Key) != nil {
-		return true
+		return ""
 	}
 	state := v.Environments[r.missing.Key]
 	_, yields := p.out.Yields[v.ID]
 	switch {
-	case !v.Prewarm || m.block != nil || state.WaitingToRetry(p.now, v.Sample) || state.Cause.BuildRepairDetail() != "":
-		return false
+	case !v.Prewarm:
+		return "the worker can't prepare environments"
+	case m.block != nil:
+		return cmp.Or(m.block.Detail, "the machine takes no work now")
+	case state.Cause.BuildRepairDetail() != "":
+		return state.Cause.BuildRepairDetail()
+	case state.WaitingToRetry(p.now, v.Sample):
+		return cmp.Or(state.Detail, "waiting to try the build again")
 	case state.State == contract.EnvironmentBuilding:
-		return true
-	case yields || v.BuildRAM > 0 || m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
-		return false
+		return ""
+	case yields:
+		return "a job is waiting for the disk another build holds"
+	case v.BuildRAM > 0:
+		return "a stopped build has yet to exit"
+	case m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
+		return "waiting for RAM"
+	case !m.buildsBeside(r.missing.Key) && p.replaces(j, r) == "":
+		return "the machine is setting up as much as it can"
 	}
-	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
+	return ""
 }
 
-// buildsBeside says whether m has a permit and a core for one more build. A
+// preparing says how far along r's environment is.
+func (p *pass) preparing(j *job, r *route) string {
+	state := p.out.Environments[j.v.ID]
+	on := ""
+	if state.Machine != "" && state.Machine != r.m.v.ID {
+		on = " on " + state.Machine
+	}
+	switch {
+	case state.State == contract.EnvironmentBuilding && state.RegistryWait && state.Detail != "":
+		return state.Detail
+	case state.State == contract.EnvironmentBuilding:
+		return "its environment is being built" + on
+	case slices.ContainsFunc(p.out.Builds[state.Machine], func(b *contract.Build) bool { return slices.Contains(b.Jobs, j.v.ID) }):
+		return "its environment is next to be built" + on
+	case len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false):
+		return "its environment is not being built: " + r.m.disk.short(r.writes)
+	}
+	return "its environment is not being built: " + cmp.Or(p.keepsFromBuilding(j, r), state.Detail, "waiting for the machine")
+}
+
+// buildsBeside says whether m has a permit for one more build. A build shares
+// the processors, so it waits for no idle core and keeps none from a job. A
 // start never waits for a build's permit: the build yields to it.
 func (m *machine) buildsBeside(key string) bool {
-	return slices.Contains(m.build.active, key) || m.setups > len(m.build.active) && (m.idle >= 1 || len(m.build.active) == 0)
+	return slices.Contains(m.build.active, key) || m.setups > len(m.build.active)
 }
 
 // replaces is the build that must yield before r's can begin, or "" when

@@ -188,8 +188,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.sample.FreeCPUs < 1 ||
-		report.WaitingForBuildRAM(w.sample, ram) {
+	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)

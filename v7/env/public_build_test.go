@@ -69,7 +69,7 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 }
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
-	if _, err := parseWheelPlan([]byte("incomplete output"), false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
+	if _, err := parseWheelPlan([]byte("incomplete output"), false, false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("malformed tool output should allow retry: %v", err)
 	}
 	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
@@ -87,7 +87,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 		{"unhashed wheel", "archive = {url = 'https://files.pythonhosted.org/fixture.whl'}", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := parseWheelPlan([]byte(header+tt.artifact), false)
+			_, err := parseWheelPlan([]byte(header+tt.artifact), false, false)
 			if (err == nil) != tt.allowed || !tt.allowed && !errors.Is(err, contract.ErrPublicEnvironment) {
 				t.Fatalf("wheel admission: %v", err)
 			}

@@ -1332,6 +1332,26 @@ func TestBuildCoresCountAsFree(t *testing.T) {
 	}
 }
 
+// A build shares the processors, so none waits for a whole idle core. Jobs once
+// kept a machine too busy for any to begin (#4037).
+func TestBuildsBeginBesideBusyJobs(t *testing.T) {
+	h := newHarness(t)
+	entered := make(chan struct{}, 2)
+	h.w.cfg.Envs = stalledEnvs{entered: entered}
+	h.w.inventory.LogicalCPUs = 20
+	h.w.sample = contract.Sample{At: h.clock.Now(), DiskAt: h.clock.Now(), Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}},
+		Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 200 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}}
+	t.Cleanup(h.w.stopPreparations)
+	for _, key := range []string{"one", "two"} {
+		h.w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatalf("build %s never began", key)
+		}
+	}
+}
+
 func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h := newHarness(t)
 	entered := make(chan struct{}, 1)
