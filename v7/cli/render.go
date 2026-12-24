@@ -91,7 +91,7 @@ func statusLine(j contract.Job) string {
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
 	}
-	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
+	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds >= 60 && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
 	}
 	if j.Stall == nil && j.StartedAt != nil && j.WaitedSeconds > time.Since(*j.StartedAt).Seconds()/2 {
@@ -143,7 +143,7 @@ func elapsed(j contract.Job) string {
 	case j.State == contract.StateRunning && j.StartedAt != nil:
 		return "for " + span(time.Since(*j.StartedAt))
 	case j.State == contract.StateRunning && j.AssignedAt != nil:
-		return "since a worker took it " + span(time.Since(*j.AssignedAt)) + " ago"
+		return "(taken " + span(time.Since(*j.AssignedAt)) + " ago)"
 	case j.State.Terminal() && j.FinishedAt != nil:
 		took, code := "", ""
 		if j.StartedAt != nil {
@@ -162,6 +162,45 @@ func jobGuidance(j contract.Job) string {
 		return "next: " + j.FailureAction()
 	}
 	return ""
+}
+
+// projectLines counts the caller's jobs, names the ones that run, and counts
+// everyone else's.
+func projectLines(project string, jobs []contract.CompactJob) string {
+	const named = 8
+	counts, others := map[contract.JobState]int{}, 0
+	var running []string
+	for _, j := range jobs {
+		if j.Project != project {
+			others++
+			continue
+		}
+		if j.Parent != "" {
+			continue // its fan-out stands for it
+		}
+		counts[j.State]++
+		if j.State == contract.StateRunning {
+			line := clauses(" ", j.ID, j.Name) + clauses(" on ", " running", j.Machine)
+			if j.Stall != nil {
+				line = clauses(" ", j.ID, j.Name) + " " + j.Stall.String() + "; next: " + j.Stall.Action(j.ID)
+			}
+			running = append(running, line)
+		}
+	}
+	var parts []string
+	for _, state := range []contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused} {
+		if counts[state] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[state], state))
+		}
+	}
+	if len(running) > named {
+		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
+	}
+	head := project + ": " + strings.Join(parts, ", ")
+	if others > 0 {
+		head += fmt.Sprintf(". Other projects have %d jobs here (all of them: myce status --sections jobs)", others)
+	}
+	return clauses("\n", head, strings.Join(running, "\n"))
 }
 
 // machineLines names the workers' release once when they all agree.
@@ -184,38 +223,6 @@ func machineLines(machines []contract.CompactMachine) string {
 		fmt.Fprintf(&out, "%s %s\n", strings.Join(groups[text], ", "), text)
 	}
 	return out.String()
-}
-
-// heldLines says each reason once with its jobs, and keeps a long queue to
-// one screen. The jobs section has every row.
-func heldLines(rows []outcome) []string {
-	const groups, ids = 12, 5
-	jobs := map[string][]string{}
-	var order []string
-	for _, r := range rows {
-		if jobs[r.text] == nil {
-			order = append(order, r.text)
-		}
-		jobs[r.text] = append(jobs[r.text], r.id)
-	}
-	var lines []string
-	left := 0
-	for i, text := range order {
-		if i >= groups {
-			left += len(jobs[text])
-			continue
-		}
-		names := jobs[text]
-		who := strings.Join(names[:min(ids, len(names))], " ")
-		if len(names) > ids {
-			who += fmt.Sprintf(" and %d more", len(names)-ids)
-		}
-		lines = append(lines, who+" "+text)
-	}
-	if left > 0 {
-		lines = append(lines, fmt.Sprintf("%d more waiting for other reasons: myce status --sections jobs", left))
-	}
-	return lines
 }
 
 func printPortability(out io.Writer, p *contract.JobPortability) error {

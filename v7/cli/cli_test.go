@@ -819,10 +819,10 @@ bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 	out, diagnostic, code = runCLI(t, url, "", "status", "--project", "p", "--since", "24h")
 	want = `p: 4 succeeded, 3 failed, 1 stalled, 1 cancelled
 bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
-hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+wrong fit must not be used: its result was found wrong; next: run it again
 used sweep must not be used: its result was found wrong; next: run it again
 whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
-wrong fit must not be used: its result was found wrong; next: run it again
+hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)

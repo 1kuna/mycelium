@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 )
 
@@ -77,8 +78,8 @@ func TestStatusSaysASharedHoldOnce(t *testing.T) {
 	for i := range 20 {
 		rows = append(rows, outcome{fmt.Sprint("k", i), fmt.Sprint("queued. reason ", i)})
 	}
-	lines := heldLines(rows)
-	if len(lines) != 13 || lines[0] != "j0 j1 j2 j3 j4 and 35 more queued. same reason" || !strings.HasPrefix(lines[12], "9 more ") {
+	lines := groupLines(rows, 12, 5, "elsewhere")
+	if len(lines) != 13 || lines[0] != "j0 j1 j2 j3 j4 and 35 more queued. same reason" || lines[12] != "9 more: elsewhere" {
 		t.Fatalf("%q", lines)
 	}
 }
@@ -184,5 +185,26 @@ func TestAttachedFailureShowsCauseOnceAndKeepsExitCode(t *testing.T) {
 	if code != 3 || out != "" || strings.Count(diagnostic, "input was empty") != 1 ||
 		!strings.Contains(diagnostic, "next: read myce logs "+jobID) {
 		t.Fatalf("attached failure exit %d: %q %q", code, out, diagnostic)
+	}
+}
+
+// From a project's folder, plain status is about that project.
+func TestStatusStartsWithTheCallersProject(t *testing.T) {
+	t.Chdir(project(t))
+	mine := author.CheckoutProject(t.Context())
+	f, url := newFake(t)
+	hold := &contract.Hold{Kind: contract.ReasonWaitingForRoom, Reason: "waiting for room"}
+	f.status = contract.CompactStatus{Jobs: []contract.CompactJob{
+		{ID: "a1", Name: "fit", Project: mine, State: contract.StateRunning, Machine: "m1"},
+		{ID: "a2", Name: "fit", Project: mine, State: contract.StateQueued, Hold: hold},
+		{ID: "b1", Name: "secret", Project: "other", State: contract.StateQueued, Hold: hold, Next: "fix theirs"}}}
+	out, diagnostic, code := runCLI(t, url, "", "status")
+	for _, want := range []string{mine + ": 1 running, 1 queued. Other projects have 1 jobs here", "a1 fit running on m1", "a2 queued. waiting for room"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	}
+	if code != 0 || strings.Contains(out, "b1") || strings.Contains(out, "theirs") {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
 	}
 }

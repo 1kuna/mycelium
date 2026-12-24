@@ -143,6 +143,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
+step agent-usage-regressions python3 scripts/test-agent-usage.py
 step selector-regressions python3 scripts/test-gate-related.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py

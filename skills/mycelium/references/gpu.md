@@ -65,3 +65,9 @@ needs: {platform: xpu, memory_gb: 48, gpu: {shardable: true}}
 ## A card to yourself
 
 `advanced: {exclusive: device}` starts the job on a card no other attempt holds, and nothing joins it. It is the only way to hold a card whole; use it for isolated validation, not for speed. The job reply's `device_exclusive: true` and `allocated_devices` prove which cards it held alone.
+
+## Sizes to declare
+
+Size inference from the nearest measured job with comparable model, precision, context and batch size. Read `memory_attempts[].memory_peak` in `myce status OLD_JOB_ID --json` and use the real peak without padding. On a discrete GPU without a comparable measurement, omit `memory_gb` for the first run so it can use one card's reachable capacity.
+
+`needs.memory_gb` is device memory or CPU RAM. `needs.host_memory_gb` adds host RAM beside a GPU. They use the same pool on unified memory. If the workload can split across cards, declare the whole footprint with `needs.gpu.shardable: true` and split across `MYCE_GPU_COUNT`.
