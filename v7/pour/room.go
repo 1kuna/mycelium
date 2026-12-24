@@ -583,8 +583,8 @@ func (m *machine) widens(r *route, g gone) bool {
 func (m *machine) word() time.Duration    { return max(m.v.Allowance, time.Second) }
 func (m *machine) news(h *hold) time.Time { return h.begins.Add(m.word()) }
 
-// alike says whether x tells how large j may get, or how long it takes: it is
-// the same work, or ran since j began to wait.
+// alike says whether x tells how large j may get: it is the same work, or
+// ran since j began to wait.
 func alike(j *job, x *contract.UnsizedRun) bool {
 	return !x.Start.Before(j.v.Queued) || x.Work == j.v.Work
 }
@@ -707,19 +707,35 @@ func (m *machine) below(tier int, g gone) float64 {
 	return n
 }
 
-// due is how many of the cores that look idle work that r does not outrank may
-// still want while r runs. Many jobs read their data before they compute, and
-// all that began together want their cores together. So what a job leaves
-// unused is there only for work that is done in the time it has already left
-// it unused.
+// due is how many of the cores that look idle work there may still want. Many
+// jobs read their data before they compute, and all that began together want
+// their cores together. So what a job leaves unused is kept for it until work
+// like it has begun to use its cores. After that it has shown that it needs
+// few. A job known to be done sooner than a claim lasts waits only until the
+// claim is as old as that, and production takes what is unused now.
 func (m *machine) due(r *route, g gone) float64 {
+	if urgent(r.j) {
+		return 0
+	}
 	n, now := 0.0, later(m.v.Sample.At, m.asOf)
 	for _, h := range m.holds {
-		if h.tier <= r.j.tier && now.Sub(h.start) < r.stays && (g == nil || !g(h)) {
+		if h.unused > 0 && h.tier <= r.j.tier && now.Before(h.shows(r)) && (g == nil || !g(h)) {
 			n += h.unused
 		}
 	}
 	return n
+}
+
+// shows is when what h leaves unused is there for r.
+func (h *hold) shows(r *route) time.Time {
+	if h.r == nil {
+		return h.start
+	}
+	late := h.r.est.Late
+	if r.known || r.j.usual > 0 {
+		late = min(late, r.stays)
+	}
+	return h.start.Add(late)
 }
 
 // spare is how many cores are unused once the work g marks is gone.

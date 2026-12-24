@@ -221,6 +221,7 @@ type State struct {
 	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Late     map[contract.WorkKey]float64   `json:"late,omitempty"`    // the latest that work has been lately (Observation.Late), seconds
 	Forms    map[string]contract.FormResult `json:"forms,omitempty"`   // formKey -> the newest verdict
 	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"` // GPU platform -> device faults alone and shared
 	// Readers outside the estimator: the portability report's clean peaks
@@ -228,6 +229,8 @@ type State struct {
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
 	Interruptions map[string]int                 `json:"interruptions,omitempty"`
 	Folded        int64                          `json:"folded"` // observations folded so far
+
+	lates []float64 // Late's values, in order
 }
 
 func (s *State) init() {
@@ -254,6 +257,9 @@ func (s *State) init() {
 	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.Late == nil {
+		s.Late = map[contract.WorkKey]float64{}
 	}
 	if s.Forms == nil {
 		s.Forms = map[string]contract.FormResult{}
@@ -311,6 +317,7 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Late = maps.Clone(s.Late)
 		out.Forms = maps.Clone(s.Forms)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
@@ -348,6 +355,7 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 			}
 		}
 	}
+	s.orderLate()
 	if live == nil {
 		return
 	}
@@ -385,10 +393,27 @@ func build(prior *State, obs []contract.Observation, include func(*contract.Obse
 	for _, o := range sorted {
 		e.fold(o)
 	}
+	e.orderLate()
 	return e
 }
 
 type estimator struct{ *State }
+
+func (s *State) orderLate() { s.lates = slices.Sorted(maps.Values(s.Late)) }
+
+// late is how long work may leave cores unused before it needs them: what it
+// did before, or as long as nine in ten kinds of work that were late at all,
+// which is to say longer than a machine takes to notice.
+func (s *State) late(work contract.WorkKey, notice time.Duration) time.Duration {
+	if own, ok := s.Late[work]; ok {
+		return secs(own)
+	}
+	i, _ := slices.BinarySearch(s.lates, notice.Seconds())
+	if late := s.lates[i:]; len(late) > 0 {
+		return secs(late[(len(late)*9-1)/10])
+	}
+	return 0
+}
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -542,6 +567,9 @@ func (s *State) fold(o *contract.Observation) {
 		if o.SaveSeconds > 0 {
 			r.Save.add(o.SaveSeconds)
 		}
+	}
+	if accepted && o.CPUCores > 0 {
+		s.Late[o.Work] = max(o.Late.Seconds(), s.Late[o.Work]*decay)
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
@@ -766,6 +794,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if r := pick(func(r *route) bool { return r.Cores.known() }); r != nil {
 		out.Cores = r.Cores.mean()
 	}
+	out.Late = e.late(work, m.Allowance)
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}

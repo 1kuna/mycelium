@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -519,6 +520,44 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 		if job, scoped := jobOf(k); scoped && job != "live" {
 			t.Fatalf("finished job's own route kept: %q", k)
 		}
+	}
+}
+
+// Work nobody has seen may leave its cores unused for as long as nearly all
+// work does that began late at all. Work that was seen says it itself.
+func TestLateWork(t *testing.T) {
+	var series []contract.Observation
+	for k := range 200 { // most work begins at once
+		o := obs(k, "a", contract.OutcomeAccepted, time.Hour)
+		o.Work, o.Late = contract.WorkKey(fmt.Sprint("prompt", k)), time.Second
+		series = append(series, o)
+	}
+	for k := range 10 {
+		o := obs(200+k, "a", contract.OutcomeAccepted, time.Hour)
+		o.Work, o.Late = contract.WorkKey(fmt.Sprint("late", k)), time.Duration(k+1)*time.Minute
+		series = append(series, o)
+	}
+	s := &State{}
+	s.Fold(series, nil)
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept State
+	if err := json.Unmarshal(raw, &kept); err != nil {
+		t.Fatal(err)
+	}
+	m := machine("a", "fp1")
+	m.Allowance = 5 * time.Second
+	for name, e := range map[string]contract.Estimator{"seen": Build(nil, series, t0.Add(24*time.Hour)), "kept": Build(&kept, nil, t0.Add(24*time.Hour))} {
+		for work, want := range map[contract.WorkKey]time.Duration{"new": 9 * time.Minute, "prompt3": time.Second, "late9": 10 * time.Minute} {
+			if got := e.Estimate(contract.EstimateInput{Work: work, MemoryWork: work}, cpuVariant, m).Late; got.Round(time.Second) != want {
+				t.Errorf("%s: %s may be %v late, want %v", name, work, got, want)
+			}
+		}
+	}
+	if got := Build(nil, nil, t0).Estimate(workInput(""), cpuVariant, m).Late; got != 0 {
+		t.Errorf("%v late with no history", got)
 	}
 }
 

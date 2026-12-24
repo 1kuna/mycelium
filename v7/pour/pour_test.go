@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -36,9 +37,10 @@ type world struct {
 	seen     map[string]contract.Estimate // work + variant + machine
 	peaks    map[string][2]uint64         // work + variant: ram, card
 	usage    map[string]float64
-	fills    bool   // workers measure whether more work helps
-	bare     bool   // workers do not measure how fast work grows
-	median   uint64 // what a job nobody has sized usually takes, once some have finished
+	fills    bool          // workers measure whether more work helps
+	bare     bool          // workers do not measure how fast work grows
+	median   uint64        // what a job nobody has sized usually takes, once some have finished
+	late     time.Duration // how long a job may leave its cores unused before it needs them
 
 	every                time.Duration // between readings
 	steps, stops, trials int
@@ -218,6 +220,7 @@ func (w *world) snapshot() contract.Snapshot {
 				} else if x.FirstRunDevice == 0 {
 					e.CardSource = contract.MemoryCapacity
 				}
+				e.Late = cmp.Or(e.Late, w.late)
 				v.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
@@ -1979,6 +1982,7 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 func TestCoresAreNotGivenTwice(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 64, "linux"))
+	w.late = 5 * time.Minute
 	known := func(id string, run time.Duration, cores float64) *truth {
 		j := work(id, run, cores, 1, "linux")
 		w.submit(j)
@@ -2006,6 +2010,7 @@ func TestCoresAreNotGivenTwice(t *testing.T) {
 
 	// Nor because most jobs are short, when nobody has timed these.
 	w = newWorld(box("a", 16, 64, "linux"))
+	w.late = 5 * time.Minute
 	for i := range 20 {
 		pinned := known(fmt.Sprintf("short%02d", i), 5*time.Second, 1)
 		pinned.v.Allowed = []string{"elsewhere"}
@@ -2023,6 +2028,7 @@ func TestCoresAreNotGivenTwice(t *testing.T) {
 	}
 
 	w = newWorld(box("a", 16, 64, "linux"))
+	w.late = 5 * time.Minute
 	known("wide", 3*time.Hour, 12).cores = 2
 	w.step(t, time.Minute)
 	for i := range 20 {
@@ -2036,7 +2042,7 @@ func TestCoresAreNotGivenTwice(t *testing.T) {
 		w.step(t, 5*time.Second)
 	}
 	if n := running(); n < 14 {
-		t.Errorf("%d run beside a job that has used 2 of its 12 cores for longer than they take", n)
+		t.Errorf("%d run beside a job that has used 2 of its 12 cores for longer than work takes to begin", n)
 	}
 }
 
@@ -3416,5 +3422,72 @@ func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
 	}
 	if named < 50 || kept < 50 {
 		t.Fatalf("an engine was named %d times and kept %d times", named, kept)
+	}
+}
+
+// What a job leaves unused is kept for it only while it may still be getting
+// going. A server that never ends keeps nobody waiting for it, however long
+// it has run and however long the next job takes.
+func TestUnusedCoresAreNotKeptForGood(t *testing.T) {
+	t.Parallel()
+	hour := time.Hour
+	type job struct {
+		class       string
+		run         time.Duration // zero: it never ends
+		cores, uses float64
+		timed       bool
+		on          string
+	}
+	for name, c := range map[string]struct {
+		boxes  []int
+		before []job // there for a minute
+		job
+		n      int
+		within time.Duration
+	}{
+		"small jobs beside a server":              {[]int{16}, []job{{"interactive", 0, 16, 0.05, false, "a"}}, job{"experiment", hour, 1, 1, false, ""}, 10, 10 * time.Minute},
+		"wide jobs beside servers":                {[]int{16, 16, 16}, []job{{"interactive", 0, 8, 0.05, false, "a"}, {"interactive", 0, 12, 0.05, false, "b"}, {"interactive", 0, 16, 0.05, false, "c"}}, job{"experiment", hour, 6, 6, false, ""}, 6, 10 * time.Minute},
+		"most of a machine beside a service":      {[]int{10}, []job{{"interactive", 0, 4, 0.05, false, "a"}}, job{"experiment", hour, 8, 8, false, ""}, 1, 10 * time.Minute},
+		"production beside production":            {[]int{16}, []job{{"production", 0, 16, 0.05, false, "a"}}, job{"production", hour, 8, 8, false, ""}, 1, 5 * time.Second},
+		"timed production beside long production": {[]int{16}, []job{{"production", 10 * hour, 16, 2, true, "a"}}, job{"production", 2 * hour, 4, 4, true, ""}, 1, 5 * time.Second},
+		"two cores beside a server, others timed": {[]int{16}, []job{{"interactive", 0, 16, 0.05, false, "a"}, {"experiment", 5 * hour, 1, 1, true, "a"}}, job{"experiment", hour, 2, 2, false, ""}, 1, 10 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var ms []contract.MachineView
+			for i, n := range c.boxes {
+				ms = append(ms, box(string(rune('a'+i)), n, 64, "linux"))
+			}
+			w := newWorld(ms...)
+			w.late = 5 * time.Minute
+			add := func(id string, x job) *truth {
+				j := work(id, cmp.Or(x.run, 1000*hour), x.uses, 1, "linux")
+				j.v.Class, j.v.PinHost, j.v.Variants[0].CPUCores = x.class, x.on, int(x.cores)
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+				if x.timed {
+					for _, m := range w.machines {
+						w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: x.run, Spread: x.run / 10, Success: 1, Samples: 9, Cores: x.cores, PeakHost: gb, SaveTime: contract.Unknown}
+					}
+				}
+				w.submit(j)
+				return j
+			}
+			for i, x := range c.before {
+				add(fmt.Sprint("before", i), x)
+			}
+			w.step(t, time.Minute)
+			var js []*truth
+			for i := range c.n {
+				js = append(js, add(fmt.Sprint("j", i), c.job))
+			}
+			for range int(c.within / (5 * time.Second)) {
+				w.step(t, 5*time.Second)
+			}
+			for _, j := range js {
+				if j.begun.IsZero() && j.on == nil {
+					t.Fatalf("%s still waits after %v: %+v", j.v.ID, c.within, New().Plan(w.snapshot()).Reasons[j.v.ID])
+				}
+			}
+		})
 	}
 }
