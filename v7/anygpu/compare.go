@@ -40,6 +40,22 @@ const NoiseFactor = 3
 // program that moves this much by itself could hide an error of a few percent.
 const chaotic = 0.01
 
+// close is how far apart two makers' GPUs may put a program's few final
+// numbers with both right. For one small training with six seeds, run as
+// written for each maker, they were up to 0.27 % apart, while a noise run
+// moved the same number by as little as a fortieth of its gap: rounding
+// differs the same way at every step, which noise does not imitate.
+const close = 0.005
+
+// closest is what a few measured numbers may be off by, whatever noise shows.
+// Whole numbers may be ids or counts, and long lists measure their own noise.
+func closest(values []float64) float64 {
+	if len(values) >= 8 || !slices.ContainsFunc(values, func(x float64) bool { return x != math.Trunc(x) }) {
+		return 0
+	}
+	return close
+}
+
 // maxNumeric bounds the files read into memory. Larger ones must be equal.
 const maxNumeric = 256 << 20
 
@@ -265,11 +281,11 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 		if moved == nil {
 			return NeedsNoise, "the numbers differ", nil
 		}
-		own := distance(got.values[key], moved.values[key])
+		own, near := distance(got.values[key], moved.values[key]), closest(want.values[key])
 		switch {
 		case max(own.rms, own.most) >= chaotic:
 			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
-		case past(d.rms, own.rms, len(want.values[key])) || past(d.most, own.most, len(want.values[key])):
+		case d.rms > max(near, NoiseFactor*own.rms) || d.most > max(near, NoiseFactor*own.most):
 			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
 		default:
 			if why := smallOnes(want.values[key], got.values[key], moved.values[key], own.rms); why != "" {
@@ -278,28 +294,6 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 		}
 	}
 	return verdict, why, nil
-}
-
-// past reports whether n values that are off by off, as a share of their size,
-// are further off than noise explains. The wider margin that few values need
-// holds only for small differences: it never excuses one of a percent or more.
-func past(off, own float64, n int) bool {
-	return off > max(NoiseFactor*own, min(margin(n)*own, chaotic))
-}
-
-// margin is NoiseFactor for as few values as n. One noise run of a few values
-// can move them by next to nothing by chance, so they need a wider one for the
-// same certainty.
-func margin(n int) float64 {
-	switch {
-	case n == 1:
-		return 64
-	case n < 4:
-		return 10
-	case n < 8:
-		return 4
-	}
-	return NoiseFactor
 }
 
 // smallOnes judges the values of each size apart, a factor of ten at a time,
@@ -331,7 +325,18 @@ func smallOnes(want, got, moved []float64, share float64) string {
 	step := printed(want, got)
 	for _, at := range slices.Sorted(maps.Keys(sizes)) {
 		s := sizes[at]
-		allowed := max(margin(s.n)*math.Sqrt(s.own), NoiseFactor*share*math.Sqrt(s.size))
+		// One noise run of a few values can move them by next to nothing by
+		// chance, so few values need a wider margin for the same certainty.
+		factor := float64(NoiseFactor)
+		switch {
+		case s.n == 1:
+			factor = 64
+		case s.n < 4:
+			factor = 10
+		case s.n < 8:
+			factor = 4
+		}
+		allowed := max(factor*math.Sqrt(s.own), NoiseFactor*share*math.Sqrt(s.size))
 		allowed = max(allowed, min(step*math.Sqrt(float64(s.n)), chaotic*math.Sqrt(s.size)))
 		if off := math.Sqrt(s.off); off > allowed {
 			return fmt.Sprintf("is off by %.2g of its size in values near 1e%d; %.2g is what noise explains", off/math.Sqrt(s.size), at, allowed/math.Sqrt(s.size))
